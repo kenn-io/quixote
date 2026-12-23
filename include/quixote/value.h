@@ -2,6 +2,7 @@
 #pragma once
 #include <bit>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -12,29 +13,51 @@
 namespace quixote {
 namespace detail { struct ValueAccess; }
 
+namespace detail {
+// No bool, character or floating-point number, which C++ would convert.
+template <class T>
+concept WholeNumber = std::integral<T> && sizeof(T) <= 8 && !std::same_as<T, bool> && !std::same_as<T, char> &&
+                      !std::same_as<T, wchar_t> && !std::same_as<T, char8_t> && !std::same_as<T, char16_t> &&
+                      !std::same_as<T, char32_t>;
+}  // namespace detail
+
 // EXPERIMENTAL: this can still change.
 // One value of a column type, or NULL. Nothing converts to it on its own: the name of the function says
-// the type.
+// the type. A number that does not fit the type fails with ErrorCode::Invalid. C++ does not get to
+// convert it first.
 class QUIXOTE_EXPORT Value {
  public:
   static Value Null(Type type);
-  static Value Int64(int64_t value) { return {Type::Int64, value, {}}; }
-  static Value UInt64(uint64_t value) { return {Type::UInt64, static_cast<int64_t>(value), {}}; }
-  static Value Float64(double value) { return {Type::Float64, std::bit_cast<int64_t>(value), {}}; }
-  static Value Float32(float value) { return {Type::Float32, std::bit_cast<int32_t>(value), {}}; }
+  static Value Int64(detail::WholeNumber auto value) { return Integer(Type::Int64, value); }
+  static Value UInt64(detail::WholeNumber auto value) { return Integer(Type::UInt64, value); }
+  static Value Float64(std::floating_point auto value) {
+    return {Type::Float64, std::bit_cast<int64_t>(static_cast<double>(value)), {}};
+  }
+  static Value Float32(std::same_as<float> auto value) { return {Type::Float32, std::bit_cast<int32_t>(value), {}}; }
   static Value Boolean(std::same_as<bool> auto value) { return {Type::Boolean, value, {}}; }
   static Value Utf8(std::string_view text) { return {Type::Utf8, 0, std::string(text)}; }
   static Value LargeUtf8(std::string_view text) { return {Type::LargeUtf8(), 0, std::string(text)}; }
   static Value Binary(std::string_view bytes) { return {Type::Binary(), 0, std::string(bytes)}; }
   static Value LargeBinary(std::string_view bytes) { return {Type::LargeBinary(), 0, std::string(bytes)}; }
-  // These three fail with ErrorCode::Type for another kind of type, and with ErrorCode::Invalid if the
-  // value does not fit the type.
-  static Value Integer(Type type, int64_t value);  // Any type of whole numbers.
+  static Value Utf8(std::nullptr_t) = delete;
+  static Value LargeUtf8(std::nullptr_t) = delete;
+  static Value Binary(std::nullptr_t) = delete;
+  static Value LargeBinary(std::nullptr_t) = delete;
+  // These three fail with ErrorCode::Type for another kind of type.
+  static Value Integer(Type type, detail::WholeNumber auto value) {  // Any type of whole numbers.
+    return FromNumber(std::move(type), false, value < 0, static_cast<uint64_t>(value));
+  }
   // Any date, time or timestamp type, with the number that a column of it stores: days since 1970 for
-  // Date32, milliseconds for Date64, and else the unit of the type.
-  static Value Temporal(Type type, int64_t value);
+  // Date32, milliseconds for Date64, and else the unit of the type. Checks the width of the column only,
+  // so a time can be negative or past the end of the day.
+  static Value Temporal(Type type, detail::WholeNumber auto value) {
+    return FromNumber(std::move(type), true, value < 0, static_cast<uint64_t>(value));
+  }
   // The 128 bits of the number without its decimal point.
-  static Value Decimal(Type type, int64_t high, uint64_t low);
+  static Value Decimal(Type type, detail::WholeNumber auto high, detail::WholeNumber auto low) {
+    return FromDecimal(std::move(type), static_cast<int64_t>(high), static_cast<uint64_t>(low),
+                       std::in_range<int64_t>(high) && std::in_range<uint64_t>(low));
+  }
 
   const Type& type() const noexcept { return type_; }
   bool is_null() const noexcept { return null_; }
@@ -59,6 +82,9 @@ class QUIXOTE_EXPORT Value {
 
  private:
   friend struct detail::ValueAccess;
+  // `bits` in two's complement if the number is negative.
+  static Value FromNumber(Type type, bool temporal, bool negative, uint64_t bits);
+  static Value FromDecimal(Type type, int64_t high, uint64_t low, bool halves_fit);
   Value(Type type, int64_t bits, std::string text)
       : type_(std::move(type)), bits_(bits), high_(bits < 0 ? -1 : 0), text_(std::move(text)) {}
   [[noreturn]] void Reject(const char* wanted) const;

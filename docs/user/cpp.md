@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:57:04Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:30:22Z" }
 ---
 
 # C++
@@ -115,12 +115,16 @@ return `Batch::WithoutColumns(request.Project(schema), rows)`. In every case,
     Each of them stands for itself. Use the ones you like, leave out the rows that
     break them, and no others. A later release can fill them for more types, so skip an
     entry if you do not handle the type of its column. `as_int64()` reads a date as
-    days since 1970 for Date32 and as milliseconds for Date64. Text is compared byte by
-    byte.
+    days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
+    not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
+    millisecond of the day before. Text is compared byte by byte, zeros included.
+- **What leaves the machine.** A hint contains values from the query: its literals and the
+  values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
-  `OR`, `IN`, `LIKE`, a filter on a UInt64 column, and one that follows a filter that
-  can fail. If a query reads the table twice, the source is opened once for both, and
-  gets hints only if both use the same filter.
+  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
+  can fail. If a query reads the table twice, the source is opened once for both. It then
+  gets no hints, even if both parts have the same `WHERE`, unless both read one filtered
+  `Query` that you built in C++.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

@@ -22,6 +22,7 @@
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "sql/ast.h"
 #include "table_source.h"
 #include "utf8.h"
 
@@ -809,6 +810,8 @@ void RequestsWithoutColumnsNeedOnlyRowCounts() {
 
   try { (void)Batch::WithoutColumns(schema, 1); CHECK(false); }
   catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Invalid); }
+  try { (void)Batch::WithoutColumns({}, UINT64_MAX); CHECK(false); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Invalid); }
 
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 16 << 20);
@@ -910,6 +913,9 @@ void FiltersBecomeHints() {
       {"i64 > 5 AND i64 < 3", ""},
       // A host may read a hinted column as Int64. A UInt64 value need not fit.
       {"u64 >= 5", ""},
+      {"u64 IS NULL", "4:null"},
+      {"NOT (u64 IS NULL) AND u64 > 5", "4:not null"},
+      {"NOT (i64 IS NOT NULL)", "2:null"},
       // Texts, compared byte by byte.
       {"s = 'x'", "10:='x'"},
       {"'x' = s", "10:='x'"},
@@ -999,6 +1005,7 @@ void FiltersBecomeHints() {
   expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 AND t.i8 > 3", "0:4..");
   // A union gives each reader its own filter. A join shares the table unfiltered.
   expect("SELECT i64 FROM t WHERE i64 > 5 UNION ALL SELECT i64 FROM t WHERE i64 < 3", "");
+  expect("SELECT i64 FROM t WHERE i64 > 5 UNION ALL SELECT i64 FROM t WHERE i64 > 5", "");
   expect("SELECT count(*) FROM t a JOIN t b ON a.i64 = b.i64 WHERE a.i64 > 5", "");
   expect("SELECT count(*) FROM t a JOIN t b ON a.i64 = b.i64 WHERE a.s = 'x'", "");
   // A test for NULL above an outer join looks for rows without a match.
@@ -1006,8 +1013,10 @@ void FiltersBecomeHints() {
   expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.s IS NULL", "");
 
   // Filters that SQL splits or cannot write.
+  std::vector<ScanRequest::Filter> last;
   auto table = session.FromSource(typed, [&](const ScanRequest& request) {
     ++opens;
+    last = request.filters;
     seen = Show(request.filters);
     return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
                                          [](int) -> std::optional<Batch> { return {}; });
@@ -1026,9 +1035,18 @@ void FiltersBecomeHints() {
   // Both readers use the same filter, so they drop the same rows.
   const auto filtered = table.Filter(over_five);
   CHECK(requested(filtered.UnionAll(filtered)) == "2:6..");
-  // Milliseconds, and the last one that is before the date.
+  // Milliseconds: the last one before the date, and the first one after its midnight.
   const auto day = std::chrono::sys_days{std::chrono::year{1970} / 1 / 3};
-  CHECK(hints(Col("d64").Less(Lit(day))) == "6:..1970-01-02");
+  CHECK(hints(Col("d64").Less(Lit(day))) == "6:..1970-01-02" && last[0].max->value.as_int64() == 172'799'999);
+  CHECK(hints(Col("d64").Greater(Lit(day))) == "6:1970-01-03.." && last[0].min->value.as_int64() == 172'800'001);
+  // A text arrives whole.
+  const std::string with_zero("a\0b", 3);
+  sql::BoundParam value{Type::Utf8, false};
+  value.text_val = with_zero;
+  (void)requested(sql::PlanStatement(session, sql::ParseStatement("SELECT count(*) FROM w WHERE s = ?"), {{"w", table}}, {value}));
+  CHECK(last.size() == 1 && last[0].one_of.size() == 1 && last[0].one_of[0].as_string() == with_zero);
+  (void)hints(Col("s").NotEqual(LitUtf8(with_zero)));
+  CHECK(last.size() == 1 && last[0].none_of.size() == 1 && last[0].none_of[0].as_string() == with_zero);
 }
 
 // A source may use all of a hint, part of it or nothing. The answer stays.

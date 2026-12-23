@@ -10,13 +10,6 @@
 namespace quixote {
 namespace {
 bool IsTemporal(const Type& type) { return type.is_date() || type.is_time() || type.id() == TypeId::Timestamp; }
-
-void CheckFits(const Type& type, int64_t value) {
-  const auto bits = detail::ValueBitWidth(type);
-  const bool fits = type.is_unsigned_integer() ? value >= 0 && (bits == 64 || value >> bits == 0)
-                                               : bits == 64 || value >> (bits - 1) == value >> 63;
-  if (!fits) throw EngineError(ErrorCode::Invalid, std::to_string(value) + " does not fit type " + type.ToString());
-}
 }  // namespace
 
 Value Value::Null(Type type) {
@@ -25,20 +18,22 @@ Value Value::Null(Type type) {
   return result;
 }
 
-Value Value::Integer(Type type, int64_t value) {
-  if (!type.integer_bits()) throw EngineError(ErrorCode::Type, "not an integer type: " + type.ToString());
-  CheckFits(type, value);
+Value Value::FromNumber(Type type, bool temporal, bool negative, uint64_t bits) {
+  if (temporal ? !IsTemporal(type) : !type.integer_bits())
+    throw EngineError(ErrorCode::Type, (temporal ? "not a date, time or timestamp type: " : "not an integer type: ") + type.ToString());
+  const auto width = detail::ValueBitWidth(type);
+  const auto value = static_cast<int64_t>(bits);
+  const bool fits = type.is_unsigned_integer() ? !negative && (width == 64 || bits >> width == 0)
+                    : negative                 ? value >> (width - 1) == -1
+                                               : bits >> (width - 1) == 0;
+  if (!fits)
+    throw EngineError(ErrorCode::Invalid, (negative ? std::to_string(value) : std::to_string(bits)) + " does not fit type " + type.ToString());
   return {std::move(type), value, {}};
 }
 
-Value Value::Temporal(Type type, int64_t value) {
-  if (!IsTemporal(type)) throw EngineError(ErrorCode::Type, "not a date, time or timestamp type: " + type.ToString());
-  CheckFits(type, value);
-  return {std::move(type), value, {}};
-}
-
-Value Value::Decimal(Type type, int64_t high, uint64_t low) {
+Value Value::FromDecimal(Type type, int64_t high, uint64_t low, bool halves_fit) {
   if (type.id() != TypeId::Decimal128) throw EngineError(ErrorCode::Type, "not a decimal type: " + type.ToString());
+  if (!halves_fit) throw EngineError(ErrorCode::Invalid, "the halves of a decimal are a signed and an unsigned 64-bit number");
   Value result(std::move(type), static_cast<int64_t>(low), {});
   result.high_ = high;
   const auto number = detail::ValueAccess::Decimal(result);

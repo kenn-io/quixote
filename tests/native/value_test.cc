@@ -69,7 +69,7 @@ void EachTypeReadsAsItsOwnKind() {
       {Value::Boolean(false), {}, {}, {}, false, {}, {}, "false"},
       bytes(Value::Utf8("row_7"), "row_7", "row_7"),
       bytes(Value::Utf8(with_zero), with_zero, with_zero),
-      bytes(Value::Utf8({}), "", ""),
+      bytes(Value::Utf8(""), "", ""),
       bytes(Value::Binary("\x01\xff"), "\x01\xff", "01FF"),
       bytes(Value::LargeUtf8("x"), "x", "x"),
       bytes(Value::LargeBinary("\x01"), "\x01", "01"),
@@ -115,7 +115,7 @@ void AValueFitsItsType() {
   for (const auto& [type, low, high] : {Limits{Type::Int8, -128, 127}, {Type::Int16, -32768, 32767}, {Type::UInt8, 0, 255},
                                         {Type::UInt32, 0, 4294967295}, {Type::Date32, INT32_MIN, INT32_MAX},
                                         {Type::Time(TimeUnit::Second), INT32_MIN, INT32_MAX}}) {
-    const auto make = type.integer_bits() ? &Value::Integer : &Value::Temporal;
+    const auto make = [](const Type& t, int64_t value) { return t.integer_bits() ? Value::Integer(t, value) : Value::Temporal(t, value); };
     CHECK(make(type, low).as_int64() == low && make(type, high).as_int64() == high);
     CHECK(Fails([&] { return make(type, low - 1); }) == ErrorCode::Invalid);
     CHECK(Fails([&] { return make(type, high + 1); }) == ErrorCode::Invalid);
@@ -125,7 +125,14 @@ void AValueFitsItsType() {
     for (const auto& type : {Type::TimestampUs(), Type::Date64()}) CHECK(Value::Temporal(type, end).as_int64() == end);
   }
   CHECK(Value::Integer(Type::UInt64, INT64_MAX) == Value::UInt64(INT64_MAX));
+  CHECK(Value::Integer(Type::UInt64, UINT64_MAX).as_uint64() == UINT64_MAX);
+  // C++ would make other numbers of these.
   CHECK(Fails([] { return Value::Integer(Type::UInt64, -1); }) == ErrorCode::Invalid);
+  CHECK(Fails([] { return Value::UInt64(-1); }) == ErrorCode::Invalid);
+  CHECK(Fails([] { return Value::Int64(UINT64_MAX); }) == ErrorCode::Invalid);
+  CHECK(Fails([] { return Value::Integer(Type::Int8, UINT64_MAX); }) == ErrorCode::Invalid);
+  CHECK(Fails([] { return Value::Integer(Type::UInt8, int8_t{-1}); }) == ErrorCode::Invalid);
+  CHECK(Fails([] { return Value::Temporal(Type::Date32, UINT64_MAX); }) == ErrorCode::Invalid);
   for (const auto& type : {Type(Type::Boolean), Type(Type::Float64), Type(Type::Utf8), Type::Decimal128(10, 2)}) {
     CHECK(Fails([&] { return Value::Integer(type, 1); }) == ErrorCode::Type);
     CHECK(Fails([&] { return Value::Temporal(type, 1); }) == ErrorCode::Type);
@@ -139,18 +146,20 @@ void AValueFitsItsType() {
   CHECK(Fails([] { return Value::Decimal(Type::Decimal128(3, 1), -1, static_cast<uint64_t>(-1000)); }) == ErrorCode::Invalid);
   CHECK(Fails([] { return Value::Decimal(Type::Decimal128(38, 0), INT64_MIN, 0); }) == ErrorCode::Invalid);
   CHECK(Fails([] { return Value::Decimal(Type::Int64, 0, 1); }) == ErrorCode::Type);
+  CHECK(Fails([] { return Value::Decimal(Type::Decimal128(38, 2), 0, -5); }) == ErrorCode::Invalid);
+  CHECK(Fails([] { return Value::Decimal(Type::Decimal128(38, 2), UINT64_MAX, 5); }) == ErrorCode::Invalid);
 }
 
 void EqualMeansTheSameTypeAndValue() {
   CHECK(Value::Int64(5) == Value::Integer(Type::Int64, 5) && Value::Int64(5) != Value::Int64(6));
-  CHECK(Value::Int64(5) != Value::UInt64(5) && Value::Int64(1) != Value::Float64(1) && Value::Int64(1) != Value::Boolean(true));
+  CHECK(Value::Int64(5) != Value::UInt64(5) && Value::Int64(1) != Value::Float64(1.0) && Value::Int64(1) != Value::Boolean(true));
   CHECK(Value::Utf8("a") == Value::Utf8(std::string("a")) && Value::Utf8("a") != Value::Utf8("b"));
   CHECK(Value::Utf8("a") != Value::Binary("a"));
   CHECK(Value::Null(Type::Int64) == Value::Null(Type::Int64) && Value::Null(Type::Int64) != Value::Null(Type::Utf8));
   CHECK(Value::Null(Type::Int64) != Value::Int64(0) && Value::Null(Type::Utf8) != Value::Utf8(""));
   const auto nan = std::numeric_limits<double>::quiet_NaN();
-  CHECK(Value::Float64(nan) == Value::Float64(-nan) && Value::Float64(nan) != Value::Float64(1));
-  CHECK(Value::Float32(std::nanf("1")) == Value::Float32(-std::nanf("2")) && Value::Float32(1) != Value::Float32(std::nanf("")));
+  CHECK(Value::Float64(nan) == Value::Float64(-nan) && Value::Float64(nan) != Value::Float64(1.0));
+  CHECK(Value::Float32(std::nanf("1")) == Value::Float32(-std::nanf("2")) && Value::Float32(1.0F) != Value::Float32(std::nanf("")));
   CHECK(Value::Float64(nan) != Value::Null(Type::Float64) && Value::Float64(nan) != Value::Float32(std::nanf("")));
   CHECK(Value::Float64(0.0) != Value::Float64(-0.0) && Value::Float32(0.0F) != Value::Float32(-0.0F));
   const auto wide = Type::Decimal128(38, 0);
@@ -162,9 +171,17 @@ void EqualMeansTheSameTypeAndValue() {
 static_assert(!std::is_convertible_v<const char*, Value> && !std::is_constructible_v<Value, const char*>);
 static_assert(!std::is_constructible_v<Value, int> && !std::is_constructible_v<Value, bool>);
 static_assert(!std::is_constructible_v<Value, double> && !std::is_constructible_v<Value, std::string>);
-template <class T>
-concept MakesBoolean = requires(T value) { Value::Boolean(value); };
+template <class T> concept MakesBoolean = requires(T value) { Value::Boolean(value); };
 static_assert(MakesBoolean<bool> && !MakesBoolean<const char*> && !MakesBoolean<int>);
+template <class T> concept MakesInt64 = requires(T value) { Value::Int64(value); };
+static_assert(MakesInt64<int> && MakesInt64<uint8_t> && MakesInt64<uint64_t> && MakesInt64<long long>);
+static_assert(!MakesInt64<bool> && !MakesInt64<char> && !MakesInt64<double>);
+template <class T> concept MakesFloat = requires(T value) { Value::Float32(value); };
+static_assert(MakesFloat<float> && !MakesFloat<double> && !MakesFloat<int>);
+template <class T> concept MakesFloat64 = requires(T value) { Value::Float64(value); };
+static_assert(MakesFloat64<double> && MakesFloat64<float> && !MakesFloat64<int64_t>);
+template <class T> concept MakesUtf8 = requires(T value) { Value::Utf8(value); };
+static_assert(MakesUtf8<const char*> && MakesUtf8<std::string> && !MakesUtf8<std::nullptr_t>);
 }  // namespace
 
 int main() {
