@@ -4,6 +4,7 @@
 #include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
+#include "timeseries/asof_join.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
@@ -146,6 +147,16 @@ Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<s
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
 }
+Query Query::AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                      std::string left_time, std::string right_time, AsofOptions options) const {
+  if (data_->binding.session != right.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
+  auto join = detail::BindAsofJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
+                                   std::move(left_keys), std::move(right_keys), left_time, right_time, options);
+  auto input = std::make_shared<detail::Input>(join->schema, join);
+  auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
+  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+}
 Query Query::UnionAll(Query other) const {
   return detail::QueryAccess::SetOperation(*this, other, detail::SetKind::UnionAll);
 }
@@ -267,7 +278,9 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     const auto& join = *input.join;
     constexpr std::string_view kinds[] = {
         "inner", "left", "semi", "anti", "cross", "right", "full", "right semi", "right anti"};
-    result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";
+    if (join.asof) result = join.asof->forward ? "forward as-of" : "as-of";
+    else result = kinds[static_cast<unsigned>(join.type)];
+    result += " join (";
     result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
     result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
   } else if (input.iterate) {

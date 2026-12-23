@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <random>
+#include "array_fixture.h"
+#include "batches_source.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "runtime_factory.h"
+#include "timeseries/asof_join.h"
+#include "timeseries/series_index.h"
+
+using namespace quixote;
+
+namespace {
+using Rows = std::vector<std::vector<Cell>>;
+
+// Splits small inputs into many tasks for the queries that this thread starts.
+struct SmallSteps {
+  SmallSteps(size_t probe, size_t build) { detail::asof_step_rows = {probe, build}; }
+  ~SmallSteps() { detail::asof_step_rows = {}; }
+};
+
+Schema Series(bool nullable = true) {
+  return {{{"sym", Type::Int64, nullable, {}}, {"ts", Type::Int64, nullable, {}}, {"v", Type::Int64, nullable, {}}}, {}};
+}
+// The columns as a source with batches of at most `size` rows.
+Query Source(Session& session, const Schema& schema, const Rows& columns, size_t size) {
+  std::vector<Batch> batches;
+  for (size_t begin = 0; begin < columns[0].size(); begin += size) {
+    Rows part;
+    for (const auto& column : columns)
+      part.emplace_back(column.begin() + begin, column.begin() + std::min(column.size(), begin + size));
+    batches.push_back(FixtureBatch(schema, part, begin % 3));
+  }
+  return session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, std::move(batches))));
+}
+std::vector<Cell> Matches(const Rows& left, const Rows& right, AsofOptions options, size_t batch_rows = 2,
+                          size_t contexts = 4) {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  auto result = Source(session, Series(), left, batch_rows)
+      .AsofJoin(Source(session, Series(), right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", std::move(options))
+      .Collect({.max_contexts = contexts});
+  // The left rows come back unchanged and in their order.
+  for (size_t c = 0; c < left.size(); ++c) CHECK(Values(result, c) == left[c]);
+  return Values(result, 5);
+}
+
+void PicksOneRow() {
+  // Series 1 has two rows at 20, series 2 starts late, and series 3 is missing on the right.
+  const Rows quotes{{1, 1, 1, 1, 2}, {10, 20, 20, 30, 25}, {100, 101, 102, 103, 200}};
+  const Rows trades{{1, 1, 1, 1, 1, 2, 2, 3}, {9, 10, 20, 29, 99, 24, 25, 20}, {0, 1, 2, 3, 4, 5, 6, 7}};
+  using V = std::vector<Cell>;
+  CHECK(Matches(trades, quotes, {}) == (V{{}, 100, 102, 102, 103, {}, 200, {}}));
+  CHECK(Matches(trades, quotes, {.strict = true}) == (V{{}, {}, 100, 102, 103, {}, {}, {}}));
+  CHECK(Matches(trades, quotes, {.forward = true}) == (V{100, 100, 101, 103, {}, 200, 200, {}}));
+  CHECK(Matches(trades, quotes, {.forward = true, .strict = true}) == (V{100, 101, 103, 103, {}, 200, {}, {}}));
+  // A row at exactly the greatest distance still counts.
+  CHECK(Matches(trades, quotes, {.within = 9}) == (V{{}, 100, 102, 102, {}, {}, 200, {}}));
+  CHECK(Matches(trades, quotes, {.within = 8}) == (V{{}, 100, 102, {}, {}, {}, 200, {}}));
+  CHECK(Matches(trades, quotes, {.within = 0}) == (V{{}, 100, 102, {}, {}, {}, 200, {}}));
+  CHECK(Matches(trades, quotes, {.forward = true, .within = 1}) == (V{100, 100, 101, 103, {}, 200, 200, {}}));
+}
+
+void NullsMatchNothing() {
+  // The null time and the null key on the right must hide neither the row before nor the one after them.
+  const Rows quotes{{1, 1, {}, 1, 1}, {10, {}, 11, 12, 13}, {100, 101, 102, {}, 104}};
+  const Rows trades{{1, {}, 1, 1, 1}, {11, 11, {}, 12, 13}, {0, 1, 2, 3, 4}};
+  CHECK(Matches(trades, quotes, {}) == (std::vector<Cell>{100, {}, {}, {}, 104}));
+}
+
+void ExtremeTimes() {
+  constexpr auto low = INT64_MIN, high = INT64_MAX;
+  const Rows quotes{{1, 1}, {low, high}, {1, 2}};
+  const Rows trades{{1, 1, 1}, {low, high - 1, high}, {0, 0, 0}};
+  CHECK(Matches(trades, quotes, {}) == (std::vector<Cell>{1, 1, 2}));
+  CHECK(Matches(trades, quotes, {.strict = true}) == (std::vector<Cell>{{}, 1, 1}));
+  CHECK(Matches(trades, quotes, {.within = high}) == (std::vector<Cell>{1, {}, 2}));
+}
+
+void NoKeysAndEmptyInputs() {
+  Session session(MakeTestRuntime({2, 1, 64 << 20}), 32 << 20);
+  const Rows quotes{{7, 8}, {10, 20}, {100, 101}}, trades{{1, 2, 3}, {5, 15, 25}, {0, 0, 0}}, empty{{}, {}, {}};
+  const auto run = [&](const Rows& left, const Rows& right) {
+    return Values(Source(session, Series(), left, 2)
+                      .AsofJoin(Source(session, Series(), right, 2), {}, {}, "ts", "ts").Collect(), 5);
+  };
+  CHECK(run(trades, quotes) == (std::vector<Cell>{{}, 100, 101}));
+  CHECK(run(trades, empty) == (std::vector<Cell>{{}, {}, {}}));
+  CHECK(run(empty, quotes).empty());
+}
+
+// The same answers however the rows arrive: each series in one piece, by time with the series mixed,
+// shuffled, and with nulls. The expected row comes from a look at all pairs.
+void AgreesWithAllPairs() {
+  std::mt19937 random(7);
+  const auto pick = [&](int64_t from, int64_t to) { return std::uniform_int_distribution<int64_t>(from, to)(random); };
+  enum Order { Pieces, ByTime, Shuffled, WithNulls };
+  for (int round = 0; round < 60; ++round) {
+    const auto make = [&](size_t rows, Order order) {
+      std::vector<std::array<Cell, 2>> keys(rows);
+      for (auto& [sym, ts] : keys) sym = pick(0, 5), ts = pick(-20, 20);
+      if (order == Pieces) std::ranges::sort(keys);
+      if (order == ByTime) std::ranges::stable_sort(keys, {}, [](const auto& k) { return k[1]; });
+      if (order == WithNulls) for (auto& key : keys) if (pick(0, 4) == 0) key[size_t(pick(0, 1))] = {};
+      Rows columns(3);
+      for (size_t i = 0; i < rows; ++i) {
+        columns[0].push_back(keys[i][0]);
+        columns[1].push_back(keys[i][1]);
+        columns[2].push_back(int64_t(i));
+      }
+      return columns;
+    };
+    const auto left = make(size_t(pick(1, 60)), Order(round % 4)), right = make(size_t(pick(1, 60)), Order(round / 4 % 4));
+    AsofOptions options{.forward = pick(0, 1) == 1, .strict = pick(0, 1) == 1};
+    const Cell within = pick(0, 1) ? Cell{pick(0, 6)} : Cell{};
+    if (within) options.within = *within;
+    std::vector<Cell> expected;
+    for (size_t i = 0; i < left[0].size(); ++i) {
+      Cell best, best_distance;
+      for (size_t j = 0; j < right[0].size(); ++j) {
+        if (!left[0][i] || !left[1][i] || !right[1][j] || left[0][i] != right[0][j]) continue;
+        const auto distance = options.forward ? *right[1][j] - *left[1][i] : *left[1][i] - *right[1][j];
+        if (distance < 0 || (distance == 0 && options.strict) || (within && distance > *within)) continue;
+        // Later rows win ties when looking back, earlier ones when looking forward.
+        if (!best_distance || distance < *best_distance || (distance == *best_distance && !options.forward))
+          best = right[2][j], best_distance = distance;
+      }
+      expected.push_back(best);
+    }
+    const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)));
+    CHECK(Matches(left, right, options, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
+  }
+}
+
+// A stage above the join sees only the columns that it needs, and still the right rows.
+void PrunedColumnsAndLimit() {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  Rows trades(3), quotes(3);
+  for (int64_t i = 0; i < 100; ++i) {
+    trades[0].push_back(i % 2), trades[1].push_back(i), trades[2].push_back(i * 10);
+    quotes[0].push_back(i % 2), quotes[1].push_back(i * 2), quotes[2].push_back(i);
+  }
+  const SmallSteps steps(3, 5);
+  const auto joined = [&] {
+    return Source(session, Series(), trades, 7)
+        .AsofJoin(Source(session, Series(), quotes, 7), {"sym"}, {"sym"}, "ts", "ts");
+  };
+  // Row i has a match at the even times 2j <= i, where j is as odd or even as i.
+  const auto some = joined().Select({Col("v_right"), Col("v")}).Limit(6).Collect({.max_contexts = 4});
+  CHECK(Values(some, 0) == (std::vector<Cell>{0, {}, 0, 1, 2, 1}));
+  CHECK(Values(some, 1) == (std::vector<Cell>{0, 10, 20, 30, 40, 50}));
+  const auto total = joined().Select({CountRows().Alias("n"), Col("v_right").Count().Alias("m")}).Collect({.max_contexts = 4});
+  CHECK(Values(total, 0) == (std::vector<Cell>{100}) && Values(total, 1) == (std::vector<Cell>{99}));
+}
+
+void ReaderStopsEarly() {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  Rows rows(3);
+  for (int64_t i = 0; i < 500; ++i) rows[0].push_back(1), rows[1].push_back(i), rows[2].push_back(i);
+  const SmallSteps steps(4, 16);
+  auto stream = Source(session, Series(), rows, 10)
+      .AsofJoin(Source(session, Series(), rows, 10), {"sym"}, {"sym"}, "ts", "ts").Stream({.max_contexts = 4});
+  int64_t next = 0;
+  while (next < 40) {
+    const auto batch = stream.Next();
+    CHECK(batch);
+    for (const auto value : Values(Table::FromBatches(batch->schema(), {*batch}), 5)) CHECK(value == next++);
+  }
+  stream.Close();
+}
+
+void Rejects() {
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const Schema other{{{"sym", Type::Date32, true, {}}, {"ts", Type::Float64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const Rows rows{{1}, {1}, {1}};
+  const auto left = Source(session, Series(), rows, 1), right = Source(session, Series(), rows, 1);
+  const auto floating = Source(session, other, rows, 1);
+  const auto code = [](auto run) -> std::optional<ErrorCode> {
+    try { (void)run(); } catch (const EngineError& error) { return error.code(); }
+    return {};
+  };
+  CHECK(code([&] { return left.AsofJoin(right, {"sym"}, {}, "ts", "ts"); }) == ErrorCode::Invalid);
+  CHECK(code([&] { return left.AsofJoin(floating, {}, {}, "ts", "ts"); }) == ErrorCode::Invalid);
+  CHECK(code([&] { return floating.AsofJoin(floating, {}, {}, "ts", "ts"); }) == ErrorCode::Type);
+  CHECK(code([&] { return left.AsofJoin(right, {}, {}, "ts", "ts", {.within = -1}); }) == ErrorCode::Invalid);
+  CHECK(code([&] { return left.AsofJoin(right, {}, {}, "ts", "ts", {.within = {1, "second"}}); }) == ErrorCode::Type);
+  CHECK(code([&] { return floating.AsofJoin(floating, {}, {}, "sym", "sym", {.within = {1, "month"}}); }) == ErrorCode::Invalid);
+}
+
+}  // namespace
+
+int main() {
+  PicksOneRow();
+  NullsMatchNothing();
+  ExtremeTimes();
+  NoKeysAndEmptyInputs();
+  AgreesWithAllPairs();
+  PrunedColumnsAndLimit();
+  ReaderStopsEarly();
+  Rejects();
+}

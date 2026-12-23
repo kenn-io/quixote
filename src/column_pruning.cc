@@ -207,6 +207,7 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
   need_right.assign(nright, 0);
   for (auto k : join.left_keys) need_left[k] = 1;
   for (auto k : join.right_keys) need_right[k] = 1;
+  if (join.asof) need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
   if (join.filter) {
     for (const auto& pred : join.filter->predicates) {
       VisitColumnRefs(*pred, [&](size_t c) {
@@ -555,6 +556,11 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
     for (auto k : join.left_keys) new_join->left_keys.push_back(lmap.slots[k]);
     new_join->right_keys.reserve(join.right_keys.size());
     for (auto k : join.right_keys) new_join->right_keys.push_back(rmap.slots[k]);
+    if (join.asof) {
+      new_join->asof = join.asof;
+      new_join->asof->left_time = lmap.slots[join.asof->left_time];
+      new_join->asof->right_time = rmap.slots[join.asof->right_time];
+    }
 
     if (!join.combined.fields.empty()) {
       new_join->combined.metadata = join.combined.metadata;

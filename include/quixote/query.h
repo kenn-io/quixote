@@ -118,6 +118,17 @@ struct WindowFrame {
   FrameBound start, end = 0;
   Exclude exclude = Exclude::None;
 };
+// How Query::AsofJoin picks one row of the other query for each row.
+struct AsofOptions {
+  // Take the first row at or after the time instead of the last one at or before it.
+  bool forward = false;
+  // Leave out rows with exactly the same time.
+  bool strict = false;
+  // The greatest distance between the two times: an integer, or a pair such as {5, "second"} for dates,
+  // timestamps and times. Months have no fixed length and are rejected.
+  FrameBound within;
+  std::string right_suffix = "_right";
+};
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
 class QUIXOTE_EXPORT ResultStream {
@@ -151,6 +162,12 @@ class QUIXOTE_EXPORT Query {
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
+  // Adds to each row the columns of the row of `right` with equal keys whose time is nearest, on the side
+  // that `options` says, or nulls if there is none. Keeps all rows in their order. Of several rows with the
+  // nearest time, takes the last one, or the first one if it looks forward. The keys can be empty.
+  // `right` has to fit in memory, but needs no order.
+  Query AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                 std::string left_time, std::string right_time, AsofOptions options = {}) const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;
