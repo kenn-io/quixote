@@ -3949,6 +3949,57 @@ Silicon.
 
 ## Sort and window throughput
 
+- **All workers order rows that begin alike (#197).** A sort key is ordered in
+  words of 8 bytes, and a word holds 7 bytes of a text. Only the first word was
+  ordered in parallel. Rows that tied on it went to one thread. Texts often begin
+  alike, so `ORDER BY o_clerk, o_orderkey` spent 4.3 of 4.4 s there (15M orders,
+  16 threads).
+
+  The slices now go on with the next word. All long runs of tied rows take each
+  round together, so the number of rounds depends on the length of the keys and
+  not on the number of runs. A shorter run belongs to the slice it begins in.
+
+  Best of two runs in milliseconds, two alternating blocks for each build, on one
+  socket of a quiet dual 64-core EPYC 7763 host against `de5af6dd` (`-O2`, SF 10
+  Parquet, SQL collection):
+
+  | Orders by | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | Clerk, order key | 16 | 4,553, 4,660 | 435, 438 |
+  | | 64 | 5,154, 5,384 | 298, 312 |
+  | Comment | 16 | 5,376, 5,454 | 660, 661 |
+  | | 64 | 5,657, 5,669 | 355, 356 |
+  | Priority, customer, order key | 16 | 1,113, 1,119 | 301, 301 |
+  | | 64 | 1,169, 1,169 | 305, 305 |
+  | `row_number()` by clerk | 16 | 4,998, 5,115 | 793, 851 |
+  | | 64 | 5,897, 6,355 | 1,268, 1,271 |
+
+  These sorts take 0–8% more CPU time on 16 threads and 5–19% more on 64. Number
+  keys that fit in one word take the same time as before: −2 to +2% in four
+  alternating blocks for each build, on 16 and on 64 threads.
+
+  The rest was measured with the same change on the build of the next entry. All 65
+  ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.41–11.25 s before and 10.25–10.71 s after, TPC-H 1.75–1.82 s
+  and 1.76–1.87 s.
+
+  Shapes that could defeat it, from memory on 16 threads, best of three runs:
+
+  | Rows | Before | After |
+  | --- | ---: | ---: |
+  | 8M, 99.9% of them with the same text, then a number | 884, 917 | 196, 219 |
+  | 8M in 100 groups of equal texts, then a number | 1,347, 1,468 | 214, 223 |
+  | 2M texts that differ after 300 bytes | 4,190, 4,190 | 445, 456 |
+  | 2M equal texts of 300 bytes, then a number | 3,985, 4,288 | 444, 463 |
+
+  The memory stays the same. The sorts of 8M rows peak at 32 bytes per row before
+  and after. The lists for long runs are allocated before the first row moves. If
+  they do not fit, the sort goes on with one thread. Limitations:
+    - One worker orders a run of up to 131,072 tied rows to its end. A sort that
+      has few such runs, with long texts, keeps few workers busy.
+    - A longer run gets one worker for every 65,536 rows.
+    - Apple Silicon is unmeasured.
+
 - **The workers prepare a parallel sort as well (#197).** In a sort of 15M orders
   by customer and key on 16 threads, the ordering phase took about 140 ms, and
   76 of them ran on one thread at a time. 60 ms went to finding the least and
@@ -3981,9 +4032,6 @@ Silicon.
 
   If the tables for slices do not fit the query's memory, the sort goes on
   with one thread, in the memory that a serial sort needs. Limitations:
-    - Only the first word of a sort key is ordered in parallel. Rows that tie on
-      it go to one thread. `ORDER BY o_clerk, o_orderkey` spends 4.4 of 4.6 s
-      there, because all of these strings begin alike.
     - A sort that spills to disk still orders each run on one thread.
     - Apple Silicon is unmeasured.
 
