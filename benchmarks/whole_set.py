@@ -1,0 +1,186 @@
+"""One complete set of measurements: what it holds, and the command that measures it on this machine.
+
+  uv run --no-sync python benchmarks/whole_set.py --out build/sweeps/2026-12 \
+    --release ../quixote-0.5.1 --lock build/machine.lock
+
+`--release` is a checkout of the last release with the benchmark scripts of this one. Each
+checkout keeps its own results, in the same place, so no result names a directory outside of it.
+It takes hours. Stop it when you like and start it again with the same command: nothing
+that is complete runs twice. `--missing` only lists what a set still needs.
+
+scripts/publish_benchmarks.py writes no page from a set in which anything is missing.
+docs/benchmarking.md explains the rules.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import platform
+import subprocess
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name  # noqa: E402
+from benchmarks.tpch.harness import host_info  # noqa: E402
+
+# If the rounds of an engine differ by more than this, it needs another one.
+ROUND_MARGIN = 0.05
+MOST_ROUNDS = 5
+
+QUIXOTE = ("quixote-sql-open", "quixote-sql", "quixote-sql-open-keys", "quixote")
+TPCH_ONLY = {"quixote", "quixote-sql-open-keys", "polars"}
+# At every thread count, each engine runs as the page shows it.
+SHOWN = ("quixote-sql-open", "quixote", "duckdb-metadata-cache", "clickhouse-local", "chdb", "datafusion-pushdown", "polars")
+# At the highest one, these show what remembered footers and declared keys change.
+COMPARED = ("quixote-sql", "quixote-sql-open-keys", "duckdb")
+# The other defaults that we changed, one round for the table of settings.
+DEFAULTS = ("datafusion",)
+
+
+@dataclass(frozen=True)
+class Machine:
+    name: str
+    label: str
+    threads: tuple[int, ...]  # The highest first. Only that one has first runs.
+    data: tuple[str, ...]
+    background_cpus: float  # What other programs may use.
+
+
+# By CPU model and the number of CPUs that the system shows.
+MACHINES = {
+    ("AMD EPYC 7763 64-Core Processor", 256): Machine("epyc-7763", "AMD EPYC 7763", (64, 32, 16, 8), ("tpch-100", "clickbench"), 0.5),
+    ("AMD Ryzen AI 9 HX 370 w/ Radeon 890M", 24): Machine(
+        "ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12, 8), ("tpch-100", "clickbench", "tpch-10", "tpch-1"), 0.5),
+    ("arm", 18): Machine("m5max", "Apple M5 Max", (18, 8), ("tpch-100", "clickbench", "tpch-10", "tpch-1"), 2.5),
+}
+
+
+@dataclass(frozen=True)
+class Cell:
+    """One total of the page: the rounds of one engine."""
+    data: str
+    files: str  # v1 or v2
+    condition: str
+    engine: str
+    threads: int
+    release: bool  # The last release of Quixote, and not the commit of main.
+    rounds: int  # At least this many.
+
+    def __str__(self) -> str:
+        return f"{self.data} {self.files} {self.condition}: {self.engine}{' (release)' if self.release else ''} at {self.threads} threads"
+
+
+def cells(machine: Machine) -> list[Cell]:
+    """Everything that a complete set has from one machine."""
+    top, found = machine.threads[0], []
+    for data in machine.data:
+        for files in ("v1", "v2"):
+            for condition in (WARM_SESSION, FIRST_RUN):
+                for engine in (*SHOWN, *COMPARED, *DEFAULTS):
+                    if engine in TPCH_ONLY and data == "clickbench":
+                        continue
+                    if engine in DEFAULTS and (condition, files) != (WARM_SESSION, "v1"):
+                        continue
+                    for threads in machine.threads if condition == WARM_SESSION and engine in SHOWN else (top,):
+                        rounds = 1 if engine in DEFAULTS else 3 if threads == top else 2
+                        # What declared keys change is a question about main only.
+                        releases = (False, True) if engine in QUIXOTE and engine != "quixote-sql-open-keys" else (False,)
+                        found += [Cell(data, files, condition, engine, threads, release, rounds) for release in releases]
+    return found
+
+
+def rounds_needed(cell: Cell, totals: Iterable[float]) -> int:
+    """One more round than planned if those that we have disagree."""
+    totals = list(totals)
+    disagree = len(totals) > 1 and max(totals) / min(totals) - 1 > ROUND_MARGIN
+    return cell.rounds + (1 if disagree else 0)
+
+
+def directory(out: Path, cell: Cell, number: int) -> Path:
+    """Where one round of a cell goes. A suite writes one directory for one condition and one set of files."""
+    return out / cell.condition / f"{cell.data}-{cell.files}" / f"{'release' if cell.release else 'main'}-round-{number}"
+
+
+def measured(checkouts: dict[bool, Path], out: Path, cell: Cell) -> list[float]:
+    """The totals of the rounds that are complete, from the checkout of the release or this one."""
+    found = []
+    for number in range(1, MOST_ROUNDS + 1):
+        path = checkouts[cell.release] / directory(out, cell, number) / "suite.json"
+        runs = json.loads(path.read_text())["runs"] if path.exists() else []
+        name = result_name(cell.engine, cell.threads, cell.condition)
+        if any(run.get("result") == name for run in runs):
+            found.append(json.loads((path.parent / name).read_text())["total_median_ms"])
+    return found
+
+
+def commands(todo: list[Cell], number: int, out: Path, lock: Path, background_cpus: float) -> list[tuple[bool, list[str]]]:
+    """One round of these cells: whether it runs in the checkout of the release, and the command of the suite."""
+    by_threads: dict[tuple, list[Cell]] = {}
+    for cell in todo:
+        by_threads.setdefault((cell.data, cell.files, cell.condition, cell.release, cell.threads), []).append(cell)
+    # One command for all thread counts at which the same engines run.
+    groups: dict[tuple, list[Cell]] = {}
+    for (*sweep, _), group in by_threads.items():
+        groups.setdefault((*sweep, tuple(cell.engine for cell in group)), []).append(group[0])
+    top, found = max((cell.threads for cell in todo), default=0), []
+    for (data, files, condition, release, engines), group in groups.items():
+        suite, scale = ("clickbench", "") if data == "clickbench" else ("tpch", data.removeprefix("tpch-"))
+        source = f"build/tpch-data/sf{scale}" if scale else "build/clickbench-data/partitioned"
+        command = ["uv", "run", "--no-sync", "python", f"benchmarks/{suite}/suite.py", "--condition", condition,
+                   "--data-dir", source + ("-v2" if files == "v2" else ""), "--out-dir", str(directory(out, group[0], number)),
+                   "--engines", ",".join(engines if number % 2 else reversed(engines)),
+                   "--threads", ",".join(str(cell.threads) for cell in group), "--runs", "3",
+                   "--max-background-cpus", str(background_cpus), "--lock", str(lock)]
+        if (number, files, release, group[0].threads) == (1, "v1", False, top):
+            command += ["--check-clients"] * (condition == WARM_SESSION) + ["--count-reads"] * (platform.system() == "Linux")
+        found.append((release, command))
+    # Every other round goes backwards, so that a slow hour does not always meet the same engine.
+    return found if number % 2 else found[::-1]
+
+
+def missing(checkouts: dict[bool, Path], out: Path, wanted: list[Cell]) -> list[str]:
+    """What a set still needs, in words."""
+    found = []
+    for cell in wanted:
+        totals = measured(checkouts, out, cell)
+        if (needed := rounds_needed(cell, totals)) > len(totals):
+            found.append(f"{cell} has {len(totals)} of {needed} rounds")
+    return found
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", type=Path, required=True, help="Directory in the checkout for this set. Another commit needs another one")
+    parser.add_argument("--release", type=Path, required=True, help="Checkout of the last release with these benchmark scripts")
+    parser.add_argument("--lock", type=Path, required=True, help="Lock file that all benchmarks on this machine share")
+    parser.add_argument("--condition", choices=(WARM_SESSION, FIRST_RUN), help="Measure only one of the two conditions now")
+    parser.add_argument("--missing", action="store_true", help="Only list what the set still needs")
+    args = parser.parse_args()
+    out, host, checkouts = args.out, host_info(), {False: REPO_ROOT, True: args.release}
+    if out.is_absolute():
+        parser.error("--out is a path inside of the checkout, such as build/sweeps/2026-12")
+    machine = MACHINES.get((host["cpu_model"], host["visible_cpus"]))
+    if machine is None:
+        parser.error(f"this machine is not in MACHINES: {host['cpu_model']!r}, {host['visible_cpus']} CPUs")
+    wanted = [cell for cell in cells(machine) if args.condition in (None, cell.condition)]
+    for number in () if args.missing else range(1, MOST_ROUNDS + 1):
+        todo = [cell for cell in wanted if number <= cell.rounds or number <= rounds_needed(cell, measured(checkouts, out, cell))]
+        for release, command in commands(todo, number, out, args.lock.resolve(), machine.background_cpus):
+            # A suite sets a result aside if the machine was busy. The second time it runs only what is missing.
+            for _ in range(2):
+                print("== " + " ".join(command[4:]), flush=True)
+                if not subprocess.run(command, cwd=checkouts[release]).returncode:
+                    break
+    if lacking := missing(checkouts, out, wanted):
+        sys.exit("\n".join([*lacking, "The set is not complete."]))
+    print("The set is complete.")
+
+
+if __name__ == "__main__":
+    main()

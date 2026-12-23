@@ -1,12 +1,13 @@
 """Draw benchmark charts from the summary that publish_benchmarks.py checks.
 
-Each function returns one SVG. An engine keeps its color in every chart. The
-tables next to the charts on our pages hold every value.
+Each function returns one SVG. An engine keeps its color in every chart, and an earlier
+release of Quixote has a paler one. The tables next to the charts on our pages hold every value.
 """
 from __future__ import annotations
 
 import html
 import math
+import re
 import textwrap
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
@@ -23,6 +24,15 @@ SHAPES = {"Quixote SQL": "circle", "DuckDB": "square", "Quixote plans": "ring", 
 
 # One row of a chart: engine, files (v1 or v2), and seconds by thread count.
 Row = tuple[str, str, dict[int, float]]
+
+
+PALE = 0.45
+
+
+def _engine(name: str) -> tuple[str, bool]:
+    """`Quixote SQL 0.5.1` is an earlier release of `Quixote SQL`."""
+    engine = re.sub(r" \d[\d.]*$", "", name)
+    return engine, engine != name
 
 
 class _Svg:
@@ -46,16 +56,19 @@ class _Svg:
     def rule(self, x1: float, y1: float, x2: float, y2: float) -> None:
         self.lines.append(f'  <path d="M{x1:.1f} {y1:.1f}L{x2:.1f} {y2:.1f}" stroke="{self.ink["line"]}"/>')
 
-    def bar(self, path: str, engine: str, opacity: float = 1) -> None:
+    def bar(self, path: str, name: str, opacity: float = 1) -> None:
+        engine, earlier = _engine(name)
+        opacity = PALE if earlier else opacity
         self.lines.append(f'  <path d="{path}" fill="{COLORS[engine][self.mode]}"' + (f' opacity="{opacity}"' if opacity < 1 else "") + "/>")
 
-    def marker(self, engine: str, x: float, y: float) -> None:
+    def marker(self, name: str, x: float, y: float) -> None:
+        engine, earlier = _engine(name)
         color, card = COLORS[engine][self.mode], self.ink["card"]
         path = {"circle": "M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z", "ring": "M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z", "square": "M-4 -4H4V4H-4Z",
                 "triangle": "M0 -5L5 4H-5Z", "wedge": "M0 5L5 -4H-5Z", "diamond": "M0 -5L5 0L0 5L-5 0Z",
                 "cross": "M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z"}[SHAPES[engine]]
         fill, stroke = (card, color) if SHAPES[engine] == "ring" else (color, card)
-        self.lines.append(f'  <path transform="translate({x:.1f} {y:.1f})" d="{path}" fill="{fill}" stroke="{stroke}" stroke-width="2" paint-order="stroke"/>')
+        self.lines.append(f'  <path transform="translate({x:.1f} {y:.1f})" d="{path}" fill="{fill}" stroke="{stroke}" stroke-width="2" paint-order="stroke"' + (f' opacity="{PALE}"' if earlier else "") + "/>")
 
     def done(self) -> str:
         return "\n".join([*self.lines, "</svg>"]) + "\n"
@@ -155,7 +168,9 @@ def scaling(title: str, subtitle: str, footer: str, rows: list[Row], mode: str) 
         for engine, _, times in reversed(lines):
             points = [(inner[counts.index(n)], y(times[n])) for n in sorted(times)]
             path = "M" + "L".join(f"{a:.1f} {b:.1f}" for a, b in points)
-            svg.lines.append(f'  <path d="{path}" fill="none" stroke="{COLORS[engine][mode]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
+            name, earlier = _engine(engine)
+            svg.lines.append(f'  <path d="{path}" fill="none" stroke="{COLORS[name][mode]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"'
+                             + (f' stroke-dasharray="6 5" opacity="{PALE}"' if earlier else "") + "/>")
             for a, b in points:
                 svg.marker(engine, a, b)
     return svg.done()

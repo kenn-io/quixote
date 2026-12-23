@@ -132,43 +132,47 @@ Use files from one writer. DuckDB writes one page for each column chunk and
 PyArrow writes many, and on long strings that alone can change a time by more
 than the encodings do.
 
+## Measuring a whole set
+
+`whole_set.py` lists everything that the benchmark page needs from a machine, and measures
+it. It needs a second checkout: the last release of Quixote with the benchmark scripts of
+this one.
+
+```sh
+uv run --no-sync python benchmarks/whole_set.py --out build/sweeps/2026-12 \
+  --release ../quixote-release --lock build/machine.lock
+```
+
+This takes 11 to 29 hours, depending on the machine. Stop it when you like and start it again
+with the same command. `--missing` lists what the set still needs, and `--condition` measures
+one of the two conditions. A machine has to be in `MACHINES`, with its thread counts, its data
+and the load of other programs that it may have.
+
 ## Publishing results
 
 `scripts/publish_benchmarks.py` writes every time, ratio, version and setting on
 our pages. Commit the output directories of the suites to the `benchmark-data`
-branch, list them in its `published.toml`, and check the branch out at
+branch, name them in its `published.toml`, and check the branch out at
 `build/benchmark-data`:
 
 ```toml
 review = "reviews/engine-settings.md"
-both_files = ["duckdb-metadata-cache", "quixote-sql-open"]  # Need results on V1 and V2 files.
-
-[show]
-tpch = ["duckdb-metadata-cache", "quixote-sql-open", "quixote", "datafusion-metadata-cache"]
-clickbench = ["duckdb-metadata-cache", "quixote-sql-open", "datafusion-pushdown"]
-
-# A machine can have a list of its own.
-"tpch-100/ryzen-ai-9-hx-370" = ["duckdb-metadata-cache", "quixote-sql-open"]
-
-[[sweep]]
-rounds = ["tpch/epyc-7763/round-1", "tpch/epyc-7763/round-2"]
-
-[[gap]]
-table = "tpch-100/epyc-7763"
-engine = "datafusion-metadata-cache"
-threads = [2]
-reason = "We have not measured this yet."
+release = "0.5.1"
+main = "<commit>"  # Quixote's results come from the release or from this commit.
+rounds = ["sets/2026-12/epyc-7763", "sets/2026-12/ryzen-ai-9-hx-370"]  # With everything below.
+older = "older-results.json"  # Optional.
 
 [[chart]]
 name = "tpch-sf100-totals"
 kind = "totals"
 title = "TPC-H SF 100, total of 22 queries"
-at = [["tpch-100/epyc-7763", 64]]
+at = [["tpch-100/epyc-7763/warm-session", 64]]
 ```
 
 A chart is one of the functions in `scripts/draw_benchmarks.py`: `totals` (bars at
 one thread count, for one or more machines), `scaling` (lines by thread count) or
-`queries` (columns for every query, for the `engines` that it names).
+`queries` (columns for every query, for the `engines` that it names). Its title
+starts with the condition.
 
 ```sh
 uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
@@ -176,22 +180,28 @@ uv run --no-sync python scripts/publish_benchmarks.py write
 ```
 
 `collect` writes `docs/user/assets/benchmarks.json` and stops if a reader could
-not trust the result. It needs, for every engine that a page shows:
+not trust the result. It needs:
 
-- two rounds at the highest thread count, and no two rounds more than 5% apart
-- a sweep of the same benchmark and scale in which our script was about as fast as
-  the engine's own client (`--check-clients`; DuckDB and DataFusion)
+- every engine, thread count, set of files, condition and round that `whole_set.py` lists,
+  from every machine, and one more round where two are more than 5% apart
+- for each data set, a warm session in which our script was about as fast as the engine's own
+  client (`--check-clients`; DuckDB and DataFusion), or an entry in `EXPLAINED`
 - a run with the engine's defaults, so that nobody has to guess what our settings do
-- the same files, cores and settings for everything in one table, and V2 files that
-  were made from the V1 files beside them
+- Quixote with its own limits for memory and I/O threads
+- the same files and cores for everything in one table, and V2 files that were made from
+  the V1 files beside them
 - a clean checkout, and other processes on at most half a CPU of the measured socket
 - a review of the settings, kept on the branch and linked from the page
 
-An engine or a set of files without a result needs a `[[gap]]` with the reason.
+`older` names a JSON file for results that say no condition themselves. Each entry in its
+`results` has the `file`, its `sha256`, the `condition`, and in `load` what we know about
+other programs during the run. An entry with `set_aside` gives the reason why a result does
+not count. A result that is not on the list is refused.
 
 `write` fills in the markers and draws the charts, in light and dark. The
 documentation build runs `publish_benchmarks.py check`, which fails if a page or a
 chart differs from the summary.
+
 ## TPC-H and ClickBench files with Parquet V2 encodings
 
 `prepare_parquet.py` rewrites a prepared dataset into a new directory with

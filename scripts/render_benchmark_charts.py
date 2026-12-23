@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from benchmarks.conditions import TITLES, condition_of, shared_condition  # noqa: E402
+from benchmarks.conditions import TITLES, condition_of, read_report, shared_condition  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, describe  # noqa: E402
 
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
@@ -130,14 +130,20 @@ def _refuse_noise(path: Path, record: dict, others: float, share: float) -> None
         raise ValueError(f"{path}: other processes used {share:.1%} of the benchmark's cores during this run")
 
 
-def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
+def _result_files(directory: Path, suite: dict, older: dict[str, dict]) -> dict[str, dict]:
+    """The reports in a directory by file name, without those that the list of older results sets aside."""
+    named = "condition" in json.loads((directory / "suite.json").read_text())
+    pattern = f"*-*t-{suite['condition']}.json" if named else "*-*t.json"
+    return {path.name: read_report(path, older) for path in sorted(directory.glob(pattern))}
+
+
+def _verified_total(path: Path, report: dict, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Check one engine report against its suite record and return (report, record, total seconds).
 
     A chart may only show what the suite measured: the report must be the file the
     suite recorded, with all 22 answers verified and a total that its own per-query
     medians add up to.
     """
-    report = json.loads(path.read_text())
     shared_condition([("suite.json", suite), (path, report)])
     records = [r for r in suite.get("runs", []) if r.get("result") == path.name]
     if len(records) != 1 or (records[0]["engine"], records[0]["threads"]) != (report.get("engine"), report.get("threads")):
@@ -175,11 +181,11 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
 
 def _load_single_scaling(directory: Path, publication: bool = True,
                          exclude_engines: set[str] | None = None,
-                         *, allow_all_excluded: bool = False) -> dict:
-    """Validate and load one suite.py output directory."""
+                         *, allow_all_excluded: bool = False, older: dict[str, dict] | None = None) -> dict:
+    """Validate and load one suite.py output directory. `older` lists results that name no condition themselves."""
     excluded = exclude_engines or set()
-    suite = json.loads((directory / "suite.json").read_text())
-    condition = condition_of(suite, directory)
+    suite = read_report(directory / "suite.json", older or {})
+    condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -190,14 +196,14 @@ def _load_single_scaling(directory: Path, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob(f"*-*t-{condition}.json")):
-        engine_hint = path.name.removesuffix(f"-{condition}.json").rsplit("-", 1)[0]
-        if engine_hint in excluded:
+    set_aside = set()
+    for name, report in _result_files(directory, suite, older or {}).items():
+        path, engine, threads = directory / name, report.get("engine"), report.get("threads")
+        if report["set_aside"]:
+            set_aside.add(name)
+        if engine in excluded or report["set_aside"]:
             continue
-        report, record, seconds = _verified_total(path, suite, publication)
-        engine, threads = report["engine"], report["threads"]
-        if engine in excluded:
-            continue
+        report, record, seconds = _verified_total(path, report, suite, publication)
         if versions.setdefault(engine, report["version"]) != report["version"]:
             raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
         if placements.setdefault(threads, record.get("cpus") or []) != (record.get("cpus") or []):
@@ -206,7 +212,7 @@ def _load_single_scaling(directory: Path, publication: bool = True,
         reports.setdefault(engine, {})[threads] = report
         records.append(record)
     # A missing report would leave a gap that the line draws straight across.
-    present = {r["result"] for r in records}
+    present = {r["result"] for r in records} | set_aside
     missing = sorted(
         r["result"]
         for r in suite.get("runs", [])
@@ -877,9 +883,8 @@ def clickbench_other_cpu_share(record: dict) -> float:
     return float(record["other_busy_cpus"]) / float(record["threads"])
 
 
-def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
+def _verified_clickbench_total(path: Path, report: dict, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Validate one ClickBench engine report against its suite.json record."""
-    report = json.loads(path.read_text())
     shared_condition([("suite.json", suite), (path, report)])
     records = [
         r for r in suite.get("runs", [])
@@ -919,13 +924,13 @@ def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tu
 
 def _load_single_clickbench(directory: Path, *, publication: bool = True,
                             exclude_engines: set[str] | None = None,
-                            allow_all_excluded: bool = False) -> dict:
-    """Validate and load one ClickBench suite.py output directory."""
+                            allow_all_excluded: bool = False, older: dict[str, dict] | None = None) -> dict:
+    """Validate and load one ClickBench suite.py output directory, as _load_single_scaling does."""
     excluded = exclude_engines or set()
-    suite = json.loads((directory / "suite.json").read_text())
+    suite = read_report(directory / "suite.json", older or {})
     if suite.get("benchmark") != "clickbench":
         raise ValueError(f"{directory}: not a ClickBench suite directory")
-    condition = condition_of(suite, directory)
+    condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -936,14 +941,14 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob(f"*-*t-{condition}.json")):
-        engine_hint = path.name.removesuffix(f"-{condition}.json").rsplit("-", 1)[0]
-        if engine_hint in excluded:
+    set_aside = set()
+    for name, report in _result_files(directory, suite, older or {}).items():
+        path, engine, threads = directory / name, report.get("engine"), report.get("threads")
+        if report["set_aside"]:
+            set_aside.add(name)
+        if engine in excluded or report["set_aside"]:
             continue
-        report, record, seconds = _verified_clickbench_total(path, suite, publication)
-        engine, threads = report["engine"], report["threads"]
-        if engine in excluded:
-            continue
+        report, record, seconds = _verified_clickbench_total(path, report, suite, publication)
         if versions.setdefault(engine, report["version"]) != report["version"]:
             raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
         cpus = list(record.get("pinned_cpus") or [])
@@ -952,7 +957,7 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
         totals.setdefault(engine, {})[threads] = seconds
         reports.setdefault(engine, {})[threads] = report
         records.append(record)
-    present = {r["result"] for r in records}
+    present = {r["result"] for r in records} | set_aside
     missing = sorted(
         r["result"]
         for r in suite.get("runs", [])

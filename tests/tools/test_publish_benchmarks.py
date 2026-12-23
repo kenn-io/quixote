@@ -1,10 +1,12 @@
-"""Published benchmark numbers come from checked suite output, and pages cannot drift from them."""
+"""Published benchmark numbers come from one checked, complete set, and pages cannot drift from them."""
 from __future__ import annotations
 
 import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
@@ -14,21 +16,24 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import draw_benchmarks as draw
 import publish_benchmarks as publish
-from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks import whole_set
+from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS
 
-CACHED, OPENED = "duckdb-metadata-cache", "quixote-sql-open"
-PLACE = "tpch-100/epyc-7763/warm-session"
-WARM = "**Warm session**, {}, AMD EPYC 7763. Each query has run once before we time it.\n\n"
+CACHED, OPENED, RELEASE = "duckdb-metadata-cache", "quixote-sql-open", "quixote-sql-open@0.5.1"
+WARM, FIRST = "tpch-100/epyc-7763/warm-session", "tpch-100/epyc-7763/first-run"
+MAIN, BASELINE = "a" * 40, "b" * 40  # The commits of the two checkouts.
 HOST = {"platform": "Linux-7", "machine": "x86_64", "cpu_model": "AMD EPYC 7763 64-Core Processor", "visible_cpus": 256}
-RUNS = {("duckdb", 64): 200.0, (CACHED, 64): 150.0, (OPENED, 64): 100.0}
+SMALL = whole_set.Machine("epyc-7763", "AMD EPYC 7763", (64, 8), ("tpch-100", "clickbench"), 0.5)
+# Milliseconds of every query in a warm session at 64 threads.
+TIMES = {"duckdb": 200.0, CACHED: 150.0, OPENED: 100.0, "quixote": 90.0}
 
 
 def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]], *, clickbench: bool = False, clients: dict | None = None,
-                options: dict | None = None, condition: str | None = WARM_SESSION,
-                first_core: int = 0, other_cpus: float = 0.01, temporary: str = "ext4", commit: str = "f" * 40, **changes) -> None:
+                options: dict | None = None, condition: str | None = WARM_SESSION, first_core: int = 0, other_cpus: float = 0.01,
+                temporary: str = "ext4", commit: str = MAIN, **changes) -> None:
     """One suite in which every query of a run takes the given time, or the given samples."""
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, exist_ok=True)
     records, named = [], {"condition": condition} if condition else {}
     for (engine, threads), ms in runs.items():
         samples = ms if isinstance(ms, list) else [ms] * 3
@@ -40,16 +45,21 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
         raw = json.dumps({**named, "engine": engine, "version": "1.0", "threads": threads, "runs": 3, "queries": queries,
                           "total_median_ms": len(queries) * middle,
                           "settings": {"options": CONFIGURATIONS[engine].options if engine in CONFIGURATIONS and options is None else options}}).encode()
-        name = f"{engine}-{threads}t-{condition}.json" if condition else f"{engine}-{threads}t.json"
+        name = result_name(engine, threads, condition) if condition else f"{engine}-{threads}t.json"
         (directory / name).write_bytes(raw)
         cpus = list(range(first_core, first_core + threads))
         records.append({"engine": engine, "threads": threads, "status": "ok", "result": name, "sha256": hashlib.sha256(raw).hexdigest(),
                         "host_env" if clickbench else "environment": {"temporary_file_system": temporary},
                         **({"pinned_cpus": cpus, "other_busy_cpus": other_cpus} if clickbench else
                            {"cpus": cpus, "other_cpu_s": other_cpus * 10, "wall_s": 10.0})})
-    checks = {engine: {"ok": True, "version": "1.0"} for engine, _ in runs if engine.startswith("duckdb")}
+    checks = {engine: {"ok": True, "version": "1.0", "threads": 64, "script_ms": 3300.0, "client_ms": 3000.0,
+                       **({"explained": "Its client has another allocator."} if engine.startswith("datafusion") else {})}
+              for engine, _ in runs if engine.startswith(("duckdb", "datafusion")) and condition == WARM_SESSION}
+    reads = {engine: {"most_footers": {"count": 2 if engine == "duckdb" else 1, "query": "Q21", "file": "x"}}
+             for engine, _ in runs if engine.startswith(("duckdb", "quixote"))}
     suite = {**named, "source": {"commit": commit, "dirty": False}, "host": HOST, "dataset_sha256": "a" * 64, "manifest_sha256": "1" * 64,
-             "timed_runs": 3, "pin": "physical", "numa_node": 0, "runs": records, "client_checks": checks if clients is None else clients,
+             "timed_runs": 3, "pin": "physical", "numa_node": 0, "io_threads": "default", "memory_limit": "default", "runs": records,
+             "client_checks": checks if clients is None else clients, "file_reads": reads,
              **({"benchmark": "clickbench"} if clickbench else {"data_scale": "100"}), **changes}
     (directory / "suite.json").write_text(json.dumps(suite))
 
@@ -57,130 +67,127 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
 V2 = {"dataset_sha256": "b" * 64, "rewrite": {"parquet_version": "V2", "writer": "duckdb", "source_manifest_sha256": "1" * 64}}
 
 
-@pytest.fixture
-def data(tmp_path: Path) -> Path:
-    """A benchmark-data checkout that may be published."""
-    for r, x in ((1, 1.0), (2, 1.02)):
-        write_suite(tmp_path / f"v1-{r}", {k: ms * x for k, ms in RUNS.items()})
-        write_suite(tmp_path / f"v2-{r}", {(CACHED, 64): 90.0, (OPENED, 64): 100.0}, **V2)
-    (tmp_path / "review.md").write_text("What would each engine's authors suggest?")
-    describe(tmp_path)
-    return tmp_path
+def write_set(data: Path, name: str = "set") -> None:
+    """A complete set from one small machine. DuckDB gets faster with the v2 files, and nothing else does."""
+    for number in (1, 2, 3):
+        suites: dict[Path, tuple[whole_set.Cell, dict]] = {}
+        for cell in whole_set.cells(SMALL):
+            if number <= cell.rounds:
+                ms = TIMES.get(cell.engine, 120.0) * (1, 1.02, 1.01)[number - 1] * (1 if cell.threads == 64 else 6)
+                ms *= (2 if cell.condition == FIRST_RUN else 1) * (0.6 if cell.files == "v2" and cell.engine.startswith("duckdb") else 1)
+                suites.setdefault(whole_set.directory(data / name, cell, number), (cell, {}))[1][cell.engine, cell.threads] = ms * (1.1 if cell.release else 1)
+        for directory, (cell, runs) in suites.items():
+            write_suite(directory, runs, clickbench=cell.data == "clickbench", condition=cell.condition,
+                        commit=BASELINE if cell.release else MAIN, **(V2 if cell.files == "v2" else {}))
 
 
-def describe(data: Path, *sweeps: list[str], extra: str = "", show: tuple[str, ...] = (CACHED, OPENED)) -> None:
-    (data / "published.toml").write_text(
-        f'review = "review.md"\nboth_files = {json.dumps([CACHED, OPENED])}\n[show]\ntpch = {json.dumps(show)}\nclickbench = {json.dumps(show)}\n' + extra
-        + "".join(f"[[sweep]]\nrounds = {json.dumps(rounds)}\n" for rounds in sweeps or (["v1-1", "v1-2"], ["v2-1", "v2-2"])))
-
-
-def test_totals_are_medians_over_the_runs_of_all_rounds(data: Path):
-    write_suite(data / "a", {**RUNS, (CACHED, 64): [100.0, 100.0, 190.0]})
-    write_suite(data / "b", {**RUNS, (CACHED, 64): [104.0, 104.0, 104.0]})
-    describe(data, ["a", "b"])
-    table = publish.collect(data)["tables"]["tpch-100/epyc-7763/warm-session/v1"]
-    # Of 100, 100, 104, 104, 104 and 190 ms for each of 22 queries.
-    assert table["engines"][CACHED]["threads"]["64"]["queries_ms"]["Q01"] == 104.0
-    assert (table["engines"][CACHED]["threads"]["64"]["rounds_s"], table["engines"][CACHED]["threads"]["64"]["total_s"]) == ([2.2, 2.288], 2.288)
-
-
-def test_a_table_has_a_row_for_each_engine_and_file_set(data: Path):
-    write_suite(data / "low", {(CACHED, 8): 900.0, (OPENED, 8): 800.0})
-    gaps = "".join(f'[[gap]]\ntable = "{table}"\nengine = "{engine}"\nthreads = {threads}\nreason = "{reason}"\n' for table, engine, threads, reason in (
-        (PLACE, "chdb", [64, 8], "It needs a longer slot."), ("tpch-100/epyc-7763/warm-session/v2", CACHED, [8], "Not yet."),
-        ("tpch-100/epyc-7763/warm-session/v2", OPENED, [8], "Not yet."), ("tpch-10", "chdb", [64], "Another scale.")))
-    describe(data, ["v1-1", "v1-2", "low"], ["v2-1", "v2-2"], extra=gaps, show=(CACHED, OPENED, "chdb"))
-    assert publish.render("threads tpch-100/epyc-7763/warm-session", publish.collect(data)) == WARM.format("TPC-H SF 100") + """\
-| Engine | Files | 64 threads | 8 threads |
-| --- | --- | ---: | ---: |
-| DuckDB 1.0 | v1 | 3.33 s | 19.80 s* |
-| DuckDB 1.0 | v2 | 1.98 s | not measured |
-| Quixote SQL 1.0 | v1 | 2.22 s | 17.60 s* |
-| Quixote SQL 1.0 | v2 | 2.20 s | not measured |
-| chDB | v1 | not measured | not measured |
-
-\\* One round. All other times are medians over at least two.
-
-DuckDB, 8 threads: Not yet.
-
-Quixote SQL, 8 threads: Not yet.
-
-chDB, 64, 8 threads: It needs a longer slot."""
-
-
-@pytest.mark.parametrize("call", ["threads tpch-100/epyc-7763/warm-session", "queries tpch-100/epyc-7763/warm-session 64"])
-def test_a_missing_file_set_needs_a_reason(data: Path, call: str):
-    write_suite(data / "ours-1", {(OPENED, 64): 100.0}, **V2)
-    write_suite(data / "ours-2", {(OPENED, 64): 100.0}, **V2)
-    describe(data, ["v1-1", "v1-2"], ["ours-1", "ours-2"], extra='[[gap]]\ntable = "tpch-10"\nengine = "duckdb-metadata-cache"\nthreads = [64]\nreason = "x"\n')
-    with pytest.raises(ValueError, match="duckdb-metadata-cache"):
-        publish.render(call, publish.collect(data))
-
-
-def test_other_markers(data: Path):
-    write_suite(data / "cb-1", {**RUNS, (OPENED, 64): 999.6}, clickbench=True)
-    write_suite(data / "cb-2", {**RUNS, (OPENED, 64): 999.6}, clickbench=True)
-    describe(data, ["v1-1", "v1-2"], ["v2-1", "v2-2"], ["cb-1", "cb-2"])
-    summary, table = publish.collect(data), "tpch-100/epyc-7763/warm-session/v1"
-    assert publish.render(f"time clickbench/epyc-7763/warm-session/v1 64 {CACHED}", summary) == "6.45 s"
-    assert publish.render(f"peak {table} 64 {OPENED}", summary) == "300 MiB"
-    settings = publish.render(f"settings {table} 64", summary).splitlines()
-    assert settings[4] == "| DuckDB 1.0 | default settings | nothing | 4.44 s |"
-    assert settings[5].startswith("| DuckDB 1.0 | [parquet_metadata_cache = true](https://duckdb.org/") and settings[5].endswith("| footers | 3.33 s |")
-    assert settings[6] == "| Quixote SQL 1.0 | opened scans | footers | 2.22 s |"
-    sources = publish.render("sources", summary)
-    assert f"- `{table}`: [v1-1]({publish.BRANCH}/v1-1), [v1-2]({publish.BRANCH}/v1-2)\n" in sources and sources.endswith("/review.md)")
-    summary["both_files"] = []
-    assert "| Q00 | 150 ms | 1.00 s |" in publish.render("queries clickbench/epyc-7763/warm-session 64", summary)
-    for wrong in ("threads tpch-100/other", "guess", "_rows tpch-100/epyc-7763/warm-session", f"peak {table} 64 {CACHED}", f"time {table} 8 {CACHED}"):
-        with pytest.raises(ValueError):
-            publish.render(wrong, summary)
-
-
-@pytest.fixture
-def both(data: Path) -> Path:
-    """The same engines in both conditions."""
-    for r in (1, 2):
-        write_suite(data / f"first-{r}", {k: ms * 2 for k, ms in RUNS.items()}, condition=FIRST_RUN)
-    describe(data, ["v1-1", "v1-2"], ["v2-1", "v2-2"], ["first-1", "first-2"],
-             extra=CHARTS + """
-[[chart]]
-name = "first"
-kind = "totals"
-title = "TPC-H"
-at = [["tpch-100/epyc-7763/first-run", 64]]
-""")
+@pytest.fixture(scope="module")
+def whole(tmp_path_factory) -> Path:
+    data = tmp_path_factory.mktemp("data")
+    write_set(data)
+    (data / "review.md").write_text("What would each engine's authors suggest?")
     return data
 
 
-def test_every_table_and_chart_names_its_condition_and_shows_no_other(both: Path):
-    summary = publish.collect(both)
-    summary["both_files"] = []
-    first = publish.render("threads tpch-100/epyc-7763/first-run", summary)
+@pytest.fixture
+def data(whole: Path, tmp_path: Path, monkeypatch) -> Path:
+    """A benchmark-data checkout that may be published."""
+    monkeypatch.setattr(publish, "MACHINES", {("AMD EPYC 7763 64-Core Processor", 256): SMALL})
+    monkeypatch.setattr(publish, "same_engine", lambda commit, other: commit == {"v0.5.1": BASELINE}.get(other, other))
+    copy = tmp_path / "data"
+    shutil.copytree(whole, copy)
+    describe(copy)
+    return copy
+
+
+def describe(data: Path, *more: str, extra: str = "") -> None:
+    (data / "published.toml").write_text(f'review = "review.md"\nmain = "{MAIN}"\nrelease = "0.5.1"\nrounds = {json.dumps(["set", *more])}\n' + extra)
+
+
+def round_of(data: Path, condition: str = WARM_SESSION, name: str = "tpch-100-v1", number: int = 1, who: str = "main") -> Path:
+    return data / "set" / condition / name / f"{who}-round-{number}"
+
+
+def change(directory: Path, edit) -> None:
+    suite = json.loads((directory / "suite.json").read_text())
+    edit(suite)
+    (directory / "suite.json").write_text(json.dumps(suite))
+
+
+def test_totals_are_medians_over_the_runs_of_all_rounds(data: Path):
+    write_suite(data / "more", {(CACHED, 64): [100.0, 160.0, 190.0]})
+    describe(data, "more")
+    cell = publish.collect(data)["tables"][f"{WARM}/v1"]["engines"][CACHED]["threads"]["64"]
+    # Of 3 x 150, 3 x 153, 3 x 151.5, 100, 160 and 190 ms for each of 22 queries.
+    assert (cell["queries_ms"]["Q01"], cell["rounds_s"], cell["total_s"]) == (151.5, [3.3, 3.366, 3.333, 3.52], 3.333)
+
+
+def test_a_table_has_a_row_for_each_engine_and_for_the_files_that_change_it(data: Path):
+    table = publish.render(f"threads {WARM}", publish.collect(data))
+    assert table == """\
+**Warm session**, TPC-H SF 100, AMD EPYC 7763. Each query has run once before we time it. ClickHouse local starts a process for each query here too, and runs the query once untimed in it.
+
+| Engine | Files | 64 threads | 8 threads |
+| --- | --- | ---: | ---: |
+| Quixote SQL main (aaaaaaaa) | v1 | 2.22 s | 13.33 s |
+| Quixote SQL 0.5.1 | v1 | 2.44 s | 14.66 s |
+| Quixote plans main (aaaaaaaa) | v1 | 2.00 s | 12.00 s |
+| Quixote plans 0.5.1 | v1 | 2.20 s | 13.20 s |
+| DuckDB 1.0 | v1 | 3.33 s | 20.00 s |
+| DuckDB 1.0 | v2 | 2.00 s | 12.00 s |
+| ClickHouse local 1.0 | v1 | 2.67 s | 16.00 s |
+| chDB 1.0 | v1 | 2.67 s | 16.00 s |
+| DataFusion 1.0 | v1 | 2.67 s | 16.00 s |
+| Polars plans 1.0 | v1 | 2.67 s | 16.00 s |
+
+No row for `v2`, because it changes the total by no more than the rounds differ: Quixote SQL, Quixote SQL 0.5.1, Quixote plans, Quixote plans 0.5.1, ClickHouse local, chDB, DataFusion, Polars plans."""
+
+
+def test_every_table_and_chart_names_its_condition_and_shows_no_other(data: Path):
+    describe(data, extra=CHARTS + CHARTS.replace("warm-session", "first-run").replace('name = "', 'name = "first-'))
+    summary = publish.collect(data)
+    first, warm = (publish.render(f"threads {place}", summary) for place in (FIRST, WARM))
     assert first.startswith("**First run**, TPC-H SF 100, AMD EPYC 7763. Each query runs in a new process. The time includes registering its tables.\n")
-    assert "| DuckDB 1.0 | v1 | 6.60 s |" in first and "3.33 s" not in first
-    warm = publish.render(f"threads {PLACE}", summary)
-    assert warm.startswith("**Warm session**") and "| DuckDB 1.0 | v1 | 3.33 s |" in warm and "6.60 s" not in warm
-    assert "| DuckDB 1.0 | v1 | 6.60 s | 0.66 s |" in publish.render("registering tpch-100/epyc-7763/first-run 64", summary)
+    assert "| DuckDB 1.0 | v1 | 6.67 s |" in first and "3.33 s" not in first
+    assert warm.startswith("**Warm session**") and "| DuckDB 1.0 | v1 | 3.33 s |" in warm and "6.67 s" not in warm
+    assert "| DuckDB 1.0 | v1 | 6.67 s | 0.67 s |" in publish.render(f"registering {FIRST} 64", summary)
     drawn = publish.charts_of(summary)
-    assert "First run: TPC-H" in _texts(drawn["first-light.svg"]) and "Warm session: TPC-H & more" in _texts(drawn["scaling-dark.svg"])
+    assert "First run: TPC-H & more" in _texts(drawn["first-totals-light.svg"])
+    assert "Warm session: TPC-H & more" in _texts(drawn["scaling-dark.svg"])
 
 
-def test_a_table_or_chart_without_one_condition_is_refused(both: Path):
-    summary = publish.collect(both)
-    for call in ("threads tpch-100/epyc-7763", "queries tpch-100/epyc-7763 64", f"registering {PLACE} 64"):
+def test_a_table_or_chart_without_one_condition_is_refused(data: Path):
+    describe(data, extra=CHARTS)
+    summary = publish.collect(data)
+    for call in ("threads tpch-100/epyc-7763", "queries tpch-100/epyc-7763 64", f"registering {WARM} 64"):
         with pytest.raises(ValueError):
             publish.render(call, summary)
-    summary["charts"][-1]["at"].append([PLACE, 64])
+    summary["charts"][0]["at"].append([FIRST, 64])
     with pytest.raises(ValueError, match="cannot show both conditions"):
         publish.charts_of(summary)
-    write_suite(both / "unnamed", RUNS, condition=None)
-    describe(both, ["v1-1", "unnamed"])
-    with pytest.raises(ValueError, match="does not say whether it is a first run or a warm session"):
-        publish.collect(both)
-    describe(both, ["v1-1", "first-1"])
-    with pytest.raises(ValueError, match="in the same condition"):
-        publish.collect(both)
+
+
+def test_other_markers(data: Path):
+    summary, table = publish.collect(data), f"{WARM}/v1"
+    assert publish.render(f"time clickbench/epyc-7763/warm-session/v1 64 {CACHED}", summary) == "6.51 s"
+    assert publish.render(f"peak {table} 64 {OPENED}", summary) == "300 MiB"
+    assert publish.render(f"spread {WARM}", summary) == "2%"
+    settings = publish.render(f"settings {table} 64", summary)
+    assert "| DuckDB 1.0 | default settings | nothing | 4.44 s |" in settings
+    assert re.search(r"\| DuckDB 1.0 \| \[parquet_metadata_cache = true\]\(https://duckdb.org/\S+\) \| footers \| 3.33 s \|", settings)
+    assert "| Quixote SQL 0.5.1 | opened scans | footers | 2.44 s |" in settings
+    assert "| DataFusion 1.0 | default settings | up to 50 MB of footers, and statistics | 2.64 s* |" in settings and "\\* One round." in settings
+    clients = publish.render("clients", summary)
+    assert "| DuckDB 1.0 (parquet_metadata_cache = true) | TPC-H SF 100 | AMD EPYC 7763 | 3.30 s | 3.00 s | +10.0% |" in clients
+    assert clients.endswith("DataFusion, TPC-H: Its client has another allocator.")
+    reads = publish.render("reads tpch-100", summary)
+    assert "| DuckDB, default settings | 2 (Q21) | 2 (Q21) |" in reads and "| DuckDB, parquet_metadata_cache = true | 1 | 1 |" in reads
+    assert publish.render("sources", summary) == f"- [`set`]({publish.BRANCH}/set)\n- [Review of the settings]({publish.BRANCH.replace('tree', 'blob')}/review.md)"
+    queries = publish.render("queries clickbench/epyc-7763/warm-session 64", summary)
+    assert "| Q00 | 101 ms | 111 ms | 152 ms | 91 ms |" in queries
+    for wrong in (f"threads {WARM.replace('100', '10')}", "guess", f"_rows {WARM}", f"peak {table} 64 {CACHED}", f"time {table} 4 {CACHED}"):
+        with pytest.raises(ValueError):
+            publish.render(wrong, summary)
 
 
 @pytest.mark.parametrize("ours, theirs, expected", [
@@ -196,44 +203,85 @@ def test_small_differences_are_equal_in_both_directions(ours, theirs, expected):
     assert (publish.render("ratio t 64 a b", summary), publish.render("ratio t 64 b a", summary)) == expected
 
 
-@pytest.mark.parametrize("sweeps, suite, message", [
-    ((["v1-1"],), {}, "only one round"),
-    ((["v1-1", "./v1-1"],), {}, "same round twice"),
-    ((["v1-1", "v1-2"], ["v1-1/"]), {}, "same round twice"),
-    ((["v1-1", "v1-2", "new"],), {"runs": {**RUNS, (CACHED, 64): 170.0}}, "rounds differ by"),
-    ((["v1-1", "new"],), {"dataset_sha256": "c" * 64}, "did not read the same files"),
-    ((["v1-1", "new"],), {"query_memory_limit": "1 GiB"}, "other settings"),
-    ((["v1-1", "new"],), {"commit": "e" * 40}, "commits"),
-    ((["v1-1", "new"],), {"pin": "none"}, "not bound to cores"),
-    ((["v1-1", "new"],), {"options": {"older": "setting"}}, "other settings than benchmarks/engines.py"),
-    ((["v1-1", "new"],), {"other_cpus": 6.0}, "other processes used"),
-    ((["v1-1", "new"],), {"temporary": "tmpfs"}, "temporary files went into memory"),
-    ((["v1-1", "v1-2"], ["new", "v2-2"]), {**V2, "runs": {(CACHED, 64): 90.0}, "first_core": 64}, "other cores at 64 threads"),
-    ((["v1-1", "v1-2"], ["new"]), {**V2, "rewrite": {**V2["rewrite"], "source_manifest_sha256": "2" * 64}}, "not made from the v1 files"),
-    ((["v1-1", "new"],), {"clients": {CACHED: {"ok": False, "version": "1.0"}}}, "slower than its own client"),
+def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
+    shutil.rmtree(round_of(data, FIRST_RUN, "clickbench-v2", 3))
+    shutil.rmtree(round_of(data, who="release", number=2))
+    write_suite(data / "slow", {("polars", 8): 800.0})
+    change(round_of(data, name="clickbench-v1"), lambda suite: suite["client_checks"].pop(CACHED))
+    describe(data, "slow")
+    with pytest.raises(ValueError, match="The set is not complete") as error:
+        publish.collect(data)
+    lacking = str(error.value).splitlines()[1:]
+    assert sorted(lacking) == sorted([
+        *(f"epyc-7763: clickbench v2 first-run: {engine} at 64 threads has 2 of 3 rounds"
+          for engine in (OPENED, CACHED, "clickhouse-local", "chdb", "datafusion-pushdown", "quixote-sql", "duckdb")),
+        *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 64 threads has 2 of 3 rounds" for engine in (OPENED, "quixote", "quixote-sql")),
+        *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 8 threads has 1 of 2 rounds" for engine in (OPENED, "quixote")),
+        # DuckDB has another round of its client on ClickBench. Polars has three rounds at 8 threads, as rounds that disagree need.
+    ])
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda r: r["queries"].pop(), "exactly the 22 TPC-H queries"),
+    (lambda r: r["queries"][3].update(status="fail"), "not all 22 queries passed"),
 ])
-def test_a_sweep_that_cannot_be_trusted_is_refused(data: Path, sweeps, suite: dict, message: str):
-    write_suite(data / "new", **{"runs": RUNS, **suite})
-    describe(data, *sweeps, show=(CACHED,) if message in ("only one round", "rounds differ by") else ())
+def test_a_missing_query_or_a_wrong_answer_is_refused(data: Path, edit, message: str):
+    directory = round_of(data)
+    path = directory / result_name("chdb", 64, WARM_SESSION)
+    report = json.loads(path.read_text())
+    edit(report)
+    path.write_text(json.dumps(report))
+    change(directory, lambda suite: next(r for r in suite["runs"] if r["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
     with pytest.raises(ValueError, match=message):
         publish.collect(data)
 
 
-@pytest.mark.parametrize("clients", [{}, {CACHED: {"ok": True, "version": "0.9"}}])
-def test_a_client_check_counts_only_for_its_benchmark_and_version(data: Path, clients: dict):
-    write_suite(data / "a", {(CACHED, 64): 150.0}, clients=clients, data_scale="10")
-    write_suite(data / "b", {(CACHED, 64): 150.0}, clients={}, data_scale="10")
-    describe(data, ["v1-1", "v1-2"], ["a", "b"])
-    with pytest.raises(ValueError, match="no sweep of tpch-10/warm-session compared duckdb-metadata-cache 1.0"):
+@pytest.mark.parametrize("suite, message", [
+    ({"condition": None}, "does not say whether it is a first run or a warm session"),
+    ({"dataset_sha256": "c" * 64}, "did not read the same files"),
+    ({"timed_runs": 3, "runs": {(OPENED, 64): 100.0}, "memory_limit": "16 GiB"}, "with limits of ours"),
+    ({"runs": {(OPENED, 64): 100.0}, "commit": "e" * 40}, "neither the release 0.5.1 nor main"),
+    ({"pin": "none"}, "not bound to cores"),
+    ({"options": {"older": "setting"}}, "other settings than benchmarks/engines.py"),
+    ({"other_cpus": 6.0}, "other processes used"),
+    ({"temporary": "tmpfs"}, "temporary files went into memory"),
+    ({"first_core": 64}, "other cores at 64 threads"),
+    ({"clients": {CACHED: {"ok": False, "version": "1.0"}}}, "slower than its own client"),
+    ({"runs": {("chdb-fresh-plans", 64): 100.0}, "data_scale": "100", "dirty": True}, None),
+])
+def test_a_round_that_cannot_be_trusted_is_refused(data: Path, suite: dict, message: str | None):
+    dirty = suite.pop("dirty", False) if "dirty" in suite else False
+    write_suite(data / "new", **{"runs": {(CACHED, 64): 150.0}, **suite})
+    if dirty:
+        change(data / "new", lambda s: s["source"].update(dirty=True))
+    describe(data, "new")
+    with pytest.raises(ValueError, match=message or "clean, committed source tree"):
         publish.collect(data)
 
 
-def test_a_tuned_engine_needs_its_defaults_and_a_review(data: Path):
-    describe(data, ["v2-1", "v2-2"])
-    with pytest.raises(ValueError, match="has the defaults, duckdb"):
+def test_v2_files_have_to_come_from_the_v1_files_beside_them(data: Path):
+    for path in (data / "set").rglob("tpch-100-v2/*/suite.json"):
+        change(path.parent, lambda suite: suite["rewrite"].update(source_manifest_sha256="2" * 64))
+    with pytest.raises(ValueError, match="not made from the v1 files"):
         publish.collect(data)
-    describe(data, show=(CACHED, "duckdb"))
-    with pytest.raises(ValueError, match="one row for each engine"):
+
+
+def test_no_round_is_there_twice_and_none_is_left_out(data: Path):
+    describe(data, "set/first-run")
+    with pytest.raises(ValueError, match="another entry has the same one"):
+        publish.collect(data)
+    describe(data, "nothing")
+    with pytest.raises(ValueError, match="nothing holds no suite"):
+        publish.collect(data)
+
+
+def test_a_changed_setting_needs_the_defaults_beside_it_and_a_review(data: Path):
+    write_suite(data / "new", {("datafusion-metadata-cache", 64): 120.0})
+    path = data / "new" / result_name("datafusion-metadata-cache", 64, WARM_SESSION)
+    path.write_text(path.read_text().replace('"version": "1.0"', '"version": "2.0"'))
+    change(data / "new", lambda suite: suite["runs"][0].update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    describe(data, "new")
+    with pytest.raises(ValueError, match="datafusion-metadata-cache 2.0, but no suite of this benchmark has the defaults, datafusion"):
         publish.collect(data)
     describe(data)
     (data / "review.md").write_text("\n")
@@ -241,16 +289,77 @@ def test_a_tuned_engine_needs_its_defaults_and_a_review(data: Path):
         publish.collect(data)
 
 
+def _older(data: Path, directory: Path, condition: str = WARM_SESSION, **more) -> None:
+    """List every file of a suite that names no condition."""
+    entries = [{"file": path.relative_to(data).as_posix(), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "condition": condition,
+                "load": "Only the cores of the run were watched.", **(more if path.name != "suite.json" else {})} for path in sorted(directory.glob("*.json"))]
+    (data / "older.json").write_text(json.dumps({"results": entries}))
+
+
+def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data: Path):
+    write_suite(data / "old", {("chdb", 64): 121.0}, condition=None)
+    _older(data, data / "old")
+    describe(data, "old", extra='older = "older.json"\n')
+    text = (data / "published.toml").read_text()
+    chdb = lambda: publish.collect(data)["tables"][f"{WARM}/v1"]["engines"]["chdb"]["threads"]["64"]["rounds_s"]
+    assert sorted(chdb()) == [2.64, 2.662, 2.666, 2.693]
+    report = data / "old" / "chdb-64t.json"
+    report.write_text(report.read_text() + " ")
+    with pytest.raises(ValueError, match="does not say whether"):
+        chdb()
+    # One that was set aside does not count, and the others in its directory do.
+    write_suite(data / "old", {("chdb", 64): 121.0}, condition=None)
+    _older(data, data / "old", set_aside="Other programs used 2.6 CPUs for 20 seconds.")
+    (data / "published.toml").write_text(text)
+    with pytest.raises(ValueError, match="no engine reports"):
+        chdb()
+    write_suite(data / "old", {("chdb", 64): 121.0, ("polars", 64): 121.0}, condition=None)
+    _older(data, data / "old", set_aside="Other programs used 2.6 CPUs for 20 seconds.")
+    entries = json.loads((data / "older.json").read_text())
+    next(e for e in entries["results"] if "polars" in e["file"]).pop("set_aside")
+    (data / "older.json").write_text(json.dumps(entries))
+    assert sorted(chdb()) == [2.64, 2.666, 2.693]
+
+
+@pytest.mark.parametrize("change_entry", [{"condition": "warm"}, {"load": ""}])
+def test_a_list_of_older_results_says_what_each_of_them_is(data: Path, change_entry: dict):
+    write_suite(data / "old", {("chdb", 64): 121.0}, condition=None)
+    _older(data, data / "old", **change_entry)
+    describe(data, "old", extra='older = "older.json"\n')
+    with pytest.raises(ValueError, match="needs a condition, and what is known"):
+        publish.collect(data)
+
+
+def test_quixote_is_the_same_if_only_the_benchmarks_changed(tmp_path: Path, monkeypatch):
+    def git(*command: str) -> str:
+        return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", *command], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(path: str) -> str:
+        (tmp_path / path).parent.mkdir(exist_ok=True)
+        (tmp_path / path).write_text(path)
+        git("add", ".")
+        git("commit", "-qm", path)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    monkeypatch.setattr(publish, "ROOT", tmp_path)
+    first, scripts, notes, engine = (commit(path) for path in ("src/a.cc", "benchmarks/a.py", "README.md", "src/b.cc"))
+    assert publish.same_engine(first, scripts) and publish.same_engine(first, notes) and not publish.same_engine(notes, engine)
+    with pytest.raises(ValueError, match="fetch them first"):
+        publish.same_engine(first, "f" * 40)
+
+
 def test_pages_are_written_from_the_summary_and_checked(data: Path, tmp_path: Path):
     summary, page = publish.collect(data), tmp_path / "page.md"
-    call = f"time tpch-100/epyc-7763/warm-session/v1 64 {CACHED}"
+    call = f"time {WARM}/v1 64 {CACHED}"
     page.write_text(f"It takes <!-- benchmarks: {call} -->9 s<!-- /benchmarks -->.\n\n"
-                    "<!-- benchmarks: queries tpch-100/epyc-7763/warm-session 64 --><!-- /benchmarks -->\nEnd.\n")
+                    f"<!-- benchmarks: queries {WARM} 64 --><!-- /benchmarks -->\nEnd.\n")
     assert publish.update([page], summary, write=False) == [page]
     assert publish.update([page], summary, write=True) == [page]
     text = page.read_text()
     assert f"It takes <!-- benchmarks: {call} -->3.33 s<!-- /benchmarks -->.\n" in text
-    assert "it.\n\n| Query | DuckDB (v1) | DuckDB (v2) | Quixote SQL (v1) | Quixote SQL (v2) |\n" in text
+    assert "-->\n\n**Warm session**, TPC-H SF 100" in text
+    assert "\n| Query | Quixote SQL (v1) | Quixote SQL 0.5.1 (v1) | Quixote plans (v1) | Quixote plans 0.5.1 (v1) | DuckDB (v1) | DuckDB (v2) |" in text
     assert text.endswith("\n\n<!-- /benchmarks -->\nEnd.\n")
     assert publish.update([page], summary, write=False) == []
 
@@ -294,17 +403,27 @@ def test_charts_show_every_engine_and_file_set_of_the_summary(data: Path):
     charts = publish.charts_of(publish.collect(data))
     assert sorted(charts) == [f"{name}-{mode}.svg" for name in ("queries", "scaling", "totals") for mode in ("dark", "light")]
     totals = _texts(charts["totals-light.svg"])
-    assert "Warm session: TPC-H & more" in totals and "AMD EPYC 7763, 64 threads" in totals
-    rows = [text for text in totals if text in ("DuckDB", "Quixote SQL", "v1", "v2") or text.startswith(("3.33", "1.98", "2.22", "2.20"))]
-    assert rows == ["DuckDB", "v1", "3.33 s", "v2", "1.98 s", "Quixote SQL", "v1", "2.22 s", "v2", "2.20 s"]
-    (long, short), (ours, _) = _bars(charts["totals-light.svg"], "DuckDB"), _bars(charts["totals-light.svg"], "Quixote SQL")
-    assert (short / long, ours / long) == (pytest.approx(1.98 / 3.333, abs=0.002), pytest.approx(2.222 / 3.333, abs=0.002))
-    assert {"DuckDB (v1)", "DuckDB (v2)", "Q01", "Q22"} <= set(_texts(charts["queries-light.svg"]))
+    assert "AMD EPYC 7763, 64 threads" in totals
+    rows = [text for text in totals if text in ("DuckDB", "Polars plans", "v1", "v2") or text.startswith(("Quixote SQL", "3.33", "2.00", "2.22", "2.44"))]
+    assert rows == ["Quixote SQL", "v1", "2.22 s", "Quixote SQL 0.5.1", "v1", "2.44 s", "v1", "2.00 s", "v1",
+                    "DuckDB", "v1", "3.33 s", "v2", "2.00 s", "v1", "v1", "v1", "Polars plans", "v1"]
+    (long, short), (ours, released) = _bars(charts["totals-light.svg"], "DuckDB"), _bars(charts["totals-light.svg"], "Quixote SQL")
+    assert [short / long, ours / long, released / long] == pytest.approx([0.6, 2.222 / 3.333, 2.444 / 3.333], abs=0.002)
+    assert {"DuckDB (v1)", "DuckDB (v2)", "Quixote SQL (v1)", "Q01", "Q22"} <= set(_texts(charts["queries-light.svg"]))
 
 
-def test_a_chart_needs_a_reason_for_an_engine_it_leaves_out(data: Path):
-    describe(data, extra=CHARTS, show=(CACHED, OPENED, "chdb"))
-    with pytest.raises(ValueError, match="chdb has no result at 64 threads"):
+def test_a_release_of_quixote_is_paler_than_main(data: Path):
+    describe(data, extra=CHARTS)
+    charts = publish.charts_of(publish.collect(data))
+    for name in ("totals", "scaling"):
+        marks = [node for node in ET.fromstring(charts[f"{name}-dark.svg"]).iter(f"{SVG}path")
+                 if draw.COLORS["Quixote SQL"]["dark"] in (node.get("fill"), node.get("stroke"))]
+        assert len(marks) > 1 and sum(node.get("opacity") is not None for node in marks) * 2 == len(marks)
+
+
+def test_a_chart_cannot_show_an_engine_without_results(data: Path):
+    describe(data, extra=CHARTS.replace('"quixote-sql-open"]', '"acero"]'))
+    with pytest.raises(ValueError, match="the pages do not show acero"):
         publish.charts_of(publish.collect(data))
 
 

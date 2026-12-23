@@ -15,7 +15,7 @@ advice in [#357](https://github.com/kenn-io/quixote/issues/357) has already chan
 ## Two conditions
 
 A query can be fast because the engine is fast, or because the engine has seen the files
-before. So we measure two conditions and never put them into the same table.
+before. So we measure two conditions and never put their times into the same table.
 
 | | First run | Warm session |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ Other programs must not use more than half a processor on the socket that we mea
 
 A laptop is never that quiet. There the other programs together may use two and a half cores,
 and nothing runs while somebody works on it. Its speed also changes with its temperature. So
-DuckDB runs before and after every other engine, and the page says how far to trust a total.
+the page says how far its rounds are apart, which is how far to trust a total.
 
 ## Answers and failures
 
@@ -169,13 +169,18 @@ the failure and gives that engine no total.
 
 A set counts only if it is complete. If an engine, a query, a round, a comparison with an
 engine's client or the check of an answer is missing, there is no page. A result without a
-condition does not count, and no table shows both conditions.
+condition does not count, and no table of times shows both conditions.
 
-The tools should refuse what breaks these rules, so that nobody has to remember them. The
-suites already set aside a result with a wrong answer, a missing query or a busy machine, and
-the chart code refuses a missing or a mixed condition. **Not there yet:** the script that
-writes the page, its refusal of an incomplete set, and one command that measures a whole set.
-They come with the new benchmark page. Until then a person checks these points.
+The tools refuse what breaks these rules, so that nobody has to remember them:
+
+- `benchmarks/whole_set.py` says what a set needs, and measures all of it with one command.
+- `scripts/publish_benchmarks.py` writes the page from a set. It finds every round itself, so
+  nobody can leave one out silently, and it stops if something is missing, wrong or mixed.
+- The documentation build fails if a number on the page differs from the results.
+
+Some rounds of the other engines are older than the names of the two conditions. They count
+only if a list on `benchmark-data` has their checksum. For each of them the list says how
+it was measured and what we know about the load of the machine.
 
 ## When we publish a mistake
 
