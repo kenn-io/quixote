@@ -319,7 +319,10 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
   expression can share a name, except in an `ORDER BY` after a set operation or a
   query in parentheses.
-- An alias stands for its expression, so using it repeats the work.
+- An alias stands for its expression, so using it repeats the work. The same holds
+  for a view. A statement in which nested subqueries or views give more than 20,000
+  `SELECT`s this way is an error. Store the result of an inner one in a temporary
+  table.
 
 Not supported yet: an outer query's alias inside a subquery, as in
 `SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.
@@ -516,9 +519,16 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
-- **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
-  stack, which exceeds the default stack size of secondary threads on macOS
-  (512 KiB) and default threads on Windows (1 MiB).
+- **Nesting depth.** A statement that nests too deeply raises an error. The
+  limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
+  under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and
+  function calls, and 2,000 levels for everything in a statement together.
+  A subquery counts twice. `AND`, `OR` and `IN` lists may be as long as you like.
+  A thread with a small stack reaches the limit sooner. With 512 KiB, which macOS
+  gives to threads that a C or C++ program starts, expect about 300 additions, 30
+  nested parentheses or 15 nested subqueries. Windows gives a thread 1 MiB. To
+  run deeper statements there, start the thread with a larger stack. Python's own
+  threads on macOS already have one.
 
 SQL handles large multi-join workloads inside tight memory budgets. Drop down
 to the [Python](python.md) or [C++](cpp.md) plan API when you want manual

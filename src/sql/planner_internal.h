@@ -18,6 +18,7 @@
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/types.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 class ScanPlan;
@@ -26,6 +27,8 @@ class ScanPlan;
 namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
+// Each use of a view or an alias plans the subquery it stands for, so nesting such uses multiplies them.
+constexpr size_t kMaxPlannedSelects = 20'000;
 
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
@@ -84,9 +87,9 @@ struct Relation {
   // The inner join that produced `query`, when it looked each row of one input
   // up by a key of the other. Whoever reads it must check `query` is still that
   // join's output: a filter or a column added afterwards is not part of it.
-  std::shared_ptr<const KeyJoin> key_join;
+  detail::TreePtr<const KeyJoin> key_join;
   // A left or right equijoin whose preserved input has a declared key.
-  std::shared_ptr<const OuterJoin> outer_join;
+  detail::TreePtr<const OuterJoin> outer_join;
   // The table or registered query this relation reads, when it was built by
   // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
   std::shared_ptr<const SourceRead> source;
@@ -224,6 +227,8 @@ struct PlannerState {
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
+  size_t planned_selects = 0;  // how many so far, each time one is planned
+  void CountSelect(Position pos);  // fails for one too many
   // What the planner learned about a subquery the first time it planned it. Finding this out again
   // would plan the subqueries inside it twice, and so double the work with each level.
   struct SubqueryFacts {
@@ -393,6 +398,8 @@ BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 // any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
 Expr RewriteUntypedNullExpr(Expr expr, Type target);
 bool IsPureUntypedNullExpr(const Expr& expr);
+// Joins the terms of a long AND, OR or concatenation into a tree of little depth.
+Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const);
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx);
 void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);
 void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target);

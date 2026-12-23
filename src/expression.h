@@ -5,6 +5,7 @@
 #include "quixote/expression.h"
 #include "quixote/query.h"
 #include "decimal.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 enum class Op {
@@ -245,9 +246,9 @@ struct ExprNode {
   std::string name;
   int64_t value = 0;
   Type type = Type::Int64;
-  std::shared_ptr<const ExprNode> left, right;
+  TreePtr<const ExprNode> left, right;
   Int128 decimal = 0;
-  std::shared_ptr<const ExprNode> otherwise;
+  TreePtr<const ExprNode> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::vector<std::pair<std::string, Expr>> fields;
@@ -285,17 +286,18 @@ struct BoundExpr {
   bool nullable;
   std::size_t column = 0;
   int64_t value = 0;
-  std::shared_ptr<const BoundExpr> left, right;
+  TreePtr<const BoundExpr> left, right;
   Int128 decimal = 0;
   std::string text;
-  std::shared_ptr<const BoundExpr> otherwise;
+  TreePtr<const BoundExpr> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::shared_ptr<const RegexProgram> regex;
-  std::vector<std::shared_ptr<const BoundExpr>> fields;
+  std::vector<TreePtr<const BoundExpr>> fields;
 };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
+  CheckStack();
   if (expr.op == Op::Column) visit(expr.column);
   if (expr.left) VisitColumnRefs(*expr.left, visit);
   if (expr.right) VisitColumnRefs(*expr.right, visit);
@@ -304,6 +306,7 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
 }
 template <typename Map>
 std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+  CheckStack();
   if (!expr) return {};
   auto copy = std::make_shared<BoundExpr>(*expr);
   if (expr->op == Op::Column) copy->column = map(expr->column);
@@ -326,7 +329,7 @@ struct BoundPlan {
   enum class Distinct { None, Rows };
   Distinct distinct = Distinct::None;
   std::vector<std::shared_ptr<const BoundExpr>> keys;
-  std::shared_ptr<const BoundPlan> upstream;
+  TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
   bool single_row = false;

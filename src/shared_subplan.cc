@@ -340,6 +340,7 @@ bool EvaluatesOnce(const QueryData& node) {
 class SharedPlanner {
  public:
   void Visit(const QueryData& node) {
+    CheckStack();
     if (!uses_.try_emplace(&node).second) {
       has_repeated_node = true;
       return;

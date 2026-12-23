@@ -964,12 +964,12 @@ void ReviewRegressionTests() {
   }
 
   // Round-2 review regressions (9b6d0eb):
-  // 1. Effective AST depth across composed parenthesized chains (OR, comma-FROM, UNION ALL)
+  // 1. Effective AST depth across composed parenthesized chains (+, comma-FROM, UNION ALL)
   {
-    std::string composed = "TRUE";
+    std::string composed = "1";
     for (int wrap = 0; wrap < 5; ++wrap) {
       std::string next = "(" + composed;
-      for (int i = 0; i < 300; ++i) next += " OR TRUE";
+      for (int i = 0; i < 300; ++i) next += " + 1";
       next += ")";
       composed = std::move(next);
     }

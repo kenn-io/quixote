@@ -328,8 +328,8 @@ def test_sql_alias_errors(session, sql, message):
 
 
 def on_a_large_stack(work):
-    # Planning takes up to 22 KiB of stack for each level of an expression, so one near the
-    # limit of 1,000 levels does not fit the main thread of macOS (8 MiB) or Windows (1 MiB).
+    # The limit on nesting is lower on a thread with a small stack, such as the main thread
+    # of Windows (1 MiB).
     previous = threading.stack_size(64 << 20)
     try:
         with ThreadPoolExecutor(1) as pool:

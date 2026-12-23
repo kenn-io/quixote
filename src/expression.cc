@@ -641,6 +641,7 @@ Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr) {
+  CheckStack();
   if (extract && IsAggregate(node.op)) return (*extract)(node);
   if (IsDistinctAggregate(node.op))
     throw EngineError(ErrorCode::Invalid, "distinct aggregates require a group_by aggregate");
@@ -659,7 +660,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }
   auto result = std::make_shared<BoundExpr>(BoundExpr{node.op, Type::Int64, false});
   Binding binding{result, {"", Type::Int64, false, {}}};
-  if (node.op == Op::Literal) {
+  if (node.op == Op::Literal) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->value = node.value;
     result->decimal = node.decimal;
     result->type = node.type;
@@ -679,13 +680,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.type == Type::Date32) binding.field.name = "date32(" + binding.field.name + ")";
     if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
     return binding;
-  }
+  }();
   if (node.op == Op::TypedNull) {
     result->type = node.type;
     result->nullable = true;
     return {result, {"null", node.type, true, {}}};
   }
-  if (IsAggregate(node.op)) {
+  if (IsAggregate(node.op)) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
@@ -780,8 +781,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
-  }
-  if (node.op == Op::StructPack) {
+  }();
+  if (node.op == Op::StructPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     std::vector<Field> fields;
     for (const auto& [name, expr] : node.fields) {
       auto child = Bind(ExprAccess::Get(expr), input, false, extract);
@@ -791,11 +792,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
-  }
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
   auto left = Bind(*node.left, input, false, extract);
-  if (node.op == Op::StructField) {
+  if (node.op == Op::StructField) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto fields = left.field.type.fields();
     if (left.field.type.id() != TypeId::kStruct) throw EngineError(ErrorCode::Type, "struct_field requires a struct");
     auto it = std::ranges::find(fields, node.name, &Field::name);
@@ -806,8 +807,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = field.nullable = field.nullable || left.field.nullable;
     result->type = field.type;
     return {result, std::move(field)};
-  }
-  if (node.op == Op::MapGet || node.op == Op::MapKeys || node.op == Op::MapValues) {
+  }();
+  if (node.op == Op::MapGet || node.op == Op::MapKeys || node.op == Op::MapValues)
+    return [&]() QUIXOTE_OWN_FRAME -> Binding {
     const auto& map = left.field.type;
     if (map.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map expression requires a map");
     result->left = left.expr;
@@ -825,8 +827,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
-  }
-  if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains) {
+  }();
+  if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains)
+    return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
     result->left = left.expr;
     result->value = node.value;
@@ -847,27 +850,40 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
     }
     return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
-  }
-  if (node.op == Op::NullIf) {
+  }();
+  if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto right = Bind(*node.right, input, false, extract);
     result->type = ConditionalType(left, right);
     result->nullable = true;
     result->left = left.expr;
     result->right = right.expr;
     return {result, {"null_if(" + left.field.name + ", " + right.field.name + ")", result->type, true}};
-  }
-  if (node.op == Op::IfElse) {
-    if (left.field.type != Type::Boolean)
-      throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
-    auto yes = Bind(*node.right, input, false, extract), no = Bind(*node.otherwise, input, false, extract);
-    const auto type = ConditionalType(yes, no);
-    result->left = left.expr;
-    result->right = yes.expr;
-    result->otherwise = no.expr;
-    result->type = type;
-    result->nullable = yes.field.nullable || no.field.nullable;
-    return {result, {"if_else(" + left.field.name + ", " + yes.field.name + ", " + no.field.name + ")", type, result->nullable}};
-  }
+  }();
+  if (node.op == Op::IfElse) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    // A CASE is one of these for each WHEN, chained through the else side. A loop follows it.
+    struct Arm { Binding condition, yes; };
+    std::vector<Arm> arms;
+    const ExprNode* rest = &node;
+    for (; rest->op == Op::IfElse; rest = rest->otherwise.get()) {
+      auto condition = arms.empty() ? std::move(left) : Bind(*rest->left, input, false, extract);
+      if (condition.field.type != Type::Boolean)
+        throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
+      arms.push_back({std::move(condition), Bind(*rest->right, input, false, extract)});
+    }
+    auto no = Bind(*rest, input, false, extract);
+    for (; !arms.empty(); arms.pop_back()) {
+      auto& [condition, yes] = arms.back();
+      const auto type = ConditionalType(yes, no);
+      const bool nullable = yes.field.nullable || no.field.nullable;
+      BoundExpr chosen{Op::IfElse, type, nullable};
+      chosen.left = condition.expr;
+      chosen.right = yes.expr;
+      chosen.otherwise = no.expr;
+      no = {std::make_shared<BoundExpr>(std::move(chosen)),
+            {"if_else(" + condition.field.name + ", " + yes.field.name + ", " + no.field.name + ")", type, nullable}};
+    }
+    return no;
+  }();
   if (node.op == Op::Between) {
     auto low = Bind(*node.right, input, false, extract);
     auto high = Bind(*node.otherwise, input, false, extract);
@@ -917,7 +933,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     return {result, {"between(" + left.field.name + ", " + low.field.name + ", " + high.field.name + ")",
                      Type::Boolean, result->nullable}};
   }
-  if (node.op == Op::InExprs) {
+  if (node.op == Op::InExprs) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.fields.empty()) {
       result->op = Op::Literal;
       result->type = Type::Boolean;
@@ -967,8 +983,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Boolean;
     result->nullable = nullable;
     return {result, {"in(" + left.field.name + ")", Type::Boolean, nullable}};
-  }
-  if (node.op == Op::Assert) {
+  }();
+  if (node.op == Op::Assert) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "assert requires a boolean operand");
     result->left = left.expr;
@@ -976,8 +992,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Boolean;
     result->nullable = false;
     return {result, {"assert(" + left.field.name + ")", Type::Boolean, false}};
-  }
-  if (node.op == Op::ConcatWs) {
+  }();
+  if (node.op == Op::ConcatWs) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (!left.field.type.is_text())
       throw EngineError(ErrorCode::Type, "concat_ws requires UTF-8 separator");
     Type out_type = left.field.type;
@@ -993,7 +1009,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = out_type;
     result->nullable = left.field.nullable;
     return {result, {"concat_ws(" + left.field.name + ")", out_type, left.field.nullable}};
-  }
+  }();
   if (node.op == Op::IsDistinctFrom) {
     auto right = Bind(*node.right, input, false, extract);
     Promote(left, right, true);
@@ -1029,7 +1045,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     return {result, {(node.value ? "is_not_distinct_from(" : "is_distinct_from(") +
                      left.field.name + ", " + right.field.name + ")", Type::Boolean, false}};
   }
-  if (node.op == Op::SimpleCase) {
+  if (node.op == Op::SimpleCase) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.fields.size() < 2 || node.fields.size() % 2 != 0 || !node.otherwise)
       throw EngineError(ErrorCode::Invalid, "simple_case requires at least one when/then pair and an else branch");
     const size_t arms = node.fields.size() / 2;
@@ -1106,8 +1122,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = out_type;
     result->nullable = nullable;
     return {result, {"case(" + left.field.name + ")", out_type, nullable}};
-  }
-  if (node.op >= Op::Year) {
+  }();
+  if (node.op >= Op::Year) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     result->left = left.expr;
     result->nullable = left.field.nullable;
     result->type = node.type;
@@ -1349,8 +1365,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       arguments += ", " + other.field.name;
     }
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
-  }
-  if (node.op == Op::Negate || node.op == Op::Cast) {
+  }();
+  if (node.op == Op::Negate || node.op == Op::Cast) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
@@ -1428,8 +1444,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = binding.field.nullable = left.field.nullable || try_cast;
     binding.field.name = (node.op == Op::Cast ? (try_cast ? "try_cast(" : "cast(") : "negate(") + left.field.name + ")";
     return binding;
-  }
-  if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull) {
+  }();
+  if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull)
+    return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.op == Op::Not && left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "not requires a boolean operand");
     result->left = left.expr;
@@ -1438,9 +1455,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto* name = node.op == Op::Not ? "not(" : node.op == Op::IsNull ? "is_null(" : "is_not_null(";
     binding.field.name = name + left.field.name + ")";
     return binding;
-  }
+  }();
   auto right = Bind(*node.right, input, false, extract);
-  if (node.op == Op::And || node.op == Op::Or) {
+  if (node.op == Op::And || node.op == Op::Or) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (left.field.type != Type::Boolean || right.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "and/or require boolean operands");
     result->left = left.expr;
@@ -1449,75 +1466,78 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
     binding.field.name = "(" + left.field.name + (node.op == Op::And ? " & " : " | ") + right.field.name + ")";
     return binding;
-  }
-  const bool arithmetic = node.op == Op::Modulo || node.op == Op::IntDivide || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-  if (node.op == Op::IntDivide && Numeric(left.field.type) && Numeric(right.field.type) &&
-      (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
-    Widen(left, Type::Float64);
-    Widen(right, Type::Float64);
-  } else if ((node.op == Op::Modulo || node.op == Op::IntDivide) && Numeric(left.field.type) && Numeric(right.field.type) &&
-      left.field.type != right.field.type && (left.field.type.is_floating() || right.field.type.is_floating())) {
-    Widen(left, Type::Float64);
-    Widen(right, Type::Float64);
-  } else Promote(left, right, !arithmetic);
-  const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
-  // Align literals once for operations that use the larger scale. Increasing
-  // precision by the same amount preserves the number of integer digits and
-  // hence the result type of addition and subtraction.
-  if (decimals && (!arithmetic || node.op == Op::Add || node.op == Op::Subtract)) {
-    auto rescale = [](Binding& literal, int scale) {
-      const auto& e = *literal.expr;
-      const int delta = scale - e.type.scale();
-      Int128 value = e.decimal;
-      if (e.op != Op::Literal || delta <= 0 || e.type.precision() + delta > 38 ||
-          __builtin_mul_overflow(value, DecimalPower(delta), &value)) return;
-      auto scaled = std::make_shared<BoundExpr>(e);
-      scaled->decimal = value;
-      scaled->type = literal.field.type = Type::Decimal128(e.type.precision() + delta, scale);
-      literal.expr = std::move(scaled);
-    };
-    rescale(left, right.field.type.scale());
-    rescale(right, left.field.type.scale());
-  }
-  if (node.op == Op::Modulo && decimals && left.field.type != right.field.type) {
-    const auto lhs = left.field.type, rhs = right.field.type;
-    const int scale = std::max(lhs.scale(), rhs.scale());
-    const int digits = std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale;
-    const Type common = digits > 38 ? Type::Float64 : Type::Decimal128(digits, scale);
-    Widen(left, common);
-    Widen(right, common);
-  }
-  const bool same_decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
-  bool compatible = left.field.type == right.field.type;
-  if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
-    NestedCommonType(left.field.type, right.field.type);
-    compatible = true;
-  }
-  if (!same_decimals && (!compatible ||
-      (arithmetic && !Numeric(left.field.type)) ||
-      (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
-       !left.field.type.is_date() && !left.field.type.is_time()))) {
-    throw EngineError(ErrorCode::Type, "expression operand types do not match");
-  }
-  result->left = left.expr;
-  result->right = right.expr;
-  result->type = binding.field.type =
-      node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
-  if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
-    const auto lhs = left.field.type, rhs = right.field.type;
-    const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
-    if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
-    const auto precision = node.op == Op::Multiply ? lhs.precision() + rhs.precision() + 1 :
-        std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale + 1;
-    result->type = binding.field.type = Type::Decimal128(std::min(38, precision), scale);
-  }
-  result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
-  const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
-                       node.op == Op::Modulo ? " % " : node.op == Op::IntDivide ? " // " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
-                       node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
-  binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
-  return binding;
+  }();
+  // Both operands are bound: nothing below calls this function again.
+  return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    const bool arithmetic = node.op == Op::Modulo || node.op == Op::IntDivide || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+    if (node.op == Op::IntDivide && Numeric(left.field.type) && Numeric(right.field.type) &&
+        (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
+      Widen(left, Type::Float64);
+      Widen(right, Type::Float64);
+    } else if ((node.op == Op::Modulo || node.op == Op::IntDivide) && Numeric(left.field.type) && Numeric(right.field.type) &&
+        left.field.type != right.field.type && (left.field.type.is_floating() || right.field.type.is_floating())) {
+      Widen(left, Type::Float64);
+      Widen(right, Type::Float64);
+    } else Promote(left, right, !arithmetic);
+    const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+    // Align literals once for operations that use the larger scale. Increasing
+    // precision by the same amount preserves the number of integer digits and
+    // hence the result type of addition and subtraction.
+    if (decimals && (!arithmetic || node.op == Op::Add || node.op == Op::Subtract)) {
+      auto rescale = [](Binding& literal, int scale) {
+        const auto& e = *literal.expr;
+        const int delta = scale - e.type.scale();
+        Int128 value = e.decimal;
+        if (e.op != Op::Literal || delta <= 0 || e.type.precision() + delta > 38 ||
+            __builtin_mul_overflow(value, DecimalPower(delta), &value)) return;
+        auto scaled = std::make_shared<BoundExpr>(e);
+        scaled->decimal = value;
+        scaled->type = literal.field.type = Type::Decimal128(e.type.precision() + delta, scale);
+        literal.expr = std::move(scaled);
+      };
+      rescale(left, right.field.type.scale());
+      rescale(right, left.field.type.scale());
+    }
+    if (node.op == Op::Modulo && decimals && left.field.type != right.field.type) {
+      const auto lhs = left.field.type, rhs = right.field.type;
+      const int scale = std::max(lhs.scale(), rhs.scale());
+      const int digits = std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale;
+      const Type common = digits > 38 ? Type::Float64 : Type::Decimal128(digits, scale);
+      Widen(left, common);
+      Widen(right, common);
+    }
+    const bool same_decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+    bool compatible = left.field.type == right.field.type;
+    if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
+      NestedCommonType(left.field.type, right.field.type);
+      compatible = true;
+    }
+    if (!same_decimals && (!compatible ||
+        (arithmetic && !Numeric(left.field.type)) ||
+        (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
+         !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
+         !left.field.type.is_date() && !left.field.type.is_time()))) {
+      throw EngineError(ErrorCode::Type, "expression operand types do not match");
+    }
+    result->left = left.expr;
+    result->right = right.expr;
+    result->type = binding.field.type =
+        node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
+    if (same_decimals && arithmetic && node.op != Op::Divide && node.op != Op::Modulo) {
+      const auto lhs = left.field.type, rhs = right.field.type;
+      const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
+      if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
+      const auto precision = node.op == Op::Multiply ? lhs.precision() + rhs.precision() + 1 :
+          std::max(lhs.precision() - lhs.scale(), rhs.precision() - rhs.scale()) + scale + 1;
+      result->type = binding.field.type = Type::Decimal128(std::min(38, precision), scale);
+    }
+    result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
+    const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
+                         node.op == Op::Modulo ? " % " : node.op == Op::IntDivide ? " // " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
+                         node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
+    binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
+    return binding;
+  }();
 }
 
 Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
@@ -1527,6 +1547,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   // evaluation tree. Pairwise promotion would depend on the argument order.
   std::vector<Binding> terms;
   auto collect = [&](auto& self, const ExprNode& node) -> void {
+    CheckStack();
     if (node.op != op) {
       terms.push_back(Bind(node, input, false, extract));
       return;
@@ -1565,6 +1586,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   }
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
+    CheckStack();
     if (node.op != op) return std::move(*next++);
     auto left = self(self, *node.left);
     auto right = self(self, *node.right);
@@ -1613,6 +1635,7 @@ BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
 namespace {
 bool ReadsCollected(const Expr& expr) {
   const auto visit = [](auto& self, const ExprNode& node) -> bool {
+    CheckStack();
     return ReadsCollected(node.op) || (node.left && self(self, *node.left)) || (node.right && self(self, *node.right)) ||
            (node.otherwise && self(self, *node.otherwise)) || std::ranges::any_of(node.fields, [&](const auto& field) {
              return self(self, ExprAccess::Get(field.second));
@@ -1660,6 +1683,7 @@ BoundPlan BindDistinct(const BoundPlan& input) {
 }
 
 bool BoundExprEqual(const std::shared_ptr<const BoundExpr>& a, const std::shared_ptr<const BoundExpr>& b) {
+  CheckStack();
   if (a == b) return true;
   if (!a || !b) return false;
   if (a->op != b->op || a->type != b->type || a->nullable != b->nullable || a->column != b->column ||
@@ -1690,6 +1714,7 @@ std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const
 
 namespace {
 bool ContainsDistinct(const ExprNode& node) {
+  CheckStack();
   return IsDistinctAggregate(node.op) || (node.left && ContainsDistinct(*node.left)) ||
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(ExprAccess::Get(field.second)); });

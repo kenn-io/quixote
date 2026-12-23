@@ -80,7 +80,7 @@ if(QUIXOTE_TASK_TRACE)
   target_compile_definitions(quixote_thread_pool PUBLIC $<BUILD_INTERFACE:QUIXOTE_TASK_TRACE=1>)
 endif()
 
-add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
+add_library(quixote_core STATIC src/error.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -448,6 +448,11 @@ if(QUIXOTE_BUILD_ADBC)
     target_link_libraries(adbc_alloc_test PRIVATE Quixote::adbc)
     add_test(NAME adbc_alloc COMMAND adbc_alloc_test)
     set_tests_properties(adbc_alloc PROPERTIES LABELS adbc TIMEOUT 30)
+    add_executable(stack_depth_test tests/native/stack_depth_test.cc tests/support/failing_new.cc)
+    target_include_directories(stack_depth_test PRIVATE src tests/support)
+    target_link_libraries(stack_depth_test PRIVATE Quixote::adbc)
+    add_test(NAME stack_depth COMMAND stack_depth_test)
+    set_tests_properties(stack_depth PROPERTIES LABELS adbc TIMEOUT 120 PROCESSORS 4)
     add_executable(adbc_dlopen_test tests/native/adbc_dlopen_test.c)
     set_target_properties(adbc_dlopen_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_include_directories(adbc_dlopen_test PRIVATE third_party/adbc/include tests/support)

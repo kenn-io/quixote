@@ -36,7 +36,7 @@ struct Input {
   Input(Schema value, std::shared_ptr<const SetPlan> plan)
       : schema(std::move(value)), set_op(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
-  std::shared_ptr<const JoinPlan> join;
+  TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
   bool ClaimSource() { return Claim(*source); }
   Schema schema;
@@ -46,7 +46,7 @@ struct Input {
   std::shared_ptr<const OpenSource> open;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<const SetPlan> set_op;
+  TreePtr<const SetPlan> set_op;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };

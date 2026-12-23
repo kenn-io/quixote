@@ -1151,6 +1151,24 @@ measured on Apple Silicon.
   mean what they do in DuckDB and the third raises an error. Each of the 502
   words in DuckDB 2.0.1's `duckdb_keywords()` was tried as a bare column and
   table alias; every other difference is a word that one engine rejects.
+- Deeply nested SQL no longer overflows the stack. With a Clang build on a
+  512 KiB thread, `k + 1 + 1 ...` crashed at 21 terms, because one function that
+  calls itself took 22 KiB. It now runs to about 340 terms and then raises an
+  error. Fifty kinds of deep statement, each at about 60 sizes, ran or raised an
+  error on stacks of 512 KiB, 1 MiB and 8 MiB with GCC and Clang builds. So did 616
+  pairs of one deep form around another, and 171,000 random statements that nest
+  them, with `LATERAL`, correlated subqueries, ordered aggregates and joins
+  without an equality among them. Counting the depth of each expression alone was not enough: a long
+  `UNION ALL` around a deep expression still crashed. Chains of
+  `AND` and `OR`, `concat` arguments, rows of `VALUES` and grouping sets are built
+  as balanced trees. On two threads, 3,000 rows of `VALUES` with a function call
+  went from 2.6 s to 0.16 s, and a `CUBE` of ten columns from 0.74 s to 0.10 s.
+  On Windows an error near the end of the stack still crashed in 10 of 100 blocks of
+  100 random statements, because the destructors it runs execute on top of the
+  function that threw. Syntax trees are now destroyed in a loop. After that, 30,000
+  statements left at least 28 KB of a 512 KiB stack.
+  Limitation: a stack that the system does not know, such as a fiber's, is not
+  checked.
 - SQL has string subscripts and slices (`s[1]`, `s[-3:]`), `trim`, `ltrim` and
   `rtrim` with the characters to remove, `hex`, `to_hex`, `md5`, `bit_length` and
   `strlen`, and `substr` takes expressions for its start and length. A negative

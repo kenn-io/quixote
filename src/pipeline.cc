@@ -89,6 +89,7 @@ void OutputState::Fail() noexcept {
 
 namespace {
 uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
+  CheckStack();
   if (expr.op == Op::Literal || expr.op == Op::Column || !cap) return 0;
   // Transformed text can fill the budget even for a single row.
   if (OwnsStringBytes(expr.op) || expr.type.is_nested() || expr.op >= Op::StructPack) return cap;
@@ -2535,6 +2536,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         !(input_->scan || input_->source || input_->table) || has_distinct_ || prefix_ || moment_bytes_per_group_) return;
     const auto texts = std::ranges::count_if(plan_->keys, [](const auto& key) { return key->type.has_byte_offsets(); });
     const auto builds = [](const auto& self, const BoundExpr& e) -> bool {
+      CheckStack();
       if (e.op != Op::Column && e.op != Op::Literal && (e.type.has_byte_offsets() || e.type.is_nested())) return true;
       const auto operand = [&](const auto& child) { return child && self(self, *child); };
       return operand(e.left) || operand(e.right) || operand(e.otherwise) || std::ranges::any_of(e.fields, operand);
@@ -4011,6 +4013,7 @@ bool IsColumnProjection(const BoundPlan& plan) {
 // Flatten adjacent unions before creating channels. Unary plans between two
 // unions stay in place (a filter, limit or sort belongs to that branch).
 void UnionLeaves(const JoinChild& child, std::vector<JoinChild>& leaves) {
+  CheckStack();
   if (child.input->set_op && child.input->set_op->kind == SetKind::UnionAll && IsIdentityProjection(*child.plan, child.input->schema)) {
     UnionLeaves(child.input->set_op->left, leaves);
     UnionLeaves(child.input->set_op->right, leaves);
@@ -4532,6 +4535,7 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
 // Integer addition, subtraction and multiplication wrap at the lane width.
 // A cast or other operation inside them must itself be safe to skip.
 bool SafeGroupProjection(const BoundExpr& e) {
+  CheckStack();
   if (e.type.has_byte_offsets() || e.type.is_nested()) return e.op == Op::Column || e.op == Op::Literal;
   if (e.type.integer_bits() && (e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply))
     return SafeGroupProjection(*e.left) && SafeGroupProjection(*e.right);
@@ -4636,6 +4640,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
     bool spill_enabled = false) {
+  CheckStack();
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   // Work from the consumer toward its source. Sort is stable for tied keys,

@@ -55,6 +55,7 @@ void BoundEncodedColumn(WorkingBound& bytes, const Type& type, const Column& col
 
 bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<const Column> columns,
                         uint64_t begin, uint64_t rows) {
+  CheckStack();
   if (expr.op == Op::Column) {
     BoundEncodedColumn(bytes, expr.type, columns[expr.column], begin, rows);
   } else if (expr.op == Op::StructPack) {

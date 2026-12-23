@@ -992,6 +992,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   // A comparison between required columns has no literal bound or null
   // page to test. Preserve the normal coalesced reads for that scan.
   auto uses_bounds = [&](auto&& self, const BoundExpr& expr) -> bool {
+    CheckStack();
     if (expr.op == Op::And || expr.op == Op::Or)
       return self(self, *expr.left) || self(self, *expr.right);
     if (expr.left && expr.right && expr.left->op == Op::Column && expr.right->op == Op::Column)
@@ -1021,6 +1022,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
 
 // A filter that costs little per value: the column against literals.
 bool ComparesLiterals(const BoundExpr& expr) {
+  CheckStack();
   auto literal = [](const BoundExpr* e) {
     while (e->op == Op::Cast) e = e->left.get();
     return e->op == Op::Literal;

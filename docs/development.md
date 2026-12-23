@@ -231,8 +231,8 @@ Platform differences the build handles:
   members of `std::optional` and similar types where clang's aligned loads fault.
 - Core links compiler-rt's builtins library for 128-bit division and
   conversions; the SDK installs a copy as `quixote_builtins.lib`.
-- Test executables reserve an 8 MiB stack, as Linux gives its main thread. At
-  its nesting limits the SQL front end needs about 1.5 MiB.
+- Test executables reserve an 8 MiB stack, as Linux gives its main thread. With
+  the 1 MiB that Windows gives otherwise, SQL reaches its nesting limits sooner.
 - Run the ADBC validation suite with `PYTHONUTF8=1`: it reads its query files
   with the locale encoding otherwise.
 
