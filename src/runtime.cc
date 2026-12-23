@@ -711,6 +711,7 @@ struct RuntimeState : MemoryObserver {
     }
     cpu->Close();
     io->Close();
+    if (ledger->pages) ledger->pages->Close();
   }
 
   RuntimeOptions options;
@@ -833,6 +834,8 @@ bool QueryState::HasOutstandingIO(std::size_t index) const {
   const auto& word = index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
   return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
+
+std::size_t QueryState::io_threads() const noexcept { return runtime_->options.io_threads; }
 
 bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild(); }
 
@@ -1002,6 +1005,10 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
+  state->ledger->pages = detail::PageHeap::Make({
+      .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
+                      options.memory_limit),
+      .memory_limit = options.memory_limit, .threads = options.cpu_threads});
   state->ledger->observer = state;
   return std::shared_ptr<Runtime>(new Runtime(std::move(state)));
 }
@@ -1018,6 +1025,10 @@ MemoryStats Runtime::stats() const {
 std::size_t Runtime::cpu_threads() const noexcept { return state_->options.cpu_threads; }
 std::size_t Runtime::io_threads() const noexcept { return state_->options.io_threads; }
 uint64_t Runtime::memory_limit() const noexcept { return state_->options.memory_limit; }
+uint64_t Runtime::kept_memory_limit() const noexcept {
+  const auto& pages = state_->ledger->pages;
+  return pages ? pages->cap() : 0;
+}
 
 Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
     : runtime_(std::move(runtime)) {
@@ -1070,8 +1081,21 @@ void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::s
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
+void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve) {
+  if (name.empty()) throw EngineError(ErrorCode::Invalid, "catalog name must be nonempty");
+  if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
+  if (detail::FoldAscii(name) == detail::FoldAscii(state_->catalog->database->default_catalog()))
+    throw EngineError(ErrorCode::Invalid, "catalog name is taken by the session's own tables: " + name);
+  state_->catalog->RegisterHost(name, std::move(resolve));
+}
+
+bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
+
 std::vector<CatalogEntry> Session::ListTables() const {
-  const auto snapshot = state_->catalog->Snapshot();
+  auto snapshot = state_->catalog->Snapshot();
+  // Listing must not call the host. A view that reads a host catalog does not plan
+  // without it, and is listed with the columns from its creation.
+  snapshot.hosts = nullptr;
   std::vector<CatalogEntry> out;
   auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
     for (const auto& [_, obj] : *version) {

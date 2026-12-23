@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "nested.h"
+#include "collected.h"
 #include "kernels_visit.h"
 #include <algorithm>
 
@@ -54,6 +55,7 @@ void BoundEncodedColumn(WorkingBound& bytes, const Type& type, const Column& col
 
 bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<const Column> columns,
                         uint64_t begin, uint64_t rows) {
+  CheckStack();
   if (expr.op == Op::Column) {
     BoundEncodedColumn(bytes, expr.type, columns[expr.column], begin, rows);
   } else if (expr.op == Op::StructPack) {
@@ -323,6 +325,17 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       bits::SetBitTo(out.validity.data(), row, failed || value.valid);
       if (!failed && value.valid) nested.rows[row] = value.nested;
     }
+    return result;
+  }
+  if (expr.op == Op::ListAgg || expr.op == Op::FirstKept) {
+    const auto collected = operand(*expr.left);
+    auto& out = scratch.slots[slot];
+    out.ResetBuilt();
+    out.validity.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+    nested.rows.resize(count);
+    result.nested_rows = nested.rows.data();
+    EvaluateCollected(expr, collected, count, selection, out, scratch.query, nested.rows);
     return result;
   }
   const auto a = operand(*expr.left);

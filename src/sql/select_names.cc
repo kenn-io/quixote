@@ -3,7 +3,9 @@
 // each is replaced by the expression it stands for before anything is bound.
 #include <algorithm>
 #include <functional>
+#include <set>
 #include <unordered_map>
+#include <utility>
 
 #include "sql/planner_internal.h"
 
@@ -56,6 +58,7 @@ struct AliasRewriter {
 
   // A nested subquery has its own scope and is not entered; its probe is.
   bool Rewrite(ExprAst& ast, bool in_aggregate = false) {
+    detail::CheckStack(ast.nesting);
     if (IsUnqualifiedName(ast)) {
       const auto folded = detail::FoldAscii(ast.text);
       if (HasName(input, folded) && (in_aggregate || !grouped || grouped(ast))) return false;
@@ -93,6 +96,7 @@ struct AliasRewriter {
       // A named window can be deeper than the depth recorded before it was merged in.
       ast.ast_depth = (ast.ast_depth > before ? ast.ast_depth - before : 1) + ChildDepth(ast);
       if (ast.ast_depth > kMaxAstDepth) Fail(ast.pos, "SQL expression exceeds the depth limit");
+      SetNesting(ast);
     }
     return changed;
   }
@@ -163,24 +167,26 @@ void ResolveAliases(ExprAst& expr, const std::vector<SelectItemAst>& items, cons
   AliasRewriter{items, input}.Rewrite(expr);
 }
 
-void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
-                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys) {
+// Whether GROUP BY groups by the input column `name`.
+static bool IsGroupKey(const ExprAst& name, const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys) {
   auto resolve = [&](const ExprAst& c) -> const ColumnRef* {
     if (c.kind != ExprKind::Column) return nullptr;
     if (c.physical.empty()) return ResolveColumn(input, c.qualifier, c.text, c.pos, true);
     const auto it = std::ranges::find(input, c.physical, &ColumnRef::physical);
     return it == input.end() ? nullptr : &*it;
   };
-  AliasRewriter rewriter{items, input, [&](const ExprAst& name) {
-    const ColumnRef* column = resolve(name);
-    if (!column) return true;  // ambiguous: leave it to be reported
-    return std::ranges::any_of(group_keys, [&](const ExprAst& key) {
-      if (key.kind == ExprKind::Star)  // GROUP BY ALL over a star that is not expanded yet
-        return key.qualifier.empty() || detail::FoldAscii(key.qualifier) == column->folded_qualifier;
-      return resolve(key) == column;
-    });
-  }};
-  rewriter.Rewrite(having);
+  const ColumnRef* column = resolve(name);
+  if (!column) return true;  // ambiguous: leave it to be reported
+  return std::ranges::any_of(group_keys, [&](const ExprAst& key) {
+    if (key.kind == ExprKind::Star)  // GROUP BY ALL over a star that is not expanded yet
+      return key.qualifier.empty() || detail::FoldAscii(key.qualifier) == column->folded_qualifier;
+    return resolve(key) == column;
+  });
+}
+
+void ResolveHavingAliases(ExprAst& having, const std::vector<SelectItemAst>& items,
+                          const std::vector<ColumnRef>& input, const std::vector<ExprAst>& group_keys) {
+  AliasRewriter{items, input, [&](const ExprAst& name) { return IsGroupKey(name, input, group_keys); }}.Rewrite(having);
 }
 
 ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input) {
@@ -192,36 +198,121 @@ ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& 
   return where;
 }
 
+// The expressions that `sel` groups by. The aliases in its items are resolved, and those in GROUP BY
+// are resolved here. GROUP BY takes an alias only as a whole key.
+static std::vector<ExprAst> ResolveGroupKeys(SelectAst& sel, const std::vector<ColumnRef>& input) {
+  std::vector<ExprAst> keys;
+  auto add_key = [&](ExprAst& g) {
+    if (IsUnqualifiedName(g)) ResolveAliases(g, sel.items, input);
+    if (g.kind == ExprKind::Number && !g.flag) {
+      const int64_t at = ParseSqlInt64(g.text, g.pos);
+      if (at >= 1 && static_cast<size_t>(at) <= sel.items.size()) keys.push_back(sel.items[at - 1].expr);
+      return;
+    }
+    keys.push_back(g);
+  };
+  for (auto& g : sel.group_by) add_key(g);
+  for (auto& set : sel.grouping_sets) for (auto& g : set) add_key(g);
+  if (sel.group_by_all) for (const auto& it : sel.items) keys.push_back(it.expr);
+  return keys;
+}
+
 SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input) {
   SelectAst out = sel;
   if (std::ranges::all_of(sel.items, [](const auto& it) { return it.alias.empty(); })) return out;
   ResolveItemAliases(out.items, input);
   if (out.where) ResolveAliases(*out.where, out.items, input);
-  // DISTINCT ON takes a bare name as an output column, and GROUP BY takes an alias only as one.
+  // DISTINCT ON takes a bare name as an output column.
   for (auto& d : out.distinct_on) if (!IsUnqualifiedName(d)) ResolveAliases(d, out.items, input);
-  for (auto& g : out.group_by) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
-  for (auto& set : out.grouping_sets)
-    for (auto& g : set) if (IsUnqualifiedName(g)) ResolveAliases(g, out.items, input);
+  const auto group_keys = ResolveGroupKeys(out, input);
   for (auto& w : out.windows) {
     for (auto& p : w.spec.partition_by) ResolveAliases(p, out.items, input);
     for (auto& o : w.spec.order_by) ResolveAliases(o.expr, out.items, input);
   }
-  if (out.having) {
-    std::vector<ExprAst> keys;
-    auto add_key = [&](const ExprAst& g) {
-      if (g.kind == ExprKind::Number && !g.flag) {
-        const int64_t at = ParseSqlInt64(g.text, g.pos);
-        if (at >= 1 && static_cast<size_t>(at) <= out.items.size()) keys.push_back(out.items[at - 1].expr);
-        return;
-      }
-      keys.push_back(g);
-    };
-    for (const auto& g : out.group_by) add_key(g);
-    for (const auto& set : out.grouping_sets) for (const auto& g : set) add_key(g);
-    if (out.group_by_all) for (const auto& it : out.items) keys.push_back(it.expr);
-    ResolveHavingAliases(*out.having, out.items, input, keys);
-  }
+  if (out.having) ResolveHavingAliases(*out.having, out.items, input, group_keys);
   return out;
+}
+
+// Whether DuckDB finds `name` in a query around the SELECT being planned: a column, or an alias. It
+// passes over an alias of a window function, and in WHERE also over one of an aggregate.
+static bool NamedAround(const PlannerState& st, const ExprAst& name) {
+  const auto folded = detail::FoldAscii(name.text);
+  return std::ranges::any_of(st.outer_scopes, [&](const auto& scope) {
+    if (HasName(*scope.columns, folded)) return true;
+    if (!scope.select) return false;
+    const auto& from = scope.select->from;
+    if (HasName(from, folded)) return true;
+    const auto named = [&](const SelectItemAst& it) { return detail::FoldAscii(it.alias) == folded; };
+    auto items = scope.select->sel.items;
+    if (std::ranges::none_of(items, named)) return false;
+    ResolveItemAliases(items, from.empty() ? *scope.columns : from);  // the item can name another alias
+    return std::ranges::any_of(items, [&](const auto& it) {
+      return named(it) && !ContainsWindow(it.expr) && (!from.empty() || !ContainsAggregate(it.expr));
+    });
+  });
+}
+
+void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std::vector<ColumnRef>& own) {
+  if (st.outer_scopes.empty() || (!sel.having && !sel.qualify)) return;
+  // Decide on the same items as PlanSelectQuery: a star can hold aggregates, and it shifts positions.
+  const auto items = ExpandSelectStars(sel.items, own);
+  enum class In { Having, Qualify, Aggregate };
+  std::vector<std::pair<const ExprAst*, In>> todo;
+  if (sel.having) todo.emplace_back(&*sel.having, In::Having);
+  if (sel.qualify) todo.emplace_back(&*sel.qualify, In::Qualify);
+  // An alias can stand for others, so read each expression once for each place.
+  std::set<std::pair<const void*, In>> seen;
+  std::optional<std::vector<ExprAst>> group_keys;  // rarely needed
+  const auto grouped_column = [&](const ExprAst& name) {
+    if (!group_keys) {
+      SelectAst resolved = sel;
+      resolved.items = items;
+      ResolveItemAliases(resolved.items, own);
+      group_keys = ResolveGroupKeys(resolved, own);
+    }
+    return IsGroupKey(name, own, *group_keys);
+  };
+  const auto read_name = [&](const ExprAst& name, In in) {
+    const auto folded = detail::FoldAscii(name.text);
+    // HAVING takes an alias before a column that is not grouped, and the others take the column.
+    if (HasName(own, folded) && (in != In::Having || grouped_column(name))) return;
+    const auto names_group = [&](const auto& set) {
+      return std::ranges::any_of(set, [&](const ExprAst& g) {
+        return IsUnqualifiedName(g) && detail::FoldAscii(g.text) == folded;
+      });
+    };
+    if (in == In::Qualify && (names_group(sel.group_by) || std::ranges::any_of(sel.grouping_sets, names_group))) return;
+    for (const auto& it : items) {
+      if (detail::FoldAscii(it.alias) != folded) continue;
+      if (in != In::Having && NamedAround(st, name)) {
+        Fail(name.pos, "'" + name.text + "' is both an alias in this SELECT list and a name in a query around it, "
+                       "which HAVING and QUALIFY do not support here; use another alias",
+             ErrorCode::NotImplemented);
+      }
+      if (seen.emplace(&it.expr, in).second) todo.emplace_back(&it.expr, in);
+    }
+  };
+  const auto read = [&](auto& self, const ExprAst& e, In in) -> void {
+    detail::CheckStack(e.nesting);
+    if (IsUnqualifiedName(e)) return read_name(e, in);
+    if (e.kind == ExprKind::Call && e.text == "grouping") return;  // names keys, as in AliasRewriter
+    if (IsAggregateCall(e)) in = In::Aggregate;
+    for (const auto& a : e.args) self(self, a, in);
+    if (e.filter) self(self, *e.filter, in);
+    for (const WindowAst* w = e.window.get(); w && seen.emplace(w, in).second;) {
+      for (const auto& p : w->partition_by) self(self, p, in);
+      for (const auto& o : w->order_by) self(self, o.expr, in);
+      const auto base = std::ranges::find_if(sel.windows, [&](const NamedWindowAst& named) {
+        return !w->ref_name.empty() && detail::FoldAscii(named.name) == detail::FoldAscii(w->ref_name);
+      });
+      w = base == sel.windows.end() ? nullptr : &base->spec;
+    }
+  };
+  while (!todo.empty()) {
+    const auto [expr, in] = todo.back();
+    todo.pop_back();
+    read(read, *expr, in);
+  }
 }
 
 std::vector<OrderAst> ExpandOrderByAll(const std::vector<OrderAst>& order_by, size_t outputs) {

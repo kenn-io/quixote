@@ -65,6 +65,8 @@ class ColumnReader {
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
       Type type, bool nullable, int64_t rows,
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
+  // For errors. The names must outlive the reader.
+  void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   void StartAt(int64_t row, int64_t page_start = 0) {
@@ -92,11 +94,45 @@ class ColumnReader {
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare. The terms belong to the scan and apply to this
   // column for the whole row group, including dictionary-to-PLAIN changes.
-  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected) {
+  // With entry_filters the caller tests more conditions on the dictionary's
+  // entries. The column then reads as IDs, but only on dictionary pages.
+  void SetStringFilter(std::span<const StringPredicate> predicates, bool projected, bool entry_filters = false) {
     string_filters_ = predicates;
-    project_strings_ = projected;
+    project_strings_ = projected || entry_filters;
+    entry_filters_ = entry_filters;
+    filter_rows_ = rows_left_;
   }
-  bool CanFilterStrings() const { return !string_filters_.empty() && (dictionary_indices_ || plain_strings_); }
+  uint32_t DictionarySize() const { return dictionary_size_; }
+  // Testing entries costs more than testing rows when few entries repeat. The
+  // number of rows is that of the whole chunk, some of which may be PLAIN.
+  bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
+  Column DictionaryEntries(std::span<const uint32_t> ids) const;
+  bool CanFilterStrings() const {
+    if (entry_filters_) return dictionary_indices_ && !MostlyDistinct();
+    return !string_filters_.empty() && (dictionary_indices_ || plain_strings_ || delta_strings_);
+  }
+  // Set before Prepare to skip dictionary-encoded pages if no entry of the
+  // dictionary passes the string filter or, on another type, the predicates of
+  // dictionary_test over this column alone. Those predicates must reject null and
+  // are not tried on more than max_entries.
+  void SkipRejectedPages(const BoundPlan* dictionary_test, int64_t max_entries) {
+    skip_rejected_ = true;
+    dictionary_test_ = dictionary_test;
+    max_entries_ = max_entries;
+  }
+  // Whether Skip needs nothing from the page: it was skipped, or ends there.
+  bool CanSkipUnread(uint32_t count) const {
+    return skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
+  }
+  // Rows left in a page that was skipped because every one of them is rejected.
+  uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
+  // Set before Prepare if the output needs each string's length and not its
+  // bytes. The dictionary then keeps only the lengths of its entries.
+  void ProjectLengths() { project_lengths_ = true; }
+  Column ReadLengths(uint32_t count, std::optional<std::span<const uint32_t>> selection,
+                     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  // GatherStrings, for lengths.
+  Column GatherLengths(const Column& ids, std::span<const uint32_t> selected) const;
   Column FilterStrings(uint32_t rows, std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches);
   Column GatherStrings(const Column& ids, std::span<const uint32_t> selected);
   void SkipFilterRows(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
@@ -127,13 +163,32 @@ class ColumnReader {
   int32_t expected_booleans_ = -1;
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
                      std::optional<std::span<const uint32_t>> selection = {});
-  Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
+  Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows);
+  size_t ReadStringLengths(std::span<int32_t> out);
+  void FinishStringPage(uint32_t count) const;
+  template<class Offset>
+  Column ReadDeltaStrings(uint32_t count, uint32_t present, std::span<const int16_t> levels,
+                          std::optional<std::span<const uint32_t>> selection);
+  void FilterDeltaStrings(uint32_t rows, uint32_t present, std::span<const int16_t> levels,
+                          std::span<uint64_t> matches, uint32_t* offsets);
+  [[noreturn]] void InvalidText() const;
+  void CheckDictionaryText(std::span<const uint8_t> entries) const;
+  Column CheckText(Column strings, size_t rows) const;
   void FilterDictionary(std::span<const uint8_t> entries);
+  bool MayPassDictionary() const;
+  const BoundPlan* dictionary_test_ = nullptr;
+  int64_t max_entries_ = 0;
+  bool skip_rejected_ = false, entries_rejected_ = false, rejected_page_ = false;
+  std::string_view name_, file_;
   std::span<const StringPredicate> string_filters_;
-  bool project_strings_ = false;
+  bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
+  Buffer dictionary_lengths_;  // One int32 per dictionary entry.
+  int64_t filter_rows_ = 0;
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
+  // Unread bytes of a DELTA_LENGTH_BYTE_ARRAY page. delta_ holds their lengths.
+  std::optional<std::span<const uint8_t>> delta_strings_;
   uint32_t string_index_ = 0, string_count_ = 0;
   bool dictionary_indices_ = false;
   // The width every entry of the string dictionary has, or zero when they differ.
@@ -157,6 +212,7 @@ class ColumnReader {
   Type type_;
   ValueEncoding physical_, encoding_;
   bool narrow_dictionary_ = false;
+  bool dictionary_fits_ = false;  // Every INT32 entry fits the column's narrower integer type.
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;
   RleDecoder definitions_, indices_;

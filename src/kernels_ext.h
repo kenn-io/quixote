@@ -39,7 +39,7 @@ int64_t FloatKey(Float value) {
                              value == 0 ? Float{0} : value);
 }
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
-                      Selection, KernelScratch::Slot&);
+                      Selection, KernelScratch::Slot&, const QueryState* query = nullptr);
 // A numeric lane as a floating-point number.
 double NumericValue(Int128 lane, Type type);
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count);
@@ -118,9 +118,13 @@ inline void AddNarrowAverage(Accumulator& a, AggregateStorage& storage, const Ty
   }
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
-  return IsVariance(e.op) || IsBitwiseAggregate(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
+  return IsVariance(e.op) || IsBitwiseAggregate(e.op) || e.op == Op::AnyValue || e.op == Op::Collect ||
+         e.op == Op::KeepFirst || e.op == Op::CoMoments || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
+// Adds a partial state of an aggregate that stores bytes, for `count` rows.
+void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& storage, std::string_view bytes,
+                    uint64_t count);
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);

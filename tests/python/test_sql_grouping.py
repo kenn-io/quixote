@@ -100,19 +100,6 @@ def test_group_by_all_matches_duckdb():
             session.sql("SELECT region, row_number() OVER (ORDER BY region) FROM sales GROUP BY ALL").collect()
         with pytest.raises(ValueError, match="window"):
             session.sql("SELECT region, sum(amt) OVER () FROM sales GROUP BY ALL").collect()
-        # Correlated subqueries with GROUP BY ALL fail cleanly rather than returning wrong rows.
-        with pytest.raises(NotImplementedError):
-            session.sql(
-                "SELECT region FROM sales o WHERE EXISTS (SELECT rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
-            ).collect()
-        with pytest.raises(NotImplementedError):
-            session.sql(
-                "SELECT region, (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL) FROM sales o"
-            ).collect()
-        with pytest.raises(NotImplementedError):
-            session.sql(
-                "SELECT region FROM sales o WHERE o.rep IN (SELECT i.rep FROM sales i WHERE i.region = o.region GROUP BY ALL)"
-            ).collect()
 
 
 def test_bool_and_bool_or_matches_duckdb():

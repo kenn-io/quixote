@@ -138,6 +138,11 @@ except where an operator copies them, such as for a second reader or the text ke
 of a join. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
 is checked and what the host must guarantee.
 
+The request also carries ranges that `FilterHints` derives from the leaf's filter
+with `BindIntegerRange`. It stops at the first predicate that can raise an error,
+since a skipped row would hide it. It sends none when the readers have different
+filter stages. The plan keeps its filter.
+
 Failure discards unpublished output and drains accepted work before surfacing
 the first exception. Already handed-off batches remain valid. Foreign callbacks
 that ignore cancellation can delay drain; the engine cannot interrupt them.

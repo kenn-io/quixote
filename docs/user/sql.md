@@ -204,9 +204,7 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `REPLACE` is an error when its name fits several columns, such as the `id` of two
   joined tables. DuckDB replaces the first and drops the others.
 
-Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE`, `COLUMNS(...)`, a star in a
-correlated `IN`, `ANY`, `ALL` or scalar subquery, and `EXCLUDE` or `REPLACE` in a
-correlated `EXISTS`.
+Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
 
 ### Numbers and casts
 
@@ -269,16 +267,27 @@ correlated `EXISTS`.
   `extract`, `date_part`, and `date_trunc` accept plural unit names, and
   `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
-- `INTERVAL` addition and subtraction support single-unit integer intervals of
-  `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`,
-  `millisecond`, and `microsecond` (singular or plural) on both `DATE` and
-  `TIMESTAMP` columns and constants, with month-end clamping in UTC.
+- `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
+  constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
+  `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
+  `make_timestamp`, `date_add` and `datepart` (`date_part`) are also supported.
+- `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
+  milliseconds into a `TIMESTAMP`, and `epoch_ms(ts)` turns a timestamp into
+  milliseconds. It rounds down, as other conversions do; DuckDB rounds a
+  timestamp to the nearest millisecond.
+- `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
+  DuckDB, buckets of months count from January 2000 and all others from Monday,
+  3 January 2000. A third argument for the origin is not supported.
+- `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
+  and constants. The text form takes several parts and the usual abbreviations:
+  `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
+  Months are added first, then days, then time, with month-end clamping in UTC.
   `DATE +/- INTERVAL` with day, week, month, quarter, or year units returns a
   `DATE` (DuckDB returns a `TIMESTAMP`); sub-day units on a `DATE` return a
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
-  its unit rather than converting `s`/`ms` to `us`. Compound, fractional,
-  abbreviated (`mon`, `hr`, `us`), and non-literal `INTERVAL (expr)` forms are
-  not supported yet.
+  its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
+  smaller unit is supported in the text form, and one of a month or longer is
+  not. `INTERVAL (expr) DAY` with a column is not supported yet.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
@@ -296,6 +305,18 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 ### Strings and patterns
 
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
+- `s[2]` is a character and `s[2:4]` a range of characters, both ends included.
+  Negative positions count from the end and either end can be left out: `s[-3:]`.
+  Lists and `BLOB` values cannot be sliced.
+- `substr(s, start, length)` counts from the end when `start` is negative, as in
+  DuckDB, MySQL and SQLite; PostgreSQL counts the positions before the first
+  character instead. A negative length returns the characters before `start`.
+- `trim(BOTH 'x' FROM s)`, `trim(s, 'xy')`, `ltrim` and `rtrim` remove any of the
+  given characters.
+- `hex(x)` and `to_hex(x)` accept a string, `BLOB` or integer and return
+  upper-case digits; a negative integer has the 16 digits of its 64-bit form.
+  PostgreSQL's `to_hex` returns lower-case digits, eight for an `INTEGER`.
+  `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
@@ -311,6 +332,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
+- In a subquery, an alias wins over a column of the outer query. `QUALIFY` and
+  the aggregates in `HAVING` differ: DuckDB reads the outer column or alias
+  there, unless `QUALIFY` names a `GROUP BY` alias. Quixote refuses such a name,
+  except where a [correlated subquery](#subqueries) has it in an aggregate in
+  `HAVING`. Give the output another alias.
 - An alias that two different outputs share is an error in all of these clauses
   and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
   name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
@@ -319,10 +345,17 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
   expression can share a name, except in an `ORDER BY` after a set operation or a
   query in parentheses.
-- An alias stands for its expression, so using it repeats the work.
+- An alias stands for its expression, so using it repeats the work. The same holds
+  for a view. A statement in which nested subqueries or views give more than 20,000
+  `SELECT`s this way is an error. Store the result of an inner one in a temporary
+  table.
+
+- For a struct column `s`, `s.f` reads its field `f`. It is an error if two joined
+  tables have a column `s`, even if only one of the two has fields. Write `t.s.f`.
 
 Not supported yet: an outer query's alias inside a subquery, as in
-`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.
+`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`, and the name of a
+table as a value that means its whole row, as in `SELECT t FROM t`.
 
 ### Sorting and windows
 
@@ -368,6 +401,35 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `median(x)`, `quantile_cont(x, p)`, `quantile_disc(x, p)` (alias `quantile`)
+  and `percentile_cont(p)` or `percentile_disc(p) WITHIN GROUP (ORDER BY x)`
+  return DuckDB's types. The discrete forms keep the type of `x`. The others give
+  `DOUBLE` for integers, `DECIMAL` for decimals and `TIMESTAMP` for dates. In
+  `quantile_cont` and `quantile_disc` a negative `p` counts from the largest
+  value. `p` must be one constant; lists of quantiles are not supported.
+  Decimals and times interpolate exactly, so `quantile_cont` of 1.0 to 7.0 at
+  0.3 is 2.8, where DuckDB's rounding gives 2.7.
+- `string_agg(x, separator ORDER BY ...)` (aliases `group_concat` and `listagg`)
+  joins the non-null values of a group, and `list(x ORDER BY ...)` (alias
+  `array_agg`) keeps all of them, nulls included. The separator is a constant
+  and defaults to a comma. Joining binary values gives a binary value. Without
+  `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
+  any expression, and the first of equal values stays; DuckDB allows only the
+  value itself.
+- `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
+  from the row with the greatest or least `y`, ignoring rows where either is
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
+  without the `ORDER BY` it takes any.
+- `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
+  `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
+  `last` requires an `ORDER BY`.
+- `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
+  numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
+  number that never changes is `NaN`, and so is `regr_slope` where `x` never
+  does, as in DuckDB; PostgreSQL returns null.
+- `ORDER BY` inside other aggregates has no effect where the order cannot matter.
+  It is an error in a floating-point `sum` or `avg`, in the variance functions and
+  in those of two numbers such as `corr`, where it can change the result.
 - `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
 - `count_if(condition)` (alias `countif`) counts the rows where a boolean
   condition is true. It is zero when there are none; DuckDB returns null if every
@@ -380,7 +442,9 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SELECT ...)`, and subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
+`GROUPING(...)` inside `IN (SELECT ...)`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -394,15 +458,53 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   Another `AND` condition in `WHERE`, `HAVING` or `QUALIFY` removes rows before a
   correlated subquery is checked for them. Add `LIMIT 1` or use an aggregate to
   read one row.
+- A subquery can compare its rows with the outer query in any way, not only with
+  `=`. It can also use outer columns in its `SELECT` list, in `HAVING`,
+  in `ORDER BY` and inside an aggregate, as in
+  `(SELECT sum(o.amount * c.rate) FROM orders o WHERE o.day < c.day)`.
+- For the latest row of each key, write
+  `(SELECT o.amount FROM orders o WHERE o.cust = c.id ORDER BY o.day DESC LIMIT 1)`.
+  Use `LATERAL` for several columns or rows.
+- Quixote does not run such a subquery once for each outer row. It joins on the
+  equalities, or it answers each distinct combination of the outer values with one
+  join. Without an equality between the two queries that join tests every pair of
+  rows.
 
-Not supported yet: a correlated `IN` over an aggregate that uses `HAVING` or a
-non-equality correlation, and an aggregate in a correlated subquery that reads a
-column of the outer query, such as `sum(o2.amount * customer.rate)`.
+Not supported yet, each with an error that names the form: reading the outer query
+from `FROM`, `GROUP BY`, `VALUES`, a set operation, a common table expression or a
+subquery further in. A correlated subquery that is not a plain `EXISTS` on an
+equality also cannot use window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING
+SETS`. An aggregate that reads only outer columns belongs to the outer query, and
+is refused too.
 
 ### Joins and common table expressions
 
-Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
-`POSITIONAL JOIN`, and outer joins without an equality condition.
+- `ON` takes any comparison for every kind of join. Without an equality between
+  the two tables, a join tests every pair of rows, so its time grows with the
+  product of their row counts. It keeps one of the tables in memory and does not
+  spill. An outer join keeps the one it estimates to be smaller.
+- A name in `ON` belongs to the two sides of its join, and never to a table that is
+  joined later. Among inner joins it can also belong to a table before them, as in
+  `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
+  in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
+  `WHERE` if no outer join is around it.
+- `NATURAL JOIN` joins on every column name the two tables share. When they share
+  none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
+  the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
+  them in their place in the left table.
+- `FROM t, LATERAL (SELECT ...) l` evaluates the subquery for each row of the
+  tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
+  which it finds nothing. The subquery can do what a correlated subquery can.
+  Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
+  without the word.
+- Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
+  them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
+  beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
+
+Not supported yet: `WITH RECURSIVE`, `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
+the `ON` of an outer join, and an equality between two lists or structs in `ON`.
+`LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
+after a comma.
 
 ## Query optimizer
 
@@ -431,15 +533,8 @@ The SQL frontend runs seven main optimization passes:
 
 In the verified SF 100 `suite.py` sweep at Quixote 0.5.0 (`faa130c`, 64 cores,
 default 8 GiB per-query budget), unmodified SQL finishes all 22 TPC-H queries
-in **13.01 s** (1.8 GiB peak on Q09). That is 2.32x faster than DuckDB 2.0.1
-(30.15 s), 4.00x faster than DataFusion 55.0 (52.11 s), and 4.15x faster than
-chDB 4.5.1 (54.04 s), beating all three on every query, with 20 of 22 queries
-within 1.5x of Quixote's hand-written plans (10.71 s, 1.4 GiB peak).
-
-<div class="qx-chart" markdown>
-![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-light.svg#only-light)
-![TPC-H SF 100 per-query latency at 64 cores for Q01 through Q22 comparing Quixote hand-written plans, Quixote SQL, and DuckDB 2.0.1 SQL](assets/tpch-sf100-64c-queries-dark.svg#only-dark)
-</div>
+in **13.01 s** (1.8 GiB peak on Q09), with 20 of 22 queries within 1.5x of
+Quixote's hand-written plans (10.71 s, 1.4 GiB peak).
 
 See the [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores)
 for the per-query numbers and 1 to 64 core scaling.
@@ -454,9 +549,16 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
-- **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
-  stack, which exceeds the default stack size of secondary threads on macOS
-  (512 KiB) and default threads on Windows (1 MiB).
+- **Nesting depth.** A statement that nests too deeply raises an error. The
+  limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
+  under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and
+  function calls, and 2,000 levels for everything in a statement together.
+  A subquery counts twice. `AND`, `OR` and `IN` lists may be as long as you like.
+  A thread with a small stack reaches the limit sooner. With 512 KiB, which macOS
+  gives to threads that a C or C++ program starts, expect about 300 additions, 30
+  nested parentheses or 15 nested subqueries. Windows gives a thread 1 MiB. To
+  run deeper statements there, start the thread with a larger stack. Python's own
+  threads on macOS already have one.
 
 SQL handles large multi-join workloads inside tight memory budgets. Drop down
 to the [Python](python.md) or [C++](cpp.md) plan API when you want manual

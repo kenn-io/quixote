@@ -148,16 +148,19 @@ namespace {
 // Objects
 // --------------------------------------------------------------------------
 
-std::optional<uint64_t> ParseCount(std::string_view key, std::string_view value) {
+std::optional<uint64_t> ParseCount(std::string_view key, std::string_view value, bool allow_zero = false) {
   uint64_t out = 0;
-  if (value.empty()) Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string(key) + " must be a positive integer");
+  const auto invalid = [&] {
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string(key) + (allow_zero ? " must be zero or a positive integer" : " must be a positive integer"));
+  };
+  if (value.empty()) invalid();
   for (char c : value) {
-    if (c < '0' || c > '9') Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string(key) + " must be a positive integer");
+    if (c < '0' || c > '9') invalid();
     if (out > (std::numeric_limits<uint64_t>::max() - (c - '0')) / 10)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string(key) + " is too large");
     out = out * 10 + static_cast<uint64_t>(c - '0');
   }
-  if (out == 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string(key) + " must be positive");
+  if (out == 0 && !allow_zero) Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string(key) + " must be positive");
   return out;
 }
 
@@ -165,6 +168,7 @@ constexpr std::string_view kCpuThreads = "quixote.cpu_threads";
 constexpr std::string_view kIoThreads = "quixote.io_threads";
 constexpr std::string_view kMemoryLimit = "quixote.memory_limit";
 constexpr std::string_view kQueryMemoryLimit = "quixote.query_memory_limit";
+constexpr std::string_view kKeptMemoryLimit = "quixote.kept_memory_limit";
 
 struct DatabaseState {
   std::mutex mutex;
@@ -172,6 +176,7 @@ struct DatabaseState {
   std::optional<std::size_t> io_threads;
   std::optional<uint64_t> memory_limit;
   std::optional<uint64_t> query_memory_limit;
+  std::optional<uint64_t> kept_memory_limit;
   RuntimeOptions resolved_options{};
   uint64_t resolved_query_memory_limit = 0;
   std::shared_ptr<Runtime> runtime;
@@ -187,6 +192,8 @@ struct DatabaseState {
     }
     if (io_threads) options.io_threads = *io_threads;
     if (memory_limit) options.memory_limit = *memory_limit;
+    options.kept_memory_limit = std::min(
+        kept_memory_limit.value_or(RuntimeOptions::DefaultKeptMemoryLimit(options.memory_limit)), options.memory_limit);
     const uint64_t query_limit =
         query_memory_limit ? *query_memory_limit : RuntimeOptions::DefaultQueryMemoryLimit(options.memory_limit);
     return {options, query_limit};
@@ -1019,13 +1026,6 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   return rows;
 }
 
-// The parts in order, as a balanced tree so that many rows do not nest deeply.
-Query UnionAllInOrder(const std::vector<Query>& parts, size_t begin, size_t end) {
-  if (end - begin == 1) return parts[begin];
-  const size_t middle = begin + (end - begin) / 2;
-  return UnionAllInOrder(parts, begin, middle).UnionAll(UnionAllInOrder(parts, middle, end));
-}
-
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
@@ -1074,7 +1074,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         parts.push_back(sql::PlanStatement(session, statements.front(), {}, params, {}, exec_time_us));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), *st.connection);
+      auto execution = StartStream(detail::UnionAllInOrder(parts), *st.connection);
       st.SetActive(execution);
       if (cancelled()) {
         st.InvalidateActive();
@@ -1184,7 +1184,7 @@ Schema ExecuteSchema(StatementState& st) {
       std::vector<Query> parts;
       parts.reserve(rows.size());
       for (const auto& params : rows) parts.push_back(sql::PlanStatement(*st.connection->session, stmt, {}, params));
-      return UnionAllInOrder(parts, 0, parts.size()).schema();
+      return detail::UnionAllInOrder(parts).schema();
     }
     if (!rows.empty()) row = std::move(rows.front());
   }
@@ -1231,7 +1231,8 @@ AdbcStatusCode QxDatabaseSetOption(AdbcDatabase* database, const char* key, cons
   return Guard(error, [&] {
     auto* db = Get<DatabaseState>(database ? database->private_data : nullptr, "database");
     const auto k = Required(key, "option key");
-    if (k != "uri" && k != kCpuThreads && k != kIoThreads && k != kMemoryLimit && k != kQueryMemoryLimit)
+    if (k != "uri" && k != kCpuThreads && k != kIoThreads && k != kMemoryLimit && k != kQueryMemoryLimit &&
+        k != kKeptMemoryLimit)
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unknown database option: " + std::string(k));
     std::lock_guard lock(db->mutex);
     if (db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database options must be set before AdbcDatabaseInit");
@@ -1252,6 +1253,8 @@ AdbcStatusCode QxDatabaseSetOption(AdbcDatabase* database, const char* key, cons
       db->io_threads = *ParseCount(k, v);
     } else if (k == kMemoryLimit) {
       db->memory_limit = *ParseCount(k, v);
+    } else if (k == kKeptMemoryLimit) {
+      db->kept_memory_limit = *ParseCount(k, v, true);
     } else {
       db->query_memory_limit = *ParseCount(k, v);
     }
@@ -1267,6 +1270,8 @@ AdbcStatusCode QxDatabaseInit(AdbcDatabase* database, AdbcError* error) {
     db->resolved_options = options;
     db->resolved_query_memory_limit = query_limit;
     db->runtime = Runtime::Make(options);
+    // Zero where this system keeps none, whatever was asked for.
+    db->resolved_options.kept_memory_limit = db->runtime->kept_memory_limit();
     db->catalog = std::make_shared<detail::DatabaseCatalog>();
   });
 }
@@ -1779,6 +1784,7 @@ uint64_t DatabaseNumericOption(DatabaseState& db, std::string_view key) {
   if (key == kIoThreads) return options.io_threads;
   if (key == kMemoryLimit) return options.memory_limit;
   if (key == kQueryMemoryLimit) return query_limit;
+  if (key == kKeptMemoryLimit) return *options.kept_memory_limit;
   Fail(ADBC_STATUS_NOT_FOUND, "unknown option: " + std::string(key));
 }
 

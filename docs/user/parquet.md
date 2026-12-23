@@ -33,7 +33,15 @@ directly from [SQL](sql.md#query-parquet-files) with `FROM 'data/*.parquet'` or
 Quixote reads each footer when you build the query and schedules row groups
 across files when you run it. Selected fields must have the same names and
 types. If any file allows nulls in a field, the result allows nulls there.
-Keep the files unchanged while their queries exist.
+
+Keep the files unchanged while their queries exist. A query raises an `OSError`
+if a file it needs was rewritten, replaced or deleted after you built the query,
+or if a file is rewritten in place while the query reads it. To update a file
+that others may be reading, write a new one and rename it over the old one. A
+running query then finishes with the old rows or raises the error, but it never
+mixes the two. To read the new file, build the query again. A name registered
+with a path does that for every statement. One registered with
+`scan_parquet(...)` keeps the files it was built with.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
@@ -76,6 +84,11 @@ query memory limit. Reduce the row group size when writing very large values.
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |
 
+A string column must hold valid UTF-8, also inside lists and structs. Quixote
+checks every string that a query takes from the file, and raises an error that
+names the column and the file. Damaged text that a query uses only in a filter,
+or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
+
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.
 
@@ -90,9 +103,12 @@ files are unsupported.
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
   group whose latest date is too early. Quixote writes these statistics for
-  narrow and unsigned integers, Binary, LargeBinary, LargeUtf8, Date64, Timestamp, Float32 and Float64.
-  Unsigned pruning uses type-ordered bounds. Floating-point bounds exclude
-  NaNs. The scan keeps groups that may contain a NaN matching the filter.
+  every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
+  exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
+  A cut minimum is a prefix of the value. A cut maximum is a prefix whose end is
+  raised, so it still sorts after the value. If one row group has no such prefix,
+  as with 300 bytes of `0xFF`, the column has no maximum in any row group.
 - Quixote writes a page offset index for each column and a column index with
   per-page bounds and null counts. It omits the column index when a bound
   exceeds 256 bytes or the column chunk contains a NaN. A selective filter
@@ -101,6 +117,11 @@ files are unsupported.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.
+  Any other condition on one Utf8 column, such as `upper(name) LIKE 'A%'`, is
+  evaluated once for each dictionary entry that a selected row uses.
+- If no entry of a dictionary passes the filter, the scan skips the pages that
+  use it and the same rows in the other columns. This makes a search for a rare
+  value fast, for example `WHERE user_id = 42`, also when statistics cannot help.
 - Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
   filter from the right input to the left scan. The scan can skip groups
   outside the key range and discard rows before reading other columns.

@@ -2,7 +2,7 @@
 type: Reference
 title: "Parquet reads and writes"
 description: "Describe the optional Parquet reader and writer and their query interfaces."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T18:10:00Z" }
 ---
 
 # Parquet reads and writes
@@ -37,11 +37,34 @@ including transitions, integer DELTA_BINARY_PACKED, data pages V1/V2,
 uncompressed and compressed pages (Zstd, Snappy, LZ4_RAW, Gzip and Brotli; the
 writer offers all but Brotli). Delta encoding is supported for INT32/INT64 storage,
 including Date32 and integer-backed decimals. It uses bounded page views and can
-skip unselected values without materializing a decoded page. Block geometry,
-used widths, varints, padded body lengths and value/null counts are validated.
+skip unselected values without materializing a decoded page. Values unpack
+eight at a time, with AVX2 or NEON where the CPU has it, and a second pass over the
+output adds the deltas. A selective read decodes blocks of 1,024 values and
+takes the selected ones, because a value depends on every delta before it.
+Block geometry, used widths, varints, padded body lengths and value/null counts
+are validated.
 Signed differences and reconstruction follow the format's modular arithmetic.
 The format limits INT32 deltas to 32 bits. DuckDB 2.0 subtracts them in 64 bits
 and can write a 33rd bit, so the reader accepts one and reconstructs modulo 2^32.
+
+A DELTA_LENGTH_BYTE_ARRAY page stores all its string lengths and then all the
+bytes. Loading the page finds where the bytes start from the miniblock headers.
+Each batch then decodes its own lengths and copies its bytes once, because they
+are adjacent. String filters run on the page and copy only the survivors, as for
+PLAIN pages. A batch does not borrow its bytes: DuckDB writes one page for each
+row group, and a few rows would keep tens of megabytes in memory. DELTA_BYTE_ARRAY
+values share prefixes, so that encoding still rebuilds the whole page first.
+
+Text must be valid UTF-8, checked with AVX2 or NEON where the CPU has it, by the
+algorithm of Keiser and Lemire that the simdutf library also uses. A
+string dictionary is checked once, when its page is decoded. An invalid entry is an
+error even if no row uses it, as in DuckDB. From pages of any other encoding,
+`ColumnReader::CheckText` checks the strings that leave the reader: those of a
+plain read, of a selection, and the survivors of a string filter. That covers
+results, keys, expressions, late reads and nested leaves, because all of them take
+their text from there. String filters and `octet_length` that work on the page
+itself do not check it. A new path that returns text has to call `CheckText`.
+
 Nested
 schemas remain unsupported. Other flat types may be omitted, including strings
 and booleans; requesting them fails. External column files, encryption,
@@ -126,7 +149,21 @@ PLAIN payload values use direct addressing; optional fields decode definition
 levels to map logical rows to packed values. Dictionary fields decode and validate
 indices, fetching dictionary values only for survivors. Empty selections advance
 all cursors and validate consumed bytes/indices without copying payload values.
-Page decompression still occurs even if no row survives.
+Page decompression still occurs even if no row survives, except in one case. When
+a dictionary is loaded, the filters on its column alone are tested on the entries
+until one passes. If none does, the data pages that use the dictionary are skipped
+after their headers, and the other filter columns skip the same rows. PLAIN and
+delta pages of the chunk are still filtered by row. A filter that accepts null or
+fails for an entry skips nothing, nor does one that follows a filter that can fail.
+Comparisons with literals are always tested. Other expressions and IN lists with
+more than eight values are tested only if there is at most one entry for 16 rows.
+Damage inside a skipped page is not reported.
+
+If a query reads a string column only for its byte length, the scan returns the
+lengths as Int64 values and copies no text. PLAIN pages store each length before
+its value, DELTA_LENGTH_BYTE_ARRAY pages store the lengths together, and a
+dictionary keeps one length for each entry. A filter on the same column still
+reads the text. DELTA_BYTE_ARRAY pages rebuild their strings first.
 
 If all output-only columns can borrow the current required-PLAIN slice, output
 retains those views and the kernels use the selection directly. Otherwise output
@@ -191,8 +228,10 @@ output uses INT32 at precision 1–9, INT64 at 10–18, and 16-byte big-endian
 FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
 and preserves precision/scale. Arrow
 field/schema metadata is omitted. Empty input produces
-a schema/footer with zero row groups. Statistics, nested types,
-encryption and remote output are outside this writer's scope.
+a schema/footer with zero row groups. Encryption and remote output are outside
+this writer's scope. The footer has a null count for every column chunk and, if
+the chunk holds a value other than NaN, bounds in `min_value` and `max_value`.
+The [user guide](user/parquet.md) says which bounds are cut or left out.
 
 Preparation contexts encode separate columns of one row group in parallel,
 one page per invocation. Each owns its reusable page buffers and compression

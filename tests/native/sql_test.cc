@@ -546,6 +546,18 @@ void DecorrelationEdgeCaseTests() {
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
   }
   {
+    // A parameter inside a subquery that is planned for the outer values it reads.
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE (SELECT SUM(val) FROM items WHERE items.uid < users.id AND items.val > $1) = $2 "
+        "ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 30};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2}));
+  }
+  {
     auto stmt = sql::ParseStatement(
         "SELECT id FROM users WHERE id = $1 "
         "OR id NOT IN (SELECT items.val FROM items WHERE items.uid = users.id AND items.val > users.id + $2) ORDER BY id");
@@ -732,6 +744,25 @@ void SharedCatalogAndDdlTests() {
   s2.Execute("CREATE VIEW v2 AS SELECT id FROM v1");
   s2.Execute("CREATE OR REPLACE VIEW v1 AS SELECT id FROM v2");
   ExpectThrows([&] { (void)s2.Sql("SELECT * FROM v1"); }, ErrorCode::Invalid, "cyclic view");
+
+  // An expression without an alias is named by its text, also when a view is read again.
+  s2.Execute("CREATE VIEW unnamed AS SELECT id, abs(v) + 1234567 FROM base; CREATE VIEW short AS SELECT 1+2;"
+             "CREATE VIEW nested AS SELECT u.id, u.id * 1000000 + 7 FROM unnamed u JOIN unnamed w ON u.id = w.id");
+  const auto names = [](const Schema& schema) {
+    std::vector<std::string> out;
+    for (const auto& field : schema.fields) out.push_back(field.name);
+    return out;
+  };
+  using Names = std::vector<std::string>;
+  const std::string twice = "SELECT * FROM unnamed a JOIN unnamed b ON a.id = b.id";
+  const Names expected{"id", "abs(v) + 1234567", "id_1", "abs(v) + 1234567_1"};
+  CHECK(names(s2.Sql(twice).schema()) == expected);
+  CHECK((names(s2.Sql("SELECT * FROM short a, short b").schema()) == Names{"1+2", "1+2_1"}));
+  CHECK((names(s2.Sql("SELECT * FROM nested a JOIN nested b ON a.id = b.id").schema()) ==
+         Names{"id", "u.id * 1000000 + 7", "id_1", "u.id * 1000000 + 7_1"}));
+  s2.Execute("CREATE TABLE copied AS " + twice);
+  CHECK(names(s2.GetTableSchema("copied")) == expected);
+  s2.Execute("DROP TABLE copied; DROP VIEW nested; DROP VIEW short; DROP VIEW unnamed");
 
   // SHOW TABLES, DESCRIBE, EXPLAIN, EXPLAIN ANALYZE, DROP VIEW/TABLE
   auto shown = s2.Sql("SHOW TABLES").Collect();
@@ -952,12 +983,12 @@ void ReviewRegressionTests() {
   }
 
   // Round-2 review regressions (9b6d0eb):
-  // 1. Effective AST depth across composed parenthesized chains (OR, comma-FROM, UNION ALL)
+  // 1. Effective AST depth across composed parenthesized chains (+, comma-FROM, UNION ALL)
   {
-    std::string composed = "TRUE";
+    std::string composed = "1";
     for (int wrap = 0; wrap < 5; ++wrap) {
       std::string next = "(" + composed;
-      for (int i = 0; i < 300; ++i) next += " OR TRUE";
+      for (int i = 0; i < 300; ++i) next += " + 1";
       next += ")";
       composed = std::move(next);
     }

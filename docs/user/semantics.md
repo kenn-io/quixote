@@ -30,6 +30,36 @@ there is none. The chosen value can vary with execution order. Within a group
 its result is nullable only if its input is; without a group it is always
 nullable, because no input still returns one row.
 
+`median()`, `quantile_cont(fraction)` and `quantile_disc(fraction)` ignore nulls
+and return null when nothing is left. The continuous form interpolates between
+the two nearest values. It returns Float64 for integers, a microsecond
+Timestamp for dates, and the input type for floating-point numbers, decimals,
+timestamps and times, rounding decimals and times toward zero. The discrete form
+returns the first value with at least that fraction of the values at or before
+it, and accepts every sortable type. `median()` is continuous where the type
+allows it, and takes the lower middle value of strings, bytes and booleans.
+
+`string_agg(separator, order_by=...)` joins the non-null strings of a group and
+returns null when there are none. `list_agg(order_by=...)` collects every value,
+nulls included, into a list. Without `order_by` the values can come in any
+order, and it can change between runs. Rows that tie come in any order too.
+
+`first(order_by=...)` returns the value in the first row of a group, which can
+be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
+the value in the row where `by` is greatest or least, leaving out rows where
+either is null. Where rows tie, the result can be that of any of them.
+
+`y.corr(x)`, `y.covar_pop(x)`, `y.covar_samp(x)` and `y.regr_slope(x)` return a
+Float64 over the rows where both numbers are present, or null if there are none.
+`covar_samp` of one row is null. An infinity or NaN gives NaN. `corr` is NaN if either number never changes, and
+`regr_slope` is NaN if `x` never does. On several threads the last digits can
+differ between runs.
+
+A group keeps all the values that quantiles, `string_agg()` and `list_agg()`
+need until the end. Groups can spill to disk, but the values of each one must
+fit the query budget together with its result, or the query raises
+`ResourceLimitError`.
+
 | Type | Operations and limits |
 | --- | --- |
 | Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
@@ -182,6 +212,35 @@ flooring to the target unit) across dates, timestamps, or compatible times.
 Calendar interval shifts and `date_diff` compute calendar fields in UTC while
 keeping the input timezone. These date operations propagate nulls and check overflow.
 
+`d.strftime(format)` formats a Date32, Date64 or Timestamp in UTC as Utf8, and
+`s.strptime(format)` parses text into a microsecond Timestamp. Both take the
+specifiers that DuckDB has:
+
+| Specifier | Meaning |
+| --- | --- |
+| `%Y` `%y` `%m` `%d` `%j` | year, year in two digits, month, day, day of the year |
+| `%H` `%I` `%p` `%M` `%S` | hour 00 to 23, hour 01 to 12, AM or PM, minute, second |
+| `%g` `%f` `%n` | the fraction of a second in 3, 6 or 9 digits |
+| `%a` `%A` `%b` `%B` | weekday and month names in English, short and long |
+| `%w` `%u` | weekday from Sunday as 0, weekday from Monday as 1 |
+| `%U` `%W` `%V` `%G` | week from Sunday, week from Monday, ISO week, ISO year |
+| `%z` `%Z` | UTC offset, time zone name |
+| `%x` `%X` `%c` `%%` | `%Y-%m-%d`, `%H:%M:%S`, both of them, a percent sign |
+
+`%-d` and the like leave out leading zeros. The whole text must match the
+format, apart from space around it, and names match in any case. Fields that the
+format lacks come from 1900-01-01 00:00:00. With `%z` the result is a UTC
+timestamp, and with `%n` it has nanoseconds. Parsing does not support `%U`, `%W`,
+`%V`, `%G` or `%Z`, and does not compare a weekday with the date. Text that does
+not match is an error; `try_strptime(format)` returns null for it.
+
+`make_date(year, month, day)`, `make_time(hour, minute, second)` and
+`make_timestamp(year, month, day, hour, minute, second)` build Date32, Time64 and
+Timestamp values in microseconds from integers. Seconds may have a fraction and
+round to a microsecond, and 60 seconds count as the next minute. A row with a
+null part is null, and one with a part out of range is an error, as is a time of
+24:00.
+
 For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
 
@@ -192,7 +251,13 @@ for one Unicode code point, and an optional single non-NUL ASCII `escape`
 character to match wildcards literally. `ilike` uses Unicode simple case
 folding (matching regex `(?i)`), which differs from DuckDB's lowercasing on a
 few characters such as `ſ`/`ς`/`µ`/`İ`.
-`substr(start_1based, length)` counts code points starting at one.
+`substr(start_1based, length)` counts code points starting at one. A negative
+start counts from the end, and zero is the position before the first character.
+Without a length it returns the rest of the string. Start and length can be
+integer expressions; a negative length from an expression returns the
+characters before the start. `slice(first, last)` returns the code points from
+`first` to `last`, both included. Negative positions count from the end, and
+`last` is the end by default.
 `strpos(needle)` returns the one-based Unicode code-point position of the first
 match as Int64, `1` for an empty needle, or `0` when absent. These operations
 preserve nulls.
@@ -232,6 +297,11 @@ line anchors, and `(?i)` for Unicode simple case folding. Scope flags with `(?i:
 The binder rejects lookarounds, pattern backreferences, repeat counts above 1,000
 and patterns exceeding its size or nesting limits.
 
+These forms, which DuckDB accepts, also raise an error: `\b`, `\B`, `\A`, `\z`, `\C`,
+Unicode classes such as `\pL`, `\x` and octal escapes, `\Q...\E`, classes such as
+`[[:alpha:]]`, named groups, the flag `U`, flags that are turned off as in `(?-i)`,
+and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
+
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
 `lower()` and `upper()` change ASCII letters only. For example, uppercasing
@@ -247,7 +317,12 @@ wins, and characters in `from_chars` with no counterpart in `to_chars` are
 removed; `LargeUtf8` widens if either the input or `to_chars` is `LargeUtf8`).
 `trim()`, `ltrim()` and `rtrim()` remove Unicode
 space separators (category Zs) from both ends, the start or the end,
-respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
+respectively. Tabs and line breaks are preserved. With an argument, as in
+`trim("xy")`, they remove any of its code points instead. `hex()` returns the
+upper-case hexadecimal digits of the bytes of a string or binary value, or of an
+integer without leading zeros; a negative integer has the 16 digits of its
+64-bit form. `md5()` returns the digest of the bytes as 32 lower-case digits.
+`s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
@@ -372,6 +447,12 @@ rows the same way. The optional `filter` expression sees fields from both
 inputs, including suffixed names. Only pairs where it evaluates to true count
 as matches. Semi and anti joins return the original columns of the kept side.
 
+With a `filter`, a join of any kind can leave out its keys, as in
+`left.join(right, how="left", filter=qe.col("start") < qe.col("time"))`. It then
+tests every pair of rows, so its time grows with the product of the two row
+counts, and it keeps its right input in memory as a cross join does. Give at
+least one key where you can.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans
@@ -440,7 +521,10 @@ page, dictionary or group table can exhaust the budget even when streaming.
 `metadata_logical_bytes`. Logical imported/metadata totals are not RSS or unique
 physical bytes. The lifetime peaks for working, reserved and held memory are
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes`. These
-maxima can occur at different times.
+maxima can occur at different times. `kept_bytes` is freed memory that the
+runtime keeps for its next queries. It counts towards the runtime's
+`memory_limit` but not towards any query's budget, and goes back to the system
+first when used or held memory needs the room.
 
 ## Errors
 
@@ -459,6 +543,7 @@ release all exported objects.
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
+| "Parquet file changed since planning" | A file was written, replaced or given other permissions after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
 

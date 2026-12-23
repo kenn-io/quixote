@@ -245,6 +245,12 @@ bool LikeStringDynamic(std::string_view text, std::string_view pattern, char esc
   return token == pattern.size();
 }
 
+static size_t PrevCharacter(std::string_view text, size_t pos) {
+  --pos;
+  while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80) --pos;
+  return pos;
+}
+
 // Unicode Space_Separator (Zs). ASCII controls such as tab are not separators.
 static bool IsSpaceSeparator(std::string_view character) {
   return character == " " || character == "\u00a0" || character == "\u1680" ||
@@ -262,6 +268,21 @@ std::string_view TrimSpaces(std::string_view text, bool left, bool right) {
     size_t begin = text.size() - 1;
     while (begin && (static_cast<unsigned char>(text[begin]) & 0xc0) == 0x80) --begin;
     if (!IsSpaceSeparator(text.substr(begin))) break;
+    text.remove_suffix(text.size() - begin);
+  }
+  return text;
+}
+
+std::string_view TrimCharacters(std::string_view text, std::string_view characters, bool left, bool right) {
+  // A whole UTF-8 character never matches in the middle of another one.
+  while (left && !text.empty()) {
+    const auto end = NextCharacter(text, 0);
+    if (characters.find(text.substr(0, end)) == characters.npos) break;
+    text.remove_prefix(end);
+  }
+  while (right && !text.empty()) {
+    const auto begin = PrevCharacter(text, text.size());
+    if (characters.find(text.substr(begin)) == characters.npos) break;
     text.remove_suffix(text.size() - begin);
   }
   return text;
@@ -309,20 +330,32 @@ static size_t AdvanceCharacters(std::string_view text, size_t pos, uint64_t coun
 }
 
 std::string_view Substring(std::string_view text, int64_t start, int64_t length) {
-  // SQL intersects the requested one-based interval with the string.
-  if (start <= 0) {
-    if (start <= 1 - length) return {};
-    length -= 1 - start;
-    start = 1;
-  }
+  if (start <= 0) return Substring(text, Int128{start}, Int128{length});
   const auto begin = AdvanceCharacters(text, 0, start - 1);
   return text.substr(begin, AdvanceCharacters(text, begin, length) - begin);
 }
 
-static size_t PrevCharacter(std::string_view text, size_t pos) {
-  --pos;
-  while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80) --pos;
-  return pos;
+// The characters in [begin, end), counted from zero, that `text` has.
+static std::string_view CharacterRange(std::string_view text, Int128 begin, Int128 end) {
+  begin = std::max<Int128>(begin, 0);
+  end = std::min<Int128>(end, text.size());  // There are no more characters than bytes.
+  if (begin >= end) return {};
+  const auto first = AdvanceCharacters(text, 0, static_cast<uint64_t>(begin));
+  return text.substr(first, AdvanceCharacters(text, first, static_cast<uint64_t>(end - begin)) - first);
+}
+
+std::string_view Substring(std::string_view text, Int128 start, Int128 length) {
+  start += start < 0 ? Int128{CountCharacters(text)} : Int128{-1};
+  return CharacterRange(text, std::min(start, start + length), std::max(start, start + length));
+}
+
+std::string_view SliceString(std::string_view text, Int128 first, Int128 last) {
+  if (first < 0 || last < 0) {
+    const Int128 past_end = Int128{CountCharacters(text)} + 1;
+    if (first < 0) first += past_end;
+    if (last < 0) last += past_end;
+  }
+  return CharacterRange(text, first - 1, last);
 }
 
 std::string_view LeftString(std::string_view text, uint64_t count, bool negative) {

@@ -63,7 +63,9 @@ class PageInput {
     if (next != pages.end() && next->first_row == row && (next->offset == offset_ || next == pages.begin()))
       locations_ = {next, pages.end()};
   }
-  bool Prepare(uint64_t skip_rows = 0);
+  // Skips the body of a data page that ends within skip_rows, or whose values
+  // are dictionary indices if skip_indices is set.
+  bool Prepare(uint64_t skip_rows = 0, bool skip_indices = false);
   Page Take();
   // A sequential chunk can contain index pages after its final leaf value.
   bool FinishChunk();
@@ -81,7 +83,7 @@ class PageInput {
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
  private:
-  bool PreparePage(uint64_t skip_rows, bool trailing = false);
+  bool PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing = false);
   void Request(std::size_t bytes);
   std::shared_ptr<QueryBudget> budget_;
   int64_t offset_, remaining_;

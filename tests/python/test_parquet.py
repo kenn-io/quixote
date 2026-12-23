@@ -1047,10 +1047,13 @@ def test_grouped_semi_join_reads_each_file_projection(tmp_path, replace_path):
             other = tmp_path / "replacement.parquet"
             pq.write_table(pa.table({"k": [2, 1], "price": [80, 90]}), other, compression="zstd")
             other.replace(path)
-        out = session.scan_parquet(path, columns=["k", "price"]).join(groups, "k")
-        values = pa.table(out.select("price", "avg").collect()).to_pydict()
-        assert values == ({"price": [90], "avg": [4.0]} if replace_path else
-                          {"price": [10, 20], "avg": [4.0, 4.0]})
+        out = session.scan_parquet(path, columns=["k", "price"]).join(groups, "k").select("price", "avg")
+        if replace_path:
+            # The first scan was planned over the file that is gone.
+            with pytest.raises(OSError, match="changed since planning"):
+                out.collect()
+        else:
+            assert pa.table(out.collect()).to_pydict() == {"price": [10, 20], "avg": [4.0, 4.0]}
 
 
 def test_nested_join_defers_later_key_in_rejected_group(tmp_path):
@@ -1688,23 +1691,27 @@ def test_reversed_footer_bounds(tmp_path, indexed, dtype):
         assert pa.table(scan.filter(k == expected[0]).collect())["k"].to_pylist() == expected[:1]
         selected = scan.filter((k >= expected[0]) & (k <= expected[-1]))
         assert pa.table(selected.collect())["k"].to_pylist() == expected
-        # The zero null count still rules out this group using the cached footer.
-        path.write_bytes(b"")
-        assert pa.table(scan.filter(k.is_null()).collect()).num_rows == 0
+        # The zero null count still rules out this group, so its damaged data is not read.
+        corrupt_data_page(path, 0, 0)
+        damaged = session.scan_parquet(path)
+        assert pa.table(damaged.filter(k.is_null()).collect()).num_rows == 0
+        with pytest.raises(ValueError):
+            damaged.collect()
 
 
 @pytest.mark.parametrize("indexed", [False, True])
 def test_footer_prefix_prunes_disjoint_and_all_null_groups(tmp_path, indexed):
     path = tmp_path / "pruned.parquet"
     pq.write_table(pa.table({"k": ["ant", "bee", None, None]}), path,
-                   row_group_size=2, write_page_index=indexed)
+                   row_group_size=2, write_page_index=indexed, use_dictionary=False)
+    # Only the footer is usable. One group has byte bounds and the other has
+    # only its null count.
+    for group in range(2):
+        corrupt_data_page(path, group, 0)
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(path)
-        # Only the cached footer is available. One group has usable byte
-        # bounds and the other has only its null count.
-        path.write_bytes(b"")
         assert pa.table(scan.filter(qe.col("k").starts_with("key-003")).collect()).num_rows == 0
-        with pytest.raises(OSError, match="truncated"):
+        with pytest.raises(ValueError):
             scan.collect()
 
 

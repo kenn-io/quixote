@@ -73,6 +73,25 @@ def test_v2_keeps_rows_and_groups_and_replaces_plain(tmp_path):
     assert manifest["rewrite"]["columns"]["orders"]["key"]["after"]["encodings"] == ["DELTA_BINARY_PACKED"]
 
 
+def test_results_on_rewritten_files_name_their_source(tmp_path):
+    _dataset(tmp_path / "source")
+    prepare_parquet.rewrite(tmp_path / "source", tmp_path / "v2", threads=1)
+    original, rewritten = (harness.dataset_origin(tmp_path / name) for name in ("source", "v2"))
+    assert original["rewrite"] is None
+    assert rewritten["rewrite"]["source_manifest_sha256"] == original["manifest_sha256"]
+    assert rewritten["manifest_sha256"] != original["manifest_sha256"]
+    assert rewritten["rewrite"]["parquet_version"] == "V2"
+    assert rewritten["files_sha256"] != original["files_sha256"]
+
+    # Other answers and other notes in the manifest, but the same tables.
+    manifest = json.loads((tmp_path / "source/manifest.json").read_text())
+    manifest["queries"], manifest["threads"] = {}, 99
+    (tmp_path / "source/manifest.json").write_text(json.dumps(manifest))
+    changed = harness.dataset_origin(tmp_path / "source")
+    assert changed["files_sha256"] == original["files_sha256"]
+    assert changed["manifest_sha256"] != original["manifest_sha256"]
+
+
 def test_partitioned_dataset(tmp_path):
     source = tmp_path / "source"
     (source / "tables/hits").mkdir(parents=True)
