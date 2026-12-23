@@ -209,5 +209,8 @@ def test_parameters_beside_a_file_that_is_not_known(series, types):
     import quixote.adbc
 
     with quixote.adbc.connect() as connection, connection.cursor() as cursor:
-        joined = cursor.adbc_prepare(f"SELECT count(*) FROM {series} s JOIN read_parquet(?) p ON TRUE")
-        assert joined.types == [*types, pa.string()]
+        # Planning stops at the file, so it only reaches a series that comes before it.
+        before = cursor.adbc_prepare(f"SELECT count(*) FROM {series} s JOIN read_parquet(?) p ON TRUE")
+        assert before.types == [*types, pa.string()]
+        after = cursor.adbc_prepare(f"SELECT count(*) FROM read_parquet(?) p JOIN {series} s ON TRUE")
+        assert after.types == [pa.string(), *types]
