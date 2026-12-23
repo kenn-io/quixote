@@ -330,6 +330,15 @@ class GroupState {
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
                                std::span<const uint32_t> rows) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
+  // Makes room for the keys and aggregates of this many groups.
+  void Reserve(size_t groups);
+  // Makes room for that many more groups, growing by an eighth and not to twice the
+  // size. That copies more and wastes less.
+  void ReserveMore(size_t groups);
+  // The memory of those arrays.
+  size_t ReservedBytes() const;
+  // Gives back the room of the groups that KeepTopK dropped.
+  void ShrinkToFit();
   // With an empty lookup, reserve only if every partial and any retained
   // winners of disjoint partitions fit as separate groups.
   void ReserveReplay(uint64_t rows, uint64_t bytes);

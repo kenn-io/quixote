@@ -2248,6 +2248,61 @@ void HashText64BoundariesAndDiffusion() {
   }
 }
 
+// Rows that start groups wait in the queues, also if they arrive one partition after the
+// other, as the groups of another partitioned grouping do. The partition that serves as
+// the sample comes last here, so each of the others first has far more rows than it. A
+// key that many rows share is grouped, and no other partition with it. The minimum keeps
+// rows with the same key apart until they are grouped.
+void RowsOfNewGroupsWaitInAnyOrder() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  constexpr size_t partitions = 16, chunk_rows = 64, batch_rows = 4096, keys = 32 * batch_rows;
+  auto feed = [&](RadixGroupState& radix, const std::vector<Cell>& rows) {
+    for (size_t first = 0; first < rows.size(); first += batch_rows) {
+      const std::vector<Cell> batch(rows.begin() + first, rows.begin() + std::min(rows.size(), first + batch_rows));
+      const auto input = FixtureBatch(schema, {batch, batch});
+      CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, batch.size(), {}, 4 * batch.size()).empty());
+    }
+  };
+  auto finish = [&](RadixGroupState& radix) {
+    for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+    for (size_t p = 0; p < partitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  };
+  auto grouped = [&](RadixGroupState& radix) {
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    return groups;
+  };
+  std::vector<Cell> all;
+  for (size_t i = 0; i < keys; ++i) all.push_back(int64_t(i * 7919));
+  RadixGroupState usual(&resource, &resource, budget, plan, 2, partitions, chunk_rows, 64 << 10);
+  feed(usual, all);
+  finish(usual);
+  CHECK(grouped(usual) == keys);
+
+  // A small budget makes small blocks, so that a partition has a dozen of them.
+  auto tight = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  RadixGroupState radix(&resource, &resource, tight, plan, 2, partitions, chunk_rows, 64 << 10);
+  radix.Defer();
+  for (size_t p = partitions; p-- > 0;) {
+    std::vector<Cell> rows;
+    for (size_t i = 0; i < usual.targets()[p].state->size(); ++i) rows.push_back(usual.targets()[p].state->Key(i)[0]);
+    feed(radix, rows);
+  }
+  // The sample is grouped, and a few blocks of each other partition.
+  CHECK(grouped(radix) < keys / 2);
+  const size_t before = grouped(radix), queued = radix.queued_bytes();
+  feed(radix, std::vector<Cell>(keys, usual.targets()[3].state->Key(0)[0]));
+  CHECK(radix.queued_bytes() < queued + queued / 4);
+  CHECK(grouped(radix) < before + keys / 8);
+  finish(radix);
+  CHECK(grouped(radix) == keys);
+}
+
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
@@ -3568,6 +3623,66 @@ void PartitionedFilteredAndComputedInputs() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A query that keeps few groups of an input in which almost every row starts one
+// leaves its rows in the queues, and so fits into memory that does not hold all
+// groups. No directory to spill to is set. The other inputs begin in the same way,
+// but then their rows repeat groups, and would not fit if they stayed queued.
+void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"one", Type::Int64, false, {}},
+                       {"v", Type::Int64, true, {}}}, {}};
+  constexpr int64_t kPerBatch = 4096;
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  struct Case {
+    int64_t batches;
+    int64_t (*group)(int64_t row);
+    uint64_t limit;
+  };
+  const Case cases[] = {
+      {40, [](int64_t row) { return row; }, 14 << 20},
+      // Every context sees only new groups at first, and all contexts see the same ones.
+      {120, [](int64_t row) { return row % (5 * kPerBatch); }, 12 << 20},
+      // The rows begin to repeat groups after the first samples.
+      {120, [](int64_t row) { return row < 15 * kPerBatch ? row : row % kPerBatch; }, 16 << 20},
+      // One group, or three, take all or most of the later rows. The partition that is the sample has none of them.
+      {120, [](int64_t row) { return row < 5 * kPerBatch ? row : 7; }, 12 << 20},
+      {80, [](int64_t row) { return row < 5 * kPerBatch || row % 8 == 0 ? row : row % 3; }, 14 << 20},
+  };
+  for (const auto& [batches, group_of, limit] : cases) {
+    std::vector<Batch> input;
+    for (int64_t batch = 0; batch < batches; ++batch) {
+      std::vector<std::vector<Cell>> columns(4);
+      for (int64_t row = batch * kPerBatch; row < (batch + 1) * kPerBatch; ++row) {
+        const int64_t group = group_of(row) * 7919;
+        columns[0].push_back(group % 50 ? Cell{group << 20} : Cell{});
+        columns[1].push_back(group);
+        columns[2].push_back(1);
+        columns[3].push_back(row % 11 ? Cell{row * 31 % 1000003} : Cell{});
+      }
+      input.push_back(FixtureBatch(schema, columns));
+    }
+    const auto table = session.FromTable(Table::FromBatches(schema, input));
+    const auto v = Col("v");
+    // Staged rows with one key become one row if the query only counts and adds. Extremes keep them apart.
+    const std::vector<Expr> sums{CountRows().Alias("n"), v.Sum().Alias("s"), v.Avg().Alias("m")};
+    const std::vector<Expr> extremes{CountRows().Alias("n"), v.Max().Alias("hi"), v.Min().Alias("lo")};
+    const std::pair<Query, uint64_t> queries[] = {
+        {table.GroupBy({Col("a"), Col("b")}, sums).Sort({{"s", true}, {"b"}}).Limit(10), limit},
+        {table.GroupBy({Col("b"), Col("one")}, extremes).Sort({{"hi", true}, {"b"}}).Limit(7, 3), limit},
+        // Many groups have the count of the last one that is kept, and all of them stay until the end.
+        {table.GroupBy({Col("b")}, sums).Sort({{"n"}, {"b", true}}).Limit(5), 64 << 20},
+        {table.GroupBy({Col("a"), Col("b")}, extremes).Filter(Col("n").Greater(Lit(int64_t{1})))
+             .Sort({{"lo"}, {"b"}}).Limit(10), 64 << 20},
+        {table.GroupBy({Col("b")}, {v.CountDistinct().Alias("d")}).Sort({{"d", true}, {"b"}}).Limit(10), 64 << 20},
+    };
+    for (const auto& [query, memory] : queries) {
+      const auto expected = SortedRows(query.Collect({.max_contexts = 1}));
+      CHECK(SortedRows(query.Collect({.memory_limit = memory, .max_contexts = 4})) == expected);
+      CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    }
+  }
+}
+
 // Heavy skew: 4,096 cold keys, then 90% of the rows on one key, for the cache of repeated keys.
 void PartitionedHotKeyCache() {
   using namespace quixote::detail;
@@ -3817,6 +3932,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      RowsOfNewGroupsWaitInAnyOrder();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       GrowthBytesCoverTheNextBatch();
 #endif
@@ -3844,6 +3960,7 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
       DistinctAggregatesStayOffThePartitions();
+      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
