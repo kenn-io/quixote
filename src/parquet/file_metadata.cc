@@ -912,7 +912,7 @@ class GroupDecoder {
 
  public:
   // Adds the row group at `in` to `out`, in the footer that begins at `footer`. If this throws,
-  // the positions in `out` can be more than its row groups need.
+  // `out` can hold more positions than its row groups need.
   static void Read(In& in, const uint8_t* footer, const LeafPlan& plan, GroupList& out) {
     ReadGroup(in, footer, &plan, out);
   }
@@ -1161,17 +1161,15 @@ class GroupDecoder {
 // Finish reads the rest again. A wrong guess costs time and nothing else.
 class SplitList {
  public:
-  static constexpr size_t kPieceBytes = 64 << 10;
-
   // `in` starts at the header of the list, in the footer that begins at `footer`.
-  SplitList(CompactReader in, const uint8_t* footer, const LeafPlan& plan)
+  SplitList(CompactReader in, const uint8_t* footer, const LeafPlan& plan, size_t piece_bytes)
       : footer_(footer), plan_(&plan), count_(in.Sequence().count), end_(in.end()) {
     // The header of the column list with the number of columns, and that of the first field.
     constexpr size_t kStartBytes = 4;
     const std::string_view bytes(reinterpret_cast<const char*>(in.position()), in.remaining());
     pieces_.push_back({in.position(), end_, {}, {}});
-    for (auto from = kPieceBytes; from + kPieceBytes < bytes.size(); from += kPieceBytes) {
-      const auto at = bytes.substr(from, kPieceBytes).find(bytes.substr(0, kStartBytes));
+    for (auto from = piece_bytes; from + piece_bytes < bytes.size(); from += piece_bytes) {
+      const auto at = bytes.substr(from, piece_bytes).find(bytes.substr(0, kStartBytes));
       if (at == bytes.npos) continue;
       pieces_.back().stop = in.position() + from + at;
       pieces_.push_back({pieces_.back().stop, end_, {}, {}});
@@ -1179,7 +1177,8 @@ class SplitList {
   }
   size_t pieces() const { return pieces_.size(); }
 
-  // Reads one piece, on any thread. Finish judges what cannot be read.
+  // Reads one piece, on any thread. `ends` counts the row groups that are whole. Finish
+  // judges what cannot be read.
   void Read(size_t index) noexcept {
     auto& [begin, stop, groups, ends] = pieces_[index];
     CompactReader in(begin, end_);
@@ -1188,11 +1187,7 @@ class SplitList {
         GroupDecoder::Read(in, footer_, *plan_, groups);
         ends.push_back(static_cast<uint32_t>(in.position() - footer_));
       }
-    } catch (...) {
-      groups.rows.resize(ends.size());
-      groups.indexed.resize(ends.size());
-      groups.positions.resize(ends.size() * plan_->slot_count);
-    }
+    } catch (...) {}
   }
 
   // After every piece was read. Leaves `in` after the list, or fails as a single pass would.
@@ -1202,17 +1197,14 @@ class SplitList {
     in = {pieces_.front().begin, end_};
     for (auto& [begin, stop, groups, ends] : pieces_) {
       if (begin == in.position() && left && !ends.empty()) {
+        // The last piece does not know where the list ends and can have read more.
         const auto take = std::min<size_t>(left, ends.size());
         in = {footer_ + ends[take - 1], end_};
         left -= take;
-        if (out.rows.empty() && take == ends.size()) {
-          out = std::move(groups);
-        } else {
-          out.rows.insert(out.rows.end(), groups.rows.begin(), groups.rows.begin() + take);
-          out.indexed.insert(out.indexed.end(), groups.indexed.begin(), groups.indexed.begin() + take);
-          out.positions.insert(out.positions.end(), groups.positions.begin(),
-                               groups.positions.begin() + take * plan_->slot_count);
-        }
+        out.rows.insert(out.rows.end(), groups.rows.begin(), groups.rows.begin() + take);
+        out.indexed.insert(out.indexed.end(), groups.indexed.begin(), groups.indexed.begin() + take);
+        out.positions.insert(out.positions.end(), groups.positions.begin(),
+                             groups.positions.begin() + take * plan_->slot_count);
       }
       for (; left && in.position() < stop; --left) GroupDecoder::Read(in, footer_, *plan_, out);
     }
@@ -1242,12 +1234,12 @@ void ReadPieces(std::span<SplitList> lists, const Share& share) {
     for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();)
       tasks[i].first->Read(tasks[i].second);
   };
-  if (share && tasks.size() > 1) share(tasks.size() - 1, work);
+  if (share.run && tasks.size() > 1) share.run(tasks.size() - 1, work);
   else work();
 }
 
 GroupList ReadList(CompactReader& in, const uint8_t* footer, const LeafPlan& plan, const Share& share) {
-  SplitList list(in, footer, plan);
+  SplitList list(in, footer, plan, share.run ? share.piece_bytes : SIZE_MAX / 2);
   ReadPieces({&list, 1}, share);
   return list.Finish(in);
 }
@@ -1282,7 +1274,7 @@ struct FooterSchema {
   int64_t rows = 0;
 
   // The row groups of another file with this schema, if it has the same.
-  std::optional<SplitList> Match(const Footer& footer, int64_t& file_rows) const {
+  std::optional<SplitList> Match(const Footer& footer, int64_t& file_rows, size_t piece_bytes) const {
     const auto *begin = footer.bytes.get(), *end = begin + footer.length;
     if (!prefix || footer.length < prefix + suffix || !std::equal(rest.begin(), rest.begin() + prefix, begin) ||
         !std::equal(rest.end() - suffix, rest.end(), end - suffix)) return {};
@@ -1290,7 +1282,7 @@ struct FooterSchema {
     try {
       file_rows = in.Int64();
       int16_t id = 3;
-      if (in.Field(id) == CompactReader::List && id == 4) return SplitList(in, begin, *plan);
+      if (in.Field(id) == CompactReader::List && id == 4) return SplitList(in, begin, *plan, piece_bytes);
     } catch (const EngineError&) {}
     return {};
   }
@@ -1510,7 +1502,7 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
 }
 }  // namespace
 
-Footer ReadFooter(const File& file) {
+Footer FooterReader::Read(const File& file) {
   const auto size = file.size();
   if (size < 12) Invalid("Parquet file is too short");
   std::array<std::byte, 4> header;
@@ -1522,10 +1514,22 @@ Footer ReadFooter(const File& file) {
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
   if (!length || length > size - 12) Invalid("invalid Parquet footer length");
-  Footer footer{std::make_unique_for_overwrite<uint8_t[]>(size_t{length} + CompactReader::kPadding), length, size - 8 - length};
-  file.Read(footer.start, std::as_writable_bytes(std::span(footer.bytes.get(), length)));
-  std::memset(footer.bytes.get() + length, 0, CompactReader::kPadding);
-  return footer;
+  const auto bytes = size_t{length} + CompactReader::kPadding;
+  if (bytes > size_ - used_) {
+    // The files of a data set mostly have footers of one size. Leave room for the others,
+    // but do not take much more than this footer asks for.
+    constexpr size_t kMostAhead = 4 << 20;
+    size_ = bytes + std::min(bytes * (std::max<size_t>(files_, 1) - 1), kMostAhead);
+    block_ = std::make_shared_for_overwrite<uint8_t[]>(size_);
+    used_ = 0;
+  }
+  files_ -= files_ != 0;
+  auto* begin = block_.get() + used_;
+  used_ += bytes;
+  const auto start = size - 8 - length;
+  file.Read(start, std::as_writable_bytes(std::span(begin, length)));
+  std::memset(begin + length, 0, CompactReader::kPadding);
+  return {std::shared_ptr<const uint8_t[]>(block_, begin), length, start};
 }
 
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
@@ -1547,7 +1551,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     std::vector<SplitList> lists;
     std::vector<int64_t> rows;
     for (size_t f = files.size(); f < footers.size(); ++f) {
-      auto list = schema.Match(footers[f], rows.emplace_back());
+      auto list = schema.Match(footers[f], rows.emplace_back(), share.piece_bytes);
       if (!list) break;
       lists.push_back(std::move(*list));
     }
@@ -1567,7 +1571,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
   return files;
 }
 
-FooterColumns::FooterColumns(std::unique_ptr<uint8_t[]> footer, size_t footer_bytes,
+FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes,
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
                              std::vector<uint32_t> positions, std::shared_ptr<MemoryLedger> ledger)
     : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
@@ -1620,7 +1624,7 @@ void FooterColumns::Keep(size_t c) const {
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
                           const std::shared_ptr<MemoryLedger>& ledger, const Share& share) {
   std::vector<Footer> footers;
-  footers.push_back(ReadFooter(file));
+  footers.push_back(FooterReader(1).Read(file));
   return std::move(DecodeFooters(std::move(footers), columns, ledger, share).front());
 }
 }  // namespace quixote::detail::parquet_scan

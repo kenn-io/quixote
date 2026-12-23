@@ -33,6 +33,87 @@ bool Failed(const std::shared_ptr<QueryState>& query, ErrorCode code) {
   return false;
 }
 
+// Work that a caller shares with the runtime is done by whoever is free, and by the caller
+// alone if nobody is.
+void SharedWork() {
+  auto runtime = MakeTestRuntime({2, 1, MiB});
+  Session session(runtime, MiB / 2);
+  const auto binding = RuntimeAccess::Bind(session);
+  const auto caller = std::this_thread::get_id();
+  std::atomic<int> tasks{0}, inside{0}, helped{0};
+  const auto work = [&] {
+    ++inside;
+    while (tasks.fetch_sub(1) > 0) helped += std::this_thread::get_id() != caller;
+    --inside;
+  };
+  const auto alone = [&] {
+    tasks = 100;
+    helped = 0;
+    RuntimeAccess::Share(binding, 8, work);
+    return tasks < 0 && !inside && !helped;
+  };
+  {
+    // The caller cannot leave before a second thread has come in, and Share not before it is out.
+    std::latch both(2);
+    std::atomic<int> out{0};
+    RuntimeAccess::Share(binding, 8, [&] { both.arrive_and_wait(); ++out; });
+    CHECK(out == 2);
+  }
+  {
+    // An error of the caller must not leave a helper behind that still uses its locals.
+    std::latch both(2);
+    std::atomic<int> out{0};
+    bool thrown = false;
+    try {
+      RuntimeAccess::Share(binding, 1, [&] {
+        both.arrive_and_wait();
+        if (std::this_thread::get_id() == caller) throw EngineError(ErrorCode::Invalid, "caller");
+        ++out;
+      });
+    } catch (const EngineError& error) { thrown = std::string_view(error.what()) == "caller"; }
+    CHECK(thrown && out == 1);
+  }
+  {
+    // Every CPU thread is held until Share has returned.
+    std::latch started(2), release(1);
+    auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      started.count_down();
+      release.wait();
+      return InvokeResult::Finished;
+    }, MiB / 4, {}, 2);
+    started.wait();
+    CHECK(alone());
+    release.count_down();
+    busy->Wait();
+  }
+  {
+    // So is all of the runtime's memory.
+    std::latch started(1), release(1);
+    Session large(runtime, MiB);
+    auto holder = RuntimeAccess::Start(large, [&](QueryState&, std::size_t) {
+      started.count_down();
+      release.wait();
+      return InvokeResult::Finished;
+    });
+    started.wait();
+    CHECK(alone());
+    release.count_down();
+    holder->Wait();
+  }
+  // A CPU thread that shares its own work does not wait for the others.
+  bool nested = false;
+  RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    int done = 0;
+    RuntimeAccess::Share(binding, 8, [&] { ++done; });
+    nested = done == 1;
+    return InvokeResult::Finished;
+  })->Wait();
+  CHECK(nested);
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+  runtime->Close();
+  CHECK(alone());
+}
+
 void InitialGrantSafety() {
   auto runtime = MakeTestRuntime({1, 1, 64 * 1024});
   Session session(runtime, 32 * 1024);
@@ -1373,6 +1454,7 @@ int main() {
   try {
     HostDefaultsAndCgroupParsing();
     InitialGrantSafety();
+    SharedWork();
 #ifdef QUIXOTE_TEST_TBB
     ReadyQueryReturnsTheSharedTbbWorker();
     ExternalWorkerLimitPreservesQueryFairness();

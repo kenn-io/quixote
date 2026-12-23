@@ -18,6 +18,7 @@ struct IndexBlock {
   bool valid(int64_t end) const {
     return offset >= 4 && offset < end && length > 0 && length <= end - offset;
   }
+  bool operator==(const IndexBlock&) const = default;
 };
 struct PageLocation {
   int64_t offset, first_row;
@@ -34,10 +35,12 @@ struct ColumnRange {
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   void Validate(int64_t rows, int64_t footer_start) const;
+  bool operator==(const ColumnRange&) const = default;
 };
 struct ColumnIndexes {
   IndexBlock offsets, bounds;
   int64_t data_offset = 0;
+  bool operator==(const ColumnIndexes&) const = default;
 };
 
 // The metadata of the selected columns of one file. A footer describes every
@@ -57,7 +60,7 @@ class FooterColumns {
 
   // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
   // Every chunk has been checked.
-  FooterColumns(std::unique_ptr<uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
+  FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
                 std::vector<int64_t> rows, std::vector<uint32_t> positions,
                 std::shared_ptr<MemoryLedger>);
   ~FooterColumns();
@@ -82,7 +85,7 @@ class FooterColumns {
   const uint8_t* Position(size_t group, const Source::Leaf& leaf) const {
     return footer_.get() + positions_[group * slots_ + leaf.slot];
   }
-  std::unique_ptr<uint8_t[]> footer_;
+  std::shared_ptr<const uint8_t[]> footer_;
   size_t footer_bytes_;
   std::shared_ptr<const Sources> sources_;
   std::vector<int64_t> rows_;
@@ -118,11 +121,21 @@ struct FileMetadata : FileLayout {
 };
 // The end of a file, read but not decoded.
 struct Footer {
-  std::unique_ptr<uint8_t[]> bytes;
+  std::shared_ptr<const uint8_t[]> bytes;
   uint32_t length;
   int64_t start;
 };
-Footer ReadFooter(const File&);
+// Reads the footers of a data set into shared blocks of memory. With a buffer for each
+// file, the kernel took longer to provide their pages than to copy the bytes.
+class FooterReader {
+ public:
+  explicit FooterReader(size_t files) : files_(files) {}
+  Footer Read(const File&);
+ private:
+  size_t files_;  // Left to read.
+  std::shared_ptr<uint8_t[]> block_;
+  size_t used_ = 0, size_ = 0;
+};
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns.
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,

@@ -5,8 +5,12 @@
 #include "scan.h"
 
 namespace quixote::detail::parquet_scan {
-// Runs `work` here and on up to `helpers` other threads, which take tasks from the same counter.
-using Share = std::function<void(size_t helpers, const std::function<void()>& work)>;
+// Threads that can help to decode footers.
+struct Share {
+  // Runs `work` here and on up to `helpers` other threads. It takes tasks from a shared counter.
+  std::function<void(size_t helpers, const std::function<void()>& work)> run;
+  size_t piece_bytes = 64 << 10;  // About 0.1 ms of work.
+};
 
 // Private storage boundary; implementations perform exact positional reads.
 class File {

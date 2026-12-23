@@ -417,6 +417,7 @@ struct BoundMetadata {
                 std::optional<std::vector<std::string>> columns, const Share& share)
       : data{} {
     // Reading can wait for a disk, so it stays on this thread. The others only decode.
+    FooterReader reader(paths.size());
     std::vector<Footer> footers;
     std::vector<std::pair<std::string, LocalFile::Version>> files;
     footers.reserve(paths.size());
@@ -424,7 +425,7 @@ struct BoundMetadata {
     for (const auto& path : paths) {
       auto absolute = PathText(std::filesystem::absolute(PathFromText(path)));
       const LocalFile input(absolute);
-      footers.push_back(ReadFooter(input));
+      footers.push_back(reader.Read(input));
       files.emplace_back(std::move(absolute), input.version());
     }
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share);
@@ -2547,9 +2548,9 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
-  const auto share = [&](size_t helpers, const std::function<void()>& work) {
+  const detail::parquet_scan::Share share{[&](size_t helpers, const std::function<void()>& work) {
     detail::RuntimeAccess::Share(binding, helpers, work);
-  };
+  }};
   if (expanded.size() == 1) {
     auto scan = detail::parquet_scan::MakeScan(
         detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns),
