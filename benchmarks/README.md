@@ -2,24 +2,38 @@
 
 ## Comparing engines
 
+[How we benchmark](../docs/benchmarking.md) has the rules: what we measure, with which
+settings, and what must be true before we publish a number. This page is about the tools.
+
 `tpch/suite.py` and `clickbench/suite.py` run every engine on the same files,
 threads and cores, check each answer, and write one result file per engine and
 thread count. `engines.py` lists the configurations of the other engines, with
 their settings, what each keeps in memory between queries and a link to its
-documentation. One rule holds for all engines: defaults, unless another setting makes
-the engine faster over a whole suite, and never the result of an earlier query.
-Quixote follows it too, so a suite gives it the memory limits and I/O threads of a
-program that sets none. Unless `--engines` says otherwise, the suites run one
+documentation. A suite gives Quixote the memory limits and I/O threads of a program that
+sets none. Unless `--engines` says otherwise, the suites run one
 configuration per engine. A chart shows one configuration of an engine and names its
 settings. If a directory holds more, choose with `--exclude-engine`.
 
-Before a sweep that we publish, we choose a day. Every engine runs in the newest
-stable release that was out by then, and none changes until the sweep is complete.
+`--condition` is required, because it says what a time means:
+
+- `warm-session`: each engine runs in one process, and every query once untimed before it
+  counts.
+- `first-run`: `first_run.py` starts a new process for every query. The clock starts when
+  the engine runs but knows no table. The report has the time to register the tables that
+  the query uses (`register_ms`), the time of the query (`query_ms`) and their sum. Before
+  each process the driver reads what the page cache lacks of the files.
+
+The condition is in the name of every result, such as `duckdb-64t-first-run.json`, and in
+every report. A directory holds one condition. The chart code refuses a report without one,
+and a chart that would mix the two. `suite.json` also records what each engine read from the
+disk.
 
 If an engine cannot run a query, `suite.json` records the query and the error, and
 the suite goes on with the next engine. It ends with an error, and running it again
 tries only what is missing. A result that the suite would measure differently today is
-set aside as `*.failed.json`, at every thread count.
+set aside as `*.failed.json`, at every thread count. So is a result during which other
+programs kept more than `--max-background-cpus` of the socket busy over any 20 seconds.
+Only `--lock` makes a suite record that for every query.
 
 Our scripts call an engine from Python, and such a call can slow it down. With
 `--check-clients` a suite also runs each query through the engine's own client,
@@ -77,7 +91,7 @@ same lock file to every benchmark on it:
 
 ```sh
 uv run --no-sync python benchmarks/tpch/suite.py \
-  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
+  --condition warm-session --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
   --engines duckdb,duckdb-metadata-cache --threads 64,32,16,8,4,2,1 \
   --max-background-cpus 0.5 --lock build/machine.lock
 ```
@@ -88,12 +102,13 @@ again for the next one. Only CPU use during the turns counts as noise.
 
 `quixote-sql` registers Parquet paths and reads their footers for every query.
 `quixote-sql-open` registers opened scans, which keep their footers in memory
-like DuckDB's metadata cache does. It also opens the files before the timer starts;
-the other engines open them for each query, which takes them very little time. `quixote-sql-open-keys` also declares the
+like DuckDB's metadata cache does. In a warm session it also opens the files before the
+timer starts; the other engines open them for each query, which takes them very little
+time. `quixote-sql-open-keys` also declares the
 primary keys of the TPC-H specification, which Quixote then trusts without
 checking them. Published rows declare none.
 
-A suite keeps one runtime and one session with its tables for all queries of Quixote,
+A warm session keeps one runtime and one session with its tables for all queries of Quixote,
 as our DuckDB script keeps one connection (`--one-runtime` in the runners). The peak
 memory of a query then comes from a profile of its first, untimed run.
 

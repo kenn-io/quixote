@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
+#include <numbers>
 #include "c_locale.h"
 
 namespace quixote::detail {
@@ -497,6 +498,28 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
 }
 }
 
+static double EvaluateMath(MathFunction function, double x) {
+  switch (function) {
+    case MathFunction::Sin: return std::sin(x);
+    case MathFunction::Cos: return std::cos(x);
+    case MathFunction::Tan: return std::tan(x);
+    case MathFunction::Cot: return 1.0 / std::tan(x);
+    case MathFunction::Asin: return std::asin(x);
+    case MathFunction::Acos: return std::acos(x);
+    case MathFunction::Atan: return std::atan(x);
+    case MathFunction::Sinh: return std::sinh(x);
+    case MathFunction::Cosh: return std::cosh(x);
+    case MathFunction::Tanh: return std::tanh(x);
+    case MathFunction::Asinh: return std::asinh(x);
+    case MathFunction::Acosh: return std::acosh(x);
+    case MathFunction::Atanh: return std::atanh(x);
+    case MathFunction::Cbrt: return std::cbrt(x);
+    case MathFunction::Degrees: return x * (180.0 / std::numbers::pi);
+    case MathFunction::Radians: return x * (std::numbers::pi / 180.0);
+  }
+  return x;
+}
+
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
                       const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out,
                       const QueryState* query) {
@@ -955,6 +978,56 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                            expr.op == Op::Log10 ? std::log10(x) :
                            expr.op == Op::Log2 ? std::log2(x) : std::exp(x);
           out.values[row] = std::bit_cast<int64_t>(r);
+          break;
+        }
+        case Op::MathFunction:
+          out.values[row] = std::bit_cast<int64_t>(EvaluateMath(static_cast<MathFunction>(expr.value),
+                                                                ToDouble(ReadLane(left, row), expr.left->type)));
+          break;
+        case Op::Atan2:
+          out.values[row] = std::bit_cast<int64_t>(std::atan2(ToDouble(ReadLane(left, row), expr.left->type),
+                                                              ToDouble(ReadLane(right, row), expr.right->type)));
+          break;
+        case Op::IsNan: case Op::IsInfinite: case Op::IsFinite: {
+          const double x = ToDouble(ReadLane(left, row), expr.left->type);
+          out.values[row] = expr.op == Op::IsNan ? std::isnan(x) : expr.op == Op::IsInfinite ? std::isinf(x) : std::isfinite(x);
+          break;
+        }
+        case Op::Gcd: case Op::Lcm: {
+          Int128 a = ReadLane(left, row), b = ReadLane(right, row);
+          if (a < 0) a = -a;
+          if (b < 0) b = -b;
+          Int128 divisor = a, rest = b;
+          while (rest) divisor = std::exchange(rest, divisor % rest);
+          // The multiple of two UInt64 values may not fit even here.
+          const Int128 factor = expr.op == Op::Gcd ? 1 : divisor ? a / divisor : 0;
+          const Int128 value = expr.op == Op::Gcd ? divisor : b;
+          failed = factor && value > INT64_MAX / factor;
+          if (!failed) out.values[row] = static_cast<int64_t>(factor * value);
+          break;
+        }
+        case Op::BitwiseAnd: out.values[row] = static_cast<int64_t>(ReadLane(left, row) & ReadLane(right, row)); break;
+        case Op::BitwiseOr: out.values[row] = static_cast<int64_t>(ReadLane(left, row) | ReadLane(right, row)); break;
+        case Op::BitwiseXor: out.values[row] = static_cast<int64_t>(ReadLane(left, row) ^ ReadLane(right, row)); break;
+        case Op::BitwiseNot: {
+          const Int128 flipped = ~ReadLane(left, row);
+          const Int128 mask = (Int128{1} << expr.type.integer_bits()) - 1;
+          out.values[row] = static_cast<int64_t>(expr.type.is_unsigned_integer() ? flipped & mask : flipped);
+          break;
+        }
+        case Op::ShiftLeft: {
+          const auto value = ReadLane(left, row), count = ReadLane(right, row);
+          const int bits = expr.type.integer_bits();
+          const int value_bits = bits - !expr.type.is_unsigned_integer();
+          // Nothing may leave the type: a count of 64 is only possible for zero.
+          failed = value < 0 || count < 0 || (value && (count >= bits || value >> static_cast<int>(value_bits - count) != 0));
+          if (!failed) out.values[row] = value ? static_cast<int64_t>(value << static_cast<int>(count)) : 0;
+          break;
+        }
+        case Op::ShiftRight: {
+          const auto count = ReadLane(right, row);
+          out.values[row] = count < 0 || count >= expr.type.integer_bits()
+                                ? 0 : static_cast<int64_t>(ReadLane(left, row) >> static_cast<int>(count));
           break;
         }
         case Op::Power: {

@@ -81,6 +81,21 @@ Use `FROM read_vortex('sales.vortex')` to read a file or
 Both require [Vortex support](vortex.md) in Python or C++. The ADBC driver
 cannot read or write Vortex files.
 
+## Generate numbers
+
+`FROM range(stop)` counts from 0 up to, but not including, `stop`.
+`FROM range(start, stop, step)` starts and steps where you say, and the step may be
+negative. `generate_series` takes the same arguments and includes `stop`:
+
+```sql
+SELECT i FROM range(3) t(i);                    -- 0, 1, 2
+SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
+```
+
+The column is a `BIGINT` with the name of the function, or of the alias if you give
+one. The arguments must be constants or parameters, not columns of another table.
+Dates are not supported yet.
+
 ## Scripts, views and tables
 
 `session.execute(script)` runs one or more statements separated by semicolons
@@ -113,7 +128,9 @@ another statement modified it meanwhile.
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
 full precision, so `TIMESTAMP(1)` stores milliseconds rather than rounding to
-one digit. `TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset,
+one digit. `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_US`, `TIMESTAMP_NS` and
+`TIME_NS` name the same types, also before a literal:
+`TIMESTAMP_S '2024-01-01'`. `TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset,
 while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
@@ -203,6 +220,16 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
+  `cbrt`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `atan2(y, x)` and the
+  inverse and hyperbolic functions `asin` to `atanh` also return `DOUBLE`.
+  `isnan`, `isinf` and `isfinite` test a number.
+- `gcd(a, b)` and `lcm(a, b)` return `BIGINT`. `&`, `|`, `<<`, `>>`, `~` and
+  `xor(a, b)` work on integers. `<<` raises an error when it would lose a bit or
+  when the value or the count is negative; PostgreSQL drops the bits.
+- `x ^ y` and `x ** y` are powers and return `DOUBLE`. As in DuckDB and
+  PostgreSQL, `-3 ^ 2` is 9, `2 ^ 3 ^ 2` is 64, the operators `&`, `|`, `<<` and
+  `>>` have one precedence below `+`, so `1 | 2 & 3` is 3, and `~1 + 1` is
+  `~(1 + 1)`.
 - `SUM` of signed integers returns `int64`, not a decimal.
 - `CAST` and `::` round to match DuckDB: floating-point to integer rounds ties
   to even, while decimal, string, and floating-point-to-decimal casts round
@@ -411,7 +438,8 @@ specification under `QUALIFY`.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
-  does, as in DuckDB; PostgreSQL returns null.
+  does, as in DuckDB; PostgreSQL returns null. `regr_count(y, x)` is the number of
+  those rows.
 - `ORDER BY` inside other aggregates has no effect where the order cannot matter.
   It is an error in a floating-point `sum` or `avg`, in the variance functions and
   in those of two numbers such as `corr`, where it can change the result.

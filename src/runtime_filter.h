@@ -21,6 +21,10 @@ class RuntimeFilter {
   RuntimeFilter(const RuntimeFilter&) = delete;
   RuntimeFilter& operator=(const RuntimeFilter&) = delete;
   ~RuntimeFilter() { ReleaseWords(); }
+  static uint64_t ExactWords(int64_t low, int64_t high) { return (uint64_t(high) - uint64_t(low)) / 64 + 1; }
+  // Whether an exact map of `words` is worth its memory for `rows` keys. Small
+  // maps fit in L1. Avoid a large sparse map for a few keys.
+  static bool WorthExact(uint64_t words, size_t rows) { return words <= 4096 || words <= rows / 2 + 1; }
   void ClearRange(size_t begin, size_t end);
   void Insert(int64_t key);
   // Exact maps count newly inserted keys in [low, high]. A caller using
@@ -56,6 +60,10 @@ class RuntimeFilter {
   bool covers(int64_t first, int64_t last) const;
   const int64_t low, high;
   std::span<const uint64_t> words() const { return {words_, word_count_}; }
+  // Selects a word. An exact map has as many words as its key range needs, so
+  // its lookups must first drop keys outside [low, high]. Other maps have a
+  // power of two and take any key.
+  uint64_t index_mask() const { return index_mask_; }
  private:
   RuntimeFilter(int64_t, int64_t, size_t rows, size_t max_bytes, std::pmr::memory_resource*,
                 bool prefer_exact, bool defer_zero, std::span<const int64_t> probe_sample);
@@ -68,6 +76,7 @@ class RuntimeFilter {
   std::pmr::memory_resource* resource_;
   uint64_t* words_ = nullptr;
   size_t word_count_ = 0;
+  uint64_t index_mask_ = 0;
   std::pmr::vector<int64_t> pruning_keys_;
   uint64_t distinct_ = 0;
   uint8_t fold_shift_ = 0;
