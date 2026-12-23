@@ -233,7 +233,9 @@ struct RuntimeState : MemoryObserver {
     query.has_cpu_ready_.store(false, std::memory_order_release);
   }
 
-  void FailLocked(QueryState& query, std::exception_ptr error) noexcept {
+  // Keeps the first error. A later one stays with the caller, who frees it without the lock: an exception of
+  // the host can own a stream, whose destructor takes the lock.
+  void FailLocked(QueryState& query, std::exception_ptr&& error) noexcept {
     if (query.phase_ == QueryState::Phase::Done || query.phase_ == QueryState::Phase::Finalizing) return;
     if (!query.error_) query.error_ = std::move(error);
     StopLocked(query);
@@ -462,7 +464,7 @@ struct RuntimeState : MemoryObserver {
           --query->cpu_running_;
           query->cpu_queued_.fetch_sub(1, std::memory_order_release);
           cpu_queued_total.fetch_sub(1, std::memory_order_release);
-          FailLocked(*query, error);
+          FailLocked(*query, std::move(error));
           // Even a discarded later exception can release foreign state.
           lock.unlock();
           error = {};
@@ -515,6 +517,7 @@ struct RuntimeState : MemoryObserver {
     const auto cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
     std::exception_ptr error;
     try {
+      const Frame frame(*this);
       QueryState::StreamRead read;
       {
         std::lock_guard lock(mutex);

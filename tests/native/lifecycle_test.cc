@@ -276,6 +276,42 @@ void WorkerDropsTheStreamOfAnException() {
   CHECK(alive.expired());
 }
 
+// A query has failed already when a second read of it throws. Nobody gets that exception, so the worker
+// destroys it, and with it a stream.
+void WorkerDropsTheStreamOfASecondException() {
+  auto runtime = MakeTestRuntime({1, 3, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, reading{1}, failed{1}, released{1};
+  struct HostError : std::runtime_error {
+    explicit HostError(ResultStream stream)
+        : runtime_error("second"), stream(std::make_shared<ResultStream>(std::move(stream))) {}
+    std::shared_ptr<ResultStream> stream;
+  };
+  std::optional<ResultStream> stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  bool started[2]{};
+  auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+    if (std::exchange(started[context], true)) return detail::InvokeResult::Waiting;
+    state.StartStreamRead([&, context] {
+      if (context == 0) {
+        reading.wait();
+        throw std::runtime_error("first");
+      }
+      reading.count_down();
+      failed.wait();
+      throw HostError(*std::exchange(stream, std::nullopt));
+    });
+    return detail::InvokeResult::Waiting;
+  }, {}, [&] { failed.count_down(); }, 2);
+  released.wait();  // Hangs if the stream goes while the runtime is locked.
+  std::string error;
+  try { query->Wait(); }
+  catch (const std::exception& e) { error = e.what(); }
+  CHECK(error == "first");
+}
+
 // The session has the result of a query, and frees it. That wakes the runtime while the host still
 // holds a lock around the destructor, which it also takes when it hears of the cancel.
 void DroppedSessionFreesItsTablesUnderALock() {
@@ -584,6 +620,7 @@ int main() {
     WorkerDestroysTheSessionOfItsSource();
     WorkerDestroysTheRuntime();
     WorkerDropsTheStreamOfAnException();
+    WorkerDropsTheStreamOfASecondException();
     DroppedSessionFreesItsTablesUnderALock();
     TwoThreadsDropTheSameQuery();
     CallerDestroysTheSessionOfAQuery();
