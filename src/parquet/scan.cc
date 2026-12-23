@@ -2728,10 +2728,11 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
     return std::make_shared<Plan>(std::move(file), kept.bound);
   }
   for (size_t f = 0; f < paths.size(); ++f) {
-    // The scan opens the files by the paths in `parts`.
+    // The scan opens the files by the paths in `parts`. Reading the footers would have opened them
+    // here. NFS asks its server about a file when it is opened, but not for each look at its path.
     const auto& part = *kept.bound->parts[f];
     if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path ||
-        LocalFile::VersionAt(part.path) != part.version) return {};
+        LocalFile(part.path).version() != part.version) return {};
   }
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
