@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:29:06Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:45:46Z" }
 ---
 
 # SQL
@@ -665,6 +665,14 @@ for the per-query numbers and 1 to 64 core scaling.
   nested parentheses or 15 nested subqueries. Windows gives a thread 1 MiB. To
   run deeper statements there, start the thread with a larger stack. Python's own
   threads on macOS already have one.
+- **Columns computed from each other.** If each of some 15 nested subqueries or
+  common table expressions uses a computed column of the one before it twice, the
+  query raises an error. With more uses it takes fewer levels, and with fewer
+  levels the query can be slow. This holds only for a column that can fail on a
+  row, such as `a % b`, decimal arithmetic with 38 digits or a cast that can
+  overflow, and for text and structs. `a % 10`, `a // 10` and `a % nullif(b, 0)`
+  are fine. Store the result of an inner query in a table first, and go on from
+  there.
 
 SQL handles large multi-join workloads inside tight memory budgets. Drop down
 to the [Python](python.md) or [C++](cpp.md) plan API when you want manual
