@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:16:50Z" }
 ---
 
 # C++
@@ -72,10 +72,12 @@ the query uses them.
   `Query::Join` takes the right query, two key lists, a `JoinType`, an optional
   filter and a suffix for duplicate names; use `JoinType::Right` or
   `JoinType::Full` for right or full outer joins, and empty key lists for
-  `JoinType::Cross`. Sort with `query.Sort({{"key"}, {"total", true}})` (here,
-  ascending `key` then descending `total`). Call `Collect()` for a table or
-  `Stream()` for a move-only cursor; both accept `ExecutionOptions` with
-  `memory_limit` and `max_contexts`.
+  `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
+  instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
+  See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
+  Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
+  descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
+  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
 
 ## Read your own data source
 

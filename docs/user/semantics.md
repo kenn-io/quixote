@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:16:50Z" }
 ---
 
 # Behavior and limits
@@ -476,6 +476,31 @@ With a `filter`, a join of any kind can leave out its keys, as in
 tests every pair of rows, so its time grows with the product of the two row
 counts, and it keeps its right input in memory as a cross join does. Give at
 least one key where you can.
+
+### The latest row at a time
+
+`trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
+its symbol at or before the trade's time. It keeps every left row once, in its
+order, and the right columns are null where there is no such row. Like a left
+join it also keeps the right key and time, with the suffix, so that you can tell
+how old the match is.
+
+- `within=timedelta(seconds=5)` leaves out matches that lie further away. A
+  distance of exactly five seconds still counts. For an integer time, pass an integer.
+- `strict=True` leaves out right rows with exactly the same time.
+- `direction="forward"` takes the first row at or after the time instead.
+- Leave out `by` for a single series, or list several columns. Use `left_on`,
+  `right_on`, `left_by` and `right_by` where the names differ.
+
+Neither input has to be sorted. If several right rows share the nearest time, the
+last one in the order of the input counts, or the first one with
+`direction="forward"`. A null in a key or a time matches nothing. The time must be
+a timestamp, date, time of day or integer of the same type on both sides. Keys can
+be integers, strings, bytes, booleans, dates, timestamps and times, but not
+floating-point numbers or decimals.
+
+The right input is held in memory and cannot spill to disk. It is fastest if the
+rows of each series lie together in the order of time, because it is then not sorted.
 
 ## Execution and lifetimes
 
