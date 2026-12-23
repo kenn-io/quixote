@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 #include "quixote/batch.h"
 
 namespace quixote {
@@ -22,6 +23,11 @@ struct InValue : std::variant<std::monostate, int64_t, uint64_t, std::string, Bi
   template <std::unsigned_integral T>
     requires (sizeof(T) < sizeof(uint64_t))
   InValue(T value) : variant(std::in_place_type<uint64_t>, value) {}
+};
+struct SortKey {
+  std::string name;
+  bool descending = false;
+  bool nulls_first = false;
 };
 class QUIXOTE_EXPORT Expr {
  public:
@@ -45,6 +51,26 @@ class QUIXOTE_EXPORT Expr {
   Expr VarSamp() const;
   Expr VarPop() const;
   Expr AnyValue() const;
+  // The middle value, or halfway between the two middle ones where the type allows it.
+  Expr Median() const;
+  // The value below which `fraction` of the values lie, from 0 to 1. The continuous
+  // form interpolates between two values, the discrete one returns a value of the input.
+  Expr QuantileCont(double fraction) const;
+  Expr QuantileDisc(double fraction) const;
+  // The non-null strings of a group joined into one, or all values of a group as a list.
+  // Without an order the values can come in any.
+  Expr StringAgg(std::string separator = ",", std::vector<SortKey> order_by = {}) const;
+  Expr ListAgg(std::vector<SortKey> order_by = {}) const;
+  // The value in the first row of a group, which can be null. Without an order it is any row.
+  Expr First(std::vector<SortKey> order_by = {}) const;
+  // The value in the row where `by` is least or greatest. Rows where either is null do not count.
+  Expr ArgMin(Expr by) const;
+  Expr ArgMax(Expr by) const;
+  // Statistics of the pairs where this value, y, and `x` are both present.
+  Expr Corr(Expr x) const;
+  Expr CovarPop(Expr x) const;
+  Expr CovarSamp(Expr x) const;
+  Expr RegrSlope(Expr x) const;
   Expr Greater(Expr other) const;
   Expr GreaterEqual(Expr other) const;
   Expr Multiply(Expr other) const;
@@ -118,6 +144,11 @@ class QUIXOTE_EXPORT Expr {
   Expr DateDiffDays(Expr start) const;
   Expr DateAddInterval(std::string unit, Expr count) const;
   Expr DateDiff(std::string unit, Expr start) const;
+  // Formats a date or timestamp, and parses text into a timestamp. A format has strftime
+  // specifiers such as "%Y-%m-%d"; docs/user/semantics.md lists them.
+  Expr Strftime(std::string format) const;
+  Expr Strptime(std::string format) const;
+  Expr TryStrptime(std::string format) const;  // null where Strptime fails
   Expr StructField(std::string name) const;
   Expr MapKeys() const;
   Expr MapValues() const;
@@ -131,9 +162,10 @@ class QUIXOTE_EXPORT Expr {
   Expr ByteLength() const;
   Expr Lower() const;
   Expr Upper() const;
-  Expr Trim() const;
-  Expr LTrim() const;
-  Expr RTrim() const;
+  // Remove spaces, or any of the characters in `characters`, from both ends or one.
+  Expr Trim(std::optional<Expr> characters = {}) const;
+  Expr LTrim(std::optional<Expr> characters = {}) const;
+  Expr RTrim(std::optional<Expr> characters = {}) const;
   Expr Concat(Expr other) const;
   Expr IsIn(std::vector<InValue> values) const;
   Expr StartsWith(std::string prefix) const;
@@ -147,7 +179,11 @@ class QUIXOTE_EXPORT Expr {
   Expr RegexpExtract(std::string pattern, int64_t group = 0) const;
   Expr RegexpReplace(std::string pattern, std::string replacement, bool replace_all = false) const;
   Expr SplitPart(std::string delimiter, int64_t part_number) const;
+  // Characters from a position that counts from one, or from the end when it is negative.
   Expr Substr(int64_t start_1based, int64_t length) const;
+  Expr Substr(Expr start_1based, std::optional<Expr> length = {}) const;
+  // Characters `first` to `last`, both included. Negative positions count from the end.
+  Expr Slice(Expr first, std::optional<Expr> last = {}) const;
   Expr Left(Expr count) const;
   Expr Right(Expr count) const;
   Expr LPad(Expr length, std::optional<Expr> pad = {}) const;
@@ -158,6 +194,10 @@ class QUIXOTE_EXPORT Expr {
   Expr InitCap() const;
   Expr Ascii() const;
   Expr Chr() const;
+  // Upper-case hexadecimal digits of a string's bytes, or of an integer as 64 bits.
+  Expr Hex() const;
+  // MD5 digest of a string's bytes, as 32 lower-case hexadecimal digits.
+  Expr Md5() const;
   Expr Translate(Expr from, Expr to) const;
   Expr Sum() const;
   Expr Count() const;
@@ -176,6 +216,9 @@ class QUIXOTE_EXPORT Expr {
   friend QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr>);
   friend QUIXOTE_EXPORT Expr Greatest(std::vector<Expr>);
   friend QUIXOTE_EXPORT Expr Least(std::vector<Expr>);
+  friend QUIXOTE_EXPORT Expr MakeDate(Expr, Expr, Expr);
+  friend QUIXOTE_EXPORT Expr MakeTime(Expr, Expr, Expr);
+  friend QUIXOTE_EXPORT Expr MakeTimestamp(Expr, Expr, Expr, Expr, Expr, Expr);
   friend struct detail::ExprAccess;
   explicit Expr(std::shared_ptr<const detail::ExprNode> node);
   std::shared_ptr<const detail::ExprNode> node_;
@@ -206,6 +249,10 @@ QUIXOTE_EXPORT Expr CountRows();
 QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr> expressions);
 QUIXOTE_EXPORT Expr Greatest(std::vector<Expr> expressions);
 QUIXOTE_EXPORT Expr Least(std::vector<Expr> expressions);
+// Integers, and seconds that may have a fraction. A row out of range is an error.
+QUIXOTE_EXPORT Expr MakeDate(Expr year, Expr month, Expr day);
+QUIXOTE_EXPORT Expr MakeTime(Expr hour, Expr minute, Expr second);
+QUIXOTE_EXPORT Expr MakeTimestamp(Expr year, Expr month, Expr day, Expr hour, Expr minute, Expr second);
 QUIXOTE_EXPORT Expr RowNumber();
 QUIXOTE_EXPORT Expr Rank();
 QUIXOTE_EXPORT Expr DenseRank();

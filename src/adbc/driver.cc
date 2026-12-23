@@ -1019,13 +1019,6 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   return rows;
 }
 
-// The parts in order, as a balanced tree so that many rows do not nest deeply.
-Query UnionAllInOrder(const std::vector<Query>& parts, size_t begin, size_t end) {
-  if (end - begin == 1) return parts[begin];
-  const size_t middle = begin + (end - begin) / 2;
-  return UnionAllInOrder(parts, begin, middle).UnionAll(UnionAllInOrder(parts, middle, end));
-}
-
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
   st.InvalidateActive();
   if (rows_affected) *rows_affected = -1;
@@ -1074,7 +1067,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         parts.push_back(sql::PlanStatement(session, statements.front(), {}, params, {}, exec_time_us));
       }
       if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-      auto execution = StartStream(UnionAllInOrder(parts, 0, parts.size()), *st.connection);
+      auto execution = StartStream(detail::UnionAllInOrder(parts), *st.connection);
       st.SetActive(execution);
       if (cancelled()) {
         st.InvalidateActive();
@@ -1184,7 +1177,7 @@ Schema ExecuteSchema(StatementState& st) {
       std::vector<Query> parts;
       parts.reserve(rows.size());
       for (const auto& params : rows) parts.push_back(sql::PlanStatement(*st.connection->session, stmt, {}, params));
-      return UnionAllInOrder(parts, 0, parts.size()).schema();
+      return detail::UnionAllInOrder(parts).schema();
     }
     if (!rows.empty()) row = std::move(rows.front());
   }

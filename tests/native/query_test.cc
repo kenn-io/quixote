@@ -16,6 +16,7 @@
 #include "test_platform.h"
 
 #include "array_fixture.h"
+#include "collected.h"
 #include "controlled_source.h"
 #include "decimal.h"
 #include "grouping.h"
@@ -24,6 +25,7 @@
 #include "query.h"
 #include "runtime.h"
 #include "kernels.h"
+#include "kernels_visit.h"
 #include "pipeline.h"
 #include "range_selection.h"
 #include "set_ops.h"
@@ -382,6 +384,38 @@ void GreatestLeastTests() {
   threw = false;
   try { (void)Least({}); } catch (const EngineError&) { threw = true; }
   CHECK(threw);
+}
+
+void DateFunctionTests() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"y", Type::Int64, true}, {"d", Type::Int64, false}}};
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{2024, 1969, {}}, {29, 28, 1}})}));
+  const auto date = MakeDate(Col("y"), Lit(int64_t{2}), Col("d"));
+  const auto stamp = MakeTimestamp(Col("y"), Lit(int64_t{2}), Col("d"), Lit(int64_t{23}), Lit(int64_t{59}), Lit(60.0));
+  const auto time = MakeTime(Col("d").Modulo(Lit(int64_t{24})), Lit(int64_t{1}), Lit(2.5));
+  const std::string iso = "%Y-%m-%d";
+  auto result = query.Select({
+      date.Strftime(iso).Equal(LitUtf8("2024-02-29")).Alias("formatted"),
+      // 60 seconds after 23:59 on the last day of February is the first of March.
+      stamp.Strftime("%j %H").Alias("text").Equal(LitUtf8("061 00")).Alias("rolled"),
+      date.Strftime(iso).Strptime(iso).Cast(Type::Date32).Equal(date).Alias("parsed"),
+      LitUtf8("x").TryStrptime(iso).IsNull().Alias("no_match"),
+      time.DateDiff("millisecond", LitTicks(0, Type::Time(TimeUnit::Micro))).Alias("millis"),
+  }).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 0, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 0, {}}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 1, {}}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{1, 1, 1}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{18062500, 14462500, 3662500}));
+  const auto fails = [&](auto&& build) {
+    try { (void)query.Select({build()}).Collect(); } catch (const EngineError& e) { return e.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  CHECK(fails([] { return Col("y").Cast(Type::Date32).Strftime("%Q"); }));
+  CHECK(fails([] { return LitUtf8("x").Strptime("%Y"); }));
+  CHECK(fails([] { return MakeDate(Lit(int64_t{2023}), Lit(int64_t{2}), Lit(int64_t{29})); }));
+  CHECK(fails([] { return MakeTime(Lit(int64_t{24}), Lit(int64_t{0}), Lit(0.0)); }));
 }
 
 void TryCastTests() {
@@ -1724,6 +1758,136 @@ void AggregateStages() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+void QuantilesOfGroups() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{1, 1, 2, {}, 1}, {9, 1, {}, 4, 2}}, 3, true),
+      FixtureBatch(schema, {{1, {}, 1, 3, 3}, {7, 8, {}, 5, 6}}, 1, true)}));
+  const auto tenths = [](const char* name) {
+    return Col(name).Multiply(Lit(10.0)).Round().Cast(Type::Int64).Alias(name);
+  };
+  const auto v = Col("v");
+  auto result = query.GroupBy({Col("k")}, {v.Median().Alias("m"), v.Count().Alias("n"),
+                                          v.QuantileCont(0.9).Alias("c"), v.QuantileDisc(0.5).Alias("d")})
+                    .Select({Col("k"), tenths("m"), Col("n"), tenths("c"), Col("d")}).Sort({{"k"}}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 2, 3, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{45, {}, 55, 60}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{4, 0, 2, 2}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{84, {}, 59, 76}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, {}, 5, 4}));
+  result = query.Select({v.QuantileDisc(1).Alias("top"), v.Sum().Alias("s")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{9}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{42}));
+  CHECK(Values(query.Limit(0).Select({v.QuantileDisc(0).Alias("low")}).Collect()) == (std::vector<Cell>{{}}));
+  for (const double fraction : {-0.5, 1.5}) {
+    bool rejected = false;
+    try { (void)v.QuantileCont(fraction); } catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+    CHECK(rejected);
+  }
+}
+
+void KeptRowsAndPairStatistics() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{1, 1, 2, {}, 1}, {9, 1, {}, 4, 2}}, 3, true),
+      FixtureBatch(schema, {{1, {}, 1, 3, 3}, {7, 8, {}, 5, 6}}, 1, true)}));
+  const auto v = Col("v");
+  const auto twice = v.Multiply(Lit(int64_t{2}));
+  auto result = query.GroupBy({Col("k")}, {v.First({{"v", true, true}}).Alias("null_first"), v.First({{"v"}}).Alias("least"),
+                                          twice.ArgMax(v).Alias("top"), twice.ArgMin(v).Alias("low"),
+                                          twice.RegrSlope(v).Alias("slope"), v.CovarSamp(v).Alias("samp")})
+                    .Select({Col("k"), Col("null_first"), Col("least"), Col("top"), Col("low"),
+                             Col("slope").Cast(Type::Int64), Col("samp").Multiply(Lit(10.0)).Round().Cast(Type::Int64).Alias("samp")})
+                    .Sort({{"k"}}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 2, 3, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{{}, {}, 6, 8}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, {}, 5, 4}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{18, {}, 12, 16}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, {}, 10, 8}));
+  CHECK(Values(result, 5) == (std::vector<Cell>{2, {}, 2, 2}));
+  CHECK(Values(result, 6) == (std::vector<Cell>{149, {}, 5, 80}));
+  result = query.Select({v.CovarPop(v).Alias("pop"), v.Corr(twice).Alias("corr")})
+               .Select({Col("pop").Round().Cast(Type::Int64),
+                        Col("corr").Multiply(Lit(1000.0)).Round().Cast(Type::Int64)}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{7}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1000}));
+}
+
+// Two partial states of one pair each. The product of their differences exceeds a double, half of it does not.
+void MergedPairTotalsKeepLargeNumbers() {
+  using namespace quixote::detail;
+  struct Totals { uint64_t count; double mean_y, mean_x, yy, xx, yx; };
+  const auto bytes = [](double value) {
+    const Totals totals{1, value, value, 0, 0, 0};
+    return std::string(reinterpret_cast<const char*>(&totals), sizeof(totals));
+  };
+  const BoundExpr aggregate{Op::CoMoments, Type::LargeBinary(), true};
+  std::pmr::string state(bytes(0));
+  MergeStored(aggregate, bytes(1.5e154), state);
+  Totals merged;
+  CHECK(state.size() == sizeof(merged));
+  std::memcpy(&merged, state.data(), sizeof(merged));
+  CHECK(merged.count == 2 && merged.mean_y == 7.5e153 && merged.mean_x == 7.5e153);
+  for (const double total : {merged.yy, merged.xx, merged.yx}) CHECK(std::abs(total / 1.125e308 - 1) < 1e-12);
+}
+
+// One group can hold every row, and reading it takes one call. A cancelled query stops inside it.
+void CancelledAggregateStops() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  const auto v = Col("v");
+  std::string numbers(8 * 70000, '\0');
+  for (int64_t i = 0; i < 70000; ++i) {
+    const int64_t value = i * 7919 % 70001;
+    std::memcpy(numbers.data() + 8 * i, &value, sizeof(value));
+  }
+  // Each row is its size, whether it is valid, and its value.
+  std::string rows;
+  for (int64_t i = 0; i < 5000; ++i) {
+    const uint32_t size = 9;
+    rows.append(reinterpret_cast<const char*>(&size), sizeof(size));
+    rows.push_back(1);
+    rows.append(reinterpret_cast<const char*>(&i), sizeof(i));
+  }
+  // Each string is its size and its bytes. So few are compared without a check, so only reading them can stop.
+  std::string strings;
+  for (int64_t i = 0; i < 5000; ++i) {
+    const uint32_t size = 1;
+    strings.append(reinterpret_cast<const char*>(&size), sizeof(size));
+    strings.push_back('a');
+  }
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  for (const auto& [aggregate, bytes] : {std::pair{v.Median(), &numbers}, std::pair{v.ListAgg(), &rows},
+                                         std::pair{v.Cast(Type::Utf8).Median(), &strings}}) {
+    const auto plan = BindSelect(BindInput(schema), {aggregate.Alias("o")});
+    for (const bool cancel : {false, true}) {
+      std::optional<ErrorCode> error;
+      bool valid = false;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+        BudgetResource resource(state.budget());
+        const auto collected = MakeStrings(state.budget(), 1, 8, [&](size_t) { return StringValue(*bytes); });
+        KernelScratch scratch(&resource);
+        scratch.query = &state;
+        if (cancel) session.Cancel();
+        try {
+          valid = IsValid(Evaluate(scratch, *plan.values.front(), {&collected, 1}, 0, 1, {}), 0);
+        } catch (const EngineError& e) {
+          error = e.code();
+        }
+        return cancel ? InvokeResult::Cancelled : InvokeResult::Finished;
+      });
+      try { query->Wait(); } catch (const EngineError&) {}
+      CHECK(error == (cancel ? std::optional(ErrorCode::Cancelled) : std::nullopt));
+      CHECK(valid == !cancel);
+    }
+  }
+}
+
 void OrderedLimits() {
   const Schema schema{{{"x", Type::Int64, true, {{"field", "keep"}}}}, {{"schema", "keep"}}};
   auto runtime = MakeTestRuntime({1, 1, 16 << 20}); Session session(runtime, 4 << 20);
@@ -2817,6 +2981,16 @@ int main() {
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{2})), "é🎉é🎉");
       check_str(LitUtf8("é🎉").Repeat(Lit(int64_t{-1})), "");
       check_str(sliced.Reverse(), "🎉éfac");
+      check_str(sliced.Slice(Lit(int64_t{2}), Lit(int64_t{-2})), "afé");
+      check_str(sliced.Slice(Lit(int64_t{-2})), "é🎉");
+      check_str(sliced.Substr(-2, 1), "é");
+      check_str(sliced.Substr(Lit(int64_t{-2})), "é🎉");
+      check_str(sliced.Substr(Lit(int64_t{3}), Lit(int64_t{-2})), "ca");
+      check_str(LitUtf8("é🎉xé").Trim(LitUtf8("éx")), "🎉");
+      check_str(LitUtf8("xxa").LTrim(LitUtf8("x")).RTrim(LitUtf8("b")), "a");
+      check_str(LitUtf8("é").Hex(), "C3A9");
+      check_str(Lit(int64_t{-1}).Hex(), "FFFFFFFFFFFFFFFF");
+      check_str(LitUtf8("abc").Md5(), "900150983cd24fb0d6963f7d28e17f72");
       auto expect_invalid = [&](Expr expr) {
         bool threw = false;
         try { (void)q.Select({expr}).Collect(); } catch (const EngineError& e) { threw = e.code() == ErrorCode::Invalid; }
@@ -2864,10 +3038,15 @@ int main() {
     MathKernelTests();
     MathFunctionAndBitTests();
     GreatestLeastTests();
+    DateFunctionTests();
     TryCastTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
+    QuantilesOfGroups();
+    KeptRowsAndPairStatistics();
+    MergedPairTotalsKeepLargeNumbers();
+    CancelledAggregateStops();
     StringFlushWriters();
     ParallelSpillPublishRetryPreservesSource();
     OrderedLimits();

@@ -561,6 +561,67 @@ void SpillSmallBatchesWithinQuota(bool narrow) {
   std::filesystem::remove(directory);
 }
 
+// A context that writes to disk cannot do anything else. While several write one
+// flush of a spilled join, another has to go on partitioning.
+void SpillWritersLeaveAContextFree(std::size_t contexts) {
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-writers-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  constexpr std::size_t io_threads = 8;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({contexts, io_threads, 256 << 20, std::filesystem::canonical(directory)});
+  // Hold every I/O thread, so that the writers of the first flush stay busy.
+  Session holder(runtime, 1 << 20), session(runtime, 64 << 20);
+  std::latch held(io_threads), resume(1);
+  std::array<bool, io_threads> asked{};
+  auto hold = RuntimeAccess::Start(holder, [&](QueryState& query, std::size_t index) {
+    if (std::exchange(asked[index], true)) return InvokeResult::Finished;
+    query.StartIO(index, [&] { held.count_down(); resume.wait(); });
+    return InvokeResult::Waiting;
+  }, {}, {}, io_threads);
+  held.wait();
+
+  auto plan = std::make_shared<BoundPlan>(BindInput(schema));
+  auto left = std::make_shared<OutputState>(), right = std::make_shared<OutputState>(),
+       output = std::make_shared<OutputState>();
+  left->finished = true;
+  auto join = BindJoin({std::make_shared<Input>(schema, left), plan}, {std::make_shared<Input>(schema, right), plan},
+                       {"k"}, {"k"}, JoinType::Inner, {}, "_right");
+  std::vector<Cell> keys(8192);
+  for (std::size_t i = 0; i < keys.size(); ++i) keys[i] = i;
+  const auto batch = FixtureBatch(schema, {keys});
+  std::size_t unread = 200;
+  std::atomic<bool> resumed{false}, none_free{false};
+  auto body = MakeJoinPipeline(join, left, right, output, std::make_shared<std::atomic<bool>>(false), contexts, {});
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    if (output->finished) return InvokeResult::Finished;
+    {
+      std::lock_guard lock(right->mutex);
+      if (!right->batch && unread) right->PushBatch(batch), --unread;
+      else if (!right->batch) right->finished = true;
+    }
+    const auto writers = [&] {
+      std::size_t n = 0;
+      for (std::size_t i = 0; i < contexts; ++i) n += state.HasOutstandingIO(i);
+      return n;
+    };
+    const bool writing = writers() != 0;
+    const auto result = body(state, index);
+    // While the writes are held, either no context is left or this one took in rows.
+    const bool full = writers() == contexts;
+    if (full && !resumed) none_free = true;
+    if ((full || (writing && result == InvokeResult::Ready && !state.HasOutstandingIO(index))) &&
+        !resumed.exchange(true)) resume.count_down();
+    // Ask again instead of parking: nothing wakes a context while the writes are held.
+    return result == InvokeResult::Waiting ? InvokeResult::Ready : result;
+  }, {}, {}, contexts);
+  query->Wait();
+  hold->Wait();
+  CHECK(resumed && !none_free);
+  CHECK(runtime->stats().total_spilled_bytes && !runtime->stats().spilled_bytes);
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
+
 void SpillSkewedFullJoin() {
   auto directory = (std::filesystem::temp_directory_path() / "quixote-join-XXXXXX").string();
   CHECK(mkdtemp(directory.data()));
@@ -938,6 +999,21 @@ void ColumnPruningTests() {
       CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
     }
 
+    // The same without keys. Of eight pairs, the three with a < 350 and b = 5 match.
+    for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full,
+                      JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti}) {
+      auto cnt = qa.Join(qb, {}, {}, type, Col("a").Less(Lit(int64_t{350})).And(Col("b").Equal(Lit(int64_t{5}))))
+                   .Select({CountRows().Alias("n")})
+                   .Collect();
+      const int64_t expected = type == JoinType::Inner ? 3
+                             : type == JoinType::Left ? 4
+                             : type == JoinType::Right ? 4
+                             : type == JoinType::Full ? 5
+                             : type == JoinType::LeftSemi ? 3
+                             : 1;
+      CHECK(Values(cnt, 0) == (std::vector<Cell>{expected}));
+    }
+
     // UnionAll with asymmetric throwing column in one branch must keep alignment and still throw.
     auto u_bad = qa.Select({Col("k1"), Col("a").Modulo(Lit(int64_t{0})).Alias("m")});
     auto u_ok = qb.Select({Col("k1"), Col("b").Alias("m")});
@@ -1044,6 +1120,8 @@ int main() {
   NestedSpilledJoinFeedsCrossJoinBuild();
   SpillSmallBatchesWithinQuota(false);
   SpillSmallBatchesWithinQuota(true);
+  SpillWritersLeaveAContextFree(2);
+  SpillWritersLeaveAContextFree(4);
   SpillSkewedFullJoin();
   RightSemiAndRightAntiTests();
   ColumnPruningTests();

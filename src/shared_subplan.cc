@@ -340,6 +340,7 @@ bool EvaluatesOnce(const QueryData& node) {
 class SharedPlanner {
  public:
   void Visit(const QueryData& node) {
+    CheckStack();
     if (!uses_.try_emplace(&node).second) {
       has_repeated_node = true;
       return;
@@ -377,7 +378,8 @@ class SharedPlanner {
       auto& use = uses_.at(&node);
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
-          (required || (optional && !use.probe && !use.streams_to_union && use.needs_values && HasSharedWork(node)));
+          (required || (!use.probe && HasSharedWork(node) &&
+                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);

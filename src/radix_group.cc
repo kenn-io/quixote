@@ -10,6 +10,7 @@
 #include <bit>
 #include <cassert>
 #include <cstring>
+#include <tuple>
 
 namespace quixote::detail {
 namespace {
@@ -21,6 +22,17 @@ constexpr size_t kScatterTileRows = 1024;
 constexpr size_t kTextOffset = 6;
 static_assert(RadixGroupState::kChunkTextBytes <= UINT16_MAX + 1u);
 static_assert(sizeof(RadixGroupLayout::StrRef) == sizeof(uint64_t));
+
+// With one validity byte the next one is free. It counts the further input
+// rows that a staged row stands for.
+constexpr size_t kRepeatOffset = 5;
+constexpr uint8_t kMaxRepeats = UINT8_MAX;
+
+inline uint64_t LoadWord(const std::byte* p) noexcept {
+  uint64_t word;
+  std::memcpy(&word, p, sizeof(word));
+  return word;
+}
 
 inline size_t AlignUp8(size_t n) noexcept { return (n + 7) & ~size_t{7}; }
 
@@ -51,10 +63,10 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
   const size_t K = plan.keys.size();
   const size_t A = plan.values.size();
   layout.valid_bytes = (K + A + 7) / 8;
-  size_t off = AlignUp8(4 + layout.valid_bytes);
+  const size_t keys_begin = AlignUp8(4 + layout.valid_bytes);
+  size_t off = keys_begin;
 
   layout.keys.reserve(K);
-  bool all_fixed_keys = true;
   for (const auto& key : plan.keys) {
     if (key->type.has_byte_offsets()) {
       if (layout.text_offsets.empty() && 4 + layout.valid_bytes <= kTextOffset)
@@ -62,19 +74,20 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
       layout.keys.push_back({KeyKind::Text, off});
       layout.text_offsets.push_back(off);
       off += sizeof(StrRef);
-      all_fixed_keys = false;
     } else if (key->type.id() == TypeId::Decimal128 && key->type.precision() > 18) {
       layout.keys.push_back({KeyKind::WideDecimal128, off});
       off += sizeof(Int128);
-      all_fixed_keys = false;
     } else {
       layout.keys.push_back({KeyKind::Fixed64, off});
       off += sizeof(int64_t);
     }
   }
 
+  const size_t keys_end = off;
+  layout.key_words = (keys_end - keys_begin) / 8;
+
   layout.aggs.reserve(A);
-  bool all_hot_aggs = true;
+  layout.mergeable = layout.valid_bytes == 1;
   for (const auto& agg : plan.values) {
     if (agg->op == Op::CountRows) {
       layout.aggs.push_back({AggKind::CountRows, 0, false});
@@ -85,18 +98,18 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
       if (agg->type == Type::Float64 || in_type.is_floating()) {
         layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
         off += sizeof(int64_t);
-        all_hot_aggs = false;
+        layout.mergeable = false;
       } else if (agg->type.id() == TypeId::Decimal128) {
         const bool wide = (in_type.id() == TypeId::Decimal128 && in_type.precision() > 18) ||
                           in_type == Type::UInt64;
         if (wide) {
           layout.aggs.push_back({AggKind::SumDecimal128, off, true});
           off += sizeof(Int128);
-          all_hot_aggs = false;
         } else {
           layout.aggs.push_back({AggKind::SumDecimal64, off, false});
           off += sizeof(int64_t);
         }
+        layout.checked_sums = true;
       } else {
         layout.aggs.push_back({AggKind::SumInt, off, false});
         off += sizeof(int64_t);
@@ -109,18 +122,19 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
       } else if (in_type.is_floating()) {
         layout.aggs.push_back({AggKind::ExtendedScalar64, off, false});
         off += sizeof(int64_t);
-        all_hot_aggs = false;
+        layout.mergeable = false;
       } else if ((in_type.id() == TypeId::Decimal128 && in_type.precision() > 18) ||
                  in_type == Type::UInt64) {
         layout.aggs.push_back({AggKind::AvgDecimal128, off, true});
         off += sizeof(Int128);
-        all_hot_aggs = false;
+        layout.checked_sums = true;
       } else {
         layout.aggs.push_back({AggKind::AvgDecimal64, off, false});
         off += sizeof(int64_t);
+        layout.checked_sums = true;
       }
     } else {
-      all_hot_aggs = false;
+      layout.mergeable = false;
       const Type in_type = agg->left->type;
       if (in_type.has_byte_offsets()) {
         layout.aggs.push_back({AggKind::ExtendedText, off, false});
@@ -136,7 +150,7 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
     }
   }
   layout.row_stride = AlignUp8(off);
-  layout.hot_cache_eligible = all_fixed_keys && all_hot_aggs && K >= 1 && K <= 2 && A <= 4;
+  layout.has_sums = off > keys_end;
   return layout;
 }
 
@@ -190,22 +204,18 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       targets_(partitions, targets_resource),
       partitions_(table_resource),
       workers_(table_resource) {
+  assert(chunk_rows <= UINT16_MAX);  // The place of a row takes 16 bits in WorkerState::recent.
   for (size_t p = 0; p < partitions; ++p) {
     auto& part = partitions_.emplace_back(table_resource);
     part.queue.reserve(max_recycled_chunks_);
     part.drain_chunks.reserve(max_recycled_chunks_);
     part.free_chunks.reserve(max_recycled_chunks_);
-    part.free_hot_chunks.reserve(kMaxRecycledHotChunks);
   }
   for (size_t i = 0; i < contexts; ++i) {
     auto& w = workers_.emplace_back(table_resource);
     w.staging.reserve(partitions);
     for (size_t p = 0; p < partitions; ++p) w.staging.emplace_back(table_resource);
     w.own_part.assign(partitions, 0);
-    // Start with HotCache disabled and probe lazily with a zero-alloc stack filter
-    // staggered across workers so non-skewed queries avoid HotCache allocation traffic.
-    w.next_hot_probe = 1 + (i & 7);
-    w.hot_enabled = false;
   }
 }
 
@@ -302,56 +312,113 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
 // when this context could not drain it and its queue is past the limit.
 // Waiting for the drain would park this context, and queueing more would grow
 // without bound. From here this context groups the partition's rows itself,
-// as it did before the partitions existed. That holds for the rows the cache
-// of repeated keys would take as well: what the cache already holds for the
-// partition still reaches it when the cache gives those keys up.
+// as it did before the partitions existed.
 void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q) {
   if (!DrainPartitionTry(w, p) &&
       (p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_)) {
     w.own_part[p] = 1;
-    w.owns_parts = true;
   }
 }
 
-void RadixGroupState::FlushHotToPartition(WorkerState& w, size_t p, bool allow_drain) {
-  auto& buf = w.hot_staging[p];
-  if (buf.empty()) return;
-  HotChunk full(table_resource_);
-  full.rows.swap(buf);
-  const size_t n = full.rows.size();
-  full.queued_bytes = full.rows.capacity() * sizeof(HotEvictedRow);
-  const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
-  auto& part = partitions_[p];
-  size_t p_rows = 0;
-  {
-    std::lock_guard lock(part.mu);
-    part.hot_queue.push_back(std::move(full));
-    p_rows = part.queued_rows.fetch_add(n, std::memory_order_relaxed) + n;
-    if (allow_drain && !part.free_hot_chunks.empty()) {
-      buf.swap(part.free_hot_chunks.back().rows);
-      part.free_hot_chunks.pop_back();
+inline std::pair<size_t, size_t> RadixGroupState::HashedTextRange(const StagedChunk& chunk, size_t place) const {
+  const auto* row = chunk.rows.data() + place * layout_.row_stride;
+  uint16_t begin;
+  std::memcpy(&begin, row + kTextOffset, sizeof(begin));
+  // The next string starts in this row or the next one. A second field can
+  // follow a key longer than the chunk target.
+  if (layout_.text_offsets.size() > 1) {
+    uint32_t end;
+    std::memcpy(&end, row + layout_.text_offsets[1], sizeof(end));
+    return {begin, end};
+  }
+  if (place + 1 == chunk.count) return {begin, chunk.text.size()};
+  uint16_t end;
+  std::memcpy(&end, row + layout_.row_stride + kTextOffset, sizeof(end));
+  return {begin, end};
+}
+
+inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, const std::byte* src,
+                                            std::string_view tile_text, const TileStr* texts) const {
+  auto* row = chunk.rows.data() + place * layout_.row_stride;
+  // The hash and the validity bits.
+  if ((LoadWord(row) ^ LoadWord(src)) & ((uint64_t{1} << (8 * kRepeatOffset)) - 1)) return false;
+  if (static_cast<uint8_t>(row[kRepeatOffset]) == kMaxRepeats) return false;
+  if (layout_.text_offsets.empty()) {
+    for (size_t word = 1; word <= layout_.key_words; ++word)
+      if (LoadWord(row + 8 * word) != LoadWord(src + 8 * word)) return false;
+  } else if (!SameTextKey(chunk, place, src, tile_text, texts)) {
+    return false;
+  }
+  if (layout_.has_sums && !AddStagedSums(row, src)) return false;
+  reinterpret_cast<uint8_t&>(row[kRepeatOffset]) += 1;
+  return true;
+}
+
+bool RadixGroupState::SameTextKey(const StagedChunk& chunk, size_t place, const std::byte* src,
+                                  std::string_view tile_text, const TileStr* texts) const {
+  const auto* row = chunk.rows.data() + place * layout_.row_stride;
+  size_t text = 0;
+  for (size_t c = 0; c < layout_.keys.size(); ++c) {
+    const auto& key = layout_.keys[c];
+    if (key.kind != RadixGroupLayout::KeyKind::Text) {
+      const size_t bytes = key.kind == RadixGroupLayout::KeyKind::Fixed64 ? sizeof(int64_t) : sizeof(Int128);
+      if (std::memcmp(row + key.offset, src + key.offset, bytes) != 0) return false;
+      continue;
+    }
+    size_t begin, end;
+    if (c == layout_.hashed_text_key) {
+      if (LoadWord(row + key.offset) != LoadWord(src + key.offset)) return false;
+      std::tie(begin, end) = HashedTextRange(chunk, place);
+    } else {
+      RadixGroupLayout::StrRef ref;
+      std::memcpy(&ref, row + key.offset, sizeof(ref));
+      begin = ref.offset;
+      end = begin + ref.length;
+    }
+    const auto& field = texts[text++];
+    if (field.length != end - begin) return false;
+    if (field.length && std::memcmp(chunk.text.data() + begin, field.Resolve(tile_text).data(), field.length) != 0)
+      return false;
+  }
+  return true;
+}
+
+bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const {
+  auto add = [&]<class T>(size_t offset, bool commit) {
+    T sum, value;
+    std::memcpy(&sum, row + offset, sizeof(T));
+    std::memcpy(&value, src + offset, sizeof(T));
+    if (__builtin_add_overflow(sum, value, &sum)) return false;
+    if (commit) std::memcpy(row + offset, &sum, sizeof(T));
+    return true;
+  };
+  // Check every decimal sum before changing any. Integer sums wrap, and 256
+  // values of an integer average have at most 32 bits each.
+  for (const bool commit : {false, true}) {
+    if (!commit && !layout_.checked_sums) continue;
+    for (const auto& agg : layout_.aggs) {
+      switch (agg.kind) {
+        case RadixGroupLayout::AggKind::SumInt:
+        case RadixGroupLayout::AggKind::AvgInt:
+          if (commit) {
+            const uint64_t sum = LoadWord(row + agg.offset) + LoadWord(src + agg.offset);
+            std::memcpy(row + agg.offset, &sum, sizeof(sum));
+          }
+          break;
+        case RadixGroupLayout::AggKind::SumDecimal64:
+        case RadixGroupLayout::AggKind::AvgDecimal64:
+          if (!add.template operator()<int64_t>(agg.offset, commit)) return false;
+          break;
+        case RadixGroupLayout::AggKind::SumDecimal128:
+        case RadixGroupLayout::AggKind::AvgDecimal128:
+          if (!add.template operator()<Int128>(agg.offset, commit)) return false;
+          break;
+        default:
+          break;
+      }
     }
   }
-  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_))
-    DrainOrTakeBack(w, p, p_rows, total_q);
-}
-
-void RadixGroupState::FlushAllHotCache(WorkerState& w, bool allow_drain) {
-  if (w.hot.empty()) return;
-  for (auto& hs : w.hot) {
-    if (!hs.occupied) continue;
-    HotEvictedRow ev;
-    ev.h32 = hs.h32;
-    ev.key_valid = hs.key_valid;
-    ev.keys[0] = hs.keys[0];
-    ev.keys[1] = hs.keys[1];
-    std::memcpy(ev.counts, hs.counts, sizeof(ev.counts));
-    std::memcpy(ev.sums, hs.sums, sizeof(ev.sums));
-    const size_t p = hs.part;
-    w.hot_staging[p].push_back(ev);
-    if (w.hot_staging[p].size() >= chunk_rows_) FlushHotToPartition(w, p, allow_drain);
-    hs.occupied = 0;
-  }
+  return true;
 }
 
 std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,
@@ -369,10 +436,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
   const size_t stride = layout_.row_stride;
 
   const size_t text_count = layout_.text_offsets.size();
-  const bool should_probe_hot =
-      layout_.hot_cache_eligible && !w.hot_enabled && w.batches_seen >= w.next_hot_probe;
-  bool use_hot = layout_.hot_cache_eligible && w.hot_enabled;
-  size_t hot_hits = 0;
+  if (layout_.mergeable && w.recent.empty()) w.recent.assign(kRecentSlots, 0);
 
   // Keep tile buffers allocated once per worker (<= ~40 KiB, L1/L2 resident).
   const size_t tile_cap = std::min(total_rows, kScatterTileRows);
@@ -541,28 +605,6 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       parts_out[r] = static_cast<uint8_t>(h >> part_shift_);
     }
 
-    // Zero-allocation L1 stack skew probe on the first tile before activating HotCache.
-    if (should_probe_hot && tile_start == 0) {
-      std::array<uint64_t, 256> seen{};
-      size_t sample_hits = 0;
-      for (size_t r = 0; r < n; ++r) {
-        const uint64_t sig = h64[r] | 1ULL;
-        const size_t idx = (sig >> 8) & 255;
-        sample_hits += (seen[idx] == sig);
-        seen[idx] = sig;
-      }
-      if (sample_hits * 10 >= n) {
-        if (w.hot_staging.empty()) w.hot_staging.resize(num_partitions_);
-        if (w.hot.empty()) w.hot.assign(kHotCacheSlots, HotSlot{});
-        w.hot_enabled = true;
-        w.hot_probe_interval = 16;
-        use_hot = true;
-      } else {
-        w.next_hot_probe = w.batches_seen + w.hot_probe_interval;
-        w.hot_probe_interval = std::min<size_t>(w.hot_probe_interval * 2, 128);
-      }
-    }
-
     // 2. Evaluate aggregate inputs into tile_rows (and tile_strs for string aggregates).
     for (size_t a = 0; a < A; ++a) {
       const auto& expr = *plan_.values[a];
@@ -660,174 +702,56 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       }
     }
 
-    // 3. Scatter tile rows into per-partition staging chunks (or adaptive HotCache).
-    auto stage_fixed = [&](size_t p, const std::byte* src) {
+    // 3. Scatter tile rows into per-partition staging chunks. A row first
+    // looks for its key among the rows there. If it finds none, `entry` is
+    // where to note its own place.
+    auto tag = [&](size_t r) { return static_cast<uint32_t>(h64[r] >> 32) & 0xffff0000u; };
+    auto merged = [&](size_t p, size_t r, uint32_t*& entry) {
+      if (!layout_.mergeable) return false;
+      const auto* src = rows_base + r * stride;
+      entry = &w.recent[((h64[r] >> 20) ^ (static_cast<size_t>(src[4]) * 0x9e5)) & (kRecentSlots - 1)];
       auto& st = w.staging[p];
-      if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
-      std::memcpy(st.rows.data() + static_cast<size_t>(st.count) * stride, src, stride);
-      if (++st.count == chunk_rows_) FlushChunkToPartition(w, p);
+      const size_t place = *entry & 0xffff;
+      return place && place <= st.count && (*entry & 0xffff0000u) == tag(r) &&
+             MergeStagedRow(st, place - 1, src, w.tile_text_copy, tile_strs.data() + r * text_count);
     };
-    if (use_hot) {
-      constexpr size_t kHotMask = kHotCacheSlots - 1;
-      HotSlot* hot = w.hot.data();
-      const size_t k0_off = layout_.keys[0].offset;
-      const size_t k1_off = K == 2 ? layout_.keys[1].offset : 0;
-      for (size_t r = 0; r < n; ++r) {
-        if (w.owns_parts && w.own_part[parts_out[r]]) {
-          w.own_rows.push_back(batch_row(r));
-          continue;
-        }
-        const std::byte* src = rows_base + r * stride;
-        uint32_t h32;
-        std::memcpy(&h32, src, sizeof(uint32_t));
-        int64_t k0 = 0, k1 = 0;
-        std::memcpy(&k0, src + k0_off, sizeof(int64_t));
-        if (K == 2) std::memcpy(&k1, src + k1_off, sizeof(int64_t));
-        const uint8_t kv = static_cast<uint8_t>(GetValidBit(src, 0)) |
-                           (K == 2 ? static_cast<uint8_t>(GetValidBit(src, 1) << 1) : 0);
-        HotSlot& hs = hot[h32 & kHotMask];
-        if (hs.occupied && hs.key_valid == kv && hs.keys[0] == k0 && (K == 1 || hs.keys[1] == k1)) {
-          ++hot_hits;
-          for (size_t a = 0; a < A; ++a) {
-            const auto& slot = layout_.aggs[a];
-            if (slot.kind == RadixGroupLayout::AggKind::CountRows) {
-              ++hs.counts[a];
-            } else if (GetValidBit(src, K + a)) {
-              ++hs.counts[a];
-              if (slot.kind != RadixGroupLayout::AggKind::Count) {
-                int64_t val;
-                std::memcpy(&val, src + slot.offset, sizeof(int64_t));
-                hs.sums[a] += val;
-              }
-            }
-          }
-          continue;
-        }
-        // A frequent key can share this slot with many one-off keys. Send
-        // the first miss as a compact row. Only a repeated miss gets a
-        // partial. A hash collision can admit a key early, but only the
-        // full key comparison above can combine rows.
-        if (hs.last_miss != h32) {
-          hs.last_miss = h32;
-          stage_fixed(parts_out[r], src);
-          continue;
-        }
-        if (hs.occupied) {
-          HotEvictedRow ev;
-          ev.h32 = hs.h32;
-          ev.key_valid = hs.key_valid;
-          ev.keys[0] = hs.keys[0];
-          ev.keys[1] = hs.keys[1];
-          std::memcpy(ev.counts, hs.counts, sizeof(ev.counts));
-          std::memcpy(ev.sums, hs.sums, sizeof(ev.sums));
-          const size_t old_p = hs.part;
-          w.hot_staging[old_p].push_back(ev);
-          if (w.hot_staging[old_p].size() >= chunk_rows_) FlushHotToPartition(w, old_p);
-        }
-        hs = {};
-        hs.keys[0] = k0;
-        hs.keys[1] = k1;
-        hs.h32 = h32;
-        hs.key_valid = kv;
-        hs.part = parts_out[r];
-        hs.occupied = 1;
-        for (size_t a = 0; a < A; ++a) {
-          const auto& slot = layout_.aggs[a];
-          if (slot.kind == RadixGroupLayout::AggKind::CountRows) {
-            hs.counts[a] = 1;
-          } else if (GetValidBit(src, K + a)) {
-            hs.counts[a] = 1;
-            if (slot.kind != RadixGroupLayout::AggKind::Count) {
-              int64_t val;
-              std::memcpy(&val, src + slot.offset, sizeof(int64_t));
-              hs.sums[a] = val;
-            }
-          }
-        }
+    for (size_t r = 0; r < n; ++r) {
+      const size_t p = parts_out[r];
+      if (w.own_part[p]) {
+        w.own_rows.push_back(batch_row(r));
+        continue;
       }
-    } else if (text_count == 0) {
-      for (size_t r = 0; r < n; ++r) {
-        const size_t p = parts_out[r];
-        if (w.own_part[p]) {
-          w.own_rows.push_back(batch_row(r));
-          continue;
-        }
-        stage_fixed(p, rows_base + r * stride);
-      }
-    } else if (layout_.hashed_text_key != SIZE_MAX && text_count == 1) {
-      // Every string starts below 64 KiB. A longer string has a chunk
-      // to itself, so its start still fits and its end is the chunk size.
-      for (size_t r = 0; r < n; ++r) {
-        const size_t p = parts_out[r];
-        if (w.own_part[p]) {
-          w.own_rows.push_back(batch_row(r));
-          continue;
-        }
-        auto& st = w.staging[p];
-        const auto text = tile_strs[r].Resolve(w.tile_text_copy);
-        if (st.count && st.text.size() + text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
-        if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
-        auto* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-        std::memcpy(dst, rows_base + r * stride, stride);
-        const auto offset = static_cast<uint16_t>(st.text.size());
-        std::memcpy(dst + kTextOffset, &offset, sizeof(offset));
-        if (st.text.capacity() < 4096) st.text.reserve(4096);
-        if (!text.empty()) st.text.append(text);
-        if (++st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
-      }
-    } else {
-      for (size_t r = 0; r < n; ++r) {
-        const size_t p = parts_out[r];
-        if (w.own_part[p]) {
-          w.own_rows.push_back(batch_row(r));
-          continue;
-        }
-        auto& st = w.staging[p];
-        // Measure total text bytes for this row to keep chunk text bounded cleanly.
+      uint32_t* entry = nullptr;
+      if (merged(p, r, entry)) continue;
+      auto& st = w.staging[p];
+      const auto* texts = tile_strs.data() + r * text_count;
+      if (text_count) {
+        // Every string starts below 64 KiB. A longer string has a chunk
+        // to itself, so its start still fits and its end is the chunk size.
         size_t row_text = 0;
-        for (size_t ts = 0; ts < text_count; ++ts) {
-          row_text += tile_strs[r * text_count + ts].length;
-        }
+        for (size_t ts = 0; ts < text_count; ++ts) row_text += texts[ts].length;
         if (row_text > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "row text exceeds 4 GiB staging limit");
-        if (st.count > 0 && (st.text.size() + row_text >= kChunkTextBytes ||
-                             st.text.size() > UINT32_MAX - row_text)) {
-          FlushChunkToPartition(w, p);
-        }
-        if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
+        if (st.count && st.text.size() + row_text >= kChunkTextBytes) FlushChunkToPartition(w, p);
         if (st.text.capacity() < 4096) st.text.reserve(4096);
-        std::byte* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
-        std::memcpy(dst, rows_base + r * stride, stride);
-        // Store the start of every field, including NULL. The next
-        // offset also terminates the first key, whose slot holds its hash.
-        for (size_t ts = 0; ts < text_count; ++ts) {
-          const auto& field = tile_strs[r * text_count + ts];
-          if (ts == 0 && layout_.hashed_text_key != SIZE_MAX) {
-            const auto offset = static_cast<uint16_t>(st.text.size());
-            std::memcpy(dst + kTextOffset, &offset, sizeof(offset));
-          } else {
-            const RadixGroupLayout::StrRef ref{static_cast<uint32_t>(st.text.size()), field.length};
-            std::memcpy(dst + layout_.text_offsets[ts], &ref, sizeof(ref));
-          }
-          if (field.length) st.text.append(field.Resolve(w.tile_text_copy));
-        }
-        if (++st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
       }
-    }
-  }
-
-  ++w.batches_seen;
-  if (use_hot) {
-    // Disable HotCache if hit rate on this batch is below 5%, backing off re-probes exponentially.
-    if (hot_hits * 20 < total_rows) {
-      FlushAllHotCache(w, true);
-      for (size_t p = 0; p < num_partitions_; ++p) FlushHotToPartition(w, p, true);
-      std::pmr::vector<HotSlot>(table_resource_).swap(w.hot);
-      w.hot_enabled = false;
-      w.next_hot_probe = w.batches_seen + w.hot_probe_interval;
-      w.hot_probe_interval = std::min<size_t>(w.hot_probe_interval * 2, 1024);
-    } else {
-      w.hot_enabled = true;
-      w.hot_probe_interval = 16;
+      if (st.rows.empty()) st.rows.resize(chunk_rows_ * stride);
+      auto* dst = st.rows.data() + static_cast<size_t>(st.count) * stride;
+      std::memcpy(dst, rows_base + r * stride, stride);
+      // Store the start of every field, including NULL. The next offset
+      // also terminates the first key, whose slot holds its hash.
+      for (size_t ts = 0; ts < text_count; ++ts) {
+        if (ts == 0 && layout_.hashed_text_key != SIZE_MAX) {
+          const auto offset = static_cast<uint16_t>(st.text.size());
+          std::memcpy(dst + kTextOffset, &offset, sizeof(offset));
+        } else {
+          const RadixGroupLayout::StrRef ref{static_cast<uint32_t>(st.text.size()), texts[ts].length};
+          std::memcpy(dst + layout_.text_offsets[ts], &ref, sizeof(ref));
+        }
+        if (texts[ts].length) st.text.append(texts[ts].Resolve(w.tile_text_copy));
+      }
+      ++st.count;
+      if (st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
+      else if (entry) *entry = tag(r) | st.count;
     }
   }
   return w.own_rows;
@@ -837,21 +761,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   auto& w = workers_[worker];
   if (w.eof_flushed) return;
   w.eof_flushed = true;
-  FlushAllHotCache(w, false);
   for (size_t p = 0; p < num_partitions_; ++p) {
-    if (!w.hot_staging.empty() && !w.hot_staging[p].empty()) {
-      HotChunk rem(table_resource_);
-      rem.rows.swap(w.hot_staging[p]);
-      const size_t n = rem.rows.size();
-      rem.queued_bytes = rem.rows.capacity() * sizeof(HotEvictedRow);
-      queued_bytes_.fetch_add(rem.queued_bytes, std::memory_order_relaxed);
-      auto& part = partitions_[p];
-      std::lock_guard lock(part.mu);
-      part.hot_queue.push_back(std::move(rem));
-      part.queued_rows.fetch_add(n, std::memory_order_relaxed);
-    } else if (!w.hot_staging.empty()) {
-      std::pmr::vector<HotEvictedRow>(table_resource_).swap(w.hot_staging[p]);
-    }
     auto& st = w.staging[p];
     if (st.count) {
       StagedChunk rem(table_resource_);
@@ -870,7 +780,7 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
       std::pmr::string(table_resource_).swap(st.text);
     }
   }
-  std::pmr::vector<HotSlot>(table_resource_).swap(w.hot);
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.recent);
   std::pmr::vector<std::byte>(table_resource_).swap(w.tile_rows);
   std::pmr::vector<uint64_t>(table_resource_).swap(w.tile_h64);
   std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_part);
@@ -885,8 +795,6 @@ size_t RadixGroupState::PendingRows() const {
   for (const auto& part : partitions_) rows += part.queued_rows.load(std::memory_order_relaxed);
   for (const auto& w : workers_) {
     for (const auto& st : w.staging) rows += st.count;
-    for (const auto& staged : w.hot_staging) rows += staged.size();
-    for (const auto& slot : w.hot) rows += slot.occupied;
   }
   return rows;
 }
@@ -895,8 +803,6 @@ size_t RadixGroupState::PendingBytes() const {
   size_t bytes = queued_bytes_.load(std::memory_order_relaxed);
   for (const auto& w : workers_) {
     for (const auto& st : w.staging) bytes += static_cast<size_t>(st.count) * layout_.row_stride + st.text.size();
-    for (const auto& rows : w.hot_staging) bytes += rows.size() * sizeof(HotEvictedRow);
-    for (const auto& slot : w.hot) bytes += slot.occupied ? sizeof(HotEvictedRow) : 0;
   }
   return bytes;
 }
@@ -970,12 +876,6 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     std::memcpy(&hash, rows + r * stride + layout_.keys[text_key].offset, sizeof(hash));
     return hash;
   };
-  auto text_offset = [&](size_t r) -> size_t {
-    if (r == n) return chunk.text.size();
-    uint16_t offset;
-    std::memcpy(&offset, rows + r * stride + kTextOffset, sizeof(offset));
-    return offset;
-  };
   // Start the slot loads together, then fetch likely entries and their
   // bytes. Group IDs aren't needed yet, so reuse their buffer for the
   // candidates. Intern always probes the current table and checks the key.
@@ -1010,17 +910,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
       if (ks.kind == RadixGroupLayout::KeyKind::Fixed64) {
         std::memcpy(&kbuf[r * K + c], src + ks.offset, sizeof(int64_t));
       } else if (c == text_key) {
-        const size_t off = text_offset(r);
-        // The next string starts in this row or the next one. A
-        // second field can follow a key longer than the chunk target.
-        size_t end;
-        if (layout_.text_offsets.size() == 1) {
-          end = text_offset(r + 1);
-        } else {
-          uint32_t next;
-          std::memcpy(&next, src + layout_.text_offsets[1], sizeof(next));
-          end = next;
-        }
+        const auto [off, end] = HashedTextRange(chunk, r);
         const std::string_view sv(chunk.text.data() + off, end - off);
         // The offsets alone identify an empty string. NULL was handled
         // above, and every present empty key in this chunk has the same ID.
@@ -1058,6 +948,10 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     state.MapKeysWithSwiss(*part.swiss, *part.temp, kbuf, vbuf, hbuf, gids);
   }
 
+  // How many input rows a staged row stands for.
+  auto repeats = [&](size_t r) -> uint64_t {
+    return layout_.mergeable ? 1 + static_cast<uint64_t>(rows[r * stride + kRepeatOffset]) : 1;
+  };
   auto* accs = state.accumulators().data();
   for (size_t a = 0; a < A; ++a) {
     const auto& as = layout_.aggs[a];
@@ -1065,11 +959,11 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
     const size_t bit_idx = K + a;
     switch (as.kind) {
       case RadixGroupLayout::AggKind::CountRows:
-        for (size_t r = 0; r < n; ++r) ++accs[static_cast<size_t>(gids[r]) * A + a].count;
+        for (size_t r = 0; r < n; ++r) accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r);
         break;
       case RadixGroupLayout::AggKind::Count:
         for (size_t r = 0; r < n; ++r) {
-          accs[static_cast<size_t>(gids[r]) * A + a].count += GetValidBit(rows + r * stride, bit_idx);
+          if (GetValidBit(rows + r * stride, bit_idx)) accs[static_cast<size_t>(gids[r]) * A + a].count += repeats(r);
         }
         break;
       case RadixGroupLayout::AggKind::SumInt:
@@ -1079,7 +973,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           int64_t val;
           std::memcpy(&val, src + as.offset, sizeof(int64_t));
           auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
-          ++target.count;
+          target.count += repeats(r);
           target.sum += static_cast<uint64_t>(val);
         }
         break;
@@ -1090,7 +984,7 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           int64_t val;
           std::memcpy(&val, src + as.offset, sizeof(int64_t));
           auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
-          AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, 1);
+          AddNarrowAverage(target, state.aggregate_storage, expr.left->type, val, repeats(r));
         }
         break;
       case RadixGroupLayout::AggKind::SumDecimal64:
@@ -1103,7 +997,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           std::memcpy(&val, src + as.offset, sizeof(int64_t));
           const uint32_t gid = gids[r];
           auto& target = accs[static_cast<size_t>(gid) * A + a];
-          overflow |= ++target.count == 0;
+          const auto added = repeats(r);
+          overflow |= added > UINT64_MAX - target.count;
+          target.count += added;
           state.Decimal(gid, a).Add(Int128{val});
         }
         if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
@@ -1119,7 +1015,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           std::memcpy(&val, src + as.offset, sizeof(Int128));
           const uint32_t gid = gids[r];
           auto& target = accs[static_cast<size_t>(gid) * A + a];
-          overflow |= ++target.count == 0;
+          const auto added = repeats(r);
+          overflow |= added > UINT64_MAX - target.count;
+          target.count += added;
           state.Decimal(gid, a).Add(val);
         }
         if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
@@ -1169,66 +1067,6 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
   }
 }
 
-void RadixGroupState::IngestHotRows(size_t p, std::span<const HotEvictedRow> rows,
-                                    std::pmr::vector<int64_t>& kbuf,
-                                    std::pmr::vector<uint8_t>& vbuf,
-                                    std::pmr::vector<uint32_t>& hbuf,
-                                    std::pmr::vector<uint32_t>& gids) {
-  const size_t n = rows.size();
-  if (!n) return;
-  auto& part = partitions_[p];
-  auto& state = *targets_[p].state;
-  const size_t K = layout_.keys.size();
-  const size_t A = layout_.aggs.size();
-
-  kbuf.resize(n * K);
-  vbuf.resize(n * K);
-  hbuf.resize(n);
-  gids.resize(n);
-
-  for (size_t r = 0; r < n; ++r) {
-    hbuf[r] = rows[r].h32;
-    kbuf[r * K] = rows[r].keys[0];
-    vbuf[r * K] = rows[r].key_valid & 1u;
-    if (K == 2) {
-      kbuf[r * K + 1] = rows[r].keys[1];
-      vbuf[r * K + 1] = (rows[r].key_valid >> 1) & 1u;
-    }
-  }
-  state.MapKeysWithSwiss(*part.swiss, *part.temp, kbuf, vbuf, hbuf, gids);
-
-  auto* accs = state.accumulators().data();
-  for (size_t a = 0; a < A; ++a) {
-    const auto kind = layout_.aggs[a].kind;
-    if (kind == RadixGroupLayout::AggKind::CountRows || kind == RadixGroupLayout::AggKind::Count) {
-      for (size_t r = 0; r < n; ++r) accs[static_cast<size_t>(gids[r]) * A + a].count += rows[r].counts[a];
-    } else if (kind == RadixGroupLayout::AggKind::SumInt) {
-      for (size_t r = 0; r < n; ++r) {
-        auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
-        target.count += rows[r].counts[a];
-        target.sum += static_cast<uint64_t>(rows[r].sums[a]);
-      }
-    } else if (kind == RadixGroupLayout::AggKind::AvgInt) {
-      for (size_t r = 0; r < n; ++r) {
-        auto& target = accs[static_cast<size_t>(gids[r]) * A + a];
-        AddNarrowAverage(target, state.aggregate_storage, plan_.values[a]->left->type,
-                         rows[r].sums[a], rows[r].counts[a]);
-      }
-    } else {
-      bool overflow = false;
-      for (size_t r = 0; r < n; ++r) {
-        if (!rows[r].counts[a]) continue;
-        const uint32_t gid = gids[r];
-        auto& target = accs[static_cast<size_t>(gid) * A + a];
-        overflow |= rows[r].counts[a] > UINT64_MAX - target.count;
-        target.count += rows[r].counts[a];
-        state.Decimal(gid, a).Add(rows[r].sums[a]);
-      }
-      if (overflow) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
-    }
-  }
-}
-
 size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
   auto& kbuf = part.drain_kbuf;
@@ -1236,20 +1074,17 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
   auto& hbuf = part.drain_hbuf;
   auto& gids = part.drain_gids;
   auto& partials = part.drain_partials;
-  auto& hot_chunks = part.drain_hot;
   auto& chunks = part.drain_chunks;
 
   partials.clear();
-  hot_chunks.clear();
   chunks.clear();
   size_t rows = 0;
   {
     std::lock_guard lock(part.mu);
-    if (part.partial_batches.empty() && part.hot_queue.empty() && part.queue.empty()) return 0;
+    if (part.partial_batches.empty() && part.queue.empty()) return 0;
     const size_t queued = part.queued_rows.load(std::memory_order_relaxed);
     if (queued <= max_rows) {
       partials.swap(part.partial_batches);
-      hot_chunks.swap(part.hot_queue);
       chunks.swap(part.queue);
       part.queued_rows.store(0, std::memory_order_relaxed);
       rows = queued;
@@ -1264,27 +1099,17 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
         }
       };
       take(part.partial_batches, partials, [](const Batch& batch) { return size_t(batch.num_rows()); });
-      take(part.hot_queue, hot_chunks, [](const HotChunk& chunk) { return chunk.rows.size(); });
       take(part.queue, chunks, [](const StagedChunk& chunk) { return size_t(chunk.count); });
       part.queued_rows.store(queued - std::min(queued, rows), std::memory_order_relaxed);
     }
   }
   size_t popped_bytes = 0;
-  for (const auto& hc : hot_chunks) popped_bytes += hc.queued_bytes;
   for (const auto& ch : chunks) popped_bytes += ch.queued_bytes;
   if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
 
   EnsurePartitionInitialized(p);
   for (const auto& batch : partials) MergePartitionPartials(p, batch);
   partials.clear();
-  for (auto& hc : hot_chunks) {
-    for (size_t off = 0; off < hc.rows.size(); off += SwissTable::kMiniBatchLength) {
-      const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hc.rows.size() - off);
-      IngestHotRows(p, std::span(hc.rows).subspan(off, cnt), kbuf, vbuf, hbuf, gids);
-    }
-    hc.rows.clear();
-    hc.queued_bytes = 0;
-  }
   for (auto& ch : chunks) {
     IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
     ch.count = 0;
@@ -1292,21 +1117,15 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     ch.text.clear();
   }
   // Recycle chunks into the partition free list so workers avoid BudgetResource mutex traffic.
-  if (!chunks.empty() || !hot_chunks.empty()) {
+  if (!chunks.empty()) {
     std::lock_guard lock(part.mu);
     for (auto& ch : chunks) {
       if (part.free_chunks.size() < max_recycled_chunks_ && ch.text.capacity() <= kChunkTextBytes * 2) {
         part.free_chunks.push_back(std::move(ch));
       }
     }
-    for (auto& hc : hot_chunks) {
-      if (part.free_hot_chunks.size() < kMaxRecycledHotChunks) {
-        part.free_hot_chunks.push_back(std::move(hc));
-      }
-    }
   }
   chunks.clear();
-  hot_chunks.clear();
   return rows;
 }
 
@@ -1332,13 +1151,11 @@ void RadixGroupState::DropPartitionLookup(size_t p) {
   part.temp.reset();
   part.null_group = UINT32_MAX;
   std::pmr::vector<StagedChunk>(table_resource_).swap(part.free_chunks);
-  std::pmr::vector<HotChunk>(table_resource_).swap(part.free_hot_chunks);
   std::pmr::vector<int64_t>(table_resource_).swap(part.drain_kbuf);
   std::pmr::vector<uint8_t>(table_resource_).swap(part.drain_vbuf);
   std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_hbuf);
   std::pmr::vector<uint32_t>(table_resource_).swap(part.drain_gids);
   std::pmr::vector<Batch>(table_resource_).swap(part.drain_partials);
-  std::pmr::vector<HotChunk>(table_resource_).swap(part.drain_hot);
   std::pmr::vector<StagedChunk>(table_resource_).swap(part.drain_chunks);
   if (targets_[p].state) targets_[p].state->DropLookup();
 }
@@ -1347,16 +1164,12 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
   for (size_t rows = 0; rows < max_rows;) {
     std::optional<Batch> partial;
-    std::optional<HotChunk> hot;
     std::optional<StagedChunk> chunk;
     {
       std::lock_guard lock(part.mu);
       if (!part.partial_batches.empty()) {
         partial.emplace(std::move(part.partial_batches.back()));
         part.partial_batches.pop_back();
-      } else if (!part.hot_queue.empty()) {
-        hot.emplace(std::move(part.hot_queue.back()));
-        part.hot_queue.pop_back();
       } else if (!part.queue.empty()) {
         chunk.emplace(std::move(part.queue.back()));
         part.queue.pop_back();
@@ -1369,14 +1182,6 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     if (partial) {
       MergePartitionPartials(p, *partial);
       rows += partial->num_rows();
-    } else if (hot) {
-      queued_bytes_.fetch_sub(hot->queued_bytes, std::memory_order_relaxed);
-      for (size_t off = 0; off < hot->rows.size(); off += SwissTable::kMiniBatchLength) {
-        const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hot->rows.size() - off);
-        IngestHotRows(p, std::span(hot->rows).subspan(off, cnt), part.drain_kbuf, part.drain_vbuf,
-                      part.drain_hbuf, part.drain_gids);
-      }
-      rows += hot->rows.size();
     } else {
       queued_bytes_.fetch_sub(chunk->queued_bytes, std::memory_order_relaxed);
       IngestStagedChunk(p, *chunk, part.drain_kbuf, part.drain_vbuf, part.drain_hbuf, part.drain_gids);
@@ -1385,10 +1190,47 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
   }
   {
     std::lock_guard lock(part.mu);
-    if (!part.partial_batches.empty() || !part.hot_queue.empty() || !part.queue.empty()) return false;
+    if (!part.partial_batches.empty() || !part.queue.empty()) return false;
     part.queued_rows.store(0, std::memory_order_relaxed);
   }
   DropPartitionLookup(p);
+  return true;
+}
+
+bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  auto& part = partitions_[p];
+  auto& target = targets_[p];
+  if (!target.state || !target.state->size()) return true;
+  auto& tuples = *target.state;
+  if (!part.counts) {
+    // Each context may hold counts beside its tuples, and a growing array twice.
+    const auto& state = *budget_->state();
+    const uint64_t used = state.used.load(std::memory_order_relaxed), free = state.limit - std::min(state.limit, used);
+    const uint64_t row = 2 * (32 + 9 * count.keys.size() + sizeof(Accumulator));
+    if (free / workers_.size() / row < tuples.size()) return true;
+    const std::pmr::polymorphic_allocator<GroupState> allocator(table_resource_);
+    part.counts = std::allocate_shared<GroupState>(allocator, table_resource_, count, &*target.key_storage);
+  }
+  const bool first = !part.counted;
+  const auto rows = first ? std::min(max_rows, std::max<size_t>(2048, tuples.size() / 32)) : max_rows;
+  const auto end = std::min(tuples.size(), part.counted + rows);
+  part.counts->CountPrefixes(tuples, part.counted, end);
+  part.counted = end;
+  const bool done = end == tuples.size();
+  // To count a tuple here takes about a quarter of the time that the next stage
+  // needs for a row. So the counts must save it a quarter of its rows.
+  const bool worthwhile = !first || (done ? part.counts->size() : part.counts->EstimatePrefixes()) <=
+      tuples.size() - tuples.size() / 4;
+  if (worthwhile && !done) return false;
+  if (worthwhile) {
+    // Both states use the partition's arena, so the intern IDs stay good.
+    part.counts->strings = std::move(tuples.strings);
+    target.state.emplace(std::move(*part.counts));
+    target.state->DropLookup();
+  }
+  part.counts.reset();
+#endif
   return true;
 }
 
@@ -1402,23 +1244,13 @@ std::optional<Batch> RadixGroupState::PopSpillPartialBatch(size_t p) {
 
 bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {
   auto& part = partitions_[p];
-  if (part.hot_queue.empty() && part.queue.empty()) return false;
+  if (part.queue.empty()) return false;
   EnsurePartitionInitialized(p);
   std::pmr::vector<int64_t> kbuf(table_resource_);
   std::pmr::vector<uint8_t> vbuf(table_resource_);
   std::pmr::vector<uint32_t> hbuf(table_resource_);
   std::pmr::vector<uint32_t> gids(table_resource_);
   size_t drained = 0;
-  while (!part.hot_queue.empty() && (drained == 0 || drained < max_rows)) {
-    HotChunk hc = std::move(part.hot_queue.back());
-    part.hot_queue.pop_back();
-    if (hc.queued_bytes) queued_bytes_.fetch_sub(hc.queued_bytes, std::memory_order_relaxed);
-    for (size_t off = 0; off < hc.rows.size(); off += SwissTable::kMiniBatchLength) {
-      const size_t cnt = std::min<size_t>(SwissTable::kMiniBatchLength, hc.rows.size() - off);
-      IngestHotRows(p, std::span(hc.rows).subspan(off, cnt), kbuf, vbuf, hbuf, gids);
-    }
-    drained += hc.rows.size();
-  }
   while (!part.queue.empty() && (drained == 0 || drained < max_rows)) {
     StagedChunk ch = std::move(part.queue.back());
     part.queue.pop_back();

@@ -9,6 +9,8 @@ class File {
  public:
   virtual ~File() = default;
   virtual int64_t size() const = 0;
+  // For errors. Empty if the bytes do not come from a path.
+  virtual std::string_view path() const { return {}; }
   virtual bool CanReadAvailable() const noexcept = 0;
   // Return an immediately available prefix; zero leaves the suffix for I/O.
   virtual std::size_t ReadAvailable(int64_t offset, std::span<std::byte>) const = 0;

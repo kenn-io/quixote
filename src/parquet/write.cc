@@ -245,7 +245,7 @@ class ColumnEncoder {
  public:
   using allocator_type = std::pmr::polymorphic_allocator<std::byte>;
   explicit ColumnEncoder(allocator_type allocator)
-      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), encoded_(allocator),
+      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), chunk_bound_bytes(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), encoded_(allocator),
         compressor_(allocator.resource()) {}
   void Start(std::size_t index) {
     chunk_size = 0;
@@ -253,6 +253,10 @@ class ColumnEncoder {
     pages.clear();
     bounds.clear();
     column_index_usable = true;
+    low_bytes_.reset();
+    high_bytes_.reset();
+    chunk_bounds = {};
+    chunk_bound_bytes.clear();
     level_count = null_count = nan_count = 0;
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
@@ -452,11 +456,33 @@ class ColumnEncoder {
   std::pmr::vector<PageSummary> pages;
   std::pmr::string bounds;
   bool column_index_usable = true;
+  // The bounds of the whole chunk for the footer, set by FinishBounds.
+  ChunkBounds chunk_bounds;
+  std::pmr::string chunk_bound_bytes;
+  void FinishBounds(Type type) {
+    if (low_bytes_) {
+      chunk_bounds = AppendByteBounds(chunk_bound_bytes, type, *low_bytes_, *high_bytes_);
+    } else if (!type.has_byte_offsets()) {
+      std::optional<std::string_view> low, high;
+      for (const auto& page : pages) {
+        // Pages of only nulls or only NaNs have no bounds.
+        if (!page.lower_size) continue;
+        const auto lo = page.Lower(bounds), hi = page.Upper(bounds);
+        if (!low || CompareBounds(type, lo, *low) < 0) low = lo;
+        if (!high || CompareBounds(type, hi, *high) > 0) high = hi;
+      }
+      if (!low) return;
+      chunk_bounds = {0, uint16_t(low->size()), uint16_t(high->size()), true, true, true, true};
+      chunk_bound_bytes.append(*low).append(*high);
+    }
+  }
   int64_t null_count = 0, nan_count = 0;
   int64_t byte_array_data_bytes = 0;
 
  private:
   std::pmr::string lower_, upper_;
+  // The smallest and largest text or binary value so far, in the row group's slices.
+  std::optional<std::string_view> low_bytes_, high_bytes_;
   static void IntegerBound(std::pmr::string& result, Int128 x, size_t width) {
     result.resize(width);
     for (size_t i = 0; i < width; ++i)
@@ -649,6 +675,8 @@ class ColumnEncoder {
     else if (type == Type::Float64) PackFloats<double>(values);
     else if (!values.empty() && type.has_byte_offsets()) {
       const auto [lo, hi] = std::ranges::minmax_element(values);
+      if (!low_bytes_ || *lo < *low_bytes_) low_bytes_ = *lo;
+      if (!high_bytes_ || *hi > *high_bytes_) high_bytes_ = *hi;
       // Cutting UTF-8 or an inclusive maximum could exclude a value from its page.
       if (lo->size() > 256 || hi->size() > 256) column_index_usable = false;
       else {
@@ -794,7 +822,7 @@ class Writer final : public QuerySink {
       : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
         file_(std::move(file)), options_(options),
         groups_{Group(resource_.get()), Group(resource_.get())},
-        group_rows_(resource_.get()), summaries_(resource_.get()),
+        group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         encoders_(EncoderCount(preparations), resource_.get()) {}
 
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
@@ -857,7 +885,7 @@ class Writer final : public QuerySink {
       if (index_bytes_ > INT64_MAX - offset_)
         throw EngineError(ErrorCode::ResourceLimit, "Parquet indexes exceed format limit");
       auto& footer = encoders_[0].StartPage(0);
-      AppendFooter(footer, schema_, options_.compression, group_rows_, summaries_, offset_);
+      AppendFooter(footer, schema_, options_.compression, group_rows_, summaries_, bounds_, offset_);
       encoders_[0].chunk_size = footer.size();
       lock.lock(); footer_ready_ = true; lock.unlock();
       query.Wake(); return InvokeResult::Finished;
@@ -878,7 +906,9 @@ class Writer final : public QuerySink {
     }
     const auto& group = groups_[encoder.group_slot];
     lock.unlock();
-    if (!encoder.Encode(group.slices, group.rows, schema_, layout_.leaves[*encoder.column_index], options_)) return InvokeResult::Ready;
+    const auto& leaf = layout_.leaves[*encoder.column_index];
+    if (!encoder.Encode(group.slices, group.rows, schema_, leaf, options_)) return InvokeResult::Ready;
+    encoder.FinishBounds(leaf.type);
     lock.lock(); encoder.ready = true; lock.unlock();
     query.Wake(); return InvokeResult::Waiting;
   }
@@ -900,21 +930,9 @@ class Writer final : public QuerySink {
                                     {}, found->nan_count};
         summary.level_count = found->level_count;
         const auto type = layout_.leaves[next_write_].type;
-        if (found->column_index_usable && (NeedsIntegerAnnotation(type) || type.is_floating() ||
-            type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp)) {
-          for (const auto& page : found->pages) {
-            auto lo = page.Lower(found->bounds), hi = page.Upper(found->bounds);
-            if (page.all_null || (type.is_floating() && lo.empty())) continue;
-            if (!summary.bounds) {
-              summary.bounds = std::allocate_shared<ChunkBounds>(ResourceAllocator<ChunkBounds>(resource_), resource_.get());
-              summary.bounds->lower = lo;
-              summary.bounds->upper = hi;
-            } else {
-              if (CompareBounds(type, lo, summary.bounds->lower) < 0) summary.bounds->lower = lo;
-              if (CompareBounds(type, hi, summary.bounds->upper) > 0) summary.bounds->upper = hi;
-            }
-          }
-        }
+        summary.bounds = found->chunk_bounds;
+        summary.bounds.start = bounds_.size();
+        bounds_.append(found->chunk_bound_bytes);
         chunk = TakeChunk(*found, false);
         AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
         if (chunk->indexes.size() > uint64_t(INT64_MAX - index_bytes_))
@@ -1021,6 +1039,7 @@ class Writer final : public QuerySink {
     const uint64_t pages = (uint64_t(options_.row_group_rows) + options_.page_rows - 1) / options_.page_rows;
     need.Add(layout_.leaves.size(), pages * 512 + 4 * sizeof(ColumnSummary));
     need.Add(summaries_.size(), 2 * sizeof(ColumnSummary));
+    need.Add(bounds_.size(), 2);
     need.Add(group_rows_.size() + 2, 2 * sizeof(int64_t));
     need.Add(group.slices.size() + 1, 2 * sizeof(Slice));
     std::lock_guard lock(budget_->ledger->mutex);
@@ -1041,6 +1060,7 @@ class Writer final : public QuerySink {
   std::array<Group, 2> groups_;
   std::pmr::vector<int64_t> group_rows_;
   std::pmr::vector<ColumnSummary> summaries_;
+  std::pmr::string bounds_;
   std::pmr::vector<ColumnEncoder> encoders_;
   std::optional<Batch> carry_;
   uint64_t carry_offset_ = 0;

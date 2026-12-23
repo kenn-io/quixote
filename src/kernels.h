@@ -10,6 +10,7 @@
 #include "text_hash.h"
 
 namespace quixote::detail {
+class QueryState;
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
 
@@ -81,6 +82,8 @@ class StringPool {
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
+  // The most that adding `count` strings can allocate at once beside their text.
+  size_t GrowthBytes(size_t count) const;
  private:
   struct Entry {
     size_t hash;
@@ -199,6 +202,8 @@ struct KernelScratch {
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
   std::size_t next = 0;
+  // Lets the evaluation of one long row stop when its query is cancelled.
+  const QueryState* query = nullptr;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;
@@ -206,10 +211,11 @@ class GroupState;
 struct SelectedPrefix { size_t predicates, rows; };
 
 // Scratch retains initialized storage; only the returned span contains selected rows.
+// A prefix has already run, and predicates from `end` on are left to the caller.
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
-    ProfileSlot* filter, std::optional<SelectedPrefix> prefix = {});
+    ProfileSlot* filter, std::optional<SelectedPrefix> prefix = {}, size_t end = SIZE_MAX);
 // nullopt means all rows; an empty selection means no rows.
 using Selection = std::optional<std::span<const uint32_t>>;
 Column GatherColumn(const std::shared_ptr<QueryBudget>&, const Field&, const Column&,
@@ -225,6 +231,10 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
+// Rows for a count of distinct tuples: the keys of the count, and one or zero
+// for each tuple.
+Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,
+                   const GroupState& tuples, size_t begin, size_t count);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
     const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count);
 }  // namespace quixote::detail

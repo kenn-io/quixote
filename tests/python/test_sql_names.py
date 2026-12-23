@@ -280,6 +280,13 @@ def test_sql_qualify_grouping_takes_the_name_group_by_used(session, duck):
 
 def test_sql_alias_wins_over_a_name_the_planner_made_up(session, duck):
     check(session, duck, "SELECT 42 AS __one, __one + 1 WHERE __one = 42", [(42, 43)])
+    # The query around this subquery has no FROM.
+    check(session, duck, "SELECT (SELECT count(*) FROM (SELECT count(*) OVER () AS __one FROM t QUALIFY __one > 1) s) > 1",
+          [(True,)])
+    # DuckDB does not take an alias in this place at all.
+    assert rows(session, "SELECT EXISTS (SELECT 42 AS __one FROM t HAVING sum(__one) > 1)") == [(True,)]
+    with pytest.raises(ValueError, match="unknown column: __one"):
+        session.sql("SELECT EXISTS (SELECT 1 FROM t WHERE __one = 0)")
 
 
 def test_sql_alias_takes_a_parameter():
@@ -321,8 +328,8 @@ def test_sql_alias_errors(session, sql, message):
 
 
 def on_a_large_stack(work):
-    # Planning takes up to 22 KiB of stack for each level of an expression, so one near the
-    # limit of 1,000 levels does not fit the main thread of macOS (8 MiB) or Windows (1 MiB).
+    # The limit on nesting is lower on a thread with a small stack, such as the main thread
+    # of Windows (1 MiB).
     previous = threading.stack_size(64 << 20)
     try:
         with ThreadPoolExecutor(1) as pool:

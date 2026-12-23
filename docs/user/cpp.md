@@ -54,8 +54,8 @@ the query uses them.
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
   to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
-  `Upper()`, `Concat(other)`, `Replace(old, replacement)` and
-  `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
+  `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
+  `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
   `Expr::RegexpReplace` for regular expressions (pass `true` as the third
   argument to `RegexpReplace` to replace every match). See
@@ -88,11 +88,11 @@ in batches. Register the query under a name to use it in SQL as often as you lik
 --8<-- "examples/cpp/table_source.cc"
 ```
 
-The program prints `events=5` and `latest=99`. The first query asks for column
-`n` only and the second for `id` only. A query that just counts rows asks for no
-columns: return batches with the right number of rows and no columns. If you
-already have an Arrow C Stream of the requested columns, return
-`ImportStream(&stream)` instead of writing a class.
+The program prints `events=5` and `largest=990`. The first query asks for column
+`id` from 95 on, so the source starts there. The second asks for column `n` of
+every row. A query that just counts rows asks for no columns: return batches with
+the right number of rows and no columns. If you already have an Arrow C Stream of
+the requested columns, return `ImportStream(&stream)` instead of writing a class.
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so
@@ -100,26 +100,45 @@ already have an Arrow C Stream of the requested columns, return
   `FromSource` twice for the same data, you get two tables, and a query that reads
   both opens both. Two queries that run together each call `open`, possibly at the
   same time.
-- **Filters.** Return every row. Quixote applies the filters itself.
+- **Filters.** Quixote filters every row itself, so you can return all of them. To
+  send less, use `request.ranges`. Each entry has a `column`, which is a position in
+  the registered schema, and a `min`, a `max` or both. Values equal to `min` or
+  `max` are inside the range. You may leave out rows that are outside a range or
+  have a null in that column, but no others. Ranges come from comparisons of an
+  integer or date column with constants, such as `id >= 95` or `BETWEEN`. Dates are
+  numbers here: days since 1970 for Date32 and milliseconds for Date64. Many
+  filters give no range. Examples are a filter with `OR`, a filter on a UInt64
+  column, a filter that follows one that can fail, and different filters in a query
+  that reads the table twice.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.
+- **Connection pools.** `open` and `Next()` may wait for a server, but not for
+  something that another source keeps between its calls, such as the last connection
+  of a pool. The waiting call holds an I/O thread, and the other source may need that
+  thread before it can finish. C++ uses one I/O thread by default, so two queries at
+  the same time are enough to hang both. More threads only make it less likely. Borrow
+  a connection at the start of each `Next()` and give it back at the end. If a source
+  has to keep its connection, for example for an open cursor, throw an error when the
+  pool is empty instead of waiting.
 - **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
   calls `RequestCancel()` at most once, usually while `Next()` still waits on
   another thread. Make `Next()` return soon, with `std::nullopt` or an
   `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
   `Session::Cancel()` can return while `Next()` still runs, but the query does not
-  end before `Next()` returns. `open` cannot be cancelled, so connect in the first
-  `Next()` instead.
+  end before `Next()` returns. `open` cannot be cancelled, so connect in `Next()`
+  instead.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
   runtime. Its release callback runs when the last reader is done.
 - **Memory.** Quixote borrows your buffers. They do not count toward
   `memory_limit` and appear in `MemoryStats::imported_logical_bytes`. A sort or a
-  join can hold many batches at once, so keep the total size in mind. When a query
-  reads the table twice, the copies that Quixote keeps for the second read do
-  count, and the query fails if they exceed the limit.
+  join can hold many batches at once, so keep the total size in mind. Do not make
+  `Next()` wait until an earlier batch is released. A sort can keep all of them until
+  it has read the last one, so the query would hang. When a query reads the table
+  twice, the copies that Quixote keeps for the second read do count, and the query
+  fails if they exceed the limit.
 
 Quixote checks what it can and fails the query when a check does not hold:
 
@@ -144,6 +163,46 @@ Do not start or read a query on the same runtime inside `open` or `Next()`.
 `Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
 destructors or release callbacks, and do not let `RequestCancel()` take a lock
 that a waiting `Next()` holds, or the query hangs.
+
+## Look up tables on demand
+
+If your application has many tables, you do not have to register each of them.
+Register a catalog name and a function. When SQL reads `name.schema.table`,
+Quixote calls the function and reads the query that it returns.
+
+```cpp
+--8<-- "examples/cpp/catalog.cc"
+```
+
+The program prints `lookup: eu.orders` and `total=55`.
+
+- **What to return.** Return a query of the same session, such as one from
+  `FromSource(schema, open)`. Return nothing if there is no such table: the statement
+  then fails with "unknown table or view". An exception from your function reaches the
+  caller unchanged.
+- **When it runs.** The function runs while a statement is planned, once for each
+  table that the statement names, and when you call `GetTableSchema` for a view that
+  reads the catalog. Only names with three parts reach it, so tables, views and CTEs of
+  the session keep their meaning. Listing tables does not call it and does not show its
+  tables.
+- **Names.** Quixote treats names that differ only in ASCII case as one name. Your
+  function gets one of the spellings in the statement, so compare without regard to
+  case. The name `quixote` is taken by the session's own tables.
+- **Threads.** The function runs on the thread that called `Sql` or `Execute`, and
+  several threads can call it at once. It may wait and may use the session.
+  `Session::Cancel()` does not reach it, so set a timeout for remote calls. If it plans
+  SQL that needs the same table again, that statement fails with "cyclic catalog
+  lookup".
+- **Views.** A temporary view looks its tables up again each time it is read. A
+  persistent view cannot use the catalog.
+- **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
+  copy from it into tables of the session.
+- **Lifetime.** `UnregisterCatalog(name)`, a new registration of the name and
+  `Session::Close()` make the session drop the function. Queries that are already
+  planned keep working. These calls do not wait: a statement on another thread can
+  still call the function and holds it until the statement ends. So let the function
+  own what it uses, for example through a `std::shared_ptr`. The session is the
+  exception. Capture it by reference, or the two keep each other alive.
 
 ## Profile and memory stats
 

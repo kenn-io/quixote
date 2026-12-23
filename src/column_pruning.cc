@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "column_pruning.h"
+#include "collected.h"
 #include "scan_predicate.h"
 #include "window.h"
 #include <algorithm>
 #include <cstdint>
+#include <set>
 #include <unordered_map>
 
 namespace quixote::detail {
@@ -20,7 +22,7 @@ bool RightOnly(JoinType type) {
 bool IsNonThrowingAggregate(const BoundExpr& expr) {
   if (expr.op == Op::CountRows) return true;
   if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue ||
-      IsBitwiseAggregate(expr.op))
+      StoresBytes(expr.op) || IsBitwiseAggregate(expr.op))
     return expr.left && IsNonThrowingScanExpr(*expr.left);
   return false;
 }
@@ -222,10 +224,16 @@ struct SharedRemap {
   SlotMap map;
 };
 
+// What the readers of a host's table need from the one source they share.
+struct TableDemand {
+  ColMask columns;
+  // The stage of each reader that filters the table's rows, once each.
+  std::set<const BoundPlan*> filters;
+};
 // Columns that all readers of a shared result, or of a host's table, need together.
 struct Demand {
   std::unordered_map<const SharedResult*, ColMask> shared;
-  std::unordered_map<const Input*, ColMask> tables;
+  std::unordered_map<const Input*, TableDemand> tables;
 };
 
 // The one source that every reader of a host's table uses in this execution.
@@ -239,6 +247,7 @@ struct Remaps {
 };
 
 bool ReadsHostTable(const Input& input) {
+  CheckStack();
   if (input.join) return ReadsHostTable(*input.join->left.input) || ReadsHostTable(*input.join->right.input);
   if (input.set_op) return ReadsHostTable(*input.set_op->left.input) || ReadsHostTable(*input.set_op->right.input);
   return input.open != nullptr;
@@ -248,6 +257,7 @@ bool ReadsHostTable(const Input& input) {
 // columns for every SharedResult and host table, and returning the actual output
 // mask a child must keep (including any forced sort/group/throwing columns).
 ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& demand) {
+  CheckStack();
   const auto stages = FlattenStages(*child.plan);
   std::vector<ColMask> stage_kept(stages.size());
   ColMask cur = out_needed;
@@ -290,7 +300,11 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& 
       input_kept = std::move(all);
     }
   } else {
-    if (child.input->open) UnionMask(demand.tables[child.input.get()], cur);
+    if (child.input->open) {
+      auto& table = demand.tables[child.input.get()];
+      UnionMask(table.columns, cur);
+      table.filters.insert(stages.front());
+    }
     input_kept = ColMask(child.input->schema.fields.size(), 1);
   }
 
@@ -421,6 +435,7 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
 }
 
 PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const Remaps& remaps) {
+  CheckStack();
   const auto stages = FlattenStages(*child.plan);
   std::vector<ColMask> stage_kept(stages.size());
   ColMask cur = out_needed;
@@ -586,9 +601,12 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
   }
 
   Remaps remaps;
-  for (const auto& [input, needed] : demand.tables) {
-    auto map = BuildSlots(needed);
-    auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, map.cols, input->open));
+  for (const auto& [input, table] : demand.tables) {
+    auto map = BuildSlots(table.columns);
+    ScanRequest request{map.cols, {}};
+    // A row that one reader drops may be one that another needs.
+    if (table.filters.size() == 1) request.ranges = FilterHints(input->schema, **table.filters.begin());
+    auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open));
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }
   for (auto& p : producers) {

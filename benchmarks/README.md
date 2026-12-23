@@ -1,5 +1,50 @@
 # Query measurements
 
+## Comparing engines
+
+`tpch/suite.py` and `clickbench/suite.py` run every engine on the same files,
+threads and cores, check each answer, and write one result file per engine and
+thread count. `engines.py` names the configurations of DuckDB: `duckdb` has the
+default settings, and `duckdb-metadata-cache` also keeps Parquet footers in
+memory between queries. The suites run the second one unless `--engines` names
+the other. A chart shows one configuration of an engine and names its settings.
+If a directory holds both, choose with `--exclude-engine`.
+
+A sweep from 64 threads down to one takes hours. To share the machine, pass the
+same lock file to every benchmark on it:
+
+```sh
+uv run --no-sync python benchmarks/tpch/suite.py \
+  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
+  --engines duckdb,duckdb-metadata-cache --threads 64,32,16,8,4,2,1 \
+  --max-background-cpus 0.5 --lock build/machine.lock
+```
+
+The suite takes the lock before it starts an engine. The engine gives it back
+after the first query that ends 20 seconds or more into its turn, and takes it
+again for the next one. Only CPU use during the turns counts as noise. `--lock`
+does not work with the Quixote engines yet.
+
+### Single statements
+
+`compare_sql.py` times the statements of a SQL file in Quixote and DuckDB, on one
+or more sets of the same files. Use it whenever a pull request or the notes give a
+time of DuckDB for a statement, so that such times mean the same everywhere. It
+alternates the engines in separate processes, checks that their answers agree, and
+prints a Markdown table with the settings, versions, files and cores below it.
+`--lock` takes a lock file once for each round and lets others in between, so keep a
+round to a few minutes.
+
+```sh
+uv run --no-sync python benchmarks/compare_sql.py statements.sql \
+  --files v1=build/tpch-data/sf10 --files v2=build/tpch-data/sf10-v2 \
+  --threads 32 --max-background-cpus 1 --lock build/machine.lock --out comparison.json
+```
+
+Use files from one writer. DuckDB writes one page for each column chunk and
+PyArrow writes many, and on long strings that alone can change a time by more
+than the encodings do.
+
 ## TPC-H and ClickBench files with Parquet V2 encodings
 
 `prepare_parquet.py` rewrites a prepared dataset into a new directory with

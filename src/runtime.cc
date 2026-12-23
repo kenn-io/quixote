@@ -33,6 +33,18 @@ struct SessionState {
   std::shared_ptr<SessionCatalog> catalog;
 };
 
+namespace {
+bool IsCancellation(const std::exception_ptr& error) noexcept {
+  try {
+    std::rethrow_exception(error);
+  } catch (const EngineError& e) {
+    return e.code() == ErrorCode::Cancelled;
+  } catch (...) {
+    return false;
+  }
+}
+}  // namespace
+
 struct RuntimeState : MemoryObserver {
   struct ReadyQueue {
     using Link = QueryQueueLink QueryState::*;
@@ -472,7 +484,10 @@ struct RuntimeState : MemoryObserver {
       --query->pending_;
       if (cpu_task) { --cpu_inflight; --query->cpu_running_; }
       else { --io_inflight; context.io_running = false; }
-      if (error) FailLocked(*query, std::move(error));
+      // A worker can give up because the query is over. If the query was cancelled, its error is
+      // already there, and if its output is complete, as after a limit, nothing has failed.
+      if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+        FailLocked(*query, std::move(error));
       if (cpu_task) {
         if (query->phase_ == QueryState::Phase::Active) {
           switch (result) {
@@ -819,6 +834,8 @@ bool QueryState::HasOutstandingIO(std::size_t index) const {
   return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
 
+std::size_t QueryState::io_threads() const noexcept { return runtime_->options.io_threads; }
+
 bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild(); }
 
 void QueryState::Cancel() noexcept {
@@ -843,13 +860,7 @@ void QueryState::MarkPublished() noexcept {
   if (IsForkedChild()) return;
   std::lock_guard lock(runtime_->mutex);
   published_ = true;
-  if (error_) {
-    try {
-      std::rethrow_exception(error_);
-    } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) error_ = nullptr;
-    } catch (...) {}
-  }
+  if (error_ && IsCancellation(error_)) error_ = nullptr;
 }
 
 void QueryState::FinishOutput() noexcept {
@@ -1061,8 +1072,21 @@ void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::s
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
+void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve) {
+  if (name.empty()) throw EngineError(ErrorCode::Invalid, "catalog name must be nonempty");
+  if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
+  if (detail::FoldAscii(name) == detail::FoldAscii(state_->catalog->database->default_catalog()))
+    throw EngineError(ErrorCode::Invalid, "catalog name is taken by the session's own tables: " + name);
+  state_->catalog->RegisterHost(name, std::move(resolve));
+}
+
+bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
+
 std::vector<CatalogEntry> Session::ListTables() const {
-  const auto snapshot = state_->catalog->Snapshot();
+  auto snapshot = state_->catalog->Snapshot();
+  // Listing must not call the host. A view that reads a host catalog does not plan
+  // without it, and is listed with the columns from its creation.
+  snapshot.hosts = nullptr;
   std::vector<CatalogEntry> out;
   auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
     for (const auto& [_, obj] : *version) {

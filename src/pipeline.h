@@ -36,7 +36,7 @@ struct Input {
   Input(Schema value, std::shared_ptr<const SetPlan> plan)
       : schema(std::move(value)), set_op(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
-  std::shared_ptr<const JoinPlan> join;
+  TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
   bool ClaimSource() { return Claim(*source); }
   Schema schema;
@@ -46,7 +46,7 @@ struct Input {
   std::shared_ptr<const OpenSource> open;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<const SetPlan> set_op;
+  TreePtr<const SetPlan> set_op;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
@@ -116,6 +116,13 @@ struct OutputState {
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
+  // Set before the first batch if the rows are complete groups already, by the
+  // keys of the next stage. It then passes them on.
+  std::atomic<bool> keys_once{false};
+  // The consumer takes rows in any order and does not read ordinals, so a scan
+  // may combine batches. Off unless the consumer says so: a sort places batches
+  // by their ordinals and would return combined ones in the wrong order.
+  bool accepts_gathered = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.

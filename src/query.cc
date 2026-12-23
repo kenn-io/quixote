@@ -5,6 +5,7 @@
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
+#include <span>
 
 namespace quixote::detail {
 Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
@@ -160,6 +161,12 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
 }
+Query detail::QueryAccess::ReadWhole(const Query& query) {
+  if (query.data_->read_whole) return query;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->read_whole = true;
+  return Query(std::move(data));
+}
 
 bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
   return query.data_ && query.data_->binding.session == detail::RuntimeAccess::Bind(session).session;
@@ -210,6 +217,7 @@ const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
 namespace {
 std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
+  detail::CheckStack();
   std::string result;
   if (input.set_op) {
     const auto& [left, right, kind] = *input.set_op;
@@ -499,4 +507,9 @@ Table Collection::Finish() {
   return *result;
 }
 
+Query UnionAllInOrder(std::span<const Query> parts) {
+  if (parts.size() == 1) return parts.front();
+  const size_t middle = parts.size() / 2;
+  return UnionAllInOrder(parts.first(middle)).UnionAll(UnionAllInOrder(parts.subspan(middle)));
+}
 }  // namespace quixote::detail

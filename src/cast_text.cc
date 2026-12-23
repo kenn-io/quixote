@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT
+#include "cast_text.h"
+
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <optional>
+
+#include "decimal.h"
+#include "kernels_ext.h"
+
+namespace quixote::detail {
+namespace {
+
+struct ScaledNumber {
+  bool negative = false;
+  bool whole = true;  // written without a point or an exponent
+  UInt128 magnitude = 0;
+};
+
+// Reads text * 10^scale without going through binary floating point. Nothing if it is
+// not a number or has more than 38 digits.
+std::optional<ScaledNumber> ParseScaled(std::string_view text, int scale, bool round) {
+  constexpr std::string_view spaces = " \t\n\r\v\f";
+  const auto first = text.find_first_not_of(spaces);
+  if (first == text.npos) return std::nullopt;
+  text = text.substr(first, text.find_last_not_of(spaces) - first + 1);
+
+  ScaledNumber number;
+  if (text.front() == '-' || text.front() == '+') {
+    number.negative = text.front() == '-';
+    text.remove_prefix(1);
+  }
+  size_t at = 0;
+  const auto digits = [&] {
+    const size_t start = at;
+    while (at < text.size() && text[at] >= '0' && text[at] <= '9') ++at;
+    return text.substr(start, at - start);
+  };
+  const auto whole = digits();
+  std::string_view fraction;
+  if (at < text.size() && text[at] == '.') {
+    number.whole = false;
+    ++at;
+    fraction = digits();
+  }
+  if (whole.empty() && fraction.empty()) return std::nullopt;
+  int64_t exponent = 0;
+  if (at < text.size() && (text[at] == 'e' || text[at] == 'E')) {
+    number.whole = false;
+    ++at;
+    const bool negative = at < text.size() && text[at] == '-';
+    if (negative || (at < text.size() && text[at] == '+')) ++at;
+    const auto power = digits();
+    if (power.empty()) return std::nullopt;
+    for (const char c : power) {
+      exponent = exponent * 10 + (c - '0');
+      if (exponent > (negative ? 32768 : 32767)) return std::nullopt;
+    }
+    if (negative) exponent = -exponent;
+  }
+  if (at != text.size()) return std::nullopt;
+
+  const size_t total = whole.size() + fraction.size();
+  const auto digit = [&](size_t i) { return i < whole.size() ? whole[i] : fraction[i - whole.size()]; };
+  size_t leading = 0;
+  while (leading < total && digit(leading) == '0') ++leading;
+  if (leading == total) return number;
+  // How many digits, from the first that is not zero, stay left of the scaled point.
+  const int64_t kept = static_cast<int64_t>(whole.size()) - static_cast<int64_t>(leading) + exponent + scale;
+  if (kept > 38) return std::nullopt;
+  if (kept < 0) return number;
+  size_t next = leading;
+  for (int64_t i = 0; i < kept; ++i, ++next)
+    number.magnitude = number.magnitude * 10 + static_cast<unsigned>(next < total ? digit(next) - '0' : 0);
+  if (round && next < total && digit(next) >= '5') ++number.magnitude;
+  return number;
+}
+
+template <typename Float>
+size_t FormatShortest(Float value, char* out) {
+  const auto copy = [&](std::string_view text) {
+    std::memcpy(out, text.data(), text.size());
+    return text.size();
+  };
+  if (std::isnan(value)) return copy("nan");
+  if (std::isinf(value)) return copy(value < 0 ? "-inf" : "inf");
+  // The shortest digits in the form d.ddde-dd.
+  char scientific[32];
+  const auto end = std::to_chars(scientific, std::end(scientific), value, std::chars_format::scientific).ptr;
+  const std::string_view text(scientific, static_cast<size_t>(end - scientific));
+  const auto e = text.find('e');
+  int exponent = 0;
+  std::from_chars(text.data() + e + (text[e + 1] == '+' ? 2 : 1), end, exponent);
+  if (exponent < -4 || exponent >= 16) return copy(text);
+
+  char* at = out;
+  std::string_view mantissa = text.substr(0, e);
+  if (mantissa.front() == '-') {
+    *at++ = '-';
+    mantissa.remove_prefix(1);
+  }
+  char digits[24];
+  int count = 0;
+  for (const char c : mantissa) if (c != '.') digits[count++] = c;
+  if (exponent < 0) {
+    *at++ = '0';
+    *at++ = '.';
+    for (int i = -1; i > exponent; --i) *at++ = '0';
+    for (int i = 0; i < count; ++i) *at++ = digits[i];
+    return static_cast<size_t>(at - out);
+  }
+  for (int i = 0; i <= exponent; ++i) *at++ = i < count ? digits[i] : '0';
+  *at++ = '.';
+  if (count <= exponent + 1) *at++ = '0';
+  for (int i = exponent + 1; i < count; ++i) *at++ = digits[i];
+  return static_cast<size_t>(at - out);
+}
+
+}  // namespace
+
+bool ParseSqlInteger(std::string_view text, const Type& target, Int128& out) {
+  const auto number = ParseScaled(text, 0, true);
+  if (!number) return false;
+  if (number->negative && target.is_unsigned_integer() && (!number->whole || number->magnitude != 0)) return false;
+  out = number->negative ? -static_cast<Int128>(number->magnitude) : static_cast<Int128>(number->magnitude);
+  return FitsInteger(out, target);
+}
+
+bool ParseSqlDecimal(std::string_view text, const Type& target, bool round, Int128& out) {
+  const auto number = ParseScaled(text, target.scale(), round);
+  if (!number) return false;
+  out = number->negative ? -static_cast<Int128>(number->magnitude) : static_cast<Int128>(number->magnitude);
+  return FitsDecimal(out, target);
+}
+
+bool ParseSqlBoolean(std::string_view text, bool& out) {
+  char lower[5];
+  if (text.empty() || text.size() > sizeof(lower)) return false;
+  for (size_t i = 0; i < text.size(); ++i) lower[i] = text[i] >= 'A' && text[i] <= 'Z' ? char(text[i] + 32) : text[i];
+  const std::string_view word(lower, text.size());
+  out = word == "true" || word == "t" || word == "yes" || word == "y" || word == "1";
+  return out || word == "false" || word == "f" || word == "no" || word == "n" || word == "0";
+}
+
+size_t FormatDecimal(Int128 value, int scale, char* out) {
+  char reversed[48];
+  size_t count = 0;
+  UInt128 magnitude = static_cast<UInt128>(value);
+  if (value < 0) magnitude = ~magnitude + 1;
+  // At least one digit stands before the point.
+  for (; magnitude || count <= static_cast<size_t>(scale); magnitude /= 10)
+    reversed[count++] = static_cast<char>('0' + static_cast<int>(magnitude % 10));
+  char* at = out;
+  if (value < 0) *at++ = '-';
+  while (count) {
+    *at++ = reversed[--count];
+    if (scale && count == static_cast<size_t>(scale)) *at++ = '.';
+  }
+  return static_cast<size_t>(at - out);
+}
+
+size_t FormatFloat(double value, char* out) { return FormatShortest(value, out); }
+size_t FormatFloat(float value, char* out) { return FormatShortest(value, out); }
+
+}  // namespace quixote::detail

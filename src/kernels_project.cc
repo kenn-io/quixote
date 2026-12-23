@@ -4,6 +4,7 @@
 #include "kernels_output.h"
 #include "profile.h"
 #include "range_selection.h"
+#include "scan_predicate.h"
 #include <array>
 #include <numeric>
 
@@ -33,6 +34,7 @@ bool CannotFail(const BoundExpr& e) {
 // boolean expression is evaluated whole, on its original input, so that a
 // failure in either arm is still raised.
 bool DecidedByArm(const BoundExpr& e) {
+  CheckStack();
   if (e.op == Op::And || e.op == Op::Or) return DecidedByArm(*e.left) && DecidedByArm(*e.right);
   return CannotFail(e);
 }
@@ -66,6 +68,7 @@ std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Colu
 // every row of the batch: `rows` holds nothing yet and `active` is `count`.
 uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<const Column> input,
                 uint64_t begin, uint64_t count, uint32_t* rows, uint64_t active, bool all) {
+  CheckStack();
   if (predicate.op == Op::Equal || predicate.op == Op::NotEqual) {
     auto* field = predicate.left.get();
     auto* literal = predicate.right.get();
@@ -180,7 +183,7 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
-    ProfileSlot* filter, std::optional<SelectedPrefix> prefix) {
+    ProfileSlot* filter, std::optional<SelectedPrefix> prefix, size_t end) {
   if (plan.predicates.empty() || count == 0) return {};
   ProfileScope filter_scope(filter);
   if (selection.size() < count) {
@@ -192,13 +195,14 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
   bool first = !prefix;
-  const auto ranges = first ? BindRanges(plan, input, begin) : FilterRanges{};
+  const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
+  const auto ranges = first ? BindScanRanges(predicates, input, begin) : FilterRanges{};
   if (ranges.size) {
     active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
     if (!active) return {};
     first = false;
   }
-  for (const auto& predicate : std::span(plan.predicates).subspan(prefix ? prefix->predicates : ranges.predicates)) {
+  for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
     active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
     if (!active) break;
     first = false;

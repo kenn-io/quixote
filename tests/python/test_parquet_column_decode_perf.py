@@ -89,14 +89,15 @@ def test_dictionary_filter_block_tail(tmp_path, version):
         assert pa.table(query.collect()).equals(expected)
 
         # The final packed group straddles the end of the column. Corrupt
-        # the last real ID and leave the padding alone.
+        # the last real ID and leave the padding alone. An entry must match, or
+        # the scan skips the page and its IDs.
         chunk = pq.read_metadata(path).row_group(0).column(1)
         end = chunk.dictionary_page_offset + chunk.total_compressed_size
         data = bytearray(path.read_bytes())
         data[end - 2] |= 3 << 6
         path.write_bytes(data)
         with pytest.raises(ValueError, match="dictionary index out of bounds"):
-            session.scan_parquet(path).filter(qe.col("s") == "absent").select("row").collect()
+            session.scan_parquet(path).filter(qe.col("s") == "drop").select("row").collect()
 
 
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")

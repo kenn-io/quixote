@@ -546,6 +546,18 @@ void DecorrelationEdgeCaseTests() {
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
   }
   {
+    // A parameter inside a subquery that is planned for the outer values it reads.
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE (SELECT SUM(val) FROM items WHERE items.uid < users.id AND items.val > $1) = $2 "
+        "ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 30};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2}));
+  }
+  {
     auto stmt = sql::ParseStatement(
         "SELECT id FROM users WHERE id = $1 "
         "OR id NOT IN (SELECT items.val FROM items WHERE items.uid = users.id AND items.val > users.id + $2) ORDER BY id");
@@ -952,12 +964,12 @@ void ReviewRegressionTests() {
   }
 
   // Round-2 review regressions (9b6d0eb):
-  // 1. Effective AST depth across composed parenthesized chains (OR, comma-FROM, UNION ALL)
+  // 1. Effective AST depth across composed parenthesized chains (+, comma-FROM, UNION ALL)
   {
-    std::string composed = "TRUE";
+    std::string composed = "1";
     for (int wrap = 0; wrap < 5; ++wrap) {
       std::string next = "(" + composed;
-      for (int i = 0; i < 300; ++i) next += " OR TRUE";
+      for (int i = 0; i < 300; ++i) next += " + 1";
       next += ")";
       composed = std::move(next);
     }
