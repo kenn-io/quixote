@@ -2,15 +2,31 @@
 #include "series.h"
 #include <algorithm>
 #include <atomic>
+#include <optional>
 #include <vector>
+#include "temporal.h"
 
 namespace quixote::detail {
 namespace {
 constexpr uint64_t kPartRows = 1U << 17;
 
+constexpr int64_t kDay = 86'400'000'000;
+
+// Nothing where the type ends.
+std::optional<int64_t> After(int64_t value, CalendarStep step) {
+  const auto next = AddMonths(value, step.months, kDay) + step.micros;
+  if (next < INT64_MIN || next > INT64_MAX) return std::nullopt;
+  return static_cast<int64_t>(next);
+}
+
 struct Bounds {
-  int64_t first, step;
+  int64_t first, step, last;
   uint64_t rows;
+  // With steps of months, each value depends on the one before it. These are the first
+  // values of the parts, and `step` is not used.
+  std::vector<int64_t> parts;
+  CalendarStep calendar{};
+
   // Wraps on the way to a value that fits.
   int64_t At(uint64_t row) const {
     return static_cast<int64_t>(static_cast<uint64_t>(first) + row * static_cast<uint64_t>(step));
@@ -19,7 +35,7 @@ struct Bounds {
 
 class State final : public ScanState {
  public:
-  State(Bounds bounds, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
+  State(const Bounds& bounds, std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts)
       : bounds_(bounds), budget_(std::move(budget)), outputs_(projection.outputs.size()),
         first_(projection.filtering ? projection.filters.size() : outputs_), contexts_(contexts) {}
 
@@ -31,6 +47,7 @@ class State final : public ScanState {
       c.next = part * kPartRows;
       c.end = c.next + std::min(kPartRows, bounds_.rows - c.next);
       if (c.next == c.end) return {ScanStatus::Finished, {}, 0, 0};
+      if (!bounds_.parts.empty()) c.value = bounds_.parts[part];
     }
     const uint64_t begin = c.next, rows = std::min(max_rows, c.end - begin);
     c.next += rows;
@@ -38,7 +55,14 @@ class State final : public ScanState {
     if (const size_t count = std::max(first_, outputs_)) {
       auto values = MutableBuffer::Allocate(budget_, rows * sizeof(int64_t));
       auto* out = reinterpret_cast<int64_t*>(values.data());
-      for (uint64_t i = 0; i < rows; ++i) out[i] = bounds_.At(begin + i);
+      if (bounds_.parts.empty()) {
+        for (uint64_t i = 0; i < rows; ++i) out[i] = bounds_.At(begin + i);
+      } else {
+        for (uint64_t i = 0; i < rows; ++i) {
+          out[i] = c.value;
+          c.value = After(c.value, bounds_.calendar).value_or(0);  // Nothing only after the last one.
+        }
+      }
       c.columns.assign(count, Column{std::move(values).Freeze()});
     }
     return {ScanStatus::Ready, std::span(c.columns).first(first_), rows, begin};
@@ -52,11 +76,12 @@ class State final : public ScanState {
  private:
   struct alignas(64) Context {
     uint64_t next = 0, end = 0;  // The rows left of the part it has claimed.
+    int64_t value = 0;           // The next one, with steps of months.
     std::vector<Column> columns;
   };
   std::span<const Column> Outputs(size_t index) const { return std::span(contexts_[index].columns).first(outputs_); }
 
-  const Bounds bounds_;
+  const Bounds& bounds_;  // The plan's, which outlives the scan.
   const std::shared_ptr<QueryBudget> budget_;
   const size_t outputs_;
   const size_t first_;  // The columns that Next returns: the filter's, or the outputs without one.
@@ -66,7 +91,8 @@ class State final : public ScanState {
 
 class Plan final : public ScanPlan {
  public:
-  Plan(std::string name, Bounds bounds) : schema_{{{std::move(name), Type::Int64, false, {}}}, {}}, bounds_(bounds) {}
+  Plan(std::string name, Type type, Bounds bounds)
+      : schema_{{{std::move(name), type, false, {}}}, {}}, bounds_(std::move(bounds)) {}
   const Schema& schema() const override { return schema_; }
   const char* ProfileName() const override { return "Series"; }
   std::optional<uint64_t> EstimatedRows() const override { return bounds_.rows; }
@@ -76,7 +102,7 @@ class Plan final : public ScanPlan {
     auto& column = estimate.columns.emplace_back();
     column.null_count = 0;
     if (bounds_.rows) {
-      const auto [low, high] = std::minmax({bounds_.first, bounds_.At(bounds_.rows - 1)});
+      const auto [low, high] = std::minmax({bounds_.first, bounds_.last});
       column.has_int_bounds = column.has_total_bounds = true;
       column.min_int = column.total_min_int = low;
       column.max_int = column.total_max_int = high;
@@ -94,7 +120,22 @@ class Plan final : public ScanPlan {
 };
 }  // namespace
 
-std::shared_ptr<ScanPlan> MakeSeries(std::string name, int64_t first, int64_t step, uint64_t rows) {
-  return std::make_shared<Plan>(std::move(name), Bounds{first, step, rows});
+std::shared_ptr<ScanPlan> MakeSeries(std::string name, Type type, int64_t first, int64_t step, uint64_t rows) {
+  Bounds bounds{first, step, first, rows, {}};
+  if (rows) bounds.last = bounds.At(rows - 1);
+  return std::make_shared<Plan>(std::move(name), std::move(type), std::move(bounds));
+}
+
+std::shared_ptr<ScanPlan> MakeCalendarSeries(std::string name, Type type, int64_t first, CalendarStep step,
+                                             int64_t stop, bool with_stop) {
+  Bounds bounds{first, 0, first, 0, {}, step};
+  const bool up = step.months > 0;
+  // The longest one has 7 million months, so counting them takes no time worth saving.
+  for (std::optional<int64_t> value = first;
+       value && (up ? *value < stop : *value > stop) | (with_stop && *value == stop); value = After(*value, step)) {
+    if (bounds.rows++ % kPartRows == 0) bounds.parts.push_back(*value);
+    bounds.last = *value;
+  }
+  return std::make_shared<Plan>(std::move(name), std::move(type), std::move(bounds));
 }
 }  // namespace quixote::detail

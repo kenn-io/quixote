@@ -199,28 +199,9 @@ class DateFunctionBinder {
     Arguments(2, "an interval and a date; an origin or offset is not supported");
     auto v = Temporal(1, Type::TimestampUs());
     const auto& width = ast_.args[0];
-    std::vector<ExprAst> parts;
     if (width.kind == ExprKind::Null) return Value(LitNull(v.type), v.type);
-    if (width.kind == ExprKind::String) parts = ParseIntervalText(width.text, width.pos);
-    else if (width.kind != ExprKind::Interval) Fail(width.pos, "time_bucket requires a constant INTERVAL", ErrorCode::NotImplemented);
-    else if (width.args.empty()) parts = {width};
-    else parts = width.args;
-
-    __int128 months = 0, micros = 0;
-    for (const auto& part : parts) {
-      const auto unit = TryNormalizeIntervalUnit(part.text);
-      if (!unit) Fail(part.pos, "unsupported interval unit: " + part.text);
-      const __int128 count = ParseSqlInt64(part.extra, part.pos);
-      if (*unit == "year") months += count * 12;
-      else if (*unit == "quarter") months += count * 3;
-      else if (*unit == "month") months += count;
-      else if (*unit == "week") micros += count * 7 * kDay;
-      else if (*unit == "day") micros += count * kDay;
-      else if (*unit == "hour") micros += count * 3'600'000'000;
-      else if (*unit == "minute") micros += count * 60'000'000;
-      else if (*unit == "second") micros += count * 1'000'000;
-      else micros += count * (*unit == "millisecond" ? 1000 : 1);
-    }
+    const auto interval = ReadInterval(width, fn_);
+    const __int128 months = interval.months, micros = interval.days * kDay + interval.micros;
     if (months && micros) Fail(width.pos, "time_bucket cannot mix months with days or time", ErrorCode::NotImplemented);
     if (months < 0 || micros < 0 || months + micros == 0) Fail(width.pos, "time_bucket requires a positive interval");
     if (months > INT32_MAX || micros > INT64_MAX / 3) Fail(width.pos, "time_bucket interval is out of range");
