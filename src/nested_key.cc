@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: MIT
+#include "nested_key.h"
+
+#include <algorithm>
+#include <bit>
+#include <limits>
+#include <string>
+
+#include "quixote/error.h"
+#include "kernels_visit.h"
+
+namespace quixote::detail {
+namespace {
+constexpr char kEnd = 0, kValue = 1, kNull = 2;
+
+// Calls visit(T{}) with the unsigned integer that is as wide as a value of this type in storage.
+template <class Visit>
+decltype(auto) VisitWidth(const Type& type, const Visit& visit) {
+  switch (ValueBitWidth(type)) {
+    case 1: case 8: return visit(uint8_t{});
+    case 16: return visit(uint16_t{});
+    case 32: return visit(uint32_t{});
+    case 64: return visit(uint64_t{});
+    case 128: return visit(UInt128{});
+    default: throw EngineError(ErrorCode::Internal, "unsupported key width");
+  }
+}
+
+template <class T>
+T BigEndian(T value) {
+  if constexpr (sizeof(T) == 1) return value;
+  else if constexpr (sizeof(T) == 2) return __builtin_bswap16(value);
+  else if constexpr (sizeof(T) == 4) return __builtin_bswap32(value);
+  else if constexpr (sizeof(T) == 8) return __builtin_bswap64(value);
+  else return UInt128{__builtin_bswap64(static_cast<uint64_t>(value))} << 64 | __builtin_bswap64(static_cast<uint64_t>(value >> 64));
+}
+template <class T>
+constexpr T kSign = T{1} << (sizeof(T) * 8 - 1);
+
+enum class Order { Unsigned, Signed, Float };
+Order OrderOf(const Type& type) {
+  if (type.is_floating()) return Order::Float;
+  return type.id() == TypeId::Boolean || type.is_unsigned_integer() ? Order::Unsigned : Order::Signed;
+}
+
+// The bits of a value as an unsigned integer in the same order.
+template <class T>
+T Ordered(T bits, Order order) {
+  if (order == Order::Unsigned) return bits;
+  if (order == Order::Float) {
+    if constexpr (sizeof(T) == 4 || sizeof(T) == 8) {
+      using Float = std::conditional_t<sizeof(T) == 4, float, double>;
+      bits = static_cast<T>(FloatKey(std::bit_cast<Float>(bits)));
+      if (bits & kSign<T>) return static_cast<T>(~bits);
+    }
+  }
+  return bits ^ kSign<T>;
+}
+template <class T>
+T Unordered(T bits, Order order) {
+  if (order == Order::Unsigned) return bits;
+  return order == Order::Float && !(bits & kSign<T>) ? static_cast<T>(~bits) : static_cast<T>(bits ^ kSign<T>);
+}
+
+class Writer {
+ public:
+  explicit Writer(std::pmr::memory_resource* resource) : out_(resource) {}
+  std::string_view bytes() const { return {out_.data(), size_}; }
+  void Byte(char byte) {
+    *Reserve(1) = byte;
+    ++size_;
+  }
+  void Text(std::string_view text) {
+    auto* to = Reserve(CheckedSize(text.size(), 2) + 1);
+    bool plain = true;
+    for (const char c : text) plain &= static_cast<uint8_t>(c) > kValue;
+    if (plain) {
+      if (!text.empty()) std::memcpy(to, text.data(), text.size());
+      to += text.size();
+    } else {
+      for (const char c : text) {
+        if (static_cast<uint8_t>(c) > kValue) *to++ = c;
+        else *to++ = 1, *to++ = static_cast<char>(c + 1);
+      }
+    }
+    *to++ = kEnd;
+    End(to);
+  }
+  // Room for more bytes, of which End takes those before `to`.
+  char* Reserve(size_t bytes) {
+    if (out_.size() - size_ < bytes) Grow(bytes);
+    return out_.data() + size_;
+  }
+  void End(const char* to) { size_ = static_cast<size_t>(to - out_.data()); }
+
+ private:
+  void Grow(size_t bytes) {
+    if (bytes > out_.max_size() / 2 - size_) throw EngineError(ErrorCode::ResourceLimit, "nested key too large");
+    out_.resize(std::max({size_ + bytes, out_.size() * 2, size_t{64}}));
+  }
+  std::pmr::string out_;
+  size_t size_ = 0;
+};
+
+// Any value that is not null, which can have been computed.
+void WriteCell(Writer& out, const Type& type, const CellValue& cell) {
+  if (!type.is_nested()) {
+    if (type.has_byte_offsets()) return out.Text(cell.text);
+    return VisitWidth(type, [&](auto zero) {
+      const auto value = BigEndian(Ordered(static_cast<decltype(zero)>(cell.number), OrderOf(type)));
+      auto* to = out.Reserve(sizeof(value));
+      std::memcpy(to, &value, sizeof(value));
+      out.End(to + sizeof(value));
+    });
+  }
+  const bool list = type.has_list_offsets();
+  const auto count = list ? ListSize(cell.nested) : type.fields().size();
+  for (uint64_t i = 0; i < count; ++i) {
+    const auto& field = type.fields()[list ? 0 : i].type;
+    const auto child = ChildAt(type, cell.nested, i);
+    out.Byte(child.valid ? kValue : kNull);
+    if (child.valid) WriteCell(out, field, child);
+  }
+  if (list) out.Byte(kEnd);
+}
+
+// Where the values of a column and of its children are, so that no row has to look for them.
+struct Level {
+  enum class Kind : uint8_t { Bit, Fixed, Text, List, Struct };
+  Level(const Type& type, const Column& column, std::pmr::memory_resource* resource)
+      : kind(type.has_list_offsets() ? Kind::List : type.is_nested() ? Kind::Struct : type.has_byte_offsets() ? Kind::Text :
+             type.id() == TypeId::Boolean ? Kind::Bit : Kind::Fixed),
+        width(static_cast<uint8_t>(kind == Kind::Fixed ? ValueBitWidth(type) / 8 : 1)), order(OrderOf(type)),
+        offset_width(column.offset_width), origin(column.offset), values(column.values.data()), offsets(column.offsets.data()),
+        valid(column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr), children(resource) {
+    children.reserve(type.fields().size());
+    for (size_t i = 0; type.is_nested() && i < type.fields().size(); ++i)
+      children.emplace_back(type.fields()[i].type, column.children->columns[i], resource);
+  }
+
+  // The value of a row that is not null. Rows count from the start of the buffers.
+  void Value(Writer& out, uint64_t row) const {
+    if (kind == Kind::List) {
+      const auto begin = static_cast<uint64_t>(StringOffset(offsets, row, offset_width));
+      const auto end = static_cast<uint64_t>(StringOffset(offsets, row + 1, offset_width));
+      const auto& elements = children.front();
+      elements.Rows(out, elements.origin + begin, elements.origin + end);
+      out.Byte(kEnd);
+    } else {
+      for (const auto& field : children) field.Rows(out, field.origin + row, field.origin + row + 1);
+    }
+  }
+
+  // Rows as elements or fields.
+  void Rows(Writer& out, uint64_t row, uint64_t end) const {
+    if (kind == Kind::Fixed) {
+      switch (width) {
+        case 1: return Fixed<uint8_t>(out, row, end);
+        case 2: return Fixed<uint16_t>(out, row, end);
+        case 4: return Fixed<uint32_t>(out, row, end);
+        case 8: return Fixed<uint64_t>(out, row, end);
+        default: return Fixed<UInt128>(out, row, end);
+      }
+    }
+    for (; row < end; ++row) {
+      const bool present = !valid || bits::GetBit(valid, row);
+      out.Byte(present ? kValue : kNull);
+      if (!present) continue;
+      if (kind == Kind::Text) {
+        const auto start = StringOffset(offsets, row, offset_width);
+        out.Text({reinterpret_cast<const char*>(values) + start,
+                  static_cast<size_t>(StringOffset(offsets, row + 1, offset_width) - start)});
+      } else if (kind == Kind::Bit) {
+        out.Byte(bits::GetBit(reinterpret_cast<const uint8_t*>(values), row));
+      } else {
+        Value(out, row);
+      }
+    }
+  }
+
+  template <class T>
+  void Fixed(Writer& out, uint64_t row, uint64_t end) const {
+    auto* to = out.Reserve(CheckedSize(end - row, 1 + sizeof(T)));
+    for (; row < end; ++row) {
+      const bool present = !valid || bits::GetBit(valid, row);
+      *to++ = present ? kValue : kNull;
+      if (!present) continue;
+      T value;
+      std::memcpy(&value, values + row * sizeof(T), sizeof(T));
+      value = BigEndian(Ordered(value, order));
+      std::memcpy(to, &value, sizeof(T));
+      to += sizeof(T);
+    }
+    out.End(to);
+  }
+
+  Kind kind;
+  uint8_t width;
+  Order order;
+  uint8_t offset_width;
+  uint64_t origin;
+  const std::byte* values;
+  const std::byte* offsets;
+  const uint8_t* valid;
+  std::pmr::vector<Level> children;
+};
+
+// One level of a column in the making.
+struct Built {
+  Built(const Type& type, std::pmr::memory_resource* resource)
+      : type(type), values(resource), valid(resource), ends(resource), children(resource) {
+    children.reserve(type.fields().size());
+    for (const auto& field : type.fields()) children.emplace_back(field.type, resource);
+  }
+  const Type& type;
+  uint64_t rows = 0;
+  bool nulls = false;
+  std::pmr::vector<std::byte> values;
+  std::pmr::vector<uint8_t> valid;  // a byte for each row
+  std::pmr::vector<uint64_t> ends;
+  std::pmr::vector<Built> children;
+};
+
+class Reader {
+ public:
+  explicit Reader(std::string_view bytes) : at_(bytes.data()), end_(at_ + bytes.size()) {}
+  void Value(Built& to) {
+    const auto& type = to.type;
+    if (type.has_list_offsets()) {
+      while (Peek() != kEnd) Row(to.children.front());
+      ++at_;
+      to.ends.push_back(to.children.front().rows);
+    } else if (type.is_nested()) {
+      for (auto& field : to.children) Row(field);
+    } else if (type.has_byte_offsets()) {
+      for (;;) {
+        // Most text has no byte that was changed.
+        const auto* stop = std::find_if(at_, end_, [](char c) { return static_cast<uint8_t>(c) <= kValue; });
+        const auto* bytes = reinterpret_cast<const std::byte*>(at_);
+        to.values.insert(to.values.end(), bytes, bytes + (stop - at_));
+        at_ = stop;
+        if (Next() == kEnd) break;
+        to.values.push_back(static_cast<std::byte>(Next() - 1));
+      }
+      to.ends.push_back(to.values.size());
+    } else {
+      VisitWidth(type, [&](auto value) {
+        if (static_cast<size_t>(end_ - at_) < sizeof(value)) Damaged();
+        std::memcpy(&value, at_, sizeof(value));
+        at_ += sizeof(value);
+        value = Unordered(BigEndian(value), OrderOf(type));
+        const auto* bytes = reinterpret_cast<const std::byte*>(&value);
+        to.values.insert(to.values.end(), bytes, bytes + sizeof(value));
+      });
+    }
+    ++to.rows;
+    to.valid.push_back(1);
+  }
+  void Finish() const {
+    if (at_ != end_) Damaged();
+  }
+  static void Null(Built& to) {
+    const auto& type = to.type;
+    if (type.has_list_offsets()) to.ends.push_back(to.children.front().rows);
+    else if (type.has_byte_offsets()) to.ends.push_back(to.values.size());
+    else if (type.is_nested()) for (auto& field : to.children) Null(field);
+    else VisitWidth(type, [&](auto value) { to.values.resize(to.values.size() + sizeof(value)); });
+    ++to.rows;
+    to.valid.push_back(0);
+    to.nulls = true;
+  }
+
+ private:
+  void Row(Built& to) {
+    if (Next() == kNull) Null(to);
+    else Value(to);
+  }
+  char Peek() const {
+    if (at_ == end_) Damaged();
+    return *at_;
+  }
+  char Next() {
+    const char byte = Peek();
+    ++at_;
+    return byte;
+  }
+  [[noreturn]] static void Damaged() { throw EngineError(ErrorCode::Internal, "invalid nested key"); }
+  const char* at_;
+  const char* end_;
+};
+
+Buffer Bits(const std::shared_ptr<QueryBudget>& budget, std::span<const uint8_t> bytes) {
+  auto out = MutableBuffer::Allocate(budget, (bytes.size() + 7) / 8);
+  if (out.size()) std::memset(out.data(), 0, out.size());
+  for (size_t i = 0; i < bytes.size(); ++i) bits::SetBitTo(reinterpret_cast<uint8_t*>(out.data()), i, bytes[i] != 0);
+  return std::move(out).Freeze();
+}
+
+Buffer Copy(const std::shared_ptr<QueryBudget>& budget, std::span<const std::byte> bytes) {
+  auto out = MutableBuffer::Allocate(budget, bytes.size());
+  if (!bytes.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
+  return std::move(out).Freeze();
+}
+
+template <class Offset>
+Buffer Offsets(const std::shared_ptr<QueryBudget>& budget, std::span<const uint64_t> ends, const char* overflow) {
+  if (!ends.empty() && ends.back() > static_cast<uint64_t>(std::numeric_limits<Offset>::max()))
+    throw EngineError(ErrorCode::ResourceLimit, overflow);
+  auto out = MutableBuffer::Allocate(budget, CheckedSize(ends.size() + 1, sizeof(Offset)));
+  auto* to = reinterpret_cast<Offset*>(out.data());
+  *to++ = 0;
+  for (const auto end : ends) *to++ = static_cast<Offset>(end);
+  return std::move(out).Freeze();
+}
+
+// Frees the storage of each level once it is copied.
+Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level) {
+  const auto& type = level.type;
+  Column out;
+  if (level.nulls) out.validity = Bits(budget, level.valid);
+  if (type.has_list_offsets() || type.has_byte_offsets()) {
+    out.offset_width = type.offset_width();
+    out.offsets = out.offset_width == 8
+        ? Offsets<int64_t>(budget, level.ends, "nested value exceeds 64-bit offsets")
+        : Offsets<int32_t>(budget, level.ends, type.is_nested() ? "list exceeds 32-bit offsets" : "byte data exceeds 32-bit offsets");
+  }
+  if (type.is_nested()) {
+    const auto length = type.has_list_offsets() ? level.children.front().rows : level.rows;
+    out.children = NestedColumns::Make(budget, type, length, [&](size_t i) { return Finish(budget, level.children[i]); });
+  } else if (type.id() == TypeId::Boolean) {
+    out.values = Bits(budget, {reinterpret_cast<const uint8_t*>(level.values.data()), level.values.size()});
+  } else {
+    out.values = Copy(budget, level.values);
+  }
+  std::pmr::vector<std::byte>(level.values.get_allocator()).swap(level.values);
+  return out;
+}
+}  // namespace
+
+Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Vector& values, size_t rows,
+                  const std::function<uint64_t(size_t)>& at) {
+  BudgetResource resource(budget);
+  Writer writer(&resource);
+  std::optional<Level> column;
+  if (values.nested_column) column.emplace(type, *values.nested_column, &resource);
+  auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(int64_t)));
+  auto* ends = reinterpret_cast<int64_t*>(offsets.data());
+  ends[0] = 0;
+  std::pmr::vector<uint8_t> valid(&resource);
+  if (values.validity) valid.resize(rows);
+  bool nulls = false;
+  for (size_t i = 0; i < rows; ++i) {
+    const auto row = at(i);
+    const bool present = IsValid(values, row);
+    if (values.validity) valid[i] = present;
+    nulls |= !present;
+    if (present && column) column->Value(writer, values.offset + row);
+    else if (present) WriteCell(writer, type, CellAt(type, values, row));
+    ends[i + 1] = static_cast<int64_t>(writer.bytes().size());
+  }
+  Column out;
+  out.offset_width = 8;
+  out.offsets = std::move(offsets).Freeze();
+  if (nulls) out.validity = Bits(budget, valid);
+  out.values = Copy(budget, std::as_bytes(std::span(writer.bytes())));
+  return out;
+}
+
+Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
+                  const std::function<StringValue(size_t)>& get) {
+  BudgetResource resource(budget);
+  Built level(type, &resource);
+  for (size_t i = 0; i < rows; ++i) {
+    const auto key = get(i);
+    if (!key) {
+      Reader::Null(level);
+      continue;
+    }
+    Reader reader(*key);
+    reader.Value(level);
+    reader.Finish();
+  }
+  return Finish(budget, level);
+}
+}  // namespace quixote::detail

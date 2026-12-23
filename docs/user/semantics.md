@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:22:20Z" }
 ---
 
 # Behavior and limits
@@ -89,8 +89,12 @@ null for a missing key, a null key or a null map. Arrow maps can contain
 duplicate keys. Quixote returns the first matching entry. DuckDB 2.0.1
 rejects duplicate keys and null keys when constructing a map.
 
-Nested types support up to 32 levels, including the entries struct in a map. Sort, join and group
-by a scalar key to carry nested data through a query.
+A list, struct or map can be a key of a group, of `distinct` and of `UNION`,
+`INTERSECT` and `EXCEPT`. Equal keys are equal as above, two NaN are equal, and
+so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
+
+Nested types support up to 32 levels, including the entries struct in a map.
+Sort and join by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array

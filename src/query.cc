@@ -182,13 +182,25 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   const auto& fields = other.schema().fields;
   if (schema.fields.size() != fields.size())
     throw EngineError(ErrorCode::Invalid, "set operation inputs must have the same column count");
+  bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
-    if (kind != SetKind::UnionAll && field.type.is_nested())
-      throw EngineError(ErrorCode::Type, "nested set comparison keys are unsupported");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
     field.nullable |= fields[i].nullable;
+    nested = nested || field.type.is_nested();
+  }
+  if (nested && kind != SetKind::UnionAll) {
+    NestedKeys types;
+    const auto encode = [&](const Query& query) {
+      BindNestedKeys(*query.data_->plan, types);
+      return Query(QueryData::Derive(query.data_, [](const auto& plan) {
+        NestedKeys unused;
+        return BindNestedKeys(plan, unused);
+      }));
+    };
+    const auto keys = SetOperation(encode(left), encode(other), kind);
+    return Query(QueryData::Derive(keys.data_, [types](const auto& plan) { return BindNestedValues(plan, types); }));
   }
   auto branches = std::make_shared<detail::SetPlan>(
       JoinChild{data->input, data->plan}, JoinChild{other.data_->input, other.data_->plan}, kind);

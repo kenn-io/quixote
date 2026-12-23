@@ -180,6 +180,10 @@ enum class Op {
   ListLength,
   ListElement,
   ListContains,
+  // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
+  // whole value of a column in a projection, never a part of another expression.
+  EncodeKey,
+  DecodeKey,
   MapKeys,
   MapValues,
   MapGet,
@@ -294,6 +298,7 @@ struct ExprNode {
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
+  static TreePtr<const ExprNode> Node(const Expr& expr) { return expr.node_; }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
@@ -396,6 +401,11 @@ bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_p
 // emitted once the distinct values have been reduced.
 std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const BoundPlan>&);
 BoundPlan BindDistinct(const BoundPlan&);
+// The types of the columns of a plan that hold the key of a list, struct or map; see nested_key.h.
+using NestedKeys = std::vector<std::optional<Type>>;
+// The input with keys for its nested columns, and the plan with values again for such keys.
+BoundPlan BindNestedKeys(const BoundPlan& input, NestedKeys& types);
+BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
