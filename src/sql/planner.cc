@@ -323,13 +323,15 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
         continue;
       }
       auto bv = BindExpr(st, r[c], empty_cols);
-      if (!bv.is_untyped_null) {
+      if (!bv.is_untyped_null && !IsQuotedStringLiteral(bv))
         unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
-      }
       br.push_back(std::move(bv));
     }
     bound_rows.push_back(std::move(br));
   }
+  for (size_t r = 0; !column_types && r < rows.size(); ++r)
+    for (size_t c = 0; c < ncols; ++c)
+      if (IsQuotedStringLiteral(bound_rows[r][c])) unified[c] = WithQuotedLiteral(unified[c], bound_rows[r][c], rows[r][c].pos);
 
   std::vector<std::string> phys_names;
   phys_names.reserve(ncols);
