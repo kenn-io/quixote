@@ -158,20 +158,30 @@ def test_python_queries(session, duck):
 
 
 def test_no_query_reads_the_key_columns(session):
-    for aggregate in (qe.col("_key_0").any_value(), qe.col("_key_0_").any_value(), qe.col("_key_0").sum()):
+    for name in ("_key_0", "_key_0_", "_key_1", ""):
         for key, other in (("l", qe.count_rows()), ("g", qe.col("l").count_distinct())):
-            with pytest.raises(ValueError, match="unknown field: _key_0"):
-                session.from_arrow(T).group_by(key).agg(other.alias("c"), aggregate.alias("k"))
-    # A column of that name stays the user's.
-    table = pa.table({"_key_0": [1, 1, 2], "l": [[1], [1], [2]]})
-    out = session.from_arrow(table).group_by("l").agg(qe.col("_key_0").sum().alias("s")).collect()
-    assert sorted(row["s"] for row in pa.table(out).to_pylist()) == [2, 2]
+            for aggregate in (qe.col(name).any_value(), qe.col(name).sum()):
+                with pytest.raises(ValueError, match=f"unknown field: {name}$"):
+                    session.from_arrow(T).group_by(key).agg(other.alias("c"), aggregate.alias("k"))
+
+
+def test_a_column_may_have_the_name_of_a_key_column(session):
+    table = pa.table({"_key_0": [1, 1, 2], "l": [[1], [1], [2]], "_key_1": [[5], [6], [6]], "_key_0_": [7, 8, 9]})
+    out = session.from_arrow(table).group_by("l", "_key_1").agg(
+        qe.col("_key_0").sum().alias("a"), qe.col("_key_0_").sum().alias("b"), qe.col("_key_1").count_distinct().alias("c")
+    )
+    got = pa.table(out.collect())
+    assert got.column_names == ["l", "_key_1", "a", "b", "c"]
+    assert sorted(map(tuple, (r.values() for r in got.to_pylist()))) == [
+        ([1], [5], 1, 7, 1), ([1], [6], 1, 8, 1), ([2], [6], 2, 9, 1)]  # fmt: skip
 
 
 def test_required_fields_have_no_nulls(session):
     required = pa.struct([pa.field("a", pa.int32(), nullable=False), pa.field("t", pa.string(), nullable=False)])
     session.register("required", pa.table({"v": pa.array([{"a": 1, "t": "x"}, None, {"a": 1, "t": "x"}], required)}))
-    out = pa.table(session.sql("SELECT v, count(*) AS c FROM required GROUP BY v").collect())["v"].combine_chunks()
+    result = pa.table(session.sql("SELECT v, count(*) AS c FROM required GROUP BY v").collect())
+    result.validate(full=True)
+    out = result["v"].combine_chunks()
     assert out.type == required and out.null_count == 1 and len(out) == 2
     assert out.field("a").null_count == out.field("t").null_count == 0
 

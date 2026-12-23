@@ -724,7 +724,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op >= Op::RowNumber && node.op <= Op::Lead)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
-    for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
+    if (node.value) return {input.values[node.value - 1], input.schema.fields[node.value - 1]};
+    for (std::size_t i = 0; i < input.schema.fields.size() - input.hidden; ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
     }
     throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
@@ -1808,18 +1809,9 @@ std::shared_ptr<const BoundExpr> EncodedKey(std::shared_ptr<const BoundExpr> val
   return std::make_shared<BoundExpr>(BoundExpr{Op::EncodeKey, Type::LargeBinary(), nullable, 0, 0, std::move(value)});
 }
 
-bool Mentions(const ExprNode& node, const std::string& name) {
-  CheckStack();
-  if (node.op == Op::Column && node.name == name) return true;
-  for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
-    if (child && Mentions(*child, name)) return true;
-  return std::ranges::any_of(node.fields, [&](const auto& field) { return Mentions(ExprAccess::Get(field.second), name); });
-}
-
 // Adds a column with the key of each nested one of `keys`, which then read those columns. They get a stage of
-// their own, because a grouping reads a column faster than an expression. `others` will be bound to the
-// result, and must not find such a column by its name.
-BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedKeys& types, const std::vector<Expr>& others) {
+// their own, because a grouping reads a column faster than an expression. No name finds these columns.
+BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedKeys& types) {
   std::optional<BoundPlan> plan;
   for (size_t i = 0; i < keys.size(); ++i) {
     auto binding = Bind(ExprAccess::Get(keys[i]), input, false);
@@ -1829,20 +1821,21 @@ BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedK
     types[i] = binding.field.type;
     auto& fields = plan->schema.fields;
     // The same value twice has one key.
-    const auto known = std::ranges::find_if(plan->values.begin() + static_cast<ptrdiff_t>(input.values.size()), plan->values.end(),
-        [&](const auto& key) { return BoundExprEqual(key->left, binding.expr); });
-    if (known != plan->values.end()) {
-      keys[i] = Col(fields[static_cast<size_t>(known - plan->values.begin())].name).Alias(binding.field.name);
-      continue;
-    }
+    auto at = input.values.size();
+    while (at < plan->values.size() && !BoundExprEqual(plan->values[at]->left, binding.expr)) ++at;
+    keys[i] = ExprAccess::ColumnAt(at).Alias(binding.field.name);
+    if (at < plan->values.size()) continue;
+    // The columns of a plan need different names, although nobody asks for this one.
     std::string name = "_key_" + std::to_string(i);
-    while (std::ranges::find(fields, name, &Field::name) != fields.end() ||
-           std::ranges::any_of(others, [&](const Expr& other) { return Mentions(ExprAccess::Get(other), name); })) name += "_";
+    while (std::ranges::find(fields, name, &Field::name) != fields.end()) name += "_";
     plan->values.push_back(EncodedKey(std::move(binding.expr)));
     fields.push_back({name, Type::LargeBinary(), binding.field.nullable, binding.field.metadata});
-    keys[i] = Col(name).Alias(binding.field.name);
+    ++plan->hidden;
   }
-  return plan ? StageInput(*plan) : input;
+  if (!plan) return input;
+  auto keyed = StageInput(*plan);
+  keyed.hidden = plan->hidden;
+  return keyed;
 }
 }  // namespace
 
@@ -1961,7 +1954,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr
   std::vector<Expr> operand_keys;
   for (const auto* node : operands) operand_keys.push_back(ExprAccess::Make(*node->left));
   NestedKeys nested;
-  const auto input = AddNestedKeys(source, operand_keys, nested, expressions);
+  const auto input = AddNestedKeys(source, operand_keys, nested);
 
   BoundPlan group{{{}, input.schema.metadata}, {}, input.predicates, true};
   group.upstream = input.upstream;
@@ -2075,7 +2068,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   {
     auto columns = keys;
     NestedKeys types;
-    const auto keyed = AddNestedKeys(input, columns, types, aggregates);
+    const auto keyed = AddNestedKeys(input, columns, types);
     if (!types.empty()) return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
   }
   if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))

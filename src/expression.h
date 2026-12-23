@@ -299,6 +299,8 @@ struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
   static TreePtr<const ExprNode> Node(const Expr& expr) { return expr.node_; }
+  // The column in this place of the input, also one that is hidden. A column by name has the value 0.
+  static Expr ColumnAt(size_t place) { return Make({Op::Column, {}, static_cast<int64_t>(place) + 1}); }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
@@ -388,6 +390,8 @@ struct BoundPlan {
   bool ExtendsRows() const { return window || call; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
+  // How many of the last columns no expression finds by their name.
+  size_t hidden = 0;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
