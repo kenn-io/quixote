@@ -1210,6 +1210,45 @@ void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
   }
 }
 
+// A window on one thread fills its output in one call. The thread that made the call goes on with
+// the first batch, and the others can only be woken for more if there are more.
+void SerialWindowFillsItsOutput() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  for (const size_t room : {1, 3, 100}) {
+    auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+    Session session(runtime, 8 << 20);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    output->max_buffered = room;
+    input->max_buffered = 5;
+    // Each input batch gives an output batch.
+    for (int64_t b = 0; b < 5; ++b) input->PushBatch(FixtureBatch(schema, {{2 * b, 2 * b + 1}}));
+    input->finished = true;
+    auto plan = BindWindow(BindInput(schema), {}, {}, {Col("v").Sum().Alias("s")}).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
+    std::vector<Cell> values, sums;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+      while (!output->Count()) CHECK(invoke(state, 0) != InvokeResult::OutputBlocked);
+      CHECK(output->Count() == std::min<size_t>(room, 5));
+      CHECK(output->finished == (room == 100));
+      while (true) {
+        while (auto batch = output->TakeBatch()) {
+          const auto table = Table::FromBatches(plan->schema, {*batch});
+          std::ranges::copy(Values(table, 0), std::back_inserter(values));
+          std::ranges::copy(Values(table, 1), std::back_inserter(sums));
+        }
+        if (output->finished) return InvokeResult::Finished;
+        (void)invoke(state, 0);
+      }
+    });
+    query->Wait();
+    CHECK(values == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    CHECK(sums == std::vector<Cell>(10, 45));
+    invoke = {};
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
 // State for each context would exceed the budget. A few rows need none of it, with partitions or
 // without.
 void SmallWindowBudgetWithManyContexts() {
@@ -3380,6 +3419,7 @@ int main() {
   WindowRowsLeaveBeforeTheInputEnds();
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
+  SerialWindowFillsItsOutput();
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();

@@ -555,27 +555,34 @@ class WindowState {
       if (!eof) return InvokeResult::Waiting;
       Seal();
     }
-    {
+    // The thread that returns from here goes on with a batch that it published. If that was the only
+    // one, no other thread is woken, and one thread does the window and all that follows in turn.
+    // So this publishes what the output has room for.
+    for (size_t batches = 0; batches < kBatchesInOneStep; ++batches) {
+      {
+        std::lock_guard lock(output.mutex);
+        if (output.failed) return InvokeResult::Cancelled;
+        if (output.stopped) return InvokeResult::Finished;
+        const bool full = output.max_buffered > 1 ? output.Full() : output.batch.has_value();
+        if (full) return batches ? InvokeResult::Ready : output.BlockProducer();
+        if (sealed_ && position_ == rows_) {
+          output.finished = true;
+          output.Notify();
+        }
+      }
+      if (sealed_ && position_ == rows_) {
+        query.Wake();
+        return InvokeResult::Finished;
+      }
+      if (!CanEmit() || (batches && query.ShouldYield())) return InvokeResult::Ready;
+      ProfileScope emit(output.op);
+      auto batch = Emit(query);
+      if (!batch) return InvokeResult::Ready;
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
-      const bool full = output.max_buffered > 1 ? output.Full() : output.batch.has_value();
-      if (full) return output.BlockProducer();
-      if (sealed_ && position_ == rows_) {
-        output.finished = true;
-        output.Notify();
-      }
+      if (output.stopped) return InvokeResult::Finished;
+      Publish(output, std::move(*batch));
     }
-    if (sealed_ && position_ == rows_) {
-      query.Wake();
-      return InvokeResult::Finished;
-    }
-    ProfileScope emit(output.op);
-    auto batch = Emit(query);
-    if (!batch) return InvokeResult::Ready;
-    std::lock_guard lock(output.mutex);
-    if (output.failed) return InvokeResult::Cancelled;
-    if (output.stopped) return InvokeResult::Finished;
-    Publish(output, std::move(*batch));
     return InvokeResult::Ready;
   }
 
@@ -1206,6 +1213,7 @@ class WindowState {
 
   static constexpr size_t quantum = 4096;
   static constexpr size_t kMeasuredRows = 32768;  // In one step of Measure().
+  static constexpr size_t kBatchesInOneStep = 32;  // Of `quantum` rows, in one call of Invoke().
   // Bits of changed_: the row starts a peer group, and it starts a partition.
   static constexpr uint8_t kPeer = 1, kPartition = 2;
   std::shared_ptr<BudgetResource> resource_;

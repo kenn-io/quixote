@@ -4378,6 +4378,30 @@ Silicon.
       such as `sum(x) OVER ()`. `percent_rank`, `cume_dist` and `ntile` need the number
       of all rows, so only their ranks run on all threads.
 
+- **What follows a window on one thread runs on all threads.** Such a window
+  published one batch of 4,096 rows and returned. Its thread went on with that batch
+  into the next step, so the output was empty again and no other thread was woken.
+  One thread evaluated the window and all that followed in turn. It now fills the
+  output, up to 32 batches, before it returns.
+
+  Median of three alternating processes in milliseconds, each the median of five
+  runs in a warm session. 6M orders on a busy 128-CPU Threadripper 5995WX host, `-O2`:
+
+  | Window, then the next step | 8 threads | 32 | 64 |
+  | --- | ---: | ---: | ---: |
+  | `sum(x) OVER ()`, a division | 398 → 78 | 498 → 60 | 625 → 73 |
+  | `count(*) OVER ()`, `max` | 46 → 26 | 96 → 34 | 180 → 48 |
+  | running `sum` of `DOUBLE`, a division | 432 → 176 | 514 → 194 | 731 → 220 |
+  | running `sum` of `DOUBLE`, `max` | 164 → 174 | 245 → 178 | 352 → 210 |
+  | running `sum` of `DOUBLE`, `GROUP BY` | 178 → 156 | 245 → 140 | 362 → 176 |
+  | `first_value` over the default frame, `max` | 235 → 233 | 327 → 251 | 512 → 306 |
+
+  On 32 threads voluntary context switches fell by 34% to 66% and CPU time by 11% to
+  52%. A window that runs on all threads took 57 and 64 ms in the same runs, which is
+  noise: its code did not change. No limit on memory that was enough before fails now, in 4 runs at each
+  of 13 limits for five windows with results of 900 characters. An output has room
+  for more than one batch only with at least 64 MiB for each thread.
+
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
   pairs against `a1a29ba1`. It won 13 of 14 pairs. The table gives median
