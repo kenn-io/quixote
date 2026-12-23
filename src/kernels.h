@@ -172,6 +172,11 @@ class BuiltText {
   }
   // Forgets the strings and keeps one block for the next batch.
   void Clear();
+  uint64_t Bytes() const {
+    uint64_t bytes = 0;
+    for (const auto& block : blocks_) bytes += block.capacity();
+    return bytes;
+  }
  private:
   // Blocks double from the first size to the last; a longer string gets a block to itself.
   static constexpr size_t kFirstBlock = 4096, kLastBlock = size_t{1} << 20;
@@ -179,6 +184,8 @@ class BuiltText {
 };
 
 struct NestedScratch;
+class KeptResults;
+struct DeleteKeptResults { void operator()(KeptResults* results) const noexcept; };
 struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}
   struct Slot {
@@ -198,6 +205,13 @@ struct KernelScratch {
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;
     std::shared_ptr<NestedScratch> nested;
+    // Keeps a result alive that whoever uses this slot reads. See KeptResults.
+    std::shared_ptr<void> keeps;
+    uint64_t Bytes() const {
+      return values.capacity() * sizeof(int64_t) + decimals.capacity() * sizeof(Int128) +
+             strings.capacity() * sizeof(std::string_view) + built.Bytes() + building.capacity() + validity.capacity() +
+             errors.capacity();
+    }
   };
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
@@ -205,6 +219,8 @@ struct KernelScratch {
   // Lets the evaluation of one long row, or of a very long expression, stop when its query is cancelled.
   const QueryState* query = nullptr;
   uint32_t evaluated = 0;
+  // Only if the stage computes something more than once.
+  std::unique_ptr<KeptResults, DeleteKeptResults> reuse;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;

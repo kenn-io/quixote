@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "expression_reuse.h"
 #include "kernels_ext.h"
 #include "quixote/error.h"
 #include "vendor/arrow/bit_util.h"
@@ -193,7 +194,8 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
                      uint64_t begin, uint64_t count, Selection selection, Fn fn) {
   scratch.next = 0;
   ArithmeticErrors errors;
-  if (expr.op == Op::Column || expr.op == Op::Literal || expr.op == Op::TypedNull || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
+  const bool repeats = scratch.reuse && scratch.reuse->Repeats(expr, {begin, count, selection, false}) != RepeatedParts::kNone;
+  if (repeats || expr.op == Op::Column || expr.op == Op::Literal || expr.op == Op::TypedNull || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
     if (const auto row = FirstError(vector, {}, count, selection, false))
       ThrowFailure(scratch, expr, batch, begin, count, *row);

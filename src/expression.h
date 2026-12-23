@@ -270,6 +270,7 @@ struct InList {
   std::vector<Int128> integers;
   std::vector<std::string> strings;
   bool has_null = false;
+  bool operator==(const InList&) const = default;
 };
 struct ExprNode {
   Op op;

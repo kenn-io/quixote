@@ -6,6 +6,7 @@
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
+#include "expression_reuse.h"
 #include "kernels_ext.h"
 #include "nested.h"
 #include "task_trace.h"
@@ -136,6 +137,8 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   WorkingBound per_context(limit);
   per_context.Add(numbers, 3 * sizeof(AggregateStorage::Numeric));
   per_context.Add(slots, slot_bytes);
+  if (const auto repeated = RepeatedParts::Find(plan))
+    per_context.Add(std::min(CheckedSize(repeated->size(), slot_bytes), KeptResultBytes(limit, contexts)));
   if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
   per_context.Add(plan.values.size(), 3 * sizeof(Accumulator));
   if (has_decimals) per_context.Add(plan.values.size(), 3 * sizeof(DecimalSum));
@@ -617,6 +620,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       distinct_plan_->operands = DistinctOperands(*plan, *plan_);
       distinct_plan_->input = std::move(plan);
     }
+    repeated_ = RepeatedParts::Find(InputPlan());
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if ((!groups_.empty() || has_distinct_) && budget_->state()->ledger->spill) {
       spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts,
@@ -770,6 +774,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (fits) scan_->EnableAdaptiveIO();
 #endif
     return total;
+  }
+
+  void PrepareScratch(KernelScratch& scratch, const QueryState& query) const {
+    scratch.query = &query;
+    // Several steps replace the scratch by a new one.
+    if (repeated_ && !scratch.reuse)
+      scratch.reuse.reset(new KeptResults(*repeated_, resource_.get(), budget_->state(),
+                                          KeptResultBytes(budget_->state()->limit, locals_.size())));
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
@@ -1042,7 +1054,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
 
     auto& local = locals_[index];
-    local.scratch.query = &query;
+    PrepareScratch(local.scratch, query);
     bool reduced = false;
     uint64_t reduction_rows = 0;
     uint64_t filter_input = 0;
@@ -1479,7 +1491,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       return InvokeResult::Finished;
     }
-    local.scratch.query = &query;
+    PrepareScratch(local.scratch, query);
     auto& pending = ordered_.DirectSlot(index);
     if (pending) {
       std::lock_guard output_lock(output_->mutex);
@@ -3665,13 +3677,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  bool collect_;
+  // Outlives locals_, whose kept results refer to it.
+  std::unique_ptr<const RepeatedParts> repeated_;
   size_t moment_bytes_per_group_ = 0;
   // What must stay free beside a table that takes more than its share, or zero.
   uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
-  bool has_decimal_sums_ = false, has_distinct_ = false;
+  bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }

@@ -457,6 +457,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     const uint64_t eval_count = selection ? count : n;
     Selection tile_sel;
     if (selection) tile_sel = selection->subspan(tile_start, n);
+    const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), eval_begin, eval_count, tile_sel);
     auto row_at = [&](size_t r) -> uint64_t { return tile_sel ? (*tile_sel)[r] : r; };
     // A row's place in the batch, as a selection gives it to the caller.
     auto batch_row = [&](size_t r) -> uint32_t {
