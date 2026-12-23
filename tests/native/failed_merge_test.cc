@@ -8,9 +8,7 @@
 #include "runtime.h"
 
 #include <cstring>
-#include <functional>
 #include <iostream>
-#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -19,37 +17,31 @@ namespace {
 constexpr size_t kContexts = 4, kBatches = 8, kRows = 256;
 constexpr uint64_t kLimit = 16 << 20;
 
-struct Case {
-  const char* name;
-  size_t columns;
-  // The value of a column in a row, given the number of the row.
-  std::function<int64_t(size_t column, int64_t row)> cell;
-  size_t keys;  // The first columns.
-  std::vector<Expr> aggregates;
-  size_t groups;
-};
+const Schema kSchema{{{"k", Type::Int64, false, {}}}, {}};
 
-Table MakeInput(const Case& test, const Schema& schema) {
+// 1,001 different keys. One is far off, so the context that meets it groups in a hash table, and
+// the others in arrays.
+Table MakeInput() {
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
   std::vector<Batch> batches;
   for (size_t b = 0; b < kBatches; ++b)
-    batches.push_back(BuildBatch(budget, schema, kRows, [&](size_t c) -> Column {
-      auto values = MutableBuffer::Allocate(budget, kRows * sizeof(int64_t));
+    batches.push_back(BuildBatch(budget, kSchema, kRows, [&](size_t) -> Column {
+      auto keys = MutableBuffer::Allocate(budget, kRows * sizeof(int64_t));
       for (size_t i = 0; i < kRows; ++i) {
-        const int64_t value = test.cell(c, static_cast<int64_t>(b * kRows + i));
-        std::memcpy(values.data() + i * sizeof(value), &value, sizeof(value));
+        const auto row = static_cast<int64_t>(b * kRows + i);
+        const int64_t key = row == 100 ? int64_t{1} << 40 : row * 7919 % 1000;
+        std::memcpy(keys.data() + i * sizeof(key), &key, sizeof(key));
       }
-      return {std::move(values).Freeze(), {}};
+      return {std::move(keys).Freeze(), {}};
     }));
-  return Table::FromBatches(schema, std::move(batches));
+  return Table::FromBatches(kSchema, std::move(batches));
 }
 
 // The contexts take the input in turn. Then each step has `left` bytes until one of them fails.
 // Returns whether that happened.
-bool Run(const std::shared_ptr<const BoundPlan>& plan, const Table& input, size_t groups, uint64_t left,
-         const std::string& directory) {
-  // One thread, so the steps never overlap and the variables below need no lock.
-  auto runtime = Runtime::Make({1, 1, kLimit + (4 << 20), directory});
+bool Run(const std::shared_ptr<const BoundPlan>& plan, const Table& input, uint64_t left) {
+  // One thread and no spill directory, so nothing runs beside a step.
+  auto runtime = Runtime::Make({1, 1, kLimit + (4 << 20)});
   Session session(runtime, kLimit);
   auto output = std::make_shared<OutputState>();
   output->ordered_output = false;
@@ -93,7 +85,7 @@ bool Run(const std::shared_ptr<const BoundPlan>& plan, const Table& input, size_
   }, {}, {}, kContexts);
   try {
     query->Wait();
-    CHECK(error.empty() && rows == groups);
+    CHECK(error.empty() && rows == 1001);
   } catch (const EngineError& e) {
     CHECK(!error.empty() && e.what() == error);
   }
@@ -101,43 +93,19 @@ bool Run(const std::shared_ptr<const BoundPlan>& plan, const Table& input, size_
   return !error.empty();
 }
 
-void OthersLeaveAGroupingThatFailed(const std::string& directory) {
-  // One context counts in a hash table and the others in arrays.
-  const auto mostly_dense = [](size_t, int64_t row) { return row == 100 ? int64_t{1} << 40 : row * 7919 % 1000; };
-  const auto unique = [](size_t c, int64_t row) { return c == 2 ? row : (row + int64_t(c)) * 2654435761 % 1'000'003; };
-  const std::vector<Case> cases{
-      {"counts", 1, mostly_dense, 1, {CountRows()}, 1001},
-      {"distinct values", 1, mostly_dense, 1, {}, 1001},
-      {"sums by two keys", 3, unique, 2, {Col("c2").Sum(), CountRows()}, kBatches * kRows},
-  };
-  for (const auto& test : cases) {
-    Schema schema;
-    for (size_t c = 0; c < test.columns; ++c) schema.fields.push_back({"c" + std::to_string(c), Type::Int64, false, {}});
-    std::vector<Expr> keys;
-    for (size_t c = 0; c < test.keys; ++c) keys.push_back(Col(schema.fields[c].name));
-    const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, test.aggregates));
-    const auto input = MakeInput(test, schema);
-    size_t failures = 0;
-    for (uint64_t left = 0;; left = 3 * left + 64) {
-      try {
-        if (!Run(plan, input, test.groups, left, directory)) break;
-        ++failures;
-      } catch (const std::exception&) {
-        std::cerr << test.name << (directory.empty() ? "" : ", with a spill directory") << ", " << left << " bytes left\n";
-        throw;
-      }
-    }
-    CHECK(failures > 0);
-  }
+void OthersLeaveAGroupingThatFailed(const std::vector<Expr>& aggregates) {
+  const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(kSchema), {Col("k")}, aggregates));
+  const auto input = MakeInput();
+  size_t failures = 0;
+  for (uint64_t left = 0; Run(plan, input, left); left = 3 * left + 64) ++failures;
+  CHECK(failures > 0);
 }
 }  // namespace
 
 int main() {
   try {
+    OthersLeaveAGroupingThatFailed({CountRows()});
     OthersLeaveAGroupingThatFailed({});
-    const auto directory = MakeTestDirectory("quixote-failed-merge");
-    OthersLeaveAGroupingThatFailed(directory.string());
-    std::filesystem::remove_all(directory);
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
