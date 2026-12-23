@@ -1343,11 +1343,6 @@ measured on Apple Silicon.
   statements left at least 28 KB of a 512 KiB stack.
   Limitation: a stack that the system does not know, such as a fiber's, is not
   checked.
-- Rows that were ready could wait until a stream gave its next batch, and a query
-  whose `LIMIT` needed them did not end if the stream had nothing more to give. The
-  worker that held the rows had started the read. A read of a stream now takes no
-  worker along. It needed a stream in a part that runs once for several readers,
-  such as a CTE with `row_number()`, and rows that did not depend on it.
 - SQL has string subscripts and slices (`s[1]`, `s[-3:]`), `trim`, `ltrim` and
   `rtrim` with the characters to remove, `hex`, `to_hex`, `md5`, `bit_length` and
   `strlen`, and `substr` takes expressions for its start and length. A negative

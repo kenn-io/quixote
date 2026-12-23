@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:51Z" }
 ---
 
 # Quixote: independent C++ query engine design
