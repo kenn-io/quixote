@@ -38,7 +38,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from benchmarks.bench_client import CLIENTS  # noqa: E402
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, configurations_of, ran_as_configured  # noqa: E402
-from benchmarks.whole_set import MACHINES, QUIXOTE, ROUND_MARGIN, SHOWN, TPCH_ONLY, cells, rounds_needed  # noqa: E402
+from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
 
@@ -151,7 +151,7 @@ def _missing(tables: dict, clients: dict, release: str) -> list[str]:
     for machine in MACHINES.values():
         for cell in cells(machine):
             engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
-            name = f"{cell.engine}@{release}" if cell.release else cell.engine
+            name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
             rounds = engines.get(name, {}).get("threads", {}).get(str(cell.threads), {}).get("rounds_s", [])
             if (needed := rounds_needed(cell, rounds)) > len(rounds):
                 found.append(f"{machine.name}: {cell} has {len(rounds)} of {needed} rounds")

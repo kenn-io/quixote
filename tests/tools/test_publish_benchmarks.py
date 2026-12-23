@@ -75,10 +75,10 @@ def write_set(data: Path, name: str = "set") -> None:
             if number <= cell.rounds:
                 ms = TIMES.get(cell.engine, 120.0) * (1, 1.02, 1.01)[number - 1] * (1 if cell.threads == 64 else 6)
                 ms *= (2 if cell.condition == FIRST_RUN else 1) * (0.6 if cell.files == "v2" and cell.engine.startswith("duckdb") else 1)
-                suites.setdefault(whole_set.directory(data / name, cell, number), (cell, {}))[1][cell.engine, cell.threads] = ms * (1.1 if cell.release else 1)
+                suites.setdefault(whole_set.directory(data / name, cell, number), (cell, {}))[1][cell.engine, cell.threads] = ms * (1.1 if cell.part == whole_set.RELEASE else 1)
         for directory, (cell, runs) in suites.items():
             write_suite(directory, runs, clickbench=cell.data == "clickbench", condition=cell.condition,
-                        commit=BASELINE if cell.release else MAIN, **(V2 if cell.files == "v2" else {}))
+                        commit=BASELINE if cell.part == whole_set.RELEASE else MAIN, **(V2 if cell.files == "v2" else {}))
 
 
 @pytest.fixture(scope="module")
@@ -104,8 +104,8 @@ def describe(data: Path, *more: str, extra: str = "") -> None:
     (data / "published.toml").write_text(f'review = "review.md"\nmain = "{MAIN}"\nrelease = "0.5.1"\nrounds = {json.dumps(["set", *more])}\n' + extra)
 
 
-def round_of(data: Path, condition: str = WARM_SESSION, name: str = "tpch-100-v1", number: int = 1, who: str = "main") -> Path:
-    return data / "set" / condition / name / f"{who}-round-{number}"
+def round_of(data: Path, condition: str = WARM_SESSION, name: str = "tpch-100-v1", number: int = 1, part: str = "others") -> Path:
+    return data / "set" / condition / name / f"{part}-round-{number}"
 
 
 def change(directory: Path, edit) -> None:
@@ -205,7 +205,7 @@ def test_small_differences_are_equal_in_both_directions(ours, theirs, expected):
 
 def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
     shutil.rmtree(round_of(data, FIRST_RUN, "clickbench-v2", 3))
-    shutil.rmtree(round_of(data, who="release", number=2))
+    shutil.rmtree(round_of(data, part="release", number=2))
     write_suite(data / "slow", {("polars", 8): 800.0})
     change(round_of(data, name="clickbench-v1"), lambda suite: suite["client_checks"].pop(CACHED))
     describe(data, "slow")
@@ -214,7 +214,7 @@ def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
     lacking = str(error.value).splitlines()[1:]
     assert sorted(lacking) == sorted([
         *(f"epyc-7763: clickbench v2 first-run: {engine} at 64 threads has 2 of 3 rounds"
-          for engine in (OPENED, CACHED, "clickhouse-local", "chdb", "datafusion-pushdown", "quixote-sql", "duckdb")),
+          for engine in (CACHED, "clickhouse-local", "chdb", "datafusion-pushdown", "duckdb")),
         *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 64 threads has 2 of 3 rounds" for engine in (OPENED, "quixote", "quixote-sql")),
         *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 8 threads has 1 of 2 rounds" for engine in (OPENED, "quixote")),
         # DuckDB has another round of its client on ClickBench. Polars has three rounds at 8 threads, as rounds that disagree need.
