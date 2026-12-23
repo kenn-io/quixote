@@ -178,9 +178,9 @@ void HandoverLeavesTheHookToOthers() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
-// A query is refused when another one hands out its memory, and the task that shall clean it up cannot start.
-// Then the call that found it does it.
-void CleanupThatCannotBeHandedOverIsNotLost(Mode mode) {
+// A query is refused when another one hands out its memory, and the CPU task that shall clean it up cannot
+// start. Then an I/O worker does it. If all of them are busy, the next one that ends its task does.
+void CleanupThatCannotBeHandedOverIsNotLost(Mode mode, bool io_busy) {
   constexpr uint64_t kMiB = 1 << 20;
   Control control;
   current = &control;
@@ -196,6 +196,14 @@ void CleanupThatCannotBeHandedOverIsNotLost(Mode mode) {
     return InvokeResult::Waiting;
   }, 4 * kMiB);
   parked.wait();
+  std::latch reading(1), read(1);
+  auto reader = RuntimeAccess::Start(session, [&, started = false](QueryState& state, std::size_t index) mutable {
+    if (!io_busy || std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [&] { reading.count_down(); read.wait(); });
+    return InvokeResult::Waiting;
+  }, kMiB);
+  if (io_busy) reading.wait();
+  else reader->Wait();
   control.delegate->Drain();
   std::atomic<std::thread::id> cleaned{};
   auto queued = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Finished; },
@@ -204,10 +212,14 @@ void CleanupThatCannotBeHandedOverIsNotLost(Mode mode) {
   control.release.count_down();
   control.armed = true;
   active->Export(held);
+  const bool waited = !io_busy || !queued->WaitFor(0ms);
+  read.count_down();
   bool refused = false;
   try { queued->Wait(); }
   catch (const EngineError& error) { refused = error.code() == ErrorCode::ResourceLimit; }
-  CHECK(refused && !control.armed && cleaned.load() == std::this_thread::get_id());
+  CHECK(refused && waited && !control.armed);
+  CHECK(cleaned.load() != std::thread::id() && cleaned.load() != std::this_thread::get_id());
+  reader->Wait();
   active->Wake();
   active->Wait();
   held = {};
@@ -392,7 +404,8 @@ int main() {
     for (auto mode : {Mode::BeforeAccept, Mode::Reject, Mode::Throw, Mode::ForeignThrow}) Cancellation(mode);
     EarlyCompletion();
     HandoverLeavesTheHookToOthers();
-    for (auto mode : {Mode::Reject, Mode::Throw}) CleanupThatCannotBeHandedOverIsNotLost(mode);
+    for (auto mode : {Mode::Reject, Mode::Throw})
+      for (const bool io_busy : {false, true}) CleanupThatCannotBeHandedOverIsNotLost(mode, io_busy);
     IndependentStartDuringSubmit();
     ReadyWorkerProgressDuringExternalSubmit();
     FinishOutputDoesNotDispatchDuringDrain();

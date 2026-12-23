@@ -373,6 +373,45 @@ void RefusedQueryDoesNotWaitForALongTask() {
   reader->Wait();
 }
 
+// Two queries are refused at once while all workers are busy. A caller claims the first one, and its hook takes
+// long. The long task must still make room for the second one.
+void ASlowHookDoesNotHideTheNextOne() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 400 * MiB), other(runtime, MiB);
+  ControlledCall read, body;
+  auto reader = RuntimeAccess::Start(session, [&, started = false](QueryState& state, std::size_t index) mutable {
+    if (std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [&] { read(); });
+    return InvokeResult::Waiting;
+  }, MiB);
+  read.entered.wait();
+  Buffer held;
+  std::atomic<bool> over{false};
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (!held.size()) {
+      held = MutableBuffer::Allocate(state.budget(), 128 * MiB).Freeze();
+      body();
+    }
+    return over ? InvokeResult::Finished : InvokeResult::Ready;
+  }, 200 * MiB);
+  body.entered.wait();
+  const auto nothing = [](QueryState&, std::size_t) { return InvokeResult::Finished; };
+  std::latch hooking{1}, second{1};
+  auto first_refused = RuntimeAccess::Start(session, nothing, {}, [&] { hooking.count_down(); second.wait(); });
+  auto second_refused = RuntimeAccess::Start(session, nothing, {}, [&] { second.count_down(); });
+  active->Export(held);
+  std::thread caller([&] { other.Cancel(); });
+  hooking.wait();
+  body.release.count_down();
+  CHECK(Failed(second_refused, ErrorCode::ResourceLimit));  // Hangs if the task does not hear of it.
+  caller.join();
+  CHECK(Failed(first_refused, ErrorCode::ResourceLimit));
+  over = true;
+  read.release.count_down();
+  active->Wait();
+  reader->Wait();
+}
+
 void HandoffRechecksQueuedAdmission() {
   auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
   Session session(runtime, 384 * MiB);
@@ -1648,6 +1687,7 @@ int main() {
     OutsideFreeRunsNoHook();
     RefusedQueryIsCleanedUpByAFreeWorker();
     RefusedQueryDoesNotWaitForALongTask();
+    ASlowHookDoesNotHideTheNextOne();
     HandoffRechecksQueuedAdmission();
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();

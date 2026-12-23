@@ -480,6 +480,77 @@ void CancelOfADroppedStreamDoesNotWaitForADestructor() {
   CHECK(!stream);
 }
 
+// The only CPU worker calls a cancel hook that waits for the cancel of the stream. So that one must not queue
+// up behind it.
+void CancelOfADroppedStreamDoesNotQueueBehindAHook() {
+  auto runtime = MakeTestRuntime({1, 3, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, reading{1}, hooking{1}, released{1};
+  std::optional<ResultStream> stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  auto parent = session.FromSource(std::make_shared<Scripted>([&]() -> std::optional<Batch> {
+    reading.count_down();
+    hooking.wait();
+    stream.reset();
+    return {};
+  })).Stream();
+  reading.wait();
+  auto query = detail::RuntimeAccess::Start(session, [](detail::QueryState&, std::size_t) {
+    return detail::InvokeResult::Cancelled;
+  }, {}, [&] {
+    hooking.count_down();
+    released.wait();
+  });
+  released.wait();
+  CHECK(!parent.Next());
+  std::optional<ErrorCode> code;
+  try { query->Wait(); }
+  catch (const EngineError& error) { code = error.code(); }
+  CHECK(code == ErrorCode::Cancelled);
+}
+
+// A caller can be the last to hold a failed query while it cleans it up. The error of the query can own a
+// stream, whose cancel needs a lock that the host holds while it drops the stream.
+void CallerDropsTheStreamOfAnException() {
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 4 << 20), small(runtime, 1 << 20);
+  std::mutex mutex;
+  ControlledCall call;
+  struct HostError : std::runtime_error {
+    HostError(std::mutex& mutex, ResultStream stream)
+        : runtime_error("host"), owned(std::make_shared<Owned>(mutex, std::move(stream))) {}
+    struct Owned {
+      std::mutex& mutex;
+      std::optional<ResultStream> stream;
+      ~Owned() {
+        std::lock_guard lock(mutex);
+        stream.reset();
+      }
+    };
+    std::shared_ptr<Owned> owned;
+  };
+  auto stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { call(); return {}; },
+      [&] {
+        std::lock_guard lock(mutex);
+        call.release.count_down();
+      })).Stream();
+  call.entered.wait();
+  // The stream has all the memory, so this one has no task, and the call that ends it also cleans it up.
+  auto query = detail::RuntimeAccess::Start(small, [](detail::QueryState&, std::size_t) {
+    return detail::InvokeResult::Finished;
+  });
+  std::exception_ptr error;
+  try { throw HostError(mutex, std::move(stream)); }
+  catch (...) { error = std::current_exception(); }
+  auto& last = *query;
+  query.reset();
+  last.Fail(std::move(error));
+  call.release.wait();  // Hangs if this thread called the hook under the lock.
+}
+
 // Such a call would wait for itself. It fails on every thread, not only on a worker.
 void RequestCancelMayNotWait() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
@@ -627,6 +698,8 @@ int main() {
     RequestCancelDropsItsOwnStream();
     CancelOfADroppedStreamDoesNotWaitForTheHost();
     CancelOfADroppedStreamDoesNotWaitForADestructor();
+    CancelOfADroppedStreamDoesNotQueueBehindAHook();
+    CallerDropsTheStreamOfAnException();
     RequestCancelMayNotWait();
     CancellationReadinessWaitsForSettlement(false);
     CancellationReadinessWaitsForSettlement(true);
