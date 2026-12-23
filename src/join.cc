@@ -1349,23 +1349,30 @@ class BuildStore {
           ? chains_[scratch.groups[i]].first : missing;
   }
 
-  // All scan filters of a join together stay within this share of the working
-  // budget, including the rounding to power-of-two word counts.
+  // All scan filters of a join together stay within a share of the working
+  // budget. An exact bitmap rejects every row without a match, so it may take
+  // more than a filter that lets some of them through.
   static uint64_t FilterShare(uint64_t limit) { return limit / 64; }
+  static uint64_t ExactFilterShare(uint64_t limit) { return limit / 32; }
 
-  // Let large builds use an exact bitmap when its cost is proportional to
-  // the number of keys.
-  static uint64_t FilterCapacity(size_t rows, QueryState& query) {
-    return std::min(FilterShare(query.budget()->state()->limit),
-                    std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16)));
+  static uint64_t ExactWords(KeyRange range) { return RuntimeFilter::ExactWords(range.low, range.high); }
+  static bool ExactFits(KeyRange range, uint64_t max_bytes) { return ExactWords(range) <= max_bytes / 8; }
+
+  // The bytes for one of a join's `filters` scan filters. Let large builds use
+  // an exact bitmap when its cost is proportional to the number of keys.
+  static uint64_t FilterCapacity(size_t rows, KeyRange range, bool prefer_exact, size_t filters, QueryState& query) {
+    const auto limit = query.budget()->state()->limit;
+    const auto useful = std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16));
+    const auto exact = std::min(ExactFilterShare(limit), useful) / filters;
+    if ((prefer_exact || RuntimeFilter::WorthExact(ExactWords(range), rows)) && ExactFits(range, exact)) return exact;
+    return std::min(FilterShare(limit), useful) / filters;
   }
 
   // A sparse build can still reject many rows on a large scan. Prefer a
   // bit per key when the domain fits in one bit per estimated probe row.
   // The normal filter capacity still limits the allocation.
   static bool PreferExact(const ScanPlan& scan, KeyRange range) {
-    const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
-    return std::bit_ceil(words) <= scan.EstimatedRows().value_or(0) / 64;
+    return ExactWords(range) <= scan.EstimatedRows().value_or(0) / 64;
   }
 
   // Whether an exact bitmap of the build keys can settle the join in the probe
@@ -1408,22 +1415,18 @@ class BuildStore {
     return AllocateMembershipBitmap(*filters, resource, query, range, count, defer_zero);
   }
 
-  static bool MembershipFits(KeyRange range, uint64_t max_bytes) {
-    return (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1 <= std::bit_floor(max_bytes / 8);
-  }
-
   std::shared_ptr<RuntimeFilter> AllocateMembershipBitmap(const JoinFilters& filters,
       const std::shared_ptr<BudgetResource>& resource, QueryState& query, KeyRange range, size_t count,
       bool defer_zero) const {
-    const auto cap = FilterCapacity(count, query);
-    if (!MembershipFits(range, cap)) return {};
-    const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
+    const bool prefer_exact = (plan_.type == JoinType::Inner && ExactWords(range) <= (1 << 19)) ||
+        PreferExact(*filters.scan, range);
+    const auto cap = FilterCapacity(count, range, prefer_exact, 1, query);
+    if (!ExactFits(range, cap)) return {};
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
       // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, cap, resource.get(),
-          (plan_.type == JoinType::Inner && words <= (1 << 19)) || PreferExact(*filters.scan, range), defer_zero);
+          range.low, range.high, count, cap, resource.get(), prefer_exact, defer_zero);
     } catch (const EngineError& error) {
       if (error.code() == ErrorCode::ResourceLimit) return {};
       throw;
@@ -1564,13 +1567,13 @@ class BuildStore {
       else visit([&](int64_t v) { range.Include(v); });
       if (query.IsTerminal()) return;
       const auto count = integer_.enabled ? integer_.KeyCount() : chains_.size();
-      const auto cap = FilterCapacity(count, query) / filters.keys.size();
       // Bounds still prune outlying groups when the sampled keys all match.
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
+      const bool prefer_exact = integer_.ordered() || (!range_only && PreferExact(*filters.scan, range));
+      const auto cap = range_only ? 0 : FilterCapacity(count, range, prefer_exact, filters.keys.size(), query);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, range_only ? 0 : cap, resource.get(),
-          integer_.ordered() || (!range_only && PreferExact(*filters.scan, range)));
+          range.low, range.high, count, cap, resource.get(), prefer_exact);
       if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
       if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
@@ -1609,12 +1612,12 @@ class BuildStore {
       }
       if (query.IsTerminal()) return {0, 0};
       const auto count = integer_.KeyCount();
-      const auto cap = FilterCapacity(count, query) / filters.keys.size();
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
+      const bool prefer_exact = integer_.ordered() || (!range_only && PreferExact(*filters.scan, range));
+      const auto cap = range_only ? 0 : FilterCapacity(count, range, prefer_exact, filters.keys.size(), query);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, range_only ? 0 : cap, resource.get(),
-          integer_.ordered() || (!range_only && PreferExact(*filters.scan, range)), true);
+          range.low, range.high, count, cap, resource.get(), prefer_exact, true);
       const size_t pf_idx = parallel_filters_.size();
       parallel_filters_.push_back(ParallelFilter{b, key, filter, range_only});
       AddFilterTasks(pf_idx, *filter, values.size(), contexts);
@@ -2326,7 +2329,7 @@ class GraceJoin {
     if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
     for (; ranged_ < staged_.size(); ++ranged_) {
       store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
-      if (keys_ && !BuildStore::MembershipFits(range_, BuildStore::FilterShare(limit))) return false;
+      if (keys_ && !BuildStore::ExactFits(range_, BuildStore::ExactFilterShare(limit))) return false;
     }
     return true;
   }
