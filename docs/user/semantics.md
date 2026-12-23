@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:16:50Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:45:30Z" }
 ---
 
 # Behavior and limits
@@ -487,6 +487,7 @@ how old the match is.
 
 - `within=timedelta(seconds=5)` leaves out matches that lie further away. A
   distance of exactly five seconds still counts. For an integer time, pass an integer.
+  A distance is a whole number of microseconds, also for times in nanoseconds.
 - `strict=True` leaves out right rows with exactly the same time.
 - `direction="forward"` takes the first row at or after the time instead.
 - Leave out `by` for a single series, or list several columns. Use `left_on`,

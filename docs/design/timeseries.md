@@ -47,3 +47,4 @@ side which keys can match. For the time that would be wrong, because the match
 of a row can lie far from it.
 
 The right input must fit into the memory limit of the query. It cannot spill yet.
+Imported Arrow data does not count towards the limit, as in other joins.
