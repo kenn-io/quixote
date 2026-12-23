@@ -1755,6 +1755,24 @@ class BuildStore {
     return end;
   }
 
+  // Whether a build row takes at least half the bytes of its build batch, in
+  // the columns that the join emits.
+  bool FillsBatch(size_t row) const {
+    const auto ref = rows_[static_cast<uint32_t>(row)];
+    const auto& batch = batches_[ref.batch];
+    const auto nleft = RightOnly(plan_.type) ? 0 : plan_.left.plan->schema.fields.size();
+    uint64_t own = 0, all = 0;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (source < nleft) continue;
+      const auto& type = plan_.schema.fields[out].type;
+      const auto& col = Columns(batch)[source - nleft];
+      own += ColumnRangeBytes(type, col, ref.offset, 1);
+      all += ColumnRangeBytes(type, col, 0, batch.num_rows());
+    }
+    return own >= all / 2;
+  }
+
   // The build rows in [begin, end) that `matched` selects, as one batch. The
   // range may cross retained build batches, so the output does not depend on
   // how the build arrived. With `borrow` the range is one row, and the batch
@@ -2079,6 +2097,7 @@ struct ProbeContext {
   // of `left`, and emits the rows of it that the join keeps.
   bool tail = false;
   size_t tail_begin = 0, tail_end = 0;
+  uint64_t tail_bytes = 0;
 };
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
@@ -2874,6 +2893,7 @@ class GraceJoin {
         out.Notify();
       }
       p.tail = false;
+      tail_bytes_ -= p.tail_bytes;
       tail_published_ = p.tail_end;
       if (tail_published_ == right_hits_.size()) emitting_ = false;
       q.Wake();
@@ -2885,13 +2905,19 @@ class GraceJoin {
     // its build columns, a null for each left column, and gathering scratch.
     // Go by the bytes of these rows: one long value must not shorten the
     // ranges of all the others.
-    const auto share = budget_->state()->limit / 16 / contexts_;
+    const auto limit = budget_->state()->limit / 16;
     uint64_t bytes;
-    const auto end = chunk_->FitRows(tail_, kEmitRows, share, null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
-    // Only a single row can exceed the share. Copies of such rows would add up
-    // in the operators that take the batches, where nothing here can wait for
-    // them. The chunk holds the row anyway, so its batch refers to it.
-    const bool borrow = bytes > share;
+    const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_,
+                                     null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
+    // A single row can exceed the share of a context. Copies of such rows would
+    // add up in the operators that take the batches, where nothing here can
+    // wait for them. The chunk holds the row anyway, so its batch refers to it.
+    // But that keeps the whole build batch alive. If the row is a small part of
+    // it, contexts take turns with copies.
+    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_);
+    if (borrow) bytes = 0;
+    else if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
+    tail_bytes_ += p.tail_bytes = bytes;
     p.tail_begin = tail_;
     p.tail_end = tail_ = end;
     if (contexts_ > 1) lock.unlock();
@@ -2943,7 +2969,9 @@ class GraceJoin {
   bool splitting_build_ = true;
   size_t partition_base_ = 0;
   // Build rows up to tail_ are taken by a context, and up to tail_published_ emitted.
+  // The copies between them hold tail_bytes_.
   size_t tail_ = 0, tail_published_ = 0;
+  uint64_t tail_bytes_ = 0;
   bool emitting_ = false;
   std::optional<BuildStore> chunk_;
   std::optional<Batch> frame_;

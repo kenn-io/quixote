@@ -1363,6 +1363,25 @@ def test_spilled_join_emits_huge_build_rows_without_a_copy(tmp_path, how):
         assert stats["peak_working_bytes"] < 5 * huge
 
 
+def test_spilled_join_result_keeps_only_its_large_build_rows(tmp_path):
+    # Each batch has one kept row of 130 KB between 480 others of its key that
+    # have a match. The result must not hold those too: 40 batches are 19 MB.
+    schema = pa.schema([("k", pa.int64()), ("m", pa.int64()), ("s", pa.string())])
+    n = 160000  # Other keys, so that the join spills. All have a match.
+    build = [pa.record_batch([pa.array(range(4, n), pa.int64()), pa.array([1] * (n - 4)), pa.array(["f"] * (n - 4))],
+                             schema=schema)]
+    build += [pa.record_batch([pa.array([i % 4] * 481, pa.int64()), pa.array([1] * 480 + [0]),
+                               pa.array(["m" * 750] * 480 + ["x" * (130 << 10)])], schema=schema) for i in range(40)]
+    probe = pa.table({"k": pa.array(range(n), pa.int64()), "one": pa.array([1] * n, pa.int64())})
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(probe).join(s.from_arrow(pa.Table.from_batches(build)), "k", how="right_anti",
+                                         filter=qe.col("m") == qe.col("one"))
+        result = pa.table(query.collect(memory_limit="16 MiB"))
+        assert rt.stats()["total_spilled_bytes"] > 0
+    assert sorted(result["k"].to_pylist()) == sorted(i % 4 for i in range(40))
+    assert pa.compute.unique(pa.compute.utf8_length(result["s"])).to_pylist() == [130 << 10]
+
+
 @pytest.mark.parametrize("keys", [["i"], ["s"], ["i", "s"]], ids=["int32", "string", "two_keys"])
 @pytest.mark.parametrize("how", ["inner", "full", "anti"])
 def test_spilled_join_assigns_rows_on_several_contexts(tmp_path, how, keys):
