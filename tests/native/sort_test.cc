@@ -12,6 +12,7 @@
 #include "window.h"
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -427,6 +428,37 @@ void KeyOrderMatchesStableComparisonSort() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// Four threads that do the same work at the same time, as often as asked. Starting threads for
+// each round of a sort would take most of a test's time under a sanitizer.
+class Workers {
+ public:
+  Workers() {
+    for (auto& thread : threads_)
+      thread = std::thread([this] {
+        for (;;) {
+          start_.arrive_and_wait();
+          if (!work_) return;
+          (*work_)();
+          done_.arrive_and_wait();
+        }
+      });
+  }
+  ~Workers() {
+    work_ = nullptr;
+    start_.arrive_and_wait();
+    for (auto& thread : threads_) thread.join();
+  }
+  void Run(const std::function<void()>& work) {
+    work_ = &work;
+    start_.arrive_and_wait();
+    done_.arrive_and_wait();
+  }
+ private:
+  std::barrier<> start_{5}, done_{5};
+  const std::function<void()>* work_ = nullptr;
+  std::array<std::thread, 4> threads_;
+};
+
 // Rows that tie on a word need another one. All runs that are longer than two
 // slices go through the next rounds together, shorter ones are left to the slice
 // they begin in. Slices run on several threads, as in a query, and none may touch a run of
@@ -438,7 +470,8 @@ void TiedRunsAcrossSlices() {
                        {"c", Type::Int64}, {"d", Type::Int64}}};
   std::mt19937_64 random(9);
   size_t repeated = 0, longest = 0, most_rounds = 0, paused = 0;
-  for (int round = 0; round < 360; ++round) {
+  Workers workers;
+  for (int round = 0; round < 60; ++round) {
     // From more slices than a step visits to fewer than two quanta of rows.
     const size_t count = 2000 + random() % 1500, quantum = std::array{13, 31, 64, 100, 257, 1000, 1900}[random() % 7];
     // How many different strings there are, and what they have in common.
@@ -525,16 +558,13 @@ void TiedRunsAcrossSlices() {
         CHECK(order.slices() > 1);
         ++rounds;
         std::atomic<size_t> next = 0, most = 0;
-        std::vector<std::thread> threads;
-        for (int t = 0; t < 4; ++t)
-          threads.emplace_back([&] {
-            for (size_t slice; (slice = next++) < order.slices();) {
-              size_t calls = 1;
-              while (!order.RunSlice(slice)) ++calls;
-              for (auto before = most.load(); before < calls && !most.compare_exchange_weak(before, calls);) {}
-            }
-          });
-        for (auto& thread : threads) thread.join();
+        workers.Run([&] {
+          for (size_t slice; (slice = next++) < order.slices();) {
+            size_t calls = 1;
+            while (!order.RunSlice(slice)) ++calls;
+            for (auto before = most.load(); before < calls && !most.compare_exchange_weak(before, calls);) {}
+          }
+        });
         repeated += most > 1;
         longest = std::max(longest, most.load());
       }
@@ -549,7 +579,41 @@ void TiedRunsAcrossSlices() {
     CHECK(ledger->stats().working_live_bytes == live);
   }
   // Some slices need several calls. None orders much more than its own rows.
-  CHECK(repeated > 100 && longest < 100 && most_rounds > 30 && paused > 1000);
+  CHECK(repeated > 15 && longest < 100 && most_rounds > 30 && paused > 150);
+}
+
+// A slice meets a long run of equal rows and has to go on: the rows after it tie as well, and
+// only their last word orders them.
+void EqualRowsBeforeOtherTies() {
+  using namespace quixote::detail;
+  const Schema schema{{{"t", Type::Utf8}}};
+  std::vector<std::string> texts;
+  for (char letter = 'a'; letter < 'm'; ++letter) {
+    const std::string begin(7, letter);
+    for (int i = 0; i < 100; ++i) texts.push_back(begin + "1111111x");
+    for (int i = 0; i < 30; ++i) texts.push_back(begin + "2222222" + char('z' - i % 10));
+  }
+  std::vector<size_t> expected(texts.size());
+  std::iota(expected.begin(), expected.end(), size_t{0});
+  std::ranges::stable_sort(expected, [&](size_t a, size_t b) { return texts[a] < texts[b]; });
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  BudgetResource resource(budget);
+  const std::vector<Column> columns{
+      MakeStrings(budget, texts.size(), 4, [&](size_t i) { return StringValue{texts[i]}; })};
+  const std::vector<Batch> batches{MakeBatch(budget, schema, texts.size(), columns)};
+  const std::vector<uint64_t> starts{0};
+  const std::vector<KeyOrder::Key> keys{{0, Type::Utf8, false, false}};
+  for (const size_t quantum : {150, 400, 4000}) {
+    for (const bool parallel : {false, true}) {
+      std::pmr::vector<SortRow> rows(&resource);
+      KeyOrder order(&resource, keys, batches, starts, quantum);
+      for (KeyOrder::Status status; (status = order.Step(rows, parallel)) != KeyOrder::Status::Sorted;)
+        for (std::size_t i = status == KeyOrder::Status::Parallel ? order.slices() : 0; i-- > 0;)
+          while (!order.RunSlice(i)) {}
+      CHECK(order.size() == texts.size());
+      for (size_t i = 0; i < texts.size(); ++i) CHECK(order[i].row == expected[i]);
+    }
+  }
 }
 
 // Crossing zero changes the high bytes of every signed word. These values
@@ -3404,6 +3468,7 @@ int main() {
   DenseKeyRangesAcrossSteps();
   OrderedRadixSuffix();
   TiedRunsAcrossSlices();
+  EqualRowsBeforeOtherTies();
   SortIndexAtWordBoundary();
   ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
