@@ -1780,6 +1780,9 @@ measured on Apple Silicon.
 
   - A file that changed less than two seconds before its registration is not kept.
     Some file systems count time in steps, so another change could go unnoticed.
+  - The statement opens each file to compare it, which takes about 0.2 ms of the time
+    saved for 100 files. NFS asks its server again when a file is opened, but may
+    answer a question about a path from its cache for some seconds. Not tried on NFS.
   - A session keeps at most 64 MiB of footers. `metadata_logical_bytes` counts them.
     A session that registers tables and never reads a file holds them until it closes.
   - The schema alone would not be cheaper to read. `ARROW:schema`, which decides
