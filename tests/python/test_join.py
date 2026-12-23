@@ -1339,18 +1339,21 @@ def test_spilled_join_emits_short_build_rows_together_beside_long_ones(tmp_path)
     assert len(batches) < n // 100
 
 
+@pytest.mark.parametrize("workers", [1, 8])
 @pytest.mark.parametrize("side", ["probe", "build"])
 @pytest.mark.parametrize("how", ["inner", "left", "anti"])
-def test_spilled_join_gathers_short_pairs_together_beside_long_ones(tmp_path, how, side):
-    # The same for the matches and for the probe rows without one.
-    n = 160000
+def test_spilled_join_gathers_short_pairs_together_beside_long_ones(tmp_path, how, side, workers):
+    # The same for the matches and for the probe rows without one. Four long
+    # values lie together, and they must not share a batch.
+    n, size = 160000, 100 << 10
 
     def texts(name):
-        return ["x" * (256 << 10) if side == name and i % 30001 == 5 else f"{name}-{i}" for i in range(n)]
+        return ["x" * size if side == name and i % 8001 < 4 else f"{name}-{i}" for i in range(n)]
 
     probe = pa.table({"k": pa.array(range(n), pa.int64()), "u": texts("probe")})
     build = pa.table({"k": pa.array(range(0, 2 * n, 2), pa.int64()), "s": texts("build")})  # The even keys match.
-    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
+            qe.Session(rt) as s:
         columns = ["k", "u"] if how == "anti" else ["k", "u", "s"]
         query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how).select(*columns)
         batches = [pa.record_batch(batch) for batch in query.stream(memory_limit="16 MiB")]
@@ -1365,6 +1368,46 @@ def test_spilled_join_gathers_short_pairs_together_beside_long_ones(tmp_path, ho
     if how == "left":
         assert actual.filter(odd)["s"].null_count == n // 2
     assert len(batches) < n // 100
+    share = (16 << 20) // 16 // workers
+    assert all(batch.num_rows == 1 or batch.nbytes <= share for batch in batches)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_spilled_semi_join_ignores_the_size_of_other_build_columns(tmp_path, how):
+    # DISTINCT needs the text, so it reaches the join, which never copies it.
+    n = 160000
+    probe = pa.table({"k": pa.array(range(0, 2 * n, 2), pa.int64())})
+    build = pa.table({"k": pa.array(range(n), pa.int64()), "s": [f"build-{i}" for i in range(n)]})
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(probe).join(s.from_arrow(build).distinct(), "k", how=how)
+        batches = [pa.record_batch(batch) for batch in query.stream(memory_limit="16 MiB")]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    keys = sorted(key for batch in batches for key in batch.column("k").to_pylist())
+    assert keys == (list(range(0, n, 2)) if how == "semi" else list(range(n, 2 * n, 2)))
+    assert len(batches) < n // 100
+
+
+@pytest.mark.parametrize("how", ["semi", "anti", "inner"])
+def test_spilled_join_filters_pairs_that_did_not_fit(tmp_path, how):
+    # Each of the first keys meets 40 build rows, too long to share a batch.
+    n, hot, size = 160000, 5, 150 << 10
+    probe = pa.table({"k": pa.array(range(n), pa.int64()), "v": pa.array([i % 41 for i in range(n)], pa.int64())})
+    build = pa.table({"k": pa.array([i % hot if i < 40 * hot else i for i in range(n)], pa.int64()),
+                      "w": pa.array([i // hot if i < 40 * hot else 0 for i in range(n)], pa.int64()),
+                      "s": ["x" * size if i < 40 * hot else "y" for i in range(n)]})
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        condition = (qe.col("w") >= qe.col("v")) & (qe.col("s") != "z")
+        query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how, filter=condition)
+        rows = [row for batch in query.select("k", *(["w"] if how == "inner" else [])).stream(memory_limit="16 MiB")
+                for row in zip(*(column.to_pylist() for column in pa.record_batch(batch).columns))]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    pairs = {k: [w for w in range(40) if w >= k % 41] for k in range(hot)}
+    pairs.update({k: [0] if k % 41 == 0 else [] for k in range(40 * hot, n)})
+    if how == "inner":
+        expected = [(k, w) for k, found in pairs.items() for w in found]
+    else:
+        expected = [(k,) for k in range(n) if bool(pairs.get(k)) == (how == "semi")]
+    assert sorted(rows) == expected
 
 
 @pytest.mark.parametrize("how", ["right", "full", "right_anti"])

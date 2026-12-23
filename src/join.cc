@@ -1762,7 +1762,7 @@ class BuildStore {
       if (end == begin) count = std::max<uint64_t>(count, 1);
       used = size(count);
       end += count;
-      if (count < whole) break;
+      if (count < whole || used >= bytes) break;
     }
     return end;
   }
@@ -2158,7 +2158,8 @@ class GraceJoin {
       }
     };
     split(plan.left.plan->schema, left_varying_);
-    split(plan.right.plan->schema, right_varying_);
+    // A semi or anti join without a filter copies nothing from its build.
+    if (!LeftOnly(plan.type) || plan.filter) split(plan.right.plan->schema, right_varying_);
     for (auto c : right_varying_) missing_bytes_ += NullBytes(plan.right.plan->schema.fields[c].type);
     if (!TrackMatchedRight(plan.type) || RightOnly(plan.type)) return;
     const auto nleft = plan.left.plan->schema.fields.size();
@@ -2337,16 +2338,18 @@ class GraceJoin {
       // frame, and only once all build chunks have contributed their hits.
       if (!part.build_rows && TrackMatchedLeft(plan_.type)) {
         p.result.clear();
-        while (unmatched_ < left_hits_.size() && p.result.size() < max_pairs_) {
-          const auto row = unmatched_++;
+        auto next = unmatched_;
+        while (next < left_hits_.size() && p.result.size() < max_pairs_) {
+          const auto row = next++;
           if ((left_hits_[row] != std::byte{}) == (plan_.type == JoinType::LeftSemi))
             p.result.push_back({row, missing});
         }
         if (!p.result.empty()) {
           const auto count = FitPairs(*probe_frame_, p.result);
-          if (count < p.result.size()) unmatched_ = p.result[count].left;
+          if (count < p.result.size()) next = p.result[count].left;
           p.result.resize(count);
           p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result);
+          unmatched_ = next;
           return InvokeResult::Ready;
         }
       }
@@ -2357,8 +2360,8 @@ class GraceJoin {
       probe_frame_.swap(read_frame_);
       left_hits_.swap(read_hits_);
       position_ = published_ = unmatched_ = 0;
-      max_pair_bytes_ = pair_bytes_ + build_width_ + MaxRowBytes(*probe_frame_);
-      const auto typical = pair_bytes_ + BatchBytes(*probe_frame_) / probe_frame_->num_rows() +
+      max_pair_bytes_ = pair_bytes_ + build_width_ + MaxRowBytes(*probe_frame_, left_varying_);
+      const auto typical = pair_bytes_ + BatchBytes(*probe_frame_, left_varying_) / probe_frame_->num_rows() +
                            chunk_bytes_ / std::max<uint64_t>(chunk_->row_count(), 1);
       // Leave some room, or half of the batches would hand a few pairs over to another one.
       max_pairs_ = std::clamp<uint64_t>(PairShare() / 16 * 15 / typical, 1, kPairs);
@@ -2752,33 +2755,29 @@ class GraceJoin {
     }
   }
 
-  // The bytes of the columns whose rows differ in size: of the largest row, or of all rows.
-  static uint64_t MaxRowBytes(const Batch& batch) {
+  // The bytes of the given columns in the largest row of a batch, and in all of its rows.
+  static uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns) {
     uint64_t width = 0;
-    for (size_t c = 0; c < Columns(batch).size(); ++c) {
-      const auto type = batch.schema().fields[c].type;
+    for (auto c : columns) {
+      const auto& type = batch.schema().fields[c].type;
+      const auto& col = Columns(batch)[c];
+      uint64_t largest = 0;
       if (type.has_byte_offsets()) {
-        const auto& col = Columns(batch)[c];
-        int64_t largest = 0;
         for (uint64_t i = col.offset; i < col.offset + batch.num_rows(); ++i)
-          largest = std::max(largest, StringOffset(col, i + 1) - StringOffset(col, i));
-        width += 1 + col.offset_width + uint64_t(largest);
-      } else if (type.is_nested()) {
-        uint64_t largest = 0;
+          largest = std::max<uint64_t>(largest, StringOffset(col, i + 1) - StringOffset(col, i));
+        largest += 1 + col.offset_width;
+      } else {
         for (uint64_t i = 0; i < batch.num_rows(); ++i)
-          largest = std::max(largest, ColumnRangeBytes(type, Columns(batch)[c], i, 1));
-        width += largest;
+          largest = std::max(largest, ColumnRangeBytes(type, col, i, 1));
       }
+      width += largest;
     }
     return width;
   }
-  static uint64_t BatchBytes(const Batch& batch) {
+  static uint64_t BatchBytes(const Batch& batch, std::span<const uint32_t> columns) {
     uint64_t bytes = 0;
-    for (size_t c = 0; c < Columns(batch).size(); ++c) {
-      const auto& type = batch.schema().fields[c].type;
-      if (type.has_byte_offsets() || type.is_nested())
-        bytes += ColumnRangeBytes(type, Columns(batch)[c], 0, batch.num_rows());
-    }
+    for (auto c : columns)
+      bytes += ColumnRangeBytes(batch.schema().fields[c].type, Columns(batch)[c], 0, batch.num_rows());
     return bytes;
   }
 
@@ -2790,14 +2789,13 @@ class GraceJoin {
   size_t FitPairs(const Batch& left, std::span<const Pair> pairs) const {
     const auto share = PairShare();
     if (pairs.size() * max_pair_bytes_ <= share) return pairs.size();
-    const auto count = LongestFit(pairs.size(), share, [&](size_t n) {
-      const auto part = pairs.first(n);
-      auto bytes = n * pair_bytes_ + chunk_->PairBytes(part, right_varying_);
+    const auto size = [&](std::span<const Pair> part) {
+      auto bytes = part.size() * pair_bytes_ + chunk_->PairBytes(part, right_varying_);
       for (auto c : left_varying_) {
         const auto& type = left.schema().fields[c].type;
         const auto& col = Columns(left)[c];
         if (type.has_byte_offsets()) {
-          bytes += n * (1 + col.offset_width);
+          bytes += part.size() * (1 + col.offset_width);
           for (auto pair : part)
             bytes += StringOffset(col, col.offset + pair.left + 1) - StringOffset(col, col.offset + pair.left);
         } else {
@@ -2805,7 +2803,24 @@ class GraceJoin {
         }
       }
       return bytes;
-    });
+    };
+    // Take steps that double until one does not fit, and then halve. So the
+    // work follows the pairs that fit, not all that wait.
+    size_t count = 0;
+    uint64_t used = 0;
+    bool grow = true;
+    for (size_t step = 16; step && count < pairs.size();) {
+      const auto part = pairs.subspan(count, std::min(step, pairs.size() - count));
+      const auto bytes = size(part);
+      if (used + bytes <= share) {
+        used += bytes;
+        count += part.size();
+        if (grow) step *= 2;
+      } else {
+        grow = false;
+        step = part.size() / 2;
+      }
+    }
     return std::max<size_t>(count, 1);
   }
 
@@ -2819,8 +2834,8 @@ class GraceJoin {
     }
     if (frame_) {
       if (op) build.rows = frame_->num_rows();
-      build_width_ = std::max(build_width_, MaxRowBytes(*frame_));
-      chunk_bytes_ += BatchBytes(*frame_);
+      build_width_ = std::max(build_width_, MaxRowBytes(*frame_, right_varying_));
+      chunk_bytes_ += BatchBytes(*frame_, right_varying_);
       chunk_->Append(*frame_, p.lookup, q);
       part.build_rows -= frame_->num_rows();
       chunk_rows_ += frame_->num_rows();
@@ -2943,6 +2958,8 @@ class GraceJoin {
     if (!right_hits_.empty())
       for (auto pair : pairs) right_hits_.Set(pair.right);
     p.candidates.erase(p.candidates.begin(), p.candidates.begin() + taken);
+    if (LeftOnly(plan_.type))
+      std::erase_if(p.candidates, [&](Pair pair) { return left_hits_[pair.left] != std::byte{}; });
     return InvokeResult::Ready;
   }
 
