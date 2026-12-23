@@ -315,9 +315,9 @@ note = "It runs with a spill directory."
 """
 
 
-def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*") -> None:
-    """Quixote SQL 0.5.1 fails in every ClickBench suite, as the suites record it."""
-    for path in (data / "set").glob(f"*/clickbench-*/release-round-{rounds}/suite.json"):
+def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*", where: str = "*/clickbench-*") -> None:
+    """Quixote SQL 0.5.1 fails in every ClickBench suite, or in some, as the suites record it."""
+    for path in (data / "set").glob(f"{where}/release-round-{rounds}/suite.json"):
         for report in path.parent.glob(f"{OPENED}-*t-*.json"):
             report.unlink()
         change(path.parent, lambda suite: [run.update(status="failed", error=error, result=None) for run in suite["runs"] if run["engine"] == OPENED])
@@ -325,14 +325,14 @@ def fail(data: Path, error: str = NO_MEMORY, rounds: str = "*") -> None:
 
 def test_a_failure_that_somebody_wrote_down_is_shown_and_has_no_time(data: Path):
     fail(data)
-    describe(data, extra=FAILURE + CHARTS.replace("tpch-100/", "clickbench/").replace(', "quixote-sql-open"]', "]"))
+    describe(data, extra=FAILURE + CHARTS.replace("tpch-100/", "clickbench/").replace(', "quixote-sql-open"]', ', "quixote-sql-open@0.5.1"]'))
     summary, place = publish.collect(data), "clickbench/epyc-7763/warm-session"
-    said = 'Quixote SQL 0.5.1 fails at Q32 on this machine: "query working memory limit exceeded". It runs with a spill directory.'
+    said = 'Quixote SQL 0.5.1 fails at Q32 on AMD EPYC 7763 with {} threads (files v1 and v2): "query working memory limit exceeded". It runs with a spill directory.'
     table = publish.render(f"threads {place}", summary)
-    assert "| Quixote SQL 0.5.1 | v1 | fails at Q32 | fails at Q32 |" in table and table.count("Quixote SQL 0.5.1 |") == 1
-    assert said in table and "rounds differ: Quixote SQL, ClickHouse local" in table
+    assert all(f"| Quixote SQL 0.5.1 | {files} | fails at Q32 | fails at Q32 |" in table for files in ("v1", "v2"))
+    assert said.format("64 and 8") in table and "rounds differ: Quixote SQL, ClickHouse local" in table
     queries = publish.render(f"queries {place} 64", summary)
-    assert "Quixote SQL 0.5.1 (" not in queries and "| Q32 | 101 ms |" in queries and said in queries
+    assert "Quixote SQL 0.5.1 (" not in queries and "| Q32 | 101 ms |" in queries and said.format(64) in queries
     assert "| fails at Q32 |  |" in publish.render("registering clickbench/epyc-7763/first-run 64", summary)
     assert "| opened scans | footers | fails at Q32 |" in publish.render(f"settings {place}/v1 64", summary)
     assert publish.render(f"spread {place}", summary) == "2%"
@@ -341,10 +341,27 @@ def test_a_failure_that_somebody_wrote_down_is_shown_and_has_no_time(data: Path)
             publish.render(call, summary)
     for name, svg in publish.charts_of(summary).items():
         texts = _texts(svg)
-        assert "Quixote SQL 0.5.1" not in texts and "Quixote SQL" in texts or "queries" in name, name
-        assert ("fails at Q32 on this machine" in " ".join(texts)) == ("queries" not in name), name
+        assert not {"Quixote SQL 0.5.1", "Quixote SQL 0.5.1 (v1)"} & set(texts) and {"DuckDB", "DuckDB (v1)"} & set(texts), name
+        assert said.format("64 and 8" if "scaling" in name else 64) in " ".join(texts), name
     # On TPC-H it works, and nothing there speaks of the failure.
     assert "fails" not in publish.render(f"threads {WARM}", summary)
+
+
+def test_a_failure_is_named_only_where_it_is_shown(data: Path):
+    # It fails in warm sessions on the v1 files, and nowhere else.
+    fail(data, where="warm-session/clickbench-v1")
+    describe(data, extra=FAILURE + CHARTS.replace("tpch-100/", "clickbench/"))
+    summary, place = publish.collect(data), "clickbench/epyc-7763"
+    table = publish.render(f"threads {place}/warm-session", summary)
+    assert "| Quixote SQL 0.5.1 | v1 | fails at Q32 | fails at Q32 |" in table and "| Quixote SQL 0.5.1 | v2 | 4.78 s | 28.66 s |" in table
+    assert "with 64 and 8 threads (files v1):" in table
+    assert "fails" not in publish.render(f"settings {place}/warm-session/v2 64", summary)
+    for call in (f"threads {place}/first-run", f"queries {place}/first-run 64", f"registering {place}/first-run 64"):
+        assert "fails" not in publish.render(call, summary)
+    summary["charts"][0].update(kind="queries", engines=[RELEASE])
+    summary["tables"][f"{place}/warm-session/v2"]["engines"][RELEASE] = summary["tables"][f"{place}/warm-session/v1"]["engines"][RELEASE]
+    with pytest.raises(ValueError, match="every engine of this chart failed"):
+        publish.charts_of(summary)
 
 
 @pytest.mark.parametrize("failing, entry, message", [
@@ -373,7 +390,9 @@ def test_a_failure_needs_as_many_rounds_as_a_time(data: Path):
 
 def test_a_failure_with_limits_of_ours_says_nothing_about_quixote(data: Path):
     fail(data)
-    change(round_of(data, FIRST_RUN, "clickbench-v1", 1, "release"), lambda suite: suite.update(query_memory_limit="1 GiB"))
+    directory = round_of(data, FIRST_RUN, "clickbench-v1", 1, "release")
+    (directory / result_name("quixote-sql", 64, FIRST_RUN)).unlink()
+    change(directory, lambda suite: suite.update(query_memory_limit="1 GiB", runs=[run for run in suite["runs"] if run["engine"] == OPENED]))
     describe(data, extra=FAILURE)
     with pytest.raises(ValueError, match="with limits of ours"):
         publish.collect(data)
