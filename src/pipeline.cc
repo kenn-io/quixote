@@ -4035,7 +4035,8 @@ void StopStages(std::span<Stage> stages) {
   }
 }
 // A shared part runs in front of the stages that read it, so a limit above them does not stop it. Stops
-// those whose readers have all stopped. One of them can read another one before it.
+// those whose readers have all stopped. One of them can read another one before it. No reader finishes
+// before its part does, because it gets the rows only as a finished table.
 void StopUnreadParts(std::vector<Stage>& stages) {
   for (size_t i = stages.size(); i-- > 0;) {
     const auto& part = stages[i];
@@ -4813,7 +4814,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     input = std::make_shared<Input>(schema, channel);
-  } else if (const auto iterate = input->iterate) {
+  } else if (input->iterate) {
+    const auto iterate = StartRecursion(*input->iterate);
     // No round has to run for rows that a LIMIT right above does not need.
     std::optional<uint64_t> quota;
     if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && IsProjection(*plans.back())) {
@@ -4822,12 +4824,19 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     auto seed = Channel(output->profiler), channel = Channel(output->profiler);
     AppendStages(stages, iterate->seed.input, iterate->seed.plan, seed, false, contexts, limit, {}, spill_enabled);
+    for (const auto& kept : iterate->inputs) {
+      kept.result->output->profiler = output->profiler;
+      AppendStages(stages, kept.input, kept.plan, kept.result->output, true, contexts, limit, {}, spill_enabled);
+      stages.back().producer = kept.result;
+    }
     if (output->profiler) {
       channel->op = output->profiler->Operator("RecursiveUnion", iterate->distinct ? "distinct" : "all");
       Connect(seed->op, channel->op);
+      for (const auto& kept : iterate->inputs) Connect(kept.result->output->op, channel->op);
     }
     seed->consumer = stages.size();
-    auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), channel, input->schema, contexts, limit, quota);
+    auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), channel, input->schema, contexts, limit, quota,
+                                                 spill_enabled);
     stages.push_back({Timed(channel->op, [iteration = std::move(iteration)](QueryState& query, size_t index) {
                         return iteration->Invoke(query, index);
                       }), channel, begin});
@@ -4951,8 +4960,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
     if (input->shared) {
-      ++input->shared->readers;
-      input->shared->read_by.push_back(destination);
+      auto& part = *input->shared;
+      // Two recursions in one round can read the same rows, and each plans its rounds on its own.
+      std::lock_guard lock(part.output->mutex);
+      ++part.readers;
+      // The rounds of a recursion read what it keeps, which has finished by then.
+      if (!part.output->finished) part.read_by.push_back(destination);
     }
     // One execution-local cursor for each logical use of a one-shot source.
     if (input->source) input = std::make_shared<Input>(*input);

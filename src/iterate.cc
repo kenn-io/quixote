@@ -4,7 +4,6 @@
 #include "set_ops.h"
 #include "quixote/error.h"
 #include <algorithm>
-#include <unordered_set>
 #include <utility>
 
 namespace quixote::detail {
@@ -12,14 +11,29 @@ namespace {
 constexpr uint64_t kBatchRows = 32768;
 }
 
-bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>& match) {
-  std::unordered_set<const QueryData*> seen;  // a plan can use one part many times
-  const auto visit = [&](auto& self, const QueryData& node) -> bool {
-    if (!seen.insert(&node).second) return false;
-    if (node.IsRecursion()) return self(self, *node.left) || self(self, *node.input->iterate->step);
-    return match(node) || (node.left && self(self, *node.left)) || (node.right && self(self, *node.right));
-  };
-  return visit(visit, plan);
+// Adds the rows of the tables, files and kept parts that a round reads, or gives up if a file does not say.
+static void AddRows(const Input& input, std::optional<uint64_t>& rows) {
+  CheckStack();
+  const auto add = [&](std::optional<uint64_t> more) { rows = rows && more ? std::optional(*rows + *more) : std::nullopt; };
+  if (input.table) add(input.table->num_rows());
+  if (input.scan) add(input.scan->EstimatedRows());
+  if (input.shared) {
+    std::lock_guard lock(input.shared->output->mutex);
+    if (const auto& table = input.shared->output->table) add(table->num_rows());
+  }
+  if (const auto& join = input.join) {
+    AddRows(*join->left.input, rows);
+    AddRows(*join->right.input, rows);
+  }
+  if (const auto& set = input.set_op) {
+    AddRows(*set->left.input, rows);
+    AddRows(*set->right.input, rows);
+  }
+  if (const auto& recursion = input.iterate) {
+    AddRows(*recursion->seed.input, rows);
+    AddRows(*recursion->round.root.input, rows);
+    for (const auto& kept : recursion->inputs) AddRows(*kept.input, rows);
+  }
 }
 
 std::atomic<uint64_t>& RoundRowsPerContext() {
@@ -29,17 +43,23 @@ std::atomic<uint64_t>& RoundRowsPerContext() {
 
 Iteration::Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> seed,
                      std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
-                     std::optional<uint64_t> quota)
+                     std::optional<uint64_t> quota, bool spill_enabled)
     : plan_(std::move(plan)), seed_(std::move(seed)), output_(std::move(output)), schema_(std::move(schema)),
-      contexts_(contexts), limit_(limit), quota_(quota), held_(contexts), team_(contexts) {
+      contexts_(contexts), limit_(limit), quota_(quota), spill_enabled_(spill_enabled),
+      held_(contexts), team_(contexts) {
   if (plan_->distinct) set_plan_ = BindDistinct(BindInput(schema_));
-  AnyPart(*plan_->step, [&](const QueryData& part) {
-    if (part.left) return false;
-    const auto& input = *part.input;
-    const auto rows = input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows() : 0;
-    step_rows_ = rows ? std::optional(*step_rows_ + *rows) : std::nullopt;
-    return !rows;
+  // The recursion is a reader itself, so that no round is the last one.
+  ForEachKept([this](SharedResult& kept) {
+    std::lock_guard lock(kept.output->mutex);
+    ++kept.readers;
+    kept.read_by.push_back(output_);
   });
+}
+
+template <class F>
+void Iteration::ForEachKept(F visit) const {
+  for (const auto& kept : plan_->inputs) visit(*kept.result);
+  for (const auto& kept : plan_->borrowed) visit(*kept);
 }
 
 bool Iteration::Enter() {
@@ -90,6 +110,7 @@ InvokeResult Iteration::Between(QueryState& query, size_t context) {
   auto result = InvokeResult::Ready;
   switch (phase_) {
     case Phase::Seed: result = TakeSeed(query); break;
+    case Phase::Inputs: result = TakeInputs(query); break;
     case Phase::Open:
       // Other contexts can end the round before this returns, so it is the last step here.
       Open(query, context);
@@ -140,15 +161,31 @@ InvokeResult Iteration::TakeSeed(QueryState& query) {
   }
 }
 
+// Asks for what the step keeps, when the first round needs it, and waits until all of it is there.
+InvokeResult Iteration::TakeInputs(QueryState& query) {
+  bool ready = true, asked = false;
+  ForEachKept([&](SharedResult& kept) {
+    asked = !kept.requested.exchange(true) || asked;
+    ready = ready && kept.output->finished.load(std::memory_order_acquire);
+  });
+  // Every context has to come to these stages. A scan ends when all of them have seen its end.
+  if (asked) query.Wake();
+  if (!ready) return InvokeResult::Waiting;
+  inputs_ready_ = true;
+  step_rows_ = 0;
+  AddRows(*plan_->round.root.input, step_rows_);
+  for (const auto& producer : plan_->round.producers) AddRows(*producer.input, step_rows_);
+  team_.store(RoundContexts(), std::memory_order_release);
+  phase_ = Phase::Open;
+  return InvokeResult::Ready;
+}
+
 void Iteration::Open(QueryState& query, size_t context) {
   const auto contexts = team_.load(std::memory_order_relaxed);
-  auto working = plan_->outer;
-  working.push_back({plan_->working, *rows_});
-  rows_.reset();
-  if (!step_plan_) step_plan_ = PlanQuery(*plan_->step, contexts_);
   auto round = std::make_unique<Round>();
   round->output->internal_sink = true;
-  round->pipeline = PrepareRound(*step_plan_, working, round->output, contexts, limit_);
+  round->pipeline = PrepareRound(plan_->round, {plan_->working, *std::exchange(rows_, std::nullopt)}, round->output,
+                                 contexts, limit_, spill_enabled_);
   round->invocations.resize(contexts);
   const bool others = contexts > 1 || context;
   round_ = std::move(round);
@@ -222,7 +259,7 @@ void Iteration::SetRows(std::pmr::vector<Batch> batches) {
 InvokeResult Iteration::Emit(QueryState& query) {
   const auto batches = rows_->batches();
   if (next_batch_ == batches.size()) {
-    phase_ = Phase::Open;
+    phase_ = inputs_ready_ ? Phase::Open : Phase::Inputs;
     return InvokeResult::Ready;
   }
   {
@@ -248,6 +285,11 @@ void Iteration::Finish() {
   rows_.reset();
   set_.Reset();
   scratch_.reset();
+  ForEachKept([](SharedResult& kept) {
+    std::optional<Table> last;  // freed after the lock
+    std::lock_guard lock(kept.output->mutex);
+    if (--kept.readers == 0) last.swap(kept.output->table);
+  });
   std::lock_guard lock(output_->mutex);
   output_->finished = true;
   output_->Notify();

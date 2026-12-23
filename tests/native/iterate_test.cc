@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -27,9 +28,13 @@ using detail::QueryAccess;
 namespace {
 using Rows = std::vector<std::vector<Cell>>;
 
+// The memory that the runtime of each test keeps, so that a round gets blocks that others have used.
+uint64_t kept_memory = 0;
+
 struct Engine {
   explicit Engine(std::size_t workers, uint64_t memory_limit = 64 << 20)
-      : runtime(MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 256 << 20})),
+      : runtime(MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 256 << 20,
+                                 .kept_memory_limit = kept_memory})),
         session(runtime, memory_limit) {}
 
   Table Ints(const std::vector<std::string>& names, const Rows& rows) const {
@@ -280,15 +285,18 @@ void TestCancellation(std::size_t workers) {
   engine.CheckIdle();
 }
 
-// The first step would take hours. It has begun when the query holds more memory than its seed needs.
-void TestCancellationInsideAStep(std::size_t workers) {
+// The first step would take hours, or what it keeps for the later ones. It has begun when the query holds
+// more memory than its seed needs.
+void TestCancellationInsideAStep(std::size_t workers, bool in_kept_part) {
   Engine engine(workers);
   Rows many;
   for (int64_t i = 0; i < 20000; ++i) many.push_back({i});
   engine.Add("t", {"g"}, many);
   const std::string grouped = "(SELECT g, count(*) AS c FROM t GROUP BY g)";
-  const auto query = engine.UnionAll(kOne, "SELECT count(*) FROM w CROSS JOIN " + grouped + " a CROSS JOIN " + grouped +
-                                               " b CROSS JOIN t c WHERE a.g * b.g + c.g + a.c + b.c < w.n");
+  const std::string joined = grouped + " a CROSS JOIN " + grouped + " b CROSS JOIN t c WHERE a.g * b.g + c.g + a.c + b.c < ";
+  const auto query = in_kept_part
+      ? engine.UnionAll(kOne, "SELECT n + c FROM w CROSS JOIN (SELECT count(*) AS c FROM " + joined + "1) k")
+      : engine.UnionAll(kOne, "SELECT count(*) FROM w CROSS JOIN " + joined + "w.n");
   const auto in_step = [&] {
     while (engine.runtime->stats().working_live_bytes < (512 << 10)) std::this_thread::yield();
   };
@@ -489,22 +497,6 @@ void TestErrors() {
   Throws(ErrorCode::Type, "nested distinct keys are unsupported",
          [&] { engine.Union("SELECT list(n) AS l FROM s", "SELECT l FROM w"); });
   CHECK(engine.UnionAll("SELECT list(n) AS l FROM s", "SELECT l FROM w").Limit(3).Collect().num_rows() == 3);
-  const auto source = std::make_shared<BatchesSource>(engine.Ints({"n"}, {{1}}));
-  Throws(ErrorCode::NotImplemented, "stream", [&] {
-    QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
-      return working.Join(engine.session.FromSource(source), {"n"}, {"n"}, JoinType::LeftSemi);
-    }, false);
-  });
-  const auto hosted = engine.session.FromSource(engine.tables.at("s").schema(), [&](const ScanRequest&) {
-    return std::make_shared<BatchesSource>(engine.Ints({"n"}, {{1}}));
-  });
-  Throws(ErrorCode::NotImplemented, "stream", [&] {
-    QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
-      return working.Join(hosted, {"n"}, {"n"}, JoinType::LeftSemi);
-    }, false);
-  });
-  CHECK(Run(QueryAccess::Iterate(hosted, engine.Reading("SELECT n + 1 FROM w WHERE n < 3"), false)) ==
-        Rows({{1}, {2}, {3}}));
   Engine another(1);
   Throws(ErrorCode::Invalid, "same session", [&] {
     QueryAccess::Iterate(engine.Sql(kOne), [&](const Query&) { return another.Sql(kOne); }, false);
@@ -517,6 +509,272 @@ void TestErrors() {
     engine.UnionAll(kOne, "SELECT CAST(CASE WHEN n < 4 THEN '5' ELSE 'x' END AS BIGINT) FROM w").Collect();
   });
   CHECK(Run(engine.Sql(kOne)) == Rows({{1}}));
+  engine.CheckIdle();
+}
+
+// Counts how often a host's table is opened, and notes the columns that were asked for.
+struct HostTable {
+  HostTable(const Engine& engine, Table rows) {
+    query.emplace(engine.session.FromSource(rows.schema(), [this, rows](const ScanRequest& request) {
+      ++opened;
+      columns = request.columns;
+      Schema schema;
+      for (const auto c : request.columns) schema.fields.push_back(rows.schema().fields[c]);
+      std::vector<std::vector<Cell>> values;
+      for (const auto c : request.columns) values.push_back(Values(rows, c));
+      return std::make_shared<BatchesSource>(Table::FromBatches(schema, {FixtureBatch(schema, values)}));
+    }));
+  }
+  std::optional<Query> query;
+  std::atomic<int> opened{0};
+  std::vector<std::size_t> columns;
+};
+
+const Rows kEdges{{1, 2, 70}, {2, 3, 71}, {3, 4, 72}, {4, 5, 73}, {2, 6, 74}};
+
+// What does not change from round to round runs once, so a step can read what can be read only once.
+void TestStepsThatReadStreams(std::size_t workers) {
+  Engine engine(workers);
+  const auto table = engine.Ints({"a", "b", "c"}, kEdges);
+  const auto walk = [&](const Query& edges, const std::string& step, bool distinct) {
+    return QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+      return engine.session.Sql(step, {{"e", edges}, {"w", working}});
+    }, distinct);
+  };
+  const Rows reached{{1}, {2}, {3}, {4}, {5}, {6}};
+  for (const bool distinct : {false, true}) {
+    const auto stream = engine.session.FromSource(std::make_shared<BatchesSource>(table));
+    CHECK(Sorted(ToRows(walk(stream, "SELECT b FROM e JOIN w ON a = n", distinct).Collect())) == reached);
+  }
+  // Twice in the step, once under a grouping: one read.
+  const auto twice = engine.session.FromSource(std::make_shared<BatchesSource>(table));
+  CHECK(Sorted(ToRows(walk(twice, "SELECT e.b FROM e JOIN w ON a = n JOIN (SELECT a, max(b) AS m FROM e GROUP BY a) g "
+                                  "ON g.a = e.a AND g.m = e.b", false).Collect())) == Rows({{1}, {2}, {6}}));
+  // A host's table is opened once for each execution, for the columns that the step needs.
+  HostTable host(engine, table);
+  const auto hosted = walk(*host.query, "SELECT b FROM e JOIN w ON a = n WHERE b < 6", true);
+  CHECK(Sorted(ToRows(hosted.Collect())) == Rows({{1}, {2}, {3}, {4}, {5}}));
+  CHECK(host.opened == 1 && host.columns == std::vector<std::size_t>({0, 1}));
+  CHECK(hosted.Collect().num_rows() == 5 && host.opened == 2);
+  // The step needs the last two columns, also through a grouping that the query around it reads as well.
+  HostTable last(engine, table);
+  CHECK(ToRows(walk(*last.query, "SELECT c - 68 FROM e JOIN w ON b = n + 1", false).Collect()) == reached);
+  CHECK(last.opened == 1 && last.columns == std::vector<std::size_t>({1, 2}));
+  HostTable grouped(engine, table);
+  const auto groups = engine.session.Sql("SELECT min(a) AS a, b, max(c) AS c FROM e GROUP BY b", {{"e", *grouped.query}});
+  const auto by_group = walk(groups, "SELECT c - 68 FROM e JOIN w ON b = n + 1", false);
+  CHECK(ToRows(by_group.Collect()) == reached);
+  CHECK(grouped.opened == 1 && grouped.columns == std::vector<std::size_t>({1, 2}));
+  CHECK(Sorted(ToRows(engine.session.Sql("SELECT r.n, g.a FROM r JOIN g ON r.n = g.b", {{"r", by_group}, {"g", groups}})
+                          .Collect())) == Rows({{2, 1}, {3, 2}, {4, 3}, {5, 4}, {6, 2}}));
+  CHECK(grouped.opened == 2 && grouped.columns == std::vector<std::size_t>({0, 1, 2}));
+  // One stream in the seed, the step and the query around them.
+  HostTable all(engine, table);
+  const auto recursion = QueryAccess::Iterate(
+      engine.session.Sql("SELECT min(a) AS n FROM e", {{"e", *all.query}}),
+      [&](const Query& working) {
+        return engine.session.Sql("SELECT b FROM e JOIN w ON a = n", {{"e", *all.query}, {"w", working}});
+      }, false);
+  CHECK(ToRows(engine.session.Sql("SELECT sum(c)::BIGINT FROM e JOIN r ON e.b = r.n",
+                                  {{"e", *all.query}, {"r", recursion}}).Collect()) == Rows({{70 + 71 + 72 + 73 + 74}}));
+  CHECK(all.opened == 1);
+  engine.CheckIdle();
+}
+
+// The inner recursion starts again for each round of the outer one. What changes with neither runs once.
+void TestNestedRecursionsThatReadStreams(std::size_t workers) {
+  Engine engine(workers);
+  HostTable host(engine, engine.Ints({"a", "b", "c"}, kEdges));
+  const auto outer = QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+    const auto inner = QueryAccess::Iterate(engine.session.Sql("SELECT n AS m FROM o WHERE n > 0", {{"o", working}}),
+        [&](const Query& own) {
+          return engine.session.Sql("SELECT e.b FROM e JOIN w ON e.a = w.m JOIN (SELECT max(n) AS t FROM o) x ON e.b <= x.t + 1",
+                                    {{"e", *host.query}, {"w", own}, {"o", working}});
+        }, true);
+    return engine.session.Sql("SELECT max(m) FROM r HAVING max(m) > (SELECT max(n) FROM o)", {{"r", inner}, {"o", working}});
+  }, false);
+  CHECK(ToRows(outer.Collect()) == Rows({{1}, {2}, {3}, {4}, {5}}));
+  CHECK(host.opened == 1);
+  engine.CheckIdle();
+}
+
+// Two recursions in each round of another one, which both read the same stream.
+void TestTwoRecursionsInARound(std::size_t workers) {
+  Engine engine(workers);
+  HostTable host(engine, engine.Ints({"a", "b", "c"}, kEdges));
+  const auto outer = QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+    const auto walk = [&](const std::string& step) {
+      return QueryAccess::Iterate(engine.session.Sql("SELECT n FROM o", {{"o", working}}), [&](const Query& own) {
+        return engine.session.Sql(step, {{"e", *host.query}, {"w", own}});
+      }, true);
+    };
+    return engine.session.Sql("SELECT max(x.n) FROM x JOIN y ON x.n = y.n HAVING max(x.n) > (SELECT max(n) FROM o)",
+                              {{"x", walk("SELECT b FROM e JOIN w ON a = n")},
+                               {"y", walk("SELECT b FROM e JOIN w ON a = n WHERE b < 6 AND b < n + 2")}, {"o", working}});
+  }, false);
+  CHECK(ToRows(outer.Collect()) == Rows({{1}, {5}}));
+  CHECK(host.opened == 1);
+  engine.CheckIdle();
+}
+
+// A part that could give other rows when it runs again gives the same ones in each round.
+void TestPartsThatDependOnTheOrderOfTheirRows(std::size_t workers) {
+  Engine engine(workers);
+  std::vector<Batch> batches;
+  for (int64_t b = 0; b < 200; ++b) batches.push_back(engine.Ints({"v"}, {{b}, {b + 1000}}).batches()[0]);
+  engine.tables.insert_or_assign("t", engine.session.FromTable(Table::FromBatches(batches[0].schema(), batches)));
+  for (const std::string part : {"SELECT v FROM t WHERE v % 7 = 3 LIMIT 1", "SELECT any_value(v) AS v FROM t WHERE v % 7 = 3"})
+    for (const std::string limit : {"", " LIMIT 1"}) {  // a limit in the step itself, which leaves other parts unkept
+      const auto rows = ToRows(engine.UnionAll("SELECT 0::BIGINT AS n, NULL::BIGINT AS v",
+          "SELECT n + 1, p.v FROM w CROSS JOIN (" + part + ") p WHERE n < 40" + limit).Collect());
+      CHECK(rows.size() == 41);
+      for (std::size_t i = 1; i < rows.size(); ++i) CHECK(rows[i][1] && rows[i][1] == rows[1][1]);
+    }
+  engine.CheckIdle();
+}
+
+// Gives its batch once and then fails.
+class FailingSource final : public BatchSource {
+ public:
+  explicit FailingSource(Batch batch) : batch_(std::move(batch)) {}
+  const Schema& schema() const override { return batch_.schema(); }
+  std::optional<Batch> Next() override {
+    if (std::exchange(failing_, true)) throw EngineError(ErrorCode::IO, "source failed");
+    return batch_;
+  }
+  void RequestCancel() noexcept override {}
+ private:
+  Batch batch_;
+  bool failing_ = false;
+};
+
+void TestErrorsInKeptParts(std::size_t workers) {
+  Engine engine(workers);
+  engine.Add("t", {"a", "b", "c"}, kEdges);
+  const auto query = [&](const std::string& edges) {
+    const auto source = engine.session.FromSource(
+        std::make_shared<FailingSource>(engine.Ints({"a", "b", "c"}, kEdges).batches()[0]));
+    return QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+      return engine.session.Sql("SELECT g.b FROM (" + edges + ") g JOIN w ON a = n",
+                                {{"e", source}, {"t", engine.tables.at("t")}, {"w", working}});
+    }, false);
+  };
+  const std::string text = "SELECT a, max(CAST(CASE WHEN c < 73 THEN '2' ELSE 'x' END AS BIGINT)) AS b FROM t GROUP BY a";
+  for (const std::string edges : {"SELECT * FROM e", "SELECT a, max(b) AS b FROM e GROUP BY a"}) {
+    Throws(ErrorCode::IO, "source failed", [&] { query(edges).Collect(); });
+    Throws(ErrorCode::IO, "source failed", [&] {
+      auto stream = query(edges).Stream();
+      while (stream.Next()) {}
+    });
+    // A query that needs only the seed does not fail.
+    CHECK(ToRows(query(edges).Limit(1).Collect()) == Rows({{1}}));
+  }
+  Throws(ErrorCode::Invalid, "", [&] { query(text).Collect(); });
+  CHECK(Run(query(text).Limit(1)) == Rows({{1}}));
+  CHECK(Run(engine.Sql(kOne)) == Rows({{1}}));
+  engine.CheckIdle();
+}
+
+// Uses that do not share the recursion run it on their own, each with its own rows for what it keeps.
+void TestRecursionWithKeptPartsReadTwice(std::size_t workers) {
+  Engine engine(workers);
+  engine.Add("t", {"a", "b", "c"}, kEdges);
+  const std::string step = "SELECT m FROM w JOIN (SELECT a, max(b) AS m FROM t GROUP BY a) g ON a = n";
+  const auto walk = engine.UnionAll(kOne, step);  // 1, 2, 6
+  CHECK(Sorted(Run(walk.UnionAll(walk))) == Rows({{1}, {1}, {2}, {2}, {6}, {6}}));
+  CHECK(Sorted(Run(walk.Limit(1).UnionAll(walk))) == Rows({{1}, {1}, {2}, {6}}));
+  CHECK(Run(engine.session.Sql("SELECT x.n FROM (SELECT n FROM r LIMIT 1) x JOIN r y ON x.n = y.n", {{"r", walk}})) ==
+        Rows({{1}}));
+  const auto stream = [&] {
+    return QueryAccess::Iterate(engine.Sql(kOne), [&, edges = engine.session.FromSource(std::make_shared<BatchesSource>(
+        engine.Ints({"a", "b", "c"}, kEdges)))](const Query& working) {
+      return engine.session.Sql(step, {{"t", edges}, {"w", working}});
+    }, false);
+  };
+  const auto once = stream(), again = stream(), third = stream();
+  CHECK(Sorted(ToRows(once.UnionAll(once).Collect())) == Rows({{1}, {1}, {2}, {2}, {6}, {6}}));
+  CHECK(Sorted(ToRows(again.Limit(1).UnionAll(again).Collect())) == Rows({{1}, {1}, {2}, {6}}));
+  CHECK(ToRows(engine.session.Sql("SELECT x.n FROM (SELECT n FROM r LIMIT 1) x JOIN r y ON x.n = y.n", {{"r", third}})
+                   .Collect()) == Rows({{1}}));
+  // The same inside the step of another one.
+  const auto outer = QueryAccess::Iterate(engine.Sql(kOne), [&](const Query& working) {
+    const auto inner = QueryAccess::Iterate(engine.session.Sql("SELECT n FROM o", {{"o", working}}), engine.Reading(step), false);
+    return engine.session.Sql("SELECT max(n) + 0 FROM (SELECT n FROM (SELECT n FROM i LIMIT 1) x UNION ALL SELECT n FROM i) u "
+                              "HAVING max(n) > (SELECT max(n) FROM o)", {{"i", inner}, {"o", working}});
+  }, false);
+  CHECK(Run(outer) == Rows({{1}, {6}}));
+  engine.CheckIdle();
+}
+
+// What a recursion keeps is free when it ends, not only when the query does.
+void TestKeptRowsAreReleased(std::size_t workers) {
+  constexpr uint64_t limit = 8 << 20;
+  Engine engine(workers, limit);
+  Rows many;
+  for (int64_t i = 0; i < 60000; ++i) many.push_back({i, i + 30000});
+  engine.Add("t", {"a", "b"}, many);
+  const auto keeping = [&] {  // more than half of the budget
+    return engine.UnionAll("SELECT 5::BIGINT AS n", "SELECT b FROM w JOIN (SELECT a, b, a * 2 AS c, a * 3 AS d, a * 4 AS e FROM t "
+                                                    "WHERE a >= 0) g ON a = n AND c + d + e >= 0");
+  };
+  CHECK(Run(keeping()).size() == 3);
+  CHECK(Run(keeping().UnionAll(keeping()).UnionAll(keeping())).size() == 9);
+  engine.CheckIdle();
+}
+
+// A LIMIT in the step ends a round before it reaches a part that fails.
+void TestPartsThatARoundDoesNotReach(std::size_t workers) {
+  Engine engine(workers);
+  engine.Add("t", {"a", "b", "c"}, kEdges);
+  CHECK(Run(engine.UnionAll(kOne, "SELECT n FROM (SELECT w.n FROM w JOIN (SELECT CAST('x' AS BIGINT) AS a FROM t) bad "
+                                  "ON w.n = bad.a LIMIT 0) s")) == Rows({{1}}));
+  CHECK(Run(engine.UnionAll(kOne, "SELECT n FROM (SELECT n + 1 AS n FROM w WHERE n < 3 UNION ALL "
+                                  "SELECT CAST('x' AS BIGINT) FROM t WHERE a > 0) u LIMIT 1").Limit(3)) ==
+        Rows({{1}, {2}, {3}}));
+  engine.CheckIdle();
+}
+
+// A blocked stream that the step reads twice, and a limit that the seed meets.
+void TestLimitWhileASharedStreamBlocks(std::size_t workers) {
+  Engine engine(workers);
+  const auto table = engine.Ints({"n"}, {{1}, {2}});
+  int entered = 0;
+  for (int run = 0; run < 20; ++run) {
+    const auto source = std::make_shared<BlockingSource>(table.batches()[0], 0);
+    const auto recursion = QueryAccess::Iterate(engine.session.FromTable(table), [&](const Query& working) {
+      return engine.session.Sql("SELECT e.n FROM e JOIN w ON e.n = w.n JOIN (SELECT max(n) AS m FROM e) g ON e.n = g.m",
+                                {{"e", engine.session.FromSource(source)}, {"w", working}});
+    }, false);
+    const auto query = engine.session.Sql("SELECT r.n FROM r JOIN k ON r.n = k.n LIMIT 2",
+                                          {{"r", recursion}, {"k", engine.session.FromTable(table)}});
+    uint64_t rows = 0;
+    if (run % 2) rows = query.Collect().num_rows();
+    else for (auto stream = query.Stream(); auto batch = stream.Next();) rows += batch->num_rows();
+    CHECK(rows == 2);
+    if (source->entered.try_wait()) {
+      CHECK(source->cancels > 0);
+      ++entered;
+    }
+  }
+  CHECK(workers == 1 || entered > 0);
+  engine.CheckIdle();
+}
+
+// The rows of the seed meet the limit while the recursion waits for a stream that its step needs.
+void TestLimitWhileTheStepWaitsForAStream(std::size_t workers) {
+  Engine engine(workers);
+  const auto table = engine.Ints({"n"}, {{1}, {2}});
+  for (int run = 0; run < 20; ++run) {
+    const auto source = std::make_shared<BlockingSource>(table.batches()[0], 0);
+    const auto recursion = QueryAccess::Iterate(engine.session.FromTable(table), [&](const Query& working) {
+      return working.Join(engine.session.FromSource(source), {"n"}, {"n"}, JoinType::LeftSemi);
+    }, false);
+    auto stream = engine.session.Sql("SELECT r.n FROM r JOIN k ON r.n = k.n LIMIT 2",
+                                     {{"r", recursion}, {"k", engine.session.FromTable(table)}}).Stream();
+    uint64_t rows = 0;
+    while (auto batch = stream.Next()) rows += batch->num_rows();
+    CHECK(rows == 2);
+  }
   engine.CheckIdle();
 }
 
@@ -541,11 +799,13 @@ void TestExplainAndProfile(std::size_t workers) {
 int main() {
   try {
     // One worker, several of which one runs the small rounds, several in every round, and a number that
-    // changes from round to round.
-    const uint64_t rows = detail::RoundRowsPerContext();
-    using Setup = std::pair<std::size_t, uint64_t>;
-    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}, Setup{4, 7}}) {
+    // changes from round to round. Then with memory that the runtime keeps.
+    const uint64_t rows = detail::RoundRowsPerContext(), keep = 256 << 20;
+    using Setup = std::tuple<std::size_t, uint64_t, uint64_t>;
+    for (const auto& [workers, rows_per_context, kept] :
+         {Setup{1, rows, 0}, Setup{4, rows, 0}, Setup{4, 1, 0}, Setup{4, 7, 0}, Setup{1, rows, keep}, Setup{4, 7, keep}}) {
       detail::RoundRowsPerContext() = rows_per_context;
+      kept_memory = kept;
       TestHierarchy(workers);
       TestUnionEndsOnCycles(workers);
       TestUnionComparesWholeRows(workers);
@@ -557,7 +817,8 @@ int main() {
       TestLargeRounds(workers);
       TestLimitEndsAnEndlessRecursion(workers);
       TestCancellation(workers);
-      TestCancellationInsideAStep(workers);
+      TestCancellationInsideAStep(workers, false);
+      TestCancellationInsideAStep(workers, true);
       TestStopReachesTheSeedsSource(workers);
       TestMemory(workers);
       TestEndlessRecursionReadTwice(workers);
@@ -565,6 +826,16 @@ int main() {
       TestSeveralRecursions(workers);
       TestNestedRecursion(workers);
       TestStepsWithOwnState(workers);
+      TestStepsThatReadStreams(workers);
+      TestNestedRecursionsThatReadStreams(workers);
+      TestTwoRecursionsInARound(workers);
+      TestPartsThatDependOnTheOrderOfTheirRows(workers);
+      TestErrorsInKeptParts(workers);
+      TestLimitWhileTheStepWaitsForAStream(workers);
+      TestRecursionWithKeptPartsReadTwice(workers);
+      TestKeptRowsAreReleased(workers);
+      TestPartsThatARoundDoesNotReach(workers);
+      TestLimitWhileASharedStreamBlocks(workers);
       TestExplainAndProfile(workers);
     }
     TestErrors();
