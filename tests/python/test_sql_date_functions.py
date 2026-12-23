@@ -325,7 +325,7 @@ WIDTHS = {  # in microseconds
     "7 microseconds": 7, "250 milliseconds": 250_000, "1 second": 10**6, "7 seconds": 7 * 10**6, "15 minutes": 900 * 10**6,
     "1 hour": 3600 * 10**6, "7 hours": 25_200 * 10**6, "36 hours": 129_600 * 10**6, "1 day": 86_400 * 10**6,
     "5 days": 432_000 * 10**6, "1 week": 604_800 * 10**6,
-    "200000 days": 200_000 * 86_400 * 10**6,  # more nanoseconds than 64 bits hold
+    "107000 days": 107_000 * 86_400 * 10**6, "200000 days": 200_000 * 86_400 * 10**6,  # more nanoseconds than 64 bits hold
 }
 
 
@@ -357,7 +357,7 @@ def test_sql_time_bucket_of_every_type_and_unit(session, kind):
             assert got.cast(pa.int32() if kind == pa.date32() else pa.int64()).to_pylist() == [want], (width, value)
 
 
-@pytest.mark.parametrize("kind", [pa.date32(), *map(pa.timestamp, ("s", "ms", "us", "ns"))], ids=str)
+@pytest.mark.parametrize("kind", [pa.date32(), *map(pa.timestamp, ("s", "ms", "us", "ns")), pa.timestamp("ns", "UTC")], ids=str)
 def test_sql_buckets_of_a_column(session, kind):
     """Rows of a slice with nulls, all of them, some of them, and with a start that does not fit but is not needed."""
     day = 1 if kind == pa.date32() else 86_400 * {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}[kind.unit]
@@ -369,7 +369,7 @@ def test_sql_buckets_of_a_column(session, kind):
     column = pa.Array.from_buffers(kind, 2990, [pa.array(known).buffers()[1], data], offset=5)
     numbers, known = numbers[5:2995], known[5:2995]
     session.register("some", pa.table({"i": range(2990), "v": column}))
-    widths = {"time_bucket(INTERVAL '5 days', v)": 5 * day, "time_bucket(INTERVAL '1 week', v)": 7 * day, "date_trunc('week', v)": 7 * day}
+    widths = {"time_bucket(INTERVAL '5 days', v)": 5 * day, "time_bucket(INTERVAL '107000 days', v)": 107_000 * day, "time_bucket(INTERVAL '1 week', v)": 7 * day, "date_trunc('week', v)": 7 * day}
     if kind != pa.date32():
         widths |= {"time_bucket(INTERVAL '7 minutes', v)": day * 7 // 1440, "date_trunc('day', v)": day,
                    "date_trunc('hour', v)": day // 24, "date_trunc('minute', v)": day // 1440, "date_trunc('second', v)": day // 86_400}
@@ -380,15 +380,15 @@ def test_sql_buckets_of_a_column(session, kind):
         assert got.type == kind and got.cast(plain).to_pylist() == want, call
         got = pa.table(session.sql(f"SELECT {call} AS b FROM some WHERE i % 5 = 1 ORDER BY i").collect())["b"]
         assert got.cast(plain).to_pylist() == want[1::5], call
-        # The first value of the type has no bucket in it, unless one starts right there.
+        # The first value of the type has no bucket in it, unless one starts right there. Computed values can be
+        # wider in memory than a column, so there are both.
         if (lowest - 10_959 * day) % width:
-            query = f"SELECT CASE WHEN i % 7 <> 2 THEN {call} END AS b FROM (SELECT i, coalesce(v, {{}}) AS v FROM some) q ORDER BY i"
-            first = "(SELECT min(v) FROM (SELECT v FROM lowest) l)"
-            session.register("lowest", pa.table({"v": pa.array([lowest], plain).cast(kind)}))
-            got = pa.table(session.sql(query.format(first)).collect())["b"]
-            assert got.cast(plain).to_pylist() == want, call
-            with pytest.raises(ValueError):
-                session.sql(f"SELECT {call} AS b FROM lowest").collect()
+            session.register("full", pa.table({"i": range(2990), "v": pa.array(numbers, plain).cast(kind)}))
+            for source in ("full", "(SELECT i, CASE WHEN i >= 0 THEN v END AS v FROM full) q"):
+                got = pa.table(session.sql(f"SELECT CASE WHEN i % 7 <> 2 THEN {call} END AS b FROM {source} ORDER BY i").collect())["b"]
+                assert got.cast(plain).to_pylist() == want, (call, source)
+                with pytest.raises(ValueError):
+                    session.sql(f"SELECT {call} AS b FROM {source}").collect()
 
 
 def test_sql_time_bucket_counts_in_the_unit_of_the_timestamp(session):

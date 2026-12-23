@@ -551,11 +551,10 @@ static double EvaluateMath(MathFunction function, double x) {
   return x;
 }
 
-// The starts of the buckets for a column of values of type T.
+// The starts of the buckets for values of type T in memory. A computed date has 64 bits there.
 template <class T>
 [[gnu::noinline]] void StartBuckets(const FixedBuckets& buckets, const Vector& left, uint64_t count, Selection selection,
-                                    KernelScratch::Slot& out, Vector& result) {
-  constexpr bool kDate32 = sizeof(T) == 4;
+                                    bool date32, KernelScratch::Slot& out, Vector& result) {
   const auto each = [&](auto visit) {
     if (selection) for (const size_t row : *selection) visit(row);
     else for (size_t row = 0; row < count; ++row) visit(row);
@@ -563,7 +562,7 @@ template <class T>
   bool early = false;  // Also for what lies below a null.
   each([&](size_t row) {
     const int64_t value = LoadLane<T>(left, row), start = buckets.Start(value);
-    early |= StartsTooEarly(start, value, kDate32);
+    early |= StartsTooEarly(start, value, date32);
     out.values[row] = start;
   });
   if (!left.validity && !early) return;
@@ -575,7 +574,7 @@ template <class T>
   each([&](size_t row) {
     if (!Valid(left, row)) return;
     if (left.validity) bits::SetBitTo(out.validity.data(), row, true);
-    if (!early || !StartsTooEarly(out.values[row], LoadLane<T>(left, row), kDate32)) return;
+    if (!early || !StartsTooEarly(out.values[row], LoadLane<T>(left, row), date32)) return;
     bits::SetBitTo(out.errors.data(), row, true);
     result.errors = out.errors.data();
   });
@@ -634,8 +633,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   const auto buckets = BucketsOf(expr);
   if (buckets && !left.errors && (left.kind == Vector::Integers || left.kind == Vector::Integers32)) {
-    left.kind == Vector::Integers ? StartBuckets<int64_t>(*buckets, left, count, selection, out, result)
-                                  : StartBuckets<int32_t>(*buckets, left, count, selection, out, result);
+    const bool date32 = expr.type == Type::Date32;
+    left.kind == Vector::Integers ? StartBuckets<int64_t>(*buckets, left, count, selection, date32, out, result)
+                                  : StartBuckets<int32_t>(*buckets, left, count, selection, date32, out, result);
     return result;
   }
   if (expr.op == Op::ByteLength && left.string_column && !left.validity && !left.errors) {

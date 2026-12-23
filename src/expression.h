@@ -115,7 +115,7 @@ enum class Op {
   Minute,
   Second,
   DateTrunc,
-  TimeBucket,  // of `value` ticks, or days for a date
+  TimeBucket,  // of `value` ticks, or days for a Date32
   DayOfWeek,
   IsoDayOfWeek,
   DayOfYear,
