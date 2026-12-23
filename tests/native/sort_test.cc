@@ -540,8 +540,8 @@ void OrderedRadixSuffix() {
       size_t rounds = 0;
       FinishKeyOrder(order, rows, count, true, &rounds);
       for (size_t i = 0; i < count; ++i) CHECK(order[i].row == sorted[i]);
-      // Fill, then count and scatter only if there is a primary key.
-      if (!swap_at) CHECK(rounds == (single ? 1 : 3));
+      // Measure and fill, then count and scatter only if there is a primary key.
+      if (!swap_at) CHECK(rounds == (single ? 2 : 4));
     }
   }
 }
@@ -599,13 +599,11 @@ void ConstantKeyFitsOneIndex() {
     KeyOrder order(&resource, keys, batches, numbers, 31);
     std::pmr::vector<SortRow> rows(&resource);
     // Both compact buffers fit, but the histograms do not. Give the
-    // space back to the serial sort, which needs just one wide index.
-    for (size_t step = 0;; ++step) {
-      const auto status = order.Step(rows, parallel);
-      if (status == KeyOrder::Status::Sorted) break;
-      CHECK(step < 100 * count && status == KeyOrder::Status::Working);
-    }
-    CHECK(order.size() == count);
+    // space back to the serial sort, which needs just one wide index. The
+    // slices have measured the nullable key by then, and do nothing else.
+    size_t rounds = 0;
+    FinishKeyOrder(order, rows, count, parallel, &rounds);
+    CHECK(rounds == (parallel ? 1 : 0));
     for (std::size_t i = 0; i < count; ++i) CHECK(order[i].row == i);
   }
   CHECK(ledger->stats().working_live_bytes == 0);
@@ -632,11 +630,12 @@ void KeyOrderOrdersTiedRunsWithinTheIndexMemory() {
   {
     std::pmr::vector<SortRow> rows(&resource);
     // Two row buffers fit, but 64 separate histograms do not. The same
-    // key order must finish with its serial passes and no input index.
+    // key order must finish with its serial passes and no input index,
+    // after the slices have measured both keys.
     KeyOrder order(&resource, keys, batches, numbers, 1024);
-    for (auto status = order.Step(rows, true); status != KeyOrder::Status::Sorted; status = order.Step(rows, true))
-      CHECK(status == KeyOrder::Status::Working);
-    CHECK(order.size() == count);
+    size_t rounds = 0;
+    FinishKeyOrder(order, rows, count, true, &rounds);
+    CHECK(rounds == 1);
     // The pairs descend through the source and so does x within each pair: the order is the source reversed.
     for (uint64_t i = 0; i < count; ++i) CHECK(order[i].row == count - 1 - i);
   }
