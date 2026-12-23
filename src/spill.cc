@@ -32,6 +32,18 @@ namespace {
 HANDLE Native(SpillHandle file) { return reinterpret_cast<HANDLE>(file); }
 #endif
 
+// No part of the directory may be a link, so that nobody can lead the files
+// elsewhere. Some systems have their temporary directory behind one, so the
+// message names the path that works.
+[[noreturn]] void LinkError(const std::filesystem::path& link, const std::filesystem::path& directory) {
+  auto message = "spill open directory: " + PathText(link) + " is a link";
+  std::error_code broken, error;
+  std::filesystem::canonical(link, broken);
+  const auto resolved = std::filesystem::weakly_canonical(directory, error);
+  if (!broken && !error) message += ", pass the resolved path " + PathText(resolved);
+  throw EngineError(ErrorCode::IO, message);
+}
+
 constexpr uint64_t magic = 0x32505345544f5851ULL;
 struct FrameHash {
   uint64_t value = 14695981039346656037ULL;
@@ -61,8 +73,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
     prefix /= part;
     const DWORD attributes = GetFileAttributesW(prefix.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) break;  // created below
-    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
-      throw EngineError(ErrorCode::IO, "spill open directory: " + PathText(prefix) + " is a link");
+    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) LinkError(prefix, path_);
   }
   std::filesystem::create_directories(path_, error);
   if (error) throw EngineError(ErrorCode::IO, "spill create directory: " + error.message());
@@ -103,14 +114,21 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
   fd_ = open(path.is_absolute() ? "/" : ".", flags);
   if (fd_ < 0) IoError("open directory");
   try {
+    auto prefix = path.root_path();
     for (const auto& part : path.relative_path()) {
       if (part.empty() || part == ".") continue;
+      prefix /= part;
       int child = openat(fd_, part.c_str(), flags);
       if (child < 0 && errno == ENOENT) {
         if (mkdirat(fd_, part.c_str(), 0700) < 0 && errno != EEXIST) IoError("create directory");
         child = openat(fd_, part.c_str(), flags);
       }
-      if (child < 0) IoError("open directory");
+      if (child < 0) {
+        const auto error = std::error_code(errno, std::generic_category());
+        struct stat status;
+        if (!fstatat(fd_, part.c_str(), &status, AT_SYMLINK_NOFOLLOW) && S_ISLNK(status.st_mode)) LinkError(prefix, path);
+        throw EngineError(ErrorCode::IO, "spill open directory: " + PathText(prefix) + ": " + error.message());
+      }
       close(fd_);
       fd_ = child;
     }

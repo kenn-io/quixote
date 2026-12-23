@@ -319,8 +319,20 @@ def test_runtime_spill_directory_access(tmp_path):
     directory.mkdir()
     link = tmp_path / "link"
     link.symlink_to(directory, target_is_directory=True)
-    with pytest.raises(OSError, match="spill"):
-        qe.Runtime(spill_directory=link)
+    # Some systems have their temporary directory behind a link. The message names
+    # the link and the path that works, also if the link is not the last part.
+    for path, resolved in ((link, directory), (link / "below", directory / "below")):
+        with pytest.raises(OSError) as error:
+            qe.Runtime(spill_directory=path)
+        assert f"{link} is a link" in str(error.value)
+        assert str(error.value).endswith(str(resolved.resolve()))
+    assert not (directory / "below").exists()
+    qe.Runtime(spill_directory=(link / "below").resolve()).close()
+    broken = tmp_path / "broken"
+    broken.symlink_to(tmp_path / "nowhere", target_is_directory=True)
+    with pytest.raises(OSError, match="broken is a link$"):
+        qe.Runtime(spill_directory=broken)
+    (directory / "below").rmdir()
     directory.chmod(0o500)
     try:
         import os
