@@ -27,7 +27,7 @@ def rows(session, sql):
     "SELECT * FROM range(1, 5, -1)", "SELECT * FROM range(1 + 1, 2 * 4)", "SELECT * FROM range('3')",
     "SELECT * FROM generate_series(3)", "SELECT * FROM generate_series(1, 3)", "SELECT * FROM generate_series(1, 10, 3)",
     "SELECT * FROM generate_series(5, 1, -2)", "SELECT * FROM generate_series(2, 1)", "SELECT * FROM generate_series(-1)",
-    "SELECT * FROM range(NULL)", "SELECT * FROM range(1, NULL)", "SELECT * FROM generate_series(1, 3, NULL)",
+    "SELECT * FROM range(NULL)", "SELECT * FROM range(1, NULL)", "SELECT * FROM generate_series(1, 3, NULL)", "SELECT * FROM range(1, NULL, 0)",
     # The ends of the type.
     "SELECT * FROM generate_series(9223372036854775806, 9223372036854775807)",
     "SELECT * FROM range(9223372036854775806, 9223372036854775807)",

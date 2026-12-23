@@ -42,7 +42,7 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
     any_null |= !value;
     *slots[count == 1 ? 1 : i] = value.value_or(1);
   }
-  if (step == 0) Fail(ref.func_args[2].pos, fn + " requires a step other than zero");
+  if (step == 0 && !any_null) Fail(ref.func_args[2].pos, fn + " requires a step other than zero");
   const auto distance = step > 0 ? detail::Int128{stop} - start : detail::Int128{start} - stop;
   const auto width = step > 0 ? detail::Int128{step} : -detail::Int128{step};
   // The last value lies at `distance`, or before it.
