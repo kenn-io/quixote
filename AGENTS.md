@@ -200,10 +200,12 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   workers. Arena capacity is an upper bound; measure actual enqueued-task
   concurrency. Do not change process-wide TBB controls to force a library's
   requested worker count.
-- Draw benchmark charts only from complete `benchmarks/tpch/suite.py` output.
+- Follow [How we benchmark](docs/benchmarking.md) for every comparison with
+  another engine, and say with each time whether it is a first run or a warm
+  session. Draw benchmark charts only from complete output of the suites.
   Never render one from placeholder or invented numbers, even to check a
-  layout: a picture of made-up results was once passed on as a measurement. Use
-  a real results directory, or assert on the SVG text in a test.
+  layout: a picture of made-up results was once passed on as a measurement.
+  Use a real results directory, or assert on the SVG text in a test.
 - Take the time of another engine for a PR, commit, note or page only from
   `suite.py`, or a script that takes its settings from `benchmarks/engines.py`,
   and name those settings beside it.

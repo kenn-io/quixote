@@ -10,6 +10,7 @@ timed runs follow and write their result to /dev/null.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,8 @@ import tempfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+from benchmarks import first_run
 
 BUILD_DIR = Path(__file__).resolve().parents[1] / "build" / "clients"
 
@@ -46,11 +49,24 @@ class Client:
 
     def measure(self, sql: str, runs: int) -> tuple[pa.Table, list[float]]:
         """The answer, and the milliseconds of `runs` runs after the one that produced it."""
+        answer, _, times = self.run(lambda save, query: [save, *[query] * runs], sql)
+        return answer, times[1:]
+
+    def measure_first(self, sql: str) -> tuple[pa.Table, dict]:
+        """The answer, and the times of registering the tables and of the first run in a new process.
+
+        A second run saves the answer, so that writing it is not in the time.
+        """
+        answer, setup, times = self.run(lambda save, query: [query, save], sql)
+        return answer, first_run.times(sum(setup), times[0])
+
+    def run(self, statements: Callable[[str, str], list[str]], sql: str) -> tuple[pa.Table, list[float], list[float]]:
+        """The answer, and the milliseconds of each timed statement of the setup and after it."""
         with tempfile.TemporaryDirectory(prefix="benchmark-client-") as directory:
             state = Path(directory)
-            setup, save, query = self.setup(), self.save(sql, state / "answer"), self.query(sql)
+            setup, after = self.setup(), statements(self.save(sql, state / "answer"), self.query(sql))
             script = state / "queries.sql"
-            script.write_text("\n".join([*setup, save, *[query] * runs]) + "\n")
+            script.write_text("\n".join([*setup, *after]) + "\n")
             streams = {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE} if self.times_on == "stderr" else \
                 {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
             with script.open() as statements:
@@ -58,10 +74,10 @@ class Client:
                                       env=self.environment(), **streams)
             shown = done.stderr if self.times_on == "stderr" else done.stdout
             times = [float(found) * 1000.0 for found in re.findall(self.seconds, shown)]
-            timed = sum(1 for statement in setup if self.is_timed(statement)) + 1 + runs
-            if done.returncode or len(times) != timed:
+            of_setup = sum(1 for statement in setup if self.is_timed(statement))
+            if done.returncode or len(times) != of_setup + len(after):
                 raise RuntimeError(f"{self.program} failed ({done.returncode}): {shown[-2000:]}")
-            return self.load(state / "answer"), times[len(times) - runs:]
+            return self.load(state / "answer"), times[:of_setup], times[of_setup:]
 
     def environment(self) -> dict[str, str]:
         # Some clients print another format when they think that an agent runs them.

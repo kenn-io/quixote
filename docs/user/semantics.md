@@ -297,6 +297,11 @@ line anchors, and `(?i)` for Unicode simple case folding. Scope flags with `(?i:
 The binder rejects lookarounds, pattern backreferences, repeat counts above 1,000
 and patterns exceeding its size or nesting limits.
 
+These forms, which DuckDB accepts, also raise an error: `\b`, `\B`, `\A`, `\z`, `\C`,
+Unicode classes such as `\pL`, `\x` and octal escapes, `\Q...\E`, classes such as
+`[[:alpha:]]`, named groups, the flag `U`, flags that are turned off as in `(?-i)`,
+and a `{` that does not begin a repeat count. Write `\{` for a literal brace.
+
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
 `lower()` and `upper()` change ASCII letters only. For example, uppercasing
@@ -516,7 +521,10 @@ page, dictionary or group table can exhaust the budget even when streaming.
 `metadata_logical_bytes`. Logical imported/metadata totals are not RSS or unique
 physical bytes. The lifetime peaks for working, reserved and held memory are
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes`. These
-maxima can occur at different times.
+maxima can occur at different times. `kept_bytes` is freed memory that the
+runtime keeps for its next queries. It counts towards the runtime's
+`memory_limit` but not towards any query's budget, and goes back to the system
+first when used or held memory needs the room.
 
 ## Errors
 
@@ -535,6 +543,7 @@ release all exported objects.
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
+| "Parquet file changed since planning" | A file was written, replaced or given other permissions after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
 

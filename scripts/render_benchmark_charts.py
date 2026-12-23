@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from benchmarks.conditions import TITLES, condition_of, shared_condition  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, describe  # noqa: E402
 
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
@@ -137,6 +138,7 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
     medians add up to.
     """
     report = json.loads(path.read_text())
+    shared_condition([("suite.json", suite), (path, report)])
     records = [r for r in suite.get("runs", []) if r.get("result") == path.name]
     if len(records) != 1 or (records[0]["engine"], records[0]["threads"]) != (report.get("engine"), report.get("threads")):
         raise ValueError(f"{path}: suite.json does not record this run")
@@ -177,6 +179,7 @@ def _load_single_scaling(directory: Path, publication: bool = True,
     """Validate and load one suite.py output directory."""
     excluded = exclude_engines or set()
     suite = json.loads((directory / "suite.json").read_text())
+    condition = condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -187,10 +190,8 @@ def _load_single_scaling(directory: Path, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob("*-*t.json")):
-        if path.stem.endswith((".tmp", ".failed")):
-            continue
-        engine_hint = path.stem.rsplit("-", 1)[0]
+    for path in sorted(directory.glob(f"*-*t-{condition}.json")):
+        engine_hint = path.name.removesuffix(f"-{condition}.json").rsplit("-", 1)[0]
         if engine_hint in excluded:
             continue
         report, record, seconds = _verified_total(path, suite, publication)
@@ -229,10 +230,10 @@ def _load_single_scaling(directory: Path, publication: bool = True,
 
 
 def _refuse_failed(suite: dict, excluded: set[str]) -> None:
-    """Without the point that failed, a line would end early or go straight across, and nobody would know."""
+    """Without a point that failed or was set aside, a line would end early or go straight across, and nobody would know."""
     for run in suite.get("runs", []):
-        if run.get("status") == "failed" and run["engine"] not in excluded:
-            raise ValueError(f"{run['engine']} failed at {run['threads']} threads ({run.get('error')}); measure it again, "
+        if run.get("status") in ("failed", "disturbed") and run["engine"] not in excluded:
+            raise ValueError(f"{run['engine']} {'failed' if run['status'] == 'failed' else 'was disturbed'} at {run['threads']} threads ({run.get('error')}); measure it again, "
                              "or leave it out with --exclude-engine")
 
 
@@ -272,9 +273,10 @@ def _name_engines(data: dict) -> dict:
 
 
 def _files_label(suite: dict) -> str:
-    """Which files were read: the published ones, or their copy with Parquet V2 encodings."""
+    """The condition, and which files were read: the published ones, or their copy with Parquet V2 encodings."""
     rewrite = suite.get("rewrite")
-    return f"Parquet {rewrite['parquet_version']} files by {rewrite['writer']}" if rewrite else "published Parquet files"
+    files = f"Parquet {rewrite['parquet_version']} files by {rewrite['writer']}" if rewrite else "published Parquet files"
+    return f"{TITLES[suite['condition']]} · {files}"
 
 
 def _built_label(data: dict, engine: str, label: str) -> str:
@@ -289,6 +291,7 @@ def _check_compatible_baseline(primary_suite: dict, baseline_suite: dict,
     p_host = primary_suite.get("host") or {}
     b_host = baseline_suite.get("host") or {}
     checks = [
+        ("condition", primary_suite.get("condition"), baseline_suite.get("condition")),
         ("data_scale", primary_suite.get("data_scale"), baseline_suite.get("data_scale")),
         ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
         ("host.cpu_model", p_host.get("cpu_model"), b_host.get("cpu_model")),
@@ -859,7 +862,7 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
     else:
         quiet_part = "other processes not measured"
     prov_line = (
-        f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
+        f"Measured by benchmarks/tpch/suite.py · {TITLES[data['suite']['condition']]} · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
         f"{_built_label(data, 'duckdb', 'DuckDB')} · {quiet_part} · 22/22 verified"
     )
     out.append(f'  <text x="24" y="{h - 40}" font-family="{FONT_SANS}" font-size="10.5" font-weight="550" fill="{p["muted"]}">{summary_line}</text>')
@@ -877,6 +880,7 @@ def clickbench_other_cpu_share(record: dict) -> float:
 def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Validate one ClickBench engine report against its suite.json record."""
     report = json.loads(path.read_text())
+    shared_condition([("suite.json", suite), (path, report)])
     records = [
         r for r in suite.get("runs", [])
         if r.get("result") == path.name and r.get("status") == "ok"
@@ -921,6 +925,7 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
     suite = json.loads((directory / "suite.json").read_text())
     if suite.get("benchmark") != "clickbench":
         raise ValueError(f"{directory}: not a ClickBench suite directory")
+    condition = condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -931,10 +936,8 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob("*-*t.json")):
-        if path.stem.endswith((".tmp", ".failed")):
-            continue
-        engine_hint = path.stem.rsplit("-", 1)[0]
+    for path in sorted(directory.glob(f"*-*t-{condition}.json")):
+        engine_hint = path.name.removesuffix(f"-{condition}.json").rsplit("-", 1)[0]
         if engine_hint in excluded:
             continue
         report, record, seconds = _verified_clickbench_total(path, suite, publication)
@@ -987,6 +990,7 @@ def _check_compatible_clickbench_baseline(primary_suite: dict, baseline_suite: d
     b_host = baseline_suite.get("host") or {}
     checks = [
         ("benchmark", primary_suite.get("benchmark"), baseline_suite.get("benchmark")),
+        ("condition", primary_suite.get("condition"), baseline_suite.get("condition")),
         ("rows", primary_suite.get("rows"), baseline_suite.get("rows")),
         ("partitions", primary_suite.get("partitions"), baseline_suite.get("partitions")),
         ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
@@ -1125,8 +1129,8 @@ def render_clickbench_summary_svg(
     first_q_label = _quixote_rev_label(panels[0][2])
     for title, _sub, data, _threads in panels[1:]:
         s = data["suite"]
-        if (s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
-            first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
+        if (s["condition"], s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
+            first_suite["condition"], first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
         ):
             raise ValueError(
                 f"ClickBench summary panel {title!r} has incompatible dataset or run count "

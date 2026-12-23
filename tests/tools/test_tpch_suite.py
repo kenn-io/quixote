@@ -159,10 +159,10 @@ def test_a_shared_run_counts_only_its_own_turns(tmp_path: Path, monkeypatch):
         for name, value in env.items():
             monkeypatch.setenv(name, value)
         records = harness.time_queries(data_dir, lambda _qid: _revenue("123.45"), runs=1, queries=[6, 6])
-    totals = cpus.turn_totals({"engine": "e", "queries": records})
+    totals = cpus.turn_totals({"condition": "warm-session", "engine": "e", "queries": records})
     assert (totals["cpu_s"], totals["other_cpu_s"]) == (14.0, 3.0)
     with pytest.raises(ValueError, match="e: not every query took its turn"):
-        cpus.turn_totals({"engine": "e", "queries": [*records, {"query": "Q07"}]})
+        cpus.turn_totals({"condition": "warm-session", "engine": "e", "queries": [*records, {"query": "Q07"}]})
 
 
 def test_normalize_sql_result_matches_golden_float_counts():
@@ -199,9 +199,9 @@ def test_physical_cores_takes_one_cpu_per_core_on_the_node(tmp_path: Path, monke
 def test_suite_is_complete_report_rejects_failed_or_unnormalized(tmp_path: Path):
     from benchmarks.tpch import suite
 
-    valid = tmp_path / "quixote-8t.json"
+    valid = tmp_path / "quixote-8t-warm-session.json"
     valid.write_text(json.dumps({
-        "engine": "quixote",
+        "condition": "warm-session", "engine": "quixote",
         "frontend": "plans",
         "file_format": "parquet",
         "open_scans": False,
@@ -212,25 +212,25 @@ def test_suite_is_complete_report_rejects_failed_or_unnormalized(tmp_path: Path)
         "total_median_ms": 46191.4,
         "summary": {"passed": 22, "failed": 0, "total": 22, "simd_ok": True},
     }))
-    assert suite.is_complete_report(valid, "quixote", 8)
-    assert not suite.is_complete_report(valid, "quixote", 16)
+    assert suite.is_complete_report(valid, "quixote", 8, "warm-session")
+    assert not suite.is_complete_report(valid, "quixote", 16, "warm-session")
 
     failed_simd = tmp_path / "quixote-simd-fail.json"
     failed_simd.write_text(json.dumps({
-        "engine": "quixote",
+        "condition": "warm-session", "engine": "quixote",
         "version": "0.1.0a1",
         "threads": 8,
         "total_median_ms": 46191.4,
         "summary": {"passed": 22, "failed": 0, "total": 22, "simd_ok": False},
     }))
-    assert not suite.is_complete_report(failed_simd, "quixote", 8)
+    assert not suite.is_complete_report(failed_simd, "quixote", 8, "warm-session")
 
     raw_eval = tmp_path / "quixote-raw.json"
     raw_eval.write_text(json.dumps({
         "threads": 8,
         "summary": {"passed": 21, "failed": 1, "total": 22, "simd_ok": True},
     }))
-    assert not suite.is_complete_report(raw_eval, "quixote", 8)
+    assert not suite.is_complete_report(raw_eval, "quixote", 8, "warm-session")
 
 
 def test_a_report_must_come_from_the_configuration_it_is_named_after(tmp_path: Path):
@@ -242,26 +242,26 @@ def test_a_report_must_come_from_the_configuration_it_is_named_after(tmp_path: P
     accepted = {}
     for engine in ("quixote-sql-open", "quixote-sql-open-keys"):
         for keys in (False, True):
-            path.write_text(json.dumps({**report, "engine": engine, "primary_keys": keys}))
-            accepted[engine, keys] = is_complete_report(path, engine, 8)
+            path.write_text(json.dumps({**report, "condition": "warm-session", "engine": engine, "primary_keys": keys}))
+            accepted[engine, keys] = is_complete_report(path, engine, 8, "warm-session")
     assert accepted == {("quixote-sql-open", False): True, ("quixote-sql-open", True): False,
                         ("quixote-sql-open-keys", False): False, ("quixote-sql-open-keys", True): True}
     for change in ({"open_scans": False}, {"frontend": "plans"}, {"one_runtime": False}, {"one_runtime": None}):
-        path.write_text(json.dumps({**report, "engine": "quixote-sql-open", **change}))
-        assert not is_complete_report(path, "quixote-sql-open", 8)
+        path.write_text(json.dumps({**report, "condition": "warm-session", "engine": "quixote-sql-open", **change}))
+        assert not is_complete_report(path, "quixote-sql-open", 8, "warm-session")
     # Before the reports named these settings, the SQL runner declared primary keys.
-    path.write_text(json.dumps({k: v for k, v in {**report, "engine": "quixote-sql"}.items() if k not in ("open_scans", "primary_keys")}))
-    assert not is_complete_report(path, "quixote-sql", 8)
+    path.write_text(json.dumps({k: v for k, v in {**report, "condition": "warm-session", "engine": "quixote-sql"}.items() if k not in ("open_scans", "primary_keys")}))
+    assert not is_complete_report(path, "quixote-sql", 8, "warm-session")
 
 
 def test_a_report_with_older_settings_of_an_engine_is_measured_again(tmp_path: Path):
     from benchmarks.tpch.suite import is_complete_report
 
     directory = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb-metadata-cache", 8, 30.0)])
-    path = directory / "duckdb-metadata-cache-8t.json"
-    assert is_complete_report(path, "duckdb-metadata-cache", 8)
+    path = directory / "duckdb-metadata-cache-8t-warm-session.json"
+    assert is_complete_report(path, "duckdb-metadata-cache", 8, "warm-session")
     _rewrite(path, lambda r: r["settings"].update(options={"parquet_metadata_cache": "false"}))
-    assert not is_complete_report(path, "duckdb-metadata-cache", 8)
+    assert not is_complete_report(path, "duckdb-metadata-cache", 8, "warm-session")
 
 
 def test_cpu_time_of_an_engines_own_client_is_not_noise():
@@ -280,11 +280,11 @@ def test_suite_validate_resume_manifest_rejects_mixed_provenance():
         "host": {"cpu_model": "Test CPU"},
         "pin": "physical",
         "numa_node": 0,
-        "timed_runs": 3,
+        "condition": "warm-session", "timed_runs": 3,
         "io_threads": 8,
         "memory_limit": "16 GiB",
         "query_memory_limit": "8 GiB",
-        "runs": [{"engine": "quixote", "threads": 64}],
+        "runs": [{"condition": "warm-session", "engine": "quixote", "threads": 64}],
     }
     suite.validate_resume_manifest(base, {k: v for k, v in base.items() if k != "runs"})
 
@@ -308,6 +308,7 @@ def test_render_scaling_svg_handles_single_thread_count():
 
     data = {
         "suite": {
+            "condition": "warm-session",
             "source": {"commit": "0123456789abcdef", "dirty": False},
             "host": {"cpu_model": "Test CPU"},
             "pin": "none",
@@ -328,13 +329,13 @@ def test_default_thread_counts_halve_down_from_the_core_count():
 def test_summary_lists_each_engine_total_by_thread_count(tmp_path: Path):
     from benchmarks.tpch import run
 
-    suite_info = {"data_scale": "1", "timed_runs": 1, "pin": "none",
+    suite_info = {"data_scale": "1", "condition": "warm-session", "timed_runs": 1, "pin": "none",
                   "source": {"commit": "0123456789abcdef", "dirty": False},
                   "host": {"cpu_model": "Test CPU"}}
     (tmp_path / "suite.json").write_text(json.dumps(suite_info))
     for engine, threads, ms in [("quixote", 2, 500.0), ("quixote", 1, 900.0), ("duckdb", 2, 800.0)]:
-        report = {"engine": engine, "threads": threads, "total_median_ms": ms}
-        (tmp_path / f"{engine}-{threads}t.json").write_text(json.dumps(report))
+        report = {"condition": "warm-session", "engine": engine, "threads": threads, "total_median_ms": ms}
+        (tmp_path / f"{engine}-{threads}t-warm-session.json").write_text(json.dumps(report))
     lines = run.summarize(tmp_path).splitlines()
     assert "| Threads | Quixote | DuckDB |" in lines
     assert "| 2 | 0.50 | 0.80 |" in lines
@@ -368,13 +369,13 @@ def test_run_resolves_relative_paths_from_caller_cwd(tmp_path: Path, monkeypatch
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "suite.json").write_text(json.dumps({
                 "data_scale": "1",
-                "timed_runs": 1,
+                "condition": "warm-session", "timed_runs": 1,
                 "pin": "none",
                 "source": {"commit": "0123456789abcdef", "dirty": False},
                 "host": {"cpu_model": "Test CPU"},
             }))
-            (out_dir / "quixote-1t.json").write_text(json.dumps({
-                "engine": "quixote",
+            (out_dir / "quixote-1t-warm-session.json").write_text(json.dumps({
+                "condition": "warm-session", "engine": "quixote",
                 "threads": 1,
                 "total_median_ms": 100.0,
             }))
@@ -408,13 +409,13 @@ def test_run_passes_explicit_build_dir_to_pip_and_suite(tmp_path: Path, monkeypa
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / "suite.json").write_text(json.dumps({
                 "data_scale": "1",
-                "timed_runs": 1,
+                "condition": "warm-session", "timed_runs": 1,
                 "pin": "none",
                 "source": {"commit": "0123456789abcdef", "dirty": False},
                 "host": {"cpu_model": "Test CPU"},
             }))
-            (out_dir / "quixote-1t.json").write_text(json.dumps({
-                "engine": "quixote",
+            (out_dir / "quixote-1t-warm-session.json").write_text(json.dumps({
+                "condition": "warm-session", "engine": "quixote",
                 "threads": 1,
                 "total_median_ms": 100.0,
             }))
@@ -440,19 +441,19 @@ def _scaling_dir(root: Path, name: str, commit: str, cpu: str, reports: list[tup
     directory = root / name
     directory.mkdir()
     suite_info = {"source": {"commit": commit, "dirty": False}, "host": {"cpu_model": cpu},
-                  "pin": "physical", "dataset_sha256": "d" * 64, "timed_runs": 3, "runs": []}
+                  "pin": "physical", "dataset_sha256": "d" * 64, "condition": "warm-session", "timed_runs": 3, "runs": []}
     for engine, threads, seconds in reports:
         each = seconds * 1000 / 22
         options = CONFIGURATIONS[engine].options if engine in CONFIGURATIONS else {}
-        report = {"engine": engine, "threads": threads, "version": "1", "runs": 3, "settings": {"options": options},
+        report = {"condition": "warm-session", "engine": engine, "threads": threads, "version": "1", "runs": 3, "settings": {"options": options},
                   "frontend": "plans" if engine == "quixote" else "sql", "file_format": "parquet",
                   "open_scans": "-open" in engine, "primary_keys": engine.endswith("-keys"), "one_runtime": True,
                   "total_median_ms": seconds * 1000, "summary": {"passed": 22, "failed": 0, "total": 22},
                   "queries": [{"query": f"Q{n:02d}", "status": "pass", "median_ms": each, "samples_ms": [each] * 3}
                               for n in range(1, 23)]}
-        path = directory / f"{engine}-{threads}t.json"
+        path = directory / f"{engine}-{threads}t-warm-session.json"
         path.write_text(json.dumps(report))
-        suite_info["runs"].append({"engine": engine, "threads": threads, "result": path.name,
+        suite_info["runs"].append({"condition": "warm-session", "engine": engine, "threads": threads, "result": path.name,
                                    "cpus": list(range(threads)), "wall_s": seconds * 4,
                                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                                    "started_utc": "2026-12-04T10:00:00Z", "other_cpu_s": 0.0})
@@ -525,7 +526,7 @@ def test_a_chart_names_the_settings_that_a_result_was_measured_with(tmp_path: Pa
     import render_benchmark_charts as charts
 
     sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "cpu", [("duckdb-metadata-cache", 64, 24.0), ("duckdb-metadata-cache", 8, 90.0)])
-    measured = [f"duckdb-metadata-cache-{n}t.json" for n in (64, 8)]
+    measured = [f"duckdb-metadata-cache-{n}t-warm-session.json" for n in (64, 8)]
     # An older sweep, before engines.py changed: its caption says what it used.
     for name in measured:
         _edit_report(sweep, name, lambda r: r.update(settings={"options": {"older_option": "7"}}))
@@ -555,7 +556,7 @@ def test_a_chart_needs_every_engine_that_failed_to_be_left_out(tmp_path: Path):
 
     cpu = "AMD EPYC 7763 64-Core Processor"
     sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, cpu, [("quixote", 64, 10.0), ("quixote", 32, 18.0), ("duckdb", 32, 30.0)])
-    failed = {"engine": "duckdb", "threads": 64, "status": "failed", "error": "stopped by signal 9"}
+    failed = {"condition": "warm-session", "engine": "duckdb", "threads": 64, "status": "failed", "error": "stopped by signal 9"}
     _rewrite(sweep / "suite.json", lambda s: s["runs"].append(failed))
     with pytest.raises(ValueError, match="duckdb failed at 64 threads .stopped by signal 9."):
         charts.load_scaling(sweep)
@@ -575,13 +576,13 @@ def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
 
     # A report holding only a total, as a hand-written placeholder would.
     bare = fresh("bare")
-    (bare / "duckdb-8t.json").write_text(json.dumps(
-        {"engine": "duckdb", "threads": 8, "version": "x", "total_median_ms": 1.0, "summary": {"passed": 22}}))
+    (bare / "duckdb-8t-warm-session.json").write_text(json.dumps(
+        {"condition": "warm-session", "engine": "duckdb", "threads": 8, "version": "x", "total_median_ms": 1.0, "summary": {"passed": 22}}))
     with pytest.raises(ValueError, match="does not record this run"):
         charts.load_scaling(bare)
 
     edited = fresh("edited")
-    _rewrite(edited / "quixote-8t.json", lambda r: r.update(total_median_ms=1000.0))
+    _rewrite(edited / "quixote-8t-warm-session.json", lambda r: r.update(total_median_ms=1000.0))
     with pytest.raises(ValueError, match="differ from what the suite recorded"):
         charts.load_scaling(edited)
 
@@ -593,12 +594,12 @@ def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
     assert charts.load_scaling(unhashed, publication=False)["totals"] == {"quixote": {8: 50.0}}
 
     inconsistent = fresh("inconsistent")
-    _edit_report(inconsistent, "quixote-8t.json", lambda r: r.update(total_median_ms=1000.0))
+    _edit_report(inconsistent, "quixote-8t-warm-session.json", lambda r: r.update(total_median_ms=1000.0))
     with pytest.raises(ValueError, match="sum of its query medians"):
         charts.load_scaling(inconsistent)
 
     failed = fresh("failed")
-    _edit_report(failed, "quixote-8t.json", lambda r: r["queries"][3].update(status="fail"))
+    _edit_report(failed, "quixote-8t-warm-session.json", lambda r: r["queries"][3].update(status="fail"))
     with pytest.raises(ValueError, match="not all 22 queries passed"):
         charts.load_scaling(failed)
 
@@ -609,8 +610,8 @@ def test_load_scaling_draws_only_what_the_suite_recorded(tmp_path: Path):
 
     # A recorded run whose report is gone would leave a gap for the line to cross.
     gap = _scaling_dir(tmp_path, "gap", "a" * 40, "CPU", [("quixote", 8, 50.0), ("quixote", 4, 90.0), ("quixote", 2, 170.0)])
-    (gap / "quixote-4t.json").unlink()
-    with pytest.raises(ValueError, match="records quixote-4t.json, which is missing"):
+    (gap / "quixote-4t-warm-session.json").unlink()
+    with pytest.raises(ValueError, match="records quixote-4t-warm-session.json, which is missing"):
         charts.load_scaling(gap)
 
     empty = tmp_path / "empty"
@@ -739,7 +740,7 @@ def small_suite(request, tmp_path: Path, monkeypatch):
     def command(engine: str, _args, threads: int, path: Path) -> tuple[list[str], dict]:
         ran.append((engine, threads))
         passed = 22 if suite is tpch else 1
-        report = {"engine": engine, "version": "1", "threads": threads, "runs": 1, "total_median_ms": 1.0, "dataset": "small", "rows": 1,
+        report = {"condition": "warm-session", "engine": engine, "version": "1", "threads": threads, "runs": 1, "total_median_ms": 1.0, "dataset": "small", "rows": 1,
                   "queries": [{"query": "Q00", "status": "pass", "median_ms": 1.0}],
                   "summary": {"passed": passed, "failed": 0, "total": passed},
                   "settings": {"options": CONFIGURATIONS[engine].options}}
@@ -750,7 +751,7 @@ def small_suite(request, tmp_path: Path, monkeypatch):
     def run(engines: str, threads: str) -> dict:
         ran.clear()
         queries = ["--queries", "0"] if suite is clickbench else []
-        monkeypatch.setattr(sys, "argv", ["suite.py", "--data-dir", str(data), "--out-dir", str(out), "--engines", engines,
+        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", "warm-session", "--data-dir", str(data), "--out-dir", str(out), "--engines", engines,
                                           "--threads", threads, "--runs", "1", "--pin", "none", *queries])
         suite.main()
         return json.loads((out / "suite.json").read_text())
@@ -764,7 +765,7 @@ def test_an_engine_that_fails_is_recorded_and_the_next_one_runs(small_suite):
     # Both were checked. Then chDB's result is damaged, and measuring it again fails.
     manifest.update({kind: {r["engine"]: {"ok": True, "script_sha256": r["sha256"]} for r in manifest["runs"]} for kind in CHECKS})
     (small_suite.out / "suite.json").write_text(json.dumps(manifest))
-    (small_suite.out / "chdb-1t.json").write_text("{}")
+    (small_suite.out / "chdb-1t-warm-session.json").write_text("{}")
     small_suite.broken.add("chdb")
     for _ in range(2):
         with pytest.raises(SystemExit, match="chdb at 1 threads failed"):
@@ -774,7 +775,7 @@ def test_an_engine_that_fails_is_recorded_and_the_next_one_runs(small_suite):
         assert len(manifest["runs"]) == 3 and set(runs) == {"chdb", "duckdb", "datafusion"}
         assert runs["chdb"]["status"] == "failed" and "result" not in runs["chdb"]
         assert runs["chdb"]["error"] == "exit code 1: ValueError: cannot read x.parquet Query Q02 failed."
-        assert sorted(p.name for p in small_suite.out.glob("*t.json")) == ["datafusion-1t.json", "duckdb-1t.json"]
+        assert sorted(p.name for p in small_suite.out.glob("*t-warm-session.json")) == ["datafusion-1t-warm-session.json", "duckdb-1t-warm-session.json"]
         assert {kind: set(manifest[kind]) for kind in CHECKS} == dict.fromkeys(CHECKS, {"duckdb"})
     assert small_suite.ran == [("chdb", 1)]  # Nothing else was missing the second time.
 
@@ -792,7 +793,7 @@ def test_a_resumed_sweep_keeps_no_result_of_another_setup(small_suite, monkeypat
     # The result at 1 thread is not measured again here, but it must not stand beside the new one.
     assert small_suite.ran == [("duckdb-metadata-cache", 2)]
     assert sorted((r["engine"], r["threads"]) for r in manifest["runs"]) == [("duckdb", 1), ("duckdb", 2), ("duckdb-metadata-cache", 2)]
-    assert not (small_suite.out / "duckdb-metadata-cache-1t.json").exists()
+    assert not (small_suite.out / "duckdb-metadata-cache-1t-warm-session.json").exists()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals and process groups")
@@ -859,12 +860,12 @@ def test_resume_reruns_reports_the_manifest_does_not_record_once(tmp_path: Path)
     from benchmarks.tpch import suite
 
     directory = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb", 8, 30.0)])
-    report = directory / "duckdb-8t.json"
+    report = directory / "duckdb-8t-warm-session.json"
     manifest = json.loads((directory / "suite.json").read_text())
     assert suite.is_recorded_report(report, "duckdb", 8, manifest)
     # Written just before an interruption: complete, but suite.json never recorded it.
-    assert not suite.is_recorded_report(report, "duckdb", 8, {"runs": []})
-    assert not suite.is_recorded_report(report, "duckdb", 8, {"runs": manifest["runs"] * 2})
+    assert not suite.is_recorded_report(report, "duckdb", 8, {"condition": "warm-session", "runs": []})
+    assert not suite.is_recorded_report(report, "duckdb", 8, {"condition": "warm-session", "runs": manifest["runs"] * 2})
     _rewrite(report, lambda r: r.update(version="2"))
     assert not suite.is_recorded_report(report, "duckdb", 8, manifest)
 
@@ -932,7 +933,7 @@ def test_one_line_cannot_mix_engine_versions(tmp_path: Path):
 
     sweep = _scaling_dir(tmp_path, "sweep", "a" * 40, "CPU", [("duckdb", 8, 50.0), ("duckdb", 4, 90.0)])
     assert charts.load_scaling(sweep)["totals"] == {"duckdb": {8: 50.0, 4: 90.0}}
-    _edit_report(sweep, "duckdb-8t.json", lambda r: r.update(version="2"))
+    _edit_report(sweep, "duckdb-8t-warm-session.json", lambda r: r.update(version="2"))
     with pytest.raises(ValueError, match="duckdb 2 differs from 1"):
         charts.load_scaling(sweep)
 
@@ -942,7 +943,7 @@ def test_a_background_limit_is_refused_where_it_cannot_be_measured(tmp_path: Pat
 
     # As on macOS, which has no /proc/stat.
     monkeypatch.setattr(suite, "busy_cpu_seconds", lambda cpus: None)
-    monkeypatch.setattr(sys, "argv", ["suite.py", "--data-dir", str(tmp_path / "data"),
+    monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", "warm-session", "--data-dir", str(tmp_path / "data"),
                                       "--out-dir", str(tmp_path / "out"), "--max-background-cpus", "0.5"])
     with pytest.raises(SystemExit):
         suite.main()
@@ -1032,8 +1033,8 @@ def test_load_scaling_rejects_incompatible_or_noisy_baseline(tmp_path: Path, mon
 
     # A missing non-excluded report in a baseline is still rejected.
     missing_comp = _scaling_dir(tmp_path, "missing_comp", "a" * 40, "Threadripper 5995WX", [("duckdb", 8, 30.0)])
-    (missing_comp / "duckdb-8t.json").unlink()
-    with pytest.raises(ValueError, match="records duckdb-8t.json, which is missing"):
+    (missing_comp / "duckdb-8t-warm-session.json").unlink()
+    with pytest.raises(ValueError, match="records duckdb-8t-warm-session.json, which is missing"):
         charts.load_scaling(primary, baseline_dir=missing_comp)
 
     monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--baseline-dir", str(wrong_cpu)])
@@ -1052,6 +1053,7 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
     import render_benchmark_charts as charts
 
     args = argparse.Namespace(
+        condition="warm-session",
         data_dir=tmp_path / "data",
         runs=3,
         io_threads=8,
@@ -1059,18 +1061,18 @@ def test_quixote_sql_suite_command_normalization_and_scaling_overlay(tmp_path: P
         query_memory_limit="8 GiB",
         build_dir=tmp_path / "build",
     )
-    out = tmp_path / "quixote-sql-8t.json"
+    out = tmp_path / "quixote-sql-8t-warm-session.json"
     cmd, env = suite.engine_command("quixote-sql", args, 8, out)
     assert "--frontend" in cmd and cmd[cmd.index("--frontend") + 1] == "sql"
     assert env == {}
 
     # is_complete_report enforces simd_ok on quixote-sql just like quixote.
     good = _scaling_dir(tmp_path, "sql_check", "b" * 40, "AMD EPYC 7763 64-Core Processor", [("quixote-sql", 8, 42.0)])
-    sql_report = good / "quixote-sql-8t.json"
+    sql_report = good / "quixote-sql-8t-warm-session.json"
     _rewrite(sql_report, lambda r: r["summary"].update(simd_ok=True))
-    assert suite.is_complete_report(sql_report, "quixote-sql", 8)
+    assert suite.is_complete_report(sql_report, "quixote-sql", 8, "warm-session")
     _rewrite(sql_report, lambda r: r["summary"].update(simd_ok=False))
-    assert not suite.is_complete_report(sql_report, "quixote-sql", 8)
+    assert not suite.is_complete_report(sql_report, "quixote-sql", 8, "warm-session")
 
     # Overlay both quixote (plans) and quixote-sql onto a verified static competitor baseline.
     baseline = _scaling_dir(
@@ -1116,6 +1118,7 @@ def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: P
     import render_benchmark_charts as charts
 
     args = argparse.Namespace(
+        condition="warm-session",
         data_dir=tmp_path / "data",
         runs=3,
         io_threads=8,
@@ -1123,7 +1126,7 @@ def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: P
         query_memory_limit="8 GiB",
         build_dir=tmp_path / "build",
     )
-    out = tmp_path / "polars-8t.json"
+    out = tmp_path / "polars-8t-warm-session.json"
     cmd, env = suite.engine_command("polars", args, 8, out)
     assert "benchmarks/tpch/bench_polars.py" in cmd
     assert env == {"POLARS_MAX_THREADS": "8"}
@@ -1136,7 +1139,7 @@ def test_polars_suite_command_multi_baseline_overlay_and_scaling_svg(tmp_path: P
         tmp_path, "polars_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
         [("polars", 8, 25.0)],
     )
-    _edit_report(polars_sweep, "polars-8t.json", lambda r: r.update(version="2.2.0"))
+    _edit_report(polars_sweep, "polars-8t-warm-session.json", lambda r: r.update(version="2.2.0"))
     primary = _scaling_dir(
         tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
         [("quixote", 8, 12.5)],
@@ -1270,7 +1273,7 @@ def test_render_headline_and_per_query_comparison_svgs(tmp_path: Path, monkeypat
         tmp_path, "polars", "b" * 40, "AMD EPYC 7763 64-Core Processor",
         [("polars", 64, 16.0)],
     )
-    _edit_report(polars_sweep, "polars-64t.json", lambda r: r.update(version="2.2.0"))
+    _edit_report(polars_sweep, "polars-64t-warm-session.json", lambda r: r.update(version="2.2.0"))
     primary = _scaling_dir(
         tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
         [("quixote", 64, 12.0), ("quixote-sql", 64, 18.0)],
@@ -1286,10 +1289,10 @@ def test_render_headline_and_per_query_comparison_svgs(tmp_path: Path, monkeypat
                 q["peak_working_bytes"] = 512 * 1024**2
         report["total_median_ms"] = sum(q["median_ms"] for q in report["queries"])
 
-    _edit_report(primary, "quixote-sql-64t.json", _bump_q10)
+    _edit_report(primary, "quixote-sql-64t-warm-session.json", _bump_q10)
     _edit_report(
         primary,
-        "quixote-64t.json",
+        "quixote-64t-warm-session.json",
         lambda r: [q.update(peak_working_bytes=2 * 1024**3) for q in r["queries"]],
     )
 
@@ -1337,6 +1340,7 @@ def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeyp
     import render_benchmark_charts as charts
 
     args = argparse.Namespace(
+        condition="warm-session",
         data_dir=tmp_path / "data",
         runs=3,
         io_threads=8,
@@ -1344,7 +1348,7 @@ def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeyp
         query_memory_limit="8 GiB",
         build_dir=tmp_path / "build",
     )
-    out = tmp_path / "chdb-8t.json"
+    out = tmp_path / "chdb-8t-warm-session.json"
     cmd, env = suite.engine_command("chdb", args, 8, out)
     assert "benchmarks/tpch/bench_chdb.py" in cmd
     assert env == {}
@@ -1357,12 +1361,12 @@ def test_chdb_suite_command_and_exclude_engine_rendering(tmp_path: Path, monkeyp
         tmp_path, "chdb_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
         [("chdb", 64, 54.0)],
     )
-    _edit_report(chdb_sweep, "chdb-64t.json", lambda r: r.update(version="4.5.1"))
+    _edit_report(chdb_sweep, "chdb-64t-warm-session.json", lambda r: r.update(version="4.5.1"))
     polars_sweep = _scaling_dir(
         tmp_path, "polars_sweep", "c" * 40, "AMD EPYC 7763 64-Core Processor",
         [("polars", 64, 16.0)],
     )
-    _edit_report(polars_sweep, "polars-64t.json", lambda r: r.update(version="2.2.0"))
+    _edit_report(polars_sweep, "polars-64t-warm-session.json", lambda r: r.update(version="2.2.0"))
     primary = _scaling_dir(
         tmp_path, "primary", "d" * 40, "AMD EPYC 7763 64-Core Processor",
         [("quixote", 64, 12.0), ("quixote-sql", 64, 16.2)],
@@ -1417,7 +1421,7 @@ def test_headline_and_per_query_captions_reflect_recorded_pinning_and_memory_bud
         [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0), ("duckdb", 8, 30.0)],
     )
     _rewrite(unpinned / "suite.json", lambda m: m.update(pin="none"))
-    for name in ("quixote-8t.json", "quixote-sql-8t.json"):
+    for name in ("quixote-8t-warm-session.json", "quixote-sql-8t-warm-session.json"):
         _edit_report(unpinned, name, lambda r: r.update(query_memory_limit="32 GiB"))
 
     data = charts.load_scaling(unpinned)
@@ -1449,8 +1453,8 @@ def test_headline_and_per_query_captions_reflect_recorded_pinning_and_memory_bud
     assert "budget" not in nb_queries and "8 pinned physical cores" in nb_queries
 
     # Distinct budgets across plans and SQL are reported separately.
-    _edit_report(no_budget, "quixote-8t.json", lambda r: r.update(query_memory_limit="8 GiB"))
-    _edit_report(no_budget, "quixote-sql-8t.json", lambda r: r.update(query_memory_limit="16 GiB"))
+    _edit_report(no_budget, "quixote-8t-warm-session.json", lambda r: r.update(query_memory_limit="8 GiB"))
+    _edit_report(no_budget, "quixote-sql-8t-warm-session.json", lambda r: r.update(query_memory_limit="16 GiB"))
     split_data = charts.load_scaling(no_budget)
     assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_headline_bar_svg(split_data, "light", threads=8)
     assert "(plans 8 GiB, SQL 16 GiB/query budget)" in charts.render_per_query_comparison_svg(split_data, "light", threads=8)

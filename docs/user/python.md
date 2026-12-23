@@ -131,6 +131,31 @@ Read `runtime.stats()` after collection to see how much memory the query used.
 maximum working, reserved and caller-held bytes over the runtime's lifetime.
 Use a fresh runtime to measure one query.
 
+## Memory between queries
+
+On Linux a runtime keeps some memory that its queries have freed, so that the
+next query need not ask the system for it. Queries that follow each other
+closely then run faster, above all with many threads. By default the runtime
+keeps up to a quarter of its `memory_limit` and at most 8 GiB. With a
+`memory_limit` below 8 GiB it keeps none.
+
+The memory goes back to the system when a query or its result needs the room,
+after about two seconds without use, and when the runtime closes. The runtime
+only keeps what still fits within `memory_limit` beside the memory that queries
+use and results hold, and no query fails or spills to disk because of it.
+`runtime.stats()["kept_bytes"]` shows how much is kept now. Pass
+`kept_memory_limit` to change the limit, or zero to keep nothing:
+
+```python
+runtime = qe.Runtime(kept_memory_limit=0)
+```
+
+The runtime reserves addresses for this memory, far more than it can ever use:
+16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.
+No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
+column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
+instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.

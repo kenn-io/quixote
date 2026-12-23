@@ -265,6 +265,25 @@ def shared_machine(lock: Path | None, limit: float | None, settle_timeout: float
         yield {**env, "BENCHMARK_LOCK_FD": str(file.fileno())}, (file.fileno(),)
 
 
+def busiest_stretch(report: dict, seconds: float = 20.0) -> float | None:
+    """The most CPUs that other processes used on average over queries in a row that took `seconds` or more together.
+
+    A mean over the whole run hides a program that starts near its end. None if the report does not say.
+    """
+    turns = report.get("turns") or [q.get("turn") or {} for q in report["queries"]]
+    if not turns or any("other_cpu_s" not in t for t in turns):
+        return None
+    seconds, most = min(seconds, sum(t["wall_s"] for t in turns)), 0.0
+    # The busiest stretch can be longer than `seconds`: two busy queries with a quiet one between them.
+    for first in range(len(turns)):
+        wall = other = 0.0
+        for turn in turns[first:]:
+            wall, other = wall + turn["wall_s"], other + turn["other_cpu_s"]
+            if wall >= seconds - 1e-9:
+                most = max(most, other / max(wall, 1e-3))
+    return round(most, 3)
+
+
 def turn_totals(report: dict) -> dict[str, float]:
     """Wall time and CPU use summed over a shared run's queries. Other processes' use is only known on Linux."""
     turns = [q["turn"] for q in report["queries"] if q.get("turn")]

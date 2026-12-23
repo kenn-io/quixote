@@ -981,6 +981,148 @@ void UnionSourceLifetime() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// A stream that has nothing to give until it is released or cancelled. Then it gives its batch, or fails.
+class WaitingSource final : public BatchSource {
+ public:
+  explicit WaitingSource(Batch batch, std::optional<ErrorCode> error = {}) : batch_(std::move(batch)), error_(error) {}
+  const Schema& schema() const override { return batch_.schema(); }
+  std::optional<Batch> Next() override {
+    if (given_) return {};
+    entered.count_down();
+    free_.wait();
+    if (cancels) throw EngineError(error_.value_or(ErrorCode::Cancelled), "the stream was stopped");
+    given_ = true;
+    return batch_;
+  }
+  void RequestCancel() noexcept override { ++cancels; Release(); }
+  void Release() noexcept { if (!released_.exchange(true)) free_.count_down(); }
+  std::latch entered{1};
+  std::atomic<int> cancels{0};
+ private:
+  Batch batch_;
+  std::optional<ErrorCode> error_;
+  bool given_ = false;
+  std::atomic<bool> released_{false};
+  std::latch free_{1};
+};
+
+struct SharedStream {
+  explicit SharedStream(std::size_t workers) : runtime(MakeTestRuntime({workers, 2, 8 << 20})), session(runtime, 2 << 20) {
+    rows.emplace(session.FromTable(Table::FromBatches(schema, {batch})));
+  }
+  static Query Semi(const Query& left, const Query& right) {
+    return left.Join(right, {"x"}, {"x"}, JoinType::LeftSemi);
+  }
+  // Two rows that need nothing of `part`, then two that need it twice, on the right side of joins. So `part`
+  // runs once, in front of the query. The join above keeps the union from counting the rows itself.
+  Query FirstRowsThen(const Query& part) const { return Semi(rows->UnionAll(Semi(Semi(*rows, part), part)), *rows); }
+  void CheckIdle() const {
+    const auto stats = runtime->stats();
+    CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0 && stats.held_bytes == 0);
+  }
+  Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  Batch batch = FixtureBatch(schema, {{2, 3}});
+  std::shared_ptr<Runtime> runtime;
+  Session session;
+  std::optional<Query> rows;
+};
+std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
+  while (auto next = stream.Next()) {
+    const auto more = Values(Table::FromBatches(next->schema(), {*next}));
+    values.insert(values.end(), more.begin(), more.end());
+  }
+  return values;
+}
+
+void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
+  SharedStream s(workers);
+  int entered = 0;
+  for (int run = 0; run < 40; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch);
+    // The stream itself, or a second part that is shared as well and reads it: which row it keeps is open.
+    const auto stream = s.session.FromSource(source);
+    const auto part = run % 8 < 4 ? stream : stream.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
+    const auto limited = s.FirstRowsThen(part).Limit(2);
+    // The limit ends the query, or only a part of it.
+    const auto query = run % 4 < 2 ? limited : limited.Select({CountRows().Alias("x")});
+    std::vector<Cell> values;
+    if (run % 2) {
+      values = Values(query.Collect());
+    } else {
+      auto result = query.Stream();
+      values = Drain(result);
+    }
+    CHECK(values == (run % 4 < 2 ? std::vector<Cell>{2, 3} : std::vector<Cell>{2}));
+    if (source->entered.try_wait()) {
+      ++entered;
+      CHECK(source->cancels > 0);
+    }
+  }
+  CHECK(workers == 1 || entered > 0);
+  s.CheckIdle();
+}
+
+// A limit has stopped some readers of the stream, and another one still needs all of its rows. The stream
+// gives them only after the limit is met, and nothing may cancel it before.
+void LimitLeavesWhatOthersRead(std::size_t workers) {
+  SharedStream s(workers);
+  const auto window = [](const Query& q) {
+    return q.Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
+  };
+  const auto group = [](const Query& q) {
+    return q.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
+  };
+  for (int run = 0; run < 36; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch);
+    const auto stream = s.session.FromSource(source);
+    // What the limited side reads: the stream, a window or a grouping over it, each shared as well.
+    const auto part = run % 3 == 0 ? stream : run % 3 == 1 ? window(stream) : group(stream);
+    const auto limited = s.FirstRowsThen(part).Limit(2);
+    // The other reader: one that starts after the limit, one beside it, and one under a limit of its own that
+    // needs the stream to be met.
+    const auto kind = run / 3 % 3;
+    const auto other = kind == 2 ? SharedStream::Semi(SharedStream::Semi(*s.rows, part), stream).Limit(2)
+                                 : SharedStream::Semi(*s.rows, stream);
+    const auto query = kind == 1 ? SharedStream::Semi(limited, other) : limited.UnionAll(other);
+    auto result = query.Stream();
+    std::vector<Cell> values;
+    if (kind == 1) {
+      source->entered.wait();
+    } else {
+      while (values.size() < 2) {
+        const auto more = Values(Table::FromBatches(s.schema, {*result.Next()}));
+        values.insert(values.end(), more.begin(), more.end());
+      }
+    }
+    CHECK(source->cancels == 0);
+    source->Release();
+    values = Drain(result, std::move(values));
+    std::ranges::sort(values);
+    CHECK(values == (kind == 1 ? std::vector<Cell>{2, 3} : std::vector<Cell>{2, 2, 3, 3}));
+    CHECK(source->cancels == 0);
+  }
+  s.CheckIdle();
+}
+
+// The limit, cancel() and an error of the stream can come at the same moment. The query ends each time, with
+// its rows or with one of these errors.
+void LimitCancelAndErrorAtOnce(std::size_t workers) {
+  SharedStream s(workers);
+  for (int run = 0; run < 60; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch, run % 3 == 0 ? std::optional(ErrorCode::IO) : std::nullopt);
+    auto result = s.FirstRowsThen(s.session.FromSource(source)).Limit(2).Stream();
+    std::thread other([&] { if (run % 2) s.session.Cancel(); });
+    try {
+      CHECK(Drain(result) == (std::vector<Cell>{2, 3}));
+    } catch (const EngineError& error) {
+      CHECK((run % 2 && error.code() == ErrorCode::Cancelled) || (run % 3 == 0 && error.code() == ErrorCode::IO));
+    }
+    other.join();
+    result.Close();
+  }
+  s.CheckIdle();
+}
+
 void UnionRejectsPreviouslyExecutedSource() {
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   auto source = std::make_shared<Source>(FixtureBatch(schema, {{2, 3}}));
@@ -3012,6 +3154,11 @@ int main() {
     SelectionGrowthBudget();
     ExpressionScratchBudget();
     UnionSourceLifetime();
+    for (const std::size_t workers : {1, 4}) {
+      LimitEndsTheReadsOfASharedPart(workers);
+      LimitLeavesWhatOthersRead(workers);
+      LimitCancelAndErrorAtOnce(workers);
+    }
     for (bool nested : {false, true})
       for (bool async_tail : {false, true})
         for (bool cancel : {false, true}) UnionDrainsBranchBeforeOpeningSuccessor(async_tail, cancel, nested);

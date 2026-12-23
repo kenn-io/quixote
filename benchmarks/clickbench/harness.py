@@ -4,15 +4,16 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
-import statistics
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from benchmarks import first_run as first_runs
 from benchmarks.clickbench.compare import compare_tables
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
+from benchmarks.conditions import FIRST_RUN, WARM_SESSION
 from benchmarks.tpch.cpus import Turns
-from benchmarks.tpch.harness import host_info, naming_failure, time_runs
+from benchmarks.tpch.harness import host_info, naming_failure, time_runs, warm_times
 
 Normalizer = Callable[[pa.Table, pa.Table], pa.Table]
 
@@ -125,7 +126,10 @@ def time_queries(
     execute: Callable[[int], pa.Table] | None = None,
     *,
     runs: int,
+    register: Callable[[], None] | None = None,
+    first_run: bool = False,
     measure: Callable[[int, int], tuple[pa.Table, list[float]]] | None = None,
+    measure_first: Callable[[int], tuple[pa.Table, dict]] | None = None,
     queries: list[int] | None = None,
     normalize: Normalizer | None = None,
     rel_tol: float = 1e-5,
@@ -134,7 +138,7 @@ def time_queries(
 ) -> list[dict]:
     """Verify then time each query; raise on mismatch when require_all is True.
 
-    `measure` is for clients that time themselves, as in the TPC-H harness.
+    `register`, `first_run` and the two `measure` are as in the TPC-H harness.
     """
     if runs < 1:
         raise ValueError("runs must be at least 1")
@@ -142,41 +146,42 @@ def time_queries(
     records: list[dict] = []
     turns = Turns.from_environment()
     selected = queries if queries is not None else sorted(CLICKBENCH_SPECS)
+    first_runs.check(first_run, selected, runs)
+    register = register or (lambda: None)
+    if not first_run:
+        register()
     for qid in selected:
         qname = f"Q{qid:02d}"
         failure = ""
         # A machine that is never quiet ends the run. Only a query's own failure may be recorded.
         with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
             try:
-                warm, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
+                if not first_run:
+                    answer, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
+                elif measure_first:
+                    answer, times = measure_first(qid)
+                else:
+                    answer, times = first_runs.measure(qname, register, lambda: execute(qid))
                 verify_query(
                     data_dir,
                     qid,
-                    warm,
+                    answer,
                     manifest=manifest,
                     normalize=normalize,
                     rel_tol=rel_tol,
                     abs_tol=abs_tol,
                 )
-                samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
+                if not first_run:
+                    samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
+                    times = warm_times(samples_ms)
             except Exception as exc:
                 if require_all:
                     raise
                 failure = f"{type(exc).__name__}: {exc}"
         if not failure:
-            med = round(statistics.median(samples_ms), 3)
-            records.append(
-                {
-                    "query": qname,
-                    "status": "pass",
-                    "rows": warm.num_rows,
-                    "median_ms": med,
-                    "min_ms": round(min(samples_ms), 3),
-                    "samples_ms": [round(s, 3) for s in samples_ms],
-                    **({"turn": turn} if turn else {}),
-                }
-            )
-            print(f"{qname}: median={med:9.1f} ms  rows={warm.num_rows}", flush=True)
+            records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times,
+                            **({"turn": turn} if turn else {})})
+            print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
         else:
             records.append(
                 {
@@ -199,6 +204,7 @@ def build_report(
     runs: int,
     records: list[dict],
     settings: dict | None = None,
+    first_run: bool = False,
 ) -> dict:
     manifest = load_manifest(data_dir)
     passed = sum(1 for r in records if r["status"] == "pass")
@@ -206,6 +212,7 @@ def build_report(
     total_ms = round(sum(r["median_ms"] for r in records if r["status"] == "pass"), 3)
     return {
         "benchmark": "clickbench",
+        "condition": FIRST_RUN if first_run else WARM_SESSION,
         "engine": engine,
         "version": version,
         "dataset": manifest.get("dataset", "unknown"),
