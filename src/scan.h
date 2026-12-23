@@ -35,6 +35,8 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  // The first can also be set while a context waits: it reads for its next row group then,
+  // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
 };
 struct ScanOutput {
@@ -139,6 +141,9 @@ class ScanPlan {
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
+  // Whether contexts that read in parallel can hand on the rows in order without waiting for
+  // each other for long, if each can hold back about this many rows until its turn.
+  virtual bool KeepsOrderWithin(uint64_t /*rows*/) const { return true; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.

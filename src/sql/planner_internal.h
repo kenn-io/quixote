@@ -677,7 +677,7 @@ Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereCon
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 
