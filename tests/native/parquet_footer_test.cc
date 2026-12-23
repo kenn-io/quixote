@@ -427,8 +427,9 @@ void EstimatesPrunedGroups(const std::string& dir) {
         stats.__set_min_value(std::string(reinterpret_cast<const char*>(&low), width));
         stats.__set_max_value(std::string(reinterpret_cast<const char*>(&high), width));
       }
-      if (g != 2 || c != 0) footer->row_groups[g].columns[c].meta_data.__set_statistics(stats);
+      footer->row_groups[g].columns[c].meta_data.__set_statistics(stats);
     }
+  footer->row_groups[2].columns[0].meta_data.__isset.statistics = false;
   file = WithFooter(file, *footer, {1, 2, 3, 4, 5, 7});
   const auto scan = MakeScan(std::make_shared<MemoryFile>(file), std::make_shared<quixote::detail::MemoryLedger>());
 

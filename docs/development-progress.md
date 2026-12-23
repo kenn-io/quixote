@@ -1231,9 +1231,10 @@ measured on Apple Silicon.
   #363 and #364 on `1c91c98`, on one socket of a quiet dual 64-core EPYC 7763
   host with one thread per core. All 22 queries take 12.5 s through SQL and
   10.5 s by hand at 64 threads. Planning is 1.0 s of the difference.
-  - **Planning.** SQL decodes all 16 `lineitem` columns of the footer on one
-    thread, about 90 ms a query. The hand-written plans name four or five columns
-    and take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
+  - **Planning.** SQL decoded all 16 `lineitem` columns of the footer on one
+    thread, about 90 ms a query ("A footer is decoded only for the columns in use"
+    below changes that). The hand-written plans name four or five columns and
+    take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
     and Q21, and estimating the same scans again is 22% to 30%.
   - **Locks.** Q05, Q07, Q08 and Q21 make 1.8 to 3.5 times as many voluntary
     context switches as by hand and keep 46 to 53 cores busy instead of 54 to 58.
@@ -1427,6 +1428,35 @@ measured on Apple Silicon.
     The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
     52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
     planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
+- **A footer is decoded only for the columns in use:** planning used to build
+  the position, size and bounds of every column of every row group. Now one pass
+  over the footer checks it and notes where the column chunks begin. An entry is
+  decoded when planning or a scan asks for it. The columns that a scan estimate
+  goes through stay decoded with the scan. Integers in the footer are loaded
+  eight bytes at a time.
+  Bounds of four or eight bytes are loaded directly, and a scan estimate decodes
+  each of them once for the whole table and for the row groups left.
+
+  Planning plus clean-up at 32 threads, one socket of a quiet dual 64-core EPYC
+  7763 host, `8d82b4bf` without and with this change, sums of the medians per
+  statement, two blocks each. All 65 plans are unchanged:
+
+  | Statements | Tables from | Before | After |
+  | --- | --- | ---: | ---: |
+  | 22 TPC-H, SF 100 | paths | 1,415 / 1,424 ms | 870 / 869 ms |
+  | 22 TPC-H, SF 100 | opened scans | 227 / 227 ms | 73 / 72 ms |
+  | 22 TPC-H, SF 10 | paths | 105 / 105 ms | 92 / 92 ms |
+  | 22 TPC-H, SF 10 | opened scans | 27 / 27 ms | 14 / 14 ms |
+  | 43 ClickBench, 100 files | paths | 591 / 587 ms | 383 / 381 ms |
+  | 43 ClickBench, 100 files | opened scans | 14 / 14 ms | 13 / 13 ms |
+
+  - `metadata_logical_bytes` now counts what a scan holds: the footer, the
+    positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
+    footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
+    join it holds 34 MB, because the estimate asks for the bounds of all 11
+    numeric columns and the scan keeps them.
+  - Those 11 columns are also most of what is left at SF 100 from paths. The
+    join estimate uses only the key and filter columns.
 - **Spilled joins probe in ranges that fill a batch (#151):** a spilled join
   stopped getting faster after 4 threads. Its contexts took 1,024 probe rows
   at a time and published in order, so at 8 threads they mostly waited for
