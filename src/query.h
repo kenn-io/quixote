@@ -52,6 +52,8 @@ struct QueryAccess {
   // Adds the column `name` with the results of a host function, in a plan step of its own.
   static Query Call(const Query& query, std::shared_ptr<const HostFunction> function,
                     std::vector<Expr> arguments, std::string name);
+  // The same rows, with a schema that lets every column hold nulls.
+  static Query Nullable(const Query& query);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.

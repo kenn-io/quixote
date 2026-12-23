@@ -163,6 +163,15 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
 }
+Query detail::QueryAccess::Nullable(const Query& query) {
+  if (std::ranges::all_of(query.schema().fields, &Field::nullable)) return query;
+  return Query(QueryData::Derive(query.data_, [](const auto& plan) {
+    auto out = BindInput(plan.schema);
+    for (auto& field : out.schema.fields) field.nullable = true;
+    out.upstream = std::make_shared<BoundPlan>(plan);
+    return out;
+  }));
+}
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;
   auto data = std::make_shared<QueryData>(*query.data_);

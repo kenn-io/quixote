@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T18:48:45Z" }
 ---
 
 # SQL
@@ -134,6 +134,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
+
+Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
+from a `NOT NULL` column.
 
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
 scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
