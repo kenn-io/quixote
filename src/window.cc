@@ -470,9 +470,13 @@ void AccumulateSlice(Op op, Type type, const Column& col, const Vector& view,
   }
 }
 
-// The type of a function's input. These two have none, and the window's input may have no columns.
+// Functions of the position of a row alone. The window's input may have no columns for them.
+bool CountsRows(Op op) {
+  return op == Op::RowNumber || op == Op::Rank || op == Op::DenseRank || op == Op::CountRows;
+}
+
 Type TypeOf(const Schema& input, const WindowFunction& function) {
-  return function.op == Op::CountRows || function.op == Op::RowNumber ? Type::Int64 : input.fields[function.column].type;
+  return CountsRows(function.op) ? Type::Int64 : input.fields[function.column].type;
 }
 
 class WindowState {
@@ -1052,7 +1056,7 @@ class WindowState {
     }
     size_t peer = RangeIndex(peers_, position_ + next_cell_);
     size_t partition = RangeIndex(partitions_, peer_base_ + peer);
-    if (fn.op == Op::RowNumber || fn.op == Op::Rank || fn.op == Op::DenseRank || fn.op == Op::CountRows) {
+    if (CountsRows(fn.op)) {
       columns_.push_back(EmitInt64Rank(fn.op, count, peer, partition));
     } else if (fn.op == Op::Lag || fn.op == Op::Lead) {
       columns_.push_back(EmitNavigation(fn, type, count, partition));
