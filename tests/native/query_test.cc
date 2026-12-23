@@ -1107,7 +1107,9 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
   SharedStream s(workers);
   int entered = 0;
-  for (int run = 0; run < 40; ++run) {
+  // Often the limit is met before a worker gets to the stream, so this goes on until one was there. A single
+  // worker may never be.
+  for (int run = 0; run < 40 || (workers > 1 && entered == 0); ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch);
     // The stream itself, or a second part that is shared as well and reads it: which row it keeps is open.
     const auto stream = s.session.FromSource(source);
@@ -1128,7 +1130,6 @@ void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
       CHECK(source->cancels > 0);
     }
   }
-  CHECK(workers == 1 || entered > 0);
   s.CheckIdle();
 }
 
