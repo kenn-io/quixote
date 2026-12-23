@@ -107,15 +107,27 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
   return Table::FromBatches(std::move(schema), {std::move(batch)});
 }
 
+std::string TooManyNames(size_t names, size_t columns) {
+  return "column alias list has " + std::to_string(names) + " names, but there " + (columns == 1 ? "is" : "are") + " only " +
+         std::to_string(columns) + (columns == 1 ? " column" : " columns");
+}
+
+namespace {
+// The columns of a view or a WITH query that has `names`, where `list` follows the alias of a reference to it.
+std::vector<std::string> NamesOfReference(std::vector<std::string> names, const std::vector<std::string>* list) {
+  if (!list) return names;
+  if (names.size() < list->size()) names.resize(list->size());
+  std::ranges::copy(*list, names.begin());
+  return names;
+}
+}  // namespace
+
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
                     const std::vector<std::string>* override_names) {
   const auto& sc = q.schema();
-  if (override_names && !override_names->empty() && override_names->size() != sc.fields.size()) {
-    throw EngineError(ErrorCode::Invalid,
-                      "column alias list has " + std::to_string(override_names->size()) +
-                          " names, expected " + std::to_string(sc.fields.size()));
-  }
+  const size_t named = override_names ? override_names->size() : 0;
+  if (named > sc.fields.size()) throw EngineError(ErrorCode::Invalid, TooManyNames(named, sc.fields.size()));
   std::vector<Expr> proj;
   proj.reserve(sc.fields.size());
   out_cols.clear();
@@ -123,7 +135,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   const std::string fq = detail::FoldAscii(qualifier);
   for (size_t i = 0; i < sc.fields.size(); ++i) {
     const auto& f = sc.fields[i];
-    std::string disp = (override_names && !override_names->empty()) ? (*override_names)[i] : f.name;
+    std::string disp = i < named ? (*override_names)[i] : f.name;
     std::string phys = st.FreshCol("__c");
     proj.push_back(Col(f.name).Alias(phys));
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, f.type, f.nullable, false});
@@ -339,12 +351,10 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   std::vector<ColumnRef> out_cols;
   out_cols.reserve(ncols);
   const std::string fq = detail::FoldAscii(qualifier);
+  const size_t named = col_aliases ? col_aliases->size() : 0;
+  if (named > ncols) Fail(pos, TooManyNames(named, ncols));
   for (size_t c = 0; c < ncols; ++c) {
-    std::string disp = (col_aliases && !col_aliases->empty())
-                           ? (col_aliases->size() == ncols
-                                  ? (*col_aliases)[c]
-                                  : (Fail(pos, "column alias count mismatch in VALUES"), std::string{}))
-                           : ("col" + std::to_string(c + 1));
+    std::string disp = c < named ? (*col_aliases)[c] : "col" + std::to_string(c + 1);
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
     std::vector<size_t> col_untyped_params;
@@ -456,12 +466,9 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
   Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->statement.body));
-  // Apply view's own column aliases first, then table-ref aliases if provided.
-  const auto* eff_aliases = (col_aliases && !col_aliases->empty())
-                                ? col_aliases
-                                : (!v.column_aliases.empty() ? &v.column_aliases : nullptr);
+  const auto names = NamesOfReference(v.column_aliases, col_aliases);
   std::vector<ColumnRef> cols;
-  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, eff_aliases);
+  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, &names);
   for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) cols[i].untyped_null = inner.columns[i].untyped_null;
   return {std::move(q), std::move(cols)};
 }
@@ -516,8 +523,8 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       for (const auto& cte : *it) {
         if (cte.folded_name == folded_name) {
           std::vector<ColumnRef> cols;
-          const auto* eff = aliases ? aliases : (cte.output_names.empty() ? nullptr : &cte.output_names);
-          Query q = RenameToFresh(st, cte.query, disp_qual, cols, eff);
+          const auto names = NamesOfReference(cte.output_names, aliases);
+          Query q = RenameToFresh(st, cte.query, disp_qual, cols, &names);
           for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) {
             cols[i].untyped_null = cte.untyped_nulls[i];
             if (i < cte.untyped_param_lists.size()) cols[i].untyped_params = cte.untyped_param_lists[i];
@@ -3578,14 +3585,10 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
       }
       Relation r = PlanQuery(st, *cte.query);
       std::vector<std::string> names;
-      if (!cte.column_aliases.empty()) {
-        if (cte.column_aliases.size() != r.columns.size()) {
-          Fail(cte.pos, "CTE '" + cte.name + "' column alias count mismatch");
-        }
-        names = cte.column_aliases;
-      } else {
-        for (const auto& c : r.columns) names.push_back(c.name);
-      }
+      for (const auto& c : r.columns) names.push_back(c.name);
+      if (cte.column_aliases.size() > names.size())
+        Fail(cte.pos, "CTE '" + cte.name + "': " + TooManyNames(cte.column_aliases.size(), names.size()));
+      std::ranges::copy(cte.column_aliases, names.begin());
       std::vector<bool> untyped;
       std::vector<std::vector<size_t>> untyped_param_lists;
       for (const auto& c : r.columns) {
@@ -4343,12 +4346,9 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     st.allow_temp_in_view = target.temporary;
     Relation rel = PlanQuery(st, *cv->query);
     Schema view_schema = rel.query.schema();
-    if (!cv->columns.empty()) {
-      if (cv->columns.size() != view_schema.fields.size()) {
-        Fail(cv->pos, "view column alias count does not match query output count");
-      }
-      for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
-    }
+    if (cv->columns.size() > view_schema.fields.size())
+      Fail(cv->pos, "view '" + cv->name + "': " + TooManyNames(cv->columns.size(), view_schema.fields.size()));
+    for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
     (void)cat->PutObject(target.temporary, cv->name,
                          detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
                          PutMode(cv->or_replace, cv->if_not_exists), cancelled);
