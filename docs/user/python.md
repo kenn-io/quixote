@@ -73,6 +73,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `qe.Type.timestamp("us", tz="UTC")`.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
+  Format a date with `.strftime("%Y-%m")` and parse text with
+  `.strptime("%d/%m/%Y")`.
   Extract calendar parts with `.month()` and `.day()`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.

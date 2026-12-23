@@ -5,6 +5,7 @@
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
+#include <span>
 
 namespace quixote::detail {
 Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
@@ -216,6 +217,7 @@ const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
 namespace {
 std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
+  detail::CheckStack();
   std::string result;
   if (input.set_op) {
     const auto& [left, right, kind] = *input.set_op;
@@ -505,4 +507,9 @@ Table Collection::Finish() {
   return *result;
 }
 
+Query UnionAllInOrder(std::span<const Query> parts) {
+  if (parts.size() == 1) return parts.front();
+  const size_t middle = parts.size() / 2;
+  return UnionAllInOrder(parts.first(middle)).UnionAll(UnionAllInOrder(parts.subspan(middle)));
+}
 }  // namespace quixote::detail

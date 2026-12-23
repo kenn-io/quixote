@@ -8,6 +8,7 @@ JSON shape so `suite.py` and the chart renderer can read every engine alike.
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextlib
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import time
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from benchmarks import file_reads
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.cpus import Turns
 from benchmarks.tpch.spec import TPCH_SPECS
@@ -115,28 +117,60 @@ def host_info() -> dict:
     }
 
 
-def time_runs(execute: Callable[[], pa.Table], runs: int) -> list[float]:
+def time_runs(execute: Callable[[], pa.Table], runs: int, query: str = "") -> list[float]:
     """Milliseconds until each result is complete. Freeing the result is not timed."""
     samples_ms: list[float] = []
     for _ in range(runs):
-        t0 = time.perf_counter()
-        result = execute()
-        samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        with file_reads.marks(query):
+            t0 = time.perf_counter()
+            result = execute()
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
         del result
     return samples_ms
 
 
+def unless_default(value: str | int) -> str | int | None:
+    """A setting of a Quixote runtime. "default" is what a program gets that does not name it."""
+    return None if value == "default" else value
+
+
+def io_threads(text: str) -> str | int:
+    """The --io-threads option: a number, or "default"."""
+    return text if text == "default" else int(text)
+
+
+def limits(runtime, session) -> dict[str, int]:
+    """What the settings of a Quixote runtime came to on this host."""
+    return {"io_threads": runtime.io_threads, "memory_limit_bytes": runtime.memory_limit,
+            "query_memory_limit_bytes": session.query_memory_limit}
+
+
+@contextlib.contextmanager
+def naming_failure(query: str):
+    """Add the query to an engine's error. The suites record the end of what a failed runner says."""
+    try:
+        yield
+    except Exception as exc:
+        exc.add_note(f"Query {query} failed.")
+        raise
+
+
 def time_queries(
     data_dir: Path,
-    execute: Callable[[int], pa.Table],
+    execute: Callable[[int], pa.Table] | None = None,
     *,
     runs: int,
+    measure: Callable[[int, int], tuple[pa.Table, list[float]]] | None = None,
     queries: list[int] | None = None,
     normalize: Normalizer | None = None,
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
 ) -> list[dict]:
-    """Verify then time each query; raise on the first wrong answer."""
+    """Verify then time each query; raise on the first wrong answer.
+
+    Clients that time themselves pass `measure(query, runs)` in place of `execute`. It
+    returns the first answer and the milliseconds of the runs after it.
+    """
     if runs < 1:
         raise ValueError("runs must be at least 1")
     records: list[dict] = []
@@ -145,13 +179,13 @@ def time_queries(
     for qid in selected:
         qname = f"Q{qid:02d}"
         golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
-        with turns.query(last=qid == selected[-1]) as turn:
-            warm = execute(qid)
+        with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
+            warm, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
             actual = normalize(warm, golden) if normalize else warm
             cmp = compare_tables(actual, golden, TPCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
             if not cmp.ok:
                 raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
-            samples_ms = time_runs(lambda: execute(qid), runs)
+            samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
         med = round(statistics.median(samples_ms), 3)
         records.append(
             {

@@ -252,16 +252,27 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   `extract`, `date_part`, and `date_trunc` accept plural unit names, and
   `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
-- `INTERVAL` addition and subtraction support single-unit integer intervals of
-  `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`,
-  `millisecond`, and `microsecond` (singular or plural) on both `DATE` and
-  `TIMESTAMP` columns and constants, with month-end clamping in UTC.
+- `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
+  constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
+  `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
+  `make_timestamp`, `date_add` and `datepart` (`date_part`) are also supported.
+- `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
+  milliseconds into a `TIMESTAMP`, and `epoch_ms(ts)` turns a timestamp into
+  milliseconds. It rounds down, as other conversions do; DuckDB rounds a
+  timestamp to the nearest millisecond.
+- `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
+  DuckDB, buckets of months count from January 2000 and all others from Monday,
+  3 January 2000. A third argument for the origin is not supported.
+- `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
+  and constants. The text form takes several parts and the usual abbreviations:
+  `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
+  Months are added first, then days, then time, with month-end clamping in UTC.
   `DATE +/- INTERVAL` with day, week, month, quarter, or year units returns a
   `DATE` (DuckDB returns a `TIMESTAMP`); sub-day units on a `DATE` return a
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
-  its unit rather than converting `s`/`ms` to `us`. Compound, fractional,
-  abbreviated (`mon`, `hr`, `us`), and non-literal `INTERVAL (expr)` forms are
-  not supported yet.
+  its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
+  smaller unit is supported in the text form, and one of a month or longer is
+  not. `INTERVAL (expr) DAY` with a column is not supported yet.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
@@ -319,10 +330,17 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
   expression can share a name, except in an `ORDER BY` after a set operation or a
   query in parentheses.
-- An alias stands for its expression, so using it repeats the work.
+- An alias stands for its expression, so using it repeats the work. The same holds
+  for a view. A statement in which nested subqueries or views give more than 20,000
+  `SELECT`s this way is an error. Store the result of an inner one in a temporary
+  table.
+
+- For a struct column `s`, `s.f` reads its field `f`. It is an error if two joined
+  tables have a column `s`, even if only one of the two has fields. Write `t.s.f`.
 
 Not supported yet: an outer query's alias inside a subquery, as in
-`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.
+`SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`, and the name of a
+table as a value that means its whole row, as in `SELECT t FROM t`.
 
 ### Sorting and windows
 
@@ -383,9 +401,20 @@ specification under `QUALIFY`.
   `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
   any expression, and the first of equal values stays; DuckDB allows only the
   value itself.
+- `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
+  from the row with the greatest or least `y`, ignoring rows where either is
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
+  without the `ORDER BY` it takes any.
+- `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
+  `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
+  `last` requires an `ORDER BY`.
+- `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
+  numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
+  number that never changes is `NaN`, and so is `regr_slope` where `x` never
+  does, as in DuckDB; PostgreSQL returns null.
 - `ORDER BY` inside other aggregates has no effect where the order cannot matter.
-  It is an error in a floating-point `sum` or `avg` and in the variance
-  functions, where it can change the result.
+  It is an error in a floating-point `sum` or `avg`, in the variance functions and
+  in those of two numbers such as `corr`, where it can change the result.
 - `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
 - `count_if(condition)` (alias `countif`) counts the rows where a boolean
   condition is true. It is zero when there are none; DuckDB returns null if every
@@ -398,9 +427,9 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `first()` (use `any_value()`), `median`, quantiles,
-`string_agg` and `list` with `OVER`, `GROUPING(...)` inside `IN (SELECT ...)`,
-and subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
+`GROUPING(...)` inside `IN (SELECT ...)`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -505,9 +534,16 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
-- **Thread stack depth.** Deeply nested SQL queries need about 1.5 MiB of
-  stack, which exceeds the default stack size of secondary threads on macOS
-  (512 KiB) and default threads on Windows (1 MiB).
+- **Nesting depth.** A statement that nests too deeply raises an error. The
+  limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
+  under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and
+  function calls, and 2,000 levels for everything in a statement together.
+  A subquery counts twice. `AND`, `OR` and `IN` lists may be as long as you like.
+  A thread with a small stack reaches the limit sooner. With 512 KiB, which macOS
+  gives to threads that a C or C++ program starts, expect about 300 additions, 30
+  nested parentheses or 15 nested subqueries. Windows gives a thread 1 MiB. To
+  run deeper statements there, start the thread with a larger stack. Python's own
+  threads on macOS already have one.
 
 SQL handles large multi-join workloads inside tight memory budgets. Drop down
 to the [Python](python.md) or [C++](cpp.md) plan API when you want manual

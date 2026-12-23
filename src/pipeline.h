@@ -36,7 +36,7 @@ struct Input {
   Input(Schema value, std::shared_ptr<const SetPlan> plan)
       : schema(std::move(value)), set_op(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
-  std::shared_ptr<const JoinPlan> join;
+  TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
   bool ClaimSource() { return Claim(*source); }
   Schema schema;
@@ -46,7 +46,7 @@ struct Input {
   std::shared_ptr<const OpenSource> open;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<const SetPlan> set_op;
+  TreePtr<const SetPlan> set_op;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
@@ -116,6 +116,9 @@ struct OutputState {
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
+  // Set before the first batch if the rows are complete groups already, by the
+  // keys of the next stage. It then passes them on.
+  std::atomic<bool> keys_once{false};
   // The consumer takes rows in any order and does not read ordinals, so a scan
   // may combine batches. Off unless the consumer says so: a sort places batches
   // by their ordinals and would return combined ones in the wrong order.
@@ -143,6 +146,8 @@ struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
   size_t readers = 0;
+  // The outputs of the stages that read it. When a limit has stopped all of them, it stops as well.
+  std::vector<std::shared_ptr<OutputState>> read_by;
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;

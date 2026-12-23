@@ -1197,6 +1197,43 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
   return true;
 }
 
+bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  auto& part = partitions_[p];
+  auto& target = targets_[p];
+  if (!target.state || !target.state->size()) return true;
+  auto& tuples = *target.state;
+  if (!part.counts) {
+    // Each context may hold counts beside its tuples, and a growing array twice.
+    const auto& state = *budget_->state();
+    const uint64_t used = state.used.load(std::memory_order_relaxed), free = state.limit - std::min(state.limit, used);
+    const uint64_t row = 2 * (32 + 9 * count.keys.size() + sizeof(Accumulator));
+    if (free / workers_.size() / row < tuples.size()) return true;
+    const std::pmr::polymorphic_allocator<GroupState> allocator(table_resource_);
+    part.counts = std::allocate_shared<GroupState>(allocator, table_resource_, count, &*target.key_storage);
+  }
+  const bool first = !part.counted;
+  const auto rows = first ? std::min(max_rows, std::max<size_t>(2048, tuples.size() / 32)) : max_rows;
+  const auto end = std::min(tuples.size(), part.counted + rows);
+  part.counts->CountPrefixes(tuples, part.counted, end);
+  part.counted = end;
+  const bool done = end == tuples.size();
+  // To count a tuple here takes about a quarter of the time that the next stage
+  // needs for a row. So the counts must save it a quarter of its rows.
+  const bool worthwhile = !first || (done ? part.counts->size() : part.counts->EstimatePrefixes()) <=
+      tuples.size() - tuples.size() / 4;
+  if (worthwhile && !done) return false;
+  if (worthwhile) {
+    // Both states use the partition's arena, so the intern IDs stay good.
+    part.counts->strings = std::move(tuples.strings);
+    target.state.emplace(std::move(*part.counts));
+    target.state->DropLookup();
+  }
+  part.counts.reset();
+#endif
+  return true;
+}
+
 std::optional<Batch> RadixGroupState::PopSpillPartialBatch(size_t p) {
   auto& part = partitions_[p];
   if (part.partial_batches.empty()) return std::nullopt;

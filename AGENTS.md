@@ -138,6 +138,11 @@ and ADBC APIs, installed-artifact checks and the short user guide in
 - Use exported exceptions and budgeted PMR storage. Catch at task/C boundaries,
   preserve the first error and drain all accepted work. Keep exception virtuals
   inline for the qualified Apple RTTI behavior.
+- No query may overflow the stack. A function that calls itself as deep as an
+  expression or a plan nests calls `CheckStack` first, trees behind shared pointers
+  link their nodes with `TreePtr`, and long lists become balanced trees. Code that
+  builds a syntax tree node calls `SetNesting` once its parts are in place. See
+  `src/stack_guard.h`. Clang needs far larger frames than GCC, so test with both.
 - Coordinate CPU and I/O through the shared runtime. Async dependencies are
   allowed when measurements justify them. Keep contexts independent of worker
   identity; no thread-indexed aggregate state or production affinity policy.

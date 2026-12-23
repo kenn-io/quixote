@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from benchmarks.engines import CONFIGURATIONS  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, describe  # noqa: E402
 
 DATA_DIR = ROOT / "build" / "benchmark-data"
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
@@ -399,6 +399,26 @@ def _load_single_scaling(directory: Path, publication: bool = True,
             "commits": dict.fromkeys(totals, built), "records": records, "placements": placements}
 
 
+def _refuse_failed(suite: dict, excluded: set[str]) -> None:
+    """Without the point that failed, a line would end early or go straight across, and nobody would know."""
+    for run in suite.get("runs", []):
+        if run.get("status") == "failed" and run["engine"] not in excluded:
+            raise ValueError(f"{run['engine']} failed at {run['threads']} threads ({run.get('error')}); measure it again, "
+                             "or leave it out with --exclude-engine")
+
+
+# The setups of Quixote's SQL, which share one line, and what a caption says about them.
+QUIXOTE_SQL = {"quixote-sql": "", "quixote-sql-open": "opened scans", "quixote-sql-open-keys": "opened scans, declared primary keys"}
+
+
+def _recorded_settings(name: str, reports: dict[int, dict]) -> str:
+    """The settings that the runs used, which are not always those that engines.py has today."""
+    used = [(report.get("settings") or {}).get("options") for report in reports.values()]
+    if any(options != used[0] for options in used):
+        raise ValueError(f"{name} ran with other settings at some thread counts, so one line cannot join them")
+    return "settings not recorded" if used[0] is None else describe(used[0])
+
+
 def _name_engines(data: dict) -> dict:
     """Give each engine's results the engine's own name, and keep the settings for the caption.
 
@@ -407,14 +427,18 @@ def _name_engines(data: dict) -> dict:
     """
     parts = {part: dict(data[part]) for part in ("totals", "reports", "versions", "commits")}
     settings: dict[str, str] = {}
-    for engine in dict.fromkeys(c.engine for c in CONFIGURATIONS.values()):
-        measured = [name for name, c in CONFIGURATIONS.items() if c.engine == engine and name in parts["totals"]]
+    lines = {**{name: c.engine for name, c in CONFIGURATIONS.items()}, **dict.fromkeys(QUIXOTE_SQL, "quixote-sql")}
+    for engine in dict.fromkeys(lines.values()):
+        measured = [name for name, line in lines.items() if line == engine and name in parts["totals"]]
         if len(measured) > 1:
             raise ValueError(f"the input has {' and '.join(measured)}; leave out all but one with --exclude-engine")
         for name in measured:
-            settings[engine] = CONFIGURATIONS[name].settings
+            settings[engine] = QUIXOTE_SQL[name] if name in QUIXOTE_SQL else _recorded_settings(name, parts["reports"][name])
             for values in parts.values():
                 values[engine] = values.pop(name)
+    drawn = {key for key, *_ in (*SCALING_ENGINES, *CLICKBENCH_ENGINES)}
+    if unknown := sorted(set(parts["totals"]) - drawn):
+        raise ValueError(f"the charts have no line for {', '.join(unknown)}; leave it out with --exclude-engine")
     return {**data, **parts, "settings": settings}
 
 
@@ -478,6 +502,7 @@ def load_scaling(directory: Path, publication: bool = True,
     """
     excluded = set(exclude_engines or ())
     primary = _load_single_scaling(directory, publication=publication, exclude_engines=excluded)
+    _refuse_failed(primary["suite"], excluded)
     if baseline_dir is None:
         return _name_engines({k: v for k, v in primary.items() if k != "placements"})
 
@@ -497,6 +522,7 @@ def load_scaling(directory: Path, publication: bool = True,
             bdir, publication=publication, exclude_engines=set(totals) | excluded, allow_all_excluded=True
         )
         _check_compatible_baseline(primary["suite"], baseline["suite"], directory, bdir)
+        _refuse_failed(baseline["suite"], set(totals) | excluded)
         for engine, series in baseline["totals"].items():
             for threads in series:
                 b_cpus = baseline["placements"][threads]
@@ -656,22 +682,7 @@ def render_scaling_svg(data: dict, mode: str, *, cpu_label: str | None = None) -
         out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
         out.append(f'  <text x="{right + 114}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
 
-    versions = data["versions"]
-    commits = data.get("commits", {})
-
-    def _fmt_rev(raw: str) -> str:
-        return raw[:7] + (" with uncommitted changes" if raw.endswith("+uncommitted") else "")
-
-    q_rev = commits.get("quixote") if "quixote" in totals else None
-    sql_rev = commits.get("quixote-sql") if "quixote-sql" in totals else None
-    if q_rev and sql_rev and q_rev != sql_rev:
-        quixote_built = f"Quixote {_fmt_rev(q_rev)} · Quixote SQL {_fmt_rev(sql_rev)}"
-    elif q_rev:
-        quixote_built = f"Quixote {_fmt_rev(q_rev)}"
-    elif sql_rev:
-        quixote_built = f"Quixote SQL {_fmt_rev(sql_rev)}"
-    else:
-        quixote_built = f"Quixote {_fmt_rev(data['suite']['source']['commit'])}"
+    quixote_built = _quixote_rev_label(data)
 
     suite = data["suite"]
     measured = [f'Measured by benchmarks/tpch/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
@@ -719,17 +730,19 @@ def _quixote_rev_label(data: dict) -> str:
     commits = data.get("commits", {})
     totals = data.get("totals", {})
 
+    setup = data.get("settings", {}).get("quixote-sql")
+
     def _fmt(raw: str) -> str:
         return raw[:7] + (" with uncommitted changes" if raw.endswith("+uncommitted") else "")
 
     q_rev = commits.get("quixote") if "quixote" in totals else None
     sql_rev = commits.get("quixote-sql") if "quixote-sql" in totals else None
     if q_rev and sql_rev and q_rev != sql_rev:
-        return f"Quixote {_fmt(q_rev)} · Quixote SQL {_fmt(sql_rev)}"
+        return f"Quixote {_fmt(q_rev)} · Quixote SQL {_fmt(sql_rev)}" + (f" ({setup})" if setup else "")
     if q_rev:
-        return f"Quixote {_fmt(q_rev)}"
+        return f"Quixote {_fmt(q_rev)}" + (f" (SQL: {setup})" if setup else "")
     if sql_rev:
-        return f"Quixote SQL {_fmt(sql_rev)}"
+        return f"Quixote SQL {_fmt(sql_rev)}" + (f" ({setup})" if setup else "")
     return f"Quixote {_fmt(data['suite']['source']['commit'])}"
 
 
@@ -753,6 +766,8 @@ def _query_memory_budget_label(data: dict, threads: int) -> str:
     if not present or any(limit is None for _, limit in present):
         return ""
     limits = [limit for _, limit in present]
+    if set(limits) == {"default"}:
+        return " (default query budget)"
     if len(set(limits)) == 1:
         return f" ({limits[0]}/query budget)"
     detail = ", ".join(f"{label} {limit}" for label, limit in present)
@@ -1176,6 +1191,7 @@ def load_clickbench(directory: Path, *, publication: bool = True,
     competitor engines from one or more verified same-host baseline sweeps."""
     excluded = set(exclude_engines or ())
     primary = _load_single_clickbench(directory, publication=publication, exclude_engines=excluded)
+    _refuse_failed(primary["suite"], excluded)
     if baseline_dir is None:
         return _name_engines({k: v for k, v in primary.items() if k != "placements"})
 
@@ -1195,6 +1211,7 @@ def load_clickbench(directory: Path, *, publication: bool = True,
             bdir, publication=publication, exclude_engines=set(totals) | excluded, allow_all_excluded=True
         )
         _check_compatible_clickbench_baseline(primary["suite"], baseline["suite"], directory, bdir)
+        _refuse_failed(baseline["suite"], set(totals) | excluded)
         for engine, series in baseline["totals"].items():
             for threads in series:
                 b_cpus = baseline["placements"][threads]

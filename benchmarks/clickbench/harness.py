@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 from benchmarks.clickbench.compare import compare_tables
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.tpch.cpus import Turns
-from benchmarks.tpch.harness import host_info, time_runs
+from benchmarks.tpch.harness import host_info, naming_failure, time_runs
 
 Normalizer = Callable[[pa.Table, pa.Table], pa.Table]
 
@@ -122,16 +122,20 @@ def verify_query(
 
 def time_queries(
     data_dir: Path,
-    execute: Callable[[int], pa.Table],
+    execute: Callable[[int], pa.Table] | None = None,
     *,
     runs: int,
+    measure: Callable[[int, int], tuple[pa.Table, list[float]]] | None = None,
     queries: list[int] | None = None,
     normalize: Normalizer | None = None,
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
     require_all: bool = True,
 ) -> list[dict]:
-    """Verify then time each query; raise on mismatch when require_all is True."""
+    """Verify then time each query; raise on mismatch when require_all is True.
+
+    `measure` is for clients that time themselves, as in the TPC-H harness.
+    """
     if runs < 1:
         raise ValueError("runs must be at least 1")
     manifest = load_manifest(data_dir)
@@ -140,10 +144,11 @@ def time_queries(
     selected = queries if queries is not None else sorted(CLICKBENCH_SPECS)
     for qid in selected:
         qname = f"Q{qid:02d}"
-        turn: dict = {}
-        try:
-            with turns.query(last=qid == selected[-1]) as turn:
-                warm = execute(qid)
+        failure = ""
+        # A machine that is never quiet ends the run. Only a query's own failure may be recorded.
+        with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
+            try:
+                warm, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
                 verify_query(
                     data_dir,
                     qid,
@@ -153,7 +158,12 @@ def time_queries(
                     rel_tol=rel_tol,
                     abs_tol=abs_tol,
                 )
-                samples_ms = time_runs(lambda: execute(qid), runs)
+                samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
+            except Exception as exc:
+                if require_all:
+                    raise
+                failure = f"{type(exc).__name__}: {exc}"
+        if not failure:
             med = round(statistics.median(samples_ms), 3)
             records.append(
                 {
@@ -167,18 +177,16 @@ def time_queries(
                 }
             )
             print(f"{qname}: median={med:9.1f} ms  rows={warm.num_rows}", flush=True)
-        except Exception as exc:
-            if require_all:
-                raise
+        else:
             records.append(
                 {
                     "query": qname,
                     "status": "fail",
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": failure,
                     **({"turn": turn} if turn else {}),
                 }
             )
-            print(f"{qname}: FAIL ({type(exc).__name__}: {exc})", flush=True)
+            print(f"{qname}: FAIL ({failure})", flush=True)
     return records
 
 

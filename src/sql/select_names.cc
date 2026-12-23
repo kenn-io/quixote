@@ -58,6 +58,7 @@ struct AliasRewriter {
 
   // A nested subquery has its own scope and is not entered; its probe is.
   bool Rewrite(ExprAst& ast, bool in_aggregate = false) {
+    detail::CheckStack(ast.nesting);
     if (IsUnqualifiedName(ast)) {
       const auto folded = detail::FoldAscii(ast.text);
       if (HasName(input, folded) && (in_aggregate || !grouped || grouped(ast))) return false;
@@ -95,6 +96,7 @@ struct AliasRewriter {
       // A named window can be deeper than the depth recorded before it was merged in.
       ast.ast_depth = (ast.ast_depth > before ? ast.ast_depth - before : 1) + ChildDepth(ast);
       if (ast.ast_depth > kMaxAstDepth) Fail(ast.pos, "SQL expression exceeds the depth limit");
+      SetNesting(ast);
     }
     return changed;
   }
@@ -291,6 +293,7 @@ void RefuseHiddenAliases(const PlannerState& st, const SelectAst& sel, const std
     }
   };
   const auto read = [&](auto& self, const ExprAst& e, In in) -> void {
+    detail::CheckStack(e.nesting);
     if (IsUnqualifiedName(e)) return read_name(e, in);
     if (e.kind == ExprKind::Call && e.text == "grouping") return;  // names keys, as in AliasRewriter
     if (IsAggregateCall(e)) in = In::Aggregate;

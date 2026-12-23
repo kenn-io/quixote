@@ -15,6 +15,7 @@
 #include "test_platform.h"
 
 #include "array_fixture.h"
+#include "collected.h"
 #include "controlled_source.h"
 #include "decimal.h"
 #include "grouping.h"
@@ -331,6 +332,38 @@ void GreatestLeastTests() {
   threw = false;
   try { (void)Least({}); } catch (const EngineError&) { threw = true; }
   CHECK(threw);
+}
+
+void DateFunctionTests() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"y", Type::Int64, true}, {"d", Type::Int64, false}}};
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{2024, 1969, {}}, {29, 28, 1}})}));
+  const auto date = MakeDate(Col("y"), Lit(int64_t{2}), Col("d"));
+  const auto stamp = MakeTimestamp(Col("y"), Lit(int64_t{2}), Col("d"), Lit(int64_t{23}), Lit(int64_t{59}), Lit(60.0));
+  const auto time = MakeTime(Col("d").Modulo(Lit(int64_t{24})), Lit(int64_t{1}), Lit(2.5));
+  const std::string iso = "%Y-%m-%d";
+  auto result = query.Select({
+      date.Strftime(iso).Equal(LitUtf8("2024-02-29")).Alias("formatted"),
+      // 60 seconds after 23:59 on the last day of February is the first of March.
+      stamp.Strftime("%j %H").Alias("text").Equal(LitUtf8("061 00")).Alias("rolled"),
+      date.Strftime(iso).Strptime(iso).Cast(Type::Date32).Equal(date).Alias("parsed"),
+      LitUtf8("x").TryStrptime(iso).IsNull().Alias("no_match"),
+      time.DateDiff("millisecond", LitTicks(0, Type::Time(TimeUnit::Micro))).Alias("millis"),
+  }).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 0, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 0, {}}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 1, {}}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{1, 1, 1}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{18062500, 14462500, 3662500}));
+  const auto fails = [&](auto&& build) {
+    try { (void)query.Select({build()}).Collect(); } catch (const EngineError& e) { return e.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  CHECK(fails([] { return Col("y").Cast(Type::Date32).Strftime("%Q"); }));
+  CHECK(fails([] { return LitUtf8("x").Strptime("%Y"); }));
+  CHECK(fails([] { return MakeDate(Lit(int64_t{2023}), Lit(int64_t{2}), Lit(int64_t{29})); }));
+  CHECK(fails([] { return MakeTime(Lit(int64_t{24}), Lit(int64_t{0}), Lit(0.0)); }));
 }
 
 void TryCastTests() {
@@ -946,6 +979,148 @@ void UnionSourceLifetime() {
   }
   CHECK(blocked->cancel_calls == 1 && next->calls == 0 && next->cancel_calls == 0);
   CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+// A stream that has nothing to give until it is released or cancelled. Then it gives its batch, or fails.
+class WaitingSource final : public BatchSource {
+ public:
+  explicit WaitingSource(Batch batch, std::optional<ErrorCode> error = {}) : batch_(std::move(batch)), error_(error) {}
+  const Schema& schema() const override { return batch_.schema(); }
+  std::optional<Batch> Next() override {
+    if (given_) return {};
+    entered.count_down();
+    free_.wait();
+    if (cancels) throw EngineError(error_.value_or(ErrorCode::Cancelled), "the stream was stopped");
+    given_ = true;
+    return batch_;
+  }
+  void RequestCancel() noexcept override { ++cancels; Release(); }
+  void Release() noexcept { if (!released_.exchange(true)) free_.count_down(); }
+  std::latch entered{1};
+  std::atomic<int> cancels{0};
+ private:
+  Batch batch_;
+  std::optional<ErrorCode> error_;
+  bool given_ = false;
+  std::atomic<bool> released_{false};
+  std::latch free_{1};
+};
+
+struct SharedStream {
+  explicit SharedStream(std::size_t workers) : runtime(MakeTestRuntime({workers, 2, 8 << 20})), session(runtime, 2 << 20) {
+    rows.emplace(session.FromTable(Table::FromBatches(schema, {batch})));
+  }
+  static Query Semi(const Query& left, const Query& right) {
+    return left.Join(right, {"x"}, {"x"}, JoinType::LeftSemi);
+  }
+  // Two rows that need nothing of `part`, then two that need it twice, on the right side of joins. So `part`
+  // runs once, in front of the query. The join above keeps the union from counting the rows itself.
+  Query FirstRowsThen(const Query& part) const { return Semi(rows->UnionAll(Semi(Semi(*rows, part), part)), *rows); }
+  void CheckIdle() const {
+    const auto stats = runtime->stats();
+    CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0 && stats.held_bytes == 0);
+  }
+  Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  Batch batch = FixtureBatch(schema, {{2, 3}});
+  std::shared_ptr<Runtime> runtime;
+  Session session;
+  std::optional<Query> rows;
+};
+std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
+  while (auto next = stream.Next()) {
+    const auto more = Values(Table::FromBatches(next->schema(), {*next}));
+    values.insert(values.end(), more.begin(), more.end());
+  }
+  return values;
+}
+
+void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
+  SharedStream s(workers);
+  int entered = 0;
+  for (int run = 0; run < 40; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch);
+    // The stream itself, or a second part that is shared as well and reads it: which row it keeps is open.
+    const auto stream = s.session.FromSource(source);
+    const auto part = run % 8 < 4 ? stream : stream.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
+    const auto limited = s.FirstRowsThen(part).Limit(2);
+    // The limit ends the query, or only a part of it.
+    const auto query = run % 4 < 2 ? limited : limited.Select({CountRows().Alias("x")});
+    std::vector<Cell> values;
+    if (run % 2) {
+      values = Values(query.Collect());
+    } else {
+      auto result = query.Stream();
+      values = Drain(result);
+    }
+    CHECK(values == (run % 4 < 2 ? std::vector<Cell>{2, 3} : std::vector<Cell>{2}));
+    if (source->entered.try_wait()) {
+      ++entered;
+      CHECK(source->cancels > 0);
+    }
+  }
+  CHECK(workers == 1 || entered > 0);
+  s.CheckIdle();
+}
+
+// A limit has stopped some readers of the stream, and another one still needs all of its rows. The stream
+// gives them only after the limit is met, and nothing may cancel it before.
+void LimitLeavesWhatOthersRead(std::size_t workers) {
+  SharedStream s(workers);
+  const auto window = [](const Query& q) {
+    return q.Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
+  };
+  const auto group = [](const Query& q) {
+    return q.GroupBy({Col("x")}, {Col("x").AnyValue().Alias("y")}).Select({Col("x")});
+  };
+  for (int run = 0; run < 36; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch);
+    const auto stream = s.session.FromSource(source);
+    // What the limited side reads: the stream, a window or a grouping over it, each shared as well.
+    const auto part = run % 3 == 0 ? stream : run % 3 == 1 ? window(stream) : group(stream);
+    const auto limited = s.FirstRowsThen(part).Limit(2);
+    // The other reader: one that starts after the limit, one beside it, and one under a limit of its own that
+    // needs the stream to be met.
+    const auto kind = run / 3 % 3;
+    const auto other = kind == 2 ? SharedStream::Semi(SharedStream::Semi(*s.rows, part), stream).Limit(2)
+                                 : SharedStream::Semi(*s.rows, stream);
+    const auto query = kind == 1 ? SharedStream::Semi(limited, other) : limited.UnionAll(other);
+    auto result = query.Stream();
+    std::vector<Cell> values;
+    if (kind == 1) {
+      source->entered.wait();
+    } else {
+      while (values.size() < 2) {
+        const auto more = Values(Table::FromBatches(s.schema, {*result.Next()}));
+        values.insert(values.end(), more.begin(), more.end());
+      }
+    }
+    CHECK(source->cancels == 0);
+    source->Release();
+    values = Drain(result, std::move(values));
+    std::ranges::sort(values);
+    CHECK(values == (kind == 1 ? std::vector<Cell>{2, 3} : std::vector<Cell>{2, 2, 3, 3}));
+    CHECK(source->cancels == 0);
+  }
+  s.CheckIdle();
+}
+
+// The limit, cancel() and an error of the stream can come at the same moment. The query ends each time, with
+// its rows or with one of these errors.
+void LimitCancelAndErrorAtOnce(std::size_t workers) {
+  SharedStream s(workers);
+  for (int run = 0; run < 60; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch, run % 3 == 0 ? std::optional(ErrorCode::IO) : std::nullopt);
+    auto result = s.FirstRowsThen(s.session.FromSource(source)).Limit(2).Stream();
+    std::thread other([&] { if (run % 2) s.session.Cancel(); });
+    try {
+      CHECK(Drain(result) == (std::vector<Cell>{2, 3}));
+    } catch (const EngineError& error) {
+      CHECK((run % 2 && error.code() == ErrorCode::Cancelled) || (run % 3 == 0 && error.code() == ErrorCode::IO));
+    }
+    other.join();
+    result.Close();
+  }
+  s.CheckIdle();
 }
 
 void UnionRejectsPreviouslyExecutedSource() {
@@ -1701,6 +1876,53 @@ void QuantilesOfGroups() {
     try { (void)v.QuantileCont(fraction); } catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
     CHECK(rejected);
   }
+}
+
+void KeptRowsAndPairStatistics() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{1, 1, 2, {}, 1}, {9, 1, {}, 4, 2}}, 3, true),
+      FixtureBatch(schema, {{1, {}, 1, 3, 3}, {7, 8, {}, 5, 6}}, 1, true)}));
+  const auto v = Col("v");
+  const auto twice = v.Multiply(Lit(int64_t{2}));
+  auto result = query.GroupBy({Col("k")}, {v.First({{"v", true, true}}).Alias("null_first"), v.First({{"v"}}).Alias("least"),
+                                          twice.ArgMax(v).Alias("top"), twice.ArgMin(v).Alias("low"),
+                                          twice.RegrSlope(v).Alias("slope"), v.CovarSamp(v).Alias("samp")})
+                    .Select({Col("k"), Col("null_first"), Col("least"), Col("top"), Col("low"),
+                             Col("slope").Cast(Type::Int64), Col("samp").Multiply(Lit(10.0)).Round().Cast(Type::Int64).Alias("samp")})
+                    .Sort({{"k"}}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 2, 3, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{{}, {}, 6, 8}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, {}, 5, 4}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{18, {}, 12, 16}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, {}, 10, 8}));
+  CHECK(Values(result, 5) == (std::vector<Cell>{2, {}, 2, 2}));
+  CHECK(Values(result, 6) == (std::vector<Cell>{149, {}, 5, 80}));
+  result = query.Select({v.CovarPop(v).Alias("pop"), v.Corr(twice).Alias("corr")})
+               .Select({Col("pop").Round().Cast(Type::Int64),
+                        Col("corr").Multiply(Lit(1000.0)).Round().Cast(Type::Int64)}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{7}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1000}));
+}
+
+// Two partial states of one pair each. The product of their differences exceeds a double, half of it does not.
+void MergedPairTotalsKeepLargeNumbers() {
+  using namespace quixote::detail;
+  struct Totals { uint64_t count; double mean_y, mean_x, yy, xx, yx; };
+  const auto bytes = [](double value) {
+    const Totals totals{1, value, value, 0, 0, 0};
+    return std::string(reinterpret_cast<const char*>(&totals), sizeof(totals));
+  };
+  const BoundExpr aggregate{Op::CoMoments, Type::LargeBinary(), true};
+  std::pmr::string state(bytes(0));
+  MergeStored(aggregate, bytes(1.5e154), state);
+  Totals merged;
+  CHECK(state.size() == sizeof(merged));
+  std::memcpy(&merged, state.data(), sizeof(merged));
+  CHECK(merged.count == 2 && merged.mean_y == 7.5e153 && merged.mean_x == 7.5e153);
+  for (const double total : {merged.yy, merged.xx, merged.yx}) CHECK(std::abs(total / 1.125e308 - 1) < 1e-12);
 }
 
 // One group can hold every row, and reading it takes one call. A cancelled query stops inside it.
@@ -2905,11 +3127,14 @@ int main() {
     DecimalQueries();
     MathKernelTests();
     GreatestLeastTests();
+    DateFunctionTests();
     TryCastTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
     QuantilesOfGroups();
+    KeptRowsAndPairStatistics();
+    MergedPairTotalsKeepLargeNumbers();
     CancelledAggregateStops();
     StringFlushWriters();
     ParallelSpillPublishRetryPreservesSource();
@@ -2929,6 +3154,11 @@ int main() {
     SelectionGrowthBudget();
     ExpressionScratchBudget();
     UnionSourceLifetime();
+    for (const std::size_t workers : {1, 4}) {
+      LimitEndsTheReadsOfASharedPart(workers);
+      LimitLeavesWhatOthersRead(workers);
+      LimitCancelAndErrorAtOnce(workers);
+    }
     for (bool nested : {false, true})
       for (bool async_tail : {false, true})
         for (bool cancel : {false, true}) UnionDrainsBranchBeforeOpeningSuccessor(async_tail, cancel, nested);

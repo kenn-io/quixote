@@ -159,6 +159,10 @@ Expr Literal(nb::handle input) {
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
+// A string names a column here, as it does in group_by and select.
+Expr Named(nb::handle input) {
+  return PyUnicode_Check(input.ptr()) ? Col(nb::cast<std::string>(input)) : Expression(input);
+}
 std::optional<Expr> OptionalExpression(nb::handle input) {
   if (input.is_none()) return std::nullopt;
   return Expression(input);
@@ -825,6 +829,9 @@ void Bind(nb::module_& module) {
     .def("date_diff", [](const Expr& self, std::string unit, nb::handle start) {
       return self.DateDiff(std::move(unit), Expression(start));
     }, "unit"_a, "start"_a)
+    .def("strftime", &Expr::Strftime, "format"_a)
+    .def("strptime", &Expr::Strptime, "format"_a)
+    .def("try_strptime", &Expr::TryStrptime, "format"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
     .def("map_keys", &Expr::MapKeys)
     .def("map_values", &Expr::MapValues)
@@ -937,6 +944,19 @@ void Bind(nb::module_& module) {
       return e.StringAgg(std::move(separator), SortKeys(order_by));
     }, "separator"_a = ",", nb::kw_only(), "order_by"_a = nb::none(),
          "Join the non-null strings of a group. Without order_by they can come in any order.")
+    .def("first", [](const Expr& e, nb::handle order_by) { return e.First(SortKeys(order_by)); },
+         nb::kw_only(), "order_by"_a = nb::none(),
+         "The value in the first row of a group, which can be null. Without order_by it is any row.")
+    .def("arg_min", [](const Expr& e, nb::handle by) { return e.ArgMin(Named(by)); }, "by"_a,
+         "The value in the row where by is least. Rows where either is null do not count.")
+    .def("arg_max", [](const Expr& e, nb::handle by) { return e.ArgMax(Named(by)); }, "by"_a,
+         "The value in the row where by is greatest. Rows where either is null do not count.")
+    .def("corr", [](const Expr& e, nb::handle x) { return e.Corr(Named(x)); }, "x"_a,
+         "The correlation with x over the rows where both are present.")
+    .def("covar_pop", [](const Expr& e, nb::handle x) { return e.CovarPop(Named(x)); }, "x"_a)
+    .def("covar_samp", [](const Expr& e, nb::handle x) { return e.CovarSamp(Named(x)); }, "x"_a)
+    .def("regr_slope", [](const Expr& e, nb::handle x) { return e.RegrSlope(Named(x)); }, "x"_a,
+         "The slope of the least-squares line through the pairs of x and this value.")
     .def("list_agg", [](const Expr& e, nb::handle order_by) { return e.ListAgg(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a = nb::none(),
          "Collect all values of a group into a list, nulls included. Without order_by they can come in any order.")
@@ -1003,6 +1023,18 @@ void Bind(nb::module_& module) {
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
     return StructPack(std::move(values));
   });
+  module.def("make_date", [](nb::handle year, nb::handle month, nb::handle day) {
+    return MakeDate(Expression(year), Expression(month), Expression(day));
+  }, "year"_a, "month"_a, "day"_a, "Build a Date32 from integers; a row out of range is an error.");
+  module.def("make_time", [](nb::handle hour, nb::handle minute, nb::handle second) {
+    return MakeTime(Expression(hour), Expression(minute), Expression(second));
+  }, "hour"_a, "minute"_a, "second"_a, "Build a microsecond time of day; seconds may have a fraction.");
+  module.def("make_timestamp", [](nb::handle year, nb::handle month, nb::handle day, nb::handle hour,
+                                  nb::handle minute, nb::handle second) {
+    return MakeTimestamp(Expression(year), Expression(month), Expression(day), Expression(hour),
+                         Expression(minute), Expression(second));
+  }, "year"_a, "month"_a, "day"_a, "hour"_a, "minute"_a, "second"_a,
+     "Build a microsecond timestamp; seconds may have a fraction.");
   module.def("null_if", [](nb::handle a, nb::handle b) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);

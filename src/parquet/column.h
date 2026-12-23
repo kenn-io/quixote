@@ -65,8 +65,8 @@ class ColumnReader {
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
       Type type, bool nullable, int64_t rows,
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
-  // For errors. The name must outlive the reader.
-  void SetName(std::string_view name) { name_ = name; }
+  // For errors. The names must outlive the reader.
+  void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   void StartAt(int64_t row, int64_t page_start = 0) {
@@ -171,13 +171,15 @@ class ColumnReader {
                           std::optional<std::span<const uint32_t>> selection);
   void FilterDeltaStrings(uint32_t rows, uint32_t present, std::span<const int16_t> levels,
                           std::span<uint64_t> matches, uint32_t* offsets);
+  [[noreturn]] void InvalidText() const;
   void CheckDictionaryText(std::span<const uint8_t> entries) const;
+  Column CheckText(Column strings, size_t rows) const;
   void FilterDictionary(std::span<const uint8_t> entries);
   bool MayPassDictionary() const;
   const BoundPlan* dictionary_test_ = nullptr;
   int64_t max_entries_ = 0;
   bool skip_rejected_ = false, entries_rejected_ = false, rejected_page_ = false;
-  std::string_view name_;
+  std::string_view name_, file_;
   std::span<const StringPredicate> string_filters_;
   bool project_strings_ = false, project_lengths_ = false, entry_filters_ = false;
   Buffer dictionary_lengths_;  // One int32 per dictionary entry.

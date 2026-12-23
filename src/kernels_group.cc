@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
 #include "kernels_output.h"
@@ -37,13 +38,14 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
+// From this many groups on, a grouping no longer fits the nearest caches.
+constexpr size_t kLargeGrouping = 4096;
 }  // namespace
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 namespace {
-// Once a grouping no longer fits the nearest caches, load the slot of a later
-// row, and a little later the group it names.
-constexpr size_t kLargeGrouping = 4096, kSlotAhead = 32, kGroupAhead = 16;
+// Of a large grouping, load the slot of a later row, and a little later the group it names.
+constexpr size_t kSlotAhead = 32, kGroupAhead = 16;
 
 // Interns a string column into every `stride`-th entry of `ids` and `valid`.
 // Input is often sorted or clustered, and a string that repeats the one before
@@ -377,7 +379,16 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       const bool wide = WideAggregate(expr);
+      // The bytes that a group stores are three loads away. Each step is fetched for a later row.
+      const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
+      const auto& stored = groups.aggregate_storage.strings;
+      const auto ahead = [&](size_t row) { return &state[size_t(ids[std::min<size_t>(row, rows - 1)]) * aggregates + c]; };
       for (size_t r = 0; r < rows; ++r) {
+        if (prefetch) {
+          __builtin_prefetch(ahead(r + 24), 1, 1);
+          if (const auto* a = ahead(r + 16); a->count) __builtin_prefetch(&stored[a->sum], 1, 1);
+          if (const auto* a = ahead(r + 8); a->count) __builtin_prefetch(stored[a->sum].data(), 1, 1);
+        }
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
                            wide ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage,
@@ -419,8 +430,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   }
 }
 
-Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+namespace {
+std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
@@ -450,6 +462,25 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     }
     columns.push_back(output.Finish());
   }
+  return columns;
+}
+}  // namespace
+
+Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {
+  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count);
+  const auto counted = CountedKey(count_plan);
+  OutputColumn output(budget, count_plan.schema.fields.back(), count);
+  Write(output, Type::Int64, count, [](auto r) { return r; },
+        [&](auto r) { return int64_t{counted == SIZE_MAX || tuples.Valid(begin + r)[counted]}; },
+        [](auto) { return true; });
+  columns.push_back(output.Finish());
+  return MakeBatch(budget, count_plan.schema, count, columns);
+}
+
+Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];
