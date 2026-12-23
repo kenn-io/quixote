@@ -574,6 +574,12 @@ for the per-query numbers and 1 to 64 core scaling.
   nested parentheses or 15 nested subqueries. Windows gives a thread 1 MiB. To
   run deeper statements there, start the thread with a larger stack. Python's own
   threads on macOS already have one.
+- **Columns computed from each other.** If each of some 20 nested subqueries or
+  common table expressions uses a computed column of the one before it twice, the
+  query raises an error. With more uses it takes fewer levels. This holds only for
+  a column that can fail on a row, such as one with decimal arithmetic, integer
+  division or a cast, and for text. Store the result of an inner query in a table
+  first, and go on from there.
 
 SQL handles large multi-join workloads inside tight memory budgets. Drop down
 to the [Python](python.md) or [C++](cpp.md) plan API when you want manual

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <optional>
+#include <unordered_map>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
 #include "quixote/query.h"
@@ -335,17 +336,29 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   if (expr.otherwise) VisitColumnRefs(*expr.otherwise, visit);
   for (const auto& field : expr.fields) VisitColumnRefs(*field, visit);
 }
+// What a column of a subquery is computed from can occur many times in an expression that uses the
+// column. These are one node, and stay one in the copy: `copies` has those that anybody else holds.
+using ExprCopies = std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>>;
 template <typename Map>
-std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map,
+                                              ExprCopies& copies) {
   CheckStack();
   if (!expr) return {};
+  const bool shared = expr.use_count() > 1;
+  if (shared) if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
   auto copy = std::make_shared<BoundExpr>(*expr);
   if (expr->op == Op::Column) copy->column = map(expr->column);
-  copy->left = RemapColumns(expr->left, map);
-  copy->right = RemapColumns(expr->right, map);
-  copy->otherwise = RemapColumns(expr->otherwise, map);
-  for (auto& field : copy->fields) field = RemapColumns(field, map);
+  copy->left = RemapColumns(expr->left, map, copies);
+  copy->right = RemapColumns(expr->right, map, copies);
+  copy->otherwise = RemapColumns(expr->otherwise, map, copies);
+  for (auto& field : copy->fields) field = RemapColumns(field, map, copies);
+  if (shared) copies.emplace(expr.get(), copy);
   return copy;
+}
+template <typename Map>
+std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+  ExprCopies copies;
+  return RemapColumns(expr, map, copies);
 }
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;

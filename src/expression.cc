@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 #include "quixote/error.h"
 
 namespace quixote {
@@ -1768,6 +1770,129 @@ bool ReadsCollected(const Expr& expr) {
   return visit(visit, ExprAccess::Get(expr));
 }
 BoundPlan BindCollected(const BoundPlan&, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
+
+// Whether the operator can fail on a row although its operands did not, or could if its result
+// were stored: text can outgrow the offsets of a batch.
+bool CanFail(const BoundExpr& e) {
+  if (e.op == Op::Column || e.op == Op::Literal || e.op == Op::TypedNull) return false;
+  if (e.type.id() == TypeId::Decimal128 || e.type.has_byte_offsets() || e.type.is_nested()) return true;
+  switch (e.op) {
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Divide:
+    case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
+    case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
+    case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Coalesce: case Op::Greatest: case Op::Least:
+    case Op::Between: case Op::InExprs: case Op::IsIn:
+    case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot: case Op::ShiftRight:
+    case Op::MathFunction: case Op::Atan2: case Op::IsNan: case Op::IsInfinite: case Op::IsFinite:
+      return false;
+    case Op::Modulo: return !e.type.is_floating();
+    case Op::Cast: {
+      const auto from = e.left->type;
+      if (!from.integer_bits()) return !(from == Type::Float32 && e.type == Type::Float64);
+      if (e.type.is_floating()) return false;
+      // Every value fits if the type is wider and does not lose the sign.
+      const bool same = from.is_unsigned_integer() == e.type.is_unsigned_integer();
+      return !(same ? e.type.integer_bits() >= from.integer_bits()
+                    : from.is_unsigned_integer() && e.type.integer_bits() > from.integer_bits());
+    }
+    default: return true;
+  }
+}
+
+// An expression over a computed column contains the column's own expression, once for each use.
+// They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
+// of some nested selects uses a column twice, every level doubles the work.
+struct ExprWalk {
+  struct Seen { uint64_t nodes; bool can_fail; };
+  std::unordered_map<const BoundExpr*, Seen> seen;
+  Seen Of(const BoundExpr& e) {
+    CheckStack();
+    if (const auto known = seen.find(&e); known != seen.end()) return known->second;
+    Seen all{1, CanFail(e)};
+    const auto add = [&](const auto& part) {
+      if (!part) return;
+      const auto one = Of(*part);
+      all.nodes = std::min(all.nodes + one.nodes, uint64_t{1} << 62);
+      all.can_fail |= one.can_fail;
+    };
+    add(e.left); add(e.right); add(e.otherwise);
+    for (const auto& field : e.fields) add(field);
+    return seen.emplace(&e, all).first->second;
+  }
+};
+// How often the expression uses a column that `input` computes.
+size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
+  CheckStack();
+  if (node.op == Op::Column) {
+    const auto field = std::ranges::find(input.schema.fields, node.name, &Field::name);
+    return field != input.schema.fields.end() && input.values[field - input.schema.fields.begin()]->left;
+  }
+  size_t uses = 0;
+  for (const auto* part : {&node.left, &node.right, &node.otherwise}) if (*part) uses += ComputedUses(**part, input);
+  for (const auto& field : node.fields) uses += ComputedUses(ExprAccess::Get(field.second), input);
+  return uses;
+}
+// How many nodes a walk over an expression of the plan meets again, where it is the most.
+uint64_t MostRepeated(const BoundPlan& plan) {
+  uint64_t most = 0;
+  for (const auto& value : plan.values) {
+    ExprWalk walk;
+    const auto nodes = walk.Of(*value).nodes;
+    most = std::max(most, nodes - walk.seen.size());
+  }
+  return most;
+}
+// From how many on computed columns get a stage of their own, and how many are too many where that
+// is not possible: the query would neither end nor notice that it is cancelled.
+constexpr uint64_t kRepeatedNodes = 256, kMostRepeated = uint64_t{1} << 24;
+
+// The same columns, but with the computed ones in a stage of their own, so that expressions read
+// their results. The stage computes every row, also those that a CASE or a filter above it would
+// skip. So a column that can fail stays an expression, now over the columns that the stage passes
+// on. Nothing if there is no other computed column.
+std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
+  ExprWalk walk;
+  const auto stays = [&](const BoundExpr& value) { return !value.left || walk.Of(value).can_fail; };
+  if (std::ranges::all_of(input.values, [&](const auto& value) { return stays(*value); })) return {};
+  auto inner = input;
+  inner.values.clear();
+  inner.schema.fields.clear();
+  std::unordered_map<size_t, size_t> passed;  // from the columns that `input` reads
+  const auto emit = [&](std::shared_ptr<const BoundExpr> value, Field field) {
+    // Nobody refers to these names. The columns above keep theirs.
+    field.name = std::to_string(inner.values.size());
+    inner.values.push_back(std::move(value));
+    inner.schema.fields.push_back(std::move(field));
+    return inner.values.size() - 1;
+  };
+  std::unordered_set<const BoundExpr*> searched;
+  const auto find_columns = [&](auto& self, const std::shared_ptr<const BoundExpr>& e) -> void {
+    CheckStack();
+    if (!e || !searched.insert(e.get()).second) return;
+    if (e->op == Op::Column && !passed.contains(e->column))
+      passed.emplace(e->column, emit(e, {{}, e->type, e->nullable}));
+    self(self, e->left);
+    self(self, e->right);
+    self(self, e->otherwise);
+    for (const auto& field : e->fields) self(self, field);
+  };
+  std::vector<std::shared_ptr<const BoundExpr>> values;
+  ExprCopies copies;
+  for (size_t i = 0; i < input.values.size(); ++i) {
+    const auto& value = input.values[i];
+    if (!stays(*value)) {
+      const auto slot = emit(value, input.schema.fields[i]);
+      values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, slot}));
+      continue;
+    }
+    find_columns(find_columns, value);
+    values.push_back(RemapColumns(value, [&](size_t column) { return passed.at(column); }, copies));
+  }
+  auto outer = StageInput(inner);
+  outer.schema = input.schema;
+  outer.values = std::move(values);
+  return outer;
+}
 }  // namespace
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
@@ -1787,6 +1912,15 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     plan.schema.fields.push_back(std::move(binding.field));
   }
   CheckNames(plan.schema);
+  // Two uses can repeat something. One cannot, whatever the column contains.
+  if (std::ranges::any_of(expressions, [&](const Expr& e) { return ComputedUses(ExprAccess::Get(e), input) > 1; })) {
+    if (const auto repeated = MostRepeated(plan); repeated > kRepeatedNodes) {
+      if (const auto staged = StageComputed(input)) return BindSelect(*staged, expressions);
+      if (repeated > kMostRepeated)
+        throw EngineError(ErrorCode::ResourceLimit,
+            "nested subqueries repeat a computed column too often; store the result of an inner one in a table first");
+    }
+  }
   return plan;
 }
 BoundPlan BindDistinct(const BoundPlan& input) {

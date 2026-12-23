@@ -2230,6 +2230,19 @@ void StringSearchParity() {
   }
 }
 
+// Walked as a tree, this expression has 2^60 nodes.
+void RemappedColumnsKeepSharedParts() {
+  using namespace quixote::detail;
+  std::shared_ptr<const BoundExpr> expr = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false, 7});
+  constexpr int levels = 60;
+  for (int level = 0; level < levels; ++level)
+    expr = std::make_shared<BoundExpr>(BoundExpr{Op::Add, Type::Int64, false, 0, 0, expr, expr});
+  const auto copy = RemapColumns(expr, [](size_t column) { return column + 1; });
+  const auto* node = copy.get();
+  for (int level = 0; level < levels; ++level, node = node->left.get()) CHECK(node->left == node->right);
+  CHECK(node->op == Op::Column && node->column == 8);
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -3069,6 +3082,7 @@ int main() {
     SetOperationOffsetLimits();
     SetOperationSpill();
     NonfiniteStatisticalPartials();
+    RemappedColumnsKeepSharedParts();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();
