@@ -54,8 +54,8 @@ the query uses them.
   elapsed days, `Col("ordered").DateAddDays(Lit(int64_t{7}))` to shift a date,
   `Month()` and `Day()` for calendar parts, and `Col("time").DateTrunc("hour")`
   to bucket timestamps. For text, use `Trim()`, `LTrim()`, `RTrim()`, `Lower()`,
-  `Upper()`, `Concat(other)`, `Replace(old, replacement)` and
-  `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
+  `Upper()`, `Concat(other)`, `Replace(old, replacement)`,
+  `Slice(first, last)` and `SplitPart(delimiter, part)`. `Length()` counts code points and `ByteLength()`
   counts bytes. Use `Expr::RegexpLike`, `Expr::RegexpExtract` and
   `Expr::RegexpReplace` for regular expressions (pass `true` as the third
   argument to `RegexpReplace` to replace every match). See
@@ -113,22 +113,32 @@ the requested columns, return `ImportStream(&stream)` instead of writing a class
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.
+- **Connection pools.** `open` and `Next()` may wait for a server, but not for
+  something that another source keeps between its calls, such as the last connection
+  of a pool. The waiting call holds an I/O thread, and the other source may need that
+  thread before it can finish. C++ uses one I/O thread by default, so two queries at
+  the same time are enough to hang both. More threads only make it less likely. Borrow
+  a connection at the start of each `Next()` and give it back at the end. If a source
+  has to keep its connection, for example for an open cursor, throw an error when the
+  pool is empty instead of waiting.
 - **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
   calls `RequestCancel()` at most once, usually while `Next()` still waits on
   another thread. Make `Next()` return soon, with `std::nullopt` or an
   `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
   `Session::Cancel()` can return while `Next()` still runs, but the query does not
-  end before `Next()` returns. `open` cannot be cancelled, so connect in the first
-  `Next()` instead.
+  end before `Next()` returns. `open` cannot be cancelled, so connect in `Next()`
+  instead.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
   runtime. Its release callback runs when the last reader is done.
 - **Memory.** Quixote borrows your buffers. They do not count toward
   `memory_limit` and appear in `MemoryStats::imported_logical_bytes`. A sort or a
-  join can hold many batches at once, so keep the total size in mind. When a query
-  reads the table twice, the copies that Quixote keeps for the second read do
-  count, and the query fails if they exceed the limit.
+  join can hold many batches at once, so keep the total size in mind. Do not make
+  `Next()` wait until an earlier batch is released. A sort can keep all of them until
+  it has read the last one, so the query would hang. When a query reads the table
+  twice, the copies that Quixote keeps for the second read do count, and the query
+  fails if they exceed the limit.
 
 Quixote checks what it can and fails the query when a check does not hold:
 

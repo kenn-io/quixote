@@ -6,7 +6,7 @@ namespace quixote::detail::parquet_scan {
 class NestedReader {
  public:
   NestedReader(std::shared_ptr<QueryBudget>, ZstdDecoder&, const Field&, int64_t rows,
-               std::span<const NestedLeaf>, std::span<const ColumnRange>, int64_t footer);
+               std::span<const NestedLeaf>, std::span<const ColumnRange>, int64_t footer, std::string_view file);
   ~NestedReader();
   bool Prepare(PageInput&, size_t& quantum);
   bool computing() const;

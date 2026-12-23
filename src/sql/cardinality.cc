@@ -166,6 +166,7 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
 }
 
 bool IsAlwaysNullPredicate(const BoundExpr& expr) {
+  detail::CheckStack();
   if (expr.op == Op::TypedNull) return true;
   if (expr.op == Op::Not) return expr.left && IsAlwaysNullPredicate(*expr.left);
   if (expr.op == Op::Equal || expr.op == Op::NotEqual || expr.op == Op::Less || expr.op == Op::LessEqual) {
@@ -186,6 +187,7 @@ bool IsAlwaysNullPredicate(const BoundExpr& expr) {
 }
 
 void FlattenAnd(const BoundExpr& expr, std::vector<const BoundExpr*>& out) {
+  detail::CheckStack();
   if (expr.op == Op::And && expr.left && expr.right) {
     FlattenAnd(*expr.left, out);
     FlattenAnd(*expr.right, out);
@@ -230,6 +232,7 @@ double EstimateSingleExprSelectivity(
     const BoundExpr& expr,
     double rows,
     const std::vector<ScanColumnStats>& col_stats) {
+  detail::CheckStack();
   switch (expr.op) {
     case Op::Literal:
       return expr.value ? 1.0 : 0.0;
@@ -526,6 +529,7 @@ void ApplyPredicates(double& rows,
 // SUM. A large lower bound on either requires a group with many rows.
 Int128 RequiredGroupSize(const BoundExpr& predicate, const BoundPlan& group,
                          std::span<const ScanColumnStats> columns) {
+  detail::CheckStack();
   if (predicate.op == Op::And) {
     return std::max(RequiredGroupSize(*predicate.left, group, columns),
                     RequiredGroupSize(*predicate.right, group, columns));
@@ -730,6 +734,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
 }
 
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo& memo) {
+  detail::CheckStack();
   const PlanMemoKey key{&input, &plan};
   if (auto it = memo.plans.find(key); it != memo.plans.end()) {
     return it->second;

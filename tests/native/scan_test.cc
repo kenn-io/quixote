@@ -122,6 +122,89 @@ struct SmallPageScan : ScanPlan {
   }
 };
 
+// Every page loses one row to the filter `x > -1`. Context zero reads them all.
+struct FilteredPageScan : ScanPlan {
+  static constexpr uint64_t kPages = 20, kKept = 1000;
+  explicit FilteredPageScan(bool tight) : tight(tight) {}
+  const bool tight;
+  Schema fields{{{"x", Type::Int64, false, {}}}, {}};
+  const Schema& schema() const override { return fields; }
+  struct State : ScanState {
+    const FilteredPageScan& plan;
+    std::shared_ptr<QueryBudget> budget;
+    uint64_t page = 0;
+    MutableBuffer held;
+    std::optional<Batch> filters, output;
+    State(const FilteredPageScan& plan, std::shared_ptr<QueryBudget> budget)
+        : plan(plan), budget(std::move(budget)) {}
+    std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override { return {}; }
+    ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t> selection) override {
+      output = Compact(budget, *filters, selection);
+      return {Columns(*output), true};
+    }
+    ScanResult Next(QueryState&, std::size_t context, uint64_t, ScanWork&) override {
+      if (context || page == kPages) return {ScanStatus::Finished, {}, 0};
+      held = {};
+      auto data = MutableBuffer::Allocate(budget, (kKept + 1) * sizeof(int64_t));
+      for (uint64_t r = 0; r <= kKept; ++r) {
+        const int64_t value = r < kKept ? page * kKept + r : -1;
+        std::memcpy(data.data() + r * sizeof(value), &value, sizeof(value));
+      }
+      Column column{std::move(data).Freeze(), {}, 0};
+      filters = MakeBatch(budget, plan.fields, kKept + 1, {&column, 1});
+      // Leave room to filter this page, but not to copy several of them into one.
+      constexpr uint64_t room = 32 << 10;
+      if (plan.tight) held = MutableBuffer::Allocate(budget, budget->state()->Available() - room);
+      return {ScanStatus::Ready, Columns(*filters), kKept + 1, page++ * (kKept + 1)};
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
+      const ScanProjection&, std::size_t, std::span<const ScanKeyFilter>) const override {
+    return std::make_unique<State>(*this, std::move(budget));
+  }
+};
+
+// A scan combines small batches. Without memory for the copy it has to hand on
+// the batches it kept, one by one, and here the consumer has room for only two.
+void GatheredBatchesArriveOnce(bool tight) {
+  constexpr uint64_t limit = 128 << 20;
+  auto runtime = MakeTestRuntime({2, 1, 2 * limit});
+  Session session(runtime, limit);
+  auto source = std::make_shared<FilteredPageScan>(tight);
+  auto plan = std::make_shared<BoundPlan>(BindFilter(BindInput(source->schema()), Col("x").Greater(Lit(int64_t{-1}))));
+  auto output = std::make_shared<OutputState>();
+  output->internal_sink = output->accepts_gathered = true;
+  output->ordered_output = false;
+  output->max_buffered = 2;
+  auto body = MakePipeline(std::make_shared<Input>(source), plan, output, false, 2, limit).invoke;
+  std::vector<uint64_t> sizes;
+  std::vector<Cell> values;
+  std::size_t blocked = 0;
+  auto query = RuntimeAccess::Start(session, [&, body = std::move(body)](QueryState& state, std::size_t index) {
+    if (output->finished) return InvokeResult::Finished;
+    const auto result = body(state, index);
+    std::lock_guard lock(output->mutex);
+    CHECK(!output->finished || !output->batch);
+    if (output->finished) state.Wake();
+    if (result != InvokeResult::OutputBlocked) return result;
+    // Take one batch each time a producer cannot go on. Either context can be
+    // the last one to finish and wait for the queue.
+    ++blocked;
+    const auto batch = output->TakeBatch();
+    CHECK(batch);
+    sizes.push_back(batch->num_rows());
+    for (const auto& value : Values(Table::FromBatches(source->schema(), {*batch}))) values.push_back(value);
+    return InvokeResult::Ready;
+  }, limit, {}, 2);
+  query->Wait();
+  CHECK(output->finished && !output->failed && blocked == sizes.size());
+  CHECK(values.size() == FilteredPageScan::kPages * FilteredPageScan::kKept);
+  for (std::size_t i = 0; i < values.size(); ++i) CHECK(values[i] == int64_t(i));
+  if (tight) CHECK(sizes == std::vector<uint64_t>(FilteredPageScan::kPages, FilteredPageScan::kKept));
+  else CHECK(sizes.size() < FilteredPageScan::kPages / 2);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 Executor* observed_cpu = nullptr;
 std::unique_ptr<Executor> ObserveCpu(std::size_t count) {
   auto executor = MakeTestExecutor(count);
@@ -639,6 +722,8 @@ void LateTopKLifecycleTests() {
 int main() {
   LateTopKLifecycleTests();
   GroupedBackpressureQuiesces();
+  GatheredBatchesArriveOnce(false);
+  GatheredBatchesArriveOnce(true);
   CutoffSnapshotsStayPaired();
   SmallPages();
   auto runtime = MakeTestRuntime({1, 2, 4 << 20});

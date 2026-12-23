@@ -2,6 +2,7 @@
 #pragma once
 #include <functional>
 #include <mutex>
+#include <span>
 #include <utility>
 #include "quixote/query.h"
 #include "sink.h"
@@ -56,4 +57,6 @@ struct QueryAccess {
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},
                                  SinkOverlap overlap = {});
 };
+// The parts in order, as a balanced tree so that many of them do not nest deeply.
+Query UnionAllInOrder(std::span<const Query> parts);
 }  // namespace quixote::detail

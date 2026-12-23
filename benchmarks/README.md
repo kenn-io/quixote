@@ -97,6 +97,26 @@ A suite keeps one runtime and one session with its tables for all queries of Qui
 as our DuckDB script keeps one connection (`--one-runtime` in the runners). The peak
 memory of a query then comes from a profile of its first, untimed run.
 
+### Single statements
+
+`compare_sql.py` times the statements of a SQL file in Quixote and DuckDB, on one
+or more sets of the same files. Use it whenever a pull request or the notes give a
+time of DuckDB for a statement, so that such times mean the same everywhere. It
+alternates the engines in separate processes, checks that their answers agree, and
+prints a Markdown table with the settings, versions, files and cores below it.
+`--lock` takes a lock file once for each round and lets others in between, so keep a
+round to a few minutes.
+
+```sh
+uv run --no-sync python benchmarks/compare_sql.py statements.sql \
+  --files v1=build/tpch-data/sf10 --files v2=build/tpch-data/sf10-v2 \
+  --threads 32 --max-background-cpus 1 --lock build/machine.lock --out comparison.json
+```
+
+Use files from one writer. DuckDB writes one page for each column chunk and
+PyArrow writes many, and on long strings that alone can change a time by more
+than the encodings do.
+
 ## Publishing results
 
 `scripts/publish_benchmarks.py` writes every time, ratio, version and setting on
@@ -157,7 +177,6 @@ An engine or a set of files without a result needs a `[[gap]]` with the reason.
 `write` fills in the markers and draws the charts, in light and dark. The
 documentation build runs `publish_benchmarks.py check`, which fails if a page or a
 chart differs from the summary.
-
 ## TPC-H and ClickBench files with Parquet V2 encodings
 
 `prepare_parquet.py` rewrites a prepared dataset into a new directory with

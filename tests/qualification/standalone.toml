@@ -14,16 +14,19 @@ simd_kernels_portable_test = ["simd_kernels_portable"]
 parquet_pack_native_test = ["parquet_pack_native"]
 parquet_pack_portable_test = ["parquet_pack_portable"]
 parquet_strings_test = ["parquet_strings"]
+parquet_rejected_pages_test = ["parquet_rejected_pages"]
 write_file_test = ["write_file"]
 parquet_decode_test = ["parquet_decode"]
 parquet_delta_native_test = ["parquet_delta_native"]
 parquet_delta_portable_test = ["parquet_delta_portable"]
 brotli_codec_test = ["brotli_codec"]
 parquet_footer_test = ["parquet_footer"]
+parquet_write_bounds_test = ["parquet_write_bounds"]
 parquet_corpus_plain_test = ["parquet_corpus_plain"]
 filtered_collect_plain_test = ["filtered_collect_plain"]
 filtered_collect_sparse_plain_test = ["filtered_collect_sparse_plain"]
 filtered_collect_coalesced_plain_test = ["filtered_collect_coalesced_plain"]
+topk_cutoff_test = ["topk_cutoff"]
 utf8_check_test = ["utf8_check"]
 masked_projection_test = ["masked_projection"]
 masked_projection_portable_test = ["masked_projection_portable"]
@@ -53,7 +56,8 @@ parallel_test = ["parallel"]
 scan_test = ["scan"]
 grouping_test = [
   "grouping", "grouping_decimal", "grouping_merge",
-  "grouping_distinct_failures", "grouping_distinct_sets", "grouping_distinct_sums",
+  "grouping_distinct_failures", "grouping_distinct_sets", "grouping_distinct_counts",
+  "grouping_distinct_sums",
   "grouping_partitions", "grouping_partition_limits", "grouping_partition_keys", "grouping_partition_inputs",
   "grouping_partition_floats", "grouping_partition_spill", "grouping_partition_spill_serial",
 ]

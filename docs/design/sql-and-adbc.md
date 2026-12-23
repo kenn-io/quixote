@@ -256,6 +256,11 @@ Parquet helpers in `include/quixote/parquet.h`:
 - Reorder ONLY contiguous inner-join / comma-join regions using greedy connected
   table selection over extracted equi-join predicates (including common equality
   conjuncts extracted across all arms of a top-level `OR`, as in TPC-H Q19).
+  `SettleOnNames` looks up the names of each `ON` as soon as the two sides of its
+  join are collected, because the region also holds tables that are joined later. A
+  subquery in `ON` is planned after the region is joined, so it keeps the columns of
+  its own join (`OnScope`). The tables before the join would need a second scope, so
+  it cannot name them.
 - Outer-join pushdown boundaries:
   - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
   - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`
@@ -402,9 +407,13 @@ correlated subquery is not checked for the rows they remove.
     joins `x`, and the result joins `t`. A condition that only reads the left tables
     applies before the subquery is planned for them. The names of both sides are
     known only afterwards, so `PlanLateralJoin` then checks it, and plans again
-    without it if it meant something else. `PlannerState::laterals` keeps that answer
-    and the column names of the subquery's `FROM` for the rest of the statement, so
-    a `LATERAL` inside others is not planned twice for each of them.
+    without it if it meant something else.
+
+    `PlannerState::subquery_facts` keeps that answer, and the column names of the
+    `FROM` of every subquery, for the rest of the statement. The names decide how a
+    subquery is planned, and finding them means planning its `FROM`. Doing that each
+    time would double the work with each level of nesting. The facts go by syntax
+    tree, so a view is parsed once for each statement.
 
     The rewrite reads the outer rows twice. Several subqueries in one expression
     list all take their domains from the rows as they were before the first of them

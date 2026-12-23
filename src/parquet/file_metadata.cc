@@ -188,6 +188,7 @@ const BoundExpr* PhysicalColumn(const BoundExpr* e) {
 template<class StatsAt>
 std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
                             int64_t rows, std::span<const size_t> columns, const StatsAt& stats_at) {
+  CheckStack();
   const bool negated = expr.op == Op::Not;
   const auto& term = negated ? *expr.left : expr;
   if (term.op == Op::Column && term.type == Type::Boolean) {
@@ -664,6 +665,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
       if (!end.value || (is_lower ? cmp > 0 : cmp < 0) || (cmp == 0 && open)) end = {value, open};
     };
     auto intersect = [&](auto&& self, const BoundExpr& expr) -> bool {
+      CheckStack();
       if (expr.op == Op::And) return self(self, *expr.left) && self(self, *expr.right);
       if (expr.op == Op::Between) {
         if (!expr.left || !expr.right || !expr.otherwise) return false;

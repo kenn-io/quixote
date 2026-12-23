@@ -67,13 +67,14 @@ def test_dictionary_filter_checks_rejected_values(tmp_path, damage):
     if damage == "entry":
         pos = data.index(b"three")
         data[pos - 4:pos] = b"\xff" * 4
-        error = "truncated PLAIN string"
+        value, error = "absent", "truncated PLAIN string"
     else:
         chunk = pq.read_metadata(path).row_group(0).column(0)
         end = chunk.dictionary_page_offset + chunk.total_compressed_size
         data[end - 2] |= 3 << 4  # ID 3 in a dictionary with three entries.
-        error = "dictionary index out of bounds"
+        # An entry must match, or the scan skips the page and its IDs.
+        value, error = "one", "dictionary index out of bounds"
     path.write_bytes(data)
     with make_runtime() as runtime, qe.Session(runtime) as session:
         with pytest.raises(ValueError, match=error):
-            session.scan_parquet(path).filter(qe.col("s") == "absent").select(qe.count_rows()).collect()
+            session.scan_parquet(path).filter(qe.col("s") == value).select(qe.count_rows()).collect()

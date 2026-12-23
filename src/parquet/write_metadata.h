@@ -6,6 +6,8 @@
 #include <memory>
 #include <memory_resource>
 #include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "quixote/error.h"
@@ -62,9 +64,16 @@ struct PageSummary {
   std::string_view Lower(std::string_view bounds) const { return bounds.substr(start, lower_size); }
   std::string_view Upper(std::string_view bounds) const { return bounds.substr(start + lower_size, upper_size); }
 };
+// The smallest and largest value of a column chunk as the footer stores them.
+// The bytes of both bounds follow each other in a buffer that all chunks share.
 struct ChunkBounds {
-  std::pmr::string lower, upper;
-  explicit ChunkBounds(std::pmr::memory_resource* resource) : lower(resource), upper(resource) {}
+  size_t start = 0;
+  uint16_t lower_size = 0, upper_size = 0;
+  bool has_lower = false, has_upper = false;
+  // Whether the bound is a value of the chunk and not only a limit.
+  bool lower_exact = false, upper_exact = false;
+  std::string_view Lower(std::string_view bounds) const { return bounds.substr(start, lower_size); }
+  std::string_view Upper(std::string_view bounds) const { return bounds.substr(start + lower_size, upper_size); }
 };
 struct ColumnSummary {
   int64_t offset, compressed = 0, uncompressed = 0;
@@ -72,7 +81,7 @@ struct ColumnSummary {
   int64_t dictionary_bytes = 0;
   int64_t null_count = 0;
   int64_t byte_array_data_bytes = 0;
-  std::shared_ptr<ChunkBounds> bounds;
+  ChunkBounds bounds;
   int64_t nan_count = 0;
   int32_t locations_size = 0, bounds_size = 0;
   int64_t level_count = 0;
@@ -81,7 +90,10 @@ void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int3
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,
     int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding, int32_t repetitions = 0, int32_t row_count = -1);
 int CompareBounds(Type, std::string_view, std::string_view);
+// Appends the footer bounds of a text or binary chunk to `out`. Long values are cut.
+ChunkBounds AppendByteBounds(std::pmr::string& out, Type, std::string_view low, std::string_view high);
 void AppendIndexes(ByteBuffer&, Type, std::span<const PageSummary>, std::string_view values, bool bounds, ColumnSummary&);
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,
-    std::span<const int64_t> rows, std::span<const ColumnSummary> columns, int64_t index_offset = 0);
+    std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds = {},
+    int64_t index_offset = 0);
 }  // namespace quixote::detail::parquet_write
