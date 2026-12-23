@@ -1671,7 +1671,6 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     bool whole = false;  // Has no order of its own, and takes the whole partition in that of others.
   };
   using Functions = std::vector<Function>;
-  const auto unordered = [](const WindowAst& spec) { return !spec.partition_by.empty() && spec.order_by.empty() && !spec.frame; };
   std::vector<Functions> stages;
   for (size_t i = start; i < windows.size(); ++i) {
     const auto same = std::ranges::find_if(stages, [&](const auto& stage) {
@@ -1682,7 +1681,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
   }
   for (auto& totals : stages) {
     const auto& spec = *totals.front().binding->spec;
-    if (!unordered(spec)) continue;
+    if (spec.partition_by.empty() || !spec.order_by.empty()) continue;
     const auto ordered = std::ranges::find_if(stages, [&](const auto& stage) {
       return !stage.empty() && !stage.front().binding->spec->order_by.empty() &&
              std::ranges::equal(stage.front().binding->spec->partition_by, spec.partition_by, [&](const auto& a, const auto& b) {
@@ -1691,6 +1690,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     });
     if (ordered == stages.end()) continue;
     std::erase_if(totals, [&](const Function& function) {
+      if (function.binding->spec->frame) return false;
       const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, {}, {}, {function.binding->win_expr}).upstream;
       if (!detail::IgnoresOrder(plan->upstream->schema, plan->window->functions[0])) return false;
       ordered->push_back({function.binding, true});
@@ -1744,7 +1744,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
         const auto& binding = *function.binding;
         const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
                                              {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
-        ranges = detail::RunsOnRanges(plan->upstream->schema, plan->schema, *plan->window);
+        ranges = detail::RunsOnRanges(plan->upstream->schema, *plan->window);
       }
       parts[ranges ? 0 : 1].push_back(function);
     }

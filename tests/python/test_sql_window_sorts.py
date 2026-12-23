@@ -30,6 +30,11 @@ W = "PARTITION BY p ORDER BY v, id"
     (f"sum(v) OVER (PARTITION BY p) AS a, rank() OVER ({W}) AS b, count(*) OVER (PARTITION BY p) AS c, "
      "count(DISTINCT v) OVER (PARTITION BY p) AS d, min(v) OVER (PARTITION BY p) AS e", 1),
     (f"percent_rank() OVER ({W}) AS a, cume_dist() OVER ({W}) AS b, ntile(2) OVER ({W}) AS c", 1),
+    # A frame of its own keeps a function out of the order of others, wherever it stands.
+    (f"count(*) OVER (PARTITION BY p) AS a, sum(v) OVER (PARTITION BY p RANGE BETWEEN UNBOUNDED PRECEDING AND "
+     f"UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS b, rank() OVER ({W}) AS c", 2),
+    (f"percent_rank() OVER ({W}) AS a, sum(v) OVER (PARTITION BY p ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS b, "
+     "max(v) OVER (PARTITION BY p) AS c", 2),
     (f"sum(d) OVER (PARTITION BY p) AS a, rank() OVER ({W}) AS b", 2),
     # Without partitions a function that needs one thread does not take the others along.
     ("sum(v) OVER (ORDER BY id) AS a, rank() OVER (ORDER BY id) AS b, lag(v) OVER (ORDER BY id) AS c", 1),
@@ -44,6 +49,24 @@ def test_window_functions_share_a_sort(columns, sorts, threads):
         table = result.to_arrow().sort_by("id")
         assert table.to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
         assert [operator["name"] for operator in result.profile.operators].count("Sort") == sorts
+
+
+def test_sharing_a_sort_does_not_hide_an_invalid_frame():
+    query = f"""SELECT count(*) OVER (PARTITION BY p), rank() OVER ({W}),
+                sum(v) OVER (PARTITION BY p RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"""
+    with qe.Session(make_runtime()) as session, pytest.raises(ValueError, match="requires exactly one order key"):
+        session.sql(query, tables={"t": ROWS}).collect()
+
+
+@pytest.mark.parametrize("other", ["sum(d)", "first_value(l)"])
+def test_exact_sums_run_on_all_threads_beside_lists(other):
+    # The other function needs one thread, so the exact sum has a window, and a sort, of its own.
+    # A list that only passes by does not change that.
+    t = ROWS.append_column("l", pa.array([[1]] * 12))
+    query = f"SELECT id, sum(v) OVER (ORDER BY id) AS a, {other} OVER (ORDER BY id) AS b FROM t"
+    with qe.Session(make_runtime(cpu_threads=4)) as session:
+        profile = session.sql(query, tables={"t": t}).collect(profile=True).profile
+        assert [operator["name"] for operator in profile.operators].count("Sort") == 2
 
 
 def test_functions_over_one_window_see_tied_rows_in_one_order():

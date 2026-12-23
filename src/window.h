@@ -40,9 +40,9 @@ struct WindowPlan {
 // A frame keeps partial results for this many rows at a time, as a power of two.
 // Tests lower it on the thread that starts a query.
 inline thread_local unsigned window_frame_block_bits = 12;
-// Whether contexts can evaluate ranges of such a window at the same time. `input` has the columns
-// that the window reads.
-bool RunsOnRanges(const Schema& input, const Schema& output, const WindowPlan& window);
+// Whether contexts can evaluate ranges of such a window without partitions at the same time, if none
+// of the columns that pass through it is nested.
+bool RunsOnRanges(const Schema& input, const WindowPlan& window);
 // Whether a function gives the same results to the last bit for any order of the rows, if its frame
 // is the whole partition.
 bool IgnoresOrder(const Schema& input, const WindowFunction& function);
