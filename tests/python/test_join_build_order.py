@@ -25,12 +25,12 @@ def files(tmp_path_factory):
     path = tmp_path_factory.mktemp("build")
     rows = range(N)
     facts = pa.table({"row": rows, "id": [key_of("id", i) for i in rows], "other": [key_of("other", i) for i in rows],
-                      "zero": [0] * N, "kept": [i % ROWS < 2 for i in rows], "part": [i % 50 for i in rows]})
+                      "zero": [0] * N, "text": ["x"] * N, "kept": [i % ROWS < 2 for i in rows], "part": [i % 50 for i in rows]})
     pq.write_table(facts, path / "facts.parquet", row_group_size=ROWS)
     pq.write_table(pa.table({"p": range(50), "size": [i % 4 for i in range(50)]}), path / "parts.parquet")
     # The last 150 numbers of the facts have no probe row.
-    pq.write_table(pa.table({"u": rows, "key": [i % 600 for i in rows], "none": [0] * N}), path / "probe.parquet",
-                   row_group_size=100)
+    pq.write_table(pa.table({"u": rows, "key": [i % 600 for i in rows], "none": [0] * N, "same": ["x"] * N}),
+                   path / "probe.parquet", row_group_size=100)
     return path
 
 
@@ -79,7 +79,8 @@ def test_visible_order_does_not_depend_on_the_workers(files, workers, key, how):
 @pytest.mark.parametrize("nested", ["inner", "right_semi"])
 @pytest.mark.parametrize(("left_on", "right_on", "gathers"), [
     ("key", "other", True), ("key", "id", False),
-    (["key", "none"], ["other", "zero"], True), (["key", "none"], ["id", "zero"], False)])
+    (["key", "none"], ["other", "zero"], True), (["key", "none"], ["id", "zero"], False),
+    (["key", "same"], ["id", "text"], True)])
 def test_only_a_sorted_key_keeps_the_small_batches_in_order(files, left_on, right_on, gathers, nested):
     expected = joined("inner", right_on if isinstance(right_on, str) else right_on[0])
     with qe.Runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit="1 GiB") as s:
