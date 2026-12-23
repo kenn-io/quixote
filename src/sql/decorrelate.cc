@@ -1844,21 +1844,16 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
     const std::string r_phys = push_win("row_number", RowNumber(), ast.window);
-    // For non-constant bucket counts, map k <= 0 to 0 so N % safe_k raises per evaluated row
+    // For non-constant bucket counts, map k <= 0 to 0 so the division raises per evaluated row
     // while keeping NULL k as NULL.
-    Expr safe_k = IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
-    Expr n_col = Col(n_phys);
-    Expr i_col = Col(r_phys).Subtract(Lit(int64_t{1}));
-    Expr rem = n_col.Modulo(safe_k);
-    Expr q = n_col.Subtract(rem).Divide(safe_k).Cast(Type::Int64);
-    Expr q1 = q.Add(Lit(int64_t{1}));
-    Expr big_rows = rem.Multiply(q1);
-    Expr safe_q = IfElse(q.Equal(Lit(int64_t{0})), Lit(int64_t{1}), q);
-    Expr head_bucket = i_col.Subtract(i_col.Modulo(q1)).Divide(q1).Cast(Type::Int64).Add(Lit(int64_t{1}));
-    Expr tail_off = i_col.Subtract(big_rows);
-    Expr tail_bucket =
-        rem.Add(tail_off.Subtract(tail_off.Modulo(safe_q)).Divide(safe_q).Cast(Type::Int64)).Add(Lit(int64_t{1}));
-    Expr res = IfElse(i_col.Less(big_rows), std::move(head_bucket), std::move(tail_bucket));
+    const bool constant = !k_val.has_param && k_node.op == detail::Op::Literal;
+    Expr k = constant ? k_val.expr : IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
+    // The first n % k buckets have q + 1 rows and the others q. Counting in buckets of q + 1 rows is
+    // right for the first ones and too low after them. Counting the others back from n % k rows
+    // later in buckets of q is right for them and too low before. So the larger count is right.
+    Expr row = Col(r_phys).Subtract(Lit(int64_t{1})), n = Col(n_phys), q = n.IntDivide(k);
+    Expr res = Greatest({row.IntDivide(q.Add(Lit(int64_t{1}))),
+                         row.Subtract(n.Modulo(k)).IntDivide(Greatest({q, Lit(int64_t{1})}))}).Add(Lit(int64_t{1}));
     return {std::move(res), Type::Int64, false, nullptr};
   }
 

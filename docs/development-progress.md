@@ -4328,6 +4328,20 @@ Silicon.
       directory, where ranges may use an eighth of the limit, all of them did with
       1 GiB.
 
+- **`ntile` computes its bucket with five divisions.** The planner writes `ntile(k)`
+  as a formula over the row number and the number of rows. It used one quotient and
+  one remainder in many places, and each use was computed again, partly in floating
+  point. That took more than 1 µs for each row. Now the bucket is the larger of two
+  counts, one in buckets with an extra row and one in buckets without.
+
+  Median of three runs in a warm session, on a busy 128-CPU Threadripper 5995WX
+  host with `-O2`, in milliseconds:
+
+  | `ntile(4)` | 1.5M rows, 1 thread | 15M rows, 32 threads |
+  | --- | ---: | ---: |
+  | by order key | 1,840 → 308 | 2,076 → 734 |
+  | by customer | 2,738 → 423 | 1,444 → 341 |
+
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
   pairs against `a1a29ba1`. It won 13 of 14 pairs. The table gives median
