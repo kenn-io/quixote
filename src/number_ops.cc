@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Operators on whole numbers, and their quotients as DOUBLE, in blocks. Each block has its operands as 64-bit
-// lanes, whatever their type, so one loop for an operator serves all types. The loops of EvaluateExtended and
-// EvaluateExprOp choose operator and type for each row instead, and take whatever this one leaves.
+// Operators on integers and floating-point numbers in blocks. Each block has its operands as 64-bit lanes,
+// whatever their type, so one loop for an operator serves all types of integers, and one FLOAT or DOUBLE. The
+// loops of EvaluateExtended and EvaluateExprOp choose operator and type for each row instead, and take
+// whatever this one leaves.
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <limits>
 
 #include "kernels_ext.h"
@@ -71,6 +73,15 @@ int64_t Remainder(int64_t a, int64_t b) {
   return (a | b) >> 31 ? a % b : static_cast<uint32_t>(a) % static_cast<uint32_t>(b);
 }
 
+// The lane of a floating-point number has its bits, those of a FLOAT as an INTEGER.
+template <class Float>
+Float FromLane(int64_t lane) {
+  if constexpr (sizeof(Float) == 4) return std::bit_cast<float>(static_cast<int32_t>(lane));
+  else return std::bit_cast<double>(lane);
+}
+int64_t ToLane(float value) { return std::bit_cast<int32_t>(value); }
+int64_t ToLane(double value) { return std::bit_cast<int64_t>(value); }
+
 // Calls run(value) or run(value, fails), where value(a, b) is the lane of a result and fails(a, b) says that
 // there is none. A value must be defined for all operands, because a null has any in storage.
 template <class Run>
@@ -88,8 +99,8 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
   };
   switch (expr.op) {
     case Op::Cast: {
-      if (expr.type == Type::Float64)
-        return run([](int64_t a, int64_t) { return std::bit_cast<int64_t>(static_cast<double>(a)); });
+      if (expr.type == Type::Float64) return run([](int64_t a, int64_t) { return ToLane(static_cast<double>(a)); });
+      if (expr.type == Type::Float32) return run([](int64_t a, int64_t) { return ToLane(static_cast<float>(a)); });
       const auto same = [](int64_t a, int64_t) { return a; };
       if (expr.type == Type::UInt64) return run(same, [](int64_t a, int64_t) { return a < 0; });
       if (!HasLanes(expr.type)) return false;
@@ -131,22 +142,86 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
   }
 }
 
+// The same for operators that read floating-point numbers. Each result is that of one operation, so that no
+// compiler joins two of them.
+template <class Float, class Run>
+bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
+  const auto number = [&](const auto& value) {
+    return run([value](int64_t a, int64_t b) { return ToLane(value(FromLane<Float>(a), FromLane<Float>(b))); });
+  };
+  const auto truth = [&](const auto& value) {
+    return run([value](int64_t a, int64_t b) { return int64_t{value(FromLane<Float>(a), FromLane<Float>(b))}; });
+  };
+  // NaN is equal to itself and greater than every number, as in FloatCompare.
+  const auto less = [](Float x, Float y) { return (x < y) | ((x == x) & (y != y)); };
+  const auto equal = [](Float x, Float y) { return (x == y) | ((x != x) & (y != y)); };
+  switch (expr.op) {
+    case Op::Add: return number([](Float x, Float y) { return x + y; });
+    case Op::Subtract: return number([](Float x, Float y) { return x - y; });
+    case Op::Multiply: return number([](Float x, Float y) { return x * y; });
+    case Op::Divide: return number([](Float x, Float y) { return x / y; });
+    case Op::Negate: return number([](Float x, Float) { return -x; });
+    case Op::Modulo: return number([](Float x, Float y) { return std::fmod(x, y); });
+    case Op::IntDivide:
+      return run([](int64_t a, int64_t b) { return ToLane(FromLane<Float>(a) / FromLane<Float>(b)); },
+                 [](int64_t, int64_t b) { return FromLane<Float>(b) == 0; });
+    case Op::Less: return truth(less);
+    case Op::LessEqual: return truth([less](Float x, Float y) { return !less(y, x); });
+    case Op::Equal: return truth(equal);
+    case Op::NotEqual: return truth([equal](Float x, Float y) { return !equal(x, y); });
+    case Op::Abs: return number([](Float x, Float) { return std::abs(x); });
+    case Op::Floor: return number([](Float x, Float) { return std::floor(x); });
+    case Op::Ceil: return number([](Float x, Float) { return std::ceil(x); });
+    case Op::Sign: return run([](int64_t a, int64_t) {
+      const auto x = FromLane<Float>(a);
+      return int64_t{x > 0} - int64_t{x < 0};
+    });
+    case Op::Cast: {
+      if (expr.type == Type::Float64)
+        return run([](int64_t a, int64_t) { return ToLane(static_cast<double>(FromLane<Float>(a))); });
+      if (expr.type == Type::Float32)
+        return run([](int64_t a, int64_t) { return ToLane(static_cast<float>(FromLane<Float>(a))); },
+                   [](int64_t a, int64_t) {
+                     const auto x = FromLane<Float>(a);
+                     return std::isfinite(x) && !std::isfinite(static_cast<float>(x));
+                   });
+      if (!HasLanes(expr.type)) return false;
+      const auto to = RangeOf(expr.type);
+      const auto convert = [&](const auto& whole) {
+        // NaN is not in the range either. The end of a BIGINT is a DOUBLE, but its greatest value is not.
+        const auto fits = [least = static_cast<double>(to.least), end = 2 * static_cast<double>(to.greatest / 2 + 1)](double x) {
+          return x >= least && x < end;
+        };
+        return run([whole, fits](int64_t a, int64_t) {
+          const auto x = whole(static_cast<double>(FromLane<Float>(a)));
+          return fits(x) ? static_cast<int64_t>(x) : 0;
+        }, [whole, fits](int64_t a, int64_t) { return !fits(whole(static_cast<double>(FromLane<Float>(a)))); });
+      };
+      if (expr.value & 1) return convert([](double x) { return RoundHalfToEven(x); });
+      return convert([](double x) { return std::trunc(x); });
+    }
+    default: return false;
+  }
+}
+
 // A quotient is a DOUBLE for whole numbers too.
 void Divide(const Type& left, const Type& right, uint64_t count, Block& a, Block& b, int64_t* to) {
   for (auto [type, lanes] : {std::pair{&left, &a}, std::pair{&right, &b}})
     if (type->integer_bits())
-      for (uint64_t i = 0; i < count; ++i) (*lanes)[i] = std::bit_cast<int64_t>(static_cast<double>((*lanes)[i]));
+      for (uint64_t i = 0; i < count; ++i) (*lanes)[i] = ToLane(static_cast<double>((*lanes)[i]));
   for (uint64_t i = 0; i < count; ++i)
-    to[i] = std::bit_cast<int64_t>(std::bit_cast<double>(a[i]) / std::bit_cast<double>(b[i]));
+    to[i] = ToLane(FromLane<double>(a[i]) / FromLane<double>(b[i]));
 }
 }  // namespace
 
-bool EvaluateIntegers(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count,
+bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count,
                       Selection selection, int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed) {
+  if (!CanLoad(left) || (expr.right && !CanLoad(right))) return false;
+  const auto& type = expr.left->type;
+  const auto& other = expr.right ? expr.right->type : type;
   const auto number = [](const Type& type) { return HasLanes(type) || type == Type::Float64; };
-  const bool divide = expr.op == Op::Divide && number(expr.left->type) && number(expr.right->type);
-  if (!CanLoad(left) || (!divide && !HasLanes(expr.left->type))) return false;
-  if (expr.right && (!CanLoad(right) || (!divide && !HasLanes(expr.right->type)))) return false;
+  const bool divide = expr.op == Op::Divide && number(type) && number(other);
+  if (!divide && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
@@ -171,7 +246,7 @@ bool EvaluateIntegers(const BoundExpr& expr, const Vector& left, const Vector& r
     Divide(expr.left->type, expr.right->type, rows.count, a, b, to);
   });
   const bool null_instead = expr.op == Op::Cast && (expr.value & 2);  // TRY_CAST
-  return VisitOperator(expr, [&](const auto& value, const auto&... fails) {
+  const auto run = [&](const auto& value, const auto&... fails) {
     return each([&](const Rows& rows, const Block& a, const Block& b, int64_t* to) {
       for (uint64_t i = 0; i < rows.count; ++i) to[i] = value(a[i], b[i]);
       (..., [&] {
@@ -190,6 +265,8 @@ bool EvaluateIntegers(const BoundExpr& expr, const Vector& left, const Vector& r
         }
       }());
     });
-  });
+  };
+  if (type == Type::Float32) return VisitFloatOperator<float>(expr, run);
+  return type == Type::Float64 ? VisitFloatOperator<double>(expr, run) : VisitOperator(expr, run);
 }
 }  // namespace quixote::detail
