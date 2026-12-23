@@ -2751,8 +2751,9 @@ void RegisterExpandedParquet(Session& session, std::string name, std::vector<std
   EnableParquetSql(session);
   const auto scan = OpenParquet(session, expanded, std::nullopt);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), expanded, plan.schema(), false);
-  detail::CatalogAccess::Get(session)->LeaveOpened("parquet", std::move(expanded), KeepFooters(plan, now));
+  // First what can fail without harm. Once the name reads the new files, this must not throw.
+  detail::CatalogAccess::Get(session)->LeaveOpened("parquet", expanded, KeepFooters(plan, now));
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), plan.schema(), false);
 }
 
 }  // namespace

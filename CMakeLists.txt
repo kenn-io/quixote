@@ -327,7 +327,7 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_footer COMMAND parquet_footer_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(parquet_footer PROPERTIES LABELS parquet TIMEOUT 60)
-    add_executable(parquet_first_statement_test tests/native/parquet_first_statement_test.cc)
+    add_executable(parquet_first_statement_test tests/native/parquet_first_statement_test.cc tests/support/failing_new.cc)
     target_include_directories(parquet_first_statement_test PRIVATE src tests/support)
     target_link_libraries(parquet_first_statement_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_first_statement COMMAND parquet_first_statement_test)
