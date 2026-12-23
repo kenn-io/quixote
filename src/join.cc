@@ -1349,11 +1349,14 @@ class BuildStore {
           ? chains_[scratch.groups[i]].first : missing;
   }
 
+  // All scan filters of a join together stay within this share of the working
+  // budget, including the rounding to power-of-two word counts.
+  static uint64_t FilterShare(uint64_t limit) { return limit / 64; }
+
   // Let large builds use an exact bitmap when its cost is proportional to
-  // the number of keys. Keep all scan filters for this join within 1/64 of
-  // the working budget, including the rounding to power-of-two word counts.
+  // the number of keys.
   static uint64_t FilterCapacity(size_t rows, QueryState& query) {
-    return std::min(query.budget()->state()->limit / 64,
+    return std::min(FilterShare(query.budget()->state()->limit),
                     std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16)));
   }
 
@@ -2310,7 +2313,7 @@ class GraceJoin {
     if (!owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
     for (; ranged_ < staged_.size(); ++ranged_) {
       store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
-      if (keys_ && !BuildStore::MembershipFits(range_, limit / 64)) return false;
+      if (keys_ && !BuildStore::MembershipFits(range_, BuildStore::FilterShare(limit))) return false;
     }
     return true;
   }
