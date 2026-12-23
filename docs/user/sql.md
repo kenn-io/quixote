@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:35:57Z" }
 ---
 
 # SQL
@@ -135,6 +135,9 @@ and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
 
+Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
+from a `NOT NULL` column.
+
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
 scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
 another statement modified it meanwhile.
@@ -148,6 +151,19 @@ one digit. `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_US`, `TIMESTAMP_NS` and
 while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
+
+`INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
+`MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
+column in `CREATE TABLE`, and work in casts:
+
+- A cast converts every element, key, value or field, so
+  `prices::DECIMAL(9,2)[]` works on a list of text.
+- The fields of a struct go by name. A field that the value does not have becomes
+  null, and one that the type does not have is left out.
+- `TRY_CAST` makes only the element or field null that it cannot convert. A map
+  becomes null if one of its keys cannot be converted.
+- There is no cast between nested types and text, and no array of a fixed size.
+  `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -258,6 +274,10 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
   looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
   `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
+  and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
+  `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
+  before it runs. Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
 - Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
@@ -365,6 +385,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
   `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
   `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- A list of column names after an alias can be shorter than the columns. In
+  `FROM sales AS s(day)` the other columns keep their names. The same holds for
+  `WITH s(day) AS (...)` and `CREATE VIEW s(day) AS ...`.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
@@ -525,6 +548,9 @@ is refused too.
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
   in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
   `WHERE` if no outer join is around it.
+- An alias after a join in parentheses makes one table of it:
+  `SELECT q.day FROM (sales JOIN shops USING (shop)) AS q`. The names `sales` and
+  `shops` do not reach outside. If both have a column `id`, the second is `q.id_1`.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
@@ -588,6 +614,10 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
+- **Large constants.** An argument of `range` or `generate_series` and the
+  default of `lag` or `lead` are computed while SQL plans the statement. That can
+  take up to 16 MiB for each of them, enough for a text of about 3 million
+  characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
   limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
   under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and

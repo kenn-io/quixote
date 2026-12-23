@@ -2,12 +2,12 @@
 type: Guide
 title: "Alpha release preparation"
 description: "Prepare, qualify, assemble, and publish source, wheel, and C++ SDK release artifacts."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:46:10Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Alpha release preparation
 
-A release delivers one source distribution, twelve tested wheels, relocated
+A release delivers one source distribution, fifteen tested wheels, relocated
 Linux and macOS C++ SDKs, and a user guide built from that source. The current
 development version is not the final alpha, and building candidates does not
 authorize publication. Write the release's section of
@@ -27,7 +27,7 @@ Before freezing an alpha, record these values in its release receipt:
 | CMake version | Numeric release base agrees with Python (`0.5.1` here; `0.1.0` for `0.1.0a1`) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
-| Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
+| Platforms | CPython 3.11–3.15; Linux x86-64 manylinux 2.28; macOS arm64 target 15; Windows x86-64 |
 | Actual execution | Name the OS/runtime used; a deployment target is not an OS execution result |
 
 Do not change identity after qualification while keeping old receipts. Name
@@ -95,7 +95,7 @@ metadata, and do not hand-edit wheel filenames or deployment tags.
    ```
 
    Replace the placeholders with the producer's actual run and revision, and
-   reuse the same command locally and in CI. The script validates all twelve
+   reuse the same command locally and in CI. The script validates all fifteen
    wheels against the source and execution receipts, verifies native capsules
    and installed SDK inventories, and preserves SDKs, guide, runnable examples,
    notices, and checksums. Existing output is never replaced, and failed
@@ -167,7 +167,7 @@ the experimental API, and identify any missing gate explicitly.
 
 ## PyPI Trusted Publishing
 
-`.github/workflows/publish.yml` publishes the verified sdist and twelve wheels
+`.github/workflows/publish.yml` publishes the verified sdist and fifteen wheels
 from `quixote-alpha-candidate` through PyPI OIDC Trusted Publishing
 (`id-token: write`) in the `pypi` GitHub environment. Before cutting the first
 release, a maintainer registers a pending publisher on PyPI:

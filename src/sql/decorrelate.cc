@@ -868,6 +868,24 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
+bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
+    return AstStructurallyEqual(x, y, cols);
+  }) && std::ranges::equal(a.order_by, b.order_by, [&](const auto& x, const auto& y) {
+    return x.descending == y.descending && x.nulls_first == y.nulls_first && AstStructurallyEqual(x.expr, y.expr, cols);
+  });
+}
+
+bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  if (!a.frame || !b.frame) return !a.frame && !b.frame;
+  const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
+    return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
+           (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
+  };
+  return a.frame->unit == b.frame->unit && a.frame->exclude == b.frame->exclude &&
+         same_bound(a.frame->start, b.frame->start) && same_bound(a.frame->end, b.frame->end);
+}
+
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
   if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
     auto physical = [&](const ExprAst& c) {
@@ -895,30 +913,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
   if (a.window) {
-    const auto& wa = *a.window;
-    const auto& wb = *b.window;
-    if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
-    if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
-    for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
-    }
-    for (size_t i = 0; i < wa.order_by.size(); ++i) {
-      const auto& oa = wa.order_by[i];
-      const auto& ob = wb.order_by[i];
-      if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
-    }
-    if (wa.frame.has_value() != wb.frame.has_value()) return false;
-    if (wa.frame) {
-      const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
-        return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
-               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
-      };
-      if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
-          !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
-        return false;
-      }
-    }
+    if (detail::FoldAscii(a.window->ref_name) != detail::FoldAscii(b.window->ref_name)) return false;
+    if (!SameWindowKeys(*a.window, *b.window, cols) || !SameWindowFrame(*a.window, *b.window, cols)) return false;
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
@@ -1196,7 +1192,7 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
   }
   std::optional<Type> result;
   for (const auto& [v, pos] : vals) {
-    if (v->is_untyped_null) continue;
+    if (v->is_untyped_null || IsQuotedStringLiteral(*v)) continue;
     Type t = v->type;
     if (any_float && t.id() == TypeId::Decimal128) {
       t = Type::Float64;
@@ -1205,6 +1201,8 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
     }
     result = result ? CommonSqlType(*result, t, pos) : t;
   }
+  for (const auto& [v, pos] : vals)
+    if (!v->is_untyped_null && IsQuotedStringLiteral(*v)) result = WithQuotedLiteral(result, *v, pos);
   return result;
 }
 // True when an untyped-null expression contains no conditions or operands that
@@ -1304,7 +1302,15 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
   if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
-  return CastTo(st, std::move(val), target, pos, false);
+  const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
+  auto converted = CastTo(st, std::move(val), target, pos, false);
+  // As for a date, a quoted text that is no number is an error even if no row is read.
+  try {
+    if (quoted) converted.expr = *FoldConstant(st.session, std::move(converted.expr), target);
+  } catch (const EngineError&) {
+    Fail(quoted->pos, "'" + quoted->text + "' cannot be converted to " + target.ToString());
+  }
+  return converted;
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -1333,6 +1339,17 @@ void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices
   for (size_t idx : indices) RecordParamIndex(st, idx, target, false);
 }
 
+bool IsQuotedStringLiteral(const BoundVal& v) {
+  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+}
+
+// The type of values of which `typed` is that of all but the quoted literals. A quoted literal beside a
+// number, a date or the like is one too: id = '5'. Beside text, or alone, it is text.
+Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos) {
+  if (!typed) return quoted.type;
+  return QuotedStringCoercesTo(*typed) || IsNumeric(*typed) ? *typed : CommonSqlType(*typed, quoted.type, pos);
+}
+
 bool QuotedStringCoercesTo(const Type& t) {
   return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
          t == Type::Boolean || t.is_binary();
@@ -1347,12 +1364,10 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
   if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
   if (a.type == b.type) return {std::move(a), std::move(b)};
-  // SQL string literal compared/unified with Date, Timestamp, Decimal, or Boolean
-  if (a.literal_ast && a.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(b.type)) {
-    return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
-  }
-  if (b.literal_ast && b.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(a.type)) {
-    return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
+  if (IsQuotedStringLiteral(a) != IsQuotedStringLiteral(b)) {
+    auto& quoted = IsQuotedStringLiteral(a) ? a : b;
+    const auto type = WithQuotedLiteral((IsQuotedStringLiteral(a) ? b : a).type, quoted, pos);
+    return {CoerceTo(st, std::move(a), type, pos), CoerceTo(st, std::move(b), type, pos)};
   }
   // SQL integer literals meeting Decimal128 keep their own digit count (so COALESCE(d, 0)
   // and CASE ... ELSE 0 stay narrow instead of widening to 19 integer digits).
@@ -1679,11 +1694,6 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
   return false;
 }
 
-bool IsQuotedStringLiteral(const BoundVal& v) {
-  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
-}
-
-
 // Infers a comparison type across a probe and candidate list independently of candidate order,
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
 // Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
@@ -1722,13 +1732,9 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
     }
     typed = typed.value_or(Type::Int32);
   }
-  // Quoted strings coerce only to DATE/TIMESTAMP/DECIMAL/BOOLEAN/text; mixing them with other
-  // non-text types (e.g. INT) still fails type checking via CommonSqlType.
   auto check_quoted = [&](const BoundVal& v) {
-    if (!IsQuotedStringLiteral(v)) return;
-    if (exact_decimals) return;  // parsed as Decimal128 below
-    if (typed->is_text() || QuotedStringCoercesTo(*typed)) return;
-    (void)CommonSqlType(*typed, v.type, pos);
+    // With exact decimals, it is parsed as one below.
+    if (IsQuotedStringLiteral(v) && !exact_decimals) (void)WithQuotedLiteral(typed, v, pos);
   };
   check_quoted(probe);
   for (const auto& it : items) check_quoted(it);
@@ -1858,21 +1864,16 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
     const std::string r_phys = push_win("row_number", RowNumber(), ast.window);
-    // For non-constant bucket counts, map k <= 0 to 0 so N % safe_k raises per evaluated row
+    // For non-constant bucket counts, map k <= 0 to 0 so the division raises per evaluated row
     // while keeping NULL k as NULL.
-    Expr safe_k = IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
-    Expr n_col = Col(n_phys);
-    Expr i_col = Col(r_phys).Subtract(Lit(int64_t{1}));
-    Expr rem = n_col.Modulo(safe_k);
-    Expr q = n_col.Subtract(rem).Divide(safe_k).Cast(Type::Int64);
-    Expr q1 = q.Add(Lit(int64_t{1}));
-    Expr big_rows = rem.Multiply(q1);
-    Expr safe_q = IfElse(q.Equal(Lit(int64_t{0})), Lit(int64_t{1}), q);
-    Expr head_bucket = i_col.Subtract(i_col.Modulo(q1)).Divide(q1).Cast(Type::Int64).Add(Lit(int64_t{1}));
-    Expr tail_off = i_col.Subtract(big_rows);
-    Expr tail_bucket =
-        rem.Add(tail_off.Subtract(tail_off.Modulo(safe_q)).Divide(safe_q).Cast(Type::Int64)).Add(Lit(int64_t{1}));
-    Expr res = IfElse(i_col.Less(big_rows), std::move(head_bucket), std::move(tail_bucket));
+    const bool constant = !k_val.has_param && k_node.op == detail::Op::Literal;
+    Expr k = constant ? k_val.expr : IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
+    // The first n % k buckets have q + 1 rows and the others q. Counting in buckets of q + 1 rows is
+    // right for the first ones and too low after them. Counting the others back from n % k rows
+    // later in buckets of q is right for them and too low before. So the larger count is right.
+    Expr row = Col(r_phys).Subtract(Lit(int64_t{1})), n = Col(n_phys), q = n.IntDivide(k);
+    Expr res = Greatest({row.IntDivide(q.Add(Lit(int64_t{1}))),
+                         row.Subtract(n.Modulo(k)).IntDivide(Greatest({q, Lit(int64_t{1})}))}).Add(Lit(int64_t{1}));
     return {std::move(res), Type::Int64, false, nullptr};
   }
 
@@ -2483,6 +2484,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        // The rules below go by the types. So a quoted number gets the type of the other one first.
+        if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), r.type, ast.pos);
+        if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), l.type, ast.pos);
         // DATE - DATE is a number of days. DATE plus or minus an integer is the
         // date that many days away; an integer minus a date has no meaning.
         if ((op == "+" || op == "-") && (l.type.is_date() || r.type.is_date())) {

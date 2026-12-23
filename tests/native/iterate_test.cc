@@ -822,9 +822,7 @@ void TestPartsThatARoundDoesNotReach(std::size_t workers) {
 // The seed meets a limit after a round has begun to read a stream, which would block forever. The step reads
 // it twice.
 void TestLimitWhileASharedStreamBlocks(std::size_t workers) {
-  // Skipped, because it finds a fault that is still open, and then hangs: a context can start to read the stream
-  // while it holds a finished row of the join. The row waits for the stream, and the limit is never met.
-  if (workers) return;
+  if (workers == 1) return;  // the caller does not take its row, so this context never begins the round
   Engine engine(workers);
   const auto batch = engine.Ints({"n"}, {{1}}).batches()[0];
   // Each batch waits in a stage of its own while the caller has only the first one.

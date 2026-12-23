@@ -827,6 +827,19 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return result;
   }
 
+  // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
+  // the merge and others not. The query then fails, but contexts that wait for the lock get it before
+  // the runtime knows. So the state is marked first, and they leave it alone.
+  class StateLock : public std::unique_lock<std::mutex> {
+   public:
+    explicit StateLock(Pipeline& pipeline) : unique_lock(pipeline.mutex_), broken_(pipeline.broken_) {}
+    ~StateLock() { if (std::uncaught_exceptions() > exceptions_) broken_ = true; }
+
+   private:
+    std::atomic<bool>& broken_;
+    const int exceptions_ = std::uncaught_exceptions();
+  };
+
   template<bool spillable>
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
@@ -850,8 +863,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     };
     {
       WakeGuard wake_guard{query, wake_after_lock};
-      std::unique_lock lock(mutex_);
+      StateLock lock(*this);
       if (output_->stopped) return InvokeResult::Finished;
+      // The runtime ends the query as soon as it has the error. Cancelled would be another one.
+      if (broken_) return InvokeResult::Waiting;
       if (output_->failed) return InvokeResult::Cancelled;
       if (spillable && spill_->coordinating) return InvokeResult::Waiting;
       if (DrainOrdered() && ordered_waiting_) {
@@ -1001,7 +1016,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        work = Acquire<spillable>(query, index, remaining, wake_after_lock);
+        work = Acquire<spillable>(query, remaining, wake_after_lock);
         if (!work) {
           if (eof_ && active_ == 0) {
             if (ordered_.empty()) return InvokeResult::Ready;
@@ -1036,7 +1051,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const auto batches = replay->batches();
       if (ordinal >= batches.size()) {
         {
-          std::lock_guard lock(mutex_);
+          StateLock lock(*this);
           eof_ = true;
           replay_.reset();
           --active_;
@@ -1073,7 +1088,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       auto* const held = held_ ? &(*held_)[index] : nullptr;
       if (held && held->due) {
-        std::unique_lock lock(mutex_);
+        StateLock lock(*this);
         HandOn(query, slot, *held, SIZE_MAX, lock, true);
         return InvokeResult::Ready;
       }
@@ -1097,7 +1112,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
         bool wake_all = false;
         {
-          std::lock_guard lock(mutex_);
+          StateLock lock(*this);
           if (!plan_->aggregate) {
             ordered_.Reserve(slot, next.ordinal, next.rows);
             ordered_.Publish(slot, {});
@@ -1118,7 +1133,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (next.status != ScanStatus::Ready) {
         // Nothing more comes from the row group that these rows are from.
         if (held && (next.status == ScanStatus::Finished || (next.status == ScanStatus::Waiting && next.first_in_group))) {
-          std::unique_lock lock(mutex_);
+          StateLock lock(*this);
           held->ended = next.status == ScanStatus::Finished;
           const bool more = held->ended && !held->pieces.empty();
           HandOn(query, slot, *held, SIZE_MAX, lock, more);
@@ -1126,7 +1141,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
         bool wake_all = false;
         {
-          std::lock_guard lock(mutex_);
+          StateLock lock(*this);
           --active_;
           // A pending scan read wakes its own context. The last active reader
           // must also wake context zero if it was waiting to start a flush.
@@ -1344,7 +1359,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     bool wake_all = false;
     {
-      std::lock_guard lock(mutex_);
+      StateLock lock(*this);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       // A context may append groups only once the parallel merge is certain:
       // it then costs no merge that would not run anyway. That merge runs
@@ -1455,6 +1470,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q);
+            // A spill would write the queued rows too, and with them the groups that the limit drops.
+            if (!spillable && GroupLimit() && g.size() >= seen - seen / 16) radix_->Defer();
             radix_active_.store(true, std::memory_order_release);
           }
         }
@@ -1731,7 +1748,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (batch)
       for (const auto& c : Columns(*batch)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
     const bool last = rows >= Held::small_batch || bytes >= Held::max_bytes || end_of_group;
-    std::unique_lock lock(mutex_);
+    StateLock lock(*this);
     const bool follows = !pieces.empty() && pieces.back().ordinal + pieces.back().extent == ordinal;
     // What is held goes out now, and the new piece stays, unless they fit together.
     size_t count = 0;
@@ -1980,8 +1997,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   template<bool spillable>
-  std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining, bool& wake_producer) {
-    if (eof_ || import_failed_) return {};
+  std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
+    if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
       position_ = 0;
@@ -1993,7 +2010,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           eof_ = true;
         }
       } else if (input_->source_replay) {
-        if (!input_->source_replay->Pull(query, context, input_, current_)) return {};
+        if (!input_->source_replay->Pull(query, input_, current_)) return {};
         eof_ = !current_;
       } else if (input_->channel) {
         auto& channel = *input_->channel;
@@ -2014,7 +2031,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (reading_) return {};
         if (!received_ready_) {
           reading_ = true;
-          query.StartIO(context, [self = shared_from_this(), &query] {
+          query.StartStreamRead([self = shared_from_this(), &query] {
             std::optional<Batch> batch;
             try { batch = self->input_->source->Next(); }
             catch (const EngineError& error) {
@@ -2024,7 +2041,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
               throw EngineError(ErrorCode::Type, "source batch schema changed");
             }
             {
-              std::lock_guard lock(self->mutex_);
+              StateLock lock(*self);
               self->received_ = std::move(batch);
               self->received_ready_ = true;
               self->reading_ = false;
@@ -2040,13 +2057,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        // The import checks the batch. If it throws, other contexts can get here
-        // before the query stops. They must not read the rejected batch, read on
-        // or publish a result without it.
         const auto received = std::exchange(current_, std::nullopt);
-        import_failed_ = true;
         current_ = ImportBatch(budget_, resource_.get(), *received);
-        import_failed_ = false;
       }
     }
     if (eof_) return {};
@@ -2561,6 +2573,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       pruning = true;
       return InvokeResult::Ready;
     }
+    // The partitions still to come need the memory of the groups that the limit dropped.
+    if (target && GroupLimit()) target->ShrinkToFit();
     pruning = false;
     claim = SIZE_MAX;
     lock.lock();
@@ -3947,7 +3961,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t position_ = 0;
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
-  bool import_failed_ = false;
+  // See StateLock.
+  std::atomic<bool> broken_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;
@@ -5386,10 +5401,6 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
-        // Replay reads belong to all readers and own their state independently.
-        // The next branch can consume cached rows while that read is pending.
-        const auto replay = stage.source_input ? stage.source_input->source_replay : nullptr;
-        if (replay && replay->ReadingOn(index)) release();
         return InvokeResult::Waiting;
       }
       release();
