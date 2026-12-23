@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include "quixote/batch.h"
 
@@ -22,5 +23,17 @@ size_t FormatDecimal(__int128 value, int scale, char* out);
 // The shortest digits that read back as the same number: 0.1, 100000.0, 1e+16, nan.
 size_t FormatFloat(double value, char* out);
 size_t FormatFloat(float value, char* out);
+
+// A BLOB in text, as DuckDB writes it. Printable ASCII stands for itself. A quote, a backslash and every
+// other byte is written as \xAA, with two hexadecimal digits. Parsing takes any other ASCII character as it
+// is. ParsedBlobSize gives nothing for a byte that is not ASCII or a backslash without its digits, and
+// ParseBlob takes only a text that has a size.
+std::optional<size_t> ParsedBlobSize(std::string_view text);
+void ParseBlob(std::string_view text, char* out);
+size_t FormattedBlobSize(std::string_view bytes);
+void FormatBlob(std::string_view bytes, char* out);
+inline constexpr std::string_view kInvalidBlobText =
+    "invalid cast: a string cannot be converted to binary. Write a backslash, and a byte that is not ASCII, as \\xAA, "
+    "or use encode() for the UTF-8 bytes of a string";
 
 }  // namespace quixote::detail

@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-11T16:05:22Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
 ---
 
 # Behavior and limits
@@ -96,6 +96,9 @@ LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
 limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+Casts between text and binary types keep the bytes, as in Arrow. A cast to text
+raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
+A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
 
 Integer arithmetic uses the wider operand type when signedness matches. For mixed
 signedness it uses the smallest signed type that can hold both ranges. Combining

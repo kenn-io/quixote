@@ -1103,6 +1103,9 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::ParseDecimal:
     case Op::FormatDecimal:
     case Op::ParseBoolean:
+    case Op::ParseBlob:
+    case Op::FormatBlob:
+    case Op::DecodeUtf8:
       break;
     default:
       return false;
@@ -1281,7 +1284,8 @@ bool IsPureUntypedNullExpr(const Expr& expr) {
   return IsPureUntypedNullNode(detail::ExprAccess::Get(expr));
 }
 
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
+// CAST, which can also do what SQL does not do on its own.
+static BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast) {
   RecordParamType(st, val, target);
   if (val.is_untyped_null) {
     return FoldConstantVal(
@@ -1293,6 +1297,14 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, boo
   return FoldConstantVal(
       st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast, try_cast), target, false, nullptr, {},
            val.has_param});
+}
+
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
+  // upper(b) must not change the letters in the \xAA of a BLOB. Only a quoted literal turns into one.
+  const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
+  if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
+    Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
+  return CastTo(st, std::move(val), target, pos, false);
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -1323,7 +1335,7 @@ void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices
 
 bool QuotedStringCoercesTo(const Type& t) {
   return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
-         t == Type::Boolean;
+         t == Type::Boolean || t.is_binary();
 }
 
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
@@ -2864,7 +2876,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto c = std::ranges::find(cols, node.name, &ColumnRef::physical);
         if (c != cols.end() && c->untyped_null) inner = {LitNull(target), target, false, nullptr};
       }
-      auto out = CoerceTo(st, std::move(inner), target, ast.pos, ast.flag);
+      auto out = CastTo(st, std::move(inner), target, ast.pos, ast.flag);
       // An explicit CAST fixes the value's SQL type, even when it matches the literal's
       // default type (e.g. CAST(1 AS BIGINT) or CAST('1' AS VARCHAR)).
       out.literal_ast = nullptr;
