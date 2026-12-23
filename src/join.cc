@@ -2084,7 +2084,8 @@ class GraceJoin {
  public:
   GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
       : plan_(plan), budget_(budget), r_(r),
-        contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1), staged_(r),
+        contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
+        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
 
   bool spilled() const { return spilled_; }
@@ -2307,10 +2308,11 @@ class GraceJoin {
   // row shows whether it does. Until then keep a build that is small beside the
   // limit, because other operators need memory too. Rows borrowed from Arrow
   // may keep far more memory alive than they show. Keys that are already too
-  // far apart for any bitmap decide at once.
+  // far apart for any bitmap decide at once. With little memory for each
+  // context, the scan that such a join leaves running takes what a sort needs.
   bool MaySettleLater(const BuildStore& store, const JoinFilters* filters) {
     const auto limit = budget_->state()->limit;
-    if (!owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
+    if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
     for (; ranged_ < staged_.size(); ++ranged_) {
       store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
       if (keys_ && !BuildStore::MembershipFits(range_, BuildStore::FilterShare(limit))) return false;
@@ -2773,6 +2775,7 @@ class GraceJoin {
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource* r_;
   const size_t contexts_;
+  const bool roomy_;
   size_t building_ = 0, next_build_ = 0, built_ = 0;
   bool probing_ = false;
   uint32_t position_ = 0, published_ = 0, unmatched_ = 0;
