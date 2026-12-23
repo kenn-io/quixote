@@ -26,6 +26,13 @@
 #include "test_platform.h"
 
 namespace {
+std::vector<quixote::detail::parquet_scan::ColumnRange> Chunks(
+    const quixote::detail::parquet_scan::FileMetadata& file, size_t group) {
+  std::vector<quixote::detail::parquet_scan::ColumnRange> chunks;
+  for (size_t c = 0; c < file.schema.fields.size(); ++c) chunks.push_back(file.groups.at(group).Column(c));
+  return chunks;
+}
+
 // Cancellation arrives after the first blocking read or available cached prefix.
 class CancelAfterReadFile final : public quixote::detail::parquet_scan::File {
  public:
@@ -351,7 +358,7 @@ void IndexedPageReads() {
   auto file = std::make_shared<CountingFile>();
   file->source = OpenFile(path);
   const auto metadata = ReadMetadata(*file->source, {});
-  const auto& columns = metadata.groups.front().columns;
+  const auto columns = Chunks(metadata, 0);
   auto read = [&](auto& value, int64_t offset, size_t size) {
     std::vector<uint8_t> buffer(size);
     file->source->Read(offset, std::as_writable_bytes(std::span(buffer)));
@@ -363,7 +370,7 @@ void IndexedPageReads() {
   std::vector<format::OffsetIndex> offsets(2);
   for (size_t c = 0; c < 2; ++c) {
     const auto& col = columns[c];
-    const auto& indexes = metadata.groups.front().indexes[c];
+    const auto& indexes = metadata.groups.front().Indexes(c);
     format::ColumnIndex bounds;
     CHECK(indexes.bounds.offset >= columns.back().offset + columns.back().length);
     read(bounds, indexes.bounds.offset, indexes.bounds.length);
@@ -499,7 +506,7 @@ void ColdChunkReads(const char* dir, Session& session, const std::vector<Cell>& 
     if (match) CHECK(Values(result) == matching);
     else CHECK(!result.num_rows());
     for (size_t g = 1; g < layout.groups.size(); ++g) {
-      const auto& chunks = layout.groups[g].columns;
+      const auto chunks = Chunks(layout, g);
       CHECK(chunks[1].length > chunks[0].length / 4);
       size_t calls = 0;
       for (auto [offset, bytes] : file->reads) {
@@ -523,7 +530,7 @@ void ColdChunkReads(const char* dir, Session& session, const std::vector<Cell>& 
   file->reads.clear();
   CHECK(!rejected.Select({Col("gap")}).Collect({{}, 1}).num_rows());
   for (const auto& group : layout.groups) {
-    const auto& gap = group.columns[1];
+    const auto& gap = group.Column(1);
     for (auto [offset, bytes] : file->reads)
       CHECK(offset + static_cast<int64_t>(bytes) <= gap.offset || offset >= gap.offset + gap.length);
   }
@@ -564,7 +571,7 @@ void FilteredReadPairs() {
   auto file = std::make_shared<CountingFile>();
   file->source = OpenFile(path);
   const auto metadata = ReadMetadata(*file->source, {});
-  const auto& columns = metadata.groups.at(0).columns;
+  const auto columns = Chunks(metadata, 0);
   uint64_t scalar_peak = 0;
   for (bool partial : {false, true}) for (bool adjacent : {false, true}) {
     file->partial = partial;

@@ -222,14 +222,11 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     std::size_t output_columns, std::size_t contexts, uint64_t cap);
 
 struct Partition {
-  Partition(std::string path, const LocalFile& file, FileMetadata&& metadata,
-            const std::shared_ptr<MemoryLedger>& ledger)
-      : path(std::move(path)), version(file.version()), layout(std::move(metadata)),
-        charge(ledger, metadata.footer_bytes) {}
+  Partition(std::string path, const LocalFile& file, FileMetadata&& metadata)
+      : path(std::move(path)), version(file.version()), layout(std::move(metadata)) {}
   std::string path;
   LocalFile::Version version;
   FileLayout layout;
-  MetadataCharge charge;
 };
 
 // Each extra ticket starts another range in the preceding ticket's group.
@@ -414,11 +411,11 @@ class State final : public ScanState {
 struct BoundMetadata {
   BoundMetadata(const File& file, std::shared_ptr<MemoryLedger> ledger,
                 const std::optional<std::vector<std::string>>& columns)
-      : data(ReadMetadata(file, columns)), charge(std::move(ledger), data.footer_bytes) {}
+      : data(ReadMetadata(file, columns, false, std::move(ledger))) {}
   BoundMetadata(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
                 std::optional<std::vector<std::string>> columns)
-      : data{}, charge(ledger, 0) {
-    DatasetMetadataReader reader(std::move(columns));
+      : data{} {
+    DatasetMetadataReader reader(std::move(columns), std::move(ledger));
     parts.reserve(paths.size());
     uint64_t ordinal = 0;
     for (const auto& path : paths) {
@@ -444,12 +441,11 @@ struct BoundMetadata {
         group.file_index = parts.size();
         data.groups.push_back(std::move(group));
       }
-      parts.push_back(std::make_unique<Partition>(std::move(absolute), input, std::move(part), ledger));
+      parts.push_back(std::make_unique<Partition>(std::move(absolute), input, std::move(part)));
     }
   }
 
   FileMetadata data;
-  MetadataCharge charge;
   std::vector<std::unique_ptr<Partition>> parts;
 };
 
@@ -508,7 +504,7 @@ class Plan final : public ScanPlan {
     int64_t low = 0, high = 0;
     for (size_t i = 0; i < metadata.groups.size(); ++i) {
       const auto& group = metadata.groups[i];
-      const auto bounds = IntegerBounds(group.columns[key], Layout(group).encodings[key]);
+      const auto bounds = IntegerBounds(group.Column(key), Layout(group).encodings[key]);
       // Statistics nominate a short run of contiguous groups. Release requires
       // proof from the data and definition levels of every group.
       if (!bounds || group.rows <= 0 || group.rows > 131072 ||
@@ -529,7 +525,7 @@ class Plan final : public ScanPlan {
   // Adds the most that a reader holds for one column of a row group, other than
   // the text it decodes. False if the file does not tell.
   bool AddReader(WorkingBound& bytes, WorkingBound& pages, uint64_t& brotli, const RowGroup& group, size_t c) const {
-    const auto& column = group.columns[c];
+    const auto& column = group.Column(c);
     if (column.external || column.encrypted || !column.supported_encoding ||
         column.values != group.rows || column.length < 0 || column.uncompressed_bytes < 0 ||
         column.codec == Codec::Unsupported) return false;
@@ -571,10 +567,10 @@ class Plan final : public ScanPlan {
       smallest_group = std::min<uint64_t>(smallest_group, group.rows);
       WorkingBound bytes(cap), pages(cap);
       for (size_t i : projection.outputs) {
-        const auto& column = group.columns[i];
+        const auto& column = group.Column(i);
         if (!AddReader(bytes, pages, brotli, group, i)) return {};
-        if (may_split && !group.indexes.empty()) {
-          const auto& offsets = group.indexes[i].offsets;
+        if (may_split && group.indexed) {
+          const auto& offsets = group.Indexes(i).offsets;
           if (offsets.valid(Layout(group).footer_start)) pages.Add(offsets.length, 40);
         }
         if (metadata.schema.fields[i].type.has_byte_offsets()) {
@@ -628,7 +624,7 @@ class Plan final : public ScanPlan {
     if (type != Type::Int32 && type != Type::Int64) return false;
     std::optional<int64_t> previous;
     for (const auto& group : metadata.groups) {
-      const auto& key = group.columns[column];
+      const auto& key = group.Column(column);
       if (!key.exact_bounds || key.null_count != 0) return false;
       const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
       if (!bounds || (previous && bounds->first < *previous)) return false;
@@ -642,7 +638,7 @@ class Plan final : public ScanPlan {
     size_t n = 0;
     for (size_t i = 0; i < groups; ++i) {
       const auto& group = metadata.groups[i * (metadata.groups.size() - 1) / (groups - 1)];
-      const auto bounds = IntegerBounds(group.columns[column], Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column]);
       // Overlapping group ranges repeatedly sample the same extremes.
       if (!bounds || bounds->first == bounds->second || (n && bounds->first < sample[n - 1])) return 0;
       sample[n++] = bounds->first;
@@ -653,7 +649,7 @@ class Plan final : public ScanPlan {
   bool NeedsRuntimeFilter(size_t column, const RuntimeFilter& filter) const override {
     if (positions) return false;
     for (const auto& group : metadata.groups) {
-      const auto bounds = IntegerBounds(group.columns[column], Layout(group).encodings[column]);
+      const auto bounds = IntegerBounds(group.Column(column), Layout(group).encodings[column]);
       if (!bounds || !filter.covers(bounds->first, bounds->second)) return true;
     }
     return false;
@@ -663,7 +659,7 @@ class Plan final : public ScanPlan {
     std::optional<std::pair<int64_t, int64_t>> result;
     for (const auto& group : metadata.groups) {
       if (!group.rows) continue;
-      const auto& key = group.columns[column];
+      const auto& key = group.Column(column);
       const auto bounds = IntegerBounds(key, Layout(group).encodings[column]);
       if (!bounds || key.null_count != 0) return {};
       result = result ? std::pair(std::min(result->first, bounds->first), std::max(result->second, bounds->second)) : *bounds;
@@ -680,8 +676,8 @@ class Plan final : public ScanPlan {
       WorkingBound bytes(cap), pages(cap);
       for (size_t c : selected) {
         if (schema().fields[c].type.is_nested() || !AddReader(bytes, pages, brotli, group, c)) return {};
-        if (group.indexes.empty()) continue;
-        const auto& indexes = group.indexes[c];
+        if (!group.indexed) continue;
+        const auto& indexes = group.Indexes(c);
         if (indexes.offsets.valid(Layout(group).footer_start)) bytes.Add(indexes.offsets.length, 40);
         if (indexes.bounds.valid(Layout(group).footer_start)) bytes.Add(indexes.bounds.length);
       }
@@ -731,38 +727,30 @@ class Plan final : public ScanPlan {
       }
     };
 
-    // Full-table row count and column bounds (used for full-domain NDV estimation).
-    std::vector<bool> total_bounds_valid(ncols, true);
-    for (const auto& group : metadata.groups) {
-      out.total_rows += static_cast<uint64_t>(group.rows);
-      if (group.rows <= 0) continue;
+    // Widens the bounds of a column by those of one row group. False if they are not known.
+    // Row groups of one column lie side by side, so the loops take one column after the other.
+    const auto widen = [&](size_t c, const RowGroup& group, bool& known, int64_t& low, int64_t& high) {
       const auto& layout = Layout(group);
-      for (size_t c = 0; c < ncols; ++c) {
-        if (!total_bounds_valid[c]) continue;
-        if (!supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
-          total_bounds_valid[c] = false;
-          continue;
-        }
-        const auto& col = group.columns[c];
-        if (col.null_count == group.rows) continue;
-        const auto bounds = IntegerBounds(col, layout.encodings[c]);
-        if (!bounds) {
-          total_bounds_valid[c] = false;
-          continue;
-        }
-        auto& dst = out.columns[c];
-        if (!dst.has_total_bounds) {
-          dst.has_total_bounds = true;
-          dst.total_min_int = bounds->first;
-          dst.total_max_int = bounds->second;
-        } else {
-          dst.total_min_int = std::min(dst.total_min_int, bounds->first);
-          dst.total_max_int = std::max(dst.total_max_int, bounds->second);
-        }
-      }
-    }
+      if (!supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) return false;
+      const auto& column = group.Column(c);
+      if (column.null_count == group.rows) return true;
+      const auto bounds = IntegerBounds(column, layout.encodings[c]);
+      if (!bounds) return false;
+      low = known ? std::min(low, bounds->first) : bounds->first;
+      high = known ? std::max(high, bounds->second) : bounds->second;
+      known = true;
+      return true;
+    };
+
+    // Full-table row count and column bounds (used for full-domain NDV estimation).
+    for (const auto& group : metadata.groups) out.total_rows += static_cast<uint64_t>(group.rows);
     for (size_t c = 0; c < ncols; ++c) {
-      if (!total_bounds_valid[c]) out.columns[c].has_total_bounds = false;
+      auto& dst = out.columns[c];
+      for (const auto& group : metadata.groups)
+        if (group.rows > 0 && !widen(c, group, dst.has_total_bounds, dst.total_min_int, dst.total_max_int)) {
+          dst.has_total_bounds = false;
+          break;
+        }
     }
 
     if (positions) {
@@ -783,52 +771,32 @@ class Plan final : public ScanPlan {
       }
     }
 
-    std::vector<bool> surv_bounds_valid(ncols, true);
-    std::vector<bool> surv_nulls_valid(ncols, true);
-    for (size_t c = 0; c < ncols; ++c) out.columns[c].null_count = 0;
-
+    std::vector<const RowGroup*> surviving;
     for (const auto& group : metadata.groups) {
-      const auto& layout = Layout(group);
-      if (!predicates.empty() && !MayMatch(layout, group, identity, predicates)) continue;
+      if (!predicates.empty() && !MayMatch(Layout(group), group, identity, predicates)) continue;
       ++out.surviving_groups;
       out.surviving_rows += static_cast<uint64_t>(group.rows);
-      if (group.rows <= 0) continue;
-      for (size_t c = 0; c < ncols; ++c) {
-        const auto& col = group.columns[c];
-        auto& dst = out.columns[c];
-        if (surv_nulls_valid[c]) {
-          if (col.null_count < 0) {
-            surv_nulls_valid[c] = false;
-            dst.null_count = -1;
-          } else {
-            dst.null_count += col.null_count;
-          }
-        }
-        if (!surv_bounds_valid[c]) continue;
-        if (!supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
-          surv_bounds_valid[c] = false;
-          continue;
-        }
-        if (col.null_count == group.rows) continue;
-        const auto bounds = IntegerBounds(col, layout.encodings[c]);
-        if (!bounds) {
-          surv_bounds_valid[c] = false;
-          continue;
-        }
-        if (!dst.has_int_bounds) {
-          dst.has_int_bounds = true;
-          dst.min_int = bounds->first;
-          dst.max_int = bounds->second;
-        } else {
-          dst.min_int = std::min(dst.min_int, bounds->first);
-          dst.max_int = std::max(dst.max_int, bounds->second);
-        }
-      }
+      if (group.rows > 0) surviving.push_back(&group);
     }
     for (size_t c = 0; c < ncols; ++c) {
-      if (!surv_bounds_valid[c]) out.columns[c].has_int_bounds = false;
-      if (!surv_nulls_valid[c] || out.surviving_rows == 0) out.columns[c].null_count = -1;
+      auto& dst = out.columns[c];
+      for (const auto* group : surviving)
+        if (!widen(c, *group, dst.has_int_bounds, dst.min_int, dst.max_int)) {
+          dst.has_int_bounds = false;
+          break;
+        }
     }
+    // Only predicates ask for null counts, and decoding a column for nothing costs time.
+    if (!surviving.empty())
+      for (const auto& predicate : predicates)
+        VisitColumnRefs(*predicate, [&](size_t c) {
+          int64_t nulls = 0;
+          for (const auto* group : surviving) {
+            const auto count = group->Column(c).null_count;
+            nulls = count < 0 || nulls < 0 ? -1 : nulls + count;
+          }
+          out.columns[c].null_count = nulls;
+        });
     return out;
   }
   std::shared_ptr<ScanPlan> FetchPositions(
@@ -1084,7 +1052,7 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
                  std::span<const ScanKeyFilter> keys) {
   for (const auto& binding : keys) {
     const auto c = selected[binding.column];
-    const auto& stats = group.columns[c];
+    const auto& stats = group.Column(c);
     const auto bounds = IntegerBounds(stats, layout.encodings[c]);
     if (stats.null_count == group.rows ||
         (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) return false;
@@ -1112,7 +1080,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
     // Without an offset index every reader must walk earlier headers. Bound
     // repeated header reads even for a single very large row group.
     auto readers = contexts / survivors;
-    if (group.indexes.empty()) readers = std::min<size_t>(readers, 8);
+    if (!group.indexed) readers = std::min<size_t>(readers, 8);
     const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
     if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
     const auto step = group.rows / count, extra = group.rows % count;
@@ -1153,13 +1121,13 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     if (!group.rows) continue;
     WorkingBound pages(cap);
     for (auto c : selected) {
-      const auto& column = group.columns[c];
+      const auto& column = group.Column(c);
       column.Validate(group.rows, plan.Layout(group).footer_start);
       if (column.codec != Codec::Uncompressed) return cap;
       // Dictionary, current page, unread window and replacement can overlap.
       pages.Add(static_cast<uint64_t>(column.length), 4);
-      if (!group.indexes.empty()) {
-        const auto& indexes = group.indexes[c];
+      if (group.indexed) {
+        const auto& indexes = group.Indexes(c);
         // Each compact location requires at least four bytes. Its statistics,
         // cursor and row-range storage may coexist with both wire blocks.
         if (indexes.offsets.valid(plan.Layout(group).footer_start)) pages.Add(indexes.offsets.length, 40);
@@ -1196,12 +1164,12 @@ void State::PlanReadGroup(Context& context) {
   order.resize(selected_.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](auto a, auto b) {
-    return group.columns[selected_[a]].offset < group.columns[selected_[b]].offset;
+    return group.Column(selected_[a]).offset < group.Column(selected_[b]).offset;
   });
-  const auto begin = group.columns[selected_[order.front()]].offset;
+  const auto begin = group.Column(selected_[order.front()]).offset;
   auto end = begin;
   for (auto c : order) {
-    const auto& column = group.columns[selected_[c]];
+    const auto& column = group.Column(selected_[c]);
     if (column.offset != end || column.length > (4U << 20) - (end - begin)) {
       order.clear();
       return;
@@ -1286,7 +1254,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   const auto& group = plan_.metadata.groups[context.group];
   const auto columns = std::span(selected_).subspan(payload.data() - context.columns.data(), payload.size());
   if (std::ranges::none_of(columns, [&](size_t c) {
-        return group.indexes[c].offsets.valid(context.layout->footer_start);
+        return group.Indexes(c).offsets.valid(context.layout->footer_start);
       })) return false;
   query.StartIO(index, [this, &context, &group, columns, payload] {
     context.OpenForRead();
@@ -1296,7 +1264,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
       selection.locations.resize(columns.size());
       for (size_t i = 0; i < columns.size(); ++i) {
         const auto c = columns[i];
-        ReadLocations(*context.file, group.columns[c], group.indexes[c],
+        ReadLocations(*context.file, group.Column(c), group.Indexes(c),
                       context.layout->footer_start, group.rows, selection.locations[i]);
       }
     } catch (const EngineError& error) {
@@ -1319,7 +1287,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
 // The lowest rank a row of this group can have, zero if its statistics cannot
 // tell, or nothing if every row is a null that sorts after all values.
 std::optional<uint64_t> State::BestRank(const RowGroup& group) const {
-  const auto& stats = group.columns[cutoff_->column];
+  const auto& stats = group.Column(cutoff_->column);
   if (cutoff_->nulls_first) {
     if (stats.null_count != 0) return 0;
   } else if (stats.null_count == group.rows) {
@@ -1345,7 +1313,7 @@ bool State::Excluded(Context& context) const {
   if (!context.cutoff.active()) return false;
   const auto& group = plan_.metadata.groups[context.group];
   // A null that sorts first beats every rank, including the best one.
-  if (cutoff_->nulls_first && group.columns[cutoff_->column].null_count != 0) return false;
+  if (cutoff_->nulls_first && group.Column(cutoff_->column).null_count != 0) return false;
   const auto best = BestRank(group);
   return !best || TopKCutoff::Bound{*best, group.ordinal + context.row} > context.cutoff.bound;
 }
@@ -1465,7 +1433,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
-    context.checked_payload_index = nested_selected_ || group.indexes.empty() || context.dense_positions;
+    context.checked_payload_index = nested_selected_ || !group.indexed || context.dense_positions;
     context.slice = 0;
     context.row = context.search_row = context.payload_row = context.begin;
     context.key_row = context.filter_row = context.begin;
@@ -1483,7 +1451,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     // Read small eager chunks in one pass when the grant has ample room.
     // Deferred payloads and indexed pages retain their exact skip boundaries.
     size_t chunk_limit = 0;
-    if (!nested_selected_ && !replay_ && group.indexes.empty() && eager_columns_) {
+    if (!nested_selected_ && !replay_ && !group.indexed && eager_columns_) {
       const auto& state = *budget_->state();
       std::lock_guard lock(state.ledger->mutex);
       const auto share = (state.reservation - state.used) / contexts_.size();
@@ -1491,12 +1459,12 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
     for (auto c : selected_) {
-      const auto& column = group.columns[c];
+      const auto& column = group.Column(c);
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
-            budget_, context.decoder, field, group.rows, layout.leaves[c], group.nested[c], layout.footer_start));
+            budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
@@ -1535,15 +1503,15 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
             &dictionary_tests_[slot].plan, dictionary_tests_[slot].simple ? group.rows : group.rows / 16);
     }
     context.active = true;
-    const bool use_bounds = !nested_selected_ && !group.indexes.empty() &&
+    const bool use_bounds = !nested_selected_ && group.indexed &&
         (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
         std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
-          const auto& indexes = group.indexes[c];
+          const auto& indexes = group.Indexes(c);
           return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
         });
     const bool seek = (context.split || (plan_.positions && !context.dense_positions && !nested_selected_)) &&
-        !group.indexes.empty() && std::ranges::any_of(selected_, [&](size_t c) {
-          return group.indexes[c].offsets.valid(layout.footer_start);
+        group.indexed && std::ranges::any_of(selected_, [&](size_t c) {
+          return group.Indexes(c).offsets.valid(layout.footer_start);
         });
     if (use_bounds || seek) {
       context.interval = 0;
@@ -1561,7 +1529,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
             selection.locations.resize(selected_.size());
             for (size_t i = 0; i < selected_.size(); ++i) {
               const auto c = selected_[i];
-              ReadLocations(*context.file, group.columns[c], group.indexes[c],
+              ReadLocations(*context.file, group.Column(c), group.Indexes(c),
                             layout.footer_start, group.rows, selection.locations[i]);
             }
           }
@@ -1600,7 +1568,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       auto bytes = std::move(context.group_buffer).Freeze();
       const auto& group = plan_.metadata.groups[context.group];
       for (std::size_t c = 0; c < selected_.size(); ++c) {
-        const auto& column = group.columns[selected_[c]];
+        const auto& column = group.Column(selected_[c]);
         context.columns[c].input = PageInput(budget_, column.offset,
             bytes.Slice(column.offset - context.group_begin, column.length));
       }
@@ -1631,7 +1599,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     auto status = Prepare(query, context, index, cursors.subspan(slot, 1), work);
     if (status != ScanStatus::Ready) return {status, {}, 0};
     context.observe_keys = false;
-    const auto low = IntegerBounds(group.columns[range.column], context.layout->encodings[range.column])->first;
+    const auto low = IntegerBounds(group.Column(range.column), context.layout->encodings[range.column])->first;
     if (cursors[slot].reader.ContainsConsecutiveKeys(low, group.rows) &&
         --plan_.coverage->remaining == 0) range.publish(query, range.low, range.high);
   }
@@ -2270,10 +2238,10 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
 }
 
 bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
-  const auto& chunks = plan_.metadata.groups[context.group].columns;
-  if (chunks[selected_[b]].offset < chunks[selected_[a]].offset) std::swap(a, b);
-  const auto& left = chunks[selected_[a]];
-  const auto& right = chunks[selected_[b]];
+  const auto& group = plan_.metadata.groups[context.group];
+  if (group.Column(selected_[b]).offset < group.Column(selected_[a]).offset) std::swap(a, b);
+  const auto& left = group.Column(selected_[a]);
+  const auto& right = group.Column(selected_[b]);
   const auto left_end = left.offset + left.length;
   if (left_end > right.offset || (left_end != right.offset && !allow_gap)) return false;
   auto& first = context.columns[a].input;
@@ -2293,7 +2261,7 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
         gap > (first.read_size() + second.read_size()) / 2) return false;
     // A deferred payload must stay unread even if it fits in the gap.
     for (auto c : selected_) {
-      const auto& other = chunks[c];
+      const auto& other = group.Column(c);
       if (other.offset < right.offset && other.offset + other.length > left_end) return false;
     }
   }
