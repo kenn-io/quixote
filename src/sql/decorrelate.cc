@@ -868,6 +868,50 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
+namespace {
+bool IsFieldAccess(const ExprAst& ast) {
+  return (ast.kind == ExprKind::Subscript ||
+          (ast.kind == ExprKind::Call && (ast.text == "struct_field" || ast.text == "struct_extract"))) &&
+         ast.args.size() == 2 && ast.args[1].kind == ExprKind::String;
+}
+
+// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
+// same. Empty for any other expression.
+std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  std::vector<const std::string*> names;  // the last field first
+  const ExprAst* at = &ast;
+  for (; IsFieldAccess(*at); at = &at->args[0]) names.push_back(&at->args[1].text);
+  if (at->kind != ExprKind::Column) return {};
+  const ColumnRef* column = nullptr;
+  if (!at->physical.empty()) {
+    const auto found = std::ranges::find(cols, at->physical, &ColumnRef::physical);
+    if (found != cols.end()) column = &*found;
+  } else if (column = ResolveColumn(cols, at->qualifier, at->text, at->pos, true); !column && !at->qualifier.empty()) {
+    column = ResolveColumn(cols, "", at->qualifier, at->pos, true);
+    if (column && column->type.id() != TypeId::kStruct) return {};
+    names.push_back(&at->text);
+  }
+  if (!column && at->physical.empty()) return {};
+  std::vector<std::string> path{column ? column->physical : at->physical};
+  std::optional<Type> type;
+  if (column) type = column->type;
+  for (const auto* name : std::views::reverse(names)) {
+    // The names of fields have no case, but the keys of a map do.
+    const bool fields = type && type->id() == TypeId::kStruct;
+    path.push_back(fields ? detail::FoldAscii(*name) : *name);
+    std::optional<Type> next;
+    if (fields) {
+      for (const auto& f : type->fields())
+        if (!next && detail::FoldAscii(f.name) == path.back()) next = f.type;
+    } else if (type && type->id() == TypeId::kMap) {
+      next = type->item_field().type;
+    }
+    type = std::move(next);
+  }
+  return path;
+}
+}  // namespace
+
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
   return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
     return AstStructurallyEqual(x, y, cols);
@@ -887,14 +931,13 @@ bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<C
 }
 
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
-  if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
-    auto physical = [&](const ExprAst& c) {
-      if (!c.physical.empty()) return c.physical;
-      const auto* found = ResolveColumn(*cols, c.qualifier, c.text, c.pos, true);
-      return found ? found->physical : std::string();
-    };
-    if (const auto name = physical(a); !name.empty() && name == physical(b)) return true;
+  if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
+    if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
   }
+  // A field of any other value, as in l[1].a and l[1]['a']. Its type is not known here, so names that differ
+  // in case are different: a struct would take them for the same, a map not.
+  if (IsFieldAccess(a) && IsFieldAccess(b))
+    return a.args[1].text == b.args[1].text && AstStructurallyEqual(a.args[0], b.args[0], cols);
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
@@ -2154,6 +2197,24 @@ Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const) {
 
 namespace {
 
+// The field `name` of a struct, or the value of that key in a map with text keys.
+BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
+  if (value.is_untyped_null) return value;
+  const auto type = value.type;
+  if (type.id() == TypeId::kMap && type.key_field().type.is_text()) {
+    auto key = LitUtf8(name).Cast(type.key_field().type);
+    return {value.expr.MapGet(std::move(key)), type.item_field().type, false, nullptr, {}, value.has_param};
+  }
+  if (type.id() != TypeId::kStruct)
+    Fail(pos, "the value before '" + name + "' has no fields: it is " + type.ToString() + ", not a struct",
+         ErrorCode::Type);
+  const auto folded = detail::FoldAscii(name);
+  for (const auto& f : type.fields())
+    if (detail::FoldAscii(f.name) == folded)
+      return {value.expr.StructField(f.name), f.type, false, nullptr, {}, value.has_param};
+  Fail(pos, "struct has no field '" + name + "'");
+}
+
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                       GroupEnv* group_env, std::vector<WindowBinding>* windows,
                       std::optional<Type> expected_type) {
@@ -2890,6 +2951,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
     case ExprKind::Subscript: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       auto container = BindExpr(st, ast.args[0], cols, group_env, windows);
+      if (container.is_untyped_null && ast.args[1].kind == ExprKind::String) return container;
       if (container.is_untyped_null) container = CoerceTo(st, std::move(container), Type::Utf8, ast.args[0].pos);
       if (container.type.is_list()) {
         const int64_t idx = RequireConstInt(ast.args[1], "list subscript");
@@ -2910,7 +2972,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         key = CoerceTo(st, std::move(key), kt, ast.args[1].pos);
         return {container.expr.MapGet(std::move(key.expr)), container.type.item_field().type, false, nullptr};
       }
-      Fail(ast.pos, "subscript requires a LIST or MAP expression", ErrorCode::Type);
+      if (container.type.id() == TypeId::kStruct) {
+        const auto& name = ast.args[1];
+        if (name.kind != ExprKind::String)
+          Fail(name.pos, "the subscript of a struct is the name of a field, as in s['a']", ErrorCode::Type);
+        return BindField(std::move(container), name.text, name.pos);
+      }
+      Fail(ast.pos, "subscript requires a list, a map, a struct or text", ErrorCode::Type);
     }();
 
     case ExprKind::Call: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -3535,16 +3603,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       if (fn == "struct_field" || fn == "struct_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires (struct, field_name)");
-        auto s = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (s.type.id() != TypeId::kStruct) Fail(ast.args[0].pos, fn + " requires a struct");
-        const std::string fname = RequireConstString(ast.args[1], fn + " field name");
-        const auto folded = detail::FoldAscii(fname);
-        for (const auto& f : s.type.fields()) {
-          if (detail::FoldAscii(f.name) == folded) {
-            return {s.expr.StructField(f.name), f.type, false, nullptr};
-          }
-        }
-        Fail(ast.args[1].pos, "struct has no field '" + fname + "'");
+        auto value = BindExpr(st, ast.args[0], cols, group_env, windows);
+        return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
       }();
       if (fn == "list_length" || fn == "array_length" || fn == "len") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
