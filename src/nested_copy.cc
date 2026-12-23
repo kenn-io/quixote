@@ -189,7 +189,7 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
         run.column = &run.column->children->columns[field];
         run.begin += run.column->offset;
       }
-      return CopyRuns(budget, type.fields()[field].type, inner, count, query);
+      return StoredField(type.fields()[field], CopyRuns(budget, type.fields()[field].type, inner, count, query));
     });
     return out;
   }
