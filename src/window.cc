@@ -564,6 +564,7 @@ class WindowState {
     // The thread that returns from here goes on with a batch that it published. If that was the only
     // one, no other thread is woken, and one thread does the window and all that follows in turn.
     // So this publishes what the output has room for. A step evaluates one column of a batch.
+    uint64_t result_bytes = 0;
     for (size_t batches = 0, steps = 0; batches < kBatchesInOneCall; ++steps) {
       {
         std::lock_guard lock(output.mutex);
@@ -585,8 +586,10 @@ class WindowState {
       auto batch = Emit(query);
       if (!batch && in_frame_) return InvokeResult::Ready;  // The next steps may be many.
       if (!batch) continue;
-      // Results can repeat a long string. The steps that follow need memory for each batch too.
-      const bool scarce = MemoryLeft(*budget_) / 8 < ResultBytes(*batch);
+      // Results can repeat a long string, and the next batch can be much larger than the ones before.
+      // So all batches of a call together take only a small part of what is left.
+      result_bytes += ResultBytes(*batch);
+      const bool scarce = MemoryLeft(*budget_) / 32 < result_bytes;
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
       if (output.stopped) return InvokeResult::Finished;
