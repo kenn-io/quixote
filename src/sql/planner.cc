@@ -4446,7 +4446,8 @@ std::vector<std::optional<Type>> InferParameterTypes(
   return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
-bool IsStandaloneExpr(const ExprAst& ast) {
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns) {
+  if (no_columns && IsCurrentDateOrTimestamp(ast)) return true;
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
       ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
@@ -4454,9 +4455,9 @@ bool IsStandaloneExpr(const ExprAst& ast) {
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast))) return false;
   for (const auto& a : ast.args) {
-    if (!IsStandaloneExpr(a)) return false;
+    if (!IsStandaloneExpr(a, no_columns)) return false;
   }
-  if (ast.filter && !IsStandaloneExpr(*ast.filter)) return false;
+  if (ast.filter && !IsStandaloneExpr(*ast.filter, no_columns)) return false;
   return true;
 }
 

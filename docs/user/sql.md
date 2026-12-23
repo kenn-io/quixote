@@ -93,7 +93,8 @@ SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
 ```
 
 The column is a `BIGINT` with the name of the function, or of the alias if you give
-one. The arguments must be constants or parameters, not columns of another table.
+one. The arguments must be constants, parameters or expressions of them, such as
+`current_date - 7`, not columns of another table.
 
 With dates or timestamps, the step is an interval and the column is a `TIMESTAMP`:
 

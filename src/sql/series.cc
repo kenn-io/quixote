@@ -21,7 +21,7 @@ std::vector<BoundVal> ProbeArguments(const PlannerState& st, const std::string& 
   probe.known_params = st.known_params;
   std::vector<BoundVal> bound;
   for (const auto& arg : args) {
-    if (!IsStandaloneExpr(arg))
+    if (!IsStandaloneExpr(arg, true))
       Fail(arg.pos, fn + " requires constant arguments, not columns or subqueries", ErrorCode::NotImplemented);
     bound.push_back(BindExpr(probe, arg, {}));
   }

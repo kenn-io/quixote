@@ -114,6 +114,19 @@ def test_a_calendar_for_a_report(engines):
     assert rows(session, sql)[1] == db.execute(sql).fetchall()
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) AS n, max(d) = CURRENT_DATE AS today FROM generate_series(CURRENT_DATE - 3, current_date, INTERVAL 1 DAY) t(d)",
+    "SELECT count(*) AS n, max(d) = now() AS now FROM generate_series(CURRENT_TIMESTAMP - INTERVAL 3 HOURS, current_timestamp, INTERVAL 1 HOUR) t(d)",
+    "SELECT count(*) AS n FROM range(year(CURRENT_DATE), year(CURRENT_DATE) + 5)",
+    # A column of that name in another table does not count.
+    "SELECT count(*) AS n, min(d) > DATE '2021-01-01' AS b FROM (SELECT DATE '2020-01-01' AS current_date) t, "
+    "range(CURRENT_DATE - 2, CURRENT_DATE, INTERVAL 1 DAY) r(d)",
+])
+def test_a_series_up_to_now(engines, sql):
+    session, db = engines  # which see different times, so no statement shows its own
+    assert rows(session, sql)[1] == db.execute(sql).fetchall()
+
+
 def test_rows_keep_their_order(engines):
     assert rows(engines[0], "SELECT * FROM range(0, 1500000, 3)") == (["range"], [(i,) for i in range(0, 1500000, 3)])
 
@@ -132,6 +145,8 @@ def test_the_column_is_a_bigint_without_nulls(engines):
     ("SELECT * FROM range('a')", ValueError, "line 1, column 21: range: invalid cast"),
     ("SELECT * FROM t, range(t.k) r", NotImplementedError, "constant arguments"),
     ("SELECT * FROM range((SELECT 2))", NotImplementedError, "constant arguments"),
+    ("SELECT * FROM range(\"current_date\", CURRENT_DATE, INTERVAL 1 DAY)", NotImplementedError, "constant arguments"),
+    ("SELECT * FROM t, range(t.current_date, CURRENT_DATE, INTERVAL 1 DAY)", NotImplementedError, "constant arguments"),
     ("SELECT * FROM generate_series(-9223372036854775807, 9223372036854775807)", ValueError, "too many rows"),
     ("SELECT range FROM range(3) t(x)", ValueError, "unknown column: range"),
     ("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01')", ValueError, "of dates requires a start, a stop and a step"),
