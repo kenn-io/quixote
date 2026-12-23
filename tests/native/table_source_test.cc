@@ -1080,7 +1080,92 @@ void JoinBoundsOfOtherTypesAndLargeSides() {
   CHECK(count("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(300000) r(v)) k ON b = v") == Cell{1});
   CHECK(runtime->stats().total_spilled_bytes > spilled && opens == 1);
   // A null matches no key, whatever they are.
-  CHECK(last.size() == 1 && last[0].nulls == ScanRequest::Filter::Nulls::None && !last[0].min && !last[0].max);
+  CHECK(Show(last) == "2:not null");
+  // Another join in the same chain still tells its own range.
+  CHECK(count("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(300000) r(v)) k ON b = v "
+              "JOIN (VALUES (5), (6)) s(w) ON i = w") == Cell{1});
+  CHECK(Show(last) == "0:5..6 2:not null");
+}
+
+// The keys can have a larger type than the column, and reach its ends or lie beyond them.
+void JoinBoundsAtTheEndsOfAType() {
+  const Schema typed{{{"i8", Type::Int8}, {"i16", Type::Int16}, {"i64", Type::Int64}, {"u8", Type::UInt8},
+                      {"u32", Type::UInt32}, {"u64", Type::UInt64}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  std::string seen;
+  session.RegisterQuery("t", session.FromSource(typed, [&](const ScanRequest& request) {
+    seen = Show(request.filters);
+    return std::make_shared<EventSource>(std::make_shared<Log>(), request.Project(typed),
+                                         [](int) -> std::optional<Batch> { return {}; });
+  }, {.estimated_rows = 1'000'000'000, .allow_join_bounds = true}));
+  struct Case { const char *column, *keys, *told; };
+  for (const auto& [column, keys, told] : std::initializer_list<Case>{
+           {"i8", "(-128), (127)", "0:not null"},
+           {"i8", "(-129), (5)", "0:..5"},
+           {"i8", "(-128), (128)", "0:not null"},
+           {"i8", "(-127), (126)", "0:-127..126"},
+           {"i8", "(128), (300)", "-"},
+           {"i16", "(-32768), (32766)", "1:..32766"},
+           {"i64", "(-9223372036854775807 - 1), (9223372036854775807)", "2:not null"},
+           {"i64", "(9223372036854775807)", "2:9223372036854775807.."},
+           {"i64", "(-9223372036854775807 - 1)", "2:..-9223372036854775808"},
+           {"u8", "(0), (255)", "3:not null"},
+           {"u8", "(255), (256)", "3:255.."},
+           {"u8", "(-1), (0)", "3:..0"},
+           {"u8", "(-2), (-1)", "-"},
+           {"u32", "(4294967295), (5000000000)", "4:4294967295.."},
+           {"u32", "(0), (4294967294)", "4:..4294967294"},
+           {"u32", "(4294967296)", "-"},
+           // These are not compared as INTEGER or BIGINT, so there is no range.
+           {"u64", "(1), (2)", ""},
+           {"i16", "(CAST(1 AS SMALLINT)), (CAST(2 AS SMALLINT))", ""},
+       }) {
+    seen = "-";
+    (void)session.Sql(std::string("SELECT count(*) FROM t JOIN (VALUES ") + keys + ") k(v) ON " + column + " = v").Collect();
+    if (seen != told)
+      throw std::runtime_error(std::string(column) + " with " + keys + ": expected '" + told + "', got '" + seen + "'");
+  }
+}
+
+// One of three joins cannot finish its side. The source of the others' rows then never opens.
+void AChainOfJoinsThatEndsEarlyOpensNothing() {
+  const Schema key{{{"k", Type::Int64, false, {}}}, {}};
+  for (const bool cancel : {false, true}) {
+    for (int broken = 0; broken < 3; ++broken) {
+      auto runtime = MakeTestRuntime({4, 3, 64 << 20});
+      Session session(runtime, 16 << 20);
+      RangeTable events;
+      auto log = std::make_shared<Log>();
+      session.RegisterQuery("events", events.In(session, true));
+      std::latch others{2};
+      for (int i = 0; i < 3; ++i) {
+        session.RegisterQuery("k" + std::to_string(i), session.FromSource(key, [&, i](const ScanRequest&) {
+          return std::make_shared<EventSource>(log, key, [&, i](int call) -> std::optional<Batch> {
+            if (i == broken) {
+              others.wait();
+              if (!cancel) throw std::runtime_error("no keys");
+              session.Cancel();
+              return {};
+            }
+            if (!call) return FixtureBatch(key, {{2, 8}});
+            others.count_down();
+            return {};
+          });
+        }, {.estimated_rows = 2}));
+      }
+      bool ended = false;
+      try {
+        (void)session.Sql("SELECT id FROM events JOIN k0 ON id = k0.k JOIN k1 ON n = k1.k JOIN k2 ON id = k2.k").Collect();
+      } catch (const EngineError& error) {
+        ended = cancel && error.code() == ErrorCode::Cancelled;
+      } catch (const std::runtime_error& error) {
+        ended = !cancel && error.what() == std::string("no keys");
+      }
+      CHECK(ended && events.opens == 0);
+      Idle(runtime, *log);
+    }
+  }
 }
 
 // The source has not opened yet while the other side of the join is still read.
@@ -1493,6 +1578,8 @@ int main() {
       {"join keys", JoinsTellTheSourceTheirKeys},
       {"join in a recursion", ARecursionTellsNothingOfItsRounds},
       {"other join keys", JoinBoundsOfOtherTypesAndLargeSides},
+      {"join keys at the ends of a type", JoinBoundsAtTheEndsOfAType},
+      {"a chain of joins that ends early", AChainOfJoinsThatEndsEarlyOpensNothing},
       {"cancel before a join", ACancelReachesASourceThatWaitsForAJoin},
       {"hints", FiltersBecomeHints},
       {"skipped rows", SkippingRowsKeepsTheAnswer},
