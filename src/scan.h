@@ -139,6 +139,9 @@ class ScanPlan {
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
+  // Whether contexts that read in parallel can hand on the rows in order without waiting for
+  // each other for long, if each can hold back about this many rows until its turn.
+  virtual bool KeepsOrderWithin(uint64_t /*rows*/) const { return true; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.

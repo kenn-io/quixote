@@ -3747,6 +3747,11 @@ struct LazyPipeline {
 };
 }  // namespace
 
+std::atomic<uint64_t>& OrderedBuildGroupRows() {
+  static std::atomic<uint64_t> rows{1 << 18};
+  return rows;
+}
+
 static Invocation Timed(ProfileSlot* slot, Invocation invoke) {
   if (!slot) return invoke;
   return [slot, invoke = std::move(invoke)](QueryState& state, size_t index) {
@@ -4120,17 +4125,23 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
-// Whether the build rows arrive sorted by the first key, as long as they keep the order
-// of the scan that they come from, and the join has a use for that. It indexes one or two
-// integer keys without a hash table if they are sorted. Asks the file's metadata.
-bool UsesSortedBuild(const JoinPlan& plan) {
+// Whether a join reads its build side in the order of the scan below it, although nobody
+// needs that order for the result. The join then has fewer cache misses, and it indexes
+// one or two integer keys without a hash table if they arrive sorted. But the contexts
+// wait for each other where row groups are large, and at each join on the build side.
+bool KeepsBuildOrder(const JoinPlan& plan) {
+  const auto max_group_rows = OrderedBuildGroupRows().load(std::memory_order_relaxed);
+  const JoinChild* input = &plan.right;
+  if (!input->input->join)
+    return !input->input->scan || input->plan->upstream || input->plan->aggregate ||
+        input->input->scan->KeepsOrderWithin(max_group_rows);
   const auto indexed = [&](size_t key) {
     const auto type = plan.right.plan->schema.fields[key].type;
     return type == Type::Int64 || type == Type::Int32 || type == Type::Date32;
   };
   if (plan.right_keys.empty() || plan.right_keys.size() > 2 || !std::ranges::all_of(plan.right_keys, indexed))
     return false;
-  const JoinChild* input = &plan.right;
+  // Follow the first key to its scan and ask the file's metadata whether it is sorted.
   size_t column = plan.right_keys.front();
   for (;;) {
     const auto& stage = *input->plan;
@@ -4139,7 +4150,8 @@ bool UsesSortedBuild(const JoinPlan& plan) {
     if (key.op != Op::Column) return false;
     column = key.column;
     std::array<int64_t, 32> bounds;
-    if (input->input->scan) return input->input->scan->SampleKeyBounds(column, bounds) != 0;
+    if (const auto& scan = input->input->scan)
+      return scan->SampleKeyBounds(column, bounds) != 0 && scan->KeepsOrderWithin(max_group_rows);
     const auto& join = input->input->join;
     if (!join) return false;
     if (!join->output_columns.empty()) column = join->output_columns[column];
@@ -4909,9 +4921,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
-    // If the build rows come from another join, keeping their order makes its contexts
-    // wait for each other. That pays only for sorted keys that need no hash table.
-    right->ordered_output = ordered || !join->right.input->join || UsesSortedBuild(*join);
+    right->ordered_output = ordered || KeepsBuildOrder(*join);
+    right->accepts_gathered = !right->ordered_output;
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full

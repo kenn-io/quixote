@@ -738,6 +738,11 @@ class Plan final : public ScanPlan {
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
+  // One context reads a whole row group, and those that read later ones wait for it.
+  bool KeepsOrderWithin(uint64_t rows) const override {
+    return metadata.groups.size() < 2 ||
+        std::ranges::all_of(metadata.groups, [&](const auto& group) { return uint64_t(group.rows) <= rows; });
+  }
   std::optional<uint64_t> EstimatedRows() const override {
     uint64_t total = 0;
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
