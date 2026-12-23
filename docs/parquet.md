@@ -55,10 +55,15 @@ PLAIN pages. A batch does not borrow its bytes: DuckDB writes one page for each
 row group, and a few rows would keep tens of megabytes in memory. DELTA_BYTE_ARRAY
 values share prefixes, so that encoding still rebuilds the whole page first.
 
-A string dictionary must hold valid UTF-8. Its entries are checked once, when the
-page is decoded, with AVX2 or NEON where the CPU has it. An invalid entry is an
-error even if no row uses it, as in DuckDB. Strings in PLAIN,
-DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY pages are not checked.
+Text must be valid UTF-8, checked with AVX2 or NEON where the CPU has it, by the
+algorithm of Keiser and Lemire that the simdutf library also uses. A
+string dictionary is checked once, when its page is decoded. An invalid entry is an
+error even if no row uses it, as in DuckDB. From pages of any other encoding,
+`ColumnReader::CheckText` checks the strings that leave the reader: those of a
+plain read, of a selection, and the survivors of a string filter. That covers
+results, keys, expressions, late reads and nested leaves, because all of them take
+their text from there. String filters and `octet_length` that work on the page
+itself do not check it. A new path that returns text has to call `CheckText`.
 
 Nested
 schemas remain unsupported. Other flat types may be omitted, including strings
@@ -223,8 +228,10 @@ output uses INT32 at precision 1–9, INT64 at 10–18, and 16-byte big-endian
 FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
 and preserves precision/scale. Arrow
 field/schema metadata is omitted. Empty input produces
-a schema/footer with zero row groups. Statistics, nested types,
-encryption and remote output are outside this writer's scope.
+a schema/footer with zero row groups. Encryption and remote output are outside
+this writer's scope. The footer has a null count for every column chunk and, if
+the chunk holds a value other than NaN, bounds in `min_value` and `max_value`.
+The [user guide](user/parquet.md) says which bounds are cut or left out.
 
 Preparation contexts encode separate columns of one row group in parallel,
 one page per invocation. Each owns its reusable page buffers and compression

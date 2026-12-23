@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <compare>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <string_view>
 #include "batch.h"
 #include "expression.h"
 #include "simd_filter.h"
@@ -19,8 +22,13 @@ namespace quixote::detail {
 // unsigned integers, reversed for a descending key, so a lower rank always
 // sorts first. Later sort keys do not take part: rows that tie on the first
 // key are kept, unless it is the only key and source order decides.
+//
+// A text or binary key has no such rank. Its bound is the string itself or, if
+// it is long, the start of it. The scan only compares it with the statistics of
+// row groups, never with single rows.
 class TopKCutoff {
  public:
+  static constexpr size_t text_bytes = 64;
   struct Bound {
     uint64_t rank = UINT64_MAX;
     // Source row of the bounding row, or UINT64_MAX to keep every tie.
@@ -31,7 +39,13 @@ class TopKCutoff {
   struct View {
     Bound bound;
     uint64_t version = 0;
+    std::array<uint64_t, text_bytes / 8> words{};
+    uint64_t text_size = 0;  // Of the whole string.
     bool active() const { return version != 0; }
+    bool cut() const { return text_size > text_bytes; }
+    std::string_view text() const {
+      return {reinterpret_cast<const char*>(words.data()), std::min<size_t>(text_size, text_bytes)};
+    }
   };
 
   // `column` is the first sort key's position in the scan's schema.
@@ -39,7 +53,7 @@ class TopKCutoff {
       : column(column), type(type), descending(key.descending), nulls_first(key.nulls_first), only_key(only_key) {}
 
   static bool Supports(Type type) {
-    return type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp ||
+    return type.has_byte_offsets() || type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp ||
         (type.id() == TypeId::Decimal128 && type.precision() <= 18);
   }
 
@@ -63,8 +77,48 @@ class TopKCutoff {
   void Refresh(View& view) const {
     const auto version = version_.load(std::memory_order_acquire);
     if (version == view.version || version % 2) return;
-    const Bound bound{rank_.load(std::memory_order_acquire), ordinal_.load(std::memory_order_acquire)};
-    if (version_.load(std::memory_order_relaxed) == version) view = {bound, version};
+    View next{{rank_.load(std::memory_order_acquire), ordinal_.load(std::memory_order_acquire)}, version};
+    if (is_text()) {
+      next.text_size = text_size_.load(std::memory_order_acquire);
+      for (size_t i = 0; i < next.words.size(); ++i) next.words[i] = words_[i].load(std::memory_order_acquire);
+    }
+    if (version_.load(std::memory_order_relaxed) == version) view = next;
+  }
+
+  bool is_text() const { return type.has_byte_offsets(); }
+
+  // Tighten, for a text or binary key.
+  void TightenText(std::string_view value, uint64_t ordinal) {
+    View now;
+    Refresh(now);
+    // Source order decides only between strings that are known to be equal.
+    View next{{0, only_key && value.size() <= text_bytes ? ordinal : UINT64_MAX}};
+    next.text_size = value.size();
+    if (!value.empty()) std::memcpy(next.words.data(), value.data(), std::min(value.size(), text_bytes));
+    if (now.active()) {
+      auto order = next.text() <=> now.text();
+      if (descending) order = 0 <=> order;
+      // Of two strings that begin alike, the one that was cut sorts later.
+      if (order == 0) order = descending ? now.cut() <=> next.cut() : next.cut() <=> now.cut();
+      if (order == 0) order = next.bound.ordinal <=> now.bound.ordinal;
+      if (order >= 0) return;
+    }
+    auto version = now.version;
+    if (!version_.compare_exchange_strong(version, version + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
+    ordinal_.store(next.bound.ordinal, std::memory_order_release);
+    text_size_.store(next.text_size, std::memory_order_release);
+    for (size_t i = 0; i < next.words.size(); ++i) words_[i].store(next.words[i], std::memory_order_release);
+    version_.store(version + 2, std::memory_order_release);
+  }
+
+  // Whether every string loses that is no better than `best`, in the rows from
+  // `ordinal` on. Of a bound that was cut only the start P is known. The bound
+  // itself sorts after P, but before every string that is greater than P within
+  // its length.
+  bool ExcludesText(const View& view, std::string_view best, uint64_t ordinal) const {
+    if (view.cut()) return descending ? best <= view.text() : best.substr(0, text_bytes) > view.text();
+    if (best == view.text()) return ordinal > view.bound.ordinal;
+    return descending ? best < view.text() : best > view.text();
   }
 
   // The values in one physical lane width that can still win, for rows of a
@@ -98,5 +152,7 @@ class TopKCutoff {
   // readers share this line without contention.
   alignas(64) std::atomic<uint64_t> version_{0};
   std::atomic<uint64_t> rank_{UINT64_MAX}, ordinal_{UINT64_MAX};
+  std::atomic<uint64_t> text_size_{0};
+  std::array<std::atomic<uint64_t>, text_bytes / 8> words_{};
 };
 }  // namespace quixote::detail

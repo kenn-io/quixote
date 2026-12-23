@@ -97,6 +97,32 @@ def test_string_view_predicates(session, tmp_path):
 
 
 @requires_vortex
+def test_aggregates_of_lengths_beside_the_text(session, tmp_path):
+    path = tmp_path / "lengths.vortex"
+    # The byte length of "é" is not its number of characters, and the longest text does not sort last.
+    session.from_arrow(pa.table({
+        "id": range(8), "g": [0, 1] * 4,
+        "s": ["pear", "é", "fig", None, "apple pie", "", "zoo", "ébène"],
+    })).sink_vortex(path)
+    session.register("t", path)
+    result = session.sql("""
+        SELECT g, list(octet_length(s) ORDER BY s) AS l, arg_max(octet_length(s), s) AS a,
+               first(octet_length(s) ORDER BY s DESC NULLS LAST) AS f, median(octet_length(s)) AS m,
+               covar_pop(octet_length(s), id) FILTER (WHERE s LIKE '%e%') AS c
+        FROM t WHERE s <> 'fig' GROUP BY g ORDER BY g
+    """)
+    assert pa.table(result.collect()).to_pydict() == {
+        "g": [0, 1], "l": [[9, 4, 3], [0, 2, 7]], "a": [3, 7], "f": [3, 7], "m": [4.0, 2.0],
+        "c": [pytest.approx(5.0), 0.0],
+    }
+    result = session.sql("""
+        SELECT median(octet_length(s)) AS m, arg_max(octet_length(s), id) AS a,
+               corr(octet_length(s), octet_length(s)) AS c FROM t WHERE s <> 'fig'
+    """)
+    assert pa.table(result.collect()).to_pydict() == {"m": [3.5], "a": [7], "c": [pytest.approx(1.0)]}
+
+
+@requires_vortex
 def test_dense_filtered_batches_outlive_scan(tmp_path):
     files = [tmp_path / "a.vortex", tmp_path / "b.vortex"]
     with make_runtime(cpu_threads=2, io_threads=1, memory_limit="16 MiB") as runtime:

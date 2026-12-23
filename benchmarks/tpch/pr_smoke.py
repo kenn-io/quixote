@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -60,14 +62,15 @@ DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
 DEFAULT_MAX_INCONCLUSIVE_ATTEMPTS = 3
 DEFAULT_MAX_INFRA_FAILURES = 3
 
-DEFAULT_TOTAL_REGRESSION_PCT = 5.0
+DEFAULT_TOTAL_REGRESSION_PCT = 3.0
 DEFAULT_QUERY_REGRESSION_PCT = 8.0
 DEFAULT_QUERY_REGRESSION_MS = 100.0
-DEFAULT_FASTER_PCT = -5.0
 DEFAULT_MOVER_PCT = 5.0
 DEFAULT_MOVER_MS = 50.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
 DEFAULT_PREHEAT_RUNS = 3
+# More rounds for a suite whose totals differ, before a verdict on them.
+DEFAULT_EXTRA_ROUNDS = 5
 DEFAULT_CONFIRM_ROUNDS = 3
 DEFAULT_MAX_CONFIRM_QUERIES = 6
 EXPECTED_TPCH_QUERIES = 22
@@ -750,11 +753,13 @@ class SmokeResult:
     merged_sha: str | None = None
     base_label: str | None = None
     max_other_cpus: float | None = None
+    # Mean busy CPUs of the whole machine without the benchmark. `max_other_cpus` covers the measured cores only.
+    machine_other_cpus: float | None = None
     base_total_ms: float | None = None
     head_total_ms: float | None = None
     total_delta_ms: float | None = None
     total_delta_pct: float | None = None
-    # Whether the total alone moved past its threshold in enough rounds: "slower", "faster" or None.
+    # Whether the total alone moved, by its threshold and beyond the scatter of its rounds: "slower", "faster" or None.
     # `status` is also "slower" or "faster" when single queries move consistently and the total did not.
     total_status: str | None = None
     base_peak_bytes: int | None = None
@@ -764,7 +769,7 @@ class SmokeResult:
     queries: list[QueryComparison] = field(default_factory=list)
     regressed_queries: list[str] = field(default_factory=list)
     improved_queries: list[str] = field(default_factory=list)
-    unconfirmed_regressed_queries: list[str] = field(default_factory=list)
+    unconfirmed_queries: list[str] = field(default_factory=list)
     confirm_rounds: int = 0
     failure_side: str | None = None
     failure_phase: str | None = None  # "build" | "eval" | "env" | "timeout" | "infra"
@@ -858,6 +863,48 @@ def _validate_eval_report(
     return None
 
 
+# Student's t at 1%, two-sided, by degrees of freedom. More degrees need no more than the last value.
+_T_CRITICAL = {2: 9.925, 4: 4.604, 6: 3.707, 8: 3.355, 10: 3.169, 12: 3.055, 14: 2.977, 16: 2.921, 18: 2.878, 20: 2.845}
+
+
+def _round_total_ms(report: dict[str, Any]) -> float:
+    return round(sum(float(q["median_ms"]) for q in report["queries"]), 3)
+
+
+def _total_change_pct(base_totals: list[float], head_totals: list[float]) -> float:
+    base = statistics.mean(base_totals)
+    return (statistics.mean(head_totals) / base - 1.0) * 100.0 if base > 0 else 0.0
+
+
+def _total_verdict(base_totals: list[float], head_totals: list[float], total_regression_pct: float) -> str | None:
+    """Whether head is "slower" or "faster" by the threshold and by more than its rounds and those of base scatter.
+
+    The rounds of base are the control. They show what the host does to one and the same build. A second
+    build of the same commit would show no more, because it is the same binary.
+    """
+    rounds = len(base_totals)
+    change_pct = _total_change_pct(base_totals, head_totals)
+    if rounds < 2 or abs(change_pct) < total_regression_pct:
+        return None
+    error = math.sqrt((statistics.variance(base_totals) + statistics.variance(head_totals)) / rounds)
+    if abs(statistics.mean(head_totals) - statistics.mean(base_totals)) <= _T_CRITICAL.get(2 * rounds - 2, 2.845) * error:
+        return None
+    return "slower" if change_pct > 0 else "faster"
+
+
+def _round_numbers(
+    rounds: int, extra_rounds: int, base_reports: list[dict[str, Any]], head_reports: list[dict[str, Any]], total_regression_pct: float
+) -> Iterator[int]:
+    """Count the rounds of a suite, and `extra_rounds` more if the totals of the first ones differ.
+
+    The reports are those that the caller has collected so far.
+    """
+    yield from range(rounds)
+    totals = ([_round_total_ms(r) for r in reports] for reports in (base_reports, head_reports))
+    if abs(_total_change_pct(*totals)) >= total_regression_pct:
+        yield from range(rounds, rounds + extra_rounds)
+
+
 def compare_round_reports(
     base_rounds: list[dict[str, Any]],
     head_rounds: list[dict[str, Any]],
@@ -872,7 +919,6 @@ def compare_round_reports(
     total_regression_pct: float = DEFAULT_TOTAL_REGRESSION_PCT,
     query_regression_pct: float = DEFAULT_QUERY_REGRESSION_PCT,
     query_regression_ms: float = DEFAULT_QUERY_REGRESSION_MS,
-    faster_pct: float = DEFAULT_FASTER_PCT,
     max_other_cpus: float = DEFAULT_MAX_OTHER_CPUS,
     already_validated: bool = False,
     check_simd: bool = True,
@@ -996,20 +1042,15 @@ def compare_round_reports(
         elif d_pct < -query_regression_pct and d_ms < -query_regression_ms and faster_rounds >= min_slower_rounds:
             improved.append(qname)
 
-    base_round_totals = [round(sum(float(q["median_ms"]) for q in rep["queries"]), 3) for rep in base_rounds]
-    head_round_totals = [round(sum(float(q["median_ms"]) for q in rep["queries"]), 3) for rep in head_rounds]
-    base_total = sum(c.base_ms for c in comparisons)
-    head_total = sum(c.head_ms for c in comparisons)
+    base_round_totals = [_round_total_ms(rep) for rep in base_rounds]
+    head_round_totals = [_round_total_ms(rep) for rep in head_rounds]
+    # The comment gives the change that the verdict is about, so both come from the same means.
+    base_total = statistics.mean(base_round_totals)
+    head_total = statistics.mean(head_round_totals)
     total_delta_ms = head_total - base_total
-    total_delta_pct = (total_delta_ms / base_total * 100.0) if base_total > 0 else 0.0
-    total_slower_rounds = sum(1 for b_tot, h_tot in zip(base_round_totals, head_round_totals) if h_tot > b_tot)
-    total_faster_rounds = sum(1 for b_tot, h_tot in zip(base_round_totals, head_round_totals) if h_tot < b_tot)
-
-    total_status = None
-    if total_delta_pct > total_regression_pct and total_slower_rounds >= min_slower_rounds:
-        total_status = "slower"
-    elif total_delta_pct < faster_pct and total_faster_rounds >= min_slower_rounds:
-        total_status = "faster"
+    total_delta_pct = _total_change_pct(base_round_totals, head_round_totals)
+    total_status = _total_verdict(base_round_totals, head_round_totals, total_regression_pct)
+    machine_other = [r["machine_other_cpus"] for r in (*base_rounds, *head_rounds) if r.get("machine_other_cpus") is not None]
 
     if max_other is not None and max_other > max_other_cpus:
         status = "inconclusive"
@@ -1031,6 +1072,7 @@ def compare_round_reports(
         rounds=rounds,
         pinned=pinned,
         max_other_cpus=None if max_other is None else round(max_other, 2),
+        machine_other_cpus=round(statistics.mean(machine_other), 1) if machine_other else None,
         base_total_ms=round(base_total, 3),
         head_total_ms=round(head_total, 3),
         total_delta_ms=round(total_delta_ms, 3),
@@ -1144,6 +1186,20 @@ def _fmt_headline(result: SmokeResult) -> str:
     return f"{verdict} ({', '.join(totals)})" if totals else verdict
 
 
+def _fmt_noise(result: SmokeResult) -> list[str]:
+    """What the host did by itself: how far the rounds of one and the same build lie apart, and who else was busy."""
+    suites = [("TPC-H", result)] + ([("ClickBench", result.clickbench)] if result.clickbench is not None else [])
+    parts = [
+        f"{(max(s.base_round_totals_ms) / min(s.base_round_totals_ms) - 1.0) * 100.0:.1f}% ({name})"
+        for name, s in suites if len(s.base_round_totals_ms) > 1 and min(s.base_round_totals_ms) > 0
+    ]
+    if not parts:
+        return []
+    busy = [s.machine_other_cpus for _, s in suites if s.machine_other_cpus is not None]
+    machine = f"; other work kept {statistics.mean(busy):.1f} CPUs of the whole machine busy" if busy else ""
+    return [f"- **Noise:** rounds of the base lie up to {' and '.join(parts)} apart{machine}"]
+
+
 def _fmt_mib(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):,.0f} MiB"
 
@@ -1199,7 +1255,7 @@ def _render_suite_metrics(
         if change != "no change":
             change = f"{_fmt_abs_ms(suite.total_delta_ms)} / {change}"
         lines.append(
-            f"- **Total median:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} (**{change}**)"
+            f"- **Total, mean of the rounds:** {_fmt_sec(suite.base_total_ms)} -> {_fmt_sec(suite.head_total_ms)} (**{change}**)"
         )
     if suite.base_round_totals_ms and suite.head_round_totals_ms:
         base_r = ", ".join(_fmt_sec(x) for x in suite.base_round_totals_ms)
@@ -1223,20 +1279,16 @@ def _render_suite_metrics(
             f"- **Checks:** {suite.passed_count}/{suite.total_count} golden answers pass, "
             f"SIMD audit {'pass' if suite.simd_ok else 'fail'}, {suite.max_spilled_bytes} spill"
         )
+    suffix = f" (confirmed on {suite.confirm_rounds}-round retest)" if suite.confirm_rounds > 0 else ""
     if suite.regressed_queries:
-        suffix = (
-            f" (confirmed on {suite.confirm_rounds}-round retest)"
-            if suite.confirm_rounds > 0
-            else ""
-        )
         lines.append(f"- **Queries flagged slower:** {', '.join(suite.regressed_queries)}{suffix}")
-    if suite.unconfirmed_regressed_queries:
+    if suite.unconfirmed_queries:
         lines.append(
-            f"- **Retest cleared:** {', '.join(suite.unconfirmed_regressed_queries)} "
+            f"- **Retest cleared:** {', '.join(suite.unconfirmed_queries)} "
             f"(did not reproduce on {suite.confirm_rounds}-round retest)"
         )
     if suite.improved_queries:
-        lines.append(f"- **Queries flagged faster:** {', '.join(suite.improved_queries)}")
+        lines.append(f"- **Queries flagged faster:** {', '.join(suite.improved_queries)}{suffix}")
 
     movers = [
         q for q in suite.queries if abs(q.delta_pct) >= mover_pct and abs(q.delta_ms) >= mover_ms
@@ -1318,6 +1370,7 @@ def render_comment(
         if result.status == "busy":
             lines.append("- **Detail:** deferred because other processes kept the pinned cores busy.")
             return "\n".join(lines) + "\n"
+        lines.extend(_fmt_noise(result))
         lines.extend(
             _render_suite_metrics(
                 result, mover_pct=mover_pct, mover_ms=mover_ms, redact_paths=redact_paths, is_clickbench=False
@@ -1347,6 +1400,7 @@ def render_comment(
         lines.append("- **Note:** this PR modifies `benchmarks/tpch/`; both revisions ran with the baseline runner's queries.")
     if cb.harness_modified_note:
         lines.append("- **Note:** this PR modifies `benchmarks/clickbench/`; both revisions ran with the baseline runner's queries.")
+    lines.extend(_fmt_noise(result))
 
     tpch_section = replace(result, status="no_regression" if result.status == "failed" and result.base_total_ms is not None else result.status)
     lines.extend([
@@ -1807,6 +1861,14 @@ def prepare_worktree_and_build(
     stamp_file.write_text(expected_stamp + "\n", encoding="utf-8")
 
 
+def _other_cpus(cpus: list[int], busy_before: float | None, own: float, wall: float) -> float | None:
+    """CPUs among `cpus`, or of the whole machine for an empty list, that others kept busy since `busy_before`."""
+    busy_after = tpch_cpus.busy_cpu_seconds(cpus)
+    if busy_before is None or busy_after is None:
+        return None
+    return max(0.0, busy_after - busy_before - own) / wall
+
+
 def _run_eval_once(
     worktree_dir: Path,
     build_dir: Path,
@@ -1867,6 +1929,7 @@ def _run_eval_once(
 
     started = time.monotonic()
     busy_before = tpch_cpus.busy_cpu_seconds(watched)
+    machine_before = tpch_cpus.busy_cpu_seconds([])
     own_before = tpch_cpus.children_cpu_seconds()
     proc = subprocess.Popen(
         cmd,
@@ -1887,13 +1950,9 @@ def _run_eval_once(
         raise
 
     wall = max(time.monotonic() - started, 1e-6)
-    other_cpus_avg: float | None = None
-    if busy_before is not None:
-        busy_after = tpch_cpus.busy_cpu_seconds(watched)
-        if busy_after is not None:
-            own = tpch_cpus.children_cpu_seconds() - own_before
-            other_s = max(0.0, (busy_after - busy_before) - own)
-            other_cpus_avg = other_s / wall
+    own = tpch_cpus.children_cpu_seconds() - own_before
+    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
+    machine_other_cpus = _other_cpus([], machine_before, own, wall)
 
     report: dict[str, Any] | None = None
     if out_path.exists():
@@ -1912,7 +1971,7 @@ def _run_eval_once(
 
     if report is None:
         raise RuntimeError(f"eval.py exited 0 without writing valid JSON to {out_path}")
-    return report, other_cpus_avg
+    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
 
 
 def _run_clickbench_once(
@@ -1971,6 +2030,7 @@ def _run_clickbench_once(
 
     started = time.monotonic()
     busy_before = tpch_cpus.busy_cpu_seconds(watched)
+    machine_before = tpch_cpus.busy_cpu_seconds([])
     own_before = tpch_cpus.children_cpu_seconds()
     proc = subprocess.Popen(
         cmd,
@@ -1990,13 +2050,9 @@ def _run_clickbench_once(
         _terminate_process_group(proc)
         raise
     wall = max(time.monotonic() - started, 1e-6)
-    other_cpus_avg: float | None = None
-    if busy_before is not None:
-        busy_after = tpch_cpus.busy_cpu_seconds(watched)
-        if busy_after is not None:
-            own = tpch_cpus.children_cpu_seconds() - own_before
-            other_s = max(0.0, (busy_after - busy_before) - own)
-            other_cpus_avg = other_s / wall
+    own = tpch_cpus.children_cpu_seconds() - own_before
+    other_cpus_avg = _other_cpus(watched, busy_before, own, wall)
+    machine_other_cpus = _other_cpus([], machine_before, own, wall)
 
     report: dict[str, Any] | None = None
     if out_path.exists():
@@ -2017,14 +2073,22 @@ def _run_clickbench_once(
 
     if report is None:
         raise RuntimeError(f"bench_quixote.py exited 0 without writing valid JSON to {out_path}")
-    return report, other_cpus_avg
+    return {**report, "machine_other_cpus": machine_other_cpus}, other_cpus_avg
 
 
 def default_host_label() -> str:
     return f"{sys.platform}-{platform.machine()}"
 
 
-def _confirm_regressed_queries(
+def _queries_to_retest(result: SmokeResult, max_confirm_queries: int) -> list[str]:
+    """The flagged queries of a suite, slower and faster ones, unless its total is slower or they are too many."""
+    flagged = [*result.regressed_queries, *result.improved_queries]
+    if result.status not in ("slower", "faster") or result.total_status == "slower" or len(flagged) > max_confirm_queries:
+        return []
+    return flagged
+
+
+def _confirm_flagged_queries(
     result: SmokeResult,
     *,
     confirm_rounds: int,
@@ -2037,23 +2101,16 @@ def _confirm_regressed_queries(
     check_simd: bool = True,
     allow_spill: bool = False,
 ) -> SmokeResult:
-    """Retest individual flagged-slower queries before letting them flip the verdict to slower."""
-    if (
-        confirm_rounds <= 0
-        or result.status != "slower"
-        or result.total_status == "slower"
-        or not result.regressed_queries
-        or len(result.regressed_queries) > max_confirm_queries
-    ):
-        return result
-    queries_csv = _query_names_to_csv(result.regressed_queries)
-    if not queries_csv:
+    """Retest single queries that were flagged slower or faster before they decide the verdict."""
+    flagged = _queries_to_retest(result, max_confirm_queries)
+    queries_csv = _query_names_to_csv(flagged)
+    if confirm_rounds <= 0 or not flagged or not queries_csv:
         return result
 
     confirm_base: list[dict[str, Any]] = []
     confirm_head: list[dict[str, Any]] = []
     confirm_other: list[float] = []
-    expected = len(result.regressed_queries)
+    expected = len(flagged)
     for idx in range(confirm_rounds):
         pair = ("base", "head") if idx % 2 == 0 else ("head", "base")
         for side_name in pair:
@@ -2145,7 +2202,6 @@ def _confirm_regressed_queries(
         total_regression_pct=total_regression_pct,
         query_regression_pct=query_regression_pct,
         query_regression_ms=query_regression_ms,
-        faster_pct=-abs(total_regression_pct),
         max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
         check_simd=check_simd,
@@ -2154,21 +2210,16 @@ def _confirm_regressed_queries(
     if confirm_cmp.status in ("failed", "inconclusive"):
         return confirm_cmp
 
-    confirmed = [q for q in result.regressed_queries if q in confirm_cmp.regressed_queries]
-    unconfirmed = [q for q in result.regressed_queries if q not in confirm_cmp.regressed_queries]
+    slower = [q for q in result.regressed_queries if q in confirm_cmp.regressed_queries]
+    faster = [q for q in result.improved_queries if q in confirm_cmp.improved_queries]
     all_other = [x for x in (result.max_other_cpus, confirm_cmp.max_other_cpus) if x is not None]
     merged_max_other = round(max(all_other), 2) if all_other else None
-    if confirmed:
-        new_status = "slower"
-    elif result.total_status == "faster" or result.improved_queries:
-        new_status = "faster"
-    else:
-        new_status = "no_regression"
     return replace(
         result,
-        status=new_status,
-        regressed_queries=confirmed,
-        unconfirmed_regressed_queries=unconfirmed,
+        status="slower" if slower else "faster" if faster or result.total_status == "faster" else "no_regression",
+        regressed_queries=slower,
+        improved_queries=faster,
+        unconfirmed_queries=[q for q in flagged if q not in slower and q not in faster],
         confirm_rounds=confirm_rounds,
         max_other_cpus=merged_max_other,
     )
@@ -2203,6 +2254,7 @@ def run_paired_comparison(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
+    extra_rounds: int = DEFAULT_EXTRA_ROUNDS,
     confirm_rounds: int = DEFAULT_CONFIRM_ROUNDS,
     max_confirm_queries: int = DEFAULT_MAX_CONFIRM_QUERIES,
     clickbench_data_dir: Path | None = None,
@@ -2363,7 +2415,7 @@ def run_paired_comparison(
                         detail=str(exc),
                     )
                 )
-        for idx in range(rounds):
+        for idx in _round_numbers(rounds, extra_rounds, base_reports, head_reports, total_regression_pct):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
             pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
             if idx % 2 == 1:
@@ -2470,16 +2522,10 @@ def run_paired_comparison(
         total_regression_pct=total_regression_pct,
         query_regression_pct=query_regression_pct,
         query_regression_ms=query_regression_ms,
-        faster_pct=-abs(total_regression_pct),
         max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
     )
-    if (
-        confirm_rounds > 0
-        and tpch_result.status == "slower"
-        and tpch_result.total_status != "slower"
-        and 0 < len(tpch_result.regressed_queries) <= max_confirm_queries
-    ):
+    if confirm_rounds > 0 and _queries_to_retest(tpch_result, max_confirm_queries):
         with tempfile.TemporaryDirectory(prefix="quixote-smoke-confirm-") as confirm_tmp:
             confirm_tmp_path = Path(confirm_tmp)
 
@@ -2504,7 +2550,7 @@ def run_paired_comparison(
                     no_warmup=not per_round_warmup,
                 )
 
-            tpch_result = _confirm_regressed_queries(
+            tpch_result = _confirm_flagged_queries(
                 tpch_result,
                 confirm_rounds=confirm_rounds,
                 max_confirm_queries=max_confirm_queries,
@@ -2528,7 +2574,7 @@ def run_paired_comparison(
     cb_other_samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-") as cb_tmp:
         cb_tmp_path = Path(cb_tmp)
-        for idx in range(cb_rounds):
+        for idx in _round_numbers(cb_rounds, extra_rounds, cb_base_reports, cb_head_reports, total_regression_pct):
             pair = (("base", wt_base), ("head", wt_head))
             if idx % 2 == 1:
                 pair = (pair[1], pair[0])
@@ -2637,18 +2683,12 @@ def run_paired_comparison(
         total_regression_pct=total_regression_pct,
         query_regression_pct=query_regression_pct,
         query_regression_ms=query_regression_ms,
-        faster_pct=-abs(total_regression_pct),
         max_other_cpus=DEFAULT_MAX_OTHER_CPUS if max_other_cpus is None else max_other_cpus,
         already_validated=True,
         check_simd=False,
         allow_spill=True,
     )
-    if (
-        confirm_rounds > 0
-        and cb_result.status == "slower"
-        and cb_result.total_status != "slower"
-        and 0 < len(cb_result.regressed_queries) <= max_confirm_queries
-    ):
+    if confirm_rounds > 0 and _queries_to_retest(cb_result, max_confirm_queries):
         with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-confirm-") as cb_confirm_tmp:
             cb_confirm_path = Path(cb_confirm_tmp)
 
@@ -2672,7 +2712,7 @@ def run_paired_comparison(
                     no_warmup=not per_round_warmup,
                 )
 
-            cb_result = _confirm_regressed_queries(
+            cb_result = _confirm_flagged_queries(
                 cb_result,
                 confirm_rounds=confirm_rounds,
                 max_confirm_queries=max_confirm_queries,
@@ -3182,7 +3222,7 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
         "--confirm-rounds",
         type=int,
         default=DEFAULT_CONFIRM_ROUNDS,
-        help="Extra interleaved confirmation rounds for flagged single-query regressions (0 disables)",
+        help="Extra interleaved confirmation rounds for single queries flagged slower or faster (0 disables)",
     )
     parser.add_argument(
         "--clickbench-data-dir",

@@ -159,6 +159,10 @@ Expr Literal(nb::handle input) {
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
+// A string names a column here, as it does in group_by and select.
+Expr Named(nb::handle input) {
+  return PyUnicode_Check(input.ptr()) ? Col(nb::cast<std::string>(input)) : Expression(input);
+}
 std::optional<Expr> OptionalExpression(nb::handle input) {
   if (input.is_none()) return std::nullopt;
   return Expression(input);
@@ -535,9 +539,9 @@ void RegisterErrors(nb::module_& module) {
 void Bind(nb::module_& module) {
   RegisterErrors(module);
   BindTypes(module);
-  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit.")
+  nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux keeps memory so far.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
-                        const std::string& executor, nb::handle directory, nb::handle max_spill) {
+                        const std::string& executor, nb::handle directory, nb::handle max_spill, nb::handle kept) {
       auto options = RuntimeOptions::HostDefaults();
       if (!cpu.is_none()) {
         options.cpu_threads = Threads(cpu);
@@ -547,6 +551,7 @@ void Bind(nb::module_& module) {
       if (!memory.is_none()) options.memory_limit = Bytes(memory);
       if (!directory.is_none()) options.spill_directory = detail::PathFromText(FilePath(directory));
       options.max_spill_bytes = Bytes(max_spill, "max_spill_bytes", true);
+      if (!kept.is_none()) options.kept_memory_limit = Bytes(kept, "kept_memory_limit", true);
       WithoutGil unlock;
       if (executor == "thread_pool") new (self) PyRuntime{Runtime::Make(options)};
       else if (executor == "tbb") {
@@ -557,19 +562,23 @@ void Bind(nb::module_& module) {
 #endif
       } else throw EngineError(ErrorCode::Invalid, "unknown CPU executor: " + executor);
     }, nb::kw_only(), "cpu_threads"_a = nb::none(), "io_threads"_a = nb::none(), "memory_limit"_a = nb::none(),
-       "cpu_executor"_a = "thread_pool", "spill_directory"_a = nb::none(), "max_spill_bytes"_a = 0)
+       "cpu_executor"_a = "thread_pool", "spill_directory"_a = nb::none(), "max_spill_bytes"_a = 0,
+       "kept_memory_limit"_a = nb::none())
     .def_prop_ro("cpu_threads", [](const PyRuntime& self) { return self.value->cpu_threads(); },
                  "Configured CPU worker thread count.")
     .def_prop_ro("io_threads", [](const PyRuntime& self) { return self.value->io_threads(); },
                  "Configured I/O worker thread count.")
     .def_prop_ro("memory_limit", [](const PyRuntime& self) { return self.value->memory_limit(); },
                  "Configured admission memory limit in bytes.")
+    .def_prop_ro("kept_memory_limit", [](const PyRuntime& self) { return self.value->kept_memory_limit(); },
+                 "The most memory in bytes that the runtime keeps between queries, or zero.")
     .def("close", [](PyRuntime& self) { WithoutGil unlock; self.value->Close(); })
     .def("stats", [](const PyRuntime& self) {
       auto stats = self.value->stats(); nb::dict out;
       out["active_reserved_bytes"] = stats.active_reserved_bytes;
       out["working_live_bytes"] = stats.working_live_bytes;
       out["held_bytes"] = stats.held_bytes;
+      out["kept_bytes"] = stats.kept_bytes;
       out["peak_working_bytes"] = stats.peak_working_bytes;
       out["peak_reserved_bytes"] = stats.peak_reserved_bytes;
       out["peak_held_bytes"] = stats.peak_held_bytes;
@@ -579,7 +588,7 @@ void Bind(nb::module_& module) {
       out["peak_spilled_bytes"] = stats.peak_spilled_bytes;
       out["total_spilled_bytes"] = stats.total_spilled_bytes;
       return out;
-    }, "Current byte counts and lifetime peaks for reserved, working and caller-held memory.")
+    }, "Current byte counts and lifetime peaks for reserved, working and caller-held memory,\nand the freed memory that the runtime keeps for its next queries.")
     .def("__repr__", [](const PyRuntime& self) {
       return "Runtime(cpu_threads=" + std::to_string(self.value->cpu_threads()) +
              ", io_threads=" + std::to_string(self.value->io_threads()) +
@@ -825,6 +834,9 @@ void Bind(nb::module_& module) {
     .def("date_diff", [](const Expr& self, std::string unit, nb::handle start) {
       return self.DateDiff(std::move(unit), Expression(start));
     }, "unit"_a, "start"_a)
+    .def("strftime", &Expr::Strftime, "format"_a)
+    .def("strptime", &Expr::Strptime, "format"_a)
+    .def("try_strptime", &Expr::TryStrptime, "format"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
     .def("map_keys", &Expr::MapKeys)
     .def("map_values", &Expr::MapValues)
@@ -937,6 +949,19 @@ void Bind(nb::module_& module) {
       return e.StringAgg(std::move(separator), SortKeys(order_by));
     }, "separator"_a = ",", nb::kw_only(), "order_by"_a = nb::none(),
          "Join the non-null strings of a group. Without order_by they can come in any order.")
+    .def("first", [](const Expr& e, nb::handle order_by) { return e.First(SortKeys(order_by)); },
+         nb::kw_only(), "order_by"_a = nb::none(),
+         "The value in the first row of a group, which can be null. Without order_by it is any row.")
+    .def("arg_min", [](const Expr& e, nb::handle by) { return e.ArgMin(Named(by)); }, "by"_a,
+         "The value in the row where by is least. Rows where either is null do not count.")
+    .def("arg_max", [](const Expr& e, nb::handle by) { return e.ArgMax(Named(by)); }, "by"_a,
+         "The value in the row where by is greatest. Rows where either is null do not count.")
+    .def("corr", [](const Expr& e, nb::handle x) { return e.Corr(Named(x)); }, "x"_a,
+         "The correlation with x over the rows where both are present.")
+    .def("covar_pop", [](const Expr& e, nb::handle x) { return e.CovarPop(Named(x)); }, "x"_a)
+    .def("covar_samp", [](const Expr& e, nb::handle x) { return e.CovarSamp(Named(x)); }, "x"_a)
+    .def("regr_slope", [](const Expr& e, nb::handle x) { return e.RegrSlope(Named(x)); }, "x"_a,
+         "The slope of the least-squares line through the pairs of x and this value.")
     .def("list_agg", [](const Expr& e, nb::handle order_by) { return e.ListAgg(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a = nb::none(),
          "Collect all values of a group into a list, nulls included. Without order_by they can come in any order.")
@@ -1003,6 +1028,18 @@ void Bind(nb::module_& module) {
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
     return StructPack(std::move(values));
   });
+  module.def("make_date", [](nb::handle year, nb::handle month, nb::handle day) {
+    return MakeDate(Expression(year), Expression(month), Expression(day));
+  }, "year"_a, "month"_a, "day"_a, "Build a Date32 from integers; a row out of range is an error.");
+  module.def("make_time", [](nb::handle hour, nb::handle minute, nb::handle second) {
+    return MakeTime(Expression(hour), Expression(minute), Expression(second));
+  }, "hour"_a, "minute"_a, "second"_a, "Build a microsecond time of day; seconds may have a fraction.");
+  module.def("make_timestamp", [](nb::handle year, nb::handle month, nb::handle day, nb::handle hour,
+                                  nb::handle minute, nb::handle second) {
+    return MakeTimestamp(Expression(year), Expression(month), Expression(day), Expression(hour),
+                         Expression(minute), Expression(second));
+  }, "year"_a, "month"_a, "day"_a, "hour"_a, "minute"_a, "second"_a,
+     "Build a microsecond timestamp; seconds may have a fraction.");
   module.def("null_if", [](nb::handle a, nb::handle b) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);

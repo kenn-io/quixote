@@ -154,6 +154,21 @@ def test_a_small_float_keeps_its_digits():
     assert result.to_pydict() == {"a": [pytest.approx(10.0)], "b": [pytest.approx(1e20 / 3000)], "c": [0.0], "d": [0.0]}
 
 
+def test_a_small_weight_of_a_large_value_counts():
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"x": [-1e20, 0.0]}))
+        result = pa.table(session.sql("SELECT quantile_cont(x, 0.99999999999999999) AS a, "
+                                      "quantile_cont(x, 0.9999999999999999) AS b, "
+                                      "quantile_cont(x, -0.00000000000000001) AS c FROM t").collect())
+        # The rounded weights add up to more than one here.
+        top = 1.7976931348623157e308
+        session.register("same", pa.table({"x": [1.0, 1.0], "y": [top, top]}))
+        same = pa.table(session.sql("SELECT quantile_cont(x, 0.0000000000000029) AS a, "
+                                    "quantile_cont(y, 0.0000000000000029) AS b FROM same").collect())
+    assert result.to_pydict() == {"a": [pytest.approx(-1e3)], "b": [pytest.approx(-1e4)], "c": [pytest.approx(-1e3)]}
+    assert same.to_pydict() == {"a": [1.0], "b": [top]}
+
+
 def test_decimal_and_time_interpolation_is_exact(session):
     """DuckDB returns 2.7 for the first: it computes 0.3 * 6 as 1.7999999999999998 and drops the rest."""
     t = pa.table({"m": pa.array([Decimal(n) for n in range(1, 8)], pa.decimal128(38, 1)),
