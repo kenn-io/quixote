@@ -271,7 +271,7 @@ def test_a_round_that_cannot_be_trusted_is_refused(data: Path, suite: dict, mess
 def test_each_machine_has_its_own_limit_for_other_programs(tmp_path: Path, clickbench: bool, host: dict, others: float, quiet: bool):
     write_suite(tmp_path, {(CACHED, 18): 100.0}, clickbench=clickbench, other_cpus=others, host={**HOST, **host})
     change(tmp_path, lambda suite: suite["runs"][0].update(watched="socket"))
-    load = publish.charts._load_single_clickbench if clickbench else publish.charts._load_single_scaling
+    load = publish.charts.load_clickbench if clickbench else publish.charts.load_tpch
     if quiet:
         assert CACHED in load(tmp_path)["totals"]
     else:
