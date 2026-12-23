@@ -224,8 +224,9 @@ FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
 and preserves precision/scale. Arrow
 field/schema metadata is omitted. Empty input produces
 a schema/footer with zero row groups. Encryption and remote output are outside
-this writer's scope. Every column chunk has a null count and, if it
-holds values, its smallest and largest one in `min_value` and `max_value`.
+this writer's scope. The footer has a null count for every column chunk and, if
+the chunk holds a value other than NaN, bounds in `min_value` and `max_value`.
+The [user guide](user/parquet.md) says which bounds are cut or left out.
 
 Preparation contexts encode separate columns of one row group in parallel,
 one page per invocation. Each owns its reusable page buffers and compression

@@ -50,8 +50,9 @@ void CutByteBounds() {
   CHECK(check(Type::Binary(), std::string(256, '\xff')) && check(Type::Binary(), std::string(400, '\0')));
 }
 
-// The projection owns its text only until the writer is done with a row group,
-// so bounds must be copied before the group goes. Several groups are in flight.
+// Text that only the row group in the writer owns, as nothing else keeps the
+// batches of a projection or a scan. The writer takes a group at a time from a
+// projection. From a plain scan it encodes two groups at once.
 void BoundsOutliveTheirGroups() {
   const auto dir = MakeTestDirectory("quixote-write-bounds");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
@@ -73,22 +74,27 @@ void BoundsOutliveTheirGroups() {
     std::array columns{Columns(FixtureBatch(numbers, {ids}))[0], text, text};
     input.push_back(MakeBatch(budget, schema, rows, columns));
   }
-  auto runtime = MakeTestRuntime({4, 2, 64 << 20});
-  Session session(runtime, 32 << 20);
+  // Two groups overlap only if the grant covers the worst case of both.
+  auto runtime = MakeTestRuntime({4, 2, 512 << 20});
+  Session session(runtime, 256 << 20);
   auto query = session.FromTable(Table::FromBatches(schema, input))
       .Select({Col("id"), Col("a").Upper().Alias("a"), Col("b").Upper().Alias("b")});
+  const auto copy = (dir / "copy.parquet").string();
   WriteParquet(query, path, {.row_group_rows=128, .page_rows=16}, {.max_contexts=4});
-  auto scan = ScanParquet(session, path);
-  // Each group has one first letter, so its bounds leave one group for each query.
-  for (int group = 0; group < 16; ++group) {
-    const std::string first(1, char('A' + group)), next(1, char('B' + group));
-    for (const char* column : {"a", "b"}) {
-      auto result = scan.Filter(Col(column).GreaterEqual(LitUtf8(first)).And(Col(column).Less(LitUtf8(next))))
-          .Select({Col("id").Min(), Col("id").Max()}).Collect({.profile = true});
-      CHECK(Values(result) == (std::vector<Cell>{group * 128}) && Values(result, 1) == (std::vector<Cell>{group * 128 + 127}));
-      const auto profile = result.profile();
-      const auto op = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
-      CHECK(op != profile->operators.end() && op->row_groups_total == 16 && op->row_groups_pruned == 15);
+  WriteParquet(ScanParquet(session, path), copy, {.row_group_rows=128, .page_rows=16}, {.max_contexts=4});
+  for (const auto& file : {path, copy}) {
+    auto scan = ScanParquet(session, file);
+    // Each group has one first letter, so its bounds leave one group for each query.
+    for (int group = 0; group < 16; ++group) {
+      const std::string first(1, char('A' + group)), next(1, char('B' + group));
+      for (const char* column : {"a", "b"}) {
+        auto result = scan.Filter(Col(column).GreaterEqual(LitUtf8(first)).And(Col(column).Less(LitUtf8(next))))
+            .Select({Col("id").Min(), Col("id").Max()}).Collect({.profile = true});
+        CHECK(Values(result) == (std::vector<Cell>{group * 128}) && Values(result, 1) == (std::vector<Cell>{group * 128 + 127}));
+        const auto profile = result.profile();
+        const auto op = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
+        CHECK(op != profile->operators.end() && op->row_groups_total == 16 && op->row_groups_pruned == 15);
+      }
     }
   }
 }

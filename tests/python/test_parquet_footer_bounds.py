@@ -57,16 +57,33 @@ def footer(path, column):
 @pytest.mark.parametrize("name", TYPES)
 def test_every_type_has_bounds(tmp_path, name):
     dtype, low, high = TYPES[name]
-    path = tmp_path / "bounds.parquet"
-    # The extremes are in different pages, and the last group has no values.
-    write(pa.table({"x": pa.array([high, None, None, low, low, high, None, None, None], dtype)}),
-          path, row_group_rows=6, page_rows=2)
-    groups = [pq.read_metadata(path).row_group(i).column(0).statistics for i in range(2)]
-    assert (groups[0].min, groups[0].max, groups[0].null_count) == (low, high, 2)
-    assert not groups[1].has_min_max and groups[1].null_count == 3
-    first, last = footer(path, "x")
-    assert first[3:] == (True, True, None, None)
-    assert last == (3, None, None, None, None, None, None)
+    paths = [tmp_path / "bounds.parquet", tmp_path / "copy.parquet"]
+    # The first page has no values, the extremes are in different pages, and the
+    # last row group has only nulls.
+    table = pa.table({"x": pa.array([None, None, high, high, low, low, None, None, None], dtype)})
+    write(table, paths[0], row_group_rows=6, page_rows=2)
+    # A scan hands decimals over in their narrower storage.
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.scan_parquet(paths[0]).sink_parquet(paths[1], row_group_rows=6, page_rows=2)
+    for path in paths:
+        groups = [pq.read_metadata(path).row_group(i).column(0).statistics for i in range(2)]
+        assert (groups[0].min, groups[0].max, groups[0].null_count) == (low, high, 2)
+        assert not groups[1].has_min_max and groups[1].null_count == 3
+        first, last = footer(path, "x")
+        assert first[3:] == (True, True, None, None)
+        assert last == (3, None, None, None, None, None, None)
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_float_bounds_are_not_exact(tmp_path, dtype):
+    # The bounds leave out NaN and widen zero, so max() must not come from them.
+    nan = float("nan")
+    path = tmp_path / "floats.parquet"
+    write(pa.table({"x": pa.array([nan, 1.5, 0.0, nan, nan, None], dtype)}), path, row_group_rows=3, page_rows=1)
+    stats = pq.read_metadata(path).row_group(0).column(0).statistics
+    assert (str(stats.min), str(stats.max)) == ("-0.0", "1.5")
+    assert [group[3:5] for group in footer(path, "x")] == [(None, None)] * 2
+    assert footer(path, "x")[1][:3] == (1, None, None)
 
 
 @pytest.mark.parametrize(("low", "high", "cut_low", "cut_high"), [
@@ -98,7 +115,7 @@ def test_column_without_an_upper_bound(tmp_path, top):
     path = tmp_path / "open.parquet"
     table = pa.table({"x": [a, top, a, b, None, None], "y": [a, b, a, b, a, b]})
     write(table, path, row_group_rows=2, page_rows=2)
-    assert [group[3:5] for group in footer(path, "x")] == [(True, None), (True, None), (None, None)]
+    assert [group[2:5] for group in footer(path, "x")] == [(None, True, None), (None, True, None), (None, None, None)]
     assert [group[3:5] for group in footer(path, "y")] == [(True, True)] * 3
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(path)

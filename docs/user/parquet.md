@@ -99,9 +99,9 @@ files are unsupported.
   every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
 - Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
-  A cut minimum is a prefix of the value. A cut maximum is a prefix whose last
-  character is raised, so it still sorts after the value. If that is impossible in
-  one row group, as with 300 bytes of `0xFF`, the column has no maximum in any.
+  A cut minimum is a prefix of the value. A cut maximum is a prefix whose end is
+  raised, so it still sorts after the value. If one row group has no such prefix,
+  as with 300 bytes of `0xFF`, the column has no maximum in any row group.
 - Quixote writes a page offset index for each column and a column index with
   per-page bounds and null counts. It omits the column index when a bound
   exceeds 256 bytes or the column chunk contains a NaN. A selective filter
