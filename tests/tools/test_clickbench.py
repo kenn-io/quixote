@@ -196,7 +196,7 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
     suite_cmd = [
         sys.executable,
         str(REPO_ROOT / "benchmarks/clickbench/suite.py"),
-        "--data-dir", str(data_dir),
+        "--condition", "warm-session", "--data-dir", str(data_dir),
         "--out-dir", str(out_dir),
         "--engines", "duckdb",
         "--threads", "2",
@@ -233,7 +233,7 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
         text=True,
         check=True,
     )
-    assert "skipping completed duckdb-2t.json" in ok_resume.stdout
+    assert "skipping completed duckdb-2t-warm-session.json" in ok_resume.stdout
 
     # The metadata cache is a configuration of its own, with its own result file.
     subprocess.run(
@@ -242,7 +242,7 @@ def test_suite_resume_rejects_incompatible_provenance_and_unpinned_monitors_sibl
         cwd=REPO_ROOT,
         check=True,
     )
-    cached = json.loads((out_dir / "duckdb-metadata-cache-2t.json").read_text())
+    cached = json.loads((out_dir / "duckdb-metadata-cache-2t-warm-session.json").read_text())
     assert cached["engine"] == "duckdb-metadata-cache"
     assert cached["settings"]["options"] == {"parquet_metadata_cache": "true"}
     runs = {r["engine"]: r for r in json.loads((out_dir / "suite.json").read_text())["runs"]}
@@ -287,12 +287,12 @@ def test_a_busy_machine_ends_the_run_and_is_not_a_failed_query(tmp_path: Path, m
 
 def test_suite_summarize_reports_query_subset_and_counts(tmp_path: Path) -> None:
     report = {
-        "engine": "quixote-sql",
+        "condition": "warm-session", "engine": "quixote-sql",
         "threads": 8,
         "total_median_ms": 1250.0,
         "summary": {"passed": 2, "failed": 0, "total": 2},
     }
-    report_path = tmp_path / "quixote-sql-8t.json"
+    report_path = tmp_path / "quixote-sql-8t-warm-session.json"
     raw = json.dumps(report).encode()
     report_path.write_bytes(raw)
     import hashlib
@@ -300,13 +300,13 @@ def test_suite_summarize_reports_query_subset_and_counts(tmp_path: Path) -> None
         "dataset": "synthetic",
         "rows": 1200,
         "host": {"cpu_model": "TestCPU"},
-        "timed_runs": 1,
+        "condition": "warm-session", "timed_runs": 1,
         "queries": ["Q00", "Q05"],
         "source": {"commit": "0123456789abcdef", "dirty": False},
         "pin": "none",
         "runs": [
             {
-                "engine": "quixote-sql",
+                "condition": "warm-session", "engine": "quixote-sql",
                 "threads": 8,
                 "status": "ok",
                 "result": report_path.name,
@@ -348,6 +348,7 @@ def test_bench_quixote_no_warmup_skips_extra_pass(tmp_path: Path, monkeypatch: p
         ms = next(timings)
         return golden_table, {
             "wall_ms": ms,
+            "register_ms": 0.0,
             "cpu_ms": ms,
             "peak_working_bytes": 1024,
             "peak_reserved_bytes": 1024,
@@ -385,7 +386,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     def _write_case(name: str, settings: dict) -> tuple[Path, list[dict]]:
         report = {
             "benchmark": "clickbench",
-            "engine": "quixote-sql",
+            "condition": "warm-session", "engine": "quixote-sql",
             "version": "0.3.0",
             "dataset": "synthetic-400",
             "rows": 400,
@@ -400,7 +401,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
         raw = json.dumps(report).encode()
         rpath.write_bytes(raw)
         manifest_runs = [{
-            "engine": "quixote-sql",
+            "condition": "warm-session", "engine": "quixote-sql",
             "threads": 8,
             "status": "ok",
             "result": rpath.name,
@@ -415,7 +416,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert suite.is_complete_report(
         p_warm, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_warm, allow_failures=False,
+        manifest_runs=m_warm, allow_failures=False, condition="warm-session",
     )
 
     # Legacy report omitting warmup is treated as warmup=True and resumes cleanly.
@@ -423,7 +424,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert suite.is_complete_report(
         p_legacy, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_legacy, allow_failures=False,
+        manifest_runs=m_legacy, allow_failures=False, condition="warm-session",
     )
 
     # Report recorded with warmup=False is rejected when warmup=True is expected.
@@ -431,7 +432,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert not suite.is_complete_report(
         p_nowarm, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_nowarm, allow_failures=False,
+        manifest_runs=m_nowarm, allow_failures=False, condition="warm-session",
     )
 
     # Incompatible memory setting is still rejected.
@@ -439,7 +440,7 @@ def test_suite_is_complete_report_handles_warmup_setting(tmp_path: Path) -> None
     assert not suite.is_complete_report(
         p_mem, "quixote-sql", 8, expected_queries=["Q00"], expected_runs=1,
         expected_dataset="synthetic-400", expected_rows=400, expected_settings=expected,
-        manifest_runs=m_mem, allow_failures=False,
+        manifest_runs=m_mem, allow_failures=False, condition="warm-session",
     )
 
 

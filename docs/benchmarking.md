@@ -1,0 +1,194 @@
+---
+type: Reference
+title: "How we benchmark"
+description: "What we measure, how, and what must be true before we publish a benchmark number."
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T11:05:00Z" }
+---
+
+# How we benchmark
+
+This is how we measure Quixote and other engines, and what must be true before we publish a
+number. It is for us, and for anyone who wants to repeat our work or find a mistake in it.
+If you find one, please [open an issue](https://github.com/kenn-io/quixote/issues). The
+advice in [#357](https://github.com/kenn-io/quixote/issues/357) has already changed it twice.
+
+## Two conditions
+
+A query can be fast because the engine is fast, or because the engine has seen the files
+before. So we measure two conditions and never put them into the same table.
+
+| | First run | Warm session |
+| --- | --- | --- |
+| Process | A new one for every query | One for the whole suite |
+| Connection | A new one for every query | One for the whole suite |
+| Before the timer starts | The library is loaded and the engine has started. It knows no table yet. | Each query has run once, untimed. |
+| What we time | Registering the tables, and then the query. We record both and show the sum. | The query |
+| Runs in each round | 3 processes for each query | 3 runs for each query |
+
+The clock of the first run starts before the tables are registered, because engines read the
+footers of Parquet files at different moments: some when you register a file, some when you
+query it. The sum is fair to both. Starting the process and importing the library are not in
+the time. Every engine registers only the tables that the query uses.
+
+**Not measured: cold storage.** In both conditions the files are in the page cache of the
+operating system. Reading them from a disk first would mostly measure the disk.
+
+### What the difference means
+
+The first run is slower than the warm session, and not only because of metadata. It also
+pays for fresh memory, for starting threads and for loading code. These numbers help to tell
+the causes apart:
+
+- DuckDB with and without its cache for footers, in both conditions.
+- Quixote with file paths, whose footers it reads for every query, and with opened scans,
+  whose footers it keeps. Also in both conditions.
+- The time for planning, where an engine reports it.
+- How often each engine opens a file and reads a footer. We count that with `strace` in a
+  separate run without a timer.
+
+## Engines and versions
+
+We measure DuckDB, ClickHouse, chDB, DataFusion and Polars beside Quixote. Before a set of
+measurements we choose a day. Every engine runs in the newest stable release that was out by
+then, and no version changes until the set is complete. Quixote runs twice: the last release
+and one commit of `main`, so you can read before and after.
+
+We use the Python packages, because that is what most people install. ClickHouse runs as
+`clickhouse-local`. All engines run the same SQL, except Polars: it runs only TPC-H, with
+queries written by hand. Quixote's own hand-written plans for TPC-H have a separate row.
+
+### Settings
+
+One rule holds for every engine, Quixote included:
+
+> Every engine runs with its default settings. We change a setting only if that makes the
+> engine faster over the whole suite, and we show both totals. No engine may reuse the
+> result of a query, whole or in part.
+
+- One setting counts for all machines. If machines disagree, the setting with the better
+  times over all of them wins.
+- The whole suite decides, not a single query.
+- An engine may remember what it learned about the files, such as footers, row counts or the
+  sizes of earlier joins. The page says what each one keeps.
+- We tell no engine the primary keys. Quixote can use them, so one separate line shows what
+  they change.
+
+Every change of a setting has a reason and a number in a review that the page links to.
+
+### Is our script fair?
+
+A script of ours can slow an engine down. So we run the same queries through DuckDB's and
+DataFusion's own clients and compare. If our script is more than 5% slower, or more than 5%
+faster, we find out why before we publish. If we know the cause and it is not our script, the
+page shows both numbers and the cause. That is the case for DataFusion: its client and its
+Python package contain different versions of a memory allocator. `clickhouse-local` is
+ClickHouse's own client, and Polars has none.
+
+## Files
+
+Both suites run on Parquet files with Zstandard compression.
+
+- **TPC-H** with scale factors 1, 10 and 100. DuckDB generated the data. This is not an
+  audited TPC-H result.
+- **ClickBench**, about 100 million rows in 100 files, with its 43 queries unchanged.
+
+Each suite has two sets of files with the same rows in the same order:
+
+- **`v1`**: Parquet V1 encodings. DuckDB wrote the files for TPC-H, and PyArrow those for
+  ClickBench.
+- **`v2`**: rewritten with Parquet V2 encodings by a development version of DuckDB 2.1.
+
+For ClickBench the two sets differ in more than their encodings, because PyArrow writes many
+small pages and DuckDB writes large ones. A third set, V1 written by DuckDB, shows how much
+of a difference that alone makes.
+
+## Machines
+
+| | Server | Mini-PC | Laptop |
+| --- | --- | --- | --- |
+| Processor | AMD EPYC 7763, one of two sockets | AMD Ryzen AI 9 HX 370 | Apple M5 Max |
+| Cores we use | 64, also 32, 16 and 8 | 12 (4 fast and 8 compact), also 8 | 18 (6 fast and 12 others), also 8 |
+| Memory | 251 GiB on that socket | 28 GiB | 128 GiB |
+| Clock | `schedutil`, 1.5 to 3.5 GHz | `amd-pstate`, `balance_performance`, up to 5.2 GHz | set by macOS |
+
+We leave the clock as the system set it, for every engine. On Linux each engine gets as many
+threads as cores, is bound to these cores and uses the memory beside them. macOS cannot bind
+a program to cores.
+
+On the mini-PC the files of scale factor 100 nearly fill the memory. An engine that needs
+much memory itself reads some of them from the disk again. We record that.
+
+## Rounds
+
+A round is one pass over a suite with every engine. Rounds are hours apart and run the
+engines in another order, so that a slow hour does not always meet the same engine.
+
+- The warm session runs at every thread count: at least three rounds with the highest of a
+  machine, and two with the others.
+- What a first run adds is mostly fixed work, which weighs most at the highest thread count. So
+  we measure it only there, with three rounds.
+- If two rounds of an engine differ by more than 5%, it gets another one. We keep all of
+  them and leave none out.
+- The time of a query is the median over all timed runs of all rounds. For the first run these
+  are the processes of all rounds. The total is the sum of these medians.
+- We call two totals equal if they differ by less than the rounds of either engine do.
+
+## A quiet machine
+
+Other programs must not use more than half a processor on the socket that we measure.
+
+- Before every few queries the tool checks the load. If others use more, it waits.
+- During every query it records how much they used. If it was more than half a processor on
+  average over any 20 seconds, the result is set aside and measured again.
+- A shared lock file keeps our own benchmarks apart. We copy no files while a machine
+  measures.
+
+A laptop is never that quiet. There the other programs together may use two and a half cores,
+and nothing runs while somebody works on it. Its speed also changes with its temperature. So
+DuckDB runs before and after every other engine, and the page says how far to trust a total.
+
+## Answers and failures
+
+DuckDB writes a reference answer for every query. Every run of every engine must match it:
+decimals exactly, floating-point numbers within 0.001%. A wrong answer is a failure.
+
+If an engine cannot run a query, we record the query and the error and go on. The table shows
+the failure and gives that engine no total.
+
+## From a run to the page
+
+The tools check all of this, so that nobody has to remember it.
+
+1. `scripts/benchmark_set.py run` measures a whole set on one machine. It can stop and go on.
+2. Every result file names its condition, the versions, settings, files, commit, exact
+   command, cores, clock and the load of other programs.
+3. All result files go to the branch
+   [`benchmark-data`](https://github.com/kenn-io/quixote/tree/benchmark-data), as they are.
+   Nobody edits them.
+4. `scripts/publish_benchmarks.py` writes every table, ratio and chart of the page. No number
+   is typed by hand.
+
+The page cannot be made if a result has no condition, if a table would mix the two
+conditions, or if an engine, a query, a round, a comparison with the engine's client or the
+check of an answer is missing.
+
+## When we publish a mistake
+
+It has happened. Our page said that Quixote SQL was 2.32 times as fast as DuckDB on TPC-H.
+That was unfair, because our script made DuckDB plan every query twice. We found it when we
+followed a reader's advice, and [withdrew the numbers](https://github.com/kenn-io/quixote/pull/404).
+
+1. We say so at the top of the page on the same day, and take the wrong numbers down. We do
+   not wait for the new ones.
+2. An issue says what was wrong, since when, which numbers it touched, and who found it.
+3. We change the tools so that the same mistake stops them, with a test.
+4. We measure every table again that the mistake could have touched. We never replace a
+   single number.
+5. The page keeps a list of corrections: the date, the mistake, and the old and the new
+   numbers. The old result files stay on `benchmark-data`, marked as wrong.
+6. We answer the person who found it.
+
+## Run it yourself
+
+[`benchmarks/README.md`](../benchmarks/README.md) has the commands to make the files, run one
+engine or all of them, and compare your numbers with ours.

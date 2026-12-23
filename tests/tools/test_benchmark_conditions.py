@@ -1,0 +1,214 @@
+"""A first run and a warm session are measured, named and kept apart as docs/benchmarking.md says."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks import conditions, first_run
+from benchmarks.tpch import cpus
+
+FIRST, WARM = conditions.FIRST_RUN, conditions.WARM_SESSION
+
+
+def test_reports_without_a_condition_or_with_two_are_refused():
+    assert conditions.result_name("duckdb", 64, FIRST) == "duckdb-64t-first-run.json"
+    assert conditions.shared_condition([("a", {"condition": WARM}), ("b", {"condition": WARM})]) == WARM
+    for unnamed in ({}, {"condition": None}, {"condition": "cold"}):
+        with pytest.raises(ValueError, match="old.json does not say whether it is a first run or a warm session"):
+            conditions.shared_condition([("new.json", {"condition": WARM}), ("old.json", unnamed)])
+    with pytest.raises(ValueError, match="one table cannot show both conditions: a is a first run, b is a warm session"):
+        conditions.shared_condition([("a", {"condition": FIRST}), ("b", {"condition": WARM})])
+
+
+@pytest.fixture
+def small_data(tmp_path: Path) -> Path:
+    """A TPC-H data set with the answer of Q6, which reads one table, and of Q14, which reads two."""
+    for name in ("tables", "golden"):
+        (tmp_path / name).mkdir()
+    pq.write_table(pa.table({"x": range(100_000)}), tmp_path / "tables" / "lineitem.parquet")
+    pq.write_table(pa.table({"revenue": [1.5]}), tmp_path / "golden" / "q06.parquet")
+    pq.write_table(pa.table({"promo_revenue": [2.5]}), tmp_path / "golden" / "q14.parquet")
+    (tmp_path / "manifest.json").write_text(json.dumps({"scale": "small"}))
+    return tmp_path
+
+
+def test_a_first_run_registers_the_tables_of_the_query_on_the_clock(small_data: Path, monkeypatch):
+    from benchmarks.tpch import harness
+
+    calls, clock = [], iter([10.0, 10.5, 12.5])
+    monkeypatch.setattr(first_run.time, "perf_counter", lambda: next(clock))
+    execute = lambda qid: calls.append(f"Q{qid}") or pa.table({"promo_revenue": [2.5]})
+    register = lambda tables: calls.append(tuple(sorted(tables)))
+    (record,) = harness.time_queries(small_data, execute, register=register, first_run=True, runs=1, queries=[14])
+    assert calls == [("lineitem", "part"), "Q14"]  # Nothing before the clock, and the answer comes from the timed run.
+    assert (record["register_ms"], record["query_ms"], record["samples_ms"], record["median_ms"]) == ([500.0], [2000.0], [2500.0], 2500.0)
+    for queries, runs in (([6, 14], 1), ([6], 3)):
+        with pytest.raises(ValueError, match="one run of one query"):
+            harness.time_queries(small_data, execute, register=register, first_run=True, runs=runs, queries=queries)
+
+
+def test_a_first_run_with_a_wrong_answer_does_not_count(small_data: Path):
+    from benchmarks.tpch import harness
+
+    with pytest.raises(RuntimeError, match="Q14 mismatch"):
+        harness.time_queries(small_data, lambda qid: pa.table({"promo_revenue": [2.6]}), first_run=True, runs=1, queries=[14])
+
+
+def test_a_warm_session_registers_every_table_before_it_runs_anything(small_data: Path):
+    from benchmarks.tpch import harness
+    from benchmarks.tpch.spec import TPCH_TABLES
+
+    calls = []
+    (record,) = harness.time_queries(small_data, lambda qid: calls.append(qid) or pa.table({"revenue": [1.5]}),
+                                     register=lambda tables: calls.append(tuple(tables)), runs=3, queries=[6])
+    assert calls == [tuple(TPCH_TABLES), 6, 6, 6, 6] and len(record["samples_ms"]) == 3 and "register_ms" not in record
+
+
+RUNNER = """
+import argparse, json, os, pathlib, sys
+parser = argparse.ArgumentParser(); parser.add_argument("--first-run", action="store_true")
+for name in ("--runs", "--queries", "--out", "--log", "--break"): parser.add_argument(name)
+args = parser.parse_args(); log = pathlib.Path(args.log)
+with log.open("a") as file: print(args.queries, args.runs, args.first_run, os.getpid(), "BENCHMARK_LOCK_FD" in os.environ, file=file)
+if vars(args)["break"] == args.queries: sys.exit("cannot run it")
+n = len(log.read_text().splitlines()); q = int(args.queries)
+json.dump({"condition": "first-run", "engine": "e", "version": "1", "threads": 8, "settings": {}, "summary": {"simd_ok": None}, "queries": [
+    {"query": f"Q{q:02d}", "status": "pass", "rows": 1, "samples_ms": [n + 0.5], "register_ms": [0.5], "query_ms": [float(n)], "median_ms": n + 0.5,
+     "min_ms": n + 0.5, "peak_working_bytes": n}]}, open(args.out, "w"))
+"""
+
+
+def _drive(tmp_path: Path, data: Path, *options: str) -> subprocess.CompletedProcess:
+    (tmp_path / "runner.py").write_text(RUNNER)
+    return subprocess.run([sys.executable, "benchmarks/first_run.py", "--data-dir", str(data), "--queries", "6,14", "--runs", "3",
+                           "--out", str(tmp_path / "report.json"), "--", sys.executable, str(tmp_path / "runner.py"),
+                           "--log", str(tmp_path / "log"), *options], cwd=REPO_ROOT, capture_output=True, text=True)
+
+
+def test_every_query_and_run_gets_a_process_of_its_own(small_data: Path):
+    done = _drive(small_data, small_data)
+    assert done.returncode == 0, done.stderr
+    started = [line.split() for line in (small_data / "log").read_text().splitlines()]
+    assert [s[0] for s in started] == ["6", "14"] * 3 and len({s[3] for s in started}) == 6
+    assert all(s[1:3] == ["1", "True"] for s in started)
+    report = json.loads((small_data / "report.json").read_text())
+    q6, q14 = report["queries"]
+    assert (report["condition"], report["runs"], report["summary"]["passed"], report["summary"]["simd_ok"]) == (FIRST, 3, 2, None)
+    # The processes 1, 3 and 5 ran Q6. The median is over them, and the peak is their largest.
+    assert (q6["samples_ms"], q6["median_ms"], q6["query_ms"], q6["peak_working_bytes"]) == ([1.5, 3.5, 5.5], 3.5, [1.0, 3.0, 5.0], 5)
+    assert report["total_median_ms"] == q6["median_ms"] + q14["median_ms"] and len(q6["disk_read_bytes"]) == 3
+
+
+def test_a_query_that_an_engine_cannot_run_ends_the_first_runs(small_data: Path):
+    done = _drive(small_data, small_data, "--break", "14")
+    assert done.returncode and "cannot run it" in done.stderr and "The first run of query 14 failed." in done.stderr
+    assert not (small_data / "report.json").exists()
+
+
+def test_processes_that_are_not_alike_are_not_merged():
+    def report(**changes):
+        times = first_run.times(1.0, 2.0)
+        return {"condition": FIRST, "engine": "e", "version": "1", "threads": 8, "settings": {}, "summary": {},
+                "queries": [{"query": "Q06", "status": "pass", "rows": 1, "disk_read_bytes": 0, **times}], **changes}
+
+    assert first_run.merge([report(), report()], 2)["queries"][0]["samples_ms"] == [3.0, 3.0]
+    with pytest.raises(ValueError, match="differ in version"):
+        first_run.merge([report(), report(version="2")], 2)
+    with pytest.raises(ValueError, match="Q06 needs 3 processes"):
+        first_run.merge([report(), report()], 3)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can drop a file from the page cache")
+def test_missing_parts_of_a_file_are_read_before_a_process_starts(small_data: Path):
+    import os
+
+    path = small_data / "tables" / "lineitem.parquet"
+    first_run.read_missing([path])
+    assert first_run.read_missing([path]) == 0
+    with path.open("rb") as file:
+        os.fsync(file.fileno())
+        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    dropped = first_run.read_missing([path])
+    if not dropped:
+        pytest.skip("this file system keeps the file in memory")
+    assert first_run.read_missing([path]) == 0
+
+
+def _turns(*pairs: tuple[float, float]) -> dict:
+    return {"queries": [{"turn": {"wall_s": wall, "cpu_s": 1.0, "other_cpu_s": other}} for wall, other in pairs]}
+
+
+def test_a_program_that_starts_late_in_a_run_is_noticed():
+    from benchmarks.tpch import suite
+
+    late = _turns(*[(5.0, 0.0)] * 40, *[(5.0, 10.0)] * 4)
+    assert cpus.busiest_stretch(late) == 2.0  # The mean over the whole run is 0.18.
+    assert "2.00 of the socket's CPUs" in suite.disturbance(late, 0.5) and not suite.disturbance(late, None)
+    # One short query says little, but the 20 seconds around it do. A long query is a stretch of its own.
+    assert cpus.busiest_stretch(_turns((9.0, 0.0), (1.0, 4.0), (10.0, 0.0), (10.0, 0.0))) == 0.2
+    assert cpus.busiest_stretch(_turns((40.0, 4.0), (1.0, 0.5))) == pytest.approx(0.11, abs=0.001)
+    assert cpus.busiest_stretch(_turns((2.0, 1.0), (3.0, 1.0))) == 0.4  # A run of less than 20 seconds counts as a whole.
+    assert cpus.busiest_stretch({"queries": [{"query": "Q01"}]}) is None
+    # The processes of first runs took turns, so their order is not that of the queries.
+    assert cpus.busiest_stretch({"turns": [{"wall_s": 20.0, "other_cpu_s": 30.0}], "queries": []}) == 1.5
+
+
+@pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])
+def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: Path):
+    import importlib
+
+    suite = importlib.import_module(f"benchmarks.{benchmark}.suite")
+    args = argparse.Namespace(condition=FIRST, data_dir=tmp_path, runs=3, io_threads="default", memory_limit="default",
+                              query_memory_limit="default", max_spill_bytes="none", build_dir=tmp_path, queries=None, allow_failures=False)
+    count = {"tpch": 22, "clickbench": 43}[benchmark]
+    for engine in ("duckdb", "quixote-sql-open"):
+        cmd, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
+        driver, runner = cmd[:cmd.index("--")], cmd[cmd.index("--") + 1:]
+        assert "benchmarks/first_run.py" in driver and driver[driver.index("--runs") + 1] == "3"
+        assert len(driver[driver.index("--queries") + 1].split(",")) == count
+        # The driver gives each process its query and its file. A runtime for the whole suite would not be a first run.
+        assert not {"--runs", "--queries", "--out", "--one-runtime"} & set(runner)
+        args.condition = WARM
+        warm, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
+        assert "benchmarks/first_run.py" not in warm and ("--one-runtime" in warm) == (engine != "duckdb")
+        args.condition = FIRST
+
+
+def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    for script in ("benchmarks/tpch/suite.py", "benchmarks/clickbench/suite.py"):
+        done = subprocess.run([sys.executable, script, "--data-dir", str(tmp_path), "--out-dir", str(tmp_path / "out")],
+                              cwd=REPO_ROOT, capture_output=True, text=True)
+        assert done.returncode == 2 and "--condition" in done.stderr
+    expected = dict.fromkeys(("data_scale", "dataset_sha256", "source", "pin", "numa_node", "timed_runs", "io_threads", "memory_limit",
+                              "query_memory_limit"))
+    with pytest.raises(ValueError, match="condition: existing='warm-session' vs current='first-run'"):
+        suite.validate_resume_manifest({**expected, "condition": WARM, "runs": [{}]}, {**expected, "condition": FIRST, "host": {}})
+
+
+def test_a_first_run_must_say_how_long_each_part_took(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    parts = {"samples_ms": [3.0] * 3, "register_ms": [1.0] * 3, "query_ms": [2.0] * 3}
+    report = {"condition": FIRST, "engine": "duckdb", "version": "1", "threads": 8, "runs": 3, "total_median_ms": 66.0,
+              "settings": {"options": {}}, "summary": {"passed": 22, "failed": 0}, "queries": [dict(parts) for _ in range(22)]}
+    path = tmp_path / "duckdb-8t-first-run.json"
+
+    def complete(condition: str = FIRST) -> bool:
+        path.write_text(json.dumps(report))
+        return suite.is_complete_report(path, "duckdb", 8, condition)
+
+    assert complete() and not complete(WARM)
+    report["queries"][7]["register_ms"] = [1.0] * 2
+    assert not complete()

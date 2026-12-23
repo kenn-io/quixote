@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import clients
+from benchmarks import clients, first_run
 from benchmarks.clickbench import harness
 from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.tpch.cpus import stop_children_too
@@ -43,6 +43,7 @@ def main() -> None:
     parser.add_argument("--client", type=Path, help="Path to the clickhouse binary")
     parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
     stop_children_too()
 
@@ -52,6 +53,8 @@ def main() -> None:
     records = harness.time_queries(
         data_dir,
         measure=lambda qid, runs: local.measure(chdb_query_sql(qid), runs),
+        measure_first=lambda qid: local.measure_first(chdb_query_sql(qid)),
+        first_run=args.first_run,
         runs=args.runs,
         queries=harness.parse_queries(args.queries),
         normalize=harness.normalize_sql_result,
@@ -64,6 +67,7 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={"query_settings": local.settings, "options": CONFIGURATIONS[args.configuration].options},
     )
     harness.write_report(report, args.out)
