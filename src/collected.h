@@ -40,10 +40,23 @@ inline bool Collects(const Vector& values, uint64_t row) {
          ReadLane(condition, row) != 0;
 }
 void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr::string& out);
+// Appends the state that a StoresBytes aggregate has after this row alone.
+void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out);
 // Adds one row, or the bytes of another state, to the state of a StoresBytes aggregate that already
 // holds something. BoundExpr::decimal has the order of KeepFirst's keys, as above.
 void AddToStored(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& state);
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state);
+
+// The bytes that a group stores are three loads away. Call this at each row before the row is
+// added: it starts each of the loads for a later row. `state` is that of one aggregate, for group
+// zero, and `stride` the distance to that of the next group.
+inline void PrefetchStored(const Accumulator* state, size_t stride, const AggregateStorage& storage,
+                           std::span<const uint32_t> groups, size_t row) {
+  const auto ahead = [&](size_t rows) { return state + groups[std::min(row + rows, groups.size() - 1)] * stride; };
+  __builtin_prefetch(ahead(24), 1, 1);
+  if (const auto* a = ahead(16); a->count) __builtin_prefetch(&storage.strings[a->sum], 1, 1);
+  if (const auto* a = ahead(8); a->count) __builtin_prefetch(storage.strings[a->sum].data(), 1, 1);
+}
 
 // Evaluates `expr` over the collected values in each row. The types of the value and the
 // ordering keys are those of expr.fields. The caller has sized `out` for the result and
