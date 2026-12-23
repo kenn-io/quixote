@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "batch.h"
+
+namespace quixote::detail {
+class QueryState;
+// `count` rows of a column from `begin` on, where the column's own offset is part of `begin`. Without a
+// column, as many nulls.
+struct ColumnRun {
+  const Column* column;
+  uint64_t begin, count;
+};
+// Adds a row, or a null without a column. Rows that follow each other in a column become one run.
+inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint64_t row) {
+  const auto begin = column ? column->offset + row : 0;
+  if (!runs.empty() && runs.back().column == column && (!column || runs.back().begin + runs.back().count == begin))
+    ++runs.back().count;
+  else
+    runs.push_back({column, begin, 1});
+}
+
+// A new column with these rows, `count` in all, of any type. It shares no buffer with them. A caller that
+// repeats rows gives its query, so that a cancel does not wait for gigabytes of long lists.
+Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
+                uint64_t count, const QueryState* query = nullptr);
+Column GatherNested(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Column& column,
+                    std::span<const uint32_t> rows, const QueryState* query = nullptr);
+}  // namespace quixote::detail

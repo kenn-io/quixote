@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_copy.h"
 #include "nested_key.h"
 #include "kernels_output.h"
 #include "profile.h"
@@ -213,9 +214,7 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
-  if (field.type.is_nested()) return PackCells(budget, field.type, selection.size(), [&](size_t i) {
-    return CellAt(field.type, column, selection[i]);
-  });
+  if (field.type.is_nested()) return GatherNested(budget, field.type, column, selection);
   if (field.type.has_byte_offsets())
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
