@@ -1267,12 +1267,13 @@ measured on Apple Silicon.
   with a scan as the probe side. If the keys seen so far are already too far apart
   for a bitmap, the join spills at once, as before. All other joins keep their rule.
 
-  One socket of a dual 64-core EPYC 7763 host, 32 CPU and 8 I/O threads, against
-  #437. Q21 at SF 100 with an 8 GiB query limit and a spill directory takes 2.5 s,
-  before 5.4 s (medians of four rounds), and writes nothing, before 725 MiB. Without
-  a directory it takes 2.1 s either way. For the joins below, 11M filtered
-  `lineitem` rows of SF 10 probe the 15M keys of `orders`. Both rules ran in turn in
-  one process, 18 pairs, with the median change and twice its standard error:
+  One socket of a dual 64-core EPYC 7763 host, 8 I/O threads, on top of #437. Both
+  rules ran in turn in one process. With a spill directory, an 8 GiB query limit and
+  32 CPU threads, Q21 at SF 100 takes 2.3 s, before 5.9 s, and writes nothing, before
+  725 MiB (medians of six pairs). The other 21 queries spill nothing and take 14.95 s
+  in total either way. For the joins below, 11M filtered `lineitem` rows of SF 10
+  probe the 15M keys of `orders`: the median change of 18 pairs, and twice its
+  standard error.
 
   | Semi join | Limit | 8 threads | 32 threads |
   | --- | ---: | ---: | ---: |
