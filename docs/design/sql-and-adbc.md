@@ -2,7 +2,7 @@
 type: Explanation
 title: "SQL frontend and ADBC 1.1 API design"
 description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:01:11Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:34:00Z" }
 ---
 
 # SQL frontend and ADBC 1.1 API design
