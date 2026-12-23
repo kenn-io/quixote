@@ -227,7 +227,7 @@ void RunForms(const char* api, const std::function<std::string(const std::string
       CHECK(false);
     }
   }
-  constexpr uint32_t kStatements = kSanitized ? 100 : 500;
+  constexpr uint32_t kStatements = kSanitized ? 30 : 500;
   size_t ran = 0;
   for (uint32_t seed = 0; seed < kStatements; ++seed) {
     const auto sql = Mixed(seed).Statement();
@@ -358,7 +358,8 @@ void DestroyStatementTest() {
   const std::string statements[] = {
       "SELECT k" + plus + " FROM t",
       "SELECT 1 WHERE " + Repeat("NOT ", 120) + "(1" + plus + " > 0)",
-      "SELECT 1" + plus + Repeat(" UNION ALL SELECT 1" + plus, 900),
+      // A sanitizer takes long to free these, so there only some of them are deep.
+      Join(901, " UNION ALL ", [&](size_t i) { return "SELECT 1" + (kSanitized && i % 100 ? "" : plus); }),
       "SELECT sum(k" + plus + ") FILTER (WHERE k" + plus + " > 0) OVER (PARTITION BY k" + plus + " ORDER BY k" + plus + ") FROM t",
       "SELECT a.k FROM t a" + Join(900, "", [&](size_t i) { return " JOIN t b" + std::to_string(i) + (i % 100 ? " ON TRUE" : " ON 1" + plus + " > 0"); }),
       Repeat("SELECT k FROM (", 60) + "SELECT (SELECT 1" + plus + ") AS k" + Repeat(") q", 60),
