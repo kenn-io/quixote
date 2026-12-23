@@ -2897,6 +2897,46 @@ class FailingResource final : public std::pmr::memory_resource {
   std::pmr::memory_resource* upstream_;
 };
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+// Arrays of counts turn into a hash table before a merge. Without the memory for that they stay as
+// they are.
+void CountsStayWithoutMemoryForATable() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  std::vector<Cell> keys;
+  for (int64_t i = 0; i < 3000; ++i) keys.push_back(i % 1000);
+  const auto input = FixtureBatch(schema, {keys});
+  auto column = Columns(input)[0];
+  column.validity = {};
+  size_t failures = 0;
+  for (size_t fail_at = 1;; ++fail_at) {
+    FailingResource failing(&resource);
+    GroupState groups(&failing, plan, &resource);
+    CHECK(groups.AccumulateDense({&column, 1}, 0, input.num_rows(), {}, 1 << 20, 64));
+    const auto words = groups.DistinctWords();
+    CHECK(words && groups.size() == 1000);
+    failing.allocations = 0;
+    failing.fail_at = fail_at;
+    bool failed = false;
+    try { groups.MaterializeDistinct(); }
+    catch (const EngineError&) { failed = true; }
+    failing.fail_at = SIZE_MAX;
+    if (failed) {
+      ++failures;
+      CHECK(groups.DistinctWords() == words && groups.size() == 1000);
+      groups.MaterializeDistinct();
+    }
+    CHECK(!groups.DistinctWords() && groups.size() == 1000);
+    for (size_t id = 0; id < groups.size(); ++id) CHECK(groups.Valid(id)[0] && groups.accumulators()[id].count == 3);
+    if (!failed) break;
+  }
+  CHECK(failures > 0);
+}
+#endif
+
 // A context that runs out of memory while it adds groups to a partition can
 // stop after it stored their keys and before it made their aggregate slots.
 // The query has failed, but other contexts are still in their batches. None
@@ -3816,6 +3856,7 @@ int main(int argc, char** argv) {
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     DenseCountsUnderBudget();
+    CountsStayWithoutMemoryForATable();
     DenseCountPartials();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();

@@ -149,6 +149,19 @@ while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
 
+`INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
+`MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
+column in `CREATE TABLE`, and work in casts:
+
+- A cast converts every element, key, value or field, so
+  `prices::DECIMAL(9,2)[]` works on a list of text.
+- The fields of a struct go by name. A field that the value does not have becomes
+  null, and one that the type does not have is left out.
+- `TRY_CAST` makes only the element or field null that it cannot convert. A map
+  becomes null if one of its keys cannot be converted.
+- There is no cast between nested types and text, and no array of a fixed size.
+  `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
+
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
 `sql()` accepts only read-only statements; use `execute()` for the others.

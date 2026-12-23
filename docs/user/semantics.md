@@ -89,6 +89,11 @@ null for a missing key, a null key or a null map. Arrow maps can contain
 duplicate keys. Quixote returns the first matching entry. DuckDB 2.0.1
 rejects duplicate keys and null keys when constructing a map.
 
+A cast between two list types, two maps or two structs converts the parts. Structs
+match their fields by name: a new field is null, and others are left out. It is an
+error if a part that can be null goes into one that cannot. `try_cast` makes a
+part null that it cannot convert, or the whole map if that part is a key.
+
 Nested types support up to 32 levels, including the entries struct in a map. Sort, join and group
 by a scalar key to carry nested data through a query.
 
