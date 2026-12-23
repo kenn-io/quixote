@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import fcntl
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import http.client
 import json
 import os
 from pathlib import Path
@@ -2035,7 +2036,7 @@ def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path)
     open_prs: list[pr_smoke.PullRequest] = []
     comments: dict[int, str] = {}
     compared: list[str] = []
-    edits_fail = [False]
+    edit_error: list[Exception | None] = [None]
 
     class Client:
         def get_token(self, repo: str) -> str:
@@ -2061,8 +2062,8 @@ def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path)
             return comments[comment_id]
 
         def update_comment(self, repo: str, comment_id: int, body: str) -> None:
-            if edits_fail[0]:
-                raise pr_smoke.GitHubAPIError(502, "bad gateway")
+            if edit_error[0]:
+                raise edit_error[0]
             comments[comment_id] = body
 
     def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
@@ -2091,10 +2092,12 @@ def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path)
     assert compared == ["one-c"]
 
     # Once it has its result, a push puts it behind the others. The result says what it is for, and says it once.
-    edits_fail[0] = True
-    tick(700, _1="one-d", _2="two-b")
-    assert "newer commits" not in comments[1]
-    edits_fail[0] = False
+    # The bot goes on if it cannot say so, and tries again.
+    edit_errors = [pr_smoke.GitHubAPIError(502, "bad gateway"), TimeoutError("timed out"), http.client.RemoteDisconnected()]
+    for i, edit_error[0] in enumerate(edit_errors):
+        tick(700 + i, _1="one-d", _2="two-b")
+        assert "newer commits" not in comments[1]
+    edit_error[0] = None
     for now in (800, 900):
         tick(now, _1="one-d", _2="two-b")
         assert comments[1].count("There are newer commits") == 1 and "for `one-c`" in comments[1]

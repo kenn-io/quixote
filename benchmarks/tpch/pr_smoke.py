@@ -21,6 +21,7 @@ import base64
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
+import http.client
 import json
 import math
 import os
@@ -2825,15 +2826,16 @@ def _mark_comment_outdated(client: GitHubAPI, repo: str, rec: PRRecord) -> None:
         return
     note = (
         f"> **There are newer commits.** This result is for `{(rec.last_benchmarked_sha or '')[:8]}`. "
-        "The bot measures the newest commit when its turn comes, and posts a new comment."
+        "The bot measures the newest commit when its turn comes, and posts a new comment. "
+        "It does not if the pull request no longer changes the engine."
     )
     try:
         head, separator, rest = client.get_comment(repo, rec.comment_id).partition("\n\n")
         client.update_comment(repo, rec.comment_id, f"{head}\n\n{note}{separator}{rest}")
-    except GitHubAPIError as exc:
-        print(f"comment {rec.comment_id}: could not mark it as outdated ({exc})", flush=True)
-        if exc.status != 404:  # Unless somebody deleted the comment, the next tick tries again.
-            return
+    except (GitHubAPIError, OSError, http.client.HTTPException) as exc:  # The measurements matter more.
+        print(f"comment {rec.comment_id}: could not mark it as outdated ({exc!r})", flush=True)
+        if not isinstance(exc, GitHubAPIError) or exc.status != 404:
+            return  # The next tick tries again, unless somebody deleted the comment.
     rec.outdated_comment_id = rec.comment_id
 
 
