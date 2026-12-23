@@ -138,7 +138,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   per_context.Add(numbers, 3 * sizeof(AggregateStorage::Numeric));
   per_context.Add(slots, slot_bytes);
   if (const auto repeated = RepeatedParts::Find(plan))
-    per_context.Add(std::min(CheckedSize(repeated->size(), slot_bytes), KeptResultBytes(limit, contexts)));
+    per_context.Add(std::min<uint64_t>(CheckedSize(repeated->size(), slot_bytes), KeptResultBytes(limit, contexts)));
   if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
   per_context.Add(plan.values.size(), 3 * sizeof(Accumulator));
   if (has_decimals) per_context.Add(plan.values.size(), 3 * sizeof(DecimalSum));
