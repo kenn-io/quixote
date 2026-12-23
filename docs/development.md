@@ -2,7 +2,7 @@
 type: Guide
 title: "Development"
 description: "Set up development builds, dependencies and benchmarks."
-generated: { by: human:edgarrmondragon, at: "2026-12-23T14:08:08Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Development
