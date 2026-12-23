@@ -2,7 +2,7 @@
 type: Guide
 title: "Installation"
 description: "Install the Quixote Python package, ADBC driver, or C++20 SDK."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+generated: { by: human:edgarrmondragon, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Installation

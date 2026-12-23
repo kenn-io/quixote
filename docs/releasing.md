@@ -2,7 +2,7 @@
 type: Guide
 title: "Alpha release preparation"
 description: "Prepare, qualify, assemble, and publish source, wheel, and C++ SDK release artifacts."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:46:10Z" }
+generated: { by: human:edgarrmondragon, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Alpha release preparation
