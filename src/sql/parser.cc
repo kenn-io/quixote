@@ -689,12 +689,14 @@ class Parser {
     DepthGuard guard(depth_, Peek().pos);
     std::vector<CteAst> ctes;
     if (MatchKw("with")) {
-      if (MatchKw("recursive")) Fail(Peek().pos, "WITH RECURSIVE is not supported", ErrorCode::NotImplemented);
+      const bool recursive = MatchKw("recursive");
       do {
         CteAst cte;
+        cte.recursive = recursive;
         cte.pos = Peek().pos;
         cte.name = ParseIdent();
         if (AtSym("(")) cte.column_aliases = ParseColumnAliasList();
+        if (recursive && AtKw("using")) Fail(Peek().pos, "USING KEY is not supported", ErrorCode::NotImplemented);
         ExpectKw("as");
         if (MatchKw("materialized") || (MatchKw("not") && MatchKw("materialized"))) {}
         ExpectSym("(");

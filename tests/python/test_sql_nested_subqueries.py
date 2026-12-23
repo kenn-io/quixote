@@ -71,9 +71,9 @@ def test_nested_subqueries_match_duckdb(session, form):
     assert sorted(rows, key=str) == sorted(expected, key=str)
 
 
-def with_large_stack(work):
+def with_large_stack(work, kib=32 << 10):
     """The statements below need up to 1 MiB of stack, which is all that some threads have."""
-    before = threading.stack_size(32 << 20)
+    before = threading.stack_size(kib << 10)
     try:
         with ThreadPoolExecutor(1) as pool:
             return pool.submit(work).result()
@@ -105,6 +105,20 @@ def test_repeated_subqueries_have_a_limit(session, level):
     assert with_large_stack(lambda: session.sql(nested(6)).collect()).num_rows == 3
     with pytest.raises(ValueError, match="more than 20000 SELECTs to plan.*temporary table"):
         with_large_stack(lambda: session.sql(nested(16)))
+
+
+@pytest.mark.parametrize("statement, level", [
+    ("{sql}", "SELECT EXISTS ({sql}) AS a FROM x WHERE a"),
+    ("SELECT k FROM x x0 WHERE EXISTS ({sql})", "SELECT EXISTS ({sql}) AS a FROM x x{i} WHERE x{i}.k = x{o}.k AND a AND a"),
+], ids=["alias", "correlated"])
+def test_a_statement_with_two_faults_has_one_error(session, statement, level):
+    """It repeats its subqueries too often, and nests too deeply for a small stack. The stack decides which error it is."""
+    sql = "SELECT 1 FROM x"
+    for i in range(40, 0, -1):
+        sql = level.format(sql=sql, i=i, o=i - 1)
+    for kib, error in ((512, "SQL nesting depth exceeds limit"), (65536, "more than 20000 SELECTs to plan")):
+        with pytest.raises(ValueError, match=error):
+            with_large_stack(lambda: session.sql(statement.format(sql=sql)), kib)
 
 
 @pytest.mark.parametrize("view", [

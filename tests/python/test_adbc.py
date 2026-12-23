@@ -90,7 +90,7 @@ def test_errors_map_to_dbapi(conn):
         with pytest.raises(adbc_dbapi.ProgrammingError):
             cur.execute("SELECT * FROM missing")
         with pytest.raises(adbc_dbapi.NotSupportedError):
-            cur.execute("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r")
+            cur.execute("WITH RECURSIVE r(n) USING KEY (n) AS (SELECT 1) SELECT * FROM r")
 
 
 def test_connections_share_the_database():

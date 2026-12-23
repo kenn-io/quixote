@@ -231,6 +231,8 @@ struct PlannerState {
   std::shared_ptr<HostTables> host_tables = std::make_shared<HostTables>();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
+  // The common table expressions being planned, the innermost last. None of them can be read yet.
+  std::vector<const CteAst*> planned_ctes;
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
   // here. They tell a column that is out of reach from one that does not exist. `reader` is the
   // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.

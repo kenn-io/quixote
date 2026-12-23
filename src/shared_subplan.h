@@ -75,6 +75,8 @@ std::shared_ptr<const IteratePlan> StartRecursion(const IteratePlan&);
 // One run of a plan that runs many times, collected inside the query that a recursion belongs to.
 PreparedPipeline PrepareRound(const QueryPlan&, const WorkingTable&, std::shared_ptr<OutputState>, size_t contexts,
                               uint64_t limit, bool spill_enabled);
+// Whether any part of `query` reads `input`, also in the steps of recursions.
+bool ReadsInput(const QueryData& query, const Input& input);
 // The parts of a recursion's step to keep from round to round (IteratePlan::kept).
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
                                                         const Input& working);

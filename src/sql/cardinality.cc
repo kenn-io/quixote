@@ -12,6 +12,7 @@
 
 #include "expression.h"
 #include "grouping.h"
+#include "iterate.h"
 #include "join.h"
 #include "query.h"
 #include "scan.h"
@@ -615,7 +616,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     return stats;
   }
 
-  if (input.join || input.set_op) {
+  if (input.join || input.set_op || input.iterate) {
     if (auto it = memo.compound_inputs.find(&input); it != memo.compound_inputs.end()) {
       return it->second;
     }
@@ -728,8 +729,19 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     return stats;
   }
 
-  stats.rows = kDefaultUnknownRows;
-  stats.base_rows = kDefaultUnknownRows;
+  if (input.iterate) {
+    // Nothing tells the number of rounds. This is the seed and one round over as many rows.
+    const auto& recursion = *input.iterate;
+    const QueryStats seed = EstimatePlan(*recursion.seed.input, *recursion.seed.plan, memo);
+    const QueryStats step = EstimatePlan(*recursion.step->input, *recursion.step->plan, memo);
+    stats.rows = seed.rows + step.rows;
+    stats.base_rows = seed.base_rows + step.base_rows;
+    memo.compound_inputs.emplace(&input, stats);
+    return stats;
+  }
+
+  stats.rows = input.expected_rows.value_or(kDefaultUnknownRows);
+  stats.base_rows = stats.rows;
   return stats;
 }
 
