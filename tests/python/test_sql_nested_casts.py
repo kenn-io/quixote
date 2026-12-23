@@ -94,6 +94,7 @@ def test_sql_nested_casts_in_other_places(session, duck, sql):
 
 @pytest.mark.parametrize(("expression", "error", "message"), [
     ("l::TINYINT[]", ValueError, "does not fit int8"), ("ls::INTEGER[]", ValueError, "cannot be converted to int32"),
+    ("l::TINYINT[]::VARCHAR[]", ValueError, "does not fit int8"), ("st::STRUCT(a TINYINT)::STRUCT(a DOUBLE)", ValueError, "does not fit int8"),
     ("st::STRUCT(a TINYINT)", ValueError, "does not fit int8"), ("mx::MAP(INTEGER, BIGINT)", ValueError, "cannot be converted to int32"),
     ("lst::STRUCT(a DATE)[]", TypeError, "cannot cast int64 to date32"), ("l::INTEGER[][]", TypeError, "cannot cast int64 to list"),
     ("ll::INTEGER[]", TypeError, "cannot cast list"), ("l::INTEGER", TypeError, "cannot cast list"), ("i::INTEGER[]", TypeError, "cannot cast int64 to list"),
@@ -147,6 +148,10 @@ def test_python_nested_casts(session):
     required = t.list_(qe.Field("item", t.int32, nullable=False))
     with pytest.raises(TypeError, match="'item' can be null"):
         query.select(qe.col("l").cast(required))
+    pair = t.struct([qe.Field("a", t.int32, nullable=False)])
+    with pytest.raises(TypeError, match="'a' can be null"):
+        query.select(qe.struct_(a=qe.col("ls").list_length()).cast(pair))
+    assert pa.table(query.select(qe.struct_(a=qe.lit(2)).cast(pair).alias("x")).collect())["x"].to_pylist()[0] == {"a": 2}
 
 
 def test_python_random_nested_casts(session):
