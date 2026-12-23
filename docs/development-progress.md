@@ -3456,25 +3456,24 @@ Silicon.
   the range that is due publishes it and every finished one after it.
 
   Median of three alternating processes in milliseconds, each the mean of five
-  runs. 15M orders by customer on a 128-CPU Threadripper 5995WX host, `-O2`,
-  against `b216cbcc`:
+  runs. 15M orders at SF 10, by customer, one socket of a quiet dual 64-core EPYC
+  7763 host, `-O2`, against `b216cbcc`:
 
   | Window | 8 threads | 16 | 32 | 64 |
   | --- | ---: | ---: | ---: | ---: |
-  | `sum`, `ROWS 5 PRECEDING` | 525 → 450 | 440 → 318 | 457 → 269 | 659 → 299 |
-  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING` | 544 → 500 | 447 → 375 | 395 → 293 | 508 → 277 |
-  | `count(DISTINCT)` | 244 → 246 | 193 → 158 | 225 → 139 | 381 → 189 |
+  | `sum`, `ROWS 5 PRECEDING` | 533 → 459 | 440 → 304 | 614 → 245 | 785 → 304 |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING` | 494 → 473 | 401 → 325 | 361 → 261 | 459 → 264 |
 
-  Voluntary context switches of the moving sum fell from 55,300 to 4,500 at 16
-  threads and from 209,000 to 28,700 at 32. Waking every context after each
-  batch was suspected first. On a dual 64-core EPYC 7763 host a trial without
-  those wake-ups removed three quarters of the switches at 16 threads, but the
-  moving sum took 8% longer.
+  At 32 threads the moving sum took 4.4 s of CPU time where it took 9.0 s, and
+  24,000 voluntary context switches where it took 203,000. Waking every context
+  after each batch was suspected first. A trial without those wake-ups removed
+  three quarters of the switches at 16 threads, but the moving sum took 8%
+  longer.
 
   At most one range for each context is unpublished, as before, so a slow first
   range stops the others after a while. A query with 24 results for each of 3M
-  rows and a first range that takes longest ran on the first host with 16
-  threads. Its peak was 358 MiB before and at most 342 MiB after, under limits
+  rows and a first range that takes longest ran on a 128-CPU Threadripper host
+  with 16 threads. Its peak was 358 MiB before and at most 342 MiB after, under limits
   of 1 to 4 GiB, and it went from 645 to 157 ms. Under smaller limits, and with
   half of all rows in one partition, one thread evaluates the windows in both
   versions, with the same peak.
