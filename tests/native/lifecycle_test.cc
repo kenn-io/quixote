@@ -578,7 +578,7 @@ void CallerDropsTheStreamOfAnException() {
   catch (...) { error = std::current_exception(); }
   auto& last = *query;
   query.reset();
-  last.Fail(std::move(error));
+  last.Fail(std::exchange(error, nullptr));  // In libc++ and on Windows, a move only copies it.
   call.release.wait();  // Hangs if this thread called the hook under the lock.
 }
 
@@ -602,7 +602,7 @@ void PublishingDropsTheStreamOfACancel() {
   std::exception_ptr error;
   try { throw HostCancel(std::move(stream)); }
   catch (...) { error = std::current_exception(); }
-  query->Fail(std::move(error));
+  query->Fail(std::exchange(error, nullptr));
   query->MarkPublished();  // Hangs if the stream goes while the runtime is locked.
   released.wait();
   query->Wait();
