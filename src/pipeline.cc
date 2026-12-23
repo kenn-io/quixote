@@ -4091,22 +4091,26 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
-// Whether the rows of a join input are sorted by a key, as long as they keep the
-// order of the scan that they come from. Asks the file's metadata.
+// Whether the rows of a join input are sorted by an integer key, as long as they keep
+// the order of the scan that they come from. Asks the file's metadata.
 bool ArrivesSorted(const JoinChild* input, size_t column) {
   for (;;) {
     const auto& plan = *input->plan;
     if (plan.upstream || plan.aggregate || plan.single_row || !plan.order.empty()) return false;
     const auto& key = *plan.values[column];
-    if (key.op != Op::Column) return false;
+    if (key.op != Op::Column || (key.type != Type::Int64 && key.type != Type::Int32 && key.type != Type::Date32))
+      return false;
     column = key.column;
     std::array<int64_t, 32> bounds;
     if (input->input->scan) return input->input->scan->SampleKeyBounds(column, bounds) != 0;
     const auto& join = input->input->join;
     if (!join) return false;
     if (!join->output_columns.empty()) column = join->output_columns[column];
-    if (column >= join->left.plan->schema.fields.size()) return false;
-    input = &join->left;
+    // These two hand on their build rows, in order, and no column of the probe side.
+    const bool right_only = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti;
+    const auto& source = right_only ? join->right : join->left;
+    if (column >= source.plan->schema.fields.size()) return false;
+    input = &source;
   }
 }
 
@@ -4858,9 +4862,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
     // If the build rows come from another join, keeping their order makes its contexts
-    // wait for each other. That pays only for sorted keys, which need no hash table.
+    // wait for each other. That pays only for one or two keys of which the first is
+    // sorted, because those need no hash table.
     right->ordered_output = ordered || !join->right.input->join ||
-        (join->right_keys.size() == 1 && ArrivesSorted(&join->right, join->right_keys.front()));
+        ((join->right_keys.size() == 1 || join->right_keys.size() == 2) &&
+         ArrivesSorted(&join->right, join->right_keys.front()));
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
