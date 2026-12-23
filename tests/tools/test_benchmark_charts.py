@@ -347,7 +347,7 @@ def test_tpch_macos_supports_cpu_label(tmp_path, monkeypatch):
     ET.fromstring(summary)
     ET.fromstring(queries_svg)
     assert "Apple M5 Max" in summary
-    assert "OS thread scheduling (macOS)" in summary
+    assert "other processes at most 11.1%" in summary  # 2 of 18.
     assert "Apple M5 Max" in queries_svg
 
 

@@ -17,9 +17,11 @@ docs/benchmarking.md explains the rules.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -30,6 +32,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name  # noqa: E402
+from benchmarks.first_run import read_missing  # noqa: E402
+from benchmarks.tpch.cpus import physical_cores, shared_machine  # noqa: E402
 from benchmarks.tpch.harness import host_info  # noqa: E402
 
 # If the rounds of an engine differ by more than this, it needs another one.
@@ -149,6 +153,41 @@ def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Mach
     return found if number % 2 else found[::-1]
 
 
+def parquet_files(checkout: Path) -> dict[Path, list[Path]]:
+    """The Parquet files of each data set in a checkout."""
+    sets = [path for kind in ("tpch-data", "clickbench-data") for path in sorted((checkout / "build" / kind).glob("*"))]
+    return {path: sorted((path / "tables").rglob("*.parquet")) for path in sets}
+
+
+@contextmanager
+def beside_the_benchmark() -> Iterator[None]:
+    """Run this process on the socket that the suites use, so that the files it reads go into the memory there."""
+    if platform.system() != "Linux":
+        yield
+        return
+    allowed = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, physical_cores(0) or allowed)
+    try:
+        yield
+    finally:
+        os.sched_setaffinity(0, allowed)  # Else the suites would see a smaller machine.
+
+
+def hold_in_memory(files: list[Path], others: list[Path], memory: int) -> int:
+    """Read these files into the page cache, and return the bytes that were not there.
+
+    Where the files of all data sets do not fit, the system tends to keep the ones that a long run has
+    used, and to drop the new ones again and again. So it has to let go of the others first.
+    """
+    mine = {(path.stat().st_dev, path.stat().st_ino) for path in files}
+    others = [path for path in others if (path.stat().st_dev, path.stat().st_ino) not in mine]
+    if hasattr(os, "posix_fadvise") and sum(path.stat().st_size for path in (*files, *others)) > memory / 2:
+        for path in others:
+            with path.open("rb") as file:
+                os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    return read_missing(files)
+
+
 def missing(checkouts: dict[str, Path], out: Path, wanted: list[Cell]) -> list[str]:
     """What a set still needs, in words."""
     found = []
@@ -169,6 +208,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, action="append", help="Measure only this thread count now (repeatable)")
     parser.add_argument("--missing", action="store_true", help="Only list what the set still needs")
     args = parser.parse_args()
+    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: REPO_ROOT, RELEASE: args.release}
     parts = args.part or PARTS
     if out.is_absolute():
@@ -183,6 +223,11 @@ def main() -> None:
     for number in () if args.missing else range(1, MOST_ROUNDS + 1):
         todo = [cell for cell in wanted if number <= cell.rounds or number <= rounds_needed(cell, measured(checkouts, out, cell))]
         for part, command in commands(todo, number, out, args.lock.resolve(), machine):
+            sets = parquet_files(checkouts[part])
+            data = checkouts[part] / command[command.index("--data-dir") + 1]
+            with shared_machine(args.lock, None, 600.0), beside_the_benchmark():
+                read = hold_in_memory(sets.pop(data, []), [path for files in sets.values() for path in files], memory)
+            print(f"== read {read / 1e9:.1f} GB of {data.name} that were not in memory", flush=True)
             # A suite sets a result aside if the machine was busy. The second time it runs only what is missing.
             for _ in range(2):
                 print("== " + " ".join(command[4:]), flush=True)

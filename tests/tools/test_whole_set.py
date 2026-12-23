@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from benchmarks import whole_set
+from benchmarks import first_run, whole_set
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name
 from benchmarks.whole_set import MAIN, OTHERS, RELEASE, Cell, Machine
 
@@ -122,7 +123,7 @@ def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(whole_set.subprocess, "run", suite)
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--release", str(release), "--lock", "/lock"])
+    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--release", str(release), "--lock", str(tmp_path / "lock")])
     if fails > 1:
         with pytest.raises(SystemExit, match="This is not complete"):
             whole_set.main()
@@ -132,21 +133,61 @@ def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path
     assert set(calls) == {release, tmp_path / "main"}
 
 
-def test_a_part_can_be_measured_alone(monkeypatch, capsys):
+def test_a_part_can_be_measured_alone(tmp_path: Path, monkeypatch, capsys):
     machine, ran = Machine("one", "One", (8, 4, 2), ("clickbench",), 0.5), []
     monkeypatch.setattr(whole_set, "MACHINES", {("cpu", 8): machine})
     monkeypatch.setattr(whole_set, "host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
     monkeypatch.setattr(whole_set.subprocess, "run", lambda command, cwd: ran.append(dict(zip(command, command[1:]))) or subprocess.CompletedProcess(command, 0))
     monkeypatch.setattr(whole_set, "measured", lambda checkouts, out, cell: [1.0] * cell.rounds)
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", "/lock", "--part", "others", "--condition", "first-run"])
+    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", str(tmp_path / "lock"), "--part", "others", "--condition", "first-run"])
     whole_set.main()
     assert capsys.readouterr().out.endswith("This part of the set is complete.\n")
     assert ran and not any("quixote" in o["--engines"] or o["--condition"] != FIRST_RUN for o in ran)
     ran.clear()
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", "/lock", "--part", "others", "--threads", "8", "--threads", "2"])
+    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", str(tmp_path / "lock"), "--part", "others", "--threads", "8", "--threads", "2"])
     whole_set.main()
     assert {o["--threads"] for o in ran if o["--condition"] == WARM_SESSION} == {"8", "2"}
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", "/lock"])
+    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", str(tmp_path / "lock")])
     with pytest.raises(SystemExit):
         whole_set.main()
     assert "the release needs --release" in capsys.readouterr().err
+
+
+def _in_memory(path: Path) -> bool:
+    return first_run.read_missing([path]) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="the system cannot let go of a file")
+def test_a_machine_with_little_memory_lets_go_of_the_other_files(tmp_path: Path):
+    ours, link, other = tmp_path / "ours.parquet", tmp_path / "link.parquet", tmp_path / "other.parquet"
+    for path in (ours, other):
+        path.write_bytes(b"x" * (1 << 20))
+        with path.open("rb") as file:
+            os.fsync(file.fileno())  # Only then can the system drop it.
+    link.hardlink_to(ours)
+    assert whole_set.hold_in_memory([ours], [other], memory=5 << 20) == 0
+    assert _in_memory(ours) and _in_memory(other)
+    whole_set.hold_in_memory([ours], [link, other], memory=3 << 20)
+    kept = _in_memory(ours)
+    if _in_memory(other):
+        pytest.skip("this file system keeps its files in memory")
+    assert kept
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can bind a process")
+def test_files_are_read_on_the_socket_of_the_suites(monkeypatch):
+    before = os.sched_getaffinity(0)
+    monkeypatch.setattr(whole_set, "physical_cores", lambda node: [min(before)] if node == 0 else [])
+    with pytest.raises(RuntimeError), whole_set.beside_the_benchmark():
+        assert os.sched_getaffinity(0) == {min(before)}
+        raise RuntimeError
+    assert os.sched_getaffinity(0) == before
+
+
+def test_the_files_of_each_data_set_are_found(tmp_path: Path):
+    for name in ("tpch-data/sf1", "tpch-data/sf1-v2", "clickbench-data/partitioned"):
+        (tmp_path / "build" / name / "tables" / "hits").mkdir(parents=True)
+        (tmp_path / "build" / name / "tables" / "hits" / "a.parquet").touch()
+    found = whole_set.parquet_files(tmp_path)
+    assert {path.relative_to(tmp_path / "build").as_posix(): [f.name for f in files] for path, files in found.items()} == {
+        "tpch-data/sf1": ["a.parquet"], "tpch-data/sf1-v2": ["a.parquet"], "clickbench-data/partitioned": ["a.parquet"]}

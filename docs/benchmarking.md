@@ -116,8 +116,9 @@ We leave the clock as the system set it, for every engine. On Linux each engine 
 threads as cores, is bound to these cores and uses the memory beside them. macOS cannot bind
 a program to cores.
 
-On the mini-PC the files of scale factor 100 nearly fill the memory. An engine that needs
-much memory itself reads some of them from the disk again. We record that.
+On the mini-PC the files of scale factor 100 nearly fill the memory. Before each suite, the tool
+therefore drops the files of the others from memory and reads the ones it needs. An engine that
+needs much memory itself still reads some of them from the disk again. We record that.
 
 ## Rounds
 
