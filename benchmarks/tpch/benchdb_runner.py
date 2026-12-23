@@ -13,6 +13,7 @@ Phases:
 from __future__ import annotations
 
 import argparse
+import contextlib
 from decimal import Decimal
 import hashlib
 import importlib
@@ -518,6 +519,30 @@ def _make_audited_context(qe, inner_session, allowed_paths: set[Path]):
     return _AuditedSession(), resolve_query
 
 
+@contextlib.contextmanager
+def _runtime_session(
+    qe,
+    opened: tuple[object, object] | None,
+    *,
+    cpu_threads: int,
+    io_threads: int,
+    memory_limit: str,
+    query_memory_limit: str,
+):
+    if opened is not None:
+        yield opened
+        return
+    with (
+        qe.Runtime(
+            cpu_threads=cpu_threads,
+            io_threads=io_threads,
+            memory_limit=memory_limit,
+        ) as runtime,
+        qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
+    ):
+        yield runtime, session
+
+
 def _execute_query(
     qe,
     pa,
@@ -529,15 +554,16 @@ def _execute_query(
     io_threads: int,
     memory_limit: str,
     query_memory_limit: str,
+    opened: tuple[object, object] | None = None,
 ):
-    with (
-        qe.Runtime(
-            cpu_threads=cpu_threads,
-            io_threads=io_threads,
-            memory_limit=memory_limit,
-        ) as runtime,
-        qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
-    ):
+    with _runtime_session(
+        qe,
+        opened,
+        cpu_threads=cpu_threads,
+        io_threads=io_threads,
+        memory_limit=memory_limit,
+        query_memory_limit=query_memory_limit,
+    ) as (runtime, session):
         audited, resolve_query = _make_audited_context(qe, session, allowed_paths)
         t0 = time.perf_counter()
         handle = builder(audited, tables_dir)
@@ -694,31 +720,21 @@ def cmd_run(args: argparse.Namespace) -> None:
             allowed_by_query[qid] = _verified_table_paths(slot_dir, dataset, spec.tables)
             goldens[qid] = pq.read_table(slot_dir / "golden" / f"q{qid:02d}.parquet")
 
-        # Validated warmup pass (warms OS page cache and verifies answers).
-        for qid in range(1, 23):
-            spec = TPCH_SPECS[qid]
-            table, _ = _execute_query(
-                qe,
-                pa,
-                TPCH_QUERIES[qid],
-                tables_dir,
-                allowed_by_query[qid],
+        # Keep one Runtime and Session per scale so kept pages are reused across
+        # queries instead of being unmapped and faulted again on every query.
+        with (
+            qe.Runtime(
                 cpu_threads=cpu_threads,
                 io_threads=args.io_threads,
                 memory_limit=memory_limit,
-                query_memory_limit=query_memory_limit,
-            )
-            cmp = compare_tables(table, goldens[qid], spec)
-            if not cmp.ok:
-                raise RuntimeError(f"{slot} Q{qid:02d} warmup mismatch: {cmp.error}")
-
-        per_query_samples: dict[int, list[float]] = {qid: [] for qid in range(1, 23)}
-        total_samples: list[float] = []
-        for iteration in range(1, args.iterations + 1):
-            iter_total = 0.0
+            ) as runtime,
+            qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
+        ):
+            opened = (runtime, session)
+            # Validated warmup pass (warms OS page cache and verifies answers).
             for qid in range(1, 23):
                 spec = TPCH_SPECS[qid]
-                table, wall_s = _execute_query(
+                table, _ = _execute_query(
                     qe,
                     pa,
                     TPCH_QUERIES[qid],
@@ -728,15 +744,40 @@ def cmd_run(args: argparse.Namespace) -> None:
                     io_threads=args.io_threads,
                     memory_limit=memory_limit,
                     query_memory_limit=query_memory_limit,
+                    opened=opened,
                 )
                 cmp = compare_tables(table, goldens[qid], spec)
+                del table
                 if not cmp.ok:
-                    raise RuntimeError(
-                        f"{slot} Q{qid:02d} iteration {iteration} mismatch: {cmp.error}"
+                    raise RuntimeError(f"{slot} Q{qid:02d} warmup mismatch: {cmp.error}")
+
+            per_query_samples: dict[int, list[float]] = {qid: [] for qid in range(1, 23)}
+            total_samples: list[float] = []
+            for iteration in range(1, args.iterations + 1):
+                iter_total = 0.0
+                for qid in range(1, 23):
+                    spec = TPCH_SPECS[qid]
+                    table, wall_s = _execute_query(
+                        qe,
+                        pa,
+                        TPCH_QUERIES[qid],
+                        tables_dir,
+                        allowed_by_query[qid],
+                        cpu_threads=cpu_threads,
+                        io_threads=args.io_threads,
+                        memory_limit=memory_limit,
+                        query_memory_limit=query_memory_limit,
+                        opened=opened,
                     )
-                per_query_samples[qid].append(wall_s)
-                iter_total += wall_s
-            total_samples.append(iter_total)
+                    cmp = compare_tables(table, goldens[qid], spec)
+                    del table
+                    if not cmp.ok:
+                        raise RuntimeError(
+                            f"{slot} Q{qid:02d} iteration {iteration} mismatch: {cmp.error}"
+                        )
+                    per_query_samples[qid].append(wall_s)
+                    iter_total += wall_s
+                total_samples.append(iter_total)
 
         for qid in range(1, 23):
             records.append(

@@ -2,24 +2,38 @@
 
 ## Comparing engines
 
+[How we benchmark](../docs/benchmarking.md) has the rules: what we measure, with which
+settings, and what must be true before we publish a number. This page is about the tools.
+
 `tpch/suite.py` and `clickbench/suite.py` run every engine on the same files,
 threads and cores, check each answer, and write one result file per engine and
 thread count. `engines.py` lists the configurations of the other engines, with
 their settings, what each keeps in memory between queries and a link to its
-documentation. One rule holds for all engines: defaults, unless another setting makes
-the engine faster over a whole suite, and never the result of an earlier query.
-Quixote follows it too, so a suite gives it the memory limits and I/O threads of a
-program that sets none. Unless `--engines` says otherwise, the suites run one
+documentation. A suite gives Quixote the memory limits and I/O threads of a program that
+sets none. Unless `--engines` says otherwise, the suites run one
 configuration per engine. A chart shows one configuration of an engine and names its
 settings. If a directory holds more, choose with `--exclude-engine`.
 
-Before a sweep that we publish, we choose a day. Every engine runs in the newest
-stable release that was out by then, and none changes until the sweep is complete.
+`--condition` is required, because it says what a time means:
+
+- `warm-session`: each engine runs in one process, and every query once untimed before it
+  counts.
+- `first-run`: `first_run.py` starts a new process for every query. The clock starts when
+  the engine runs but knows no table. The report has the time to register the tables that
+  the query uses (`register_ms`), the time of the query (`query_ms`) and their sum. Before
+  each process the driver reads what the page cache lacks of the files.
+
+The condition is in the name of every result, such as `duckdb-64t-first-run.json`, and in
+every report. A directory holds one condition. The chart code refuses a report without one,
+and a chart that would mix the two. `suite.json` also records what each engine read from the
+disk.
 
 If an engine cannot run a query, `suite.json` records the query and the error, and
 the suite goes on with the next engine. It ends with an error, and running it again
 tries only what is missing. A result that the suite would measure differently today is
-set aside as `*.failed.json`, at every thread count.
+set aside as `*.failed.json`, at every thread count. So is a result during which other
+programs kept more than `--max-background-cpus` of the socket busy over any 20 seconds.
+Only `--lock` makes a suite record that for every query.
 
 Our scripts call an engine from Python, and such a call can slow it down. With
 `--check-clients` a suite also runs each query through the engine's own client,
@@ -77,7 +91,7 @@ same lock file to every benchmark on it:
 
 ```sh
 uv run --no-sync python benchmarks/tpch/suite.py \
-  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
+  --condition warm-session --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
   --engines duckdb,duckdb-metadata-cache --threads 64,32,16,8,4,2,1 \
   --max-background-cpus 0.5 --lock build/machine.lock
 ```
@@ -88,12 +102,13 @@ again for the next one. Only CPU use during the turns counts as noise.
 
 `quixote-sql` registers Parquet paths and reads their footers for every query.
 `quixote-sql-open` registers opened scans, which keep their footers in memory
-like DuckDB's metadata cache does. It also opens the files before the timer starts;
-the other engines open them for each query, which takes them very little time. `quixote-sql-open-keys` also declares the
+like DuckDB's metadata cache does. In a warm session it also opens the files before the
+timer starts; the other engines open them for each query, which takes them very little
+time. `quixote-sql-open-keys` also declares the
 primary keys of the TPC-H specification, which Quixote then trusts without
 checking them. Published rows declare none.
 
-A suite keeps one runtime and one session with its tables for all queries of Quixote,
+A warm session keeps one runtime and one session with its tables for all queries of Quixote,
 as our DuckDB script keeps one connection (`--one-runtime` in the runners). The peak
 memory of a query then comes from a profile of its first, untimed run.
 
@@ -116,6 +131,86 @@ uv run --no-sync python benchmarks/compare_sql.py statements.sql \
 Use files from one writer. DuckDB writes one page for each column chunk and
 PyArrow writes many, and on long strings that alone can change a time by more
 than the encodings do.
+
+## Measuring a whole set
+
+`whole_set.py` lists everything that the benchmark page needs from a machine, and measures
+it. It needs a second checkout: the last release of Quixote with the benchmark scripts of
+this one.
+
+```sh
+uv run --no-sync python benchmarks/whole_set.py --out build/sweeps/2026-12 \
+  --release ../quixote-release --lock build/machine.lock
+```
+
+It starts with a trial of a few minutes: every engine once on SF 1, so each checkout needs those
+files too. If a result is missing, or the script that writes the page would not accept it, the
+command stops there and says why. The whole set takes 8 to 29 hours, depending on the machine.
+Stop it when you like and start it again with the same command. `--missing` lists what the set
+still needs. `--condition` measures one of the two conditions, and `--threads` picks thread
+counts. A machine has to be in `MACHINES`, with its thread counts, its data and the load of
+other programs that it may have.
+
+`--part others --part release` measures what does not depend on `main`, so it can start before
+we choose a commit. A suite goes on only at the commit where it began. So leave this checkout
+where it is until the set is complete, and name a second one with `--main` for that commit.
+
+## Publishing results
+
+`scripts/publish_benchmarks.py` writes every time, ratio, version and setting on
+our pages. Commit the output directories of the suites to the `benchmark-data`
+branch, name them in its `published.toml`, and check the branch out at
+`build/benchmark-data`:
+
+```toml
+review = "reviews/engine-settings.md"
+release = "0.5.1"
+main = "<commit>"  # Quixote's results come from the release or from this commit.
+rounds = ["sets/2026-12/epyc-7763", "sets/2026-12/ryzen-ai-9-hx-370"]  # With everything below.
+older = "older-results.json"  # Optional.
+
+[[chart]]
+name = "tpch-sf100-totals"
+kind = "totals"
+title = "TPC-H SF 100, total of 22 queries"
+at = [["tpch-100/epyc-7763/warm-session", 64]]
+```
+
+A chart is one of the functions in `scripts/draw_benchmarks.py`: `totals` (bars at
+one thread count, for one or more machines), `scaling` (lines by thread count) or
+`queries` (columns for every query, for the `engines` that it names). Its title
+starts with the condition.
+
+```sh
+uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
+uv run --no-sync python scripts/publish_benchmarks.py write
+```
+
+`collect` writes `docs/user/assets/benchmarks.json` and stops if a reader could
+not trust the result. It needs:
+
+- every engine, thread count, set of files, condition and round that `whole_set.py` lists,
+  from every machine, and one more round where two are more than 5% apart
+- for each data set, a warm session in which our script was about as fast as the engine's own
+  client (`--check-clients`; DuckDB and DataFusion), or an entry in `EXPLAINED`
+- a run with the engine's defaults, so that nobody has to guess what our settings do
+- Quixote with its own limits for memory and I/O threads
+- the same files and cores for everything in one table, and V2 files that were made from
+  the V1 files beside them
+- three timed runs of each query in every round, no failed or disturbed run left in a suite, and
+  no copy of a result as another round
+- a clean checkout, and other processes on at most half a CPU of the measured socket
+- a review of the settings, kept on the branch and linked from the page
+
+`older` names a JSON file for results that say no condition themselves. Each entry in its
+`results` has the `file`, its `sha256`, the `condition`, and in `load` what we know about
+other programs during the run. An entry with `set_aside` gives the reason why a result does
+not count. The entry of a `suite.json` also says what went wrong in that suite. A result that is
+not on the list is refused.
+
+`write` fills in the markers and draws the charts, in light and dark. The
+documentation build runs `publish_benchmarks.py check`, which fails if a page or a
+chart differs from the summary.
 
 ## TPC-H and ClickBench files with Parquet V2 encodings
 

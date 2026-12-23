@@ -19,29 +19,32 @@ struct IteratePlan {
   std::shared_ptr<Input> working;
   // Leave out a row that is there already. Nulls are equal.
   bool distinct;
-  // The rows that the recursions around this one are at, which its step can read too.
-  std::vector<WorkingTable> outer;
-};
+  // The parts of `step` that are the same in every round and take work, or can be read only once.
+  std::vector<std::shared_ptr<const QueryData>> kept;
 
-// Whether `match` accepts a part of `plan`. It does not see a recursion in the plan itself, but the parts
-// of its seed and step.
-bool AnyPart(const QueryData& plan, const std::function<bool(const QueryData&)>& match);
+  // Planning a query adds the rest. `inputs` are the plans of the kept parts, `borrowed` those whose rows
+  // another part of the query has as well, and `round` is the plan of the step that reads both.
+  std::vector<SharedProducer> inputs;
+  std::vector<std::shared_ptr<SharedResult>> borrowed;
+  QueryPlan round;
+};
 
 // How many rows a round has for each context that runs it. They are those that the step reads from
 // tables and files, and those that the round before gave. A test sets less, to have several contexts
 // in a small round.
 std::atomic<uint64_t>& RoundRowsPerContext();
 
-// Runs a recursion as one stage of a query, on the contexts and the budget of that query. The seed
-// comes from the stages before it. Each round is a pipeline of its own. It is over when it has all of
-// its rows, no context is inside it and none of its reads is in flight. One context at a time then
-// does the work between two rounds.
+// Runs a recursion as one stage of a query, on the contexts and the budget of that query. The seed and
+// the inputs of the step come from the stages before it. Each round is a pipeline of its own. It is over
+// when it has all of its rows, no context is inside it and none of its reads is in flight. One context at
+// a time then does the work between two rounds.
 class Iteration {
  public:
-  // `quota` is the number of rows that the consumer needs, if that is known.
+  // `kept` has the parts of the step that are the same in every round. `quota` is the number of rows that the
+  // consumer needs, if that is known.
   Iteration(std::shared_ptr<const IteratePlan> plan, std::shared_ptr<OutputState> seed,
-            std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
-            std::optional<uint64_t> quota);
+            std::vector<SharedReader> kept, std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
+            std::optional<uint64_t> quota, bool spill_enabled);
   InvokeResult Invoke(QueryState& query, size_t context);
 
  private:
@@ -56,8 +59,9 @@ class Iteration {
   bool Enter();
   bool Leave();
   InvokeResult Between(QueryState& query, size_t context);
-  size_t RoundContexts() const;
+  size_t RoundContexts();
   InvokeResult TakeSeed(QueryState& query);
+  void WakeForParts(QueryState& query);
   void Open(QueryState& query, size_t context);
   void Retire(QueryState& query);
   void EndRound(QueryState& query, std::span<const Batch> batches);
@@ -73,8 +77,15 @@ class Iteration {
   const size_t contexts_;
   const uint64_t limit_;
   std::optional<uint64_t> quota_;
-  // The rows of the tables and files that the step reads, or nothing if a file does not say.
-  std::optional<uint64_t> step_rows_ = 0;
+  const bool spill_enabled_;
+  // The recursion is a reader of its own, so that no round is the last one. Empty once it is over.
+  std::vector<SharedReader> kept_;
+  // How many of them the rounds have asked for.
+  std::atomic<size_t> asked_{0};
+  // The rows that the step reads besides those of the round before, or nothing if a file does not say or
+  // a kept part is not there yet.
+  std::optional<uint64_t> step_rows_;
+  bool parts_ready_ = false;
 
   // The contexts inside the round, times two, and whether it is closed to others.
   static constexpr uint64_t kClosed = 1, kInside = 2;
@@ -91,7 +102,6 @@ class Iteration {
   // everything below.
   std::atomic<bool> between_{true};
   Phase phase_ = Phase::Seed;
-  std::optional<QueryPlan> step_plan_;
   std::shared_ptr<BudgetResource> resource_;
   // The rows of a round: those that it gave, until Absorb or SetRows has them, and those that it added.
   std::optional<std::pmr::vector<Batch>> batches_;

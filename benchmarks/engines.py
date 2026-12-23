@@ -72,22 +72,14 @@ CONFIGURATIONS = {
     # ClickHouse can keep which row groups passed a filter. That is a part of a result, so it is off.
     #
     # It also remembers how large the hash tables of a join were, and orders the joins of
-    # the next run accordingly. Over TPC-H SF 100 at 64 threads that makes 26.12.2 faster
-    # (30.1 s, from 31.5 s), so clickhouse-local keeps it. chDB 4.5.1 contains 26.11.1,
-    # where it makes TPC-H slower: use chdb-fresh-plans there. ClickBench has no joins.
+    # the next run accordingly. Over TPC-H SF 100 at 64 threads that makes ClickHouse 26.12.2
+    # faster (30.1 s, from 31.5 s), and chDB 4.5.1 as well (53.1 s, from 56.0 s). So both keep it.
     "chdb": Configuration(
         "chdb",
         "chDB",
         {"use_query_condition_cache": "0"},
         keeps="footers, schemas, row counts and the sizes of earlier joins",
         link="https://clickhouse.com/docs/concepts/features/performance/caches/query-condition-cache",
-    ),
-    "chdb-fresh-plans": Configuration(
-        "chdb",
-        "chDB (fresh plans)",
-        {"use_query_condition_cache": "0", "use_hash_table_stats_for_join_reordering": "0"},
-        keeps="footers, schemas and row counts",
-        link="https://clickhouse.com/docs/reference/settings/session-settings",
     ),
     "clickhouse-local": Configuration(
         "clickhouse",
@@ -96,7 +88,14 @@ CONFIGURATIONS = {
         keeps="footers, schemas, row counts and the sizes of earlier joins",
         link="https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local",
     ),
-    # To repeat the comparison above with another version.
+    # To repeat the comparisons above with another version.
+    "chdb-fresh-plans": Configuration(
+        "chdb",
+        "chDB (fresh plans)",
+        {"use_query_condition_cache": "0", "use_hash_table_stats_for_join_reordering": "0"},
+        keeps="footers, schemas and row counts",
+        link="https://clickhouse.com/docs/reference/settings/session-settings",
+    ),
     "clickhouse-local-fresh-plans": Configuration(
         "clickhouse",
         "ClickHouse local (fresh plans)",
@@ -105,6 +104,10 @@ CONFIGURATIONS = {
         link="https://clickhouse.com/docs/reference/settings/session-settings",
     ),
 }
+
+
+# The engines of bench_client.py, which can time our script beside their own client.
+WITH_CLIENT = {"duckdb", "datafusion"}
 
 
 def configurations_of(engine: str) -> list[str]:

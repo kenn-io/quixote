@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The smallest and largest values that the writer records for each column chunk."""
+"""The smallest and largest values that the writer records for each column chunk and page."""
 import datetime as dt
 import decimal
 import operator
@@ -121,6 +121,56 @@ def test_column_without_an_upper_bound(tmp_path, top):
         scan = session.scan_parquet(path)
         assert pa.table(scan.filter(qe.col("x") > b).select("x").collect())["x"].to_pylist() == [top]
         assert pa.table(scan.select(qe.col("x").max().alias("m")).collect())["m"].to_pylist() == [top]
+
+
+def test_page_bounds_of_long_values_are_cut(tmp_path):
+    # One long value must not take the bounds from the other pages.
+    path = tmp_path / "pages.parquet"
+    values = ["a", "b", "c" * 300, "d" + "\u00e9" * 200, None, None, "e", "f" * 257, "g", "h"]
+    write(pa.table({"x": values, "id": range(10)}), path, page_rows=2)
+    with duckdb.connect(config={"threads": 1}) as db:
+        pages = db.execute("SELECT min_value, max_value, null_count FROM parquet_page_index(?) WHERE column_id = 0 "
+                           "ORDER BY first_row_index", [str(path)]).fetchall()
+    assert pages == [("a", "b", 0), ("c" * 256, "d" + "\u00e9" * 126 + "\u00ea", 0), (None, None, 2),
+                     ("e", "f" * 255 + "g", 0), ("g", "h", 0)]
+    x = qe.col("x")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        for predicate, expected, pruned in ((x == "g", [8], 4), (x == values[2], [2], 4), (x == values[7], [7], 4),
+                                            (x >= values[7], [7, 8, 9], 3), (x <= values[2], [0, 1, 2], 3)):
+            result = scan.filter(predicate).select("id").collect(profile=True)
+            assert pa.table(result)["id"].to_pylist() == expected
+            profile, = (op for op in result.profile.operators if op["name"] == "ParquetScan")
+            # Both columns have five pages, whose boundaries agree.
+            assert (profile["pages_total"], profile["pages_pruned"]) == (10, 2 * pruned)
+
+
+@pytest.mark.parametrize(("values", "order"), [
+    (["a" * 300, "b" * 300, "c"], "ASCENDING"),
+    (["c" * 300, "b" * 300, "a"], "DESCENDING"),
+    # The values ascend. The first maximum is raised to "b" and the second one
+    # stays below it, so the stored bounds have no order to search by.
+    (["a" + "\x7f" * 256, "a\u0080"], "UNORDERED"),
+])
+def test_page_order_is_that_of_the_cut_bounds(tmp_path, values, order):
+    path = tmp_path / "order.parquet"
+    write(pa.table({"x": values}), path, page_rows=1)
+    with duckdb.connect(config={"threads": 1}) as db:
+        assert set(db.execute("SELECT boundary_order FROM parquet_page_index(?)", [str(path)]).fetchall()) == {(order,)}
+
+
+def test_page_without_an_upper_bound(tmp_path):
+    # The page index cannot leave out the bound of one page, so the chunk has
+    # none, whatever the pages after it hold.
+    path = tmp_path / "open.parquet"
+    write(pa.table({"x": [b"\xff" * 300, b"c", b"a", b"b", b"a", b"b", b"c", b"d"]}), path, row_group_rows=4, page_rows=2)
+    meta = pq.read_metadata(path)
+    assert [meta.row_group(i).column(0).has_column_index for i in range(2)] == [False, True]
+    assert all(meta.row_group(i).column(0).has_offset_index for i in range(2))
+    assert [group[1:3] for group in footer(path, "x")] == [("a", None), ("a", None)]
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        found = session.scan_parquet(path).filter(qe.col("x") > b"c").collect()
+        assert pa.table(found)["x"].to_pylist() == [b"\xff" * 300, b"d"]
 
 
 @pytest.mark.parametrize("name", [name for name in TYPES if name != "bool"])

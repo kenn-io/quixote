@@ -142,6 +142,13 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
   Looking up a name that the thread is already looking up is an error, as a cyclic
   view is. `ListTables` plans views without host catalogs, so it never calls a function.
+- **Host functions** (`Session::RegisterFunction`): kept by case-folded name in the same
+  snapshot. `host_calls.cc` takes each call out of the SELECT list, after aliases in the
+  list are resolved and before GROUP BY and later clauses read it, and adds a plan step
+  (`BoundPlan::call`) on top of FROM and WHERE. The item then reads the step's column, so
+  the call is never folded, pushed down, copied or pruned as an expression. Every other
+  place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
+  can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -170,6 +177,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `bool Unregister(std::string_view name);`
   - `void RegisterCatalog(std::string name, <function (schema, table) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
+  - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
+  - `bool UnregisterFunction(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`
   - `Schema GetTableSchema(std::string_view name) const;`
   - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
@@ -262,7 +271,26 @@ Parquet helpers in `include/quixote/parquet.h`:
   its own join (`OnScope`). The tables before the join would need a second scope, so
   it cannot name them.
 - Outer-join pushdown boundaries:
-  - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
+  - A `WHERE` conjunct goes below an outer join when it reads one side only and the
+    join adds no null rows for that side: the left side of `LEFT`, the right side
+    of `RIGHT`. A column that `USING` merged counts as a column of that side, if
+    both have one type that is not floating point. A semi or anti join only takes
+    conditions on the side that it returns.
+  - A conjunct that cannot be true where one side is all null removes the rows that
+    the join adds there. `FULL` then becomes `LEFT` or `RIGHT`, and those become an
+    inner join, whose tables join the inner region around it. `OutcomesWithNulls`
+    decides this from a list of operators that are null for a null operand.
+    Anything else, such as `coalesce` or `CASE`, counts as possibly true.
+  - A conjunct that can fail only goes below the join when it would have seen each
+    row of that side above it: the join keeps them all, and no earlier conjunct
+    stays above. In the same way, the `ON` of a join that `WHERE` changed to another
+    kind only gives up conditions that cannot fail. Conjuncts with a subquery stay
+    above.
+  - A relation remembers what its joins were planned from (`JoinInputs`), because
+    the names in `WHERE` are only known once both sides are planned. With new
+    conditions `PlanJoin` runs again on those inputs. `PlaceConditions` decides
+    where the conditions go before anything is planned again, so each join is
+    planned a fixed number of times.
   - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`
     before the join (exact semantics; accelerates Q13). All other `ON` terms
     stay in join `residual_filter`.

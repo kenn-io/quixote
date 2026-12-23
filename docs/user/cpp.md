@@ -204,6 +204,68 @@ The program prints `lookup: eu.orders` and `total=55`.
   own what it uses, for example through a `std::shared_ptr`. The session is the
   exception. Capture it by reference, or the two keep each other alive.
 
+## Call your own function
+
+This feature is experimental and can still change.
+
+`Session::RegisterFunction` lets SQL call a function that your application computes,
+for example by asking a remote service. You give its name, the types of its arguments
+and of its result, and a function that makes a `FunctionEvaluator`. Quixote passes the
+arguments to it in batches.
+
+```cpp
+--8<-- "examples/cpp/scalar_function.cc"
+```
+
+The program prints `most=2`.
+
+- **Where you can call it.** In a `SELECT` list, also inside an expression, an
+  aggregate or another call. `GROUP BY` and `ORDER BY` can use the item's alias or
+  repeat the whole item. `UPDATE t SET score = acme_score(body)` works too. For a
+  filter, use a subquery:
+  `SELECT * FROM (SELECT id, acme_score(body) AS s FROM reviews) WHERE s > 0.5`.
+- **Where you cannot.** Other clauses, a correlated subquery and a stored view report an
+  error. So does a place that does not need the call for every row, such as
+  `CASE WHEN rare THEN acme_score(body) END` or an aggregate with `FILTER`: Quixote
+  makes all calls before it looks at the condition. A call with constant arguments
+  alone is an error in a `SELECT` that groups.
+- **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
+  `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
+  the `LIMIT` into a subquery and call the function outside it to send fewer.
+- **What it must promise.** The result depends only on the arguments. Quixote may
+  repeat a call, leave it out when nobody reads the result, or make it for a row that
+  the query drops later. A view that a query reads twice calls the function twice.
+- **Batches.** Each has 1 to 32,768 rows, and a filter can leave few. Nulls are passed
+  on. The arguments have the types that you registered. SQL converts a value for you
+  where that is safe, such as a smaller number or a quoted date. Otherwise the
+  statement needs a `CAST`. Return one column with a row for each row you got.
+- **Pointers into the arguments.** They are valid until you release the array that
+  `ExportArray` gave you. Release it before `Evaluate` returns, and copy what you need
+  later, for example for a request that is still being sent. Quixote uses the memory
+  again at once: a pointer that you read after the release can show the data of another
+  query.
+- **Threads.** Each run of a query makes its own evaluators and calls each of them from
+  one thread at a time. Runs can overlap.
+- **Waiting.** `Evaluate` runs on an I/O thread. As with a data source above, it may
+  wait for a server, but not for something that another evaluator or source keeps
+  between its calls. Borrow a connection for each call.
+- **I/O threads.** C++ uses one by default, and a call that waits holds it, so no query
+  of that runtime can read a file meanwhile. If your function waits, set
+  `RuntimeOptions::io_threads` higher than the number of calls that can wait at the
+  same time. Each call in the SQL of a running query takes one thread at most.
+- **Cancelling.** Quixote calls `RequestCancel()` when the query is cancelled or needs
+  no more rows. The call comes at most once, on any thread, and can come just before
+  `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
+  throwing an `EngineError` of `ErrorCode::Cancelled`. Any other exception fails the
+  query. The query ends only after `Evaluate` returns. Set your own timeouts.
+- **Errors.** An exception ends the query and reaches the caller unchanged. Return null
+  for a row that has no answer.
+- **Memory.** Quixote borrows your result, as with a data source.
+- **Names.** Give your functions a prefix, such as `acme_`. The name of a built-in
+  function is an error, and a later release can add one with a plain name. Functions
+  belong to the session. `UnregisterFunction(name)` removes one, and queries that are
+  already planned keep it.
+
 ## Profile and memory stats
 
 Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
@@ -256,7 +318,7 @@ See [window functions](semantics.md#window-functions) for the rules.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates and set operations write temporary files. Set `max_spill_bytes` to limit their combined live size across queries.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates and set operations write temporary files. Set `max_spill_bytes` to limit their combined live size across queries. No part of the path may be a symbolic link; `std::filesystem::canonical` resolves them.
 
 ## Nested Arrow columns
 

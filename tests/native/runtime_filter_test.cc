@@ -1,16 +1,87 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_filter.h"
 #include "check.h"
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
 #include <thread>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace quixote::detail;
 
+namespace {
+#if defined(__unix__) || defined(__APPLE__)
+// Places the end of every allocation at a page that nobody may read.
+class GuardedResource : public std::pmr::memory_resource {
+  size_t page_ = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  size_t Pages(size_t bytes) const { return (bytes + page_ - 1) / page_ * page_; }
+  void* do_allocate(size_t bytes, size_t) override {
+    auto* base = static_cast<std::byte*>(
+        mmap(nullptr, Pages(bytes) + page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(base != MAP_FAILED);
+    CHECK(mprotect(base + Pages(bytes), page_, PROT_NONE) == 0);
+    return base + Pages(bytes) - bytes;
+  }
+  void do_deallocate(void* p, size_t bytes, size_t) override {
+    munmap(static_cast<std::byte*>(p) + bytes - Pages(bytes), Pages(bytes) + page_);
+  }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+};
+#else
+using GuardedResource = std::pmr::unsynchronized_pool_resource;
+#endif
+
+// An exact map needs one bit for each value of the key range, and no more.
+void TestExactMapTakesTheWordsOfItsRange() {
+  constexpr size_t words = 5000;
+  constexpr int64_t low = -1000, high = low + int64_t(words) * 64 - 1;
+  GuardedResource guarded;
+  RuntimeFilter refused(low, high, 100, (words - 1) * 8, &guarded, true);
+  CHECK(!refused.dense());
+  RuntimeFilter filter(low, high, 100, words * 8, &guarded, true), parallel(low, high, 100, words * 8, &guarded, true, true);
+  CHECK(filter.dense() && filter.words().size() == words);
+  std::vector<int64_t> keys{low, low + 1, low + 63, low + 64, 0, 262143, 262144, high - 64, high - 63, high};
+  for (auto key : keys) filter.Insert(key);
+  CHECK(filter.distinct_keys() == keys.size());
+  parallel.ClearRange(0, words);
+  parallel.AddDistinct(parallel.InsertRangeAtomic(keys));
+  CHECK(parallel.same_members(filter) && parallel.distinct_keys() == keys.size());
+  // Neighbours of the keys, and keys that lie outside by the size of the map or by a power of two.
+  std::vector<int64_t> probes = keys;
+  for (auto key : keys)
+    for (int64_t delta : {int64_t{1}, int64_t{64}, int64_t{words} * 64, int64_t{8192} * 64, int64_t{1} << 30}) {
+      probes.push_back(key - delta);
+      probes.push_back(key + delta);
+    }
+  std::vector<int64_t> wide = probes;
+  wide.insert(wide.end(), {INT64_MIN, INT64_MAX, int64_t{1} << 40, -(int64_t{1} << 40)});
+  auto check = [&](const auto& values) {
+    using Value = typename std::remove_cvref_t<decltype(values)>::value_type;
+    for (size_t start = 0; start < values.size(); ++start) {
+      const auto count = static_cast<unsigned>(std::min<size_t>(64, values.size() - start));
+      uint64_t expected = 0;
+      for (unsigned i = 0; i < count; ++i)
+        if (std::ranges::find(keys, int64_t{values[start + i]}) != keys.end()) expected |= uint64_t{1} << i;
+      CHECK(filter.Mask(reinterpret_cast<const std::byte*>(values.data() + start), sizeof(Value), count) == expected);
+    }
+  };
+  check(wide);
+  check(std::vector<int32_t>(probes.begin(), probes.end()));
+  // Inserting a key outside of the range changes nothing.
+  filter.Insert(high + 1);
+  filter.Insert(low - 1);
+  CHECK(filter.same_members(parallel) && filter.distinct_keys() == keys.size());
+}
+}  // namespace
+
 int main() {
+  TestExactMapTakesTheWordsOfItsRange();
   auto* resource = std::pmr::new_delete_resource();
   for (bool wide : {false, true}) {
     const int64_t lo = wide ? INT64_MIN : -511, hi = wide ? INT64_MAX : 777;
