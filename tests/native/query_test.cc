@@ -485,6 +485,33 @@ void TryCastTests() {
   CHECK(threw);
 }
 
+void CastsBetweenTextAndBytes() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const std::array<StringValue, 4> bytes{"abc", std::string_view("\xff\0", 2), "\xc3\xa4 and more than twelve", ""};
+  const Schema schema{{{"b", Type::Binary(), false}}};
+  const std::vector columns{MakeStrings(budget, bytes.size(), 4, [&](size_t i) { return bytes[i]; })};
+  const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, bytes.size(), columns)}));
+  for (const auto text : {Type::Utf8, Type::LargeUtf8()}) {
+    const auto result = query.Select({Col("b").TryCast(text).Alias("s"), Col("b").TryCast(text).Cast(Type::Binary()).Alias("b"),
+                                      Col("b").TryCast(text).IsNull().Alias("n")}).Collect();
+    CHECK(result.schema().fields[0].type == text && result.schema().fields[0].nullable);
+    CHECK(result.schema().fields[1].type == Type::Binary());
+    CHECK(Values(result, 2) == (std::vector<Cell>{0, 1, 0, 0}));
+    for (const size_t column : {0, 1})
+      for (const size_t row : {0, 2, 3}) CHECK(StringAt(Columns(result.batches()[0])[column], row) == bytes[row]);
+    bool threw = false;
+    try {
+      (void)query.Select({Col("b").Cast(text)}).Collect();
+    } catch (const EngineError& error) {
+      threw = std::string_view(error.what()).find("not valid UTF-8") != std::string_view::npos;
+    }
+    CHECK(threw);
+  }
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -3336,6 +3363,7 @@ int main() {
     GreatestLeastTests();
     DateFunctionTests();
     TryCastTests();
+    CastsBetweenTextAndBytes();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();

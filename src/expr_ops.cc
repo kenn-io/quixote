@@ -2,6 +2,7 @@
 #include "temporal.h"
 #include "time_format.h"
 #include "cast_text.h"
+#include "utf8_check.h"
 #include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
@@ -822,6 +823,37 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           failed = !ParseSqlDecimal(text_at(row), expr.type, (expr.value & 1) != 0, out.decimals[row]);
           if (failed && (expr.value & 2)) failed = valid = false;
           break;
+        case Op::ParseBlob: {
+          const auto text = text_at(row);
+          const auto size = ParsedBlobSize(text);
+          failed = !size || *size > max_bytes;
+          if (!failed) {
+            char* dst = out.built.Allocate(*size);
+            ParseBlob(text, dst);
+            out.strings[row] = {dst, *size};
+          }
+          if (failed && (expr.value & 2)) failed = valid = false;
+          break;
+        }
+        case Op::FormatBlob: {
+          const auto bytes = text_at(row);
+          const auto size = FormattedBlobSize(bytes);
+          failed = size > max_bytes;
+          if (!failed) {
+            char* dst = out.built.Allocate(size);
+            FormatBlob(bytes, dst);
+            out.strings[row] = {dst, size};
+          }
+          if (failed && (expr.value & 2)) failed = valid = false;
+          break;
+        }
+        case Op::DecodeUtf8: {
+          const auto bytes = text_at(row);
+          failed = bytes.size() > max_bytes || !ValidUtf8(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+          if (!failed) out.strings[row] = bytes;
+          if (failed && (expr.value & 2)) failed = valid = false;
+          break;
+        }
         case Op::ParseBoolean: {
           bool value = false;
           failed = !ParseSqlBoolean(text_at(row), value);
