@@ -1427,6 +1427,38 @@ measured on Apple Silicon.
     The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
     52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
     planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
+- **A query notices that a Parquet file changed after planning.** A scan of one
+  file never looked. After the file was rewritten in place, a filter for the new
+  rows returned nothing, because the old statistics excluded every row group. A
+  scan of several files looked only at files whose data it read. Now every file
+  that a result depends on is compared by device, inode, size, write time and
+  change time, and open files once more after each read. 0.5.1 has the bug.
+
+  The check costs one `stat` for a scan of one file, and one for each file that no
+  thread opens. Four alternating blocks for each build on one socket of a quiet dual
+  64-core EPYC 7763 host against `8d82b4bf` (`-O2`, opened scans, medians):
+
+  | Query | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `count(*)`, ClickBench, 100 files | 32 | 3.90 ms | 4.13 ms |
+  | ClickBench Q1, 100 files | 32 | 8.08 ms | 8.23 ms |
+  | ClickBench Q19, 100 files | 32 | 8.23 ms | 8.13 ms |
+  | TPC-H Q6, SF 10, one file | 64 | 22.8 ms | 23.1 ms |
+  | TPC-H Q6, SF 100, one file | 64 | 200.5 ms | 198.7 ms |
+
+  All 65 ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.26–10.31 s before and 10.28–10.37 s after, TPC-H 1.72–1.74 s
+  and 1.74–1.75 s.
+
+  Limitations:
+    - A write through a mapping that was already written to moves no time. Older
+      Linux kernels count file times in steps of milliseconds. A change within
+      such a step is noticed only if the size changes.
+    - A statement that reads one file twice fails if the file is replaced in
+      between, although its first scan would have been right.
+    - 16 more bytes in each scan context made Zstd 10% slower in a query of 1 ms,
+      with the same number of instructions. The placement of the decompression
+      buffers matters and is left to chance.
 - **Spilled joins probe in ranges that fill a batch (#151):** a spilled join
   stopped getting faster after 4 threads. Its contexts took 1,024 probe rows
   at a time and published in order, so at 8 threads they mostly waited for
