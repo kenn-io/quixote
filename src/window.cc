@@ -973,7 +973,8 @@ class WindowState {
     }
   }
 
-  void FillPending(Type type, size_t pos, size_t n, const Cell& val) {
+  // Always inline, as AccumulateFrame: it runs for every peer group.
+  [[gnu::always_inline]] void FillPending(Type type, size_t pos, size_t n, const Cell& val) {
     if (type.is_nested()) {
       std::fill_n(pending_.cells.begin() + pos, n, val);
       return;
@@ -1412,6 +1413,10 @@ class RowWindows : public WindowRanges {
                      "Window.Rows"),
         reach_(reach), held_(resource_.get()), starts_(resource_.get()) {}
 
+  // The rows of a range. Where functions start far before it, it has more rows, so that they do
+  // not evaluate most of them twice.
+  static size_t RangeRows(RowReach reach, size_t chunk) { return chunk * (1 + reach.before / chunk); }
+
   // What all functions of the window reach around a range, or null if one of them needs all rows.
   // Rows beyond `limit` would have to be evaluated or read again for every range.
   static std::optional<RowReach> Reach(const Schema& input, const WindowPlan& window, size_t limit) {
@@ -1515,13 +1520,14 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       auto budget = query.budget();
       auto resource = std::make_shared<BudgetResource>(budget);
       const auto limit = budget->state()->limit;
-      const auto bytes = eligible ? WindowRanges::RangeBytes(limit, *input, *plan, chunk) : 0;
+      const auto rows = reach ? RowWindows::RangeRows(*reach, chunk) : chunk;
+      const auto bytes = eligible ? WindowRanges::RangeBytes(limit, *input, *plan, rows) : 0;
       if (eligible && reach)
         lazy->parallel = std::allocate_shared<RowWindows>(ResourceAllocator<RowWindows>(resource),
-            resource, budget, *input, *plan, contexts, chunk, block_bits, bytes, *reach);
+            resource, budget, *input, *plan, contexts, rows, block_bits, bytes, *reach);
       else if (eligible && PartitionWindows::Fits(limit, resource->ledger()->spill != nullptr, contexts, bytes))
         lazy->parallel = std::allocate_shared<PartitionWindows>(ResourceAllocator<PartitionWindows>(resource),
-            resource, budget, *input, *plan, contexts, chunk, block_bits, bytes);
+            resource, budget, *input, *plan, contexts, rows, block_bits, bytes);
       else
         lazy->serial = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
             resource, budget, *input, *plan, block_bits);
