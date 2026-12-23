@@ -1744,6 +1744,18 @@ measured on Apple Silicon.
   that reads files. That statement takes all of them, compares each file with the
   version that was read, uses those of its own tables and drops the rest.
 
+  Planning the first statement after a registration, medians of nine, 32 threads on
+  one socket of a quiet dual 64-core EPYC 7763 host, `cd60fc25` without and with
+  this change, two blocks each:
+
+  | Table | Footers | Before | After | Held until then |
+  | --- | ---: | ---: | ---: | ---: |
+  | ClickBench, 100 files | 5.7 MB | 8.2 / 8.3 ms | 0.4 / 0.4 ms | 5.9 MB |
+  | ClickBench, one file, 763 row groups | 6.8 MB | 10.2 / 10.2 ms | 0.2 / 0.2 ms | 7.2 MB |
+  | `lineitem`, SF 100 | 16.8 MB | 21.6 / 21.5 ms | 0.2 / 0.1 ms | 18.0 MB |
+
+  Registrations and later statements take the same time as before.
+
   - A file that changed less than two seconds before its registration is not kept.
     Some file systems count time in steps, so another change could go unnoticed.
   - A session keeps at most 64 MiB of footers. `metadata_logical_bytes` counts them.
