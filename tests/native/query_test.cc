@@ -20,6 +20,7 @@
 #include "decimal.h"
 #include "grouping.h"
 #include "quixote/error.h"
+#include "quixote/profile.h"
 #include "quixote/query.h"
 #include "query.h"
 #include "runtime.h"
@@ -979,6 +980,23 @@ void UnionSourceLifetime() {
   }
   CHECK(blocked->cancel_calls == 1 && next->calls == 0 && next->cancel_calls == 0);
   CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
+// Under a union, both sides of a join replay the stream batch by batch. It is not collected in front of them.
+void SelfJoinOfAStreamUnderAUnion() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto batch = FixtureBatch(schema, {{2, 3}});
+  auto runtime = MakeTestRuntime({4, 2, 4 << 20});
+  Session session(runtime, 2 << 20);
+  const auto stream = session.FromSource(std::make_shared<Source>(batch));
+  const auto query = stream.Join(stream, {"x"}, {"x"}).Select({Col("x")})
+                         .UnionAll(session.FromTable(Table::FromBatches(schema, {batch})));
+  const auto result = query.Collect({.profile = true});
+  auto values = Values(result);
+  std::ranges::sort(values);
+  CHECK(values == (std::vector<Cell>{2, 2, 3, 3}));
+  const auto profile = result.profile();
+  CHECK(std::ranges::count(profile->operators, "StreamScan", &OperatorProfile::name) == 2);
 }
 
 // A stream that has nothing to give until it is released or cancelled. Then it gives its batch, or fails.
@@ -3154,6 +3172,7 @@ int main() {
     SelectionGrowthBudget();
     ExpressionScratchBudget();
     UnionSourceLifetime();
+    SelfJoinOfAStreamUnderAUnion();
     for (const std::size_t workers : {1, 4}) {
       LimitEndsTheReadsOfASharedPart(workers);
       LimitLeavesWhatOthersRead(workers);

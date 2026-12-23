@@ -146,14 +146,13 @@ struct OutputState {
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
 
-// Per execution. The output mutex guards publication and the number of
-// readers that have yet to acquire their own reference to the sealed table.
+// Per execution. The output mutex guards publication and the readers.
 struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
-  size_t readers = 0;
-  // The outputs of the stages that read it. When a limit has stopped all of them, it stops as well.
-  std::vector<std::shared_ptr<OutputState>> read_by;
+  // An entry for each reader that has yet to take the rows: the output of its stage, or null if a stage
+  // around it has an entry for as long. When a limit has stopped all of these stages, this one stops too.
+  std::vector<std::shared_ptr<OutputState>> readers;
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;
@@ -163,6 +162,20 @@ struct SharedResult {
   std::shared_ptr<BudgetResource> resource;
   std::optional<std::pmr::vector<Batch>> packed;
   size_t next = 0, active = 0;
+};
+// One reader of a shared part, until it takes the rows or is no longer there. The last one frees them.
+class SharedReader {
+ public:
+  SharedReader(std::shared_ptr<SharedResult> part, std::shared_ptr<OutputState> output);
+  SharedReader(SharedReader&&) noexcept = default;
+  SharedReader& operator=(SharedReader&&) = delete;
+  ~SharedReader() { Release(); }
+  void Release() noexcept;
+  const SharedResult& part() const { return *part_; }
+
+ private:
+  std::shared_ptr<SharedResult> part_;
+  std::shared_ptr<OutputState> output_;
 };
 Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>&, BudgetResource*, Batch, bool copy_all = false);
 struct SharedProducer {

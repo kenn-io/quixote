@@ -47,6 +47,9 @@ struct ColumnRef {
   // For a column that JOIN ... USING merged: the physical names of the columns behind it,
   // which stay in the relation, hidden.
   std::vector<std::string> merged_from;
+  // A second name for the column before it. Queries can use it like any other, but no star
+  // shows it and no NATURAL JOIN joins on it.
+  bool second_name = false;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -70,6 +73,7 @@ struct KeyDependency {
 
 struct KeyJoin;
 struct OuterJoin;
+struct JoinInputs;
 struct SourceRead;
 struct GroupedKeys;
 struct GroupFilter;
@@ -97,6 +101,9 @@ struct Relation {
   // over such a query. Keep the groups available for a later GROUP BY.
   std::shared_ptr<const GroupedKeys> grouped_keys;
   std::shared_ptr<const GroupFilter> group_filter;
+  // What an outer join, or the inner joins on one side of it, were planned from. Conditions that
+  // arrive later can still go below the join.
+  detail::TreePtr<const JoinInputs> inputs;
   // Subqueries in an expression add columns to these rows one after another. While `query` is
   // still `after`, `before` has the same rows without those columns, so that the next subquery
   // can read its outer columns there and not from all the joins before it.
@@ -335,6 +342,8 @@ bool IsAggregateName(std::string_view fn);
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
+// Whether an expression has a value of its own, without columns, subqueries or aggregates.
+bool IsStandaloneExpr(const ExprAst& ast);
 // With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
@@ -605,6 +614,9 @@ using WhereConjuncts = std::function<std::vector<ExprAst>(const std::vector<Colu
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
 // Plans FROM and its WHERE.
 Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
+
+// range and generate_series, or nullopt for another table function (series.cc).
+std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
