@@ -4104,8 +4104,8 @@ Silicon.
   next note says how.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
-  Unpartitioned windows, variable-width or nested columns and budgets below
-  64 MiB per context keep the serial evaluator. With a spill directory the
+  Variable-width or nested columns and budgets below 64 MiB per context keep the
+  serial evaluator. With a spill directory the
   ranges may take an eighth of the budget, so that 256 MiB per context are
   needed. After a sort that did spill, the window had one reader in all cases
   tried.
@@ -4166,8 +4166,7 @@ Silicon.
   | `sum`, `ROWS 100 PRECEDING`, no partition | 1,593 | 187 | 1,687 | 181 |
   | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,612 | 231 | 1,568 | 194 |
 
-  A window without a partition runs on one thread and does not change here. That
-  is now the largest gap.
+  A window without a partition ran on one thread then. The next note is about it.
 
   At most one range for each context is unpublished, as before, so a slow first
   range stops the others after a while. A query with 24 results for each of 3M
@@ -4176,6 +4175,51 @@ Silicon.
   of 1 to 4 GiB, and it went from 645 to 157 ms. Under smaller limits, and with
   half of all rows in one partition, one thread evaluates the windows in both
   versions, with the same peak.
+
+- **Windows without a partition take ranges of rows.** One thread evaluated them,
+  after it had read the whole sorted input into memory. Functions whose frames
+  reach a fixed number of rows need only the rows around a range. So contexts now
+  take ranges of 32,768 rows of the sort's output, with references to the batches
+  that hold the rows before and after them. The results leave in order through the
+  list of the note above. One context works in the same way.
+
+  Median of three alternating processes in milliseconds, each the median of three
+  runs in a warm session. 15M orders on a 128-CPU Threadripper 5995WX host, `-O2`,
+  against `d8658e2b`, which is #457 on `de5af6dd`:
+
+  | Window ordered by key | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 100 PRECEDING` | 853 → 224 | 935 → 146 | 1,074 → 124 | 1,548 → 164 |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING` | 848 → 292 | 893 → 185 | 1,046 → 169 | 1,379 → 139 |
+  | `min`, three rows either side | 756 → 215 | 822 → 135 | 1,031 → 118 | 1,526 → 162 |
+  | `row_number` | 187 → 98 | 210 → 75 | 331 → 95 | 644 → 147 |
+  | `lag` | 344 → 139 | 376 → 93 | 478 → 88 | 822 → 149 |
+
+  Partitioned windows took as many user instructions as before on one thread,
+  within 0.1%, and equal or less time on 8 to 64.
+
+    - **Floating-point results keep their bits, for any number of threads.** The
+      sum of a frame depends on the order of its additions. `FoldWindow` folds a
+      frame from two sides of a split. With `ROWS` frames of a fixed length the
+      split moves on by one row more than that length. A range starts its folds at
+      the last such split before it and drops the rows that are not its own. 330
+      random cases on 1, 2, 4 and 16 threads had the same bits as `main` on one
+      thread, with `NaN`, infinities, signed zeros and numbers that nearly cancel.
+      Without the extra rows 16 of 20 cases differed.
+    - Those rows are evaluated twice. With frames of 20,000 rows a range has three
+      times as many rows, so that one thread executes 7% more instructions and not
+      14% more.
+    - **Memory:** with a spill directory a `sum` over 4.5M rows ran in 48 MiB,
+      where one thread needed 128 MiB before and 16 threads 192 MiB. While memory
+      is short only one range is open at a time. Without one, a limit of 256 MiB
+      was enough on one thread, where 384 MiB were needed.
+    - **These stay on one thread, with all rows in memory:** running totals and
+      other frames with an open end, which includes the default frame. `RANGE` and
+      `GROUPS` frames, and `EXCLUDE`. `rank`, `dense_rank`, `DISTINCT` aggregates
+      and `IGNORE NULLS`. Frames, `lag` and `lead` that reach more than 32,768 rows.
+      Text and nested columns. One such function keeps the whole window there.
+    - A running total of an exact type could add up the totals of the ranges before
+      it. A floating-point one would change its last bits.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
