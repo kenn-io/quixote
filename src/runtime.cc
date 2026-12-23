@@ -112,8 +112,15 @@ struct RuntimeState : MemoryObserver {
   // Whether the destructor of a stream, session or runtime may wait for its queries. In a frame, or on a
   // worker, they can wait for this very thread.
   bool MayWait() const noexcept { return IsForkedChild() || (!OnWorker() && !Frame::Active(*this)); }
-  // After such a destructor has marked its queries. The end of a frame calls their cancel hooks. A hook in
-  // here could need a lock that the host holds around the destructor.
+  // Such a destructor marks its queries. Their cancel hooks could need a lock that the host holds around the
+  // destructor, so this thread leaves them alone until it has left its frames. Then the runtime pumps.
+  void DropLocked(QueryState& query) noexcept {
+    CancelLocked(query);
+    query.dropped_by_ = std::this_thread::get_id();
+  }
+  bool DroppedHere(const QueryState& query) const noexcept {
+    return query.dropped_by_ == std::this_thread::get_id() && Frame::Active(*this);
+  }
   void PumpAfterDrop() noexcept { if (!Frame::Active(*this)) Pump(); }
 
   void CheckExternal() const {
@@ -580,7 +587,7 @@ struct RuntimeState : MemoryObserver {
   std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
     if (!stopping_queries) return {};
     for (const auto& query : queries) {
-      if (query->phase_ != QueryState::Phase::Stopping) continue;
+      if (query->phase_ != QueryState::Phase::Stopping || DroppedHere(*query)) continue;
       if (query->hook_needed_ && !query->hook_called_) {
         query->hook_called_ = true;
         query->hook_running_ = true;
@@ -701,17 +708,23 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  void MarkSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
-    std::lock_guard lock(mutex);
-    if (close) session->closed = true;
-    for (const auto& query : queries) {
-      if (query->session_id_ == session->id) CancelLocked(*query);
+  void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
+    {
+      std::lock_guard lock(mutex);
+      if (close) session->closed = true;
+      for (const auto& query : queries) {
+        if (query->session_id_ == session->id) CancelLocked(*query);
+      }
     }
+    Pump();
   }
 
-  void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
-    MarkSession(session, close);
-    Pump();
+  void DropSession(const std::shared_ptr<SessionState>& session) noexcept {
+    std::lock_guard lock(mutex);
+    session->closed = true;
+    for (const auto& query : queries) {
+      if (query->session_id_ == session->id) DropLocked(*query);
+    }
   }
 
   void CloseSession(const std::shared_ptr<SessionState>& session) {
@@ -743,15 +756,13 @@ struct RuntimeState : MemoryObserver {
     return tasks;
   }
 
-  void MarkClosed() noexcept {
-    std::lock_guard lock(mutex);
-    closed = true;
-    for (const auto& query : queries) CancelLocked(*query);
-  }
-
   // For the last owner in a thread that must not wait. A worker cannot wait for its own end.
   static void CloseElsewhere(std::shared_ptr<RuntimeState> state) noexcept {
-    state->MarkClosed();
+    {
+      std::lock_guard lock(state->mutex);
+      state->closed = true;
+      for (const auto& query : state->queries) state->DropLocked(*query);
+    }
     state->PumpAfterDrop();
     try {
       std::thread([state] { state->Close(); }).detach();
@@ -772,7 +783,11 @@ struct RuntimeState : MemoryObserver {
       return;
     }
     CheckExternal();
-    MarkClosed();
+    {
+      std::lock_guard lock(mutex);
+      closed = true;
+      for (const auto& query : queries) CancelLocked(*query);
+    }
     Pump();
     {
       std::unique_lock lock(mutex);
@@ -923,7 +938,7 @@ bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }
 void QueryState::Drop() noexcept {
   {
     std::lock_guard lock(runtime_->mutex);
-    runtime_->CancelLocked(*this);
+    runtime_->DropLocked(*this);
   }
   runtime_->PumpAfterDrop();
 }
@@ -1139,7 +1154,7 @@ Session::~Session() {
     return;
   }
   // The last owner was a source or a function of the host.
-  runtime.MarkSession(state_, true);
+  runtime.DropSession(state_);
   state_->catalog->Close();
   runtime.PumpAfterDrop();
 }

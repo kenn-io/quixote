@@ -204,6 +204,36 @@ void WorkerDestroysTheRuntime() {
   while (!ledger.expired()) std::this_thread::yield();
 }
 
+// The session has the result of a query, and frees it. That wakes the runtime while the host still
+// holds a lock around the destructor, which it also takes when it hears of the cancel.
+void DroppedSessionFreesItsTablesUnderALock() {
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::mutex mutex;
+  auto dropped = std::make_shared<Session>(runtime, 1 << 20);
+  dropped->RegisterTable("result", dropped->FromSource(OneRow()).Sort({{"x"}}).Collect());
+  CHECK(runtime->stats().held_bytes > 0);
+  ControlledCall call;
+  auto stream = dropped->FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { call(); return {}; },
+      [&] {
+        std::lock_guard lock(mutex);
+        call.release.count_down();
+      })).Stream();
+  call.entered.wait();
+  const auto host = std::make_shared<Scripted>([&, read = false]() mutable -> std::optional<Batch> {
+    if (std::exchange(read, true)) return {};
+    std::lock_guard lock(mutex);
+    dropped.reset();
+    return FixtureBatch(kX, {{7}});
+  });
+  CHECK(Values(session.FromSource(host).Collect()) == std::vector<Cell>{7});
+  std::optional<ErrorCode> code;
+  try { (void)stream.Next(); }
+  catch (const EngineError& error) { code = error.code(); }
+  CHECK(code == ErrorCode::Cancelled);
+}
+
 // A query that waits for memory has no worker. The thread that closes its stream cleans it up.
 void CallerDestroysTheSessionOfAQuery() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
@@ -354,6 +384,7 @@ int main() {
     WorkerDropsAStreamItStarted();
     WorkerDestroysTheSessionOfItsSource();
     WorkerDestroysTheRuntime();
+    DroppedSessionFreesItsTablesUnderALock();
     CallerDestroysTheSessionOfAQuery();
     RequestCancelDropsItsOwnStream();
     CancellationReadinessWaitsForSettlement(false);

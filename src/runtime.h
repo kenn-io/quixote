@@ -6,6 +6,7 @@
 #include <functional>
 #include <list>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "memory.h"
@@ -104,6 +105,7 @@ class QueryState {
   std::atomic<bool> terminal_{false};
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
+  std::thread::id dropped_by_;  // the thread of the last destructor that cancelled this query without waiting
   bool serial_start_;
 };
 
