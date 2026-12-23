@@ -16,4 +16,9 @@ std::optional<std::string> TryNormalizeIntervalUnit(std::string_view raw);
 // to add in turn: months, then days, then time, as DuckDB and PostgreSQL do.
 std::vector<ExprAst> ParseIntervalText(std::string_view text, Position pos);
 
+// The value of INTERVAL ..., -INTERVAL ... or a string with the text of one. Fails for any
+// other expression; `what` names the function in the error.
+struct IntervalValue { __int128 months = 0, days = 0, micros = 0; };
+IntervalValue ReadInterval(const ExprAst& ast, const std::string& what);
+
 }  // namespace quixote::sql
