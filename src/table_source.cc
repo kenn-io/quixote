@@ -2,6 +2,8 @@
 #include "table_source.h"
 #include "pipeline.h"
 #include "scan_predicate.h"
+#include "stack_guard.h"
+#include "value.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <map>
@@ -106,7 +108,8 @@ class OpenedSource final : public BatchSource {
 };
 }  // namespace
 
-std::vector<ScanRequest::Range> FilterHints(const Schema& schema, const BoundPlan& plan) {
+std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPlan& plan) {
+  using Nulls = ScanRequest::Filter::Nulls;
   struct Limits { int64_t low, high; };
   const auto limits_of = [](Type type) {
     const auto bits = type.is_date() ? ValueBitWidth(type) : type.integer_bits();
@@ -114,16 +117,45 @@ std::vector<ScanRequest::Range> FilterHints(const Schema& schema, const BoundPla
     const int64_t high = INT64_MAX >> (64 - bits);
     return Limits{-high - 1, high};
   };
-  std::map<std::size_t, Limits> limits;
+  struct Conditions {
+    std::optional<Limits> limits;
+    bool null = false, not_null = false;
+    std::vector<Value> one_of, none_of;
+  };
+  std::map<std::size_t, Conditions> columns;
   // BindIntegerRange takes the width from the type of an integer or date column
   // and only computes an address in its data, so columns without data will do.
   const std::vector<Column> no_data(schema.fields.size());
+  const auto add_text = [&](const BoundExpr& expr) {
+    const auto text = StringPredicate::Bind(expr);
+    if (!text || (text->expr->op != Op::Equal && text->expr->op != Op::NotEqual)) return;
+    auto& conditions = columns[text->column];
+    const auto& literal = text->expr->left->op == Op::Literal ? *text->expr->left : *text->expr->right;
+    const auto value = ValueAccess::Make(schema.fields[text->column].type, 0, literal.text);
+    if ((text->expr->op == Op::Equal) != text->negate) {
+      // Two different values contradict each other. Either alone is still true of every row that passes.
+      if (conditions.one_of.empty()) conditions.one_of.push_back(value);
+    } else if (std::ranges::find(conditions.none_of, value) == conditions.none_of.end()) {
+      conditions.none_of.push_back(value);
+    }
+  };
+  const auto add_null = [&](const BoundExpr& expr) {
+    const auto* test = &expr;
+    bool negate = false;
+    for (; test->op == Op::Not; test = test->left.get()) negate = !negate;
+    if ((test->op != Op::IsNull && test->op != Op::IsNotNull) || test->left->op != Op::Column) return;
+    auto& conditions = columns[test->left->column];
+    ((test->op == Op::IsNull) != negate ? conditions.null : conditions.not_null) = true;
+  };
   auto add = [&](auto&& self, const BoundExpr& expr) -> void {
+    CheckStack();
     if (expr.op == Op::And) {
       self(self, *expr.left);
       self(self, *expr.right);
       return;
     }
+    add_text(expr);
+    add_null(expr);
     if (expr.op == Op::NotEqual) return;  // Two ranges.
     // A zero width says that no value of the type passes. Any range holds then.
     const auto bound = BindIntegerRange(expr, no_data, 0);
@@ -133,32 +165,52 @@ std::vector<ScanRequest::Range> FilterHints(const Schema& schema, const BoundPla
     const auto& type = schema.fields[column].type;
     // Values of UInt64 need not fit the ends of a range.
     if ((!type.integer_bits() && !type.is_date()) || type == Type::UInt64) return;
-    auto& limit = limits.try_emplace(column, limits_of(type)).first->second;
-    limit.low = std::max(limit.low, static_cast<int64_t>(bound->lower));
-    limit.high = std::min(limit.high, static_cast<int64_t>(bound->lower + bound->extent));
+    auto& limits = columns[column].limits;
+    if (!limits) limits = limits_of(type);
+    limits->low = std::max(limits->low, static_cast<int64_t>(bound->lower));
+    limits->high = std::min(limits->high, static_cast<int64_t>(bound->lower + bound->extent));
   };
   // A row reaches a filter once it has passed those before it.
   for (const auto& predicate : plan.predicates) {
     if (!IsNonThrowingScanExpr(*predicate)) break;
     add(add, *predicate);
   }
-  std::vector<ScanRequest::Range> ranges;
-  for (const auto& [column, limit] : limits) {
-    if (limit.low > limit.high) continue;
-    const auto type = limits_of(schema.fields[column].type);
-    ScanRequest::Range range{column, {}, {}};
-    if (limit.low > type.low) range.min = limit.low;
-    if (limit.high < type.high) range.max = limit.high;
-    if (range.min || range.max) ranges.push_back(range);
+  std::vector<ScanRequest::Filter> filters;
+  for (auto& [column, conditions] : columns) {
+    // One value that a text must have says more than those it must not, and cannot contradict them then.
+    if (!conditions.one_of.empty()) conditions.none_of.clear();
+    ScanRequest::Filter filter{column, Nulls::Any, {}, {}, std::move(conditions.one_of), std::move(conditions.none_of)};
+    const auto& type = schema.fields[column].type;
+    if (const auto& limits = conditions.limits; limits && limits->low <= limits->high) {
+      const auto all = limits_of(type);
+      if (limits->low > all.low) filter.min = {ValueAccess::Make(type, limits->low)};
+      if (limits->high < all.high) filter.max = {ValueAccess::Make(type, limits->high)};
+    }
+    if (conditions.not_null || filter.min || filter.max || !filter.one_of.empty() || !filter.none_of.empty())
+      filter.nulls = Nulls::None;
+    else if (conditions.null)
+      filter.nulls = Nulls::Only;
+    if (filter.nulls != Nulls::Any) filters.push_back(std::move(filter));
   }
-  return ranges;
+  return filters;
 }
 
 std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
                                              std::shared_ptr<const OpenSource> open) {
-  Schema narrowed{{}, schema.metadata};
-  narrowed.fields.reserve(request.columns.size());
-  for (const auto column : request.columns) narrowed.fields.push_back(schema.fields[column]);
+  auto narrowed = request.Project(schema);
   return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open));
 }
 }  // namespace quixote::detail
+
+namespace quixote {
+Schema ScanRequest::Project(const Schema& registered) const {
+  Schema out{{}, registered.metadata};
+  out.fields.reserve(columns.size());
+  for (const auto column : columns) {
+    if (column >= registered.fields.size())
+      throw EngineError(ErrorCode::Invalid, "the schema has no column at position " + std::to_string(column));
+    out.fields.push_back(registered.fields[column]);
+  }
+  return out;
+}
+}  // namespace quixote

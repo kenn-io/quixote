@@ -88,11 +88,13 @@ in batches. Register the query under a name to use it in SQL as often as you lik
 --8<-- "examples/cpp/table_source.cc"
 ```
 
-The program prints `events=5` and `largest=990`. The first query asks for column
-`id` from 95 on, so the source starts there. The second asks for column `n` of
-every row. A query that just counts rows asks for no columns: return batches with
-the right number of rows and no columns. If you already have an Arrow C Stream of
-the requested columns, return `ImportStream(&stream)` instead of writing a class.
+The program prints `events=5, sent 5` and `latest=98, sent 33`. The first query asks for
+column `id` from 95 on, so the source sends five rows of its hundred. The second asks
+for the events of one site. A query that just counts rows asks for no columns: return
+`Batch::WithoutColumns(request.Project(schema), rows)`. In every case,
+`request.Project(schema)` is the schema that your source and its batches must have. If
+you already have an Arrow C Stream of the requested columns, return
+`ImportStream(&stream)` instead of writing a class.
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so
@@ -101,15 +103,34 @@ the requested columns, return `ImportStream(&stream)` instead of writing a class
   both opens both. Two queries that run together each call `open`, possibly at the
   same time.
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
-  send less, use `request.ranges`. Each entry has a `column`, which is a position in
-  the registered schema, and a `min`, a `max` or both. Values equal to `min` or
-  `max` are inside the range. You may leave out rows that are outside a range or
-  have a null in that column, but no others. Ranges come from comparisons of an
-  integer or date column with constants, such as `id >= 95` or `BETWEEN`. Dates are
-  numbers here: days since 1970 for Date32 and milliseconds for Date64. Many
-  filters give no range. Examples are a filter with `OR`, a filter on a UInt64
-  column, a filter that follows one that can fail, and different filters in a query
-  that reads the table twice.
+  send less, use `request.filters`. Each entry has a `column`, which is a position in
+  the registered schema, and says what a row needs there to pass:
+    - `min` and `max`: the smallest and largest value of an integer or date column,
+      from filters such as `id >= 95` or `BETWEEN`. Each has a `value`. If `inclusive` is
+      false, that value itself does not pass. For now it is always true.
+    - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
+    - `none_of`: it must have none of these, from `site <> 'oslo'`. Never beside `one_of`.
+    - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
+      and whenever one of the others is set.
+
+    Each of them stands for itself. Use the ones you like, leave out the rows that
+    break them, and no others. A later release can fill them for more types, so skip an
+    entry if you do not handle the type of its column. `as_int64()` reads a date as
+    days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
+    not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
+    millisecond of the day before. Text is compared byte by byte, zeros included.
+- **What leaves the machine.** A hint contains values from the query: its literals and the
+  values of its parameters. If you send hints to a server, it sees them.
+- **When there is no hint.** A filter can always come without one. That is so for
+  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
+  can fail. If a query reads the table twice, the source is opened once for both, and
+  usually gets no hints, even if both parts have the same `WHERE`.
+- **Size.** If you know about how many rows the table has, say so with
+  `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
+  side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
+  table, not what a filter leaves. A wrong number never makes a result wrong, although a
+  `LIMIT` without an order can pick other rows. But if a large table claims to be small, a
+  join keeps it in memory. The query is then slower, or fails at its memory limit.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

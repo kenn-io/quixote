@@ -4,6 +4,7 @@
 // pin 9b34c4a6a8856212b885f6a1e934795af04f3192. See docs/provenance.md.
 #include "column.h"
 #include "nested_reader.h"
+#include "split_streams.h"
 #include "kernels.h"
 #include "utf8.h"
 #include "utf8_check.h"
@@ -591,14 +592,7 @@ void ColumnReader::FinishPage(Page page) {
       if (levels_bytes) std::memcpy(dest, data, levels_bytes);
       const auto* split = plain_;
       dest += levels_bytes;
-      auto transpose = [&](auto width) {
-        for (size_t i = 0; i < present; ++i)
-          for (size_t lane = 0; lane < width; ++lane)
-            dest[i * width + lane] = std::byte(split[lane * present + i]);
-      };
-      if (encoding_.bytes == 4) transpose(std::integral_constant<size_t, 4>{});
-      else if (encoding_.bytes == 8) transpose(std::integral_constant<size_t, 8>{});
-      else transpose(encoding_.bytes);
+      JoinStreams(split, present, encoding_.bytes, dest);
       page_ = std::move(words).Freeze();
       data = reinterpret_cast<const uint8_t*>(page_.data());
       plain_ = data + levels_bytes;
