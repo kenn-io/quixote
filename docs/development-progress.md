@@ -3887,25 +3887,26 @@ Silicon.
   not on the number of runs. A shorter run belongs to the slice it begins in.
 
   Best of two runs in milliseconds, two alternating blocks for each build, on one
-  socket of a quiet dual 64-core EPYC 7763 host against the build of the next
-  entry (`-O2`, SF 10 Parquet, SQL collection):
+  socket of a quiet dual 64-core EPYC 7763 host against `de5af6dd` (`-O2`, SF 10
+  Parquet, SQL collection):
 
   | Orders by | Threads | Before | After |
   | --- | ---: | ---: | ---: |
-  | Clerk, order key | 16 | 4,398, 4,507 | 465, 467 |
-  | | 64 | 4,655, 4,825 | 321, 322 |
-  | Comment | 16 | 5,486, 5,583 | 693, 698 |
-  | | 64 | 5,634, 5,765 | 387, 393 |
-  | Priority, customer, order key | 16 | 1,132, 1,133 | 320, 324 |
-  | | 64 | 1,200, 1,270 | 338, 340 |
-  | `row_number()` by clerk | 16 | 4,733, 4,829 | 747, 798 |
-  | | 64 | 5,239, 5,273 | 954, 989 |
+  | Clerk, order key | 16 | 4,553, 4,660 | 435, 438 |
+  | | 64 | 5,154, 5,384 | 298, 312 |
+  | Comment | 16 | 5,376, 5,454 | 660, 661 |
+  | | 64 | 5,657, 5,669 | 355, 356 |
+  | Priority, customer, order key | 16 | 1,113, 1,119 | 301, 301 |
+  | | 64 | 1,169, 1,169 | 305, 305 |
+  | `row_number()` by clerk | 16 | 4,998, 5,115 | 793, 851 |
+  | | 64 | 5,897, 6,355 | 1,268, 1,271 |
 
-  These sorts take 7–14% more CPU time on 16 threads and 10–24% more on 64. Number
-  keys that fit in one word take the same time as before: 0 to −4% in eight
-  alternating blocks on 16 and on 64 threads.
+  These sorts take 0–8% more CPU time on 16 threads and 5–19% more on 64. Number
+  keys that fit in one word take the same time as before: −2 to +2% in four
+  alternating blocks for each build, on 16 and on 64 threads.
 
-  All 65 ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  The rest was measured with the same change on the build of the next entry. All 65
+  ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
   ClickBench took 10.41–11.25 s before and 10.25–10.71 s after, TPC-H 1.75–1.82 s
   and 1.76–1.87 s.
 
