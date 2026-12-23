@@ -3381,6 +3381,28 @@ Silicon.
   stop inlining `AccumulateFrame`, which runs for every peer group, so that
   function is now always inline.
 
+  `COUNT`, `SUM` and `AVG` of `DISTINCT` values sort the values of each
+  partition. Each partition used to reserve a buffer for that and free it.
+  Reserving memory writes to counters that all threads of a query share, so with
+  many small partitions the threads mostly waited for those counters. The buffer
+  now stays with the function, up to 4,096 rows. A larger one is still freed
+  before the values are counted. `count(DISTINCT o_custkey)` by `o_orderkey` over
+  15M rows in 1.5M partitions, on a 128-CPU Threadripper 5995WX host, `-O2`,
+  median of three alternating processes against `8d82b4bf`:
+
+  | Threads | Elapsed | CPU time of the window |
+  | ---: | ---: | ---: |
+  | 8 | 548 → 223 ms | 2,770 → 474 ms |
+  | 16 | 455 → 186 ms | 5,186 → 541 ms |
+  | 32 | 404 → 228 ms | 8,919 → 605 ms |
+  | 64 | 446 → 426 ms | 13,910 → 628 ms |
+
+  Four distinct counts in one window over 1.5M rows with a partition each went
+  from 1,055–1,193 to 36–37 ms at 16 threads. Partitions of 4,000 rows and more
+  took the same time. Peak memory did not change by more than 3 MiB, and the same
+  limits between 64 MiB and 2 GiB were enough. Above 16 threads the elapsed time
+  is not spent in the window function.
+
   New forms took this long on a quiet dual 64-core EPYC 7763 host (SF 10 orders,
   16 threads, best of three, one run before the review fixes):
 
