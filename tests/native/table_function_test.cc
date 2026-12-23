@@ -573,10 +573,29 @@ void CancelReachesACall() {
   FAILS_WITH("unknown table or view: never", f.session.Sql("SELECT * FROM never"));
 }
 
+// Shows how much stack is left when a nested call begins and when an error leaves it.
+struct Trace {
+  Trace(const char* name, int64_t level) : name(name), level(level) {
+    deepest = level;
+    if (level % 50 == 0) Show("in");
+  }
+  ~Trace() {
+    if (level > deepest - 40 || level % 50 == 0) Show("out");
+  }
+  void Show(const char* way) const {
+    std::cerr << name << ' ' << way << ' ' << level << ": " << quixote::detail::StackLeft() / 1024 << " KB left" << std::endl;
+  }
+  const char* name;
+  int64_t level;
+  static inline int64_t deepest = 0;
+};
+
 void CyclesAreReported() {
   Fixture f;
   const auto calls = [&](const std::string& name, std::function<std::string(int64_t)> sql) {
-    f.session.RegisterTableFunction(name, {{{"n", Type::Int64}}, [&f, sql = std::move(sql)](const BindContext&, const Call& call) {
+    f.session.RegisterTableFunction(name, {{{"n", Type::Int64}}, [&f, sql = std::move(sql), up = name == "acme_up"](const BindContext&, const Call& call) {
+      std::optional<Trace> trace;
+      if (up) trace.emplace("up", call["n"].as_int64());
       return f.session.Sql(sql(call["n"].as_int64()));
     }});
   };
@@ -591,8 +610,10 @@ void CyclesAreReported() {
     return context.session().Sql("SELECT n + 1 AS n FROM acme_first()");
   }});
   CHECK(f.Run("SELECT n FROM acme_first()") == Cells{8} && f.Run("SELECT n FROM acme_first()") == Cells{7});
+  int64_t level = 0;
   std::function<TableFunction()> renewed = [&] {
     return TableFunction{{}, [&](const BindContext& context, const Call&) {
+      const Trace trace("renewed", level++);
       f.session.RegisterTableFunction("acme_renewed", renewed());
       return context.session().Sql("SELECT * FROM acme_renewed()");
     }};
@@ -715,6 +736,7 @@ int main() {
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {
+    std::cerr << name << std::endl;  // A crash says no more than this.
     try { test(); }
     catch (const std::exception& error) {
       std::cerr << name << ": " << error.what() << '\n';
