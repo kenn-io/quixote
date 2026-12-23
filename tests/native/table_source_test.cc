@@ -1138,18 +1138,13 @@ void AChainOfJoinsThatEndsEarlyOpensNothing() {
       RangeTable events;
       auto log = std::make_shared<Log>();
       session.RegisterQuery("events", events.In(session, true));
-      std::latch others{2};
       for (int i = 0; i < 3; ++i) {
         session.RegisterQuery("k" + std::to_string(i), session.FromSource(key, [&, i](const ScanRequest&) {
           return std::make_shared<EventSource>(log, key, [&, i](int call) -> std::optional<Batch> {
-            if (i == broken) {
-              others.wait();
-              if (!cancel) throw std::runtime_error("no keys");
-              session.Cancel();
-              return {};
-            }
             if (!call) return FixtureBatch(key, {{2, 8}});
-            others.count_down();
+            if (i != broken) return {};
+            if (!cancel) throw std::runtime_error("no keys");
+            session.Cancel();
             return {};
           });
         }, {.estimated_rows = 2}));
