@@ -21,12 +21,13 @@ class CallStep {
 
   InvokeResult Invoke(QueryState& query, size_t index, const std::shared_ptr<CallStep>& self) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    // No lock of this step may be held in a wake, nor when a batch is freed, which can wake the
+    // runtime too. Either can run the cancel hook of a query in this thread, and that can be
+    // RequestCancel() of this step.
     bool wake = false;
-    std::shared_ptr<FunctionEvaluator> done;
-    const auto result = Prepare(wake, done);
-    done.reset();
-    // No lock may be held here. A wake can run the cancel hook of a query in this thread, and
-    // that can be RequestCancel() of this step.
+    Dropped dropped;
+    const auto result = Prepare(wake, dropped);
+    dropped = {};
     if (wake) query.Wake();
     if (result) return *result;
     // Nobody else touches rows_ and position_ while calling_ is set.
@@ -40,13 +41,15 @@ class CallStep {
       std::optional<Batch> ready;
       if (result) ready = self->Extend(query, *result, position, count);
       result.reset();
+      std::optional<Batch> used;
       {
         std::lock_guard lock(self->mutex_);
         self->ready_ = std::move(ready);
         self->position_ += count;
-        if (self->position_ == self->rows_->num_rows()) self->rows_.reset();
+        if (self->position_ == self->rows_->num_rows()) used.swap(self->rows_);
         self->calling_ = false;
       }
+      used.reset();
       self->DropIfStopped();
       query.Wake();
     });
@@ -66,10 +69,16 @@ class CallStep {
   }
 
  private:
+  // What a context takes out of the step, to be destroyed without its locks.
+  struct Dropped {
+    std::optional<Batch> rows;
+    std::shared_ptr<FunctionEvaluator> evaluator;
+  };
+
   // Everything before a call. Returns nothing when this context is to make one: it has rows
   // then, and calling_ keeps the others away. Otherwise returns what the context does next.
-  // `wake` says whether others can go on, and `done` is the evaluator at the end of the input.
-  std::optional<InvokeResult> Prepare(bool& wake, std::shared_ptr<FunctionEvaluator>& done) {
+  // `wake` says whether others can go on.
+  std::optional<InvokeResult> Prepare(bool& wake, Dropped& dropped) {
     std::lock_guard lock(mutex_);
     if (calling_) return InvokeResult::Waiting;
     {
@@ -87,13 +96,14 @@ class CallStep {
         return InvokeResult::Ready;
       }
     }
-    if (rows_ || TakeRows(wake)) {
+    if (rows_ || TakeRows(wake, dropped.rows)) {
       calling_ = true;
       return {};
     }
+    if (dropped.rows) return InvokeResult::Ready;
     if (!ended_) return InvokeResult::Waiting;
     const std::scoped_lock both(cancel_mutex_, output_->mutex);
-    done = std::move(evaluator_);
+    dropped.evaluator = std::move(evaluator_);
     output_->finished = true;
     output_->Notify();
     wake = true;
@@ -103,24 +113,26 @@ class CallStep {
   // A step whose rows nobody needs is not run again, but its query can go on for long. The host
   // gets its evaluator back when the last call is over.
   void DropIfStopped() noexcept {
-    std::optional<Batch> rows, ready;  // Destroyed without the locks, as is the evaluator.
-    std::shared_ptr<FunctionEvaluator> evaluator;
+    Dropped dropped;
+    std::optional<Batch> ready;
     const std::scoped_lock lock(mutex_, cancel_mutex_);
     if (calling_ || !output_->stopped) return;
-    rows.swap(rows_);
+    dropped.rows.swap(rows_);
     ready.swap(ready_);
-    evaluator.swap(evaluator_);
+    dropped.evaluator.swap(evaluator_);
   }
 
-  // With mutex_ held. Returns whether there are rows now; sets ended_ if none will come.
-  bool TakeRows(bool& wake) {
+  // With mutex_ held. Returns whether there are rows now. If not, `empty` can be a batch without
+  // any, and ended_ says that no more will come.
+  bool TakeRows(bool& wake, std::optional<Batch>& empty) {
     auto& source = *input_->channel;
     std::optional<Batch> batch;
-    do {
+    {
       std::lock_guard lock(source.mutex);
       batch = source.TakeBatch(&wake);
       ended_ = !batch && source.finished;
-    } while (batch && !batch->num_rows());
+    }
+    if (batch && !batch->num_rows()) empty.swap(batch);
     if (!batch) return false;
     if (output_->op) output_->op->Input(batch->num_rows());
     rows_ = std::move(batch);

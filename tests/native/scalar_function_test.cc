@@ -13,10 +13,13 @@
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "array_fixture.h"
@@ -457,38 +460,83 @@ void ACancelDuringOpenPreventsTheCall() {
   CHECK(code == ErrorCode::Cancelled && calls == 0);
 }
 
+// A cancel hook that the next thread to wake the runtime runs, whatever that thread is doing:
+// another thread cancels two queries, and the hook of the first one keeps it busy.
+class HookInLine {
+ public:
+  HookInLine(const std::shared_ptr<Runtime>& runtime, std::function<void()> hook)
+      : session_(runtime, 8 << 20), hook_(std::move(hook)) {
+    queries_.push_back(Start([this] { busy_.count_down(); release_.wait(); }));
+    queries_.push_back(Start([this] {
+      hook_();
+      thread_ = std::this_thread::get_id();
+      ran_.count_down();
+    }));
+  }
+  void Cancel() {
+    canceller_ = std::thread([this] { session_.Cancel(); });
+    busy_.wait();
+  }
+  // The thread that ran the hook.
+  std::thread::id Finish() {
+    ran_.wait();
+    release_.count_down();
+    canceller_.join();
+    for (const auto& query : queries_) CHECK(Result(*query) == ErrorCode::Cancelled);
+    return thread_;
+  }
+  static std::optional<ErrorCode> Result(detail::QueryState& query) {
+    try { query.Wait(); }
+    catch (const EngineError& error) { return error.code(); }
+    return {};
+  }
+
+ private:
+  std::shared_ptr<detail::QueryState> Start(std::function<void()> hook) {
+    return detail::RuntimeAccess::Start(session_, [](detail::QueryState&, std::size_t) {
+      return detail::InvokeResult::Waiting;
+    }, {}, std::move(hook));
+  }
+
+  Session session_;
+  std::function<void()> hook_;
+  std::latch busy_{1}, ran_{1}, release_{1};
+  std::thread::id thread_;
+  std::thread canceller_;
+  std::vector<std::shared_ptr<detail::QueryState>> queries_;
+};
+
+const Schema kStepInput{{{"x", Type::Int64, true, {}}}, {}};
+// A step of its own, with a channel in front of it.
+struct LoneStep {
+  explicit LoneStep(std::function<Batch(const Batch&)> evaluate) {
+    channel->internal_sink = output->internal_sink = true;
+    const auto function = std::make_shared<const detail::HostFunction>(detail::HostFunction{
+        "acme_same", {Type::Int64}, Type::Int64,
+        [evaluate = std::move(evaluate)] { return std::make_shared<Scripted>(evaluate); }});
+    const auto bound = detail::BindCall(detail::BindInput(kStepInput), function, {Col("x")}, "y");
+    step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 8 << 20);
+  }
+  std::shared_ptr<detail::OutputState> channel = std::make_shared<detail::OutputState>(),
+                                       output = std::make_shared<detail::OutputState>();
+  detail::PreparedPipeline step;
+};
+
 void AStepWakesOthersWithoutItsLocks() {
   // A thread that wakes a query can have to run the cancel hook of any query that is ending, and
-  // the hook can lead to the step that wakes. This puts such a hook in line: another thread
-  // cancels two queries, and the hook of the first one keeps it busy.
+  // the hook can lead to the step that wakes.
   for (const bool ended : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
-    Session session(runtime, 8 << 20), cancelled(runtime, 8 << 20);
-    const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
-    const auto function = std::make_shared<const detail::HostFunction>(detail::HostFunction{
-        "acme_same", {Type::Int64}, Type::Int64, [] {
-          return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
-        }});
+    Session session(runtime, 8 << 20);
     // A step whose input has a batch and a producer that waits for room, or has come to its end.
-    auto channel = std::make_shared<detail::OutputState>(), output = std::make_shared<detail::OutputState>();
-    channel->internal_sink = output->internal_sink = true;
-    if (ended) channel->finished = true;
-    else channel->PushBatch(FixtureBatch(schema, {{1}}));
-    channel->producer_blocked = !ended;
-    const auto bound = detail::BindCall(detail::BindInput(schema), function, {Col("x")}, "y");
-    const auto step = detail::MakeCallPipeline(std::make_shared<detail::Input>(schema, channel), bound.upstream, output, 8 << 20);
+    LoneStep lone([](const Batch& arguments) { return arguments; });
+    if (ended) lone.channel->finished = true;
+    else lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
+    lone.channel->producer_blocked = !ended;
+    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
 
-    const auto idle = [](detail::QueryState&, std::size_t) { return detail::InvokeResult::Waiting; };
-    std::latch busy{1}, release{1}, parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
-    std::thread::id hooked, stepped;
-    auto first = detail::RuntimeAccess::Start(cancelled, idle, {}, [&] {
-      busy.count_down();
-      release.wait();
-    });
-    auto second = detail::RuntimeAccess::Start(cancelled, idle, {}, [&] {
-      hooked = std::this_thread::get_id();
-      step.cancel_sources();
-    });
+    std::latch parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
+    std::thread::id stepped;
     std::atomic<bool> done{false};
     auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
       if (context) {
@@ -500,7 +548,7 @@ void AStepWakesOthersWithoutItsLocks() {
       go.wait();
       stepped = std::this_thread::get_id();
       done = true;
-      return step.invoke(state, context);  // Hangs if it wakes with a lock that the hook needs.
+      return lone.step.invoke(state, context);  // The hook hangs if this wakes with a lock it needs.
     }, {}, {}, 2);
     parked.wait();
     // Takes the other worker. Then the context above is parked, and nobody else can meet the hook.
@@ -511,23 +559,62 @@ void AStepWakesOthersWithoutItsLocks() {
     });
     stepping.wait();
     occupied.wait();
-    std::thread canceller([&] { cancelled.Cancel(); });
-    busy.wait();
+    hook.Cancel();
     go.count_down();
-    const auto result = [](detail::QueryState& state) -> std::optional<ErrorCode> {
-      try { state.Wait(); }
-      catch (const EngineError& error) { return error.code(); }
-      return {};
-    };
-    const auto stepped_result = result(*query);
-    release.count_down();
+    const auto hooked = hook.Finish();
     over.count_down();
-    canceller.join();
-    CHECK(!result(*other));
-    CHECK(result(*first) == ErrorCode::Cancelled && result(*second) == ErrorCode::Cancelled);
-    CHECK(hooked == stepped && hooked != std::thread::id());
+    const auto result = HookInLine::Result(*query);
+    CHECK(!HookInLine::Result(*other));
+    CHECK(hooked == stepped);
     // The call itself is cancelled, if there was one to make.
-    CHECK(stepped_result == (ended ? std::nullopt : std::optional(ErrorCode::Cancelled)));
+    CHECK(result == (ended ? std::nullopt : std::optional(ErrorCode::Cancelled)));
+  }
+}
+
+void AStepFreesBatchesWithoutItsLocks() {
+  // Freeing memory that a query gave to its caller wakes the runtime too. A source can pass such
+  // batches on, here one with rows for a call or one without any.
+  for (const bool empty : {false, true}) {
+    auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+    Session session(runtime, 8 << 20);
+    const auto input = session.FromTable(Table::FromBatches(kStepInput, {FixtureBatch(kStepInput, {{1, 2}})}));
+    std::optional<Batch> given = session.Sql("SELECT x + 1 AS x FROM t", {{"t", input}}).Collect().batches().front();
+    std::latch ready{1}, go{1}, over{1};
+    std::counting_semaphore<2> occupied{0};
+    std::thread::id freed;
+    LoneStep lone([&](const Batch&) {
+      ready.count_down();
+      go.wait();
+      freed = std::this_thread::get_id();
+      return FixtureBatch(kStepInput, {{1, 2}});
+    });
+    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
+    bool done = false;
+    auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+      if (std::exchange(done, true)) return detail::InvokeResult::Finished;
+      lone.channel->PushBatch(empty ? detail::MakeBatch(state.budget(), kStepInput, 0, detail::Columns(*given)) : *given);
+      given.reset();
+      if (empty) {
+        ready.count_down();
+        go.wait();
+        freed = std::this_thread::get_id();
+      }
+      return lone.step.invoke(state, context);  // The hook hangs if this frees with a lock it needs.
+    });
+    ready.wait();
+    // Takes every worker that is not in the step. Then nobody else can meet the hook.
+    auto others = detail::RuntimeAccess::Start(session, [&](detail::QueryState&, std::size_t) {
+      occupied.release();
+      over.wait();
+      return detail::InvokeResult::Finished;
+    }, {}, {}, 2);
+    for (int i = empty ? 1 : 2; i-- > 0;) occupied.acquire();
+    hook.Cancel();
+    go.count_down();
+    const auto hooked = hook.Finish();
+    over.count_down();
+    CHECK(!HookInLine::Result(*query) && !HookInLine::Result(*others));
+    CHECK(hooked == freed);
   }
 }
 
@@ -868,6 +955,7 @@ int main() {
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
       {"wake", AStepWakesOthersWithoutItsLocks},
+      {"free", AStepFreesBatchesWithoutItsLocks},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},
 #endif
