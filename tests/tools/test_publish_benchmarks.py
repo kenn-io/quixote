@@ -440,18 +440,34 @@ def test_a_failure_with_limits_of_ours_says_nothing_about_quixote(data: Path):
         publish.collect(data)
 
 
+def read_from_disk(directory: Path, bytes_of) -> None:
+    """What every query of a first run read from the disk each time, by engine."""
+    for path in directory.glob("*first-run.json"):
+        report = json.loads(path.read_text())
+        for query in report["queries"]:
+            query["disk_read_bytes"] = [bytes_of(report["engine"])] * 3
+        path.write_text(json.dumps(report))
+        change(directory, lambda suite: next(r for r in suite["runs"] if r["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+
+
 def test_a_table_shows_what_was_read_from_the_disk(data: Path):
     for path in (data / "set").rglob("suite.json"):
-        read = int(path.parent.name[-1]) * (10 if path.parent.parent.name.endswith("-v2") else 1) * 10**9
-        change(path.parent, lambda suite: [run.update(disk_read_bytes=read if run["engine"] == "clickhouse-local" else 0) for run in suite["runs"]])
+        number = int(path.parent.name[-1])
+        change(path.parent, lambda suite: [run.update(disk_read_bytes=number * 10**9) for run in suite["runs"]])
+        # Twenty-two queries. The rest of what the suite counts is the script's, which brings files back into memory.
+        each = number * (10 if path.parent.parent.name.endswith("-v2") else 1) * 10**9 // 22
+        read_from_disk(path.parent, lambda engine: each if engine == "clickhouse-local" else 0)
     summary = publish.collect(data)
     table = publish.render(f"disk {FIRST} 64", summary)
-    assert "| Quixote SQL 0.5.1 | v1 | 4.89 s | 0 GB |" in table
+    assert "Read from the disk by all queries once" in table and "| Quixote SQL 0.5.1 | v1 | 4.89 s | 0 GB |" in table
     # It takes as long with both file sets, and reads more from one of them.
     assert "ClickHouse local" in publish.render(f"queries {FIRST} 64", summary).splitlines()[-1]
     assert re.findall(r"\| ClickHouse local 1.0 \| (v.) \| [\d.]+ s \| (\d+ GB) \|", table) == [("v1", "2 GB"), ("v2", "20 GB")]
+    # A warm session is one process for all queries, and the suite counts what that reads.
+    warm = publish.render(f"disk {WARM} 64", summary)
+    assert "Read from the disk in one round" in warm and "| ClickHouse local 1.0 | v1 | 2.67 s | 2 GB |" in warm
     # macOS does not say how much a program read.
-    change(round_of(data, FIRST_RUN), lambda suite: [run.update(disk_read_bytes=None) for run in suite["runs"]])
+    read_from_disk(round_of(data, FIRST_RUN), lambda engine: None)
     with pytest.raises(ValueError, match="nobody recorded what duckdb-metadata-cache read from the disk"):
         publish.render(f"disk {FIRST} 64", publish.collect(data))
 

@@ -158,6 +158,11 @@ def _pool(rounds: list[dict], disk: list[int | None]) -> dict:
             queries.setdefault(q["query"], []).extend(q["samples_ms"])
             registering.setdefault(q["query"], []).extend(q.get("register_ms") or [])
     medians = {q: round(median(samples), 3) for q, samples in sorted(queries.items())}
+    if any("disk_read_bytes" in q for r in rounds for q in r["queries"]):
+        # Before each first run, the script brings back into memory what earlier queries pushed out. The suite
+        # counts that too. So add up what the queries read themselves, in one pass over all of them.
+        disk = [sum(reads) if None not in reads else None
+                for r in rounds for reads in zip(*(q["disk_read_bytes"] for q in r["queries"]))]
     peaks = [q["peak_working_bytes"] for r in rounds for q in r["queries"] if q.get("peak_working_bytes")]
     return {"total_s": round(sum(medians.values()) / 1e3, 3), "rounds_s": [round(r["total_median_ms"] / 1e3, 3) for r in rounds],
             "queries_ms": medians,
@@ -423,7 +428,8 @@ class Pages:
 
     def disk(self, place: str, threads: str) -> str:
         """What each engine read from the disk, where the files and an engine's own memory do not fit side by side."""
-        lines = [*self._caption(place, ()), "| Engine | Files | Total | Read from the disk in one round |", "| --- | --- | ---: | ---: |"]
+        span = "by all queries once" if _parts(place)[2] == TITLES[FIRST_RUN] else "in one round"
+        lines = [*self._caption(place, ()), f"| Engine | Files | Total | Read from the disk {span} |", "| --- | --- | ---: | ---: |"]
         # Equal times do not mean equal reads.
         rows = self._rows(place, both=True)
         for engine, files, result in rows:
