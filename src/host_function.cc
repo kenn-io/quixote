@@ -19,7 +19,7 @@ class CallStep {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "a call step requires an upstream channel");
   }
 
-  InvokeResult Invoke(QueryState& query, size_t index, const std::shared_ptr<CallStep>& self) {
+  InvokeResult Invoke(QueryState& query, const std::shared_ptr<CallStep>& self) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     // No lock of this step may be held in a wake, nor when a batch is freed, which can wake the
     // runtime too. Either can run the cancel hook of a query in this thread, and that can be
@@ -36,8 +36,9 @@ class CallStep {
     BudgetResource resource(budget);
     KernelScratch scratch(&resource);
     auto arguments = Project(budget, &resource, scratch, plan_->call->arguments, Columns(*rows_), position, count, {});
-    query.StartIO(index, [self, &query, position, count, arguments = std::move(arguments)]() mutable {
-      auto result = self->Call(std::move(arguments), count);
+    // This context can hold finished rows of another stage. They must not wait for the host.
+    query.StartStreamRead([self, &query, position, count, arguments = std::move(arguments)]() mutable {
+      auto result = self->Call(query, std::move(arguments), count);
       std::optional<Batch> ready;
       if (result) ready = self->Extend(query, *result, position, count);
       result.reset();
@@ -53,7 +54,7 @@ class CallStep {
       self->DropIfStopped();
       query.Wake();
     });
-    return InvokeResult::Ready;  // The pending I/O parks this context.
+    return InvokeResult::Waiting;
   }
 
   void RequestCancel() noexcept {
@@ -166,9 +167,12 @@ class CallStep {
   }
 
   // Nothing when the query stopped needing rows meanwhile.
-  std::optional<Batch> Call(Batch arguments, uint64_t rows) {
+  std::optional<Batch> Call(const QueryState& query, Batch arguments, uint64_t rows) {
     try {
-      auto result = Open().Evaluate(arguments);
+      auto& evaluator = Open();
+      // A cancel marks the query before RequestCancel() comes here, which can be on a busy thread.
+      if (query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "host function call cancelled");
+      auto result = evaluator.Evaluate(arguments);
       if (output_->stopped) return {};
       const auto& fields = result.schema().fields;
       const auto& type = plan_->call->function->result;
@@ -217,9 +221,9 @@ PreparedPipeline MakeCallPipeline(std::shared_ptr<Input> input, std::shared_ptr<
                                   std::shared_ptr<OutputState> output, uint64_t limit) {
   auto* op = output->op;
   auto step = std::make_shared<CallStep>(std::move(input), std::move(plan), std::move(output));
-  return {[op, step](QueryState& query, size_t index) {
+  return {[op, step](QueryState& query, size_t) {
             ProfileScope scope(op);
-            return step->Invoke(query, index, step);
+            return step->Invoke(query, step);
           },
           limit, false, [step = std::weak_ptr(step)] {
             // A finished branch of a UNION ALL is gone already.

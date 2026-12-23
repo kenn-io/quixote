@@ -6,6 +6,7 @@
 // with either, and a refused one must be valid with abs(), or its error proves nothing.
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -542,25 +543,38 @@ void ACancelEndsTheCall() {
 }
 
 void ACancelDuringOpenPreventsTheCall() {
-  Fixture f;
-  std::latch opening{1}, release{1};
-  std::atomic<int> calls{0};
-  f.session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
-    opening.count_down();
-    release.wait();
-    return std::make_shared<Scripted>([&](const Batch& arguments) {
-      ++calls;
-      return arguments;
+  // The cancel marks all queries first and then tells them one by one. So the open can end between
+  // the two. Here another query keeps the thread that cancels busy until then.
+  for (const bool told_late : {false, true}) {
+    Fixture f;
+    std::latch opening{1}, release{1}, telling{1}, ended{1};
+    std::atomic<int> calls{0};
+    f.session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
+      opening.count_down();
+      release.wait();
+      return std::make_shared<Scripted>([&](const Batch& arguments) {
+        ++calls;
+        return arguments;
+      });
     });
-  });
-  auto query = f.session.Sql("SELECT acme_slow(x) FROM t");
-  std::optional<ErrorCode> code;
-  std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
-  opening.wait();
-  f.session.Cancel();
-  release.count_down();
-  reader.join();
-  CHECK(code == ErrorCode::Cancelled && calls == 0);
+    std::shared_ptr<detail::QueryState> other;
+    if (told_late) {
+      other = detail::RuntimeAccess::Start(f.session, [](detail::QueryState&, std::size_t) { return detail::InvokeResult::Waiting; },
+                                           {}, [&] { telling.count_down(); ended.wait(); }, 1);
+    }
+    auto query = f.session.Sql("SELECT acme_slow(x) FROM t");
+    std::optional<ErrorCode> code;
+    std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
+    opening.wait();
+    std::thread canceller([&] { f.session.Cancel(); });
+    if (told_late) telling.wait();
+    else canceller.join();
+    release.count_down();
+    reader.join();
+    ended.count_down();
+    if (told_late) canceller.join();
+    CHECK(code == ErrorCode::Cancelled && calls == 0);
+  }
 }
 
 // A cancel hook that waits for the next CPU task to end: another thread cancels two queries, and the hook of
@@ -657,11 +671,11 @@ void AStepWakesOthersWithoutItsLocks() {
     std::thread::id stepped;
     std::atomic<bool> done{false};
     auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+      if (done) return lone.step.invoke(state, context);
       if (context) {
-        if (!done) parked.count_down();
-        return done ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+        parked.count_down();
+        return detail::InvokeResult::Waiting;
       }
-      if (done) return detail::InvokeResult::Finished;
       stepping.count_down();
       go.wait();
       stepped = std::this_thread::get_id();
@@ -736,6 +750,112 @@ void AStepFreesBatchesWithoutItsLocks() {
     CHECK(!HookInLine::Result(*query) && !HookInLine::Result(*others));
     CHECK(hooked == freed);
   }
+}
+
+void AStepLeavesItsContextFree() {
+  // A call can take forever, and the context that starts it can hold rows for another stage. Here
+  // the call even waits until the only context has had another turn.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 8 << 20);
+  std::latch another_turn{1};
+  LoneStep lone([&](const Batch& arguments) {
+    another_turn.wait();
+    return arguments;
+  });
+  lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
+  int turns = 0;
+  auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+    if (++turns == 1) {
+      (void)lone.step.invoke(state, context);
+      return detail::InvokeResult::Ready;
+    }
+    if (turns == 2) another_turn.count_down();
+    (void)lone.step.invoke(state, context);
+    return lone.output->batch ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+  });
+  CHECK(!HookInLine::Result(*query));
+  CHECK(lone.output->batch && lone.output->batch->num_rows() == 1);
+}
+
+// Its first call waits for Go(), the next ones return, and after `returned` calls one never does.
+// A cancel ends each of these waits.
+class SilentHost {
+ public:
+  explicit SilentHost(int returned) : left_(returned) {}
+  Batch Call(const Batch& arguments) {
+    std::unique_lock lock(mutex_);
+    begun_ = true;
+    changed_.wait(lock, [&] { return go_ || cancelled_; });
+    if (!cancelled_ && left_-- > 0) return arguments;
+    settled_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] { return cancelled_; });
+    throw EngineError(ErrorCode::Cancelled, "stopped");
+  }
+  void Cancel() { Set(cancelled_); }
+  void Go() { Set(go_); }
+  bool begun() { std::lock_guard lock(mutex_); return begun_; }
+  // Until a call that never returns has begun, or the query needs none any more.
+  void WaitUntilSettled() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return settled_ || cancelled_; });
+  }
+
+ private:
+  void Set(bool& flag) {
+    std::lock_guard lock(mutex_);
+    flag = true;
+    changed_.notify_all();
+  }
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  int left_;
+  bool begun_ = false, go_ = false, settled_ = false, cancelled_ = false;
+};
+class SilentEvaluator : public FunctionEvaluator {
+ public:
+  explicit SilentEvaluator(SilentHost& host) : host_(host) {}
+  // An evaluator between two calls is given back without a cancel.
+  ~SilentEvaluator() override { host_.Cancel(); }
+  Batch Evaluate(const Batch& arguments) override { return host_.Call(arguments); }
+  void RequestCancel() noexcept override { host_.Cancel(); }
+
+ private:
+  SilentHost& host_;
+};
+
+void RowsDoNotWaitForACall() {
+  // The rows of the first input are all that the limit needs. The second input reads the calls
+  // twice, so they run once, in front of the query, and one of them never returns. It must not keep
+  // rows of the first input back. Which worker starts that call is open, hence the many runs.
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const Batch pair = FixtureBatch(schema, {{2, 3}});
+  constexpr uint64_t kRows = 100000;
+  auto runtime = MakeTestRuntime({2, 2, 128 << 20});
+  Session session(runtime, 32 << 20);
+  const auto table = [&](std::vector<Batch> batches) { return session.FromTable(Table::FromBatches(schema, std::move(batches))); };
+  const auto many = table({FixtureBatch(schema, {std::vector<Cell>(kRows, Cell{2})})});
+  session.RegisterQuery("calls", table(std::vector<Batch>(12, pair)));
+  detail::host_call_rows = 2;
+  for (int run = 0; run < 36; ++run) {
+    SilentHost host(1 + run % 6);
+    session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] { return std::make_shared<SilentEvaluator>(host); });
+    const auto calls = session.Sql("WITH c AS (SELECT acme_wait(x) AS x FROM calls) SELECT x FROM c");
+    const auto matching = [&](const Query& rows) { return rows.Join(calls, {"x"}, {"x"}, JoinType::LeftSemi); };
+    auto stream = table({pair}).UnionAll(matching(matching(table({pair})))).Join(many, {"x"}, {"x"}, JoinType::Inner)
+                      .Limit(kRows).Stream();
+    // Leaves the rows alone from the first call to the one that never returns, so that the workers
+    // have finished rows in hand when it begins.
+    uint64_t rows = 0;
+    std::optional<Batch> batch;
+    while (!host.begun() && (batch = stream.Next())) rows += batch->num_rows();
+    host.Go();
+    if (host.begun()) host.WaitUntilSettled();
+    while ((batch = stream.Next())) rows += batch->num_rows();
+    CHECK(rows == kRows);
+    session.UnregisterFunction("acme_wait");
+  }
+  detail::host_call_rows = 32768;
 }
 
 void ALimitStopsACallItDoesNotNeed() {
@@ -1079,6 +1199,7 @@ int main() {
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
       {"wake", AStepWakesOthersWithoutItsLocks},
       {"free", AStepFreesBatchesWithoutItsLocks},
+      {"context", AStepLeavesItsContextFree},          {"finished rows", RowsDoNotWaitForACall},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},
 #endif

@@ -260,6 +260,8 @@ The program prints `most=2`.
 - **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
   `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
   the `LIMIT` into a subquery and call the function outside it to send fewer.
+  A `WITH` query that is read twice makes all its calls before it gives its first row,
+  so a `LIMIT` outside it does not end them early.
 - **What it must promise.** The result depends only on the arguments. Quixote may
   repeat a call, leave it out when nobody reads the result, or make it for a row that
   the query drops later. A view that a query reads twice calls the function twice.
