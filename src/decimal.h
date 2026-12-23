@@ -32,6 +32,27 @@ DecimalLiteral ParseDecimal(std::string_view);
 std::string DecimalString(Int128, int scale);
 float DecimalToFloat32(Int128 coefficient, uint8_t scale);
 
+// A number as the sum of two DOUBLEs, the first of them the nearest to it.
+struct DoublePair { double high = 0, low = 0; };
+inline constexpr auto decimal_power_pairs = [] {
+  std::array<DoublePair, 39> pairs{};
+  for (int i = 0; i <= 38; ++i) {
+    const auto high = static_cast<double>(decimal_powers[i]);
+    pairs[i] = {high, static_cast<double>(decimal_powers[i] - static_cast<Int128>(high))};
+  }
+  return pairs;
+}();
+double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept;
+// The DOUBLE that is nearest to a decimal. Dividing the rounded digits by the power of ten would
+// round twice, and miss it for a quarter of the numbers with more than 15 digits.
+inline double DecimalToFloat64(Int128 coefficient, int scale) noexcept {
+  constexpr int64_t exact = int64_t{1} << 53;
+  // A DOUBLE holds these digits and this power of ten, so only the division rounds.
+  if (coefficient >= -exact && coefficient <= exact && scale <= 22)
+    return static_cast<double>(static_cast<int64_t>(coefficient)) / decimal_power_pairs[scale].high;
+  return WideDecimalToFloat64(coefficient, scale);
+}
+
 inline int CompareDecimal(Int128 left, int left_scale, Int128 right, int right_scale) noexcept {
   if (left_scale < right_scale) return -CompareDecimal(right, right_scale, left, left_scale);
   if (left_scale != right_scale) {
@@ -75,5 +96,7 @@ struct DecimalSum {
   void Add(Int128 value) noexcept { AddWords(static_cast<UInt128>(value), value < 0 ? ~UInt128{0} : 0); }
   void Merge(const DecimalSum& other) noexcept { AddWords(other.low, other.high); }
   bool Get(Type, Int128&) const noexcept;
+  // The nearest DOUBLE to the average of `count` decimals with this sum.
+  double Average(uint64_t count, int scale) const noexcept;
 };
 }  // namespace quixote::detail

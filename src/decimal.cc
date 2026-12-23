@@ -2,6 +2,7 @@
 #include "decimal.h"
 #include "cast_text.h"
 #include "quixote/error.h"
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 
@@ -48,9 +49,10 @@ std::string DecimalString(Int128 value, int scale) {
   return {text, FormatDecimal(value, scale, text)};
 }
 
-float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
-  // Keep every digit through strtof so a binary64 intermediate cannot round
-  // away the deciding digit at a binary32 midpoint. No decimal point is needed.
+namespace {
+// Reads coefficient * 10^-scale with strtof or strtod, which round once.
+template <class Read>
+auto ReadDigits(Int128 coefficient, int scale, Read read) {
   constexpr auto max_digits = kUInt128Digits10 + 1;
   std::array<char, 1 + max_digits + sizeof("e-255")> text;
   size_t first = text.size() - 1;
@@ -61,14 +63,67 @@ float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
       magnitude /= 10;
     } while (magnitude);
   };
-  prepend_digits(scale);
+  prepend_digits(static_cast<unsigned>(scale));
   text.at(--first) = '-';
   text.at(--first) = 'e';
   auto magnitude = static_cast<UInt128>(coefficient);
   if (coefficient < 0) magnitude = UInt128{0} - magnitude;
   prepend_digits(magnitude);
   if (coefficient < 0) text.at(--first) = '-';
-  return std::strtof(text.data() + first, nullptr);
+  return read(text.data() + first, nullptr);
+}
+
+// dividend / divisor as a DOUBLE. `sure` if no error of this calculation can have moved it to a
+// neighbour of the nearest one. That leaves only quotients next to the middle of two DOUBLEs.
+struct Rounded { double value; bool sure; };
+Rounded Divide(DoublePair dividend, DoublePair divisor) noexcept {
+  const double quotient = dividend.high / divisor.high;
+  const double rest = std::fma(-quotient, divisor.high, dividend.high) + (dividend.low - quotient * divisor.low);
+  const double more = rest / divisor.high, error = std::fabs(quotient) * 0x1p-98;
+  return {quotient + more, quotient + (more - error) == quotient + (more + error)};
+}
+
+DoublePair Pair(Int128 decimal) noexcept {
+  constexpr Int128 narrow = Int128{1} << 62;
+  if (decimal > -narrow && decimal < narrow) {  // Converting 128 bits takes a function call.
+    const auto value = static_cast<int64_t>(decimal);
+    const auto high = static_cast<double>(value);
+    return {high, static_cast<double>(value - static_cast<int64_t>(high))};
+  }
+  const auto high = static_cast<double>(decimal);
+  return {high, static_cast<double>(decimal - static_cast<Int128>(high))};
+}
+}  // namespace
+
+float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
+  // Keep every digit through strtof so a binary64 intermediate cannot round
+  // away the deciding digit at a binary32 midpoint. No decimal point is needed.
+  return ReadDigits(coefficient, scale, std::strtof);
+}
+
+double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept {
+  if (!scale) return static_cast<double>(coefficient);
+  const auto quotient = Divide(Pair(coefficient), decimal_power_pairs[scale]);
+  return quotient.sure ? quotient.value : ReadDigits(coefficient, scale, std::strtod);
+}
+
+double DecimalSum::Average(uint64_t count, int scale) const noexcept {
+  const bool negative = (high >> 127) != 0;
+  const UInt128 lower = negative ? -low : low, upper = negative ? ~high + (low == 0) : high;
+  DoublePair sum;
+  for (const auto word : {upper, lower}) {
+    for (int shift = 96; shift >= 0; shift -= 32) {
+      // sum * 2^32 + digits, with what the addition rounds off
+      const double digits = static_cast<uint32_t>(word >> shift), before = sum.high * 0x1p32, after = before + digits;
+      sum = {after, sum.low * 0x1p32 + (digits - (after - before))};
+    }
+  }
+  const auto rows = Pair(count);
+  const auto power = decimal_power_pairs[scale];
+  const double units = rows.high * power.high;
+  // If the average lies exactly between two DOUBLEs, this is exact too and takes the even one.
+  const auto average = Divide(sum, {units, std::fma(rows.high, power.high, -units) + (rows.high * power.low + rows.low * power.high)});
+  return negative ? -average.value : average.value;
 }
 
 bool DecimalSum::Get(Type type, Int128& value) const noexcept {
