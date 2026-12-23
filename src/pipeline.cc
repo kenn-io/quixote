@@ -787,9 +787,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   void PrepareScratch(KernelScratch& scratch, const QueryState& query) const {
     scratch.query = &query;
     // Several steps replace the scratch by a new one.
-    if (repeated_ && !scratch.reuse)
-      scratch.reuse.reset(new KeptResults(*repeated_, resource_.get(), budget_->state(),
-                                          KeptResultBytes(budget_->state()->limit, locals_.size())));
+    if (repeated_ && !scratch.reuse) KeptResults::Attach(scratch, *repeated_, resource_.get(), budget_->state(), locals_.size());
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {

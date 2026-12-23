@@ -78,6 +78,11 @@ class KeptResults {
   KeptResults(const RepeatedParts& parts, std::pmr::memory_resource* resource, std::shared_ptr<const BudgetState> budget,
               uint64_t most_bytes);
 
+  // Lets one of `contexts` threads keep results. It is no part of the step that takes a batch,
+  // because the compiler made that slower for all queries when it was.
+  static void Attach(KernelScratch& scratch, const RepeatedParts& parts, std::pmr::memory_resource* resource,
+                     const std::shared_ptr<BudgetState>& budget, size_t contexts);
+
   const RepeatedParts& parts() const noexcept { return parts_; }
   // Whether a result of `e` is there for exactly these rows, or will be read again after this one.
   // Returns its id or kNone.

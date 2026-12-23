@@ -154,6 +154,11 @@ KeptResults::KeptResults(const RepeatedParts& parts, std::pmr::memory_resource* 
                          std::shared_ptr<const BudgetState> budget, uint64_t most_bytes)
     : parts_(parts), resource_(resource), budget_(std::move(budget)), most_bytes_(most_bytes), entries_(parts.size()) {}
 
+void KeptResults::Attach(KernelScratch& scratch, const RepeatedParts& parts, std::pmr::memory_resource* resource,
+                         const std::shared_ptr<BudgetState>& budget, size_t contexts) {
+  scratch.reuse.reset(new KeptResults(parts, resource, budget, KeptResultBytes(budget->limit, contexts)));
+}
+
 void KeptResults::Begin(const RepeatedParts::Reads& reads, const Rows& rows) {
   End();
   for (const auto& [id, times] : reads) entries_[id].left = times;
