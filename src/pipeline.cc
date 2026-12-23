@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "set_ops.h"
 #include "window.h"
+#include "host_function.h"
 #include "sort.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
@@ -1889,12 +1890,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainOrdered() {
     bool drained = false;
     while (ordered_.front_ready()) {
+      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
+      // query, and the hook of this one takes the lock.
+      std::optional<Batch> batch, current, received;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
       uint64_t ordinal = 0;
-      auto batch = ordered_.Take(&ordinal);
+      batch = ordered_.Take(&ordinal);
       drained = true;
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
@@ -1916,8 +1920,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current_.reset();
-          received_.reset();
+          current.swap(current_);
+          received.swap(received_);
           output_->limit_reached = true;
         }
       }
@@ -3836,6 +3840,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   auto* op = output->op;
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
+  if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
@@ -3979,11 +3984,12 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
       Connect(previous, output->filter_op);
       previous = output->filter_op;
     }
-    const char* name = plan->window ? "Window" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
+    const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
         !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
         plan->aggregate ? "GroupBy" : "Project";
     std::string detail;
-    for (const auto& field : plan->schema.fields) {
+    if (plan->call) detail = plan->call->function->name;
+    else for (const auto& field : plan->schema.fields) {
       if (!detail.empty()) detail += ", ";
       detail += field.name;
     }
@@ -4011,6 +4017,8 @@ struct Stage {
   std::shared_ptr<OutputState> output;
   std::size_t begin;
   std::shared_ptr<Input> source_input;
+  // Tells a host that computes this stage's rows that no more are needed.
+  std::function<void()> cancel;
   std::vector<std::shared_ptr<std::atomic<bool>>> build_gates;
   std::shared_ptr<SharedResult> producer;
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
@@ -4034,6 +4042,7 @@ void StopStages(std::span<Stage> stages) {
       discard_extra.swap(previous.output->extra);
       previous.output->has_batch.store(false, std::memory_order_release);
     }
+    if (previous.cancel && !finished) previous.cancel();
     if (auto source = previous.source_input) {
       const auto replay = source->source_replay;
       if (replay) {
@@ -4111,6 +4120,37 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
+// Whether the build rows arrive sorted by the first key, as long as they keep the order
+// of the scan that they come from, and the join has a use for that. It indexes one or two
+// integer keys without a hash table if they are sorted. Asks the file's metadata.
+bool UsesSortedBuild(const JoinPlan& plan) {
+  const auto indexed = [&](size_t key) {
+    const auto type = plan.right.plan->schema.fields[key].type;
+    return type == Type::Int64 || type == Type::Int32 || type == Type::Date32;
+  };
+  if (plan.right_keys.empty() || plan.right_keys.size() > 2 || !std::ranges::all_of(plan.right_keys, indexed))
+    return false;
+  const JoinChild* input = &plan.right;
+  size_t column = plan.right_keys.front();
+  for (;;) {
+    const auto& stage = *input->plan;
+    if (stage.upstream || stage.aggregate || stage.single_row || !stage.order.empty()) return false;
+    const auto& key = *stage.values[column];
+    if (key.op != Op::Column) return false;
+    column = key.column;
+    std::array<int64_t, 32> bounds;
+    if (input->input->scan) return input->input->scan->SampleKeyBounds(column, bounds) != 0;
+    const auto& join = input->input->join;
+    if (!join) return false;
+    if (!join->output_columns.empty()) column = join->output_columns[column];
+    // These two hand on their build rows, in order, and no column of the probe side.
+    const bool right_only = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti;
+    const auto& source = right_only ? join->right : join->left;
+    if (column >= source.plan->schema.fields.size()) return false;
+    input = &source;
+  }
+}
+
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
@@ -4122,7 +4162,7 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
 // One output row for each input row, in the same order.
 bool IsProjection(const BoundPlan& plan) {
   return !plan.upstream && !plan.aggregate && plan.predicates.empty() && plan.order.empty() &&
-         !plan.row_limit && !plan.single_row && !plan.window;
+         !plan.row_limit && !plan.single_row && !plan.ExtendsRows();
 }
 
 bool IsColumnProjection(const BoundPlan& plan) {
@@ -4485,7 +4525,7 @@ bool FusesTopK(const BoundPlan& sort, const BoundPlan& limit) {
 // sort key must be a column the scan can bound, and no expression on a dropped
 // row may have been able to fail.
 std::shared_ptr<TopKCutoff> BindCutoff(const Input& input, const BoundPlan& scan, const BoundPlan& sort) {
-  if (!input.scan || scan.aggregate || scan.window || scan.distinct != BoundPlan::Distinct::None ||
+  if (!input.scan || scan.aggregate || scan.ExtendsRows() || scan.distinct != BoundPlan::Distinct::None ||
       scan.single_row || !scan.order.empty() || scan.row_limit || !sort.predicates.empty() ||
       !IsPassThroughValues(sort, scan.schema)) return {};
   const auto& key = sort.order.front();
@@ -4504,15 +4544,15 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
     std::size_t contexts, uint64_t limit, const std::shared_ptr<JoinFilters>& filters,
     bool spill_enabled) {
   if (!input->scan || filters || !input->scan->CanFetchPositions()) return false;
-  if (scan_stage->aggregate || scan_stage->window || scan_stage->distinct != BoundPlan::Distinct::None ||
+  if (scan_stage->aggregate || scan_stage->ExtendsRows() || scan_stage->distinct != BoundPlan::Distinct::None ||
       scan_stage->single_row || !scan_stage->order.empty() || scan_stage->row_limit ||
       scan_stage->emit_row_position) return false;
   if (sort_stage->order.empty() ||
-      sort_stage->aggregate || sort_stage->window || sort_stage->single_row ||
+      sort_stage->aggregate || sort_stage->ExtendsRows() || sort_stage->single_row ||
       !sort_stage->predicates.empty() || sort_stage->row_limit ||
       !IsPassThroughValues(*sort_stage, scan_stage->schema)) return false;
   if (!limit_stage->row_limit || *limit_stage->row_limit == 0 || limit_stage->aggregate ||
-      limit_stage->window || limit_stage->distinct != BoundPlan::Distinct::None ||
+      limit_stage->ExtendsRows() || limit_stage->distinct != BoundPlan::Distinct::None ||
       limit_stage->single_row || !limit_stage->order.empty() || !limit_stage->predicates.empty() ||
       !IsPassThroughValues(*limit_stage, sort_stage->schema)) return false;
   const uint64_t k = *limit_stage->row_limit;
@@ -4669,7 +4709,7 @@ std::optional<GroupTopK> BindGroupTopK(const BoundPlan& group, auto next, auto e
   GroupTopK::CountFilter having{};
   if ((*next)->order.empty()) {
     projection = next->get();
-    if (projection->aggregate || projection->window || projection->single_row || projection->row_limit ||
+    if (projection->aggregate || projection->ExtendsRows() || projection->single_row || projection->row_limit ||
         projection->distinct != BoundPlan::Distinct::None ||
         std::ranges::any_of(projection->values, [](const auto& e) {
           return !SafeGroupProjection(*e);
@@ -4738,7 +4778,7 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
     if (++next == end) return {};
   }
   const auto streams = [](const BoundPlan& stage) {
-    return !stage.aggregate && !stage.window && !stage.single_row && stage.order.empty() && stage.predicates.empty() &&
+    return !stage.aggregate && !stage.ExtendsRows() && !stage.single_row && stage.order.empty() && stage.predicates.empty() &&
            stage.distinct == BoundPlan::Distinct::None;
   };
   if (streams(**next) && !(*next)->row_limit) {
@@ -4763,12 +4803,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   // Work from the consumer toward its source. Sort is stable for tied keys,
-  // and limit and window operations can observe input order.
+  // and limit and window operations can observe input order. A call keeps it.
   bool ordered = output->ordered_output;
   std::vector<bool> stage_order;
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
-    if (stage->row_limit || stage->single_row || stage->window || !stage->order.empty()) ordered = true;
+    if (stage->row_limit || stage->single_row || stage->ExtendsRows() || !stage->order.empty()) ordered = true;
     else if (stage->aggregate) ordered = false;
   }
   const auto begin = stages.size();
@@ -4793,7 +4833,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> projection;
     const auto& first_plan = *plans.back();
     if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && !first_plan.aggregate &&
-        !first_plan.window && !first_plan.single_row && first_plan.order.empty() && !first_plan.row_limit) {
+        !first_plan.ExtendsRows() && !first_plan.single_row && first_plan.order.empty() && !first_plan.row_limit) {
       const auto& page = *plans[plans.size() - 2];
       const auto rows = *page.row_limit;
       if (!rows) quota = 0;
@@ -4869,6 +4909,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
+    // If the build rows come from another join, keeping their order makes its contexts
+    // wait for each other. That pays only for sorted keys that need no hash table.
+    right->ordered_output = ordered || !join->right.input->join || UsesSortedBuild(*join);
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
@@ -4961,7 +5004,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       // A multi-context scan feeding a sort or top-K directly can deliver
       // batches out of order; each batch carries its source row ordinal so
       // tie-breaking still matches source order without head-of-line blocking.
-      if ((contexts > 1 || destination->cutoff) && input->scan && !stage->aggregate && !stage->window && !stage->single_row &&
+      if ((contexts > 1 || destination->cutoff) && input->scan && !stage->aggregate && !stage->ExtendsRows() && !stage->single_row &&
           stage->order.empty() && !stage->row_limit && stage->distinct == BoundPlan::Distinct::None &&
           next != plans.rend() && !(*next)->order.empty()) {
         destination->ordered_output = false;
@@ -4969,11 +5012,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (stage->window && contexts > 1 && limit / contexts >= (64U << 20)) {
-        // Overlap sorted input with window evaluation while Sort retains its index.
+      if (stage->ExtendsRows() && contexts > 1 && limit / contexts >= (64U << 20)) {
+        // Overlap sorted input with window evaluation while Sort retains its index,
+        // and have the next rows ready when a call returns.
         input->channel->max_buffered = 2;
         input->channel->max_buffered_rows = 2 * 32768;
-      } else if (!stage->window && !stage->single_row &&
+      } else if (!stage->ExtendsRows() && !stage->single_row &&
                  contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
@@ -4995,6 +5039,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters, std::move(groups), std::move(reader));
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
+    stages.back().cancel = std::move(prepared.cancel_sources);
     input = std::make_shared<Input>(prefix ? prefix->schema : (*it)->schema, destination);
   }
 }
@@ -5036,6 +5081,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     const auto stages = graph.lock();
     if (!stages) return;
     for (const auto& stage : *stages) {
+      if (stage.cancel) stage.cancel();
       if (!stage.source_input) continue;
       if (stage.source_input->source_replay) stage.source_input->source_replay->Cancel(*stage.source_input->source);
       else if (stage.output->source_claimed) stage.source_input->source->RequestCancel();

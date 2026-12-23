@@ -641,6 +641,21 @@ def test_busy_cpu_seconds_sums_the_named_cpus(tmp_path: Path):
     assert suite.busy_cpu_seconds([0], tmp_path / "missing") is None
 
 
+def test_macos_says_only_what_all_cpus_did(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(cpus.sys, "platform", "darwin")
+    monkeypatch.setattr(cpus, "_macos_ticks", lambda: [500, 200, 100])
+    assert cpus.busy_cpu_seconds([], tmp_path / "missing") == pytest.approx(800 / os.sysconf("SC_CLK_TCK"))
+    assert cpus.busy_cpu_seconds([0], tmp_path / "missing") is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="asks the macOS kernel")
+def test_the_macos_kernel_counts_a_busy_program():
+    before, own = cpus.busy_cpu_seconds([]), cpus.time.process_time()
+    while cpus.time.process_time() < own + 1.0:
+        pass
+    assert before is not None and cpus.busy_cpu_seconds([]) > before
+
+
 def test_a_result_records_the_clock_range_of_every_kind_of_core(tmp_path: Path):
     from benchmarks.tpch import suite
 
@@ -949,7 +964,7 @@ def test_a_background_limit_is_refused_where_it_cannot_be_measured(tmp_path: Pat
                                       "--out-dir", str(tmp_path / "out"), "--max-background-cpus", "0.5"])
     with pytest.raises(SystemExit):
         suite.main()
-    assert "--max-background-cpus needs /proc/stat" in capsys.readouterr().err
+    assert "--max-background-cpus needs to measure other processes" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
 
 

@@ -8,17 +8,25 @@
 namespace quixote::python {
 namespace {
 using detail::interop::Owned;
-using detail::interop::Release;
+// A release callback can take the GIL, so it can be where Python ends the thread.
+template <class T> void Release(T* value) noexcept {
+  if (!value->release) return;
+  try { value->release(value); } catch (...) { if (!std::current_exception()) StopThread(); }
+  value->release = nullptr;
+}
 // A destructor can run while its thread has a Python exception pending: the
 // interpreter drops objects as it unwinds, for example after Ctrl-C. A foreign
-// release callback must neither see that exception nor clear it.
+// release callback must neither see that exception nor clear it. If Python is shutting
+// down, a worker cannot get in and leaves the object where it is.
 struct ReleaseScope {
-  nb::gil_scoped_acquire lock;
-  nb::error_scope pending;
+  ReleaseScope() { if (lock) pending.emplace(); }
+  explicit operator bool() const { return static_cast<bool>(lock); }
+  WithGil lock;
+  std::optional<nb::error_scope> pending;
 };
 struct PythonOwner {
   explicit PythonOwner(nb::handle owner) : object(owner.inc_ref().ptr()) {}
-  ~PythonOwner() { ReleaseScope scope; Py_DECREF(object); }
+  ~PythonOwner() { if (ReleaseScope scope; scope) StopIfEnded([this] { Py_DECREF(object); }); }
   PyObject* object;
 };
 // Only the root is replaced; its foreign release callback still sees the exact
@@ -26,7 +34,9 @@ struct PythonOwner {
 template <class T> struct ForeignOwner {
   T original{};
   std::shared_ptr<PythonOwner> producer;
-  ~ForeignOwner() { ReleaseScope scope; Release(&original); producer.reset(); }
+  ~ForeignOwner() {
+    if (ReleaseScope scope; scope) { Release(&original); producer.reset(); }
+  }
   static void Free(T* value) noexcept {
     if (!value->release) return;
     value->release = nullptr;
@@ -113,13 +123,15 @@ struct PythonStream {
   std::shared_ptr<PythonOwner> producer;
   std::shared_ptr<CallbackError> error;
   ~PythonStream() {
-    ReleaseScope scope;
-    if (owns) Release(&original);
-    producer.reset();
+    if (ReleaseScope scope; scope) {
+      if (owns) Release(&original);
+      producer.reset();
+    }
   }
   template <class T> int Call(T* out) noexcept {
-    nb::gil_scoped_acquire lock;
     *out = {};
+    WithGil lock;
+    if (!lock) return ECANCELED;
     try {
       const int code = [&] {
         if constexpr (std::is_same_v<T, ArrowSchema>) return original.get_schema(&original, out);
@@ -130,6 +142,7 @@ struct PythonStream {
       WrapForeign(out, producer);
       return 0;
     } catch (...) {
+      if (!std::current_exception()) StopThread();
       error->Capture();
       Release(out);
       return EIO;
@@ -139,11 +152,16 @@ struct PythonStream {
   static int Schema(ArrowArrayStream* stream, ArrowSchema* out) noexcept { return Get(stream).Call(out); }
   static int Next(ArrowArrayStream* stream, ArrowArray* out) noexcept { return Get(stream).Call(out); }
   static const char* Error(ArrowArrayStream* stream) noexcept {
-    nb::gil_scoped_acquire lock;
     auto& state = Get(stream);
     if (state.error->first) return "Python Arrow producer failed";
+    WithGil lock;
+    if (!lock) return "Python is shutting down";
     try { return state.original.get_last_error ? state.original.get_last_error(&state.original) : nullptr; }
-    catch (...) { state.error->Capture(); return "Python Arrow producer failed"; }
+    catch (...) {
+      if (!std::current_exception()) StopThread();
+      state.error->Capture();
+      return "Python Arrow producer failed";
+    }
   }
   static void Free(ArrowArrayStream* stream) noexcept {
     stream->release = nullptr;
@@ -168,6 +186,8 @@ class PythonSource final : public BatchSource {
 // An exported live cursor retains its Session. A foreign consumer can call us
 // with the GIL held: release it before native execution or cancellation drains.
 struct CursorOwner {
+  // The native cursor goes before the last public Session owner.
+  ~CursorOwner() { Release(&inner.value); }
   Owned<ArrowArrayStream> inner;
   std::shared_ptr<Session> session;
   static CursorOwner& Get(ArrowArrayStream* stream) { return *static_cast<CursorOwner*>(stream->private_data); }
@@ -176,20 +196,18 @@ struct CursorOwner {
     return inner.get_schema(&inner, out);
   }
   static int Next(ArrowArrayStream* stream, ArrowArray* out) noexcept {
+    if (!CanFinish()) { *out = {}; return ECANCELED; }
     WithoutGil unlock; auto& inner = Get(stream).inner.value;
     return inner.get_next(&inner, out);
   }
   static const char* Error(ArrowArrayStream* stream) noexcept {
+    if (!CanFinish()) return "the program is ending and a Python source does not return";
     auto& inner = Get(stream).inner.value; return inner.get_last_error(&inner);
   }
   static void Free(ArrowArrayStream* stream) noexcept {
     stream->release = nullptr;
-    WithoutGil unlock;
-    // Release the native cursor before the last public Session owner.
-    auto* state = static_cast<CursorOwner*>(stream->private_data);
-    Release(&state->inner.value);
-    delete state;
-    stream->private_data = nullptr;
+    std::unique_ptr<CursorOwner> state(static_cast<CursorOwner*>(std::exchange(stream->private_data, nullptr)));
+    Drop(state);
   }
 };
 }  // namespace

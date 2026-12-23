@@ -3,6 +3,7 @@
 #include "time_format.h"
 #include "regex_engine.h"
 #include "window_frame.h"
+#include "host_function.h"
 #include "collected.h"
 #include "kernels_ext.h"
 
@@ -2127,9 +2128,17 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           fn.aggregate = std::move(aggregate.expr);
         }
       }
+      if (fn.frame && RunsByRow(*fn.frame, fn.op, value.field.type)) {
+        fn.frame.reset();
+        fn.by_row = true;
+      }
     } else if (!IsAggregate(node.op) && node.op != Op::Rank && node.op != Op::DenseRank &&
                node.op != Op::RowNumber) {
       throw EngineError(ErrorCode::Invalid, "expected a window function or aggregate");
+    } else if (fn.frame && RunsByRow(*fn.frame, fn.op, Type::Int64)) {
+      // The rows up to this one are as many as its number.
+      fn.op = Op::RowNumber;
+      fn.frame.reset();
     }
     result.schema.fields.push_back(std::move(field));
     window->functions.push_back(std::move(fn));
@@ -2152,6 +2161,28 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
   result.upstream = std::make_shared<BoundPlan>(std::move(projected));
   // Ordinary projections own output handoff, canonicalization and collection.
   return StageInput(result);
+}
+
+BoundPlan BindCall(const BoundPlan& input, std::shared_ptr<const HostFunction> function,
+                   const std::vector<Expr>& arguments, const std::string& name) {
+  const auto source = BindInput(input.schema);
+  auto call = std::make_shared<CallPlan>();
+  for (const auto& argument : arguments) {
+    const auto i = call->arguments.values.size();
+    auto value = Bind(ExprAccess::Get(argument), source, false);
+    if (arguments.size() != function->arguments.size() || value.field.type != function->arguments[i])
+      throw EngineError(ErrorCode::Internal, "a call's arguments differ from its declaration");
+    call->arguments.values.push_back(std::move(value.expr));
+    call->arguments.schema.fields.push_back({"arg" + std::to_string(i), function->arguments[i], true, {}});
+  }
+  auto plan = BindInput(input.schema);
+  for (size_t i = 0; i < plan.values.size(); ++i) call->pass_through.push_back(i);
+  plan.schema.fields.push_back({name, function->result, true, {}});
+  CheckNames(plan.schema);
+  call->function = std::move(function);
+  plan.call = std::move(call);
+  plan.upstream = std::make_shared<BoundPlan>(input);
+  return StageInput(plan);
 }
 
 namespace {

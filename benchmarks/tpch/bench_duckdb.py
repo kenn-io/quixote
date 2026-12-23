@@ -13,7 +13,7 @@ Usage:
 
 Runs DuckDB's bundled TPC-H SQL over views of the dataset's Parquet files,
 materializes each result as an Arrow table, and checks it against the golden
-output. Unlike `generate.py --retime`, it leaves the dataset manifest unchanged.
+output.
 """
 from __future__ import annotations
 

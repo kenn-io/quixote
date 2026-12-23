@@ -425,13 +425,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     source_order.insert(source_order.end(), leaf.columns.begin(), leaf.columns.end());
   }
 
-  // 1. Estimate per-leaf cardinality and column NDVs from metadata.
-  std::vector<QueryStats> leaf_stats(n);
-  for (size_t i = 0; i < n; ++i) {
-    leaf_stats[i] = EstimateQueryStats(leaves[i].query);
-  }
-
-  // 2. Build equality equivalence classes over same-type unique column equalities.
+  // 1. Build equality equivalence classes over same-type unique column equalities.
   //    Never merge two distinct columns of a leaf whose top stage contains potentially
   //    throwing computations, because pushing c0 = cj onto that leaf would run ahead of
   //    its computed values/predicates and could hide runtime errors.
@@ -495,7 +489,6 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   }
 
   std::vector<EquivClass> equiv_classes;
-  std::vector<bool> leaf_stats_dirty(n, false);
   for (auto& [root, ids] : root_groups) {
     // Group members by leaf. If one leaf has multiple columns in the same equivalence
     // class (e.g. a.x = b.k AND b.k = a.y), push c0 = cj onto that leaf directly so
@@ -514,7 +507,6 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const size_t other_col = dsu[leaf_ids[k]].col_idx;
         const std::string& other_phys = leaves[leaf_idx].columns[other_col].physical;
         leaves[leaf_idx].query = leaves[leaf_idx].query.Filter(Col(rep_phys).Equal(Col(other_phys)));
-        leaf_stats_dirty[leaf_idx] = true;
       }
       ec.members.push_back({leaf_idx, rep_col, std::nullopt});
       if (n <= 32) ec.leaf_mask |= (uint32_t{1} << leaf_idx);
@@ -523,9 +515,18 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
               [](const EquivMember& a, const EquivMember& b) { return a.leaf < b.leaf; });
     equiv_classes.push_back(std::move(ec));
   }
-  for (size_t i = 0; i < n; ++i) {
-    if (leaf_stats_dirty[i]) leaf_stats[i] = EstimateQueryStats(leaves[i].query);
+
+  // 2. Estimate per-leaf cardinality from metadata, and the NDVs of columns in equalities.
+  std::vector<std::vector<std::string>> compared(n);
+  for (const auto& p : multi) {
+    if (p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.ast.args.size() != 2) continue;
+    for (const auto& side : p.ast.args)
+      if (const auto c = ResolveUniqueLeafColumn(side, leaves))
+        compared[c->leaf].push_back(leaves[c->leaf].columns[c->col_idx].physical);
   }
+  std::vector<QueryStats> leaf_stats(n);
+  for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i]);
+
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();
     for (auto& m : ec.members) {
@@ -605,7 +606,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     const auto& data = detail::QueryAccess::Data(leaves[leaf_idx].query);
     const auto& plan = *data.plan;
     node.repeatable = leaf_filter_safe[leaf_idx] && (data.input->table || data.input->scan) &&
-                      !plan.upstream && !plan.aggregate && !plan.window && !plan.row_limit &&
+                      !plan.upstream && !plan.aggregate && !plan.ExtendsRows() && !plan.row_limit &&
                       !plan.single_row && plan.order.empty();
     node.leaf_set.insert(leaf_idx);
     tree_nodes.push_back(std::move(node));

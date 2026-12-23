@@ -9,6 +9,7 @@
 
 namespace quixote::detail {
 struct Input;
+struct HostFunction;
 enum class SetKind;
 // Private completion handle: Python polls the same collecting sink used by C++.
 class Collection {
@@ -48,6 +49,9 @@ struct QueryAccess {
   // there already is not added again.
   static Query Iterate(const Query& seed, const std::function<Query(const Query& working)>& step, bool distinct);
   static Query SingleRow(const Query& query);
+  // Adds the column `name` with the results of a host function, in a plan step of its own.
+  static Query Call(const Query& query, std::shared_ptr<const HostFunction> function,
+                    std::vector<Expr> arguments, std::string name);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.
