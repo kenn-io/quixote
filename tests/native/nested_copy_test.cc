@@ -128,7 +128,7 @@ void HidesWhatANullStructHas() {
   CHECK(fields[0].children->length == 1);
   CHECK((Read<int64_t>(fields[0].children->columns.front().values, 1) == std::vector<int64_t>{9}));
   CHECK((Read<int32_t>(fields[1].offsets, 5) == std::vector<int32_t>{0, 0, 1, 1, 1}));
-  CHECK(fields[1].values.size() == 1);
+  CHECK((Read<char>(fields[1].values, 1) == std::vector<char>{'c'}) && fields[1].values.size() == 1);
   CHECK((Read<int16_t>(fields[2].values, 4) == std::vector<int16_t>{0, 6, 0, 0}));
   // A field that may be null has the nulls of its struct, one that may not has none.
   CHECK((Read<uint8_t>(fields[2].validity, 1) == std::vector<uint8_t>{0b0010}));

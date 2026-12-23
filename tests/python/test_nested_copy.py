@@ -113,14 +113,20 @@ def test_joins_repeat_rows(case):
     found = [i for i in picked if i < ROWS]
     check(session, f"SELECT {NAMES} FROM p JOIN t USING (id) ORDER BY pos", source, found)
     check(session, f"SELECT {NAMES} FROM t JOIN p USING (id) ORDER BY pos", source, found)
-    check(session, f"SELECT {NAMES} FROM p LEFT JOIN t USING (id) ORDER BY pos", source,
-          [i if i < ROWS else None for i in picked])  # fmt: skip
+    either = [i if i < ROWS else None for i in picked]
+    check(session, f"SELECT {NAMES} FROM p LEFT JOIN t USING (id) ORDER BY pos", source, either)
+    # The rows of t that p does not have come after the others.
+    rest = sorted(set(range(ROWS)) - set(picked))
+    check(session, f"SELECT {NAMES} FROM p RIGHT JOIN t USING (id) ORDER BY pos NULLS LAST, t.id", source, found + rest)
+    check(session, f"SELECT {NAMES} FROM p FULL JOIN t USING (id) ORDER BY pos NULLS LAST, t.id", source, either + rest)
 
 
 def test_windows_and_groups(case):
     _, session, source = case
     calls = ", ".join(f"lag({name}, 3) OVER (ORDER BY id) AS {name}" for name in TYPES)
     check(session, f"SELECT {calls} FROM t ORDER BY id", source, [None] * 3 + list(range(ROWS - 3)))
+    calls = ", ".join(f"first_value({name}) OVER (ORDER BY id ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) AS {name}" for name in TYPES)
+    check(session, f"SELECT {calls} FROM t ORDER BY id", source, [max(i - 5, 0) for i in range(ROWS)])
     calls = ", ".join(f"arg_max({name}, id) AS {name}" for name in TYPES)
     last = sorted(range(ROWS - 9, ROWS), key=lambda i: i % 9)
     got = pa.table(session.sql(f"SELECT {calls} FROM t GROUP BY id % 9 ORDER BY id % 9").stream())
@@ -179,7 +185,9 @@ def test_a_null_struct_has_no_null_in_a_required_field(query, hidden):
         session.register("q", pa.table({"id": [1, 2, 3], "v": required_rows(hidden)}))
         session.register("r", pa.table({"id": [3, 9, 2, 1]}))
         out = pa.table(session.sql(query).collect())["v"].combine_chunks()
+    out.validate(full=True)
     assert out.type == REQUIRED and out.null_count > 0
+    assert all(row is None or row in required_rows(hidden).to_pylist() for row in out.to_pylist())
     for name in ("a", "t", "s", "l"):
         assert out.field(name).null_count == 0
     assert out.field("s").field("x").null_count == 0
