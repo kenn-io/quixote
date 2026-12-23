@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
-// Whether a join reads its build side in the order of the file, which depends on the size of its row groups.
+// When a join reads its build side in the order of the file. That depends on the size of the row
+// groups and, if the build side holds a join itself, on the keys.
 #include "array_fixture.h"
 #include "check.h"
+#include "join.h"
 #include "pipeline.h"
+#include "query.h"
 #include "quixote/parquet.h"
-#include "quixote/profile.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "test_platform.h"
-#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -19,42 +21,72 @@ using namespace quixote;
 namespace {
 constexpr int64_t kRows = 1024, kPage = 16;
 
-// A sorted number in each row. The filter of a build side keeps one row of each page.
+// `id` is sorted, and `other` holds the same numbers scattered. The filter of a build side keeps one row
+// of each page.
 void Write(const Session& session, const std::string& path, uint32_t group_rows) {
-  const Schema schema{{{"id", Type::Int64, false, {}}, {"kept", Type::Int64, false, {}}, {"part", Type::Int64, false, {}}}, {}};
-  std::vector<std::vector<Cell>> columns(3);
+  Schema schema;
+  std::vector<std::vector<Cell>> columns(5);
+  for (const char* name : {"id", "other", "zero", "kept", "part"}) schema.fields.push_back({name, Type::Int64, false, {}});
   for (int64_t i = 0; i < kRows; ++i) {
-    columns[0].push_back(i);
-    columns[1].push_back(i % kPage == 5);
-    columns[2].push_back(i % 4);
+    int c = 0;
+    for (const int64_t value : {i, i * 7 % kRows, int64_t{0}, int64_t{i % kPage == 5}, i % 4}) columns[c++].push_back(value);
   }
   WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, columns)})), path,
                {.row_group_rows = group_rows, .page_rows = kPage});
 }
 
-// Joins all rows of the file to those that the filter keeps. The build side can hold a join itself.
-Query Joined(const Session& session, const std::string& path, bool nested, JoinType type = JoinType::Inner) {
-  auto build = ScanParquet(session, path).Filter(Col("kept").Equal(Lit(int64_t{1}))).Select({Col("id"), Col("part")});
-  if (nested) {
-    const Schema parts{{{"p", Type::Int64, false, {}}}, {}};
-    build = build.Join(session.FromTable(Table::FromBatches(parts, {FixtureBatch(parts, {{0, 1, 2, 3}})})), {"part"}, {"p"});
-  }
-  return ScanParquet(session, path).Select({Col("id").Alias("key")}).Join(build, {"key"}, {"id"}, type);
+enum class Build { Scan, Join, RightSemiJoin };
+
+// Joins all rows of the file to those that the filter keeps.
+Query Joined(const Session& session, const std::string& path, Build shape, std::vector<std::string> keys = {"id"},
+             JoinType type = JoinType::Inner) {
+  const Schema numbers{{{"p", Type::Int64, false, {}}}, {}};
+  const auto parts = session.FromTable(Table::FromBatches(numbers, {FixtureBatch(numbers, {{0, 1, 2, 3}})}));
+  auto build = ScanParquet(session, path).Filter(Col("kept").Equal(Lit(int64_t{1})))
+      .Select({Col("id"), Col("other"), Col("zero"), Col("zero").Cast(Type::Float64).Alias("real"), Col("part")});
+  if (shape == Build::Join) build = build.Join(parts, {"part"}, {"p"});
+  if (shape == Build::RightSemiJoin) build = parts.Join(build, {"p"}, {"part"}, JoinType::RightSemi);
+  auto probe = ScanParquet(session, path).Select({Col("id").Alias("a"), Col("zero").Alias("b")});
+  std::vector<std::string> left{"a", "b"};
+  left.resize(keys.size());
+  if (keys.back() == "real") probe = probe.Select({Col("a"), Col("b").Cast(Type::Float64).Alias("b")});
+  return probe.Join(build, left, std::move(keys), type);
 }
 
-// The batches in which the build side's scan hands on its rows. In order there is one for each page.
-uint64_t BuildBatches(const Session& session, const std::string& path, bool nested) {
-  auto result = Joined(session, path, nested).Select({CountRows(), Col("key").Sum()}).Collect({.max_contexts = 4, .profile = true});
-  constexpr int64_t kept = kRows / kPage;
-  CHECK(Values(result) == (std::vector<Cell>{kept}));
-  CHECK(Values(result, 1) == (std::vector<Cell>{5 * kept + kPage * (kept * (kept - 1) / 2)}));
-  const auto profile = result.profile();
-  const auto& operators = profile->operators;
-  const auto filter = std::ranges::find(operators, "Filter", &OperatorProfile::name);
-  CHECK(filter != operators.end() && filter->parent_id);
-  const auto scan = std::ranges::find(operators, *filter->parent_id, &OperatorProfile::id);
-  CHECK(scan != operators.end() && scan->rows_out == uint64_t(kept));
-  return scan->batches_out;
+bool InOrder(const Query& join) { return detail::KeepsBuildOrder(*detail::QueryAccess::Data(join).input->join); }
+
+void KeepsTheOrderWhereItPays(const Session& session, const std::string& small, const std::string& large) {
+  for (const auto shape : {Build::Scan, Build::Join, Build::RightSemiJoin}) {
+    CHECK(InOrder(Joined(session, small, shape)));
+    CHECK(InOrder(Joined(session, small, shape, {"id", "zero"})));
+    // One context would read a large row group for long, and those with later ones would wait.
+    CHECK(!InOrder(Joined(session, large, shape)));
+    // The contexts also wait for each other at a join on the build side. That pays only for a sorted
+    // first key, and only if all keys are integers, because no others have an index without a hash table.
+    const bool scan = shape == Build::Scan;
+    CHECK(InOrder(Joined(session, small, shape, {"other"})) == scan);
+    CHECK(InOrder(Joined(session, small, shape, {"other", "zero"})) == scan);
+    CHECK(InOrder(Joined(session, small, shape, {"id", "real"})) == scan);
+  }
+}
+
+// However the build side is read, the result has the rows that it should. They come in the order of the
+// file. Those of a right semi join are rows of the build side.
+void ReturnsTheRowsInOrder(const Session& session, const std::string& path) {
+  std::vector<Cell> expected;
+  int64_t sum = 0;
+  for (int64_t i = 5; i < kRows; i += kPage) {
+    expected.push_back(i);
+    sum += i;
+  }
+  for (const auto shape : {Build::Scan, Build::Join, Build::RightSemiJoin}) {
+    CHECK(Values(Joined(session, path, shape).Select({Col("a")}).Collect({.max_contexts = 4})) == expected);
+    const auto semi = Joined(session, path, shape, {"id"}, JoinType::RightSemi);
+    CHECK(Values(semi.Select({Col("id")}).Collect({.max_contexts = 4})) == expected);
+    // Nobody sees the order below an aggregate, so here the rule decides how the build side is read.
+    const auto sums = semi.Select({CountRows(), Col("id").Sum()}).Collect({.max_contexts = 4});
+    CHECK(Values(sums) == (std::vector<Cell>{kRows / kPage}) && Values(sums, 1) == (std::vector<Cell>{sum}));
+  }
 }
 }
 
@@ -67,17 +99,9 @@ int main() {
   Write(session, small, 32);
   Write(session, large, 128);
   const uint64_t limit = detail::OrderedBuildGroupRows().exchange(64);
-  for (const bool nested : {false, true}) {
-    CHECK(BuildBatches(session, small, nested) == kRows / kPage);
-    CHECK(BuildBatches(session, large, nested) < kRows / kPage / 2);
-    // The rows of a result keep the order of the file. Those of a right semi join come from the build side.
-    std::vector<Cell> expected;
-    for (int64_t i = 5; i < kRows; i += kPage) expected.push_back(i);
-    for (const auto& path : {small, large})
-      for (const auto type : {JoinType::Inner, JoinType::RightSemi})
-        CHECK(Values(Joined(session, path, nested, type).Collect({.max_contexts = 4})) == expected);
-  }
+  KeepsTheOrderWhereItPays(session, small, large);
+  for (const auto& path : {small, large}) ReturnsTheRowsInOrder(session, path);
   detail::OrderedBuildGroupRows() = limit;
-  // PyArrow puts 1,048,576 rows in a row group unless told otherwise.
-  CHECK(limit < 1 << 20);
+  // PyArrow puts 1,048,576 rows in a row group unless told otherwise, and DuckDB 122,880.
+  CHECK(limit < 1 << 20 && limit > 130'000);
 }
