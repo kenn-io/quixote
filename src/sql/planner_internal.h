@@ -682,6 +682,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
+bool IsQuotedStringLiteral(const BoundVal& v);
+Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);

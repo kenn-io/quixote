@@ -33,6 +33,8 @@ class SpillFile {
  public:
   explicit SpillFile(std::shared_ptr<MemoryLedger> ledger);
   SpillFile(SpillFile&& other) noexcept;
+  // The C++ library of Xcode 16 needs this to compile a vector of vectors of files.
+  SpillFile& operator=(SpillFile&& other) noexcept;
   ~SpillFile();
   SpillFile(const SpillFile&) = delete;
   uint64_t size() const { return size_; }

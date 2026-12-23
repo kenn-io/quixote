@@ -1076,7 +1076,7 @@ void ReviewRegressionTests() {
     CHECK(BoolValues(in1, 3) == (std::vector<std::optional<bool>>{true}));
     CHECK(BoolValues(in1, 4) == (std::vector<std::optional<bool>>{true}));
     CHECK(BoolValues(in1, 5) == (std::vector<std::optional<bool>>{true}));
-    ExpectThrows([&] { (void)s.Sql("SELECT 1 IN (NULL, 'abc')"); }, ErrorCode::Type);
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 IN (NULL, 'abc')"); }, ErrorCode::Invalid, "'abc' cannot be converted to int64");
   }
 
   // 3. LAG / LEAD 3-argument constant defaults (including Int64->Int32 narrowing and NULL)
@@ -1516,10 +1516,10 @@ void ConstantFoldingAndDecimalLiteralTests() {
     CHECK(StringValues(r_union, 0) == (std::vector<std::optional<std::string>>{std::nullopt, "ok"}));
     ExpectThrows([&] {
       (void)s.Sql("SELECT COALESCE('ok', COALESCE(CAST(NULL AS INT), NULL)) AS r");
-    }, ErrorCode::Type);
+    }, ErrorCode::Invalid, "'ok' cannot be converted to int32");
     ExpectThrows([&] {
       (void)s.Sql("SELECT COALESCE('ok', CASE WHEN true THEN CAST(NULL AS INT) ELSE NULL END) AS r");
-    }, ErrorCode::Type);
+    }, ErrorCode::Invalid, "'ok' cannot be converted to int32");
     ExpectThrows([&] {
       (void)s.Sql("SELECT CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END AS r").Collect();
     }, ErrorCode::Invalid);
