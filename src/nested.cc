@@ -128,6 +128,7 @@ CellValue DecodeCell(const Type& type, std::string_view bytes) {
 }
 uint64_t ListSize(NestedRow v) {
   if (!v.encoded.empty()) return Word(v.encoded, 0) / 8 - 1;
+  if (v.packed_fields) return v.size;
   const auto i = v.column->offset + v.row;
   return StringOffset(*v.column, i+1) - StringOffset(*v.column, i);
 }
@@ -143,7 +144,9 @@ CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
     if (last < first || last > v.encoded.size()) throw EngineError(ErrorCode::IO, "invalid nested aggregate offset");
     return DecodeCell(type.fields()[type.has_list_offsets() ? 0 : i].type, v.encoded.substr(first, last-first));
   }
-  if (v.packed_fields) return CellAt(type.fields()[i].type, v.packed_fields[i], v.row);
+  if (v.packed_fields)
+    return type.has_list_offsets() ? CellAt(type.fields().front().type, v.packed_fields[0], v.row + i)
+                                   : CellAt(type.fields()[i].type, v.packed_fields[i], v.row);
   const auto row = v.column->offset + v.row;
   if (type.has_list_offsets())
     return CellAt(type.fields().front().type, v.column->children->columns[0], StringOffset(*v.column, row) + i);
@@ -272,13 +275,202 @@ uint64_t ColumnRangeBytes(const Type& type, const Column& col, uint64_t start, u
   return size;
 }
 
-Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
-                      std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection) {
-  auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
+namespace {
+NestedScratch& NestedOf(KernelScratch& scratch, size_t slot) {
   auto* resource = scratch.slots.get_allocator().resource();
   auto& state = scratch.slots[slot].nested;
   if (!state) state = std::allocate_shared<NestedScratch>(std::pmr::polymorphic_allocator<NestedScratch>(resource), resource);
-  auto& nested = *state;
+  return *state;
+}
+
+// Rows of `type` in a slot, filled one by one. The others are null.
+class CellVector {
+ public:
+  CellVector(KernelScratch& scratch, size_t slot, const Type& type, uint64_t count)
+      : out_(scratch.slots[slot]), rows_(NestedOf(scratch, slot).rows) {
+    out_.validity.assign((count + 7) / 8, 0);
+    vector_.validity = out_.validity.data();
+    if (type.is_nested()) {
+      rows_.resize(count);
+      vector_.nested_rows = rows_.data();
+    } else if (type.has_byte_offsets()) {
+      out_.strings.resize(count);
+      vector_.strings = out_.strings.data();
+    } else if (type.id() == TypeId::Decimal128) {
+      out_.decimals.resize(count);
+      vector_.kind = Vector::Decimal128;
+      vector_.values = reinterpret_cast<const std::byte*>(out_.decimals.data());
+    } else {
+      out_.values.resize(count);
+      vector_.kind = type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
+      vector_.values = reinterpret_cast<const std::byte*>(out_.values.data());
+    }
+  }
+  void Set(uint64_t row, const CellValue& value) {
+    if (!value.valid) return;
+    bits::SetBitTo(out_.validity.data(), row, true);
+    if (vector_.nested_rows) rows_[row] = value.nested;
+    else if (vector_.strings) out_.strings[row] = value.text;
+    else if (vector_.kind == Vector::Decimal128) out_.decimals[row] = value.number;
+    else out_.values[row] = int64_t(value.number);
+  }
+  const Vector& vector() const { return vector_; }
+
+ private:
+  KernelScratch::Slot& out_;
+  std::pmr::vector<NestedRow>& rows_;
+  Vector vector_;
+};
+
+// Whether a cast of a part reads this one. It has no operand but that.
+bool ReadsPart(const BoundExpr& cast, size_t part) {
+  return cast.op == Op::CastPart ? cast.column == part : cast.left && ReadsPart(*cast.left, part);
+}
+
+// A field of `count` structs, row for row.
+Vector FieldVector(KernelScratch& scratch, const Type& type, const Vector& structs, size_t field,
+                   uint64_t count, Selection selection) {
+  const auto& part = type.fields()[field].type;
+  if (structs.packed_fields) return structs.packed_fields[field];
+  if (structs.nested_column) return ColumnVector(part, structs.nested_column->children->columns[field], structs.offset);
+  const auto slot = scratch.next++;
+  if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  CellVector cells(scratch, slot, part, count);
+  for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
+    const auto row = selection ? (*selection)[j] : j;
+    // A row with an error, such as one of a CASE, holds no struct.
+    if (IsValid(structs, row) && !(structs.errors && bits::GetBit(structs.errors, row)))
+      cells.Set(row, ChildAt(type, CellAt(type, structs, row).nested, field));
+  }
+  return cells.vector();
+}
+
+// Runs the casts of all parts, which read `parts`. A cast inside of one of them has its own.
+void EvaluateParts(KernelScratch& scratch, const BoundExpr& expr, const Vector* parts, uint64_t count,
+                   Selection selection, std::pmr::vector<Vector>& out) {
+  struct Restore {
+    KernelScratch& scratch;
+    const Vector* outer;
+    ~Restore() { scratch.parts = outer; }
+  } restore{scratch, std::exchange(scratch.parts, parts)};
+  out.clear();
+  out.reserve(expr.part_casts.size() + 1);
+  for (const auto& cast : expr.part_casts) out.push_back(Evaluate(scratch, *cast, {}, 0, count, selection));
+}
+
+// Converts the parts of all rows at once, with the cast that a column of their type would take.
+Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, const Vector& value,
+                  uint64_t count, Selection selection) {
+  const auto& from = expr.left->type;
+  const bool lists = from.has_list_offsets(), try_cast = (expr.value & 2) != 0;
+  auto& nested = NestedOf(scratch, slot);
+  const auto each_row = [&](auto&& visit) {
+    for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const uint64_t row = selection ? (*selection)[j] : j;
+      if (IsValid(value, row) && !(value.errors && bits::GetBit(value.errors, row))) visit(row);
+    }
+  };
+  auto* resource = scratch.slots.get_allocator().resource();
+  std::pmr::vector<Vector> parts(resource);
+  nested.rows.assign(count, {});
+  uint64_t elements = 0;
+  if (lists) {
+    const auto& item = from.fields().front().type;
+    Vector items;
+    // The elements of a column are read where they are. But if a filter left few of them, these are
+    // collected first, so that the others cost neither time nor memory.
+    const auto* column = value.nested_column;
+    const auto first = column ? StringOffset(*column, value.offset) : 0;
+    if (column) {
+      elements = StringOffset(*column, value.offset + count) - first;
+      uint64_t wanted = 0;
+      if (selection) each_row([&](uint64_t row) { wanted += ListSize(CellAt(from, value, row).nested); });
+      if (selection && wanted < elements / 2) column = nullptr;
+    }
+    if (column) {
+      items = ColumnVector(item, column->children->columns[0], first);
+      each_row([&](uint64_t row) {
+        const auto start = StringOffset(*column, value.offset + row);
+        nested.rows[row] = {.row = uint64_t(start - first), .size = uint64_t(StringOffset(*column, value.offset + row + 1) - start)};
+      });
+    } else {
+      elements = 0;
+      each_row([&](uint64_t row) {
+        nested.rows[row] = {.row = elements, .size = ListSize(CellAt(from, value, row).nested)};
+        elements += nested.rows[row].size;
+      });
+      const auto items_slot = scratch.next++;
+      if (items_slot == scratch.slots.size()) scratch.slots.emplace_back(resource);
+      CellVector cells(scratch, items_slot, item, elements);
+      each_row([&](uint64_t row) {
+        const auto list = CellAt(from, value, row).nested;
+        for (uint64_t i = 0; i < nested.rows[row].size; ++i) cells.Set(nested.rows[row].row + i, ChildAt(from, list, i));
+      });
+      items = cells.vector();
+    }
+    if (from.id() == TypeId::kMap) {
+      for (size_t field = 0; field < 2; ++field) parts.push_back(FieldVector(scratch, item, items, field, elements, {}));
+    } else parts.push_back(items);
+  } else {
+    parts.resize(from.fields().size());
+    for (size_t field = 0; field < parts.size(); ++field)
+      if (std::ranges::any_of(expr.part_casts, [&](const auto& cast) { return ReadsPart(*cast, field); }))
+        parts[field] = FieldVector(scratch, from, value, field, count, selection);
+  }
+  EvaluateParts(scratch, expr, parts.data(), lists ? elements : count, lists ? Selection{} : selection, nested.fields);
+
+  auto& out = scratch.slots[slot];
+  out.validity.assign((count + 7) / 8, 0);
+  out.errors.assign((count + 7) / 8, 0);
+  Vector result{.validity = out.validity.data(), .errors = out.errors.data()};
+  if (value.errors) {
+    for (uint64_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const uint64_t row = selection ? (*selection)[j] : j;
+      if (!bits::GetBit(value.errors, row)) continue;
+      bits::SetBitTo(out.errors.data(), row, true);
+      bits::SetBitTo(out.validity.data(), row, true);
+    }
+  }
+  const auto failed = [&](uint64_t part) {
+    return std::ranges::any_of(nested.fields, [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, part); });
+  };
+  if (!lists) {
+    each_row([&](uint64_t row) {
+      bits::SetBitTo(out.validity.data(), row, true);
+      if (failed(row)) bits::SetBitTo(out.errors.data(), row, true);
+    });
+    result.packed_fields = nested.fields.data();
+    return result;
+  }
+  const bool map = from.id() == TypeId::kMap;
+  const bool can_fail = std::ranges::any_of(nested.fields, [](const Vector& v) { return v.errors != nullptr; });
+  each_row([&](uint64_t row) {
+    auto& list = nested.rows[row];
+    bool error = false, valid = true;
+    for (uint64_t i = list.row; i < list.row + list.size && (can_fail || map); ++i) {
+      error |= can_fail && failed(i);
+      // A key that TRY_CAST cannot convert leaves no map.
+      if (map && !IsValid(nested.fields[0], i)) {
+        valid = false;
+        error |= !try_cast;
+      }
+    }
+    bits::SetBitTo(out.validity.data(), row, valid || error);
+    if (error) bits::SetBitTo(out.errors.data(), row, true);
+  });
+  if (map) nested.fields.push_back({.packed_fields = nested.fields.data()});
+  for (auto& list : nested.rows) list.packed_fields = &nested.fields.back();
+  result.nested_rows = nested.rows.data();
+  return result;
+}
+}  // namespace
+
+Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
+                      std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection) {
+  auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
+  if (expr.op == Op::Cast) return CastNested(scratch, slot, expr, operand(*expr.left), count, selection);
+  auto* resource = scratch.slots.get_allocator().resource();
+  auto& nested = NestedOf(scratch, slot);
   Vector result;
   if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey)
     throw EngineError(ErrorCode::Internal, "a nested key is part of another expression");

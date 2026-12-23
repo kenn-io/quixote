@@ -107,7 +107,7 @@ def test_filter_and_sort(case):
 
 def test_joins_repeat_rows(case):
     rng, session, source = case
-    # Half of the numbers past the end find nothing.
+    # The numbers past the end find nothing.
     picked = [rng.randrange(ROWS + 20) for _ in range(500)]
     session.register("p", pa.table({"pos": range(500), "id": picked}))
     found = [i for i in picked if i < ROWS]
@@ -123,10 +123,10 @@ def test_windows_and_groups(case):
     check(session, f"SELECT {calls} FROM t ORDER BY id", source, [None] * 3 + list(range(ROWS - 3)))
     calls = ", ".join(f"arg_max({name}, id) AS {name}" for name in TYPES)
     last = sorted(range(ROWS - 9, ROWS), key=lambda i: i % 9)
+    got = pa.table(session.sql(f"SELECT {calls} FROM t GROUP BY id % 9 ORDER BY id % 9").stream())
     # An aggregate skips the rows where its value is null.
     for name in TYPES:
         values = source[name].to_pylist()
-        got = pa.table(session.sql(f"SELECT {calls} FROM t GROUP BY id % 9 ORDER BY id % 9").stream())
         for group, value in zip(last, got[name].to_pylist(), strict=True):
             rows = [i for i in range(group % 9, ROWS, 9) if values[i] is not None]
             assert value == (values[rows[-1]] if rows else None), name
@@ -152,6 +152,18 @@ REQUIRED = pa.struct(
 )
 
 
+def required_rows(hidden):
+    """Three structs, the second NULL. With `hidden` it has values in storage, and a null that its list may not hold."""
+    if not hidden:
+        values = [{"a": 1, "t": "x", "s": {"x": 1, "y": None}, "l": [1]}, None, {"a": 2, "t": "", "s": {"x": 2, "y": 3}, "l": []}]
+        return pa.array(values, REQUIRED)
+    items = pa.ListArray.from_arrays(pa.array([0, 1, 3, 3], pa.int32()), pa.array([1, 7, None], pa.int32()), type=REQUIRED.field("l").type)
+    inner = pa.StructArray.from_arrays([pa.array([1, 9, 2], pa.int8()), pa.array([None, 9, 3], pa.int8())], fields=list(REQUIRED.field("s").type))
+    fields = [pa.array([1, 9, 2], pa.int32()), pa.array(["x", "hidden", ""]), inner, items]
+    return pa.StructArray.from_arrays(fields, fields=list(REQUIRED), mask=pa.array([False, True, False]))
+
+
+@pytest.mark.parametrize("hidden", [False, True])
 @pytest.mark.parametrize(
     "query",
     [
@@ -162,13 +174,26 @@ REQUIRED = pa.struct(
         "SELECT id, v FROM q WHERE id <> 1",
     ],
 )
-def test_a_null_struct_has_no_null_in_a_required_field(query):
-    values = [{"a": 1, "t": "x", "s": {"x": 1, "y": None}, "l": [1]}, None, {"a": 2, "t": "", "s": {"x": 2, "y": 3}, "l": []}]
+def test_a_null_struct_has_no_null_in_a_required_field(query, hidden):
     with qe.Session(qe.Runtime(cpu_threads=1)) as session:
-        session.register("q", pa.table({"id": [1, 2, 3], "v": pa.array(values, REQUIRED)}))
+        session.register("q", pa.table({"id": [1, 2, 3], "v": required_rows(hidden)}))
         session.register("r", pa.table({"id": [3, 9, 2, 1]}))
         out = pa.table(session.sql(query).collect())["v"].combine_chunks()
     assert out.type == REQUIRED and out.null_count > 0
     for name in ("a", "t", "s", "l"):
         assert out.field(name).null_count == 0
     assert out.field("s").field("x").null_count == 0
+    # What the NULL struct has in storage stays behind.
+    assert out.field("l").values.to_pylist() == [1] * out.to_pylist().count({"a": 1, "t": "x", "s": {"x": 1, "y": None}, "l": [1]})
+    assert "hidden" not in out.field("t").to_pylist()
+
+
+def test_a_join_does_not_repeat_the_hidden_list_of_a_null_struct():
+    """2,500 copies of the list would have more elements than its offsets can count."""
+    lists = pa.array([[0] * 1_000_000], pa.list_(pa.int32()))
+    rows = pa.StructArray.from_arrays([lists], ["l"], mask=pa.array([True]))
+    with qe.Session(qe.Runtime(cpu_threads=1)) as session:
+        session.register("t", pa.table({"id": [1], "s": rows}))
+        session.register("p", pa.table({"id": [1] * 2500}))
+        out = pa.table(session.sql("SELECT s FROM p JOIN t USING (id)").collect())["s"]
+    assert out.null_count == len(out) == 2500

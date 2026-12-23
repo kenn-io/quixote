@@ -101,7 +101,7 @@ FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<co
   if (key.is_floating()) {
     const double real = literal.type.is_floating() ? FloatValue(literal.value, literal.type)
         : literal.type.id() == TypeId::Decimal128
-            ? static_cast<double>(literal.decimal) / static_cast<double>(DecimalPower(literal.type.scale()))
+            ? DecimalToFloat64(literal.decimal, literal.type.scale())
             : static_cast<double>(IntegerOffset(literal));
     return {.kind = FrameEdge::Offset, .real = real};
   }
@@ -907,7 +907,7 @@ class ValueInFrame : public FrameFunction {
     if (type.is_nested()) {
       return PackCells(context_.budget, type, input.count, [&](size_t i) {
         return picked_[i] == kNoRow ? CellValue{} : column.Cell(picked_[i]);
-      });
+      }, &input.interrupt.query);
     }
     if (type.has_byte_offsets()) {
       const StringValue missing = fallback ? StringValue(fallback->text) : std::nullopt;

@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:28:31Z" }
 ---
 
 # C++
@@ -183,7 +183,13 @@ wrong results:
 Do not start or read a query on the same runtime inside `open` or `Next()`.
 `Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
 destructors or release callbacks, and do not let `RequestCancel()` take a lock
-that a waiting `Next()` holds, or the query hangs.
+that a waiting `Next()` holds, or the query hangs. The same goes for a lock that you
+hold on a thread of your own while you call `Cancel()` or `Close()`, or destroy a stream,
+a session or a runtime: all of these can call `RequestCancel()` and destroy sources before
+they return. Starting a query and releasing a batch never do. Code that Quixote calls,
+such as `Next()` or a release callback, may call `Session::Cancel()` too. Quixote then
+calls `RequestCancel()` on another thread, or after your code has returned, so do not wait
+for it there.
 
 ## Look up tables on demand
 
@@ -218,12 +224,13 @@ The program prints `lookup: eu.orders` and `total=55`.
   persistent view cannot use the catalog.
 - **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
   copy from it into tables of the session.
-- **Lifetime.** `UnregisterCatalog(name)`, a new registration of the name and
-  `Session::Close()` make the session drop the function. Queries that are already
-  planned keep working. These calls do not wait: a statement on another thread can
-  still call the function and holds it until the statement ends. So let the function
-  own what it uses, for example through a `std::shared_ptr`. The session is the
-  exception. Capture it by reference, or the two keep each other alive.
+- **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
+  session drop the function. Queries that are already planned keep working.
+  `Session::Close()` drops it too. It also cancels the queries of the session and waits
+  for them, and no other can start. None of these calls waits for the function: a
+  statement on another thread can still call it and holds it until the statement ends.
+  So let the function own what it uses, for example through a `std::shared_ptr`. The
+  session is the exception. Capture it by reference, or the two keep each other alive.
 
 ## Call your own function
 
@@ -347,8 +354,19 @@ succeeds with a null array release callback.
 
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
-Call `Next()`, `WaitFor()` and `Close()` from your own threads, not inside a
-callback.
+Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
+the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
+`RequestCancel()`, and the destructors of sources and functions.
+
+Such code can own a stream, a session or a runtime, and can be the last to give it up.
+The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
+their sources is called on another thread meanwhile, or when your code returns. Memory
+and sources stay until the queries have ended. The threads of a runtime end in the
+background in that case. If your program must know that all is over before it exits, keep
+the runtime in your own code and close it there.
+
+If the stream or session belongs to another runtime, its destructor waits as usual. Two
+runtimes whose sources wait for each other in this way hang.
 
 ## Window functions
 

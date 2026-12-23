@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -338,6 +338,11 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_footer COMMAND parquet_footer_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(parquet_footer PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_first_statement_test tests/native/parquet_first_statement_test.cc tests/support/failing_new.cc)
+    target_include_directories(parquet_first_statement_test PRIVATE src tests/support)
+    target_link_libraries(parquet_first_statement_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_first_statement COMMAND parquet_first_statement_test)
+    set_tests_properties(parquet_first_statement PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(parquet_write_bounds_test tests/native/parquet_write_bounds_test.cc)
     target_include_directories(parquet_write_bounds_test PRIVATE src tests/support)
     target_link_libraries(parquet_write_bounds_test PRIVATE Quixote::parquet)
@@ -594,6 +599,10 @@ if(BUILD_TESTING)
   target_include_directories(join_lookup_test PRIVATE src tests/support)
   target_link_libraries(join_lookup_test PRIVATE Quixote::core)
   add_test(NAME join_lookup COMMAND join_lookup_test)
+  add_executable(series_index_test tests/native/series_index_test.cc)
+  target_include_directories(series_index_test PRIVATE src tests/support)
+  target_link_libraries(series_index_test PRIVATE Quixote::core)
+  add_test(NAME series_index COMMAND series_index_test)
   add_executable(ordered_scan_test tests/native/ordered_scan_test.cc)
   target_include_directories(ordered_scan_test PRIVATE src tests/support)
   target_link_libraries(ordered_scan_test PRIVATE Quixote::core)
@@ -887,6 +896,11 @@ if(BUILD_TESTING)
       endif()
     endif()
   endforeach()
+  add_executable(failed_merge_test tests/native/failed_merge_test.cc)
+  target_include_directories(failed_merge_test PRIVATE src tests/support)
+  target_link_libraries(failed_merge_test PRIVATE Quixote::core)
+  add_test(NAME failed_merge COMMAND failed_merge_test)
+  set_tests_properties(failed_merge PROPERTIES LABELS core TIMEOUT 60)
   add_executable(spill_test tests/native/spill_test.cc)
   target_include_directories(spill_test PRIVATE src tests/support)
   target_link_libraries(spill_test PRIVATE Quixote::core)

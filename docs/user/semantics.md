@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:50:18Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # Behavior and limits
@@ -89,6 +89,11 @@ null for a missing key, a null key or a null map. Arrow maps can contain
 duplicate keys. Quixote returns the first matching entry. DuckDB 2.0.1
 rejects duplicate keys and null keys when constructing a map.
 
+A cast between two list types, two maps or two structs converts the parts. Structs
+match their fields by name: a new field is null, and others are left out. It is an
+error if a part that can be null goes into one that cannot. `try_cast` makes a
+part null that it cannot convert, or the whole map if that part is a key.
+
 A list, struct or map can be a key of a group, of `distinct` and of `UNION`,
 `INTERSECT` and `EXCEPT`. Equal keys are equal as above, two NaN are equal, and
 so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
@@ -117,7 +122,8 @@ Integer casts check the destination range. Cast to Utf8 for base-ten text.
 
 Two Float32 operands produce Float32 for addition, subtraction, multiplication and
 division. Combining Float32 with another numeric type uses Float64. All other
-divisions, floating-point sums and averages return Float64. Decimal sum uses precision 38 and keeps
+divisions, floating-point sums and averages return Float64. A decimal becomes the nearest
+Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
 between numeric types; reducing a decimal's scale truncates toward zero. Use
