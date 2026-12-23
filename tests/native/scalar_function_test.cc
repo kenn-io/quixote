@@ -13,6 +13,7 @@
 #include <latch>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,6 +27,7 @@
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
+#include "runtime.h"
 #include "sql/ast.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
@@ -452,6 +454,68 @@ void ACancelDuringOpenPreventsTheCall() {
   CHECK(code == ErrorCode::Cancelled && calls == 0);
 }
 
+void AStepWakesOthersWithoutItsLocks() {
+  // A thread that wakes a query can have to run the cancel hook of any query that is ending, and
+  // the hook can lead to the step that wakes. This puts such a hook in line: another thread
+  // cancels two queries, and the hook of the first one keeps it busy.
+  for (const bool ended : {false, true}) {
+    auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+    Session session(runtime, 8 << 20), cancelled(runtime, 8 << 20);
+    const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+    const auto function = std::make_shared<const detail::HostFunction>(detail::HostFunction{
+        "acme_same", {Type::Int64}, Type::Int64, [] {
+          return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
+        }});
+    // A step whose input has a batch and a producer that waits for room, or has come to its end.
+    auto channel = std::make_shared<detail::OutputState>(), output = std::make_shared<detail::OutputState>();
+    channel->internal_sink = output->internal_sink = true;
+    if (ended) channel->finished = true;
+    else channel->PushBatch(FixtureBatch(schema, {{1}}));
+    channel->producer_blocked = !ended;
+    const auto bound = detail::BindCall(detail::BindInput(schema), function, {Col("x")}, "y");
+    const auto step = detail::MakeCallPipeline(std::make_shared<detail::Input>(schema, channel), bound.upstream, output, 8 << 20);
+
+    const auto idle = [](detail::QueryState&, std::size_t) { return detail::InvokeResult::Waiting; };
+    std::latch busy{1}, release{1}, parked{1}, go{1};
+    std::thread::id hooked, stepped;
+    auto first = detail::RuntimeAccess::Start(cancelled, idle, {}, [&] {
+      busy.count_down();
+      release.wait();
+    });
+    auto second = detail::RuntimeAccess::Start(cancelled, idle, {}, [&] {
+      hooked = std::this_thread::get_id();
+      step.cancel_sources();
+    });
+    std::atomic<bool> done{false};
+    auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+      if (context) {
+        if (!done) parked.count_down();
+        return done ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+      }
+      if (done) return detail::InvokeResult::Finished;
+      go.wait();
+      stepped = std::this_thread::get_id();
+      done = true;
+      return step.invoke(state, context);  // Hangs if it wakes with a lock that the hook needs.
+    }, {}, {}, 2);
+    parked.wait();
+    // Only one worker is free, so once it has run this query the context above is parked.
+    detail::RuntimeAccess::Start(session, [](detail::QueryState&, std::size_t) {
+      return detail::InvokeResult::Finished;
+    })->Wait();
+    std::thread canceller([&] { cancelled.Cancel(); });
+    busy.wait();
+    go.count_down();
+    // The call itself is cancelled now, if there was one to make.
+    if (ended) query->Wait();
+    else CHECK(Fails([&] { query->Wait(); }).code() == ErrorCode::Cancelled);
+    CHECK(hooked == stepped && hooked != std::thread::id());
+    release.count_down();
+    canceller.join();
+    for (const auto& other : {first, second}) CHECK(Fails([&] { other->Wait(); }).code() == ErrorCode::Cancelled);
+  }
+}
+
 void ALimitStopsACallItDoesNotNeed() {
   // The host can throw then, or return whatever it has.
   for (const bool throwing : {true, false}) {
@@ -532,7 +596,9 @@ void ALimitSparesLaterBatches() {
 void QueriesShareOneIoThread() {
   // A call holds the I/O thread only while it runs. If it waited for input or for room, the
   // steps around it could not go on: other calls, and sorts that spill.
-  const auto runtime = MakeTestRuntime({2, 1, 64 << 20, std::filesystem::temp_directory_path(), 1ULL << 30});
+  // The engine refuses a spill directory below a symbolic link, which macOS has here.
+  const auto directory = std::filesystem::canonical(std::filesystem::temp_directory_path());
+  const auto runtime = MakeTestRuntime({2, 1, 64 << 20, directory, 1ULL << 30});
   constexpr int64_t kRows = 2000;
   std::vector<Batch> batches;
   for (int64_t first = 0; first < kRows; first += 100) {
@@ -595,7 +661,8 @@ void DecimalsFromParquetArriveWhole() {
   // A scan keeps decimals of few digits in 4 or 8 bytes. Arrow has 16.
   Fixture f;
   EnableParquetSql(f.session);
-  const auto path = std::filesystem::temp_directory_path() / "quixote_scalar_function_test.parquet";
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("quixote_scalar_function_" + std::to_string(std::random_device{}()) + ".parquet");
   const auto file = "'" + path.string() + "'";
   f.session.Execute("COPY (SELECT id, CAST(x AS DECIMAL(9, 2)) AS small, CAST(x AS DECIMAL(18, 1)) AS large FROM t) TO " +
                     file + " (FORMAT PARQUET)");
@@ -785,6 +852,7 @@ int main() {
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
+      {"wake", AStepWakesOthersWithoutItsLocks},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},
 #endif

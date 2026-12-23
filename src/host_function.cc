@@ -21,36 +21,14 @@ class CallStep {
 
   InvokeResult Invoke(QueryState& query, size_t index, const std::shared_ptr<CallStep>& self) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    std::shared_ptr<FunctionEvaluator> done;  // Destroyed without the lock.
-    {
-      std::lock_guard lock(mutex_);
-      if (calling_) return InvokeResult::Waiting;
-      {
-        std::lock_guard out(output_->mutex);
-        if (output_->failed) return InvokeResult::Cancelled;
-        if (output_->stopped) return InvokeResult::Finished;
-        // Start the next call only once the last result is taken, so that a LIMIT above
-        // finds few calls it did not need.
-        if (output_->batch) return output_->BlockProducer();
-        if (ready_) {
-          output_->CountOutput(ready_->num_rows());
-          output_->PushBatch(std::move(*ready_));
-          ready_.reset();
-          output_->Notify();
-          return InvokeResult::Ready;
-        }
-      }
-      if (!rows_ && !TakeRows(query)) {
-        if (!ended_) return InvokeResult::Waiting;
-        const std::scoped_lock both(cancel_mutex_, output_->mutex);
-        done = std::move(evaluator_);
-        output_->finished = true;
-        output_->Notify();
-        query.Wake();
-        return InvokeResult::Finished;
-      }
-      calling_ = true;
-    }
+    bool wake = false;
+    std::shared_ptr<FunctionEvaluator> done;
+    const auto result = Prepare(wake, done);
+    done.reset();
+    // No lock may be held here. A wake can run the cancel hook of a query in this thread, and
+    // that can be RequestCancel() of this step.
+    if (wake) query.Wake();
+    if (result) return *result;
     // Nobody else touches rows_ and position_ while calling_ is set.
     const auto position = position_, count = std::min(max_rows_, rows_->num_rows() - position);
     const auto budget = query.budget();
@@ -88,6 +66,40 @@ class CallStep {
   }
 
  private:
+  // Everything before a call. Returns nothing when this context is to make one: it has rows
+  // then, and calling_ keeps the others away. Otherwise returns what the context does next.
+  // `wake` says whether others can go on, and `done` is the evaluator at the end of the input.
+  std::optional<InvokeResult> Prepare(bool& wake, std::shared_ptr<FunctionEvaluator>& done) {
+    std::lock_guard lock(mutex_);
+    if (calling_) return InvokeResult::Waiting;
+    {
+      std::lock_guard out(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (output_->stopped) return InvokeResult::Finished;
+      // Start the next call only once the last result is taken, so that a LIMIT above finds
+      // few calls it did not need.
+      if (output_->batch) return output_->BlockProducer();
+      if (ready_) {
+        output_->CountOutput(ready_->num_rows());
+        output_->PushBatch(std::move(*ready_));
+        ready_.reset();
+        output_->Notify();
+        return InvokeResult::Ready;
+      }
+    }
+    if (rows_ || TakeRows(wake)) {
+      calling_ = true;
+      return {};
+    }
+    if (!ended_) return InvokeResult::Waiting;
+    const std::scoped_lock both(cancel_mutex_, output_->mutex);
+    done = std::move(evaluator_);
+    output_->finished = true;
+    output_->Notify();
+    wake = true;
+    return InvokeResult::Finished;
+  }
+
   // A step whose rows nobody needs is not run again, but its query can go on for long. The host
   // gets its evaluator back when the last call is over.
   void DropIfStopped() noexcept {
@@ -101,16 +113,14 @@ class CallStep {
   }
 
   // With mutex_ held. Returns whether there are rows now; sets ended_ if none will come.
-  bool TakeRows(QueryState& query) {
+  bool TakeRows(bool& wake) {
     auto& source = *input_->channel;
-    bool wake = false;
     std::optional<Batch> batch;
     do {
       std::lock_guard lock(source.mutex);
       batch = source.TakeBatch(&wake);
       ended_ = !batch && source.finished;
     } while (batch && !batch->num_rows());
-    if (wake) query.Wake();
     if (!batch) return false;
     if (output_->op) output_->op->Input(batch->num_rows());
     rows_ = std::move(batch);
