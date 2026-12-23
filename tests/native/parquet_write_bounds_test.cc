@@ -102,9 +102,41 @@ void BoundsOutliveTheirGroups() {
     }
   }
 }
+
+// A row group with nothing but empty text has bounds of no bytes. A join on text
+// whose build side holds a join must not read them as numbers.
+void JoinOnEmptyText() {
+  const auto dir = MakeTestDirectory("quixote-empty-bounds");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  const auto path = (dir / "text.parquet").string();
+  const Schema schema{{{"part", Type::Int64, false, {}}, {"name", Type::Utf8}}, {}};
+  constexpr size_t rows = 64;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  std::vector<Cell> parts;
+  std::vector<std::string> names;
+  for (size_t r = 0; r < rows; ++r) {
+    parts.push_back(r % 2);
+    names.push_back(r < 8 ? "" : std::to_string(100 + r));
+  }
+  const Schema numbers{{schema.fields[0]}, {}};
+  std::array columns{Columns(FixtureBatch(numbers, {parts}))[0],
+                     MakeStrings(budget, rows, 1, [&](size_t r) -> StringValue { return names[r]; })};
+  auto runtime = MakeTestRuntime({2, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, rows, columns)})), path,
+               {.row_group_rows=8, .page_rows=8});
+  const Schema keys{{{"p", Type::Int64, false, {}}}, {}};
+  auto build = ScanParquet(session, path).Join(
+      session.FromTable(Table::FromBatches(keys, {FixtureBatch(keys, {{0, 1}})})), {"part"}, {"p"});
+  auto result = ScanParquet(session, path).Select({Col("name").Alias("key")})
+      .Join(build, {"key"}, {"name"}).Select({CountRows()}).Collect();
+  // The eight empty names match each other, and every other name itself.
+  CHECK(Values(result) == (std::vector<Cell>{8 * 8 + 56}));
+}
 }
 
 int main() {
   CutByteBounds();
   BoundsOutliveTheirGroups();
+  JoinOnEmptyText();
 }

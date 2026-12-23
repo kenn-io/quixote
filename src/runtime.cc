@@ -7,6 +7,8 @@
 #include "host_function.h"
 #include "shared_subplan.h"
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <list>
 #include <string>
@@ -689,6 +691,21 @@ struct RuntimeState : MemoryObserver {
     });
   }
 
+  std::size_t CancelQueries(std::chrono::milliseconds wait) {
+    if (IsForkedChild()) return 0;
+    CheckExternal();
+    {
+      std::lock_guard lock(mutex);
+      for (const auto& query : queries) CancelLocked(*query);
+    }
+    Pump();
+    std::unique_lock lock(mutex);
+    changed.wait_for(lock, wait, [&] { return queries.empty(); });
+    std::size_t tasks = 0;
+    for (const auto& query : queries) tasks += std::max<std::size_t>(1, query->pending_ + query->hook_running_);
+    return tasks;
+  }
+
   void Close() {
     if (IsForkedChild()) {
       closed = true;
@@ -957,6 +974,9 @@ std::shared_ptr<MemoryLedger> RuntimeAccess::Ledger(const SessionBinding& bindin
   return binding.runtime->state_->ledger;
 }
 
+std::size_t RuntimeAccess::CancelQueries(Runtime& runtime, std::chrono::milliseconds wait) {
+  return runtime.state_->CancelQueries(wait);
+}
 SessionBinding RuntimeAccess::Bind(const Session& session) {
   return {session.runtime_, session.state_};
 }

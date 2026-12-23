@@ -12,8 +12,8 @@
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
 #include "parquet/file.h"
-#include "scan.h"
 #endif
+#include "scan.h"
 #include "test_platform.h"
 
 #include <algorithm>
@@ -25,6 +25,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -2097,6 +2098,66 @@ void TopKUnselectedSortKeyTests() {
   CHECK(empty.schema().fields[0].name == "id");
 }
 
+// Estimates for a join read the bounds of the columns they use and of no others. In a file
+// with many row groups and columns, reading them all takes most of the time to plan.
+void EstimatesAskForTheColumnsTheyUseTests() {
+  struct RecordingScan final : detail::ScanPlan {
+    const Schema fields{{{"k", Type::Int64, false, {}}, {"j", Type::Int64, false, {}}, {"d", Type::Int64, false, {}},
+                         {"v", Type::Int64, false, {}}, {"w", Type::Int64, false, {}}}, {}};
+    mutable std::set<std::string> asked;
+    const Schema& schema() const override { return fields; }
+    std::optional<detail::ScanFilterEstimate> EstimateScan(
+        std::span<const std::shared_ptr<const detail::BoundExpr>>, const std::vector<bool>& wanted) const override {
+      CHECK(wanted.size() == fields.fields.size());
+      detail::ScanFilterEstimate out{1000, 1000, 1, 1, std::vector<detail::ScanColumnStats>(wanted.size())};
+      for (size_t c = 0; c < wanted.size(); ++c) {
+        if (!wanted[c]) continue;
+        asked.insert(fields.fields[c].name);
+        out.columns[c] = {true, 0, 999, 0, true, 0, 999};
+      }
+      return out;
+    }
+    std::unique_ptr<detail::ScanState> Open(std::shared_ptr<detail::QueryBudget>, const detail::ScanProjection&, size_t,
+                                            std::span<const detail::ScanKeyFilter>) const override {
+      throw std::logic_error("planning opened a scan");
+    }
+  };
+  Session session(MakeTestRuntime({2, 1, 32 << 20}), 16 << 20);
+  const auto a = std::make_shared<RecordingScan>(), b = std::make_shared<RecordingScan>();
+  session.RegisterQuery("a", detail::QueryAccess::Make(session, std::make_shared<detail::Input>(a)));
+  session.RegisterQuery("b", detail::QueryAccess::Make(session, std::make_shared<detail::Input>(b)));
+  using Names = std::set<std::string>;
+  int wrong = 0;
+  const auto check = [&](const std::string& sql, const Names& from_a, const Names& from_b) {
+    a->asked.clear();
+    b->asked.clear();
+    (void)session.Sql(sql).Explain();
+    if (a->asked == from_a && b->asked == from_b) return;
+    std::cerr << sql << "\n a:";
+    for (const auto& name : a->asked) std::cerr << ' ' << name;
+    std::cerr << "\n b:";
+    for (const auto& name : b->asked) std::cerr << ' ' << name;
+    std::cerr << '\n';
+    ++wrong;
+  };
+  check("SELECT sum(a.v) FROM a JOIN b ON a.k = b.j", {"k"}, {"j"});
+  check("SELECT sum(a.v) FROM a, b WHERE a.k = b.k AND a.j = b.j AND a.d < 5", {"k", "j", "d"}, {"k", "j"});
+  // These joins only compare the sizes of their inputs.
+  check("SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.d IS NULL", {}, {"d"});
+  check("SELECT sum(a.v) FROM a JOIN b ON a.k + a.d = b.k", {}, {});
+  // The number of groups comes from their keys, and a condition on a sum needs its column.
+  check("SELECT q.s FROM (SELECT k AS x, d, sum(v) AS s FROM a GROUP BY k, d) q JOIN b ON q.x = b.k", {"k", "d"}, {"k"});
+  check("SELECT q.s FROM (SELECT k AS x, sum(v) AS s FROM a GROUP BY k HAVING sum(v) > 5000) q JOIN b ON q.x = b.k",
+        {"k", "v"}, {"k"});
+  check("SELECT v FROM a WHERE k IN (SELECT j FROM b WHERE d > 5)", {}, {"d"});
+  check("SELECT v FROM a WHERE v > (SELECT avg(w) FROM b WHERE b.k = a.k)", {}, {"k"});
+  // One table under two names, each compared by another column.
+  check("WITH c AS (SELECT * FROM a WHERE d < 5) SELECT x.v FROM c x JOIN c y ON x.k = y.j JOIN b ON y.k = b.w",
+        {"k", "j", "d"}, {"w"});
+  check("SELECT q.v FROM (SELECT k, v FROM a UNION ALL SELECT j, w FROM a) q JOIN b ON q.k = b.k", {}, {"k"});
+  CHECK(wrong == 0);
+}
+
 void JoinOrderingAndBuildFlipTests() {
   auto rt = MakeTestRuntime({2, 1, 32 << 20});
   Session s(rt, 16 << 20);
@@ -3115,6 +3176,7 @@ int main() {
   ReviewRegressionTests();
   ConstantFoldingAndDecimalLiteralTests();
   TopKUnselectedSortKeyTests();
+  EstimatesAskForTheColumnsTheyUseTests();
   JoinOrderingAndBuildFlipTests();
   CorrelatedAggregateDemandTests();
 #ifdef QUIXOTE_TEST_PARQUET

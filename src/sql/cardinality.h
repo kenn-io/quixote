@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <optional>
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -12,7 +14,7 @@ struct QueryStats {
   double rows = 0.0;
   double base_rows = 0.0;
   bool has_parquet_probe = false;
-  // Full-domain NDV per output column (std::nullopt when unknown).
+  // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
 };
 
@@ -21,8 +23,10 @@ struct JoinCardEstimate {
   double base_rows = 0.0;
 };
 
-// Metadata-only cardinality and column-NDV estimation (performs no data I/O).
-QueryStats EstimateQueryStats(const Query& query);
+// Metadata-only cardinality and column-NDV estimation (performs no data I/O). It gives
+// the NDV of the output columns named in `columns`, and reads the bounds of no others,
+// apart from those that decide how many rows there are.
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns = {});
 double EstimateCardinality(const Query& query);
 
 // Estimate output (rows, base_rows) for an equi-join on pairs of (left_ndv, right_ndv).
