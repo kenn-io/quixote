@@ -1,0 +1,190 @@
+"""Casts of lists, structs and maps, and the names of their types in SQL, against DuckDB."""
+import random
+
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+PAIR = pa.struct([("a", pa.int64()), ("b", pa.string())])
+N = pa.table({
+    "i": [1, 2, 3, 4],
+    "l": pa.array([[1, 200], None, [], [None, 3]], pa.list_(pa.int64())),
+    "ls": pa.array([["1", "x"], None, [], ["7"]], pa.list_(pa.string())),
+    "ll": pa.array([[[1], [2, 3]], None, [None, []], [[4]]], pa.large_list(pa.list_(pa.int32()))),
+    "st": pa.array([{"a": 1, "b": "x"}, None, {"a": None, "b": "7"}, {"a": 300, "b": "8"}], PAIR),
+    "lst": pa.array([[{"a": 1, "b": "5"}], None, [None, {"a": 2, "b": None}], []], pa.list_(PAIR)),
+    "m": pa.array([[("1", 1)], None, [], [("2", 500), ("3", None)]], pa.map_(pa.string(), pa.int64())),
+    "mx": pa.array([[("1", 1)], None, [], [("x", 5)]], pa.map_(pa.string(), pa.int64())),
+})
+
+
+@pytest.fixture(scope="module")
+def session():
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as opened:
+        opened.register("n", N)
+        yield opened
+
+
+@pytest.fixture(scope="module")
+def duck():
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect() as con:
+        con.register("n", N)
+        yield con
+
+
+def shape(kind):
+    """A type without the names that an engine gives to list elements and map entries."""
+    if pa.types.is_list(kind) or pa.types.is_large_list(kind):
+        return [shape(kind.value_type)]
+    if pa.types.is_struct(kind):
+        return {kind.field(i).name: shape(kind.field(i).type) for i in range(kind.num_fields)}
+    if pa.types.is_map(kind):
+        return (shape(kind.key_type), shape(kind.item_type))
+    return kind
+
+
+def expect_duckdb(session, duck, sql):
+    ours, theirs = pa.table(session.sql(sql).collect()), duck.sql(sql).to_arrow_table()
+    ours.validate(full=True)
+    assert ours.to_pylist() == theirs.to_pylist()
+    assert [shape(kind) for kind in ours.schema.types] == [shape(kind) for kind in theirs.schema.types]
+    return ours
+
+
+@pytest.mark.parametrize("kind", [
+    "INTEGER[]", "integer [ ]", "DECIMAL(5,2)[][]", "DOUBLE PRECISION[]", "TIMESTAMP(3)[]", "BLOB[]", "STRUCT(a INTEGER)",
+    'struct("a b" INTEGER, "X" VARCHAR[])', "ROW(a INTEGER, b DATE)", "MAP(VARCHAR, INTEGER)", "MAP(INTEGER, STRUCT(a DOUBLE)[])[]",
+])
+def test_sql_names_of_nested_types(session, duck, kind):
+    expect_duckdb(session, duck, f"SELECT NULL::{kind} AS a, CAST(NULL AS {kind}) AS b, TRY_CAST(NULL AS {kind}) AS c, typeof(NULL::{kind}) AS d")
+
+
+@pytest.mark.parametrize("rows", ["", "WHERE i <> 1", "WHERE i IN (1, 3)"])
+@pytest.mark.parametrize("expression", [
+    "l::INTEGER[]", "l::BIGINT[]", "l::DOUBLE[]", "l::VARCHAR[]", "l::DECIMAL(5,1)[]", "ls::BLOB[]", "TRY_CAST(l AS TINYINT[])",
+    "TRY_CAST(ls AS INTEGER[])", "ll::BIGINT[][]", "ll::VARCHAR[][]", "l::VARCHAR[]::DOUBLE[]",
+    "st::STRUCT(a BIGINT, b VARCHAR)", "st::STRUCT(b VARCHAR, a DOUBLE)", "st::STRUCT(A INTEGER, c DATE)",
+    "TRY_CAST(st AS STRUCT(a TINYINT, b INTEGER))", "lst::STRUCT(b INTEGER, a VARCHAR)[]", "lst::STRUCT(z INTEGER[], a SMALLINT)[]",
+    "m::MAP(INTEGER, DOUBLE)", "TRY_CAST(m AS MAP(INTEGER, TINYINT))", "TRY_CAST(mx AS MAP(INTEGER, BIGINT))",
+    # Values that are not columns: from a CASE, a pack or another function of a nested value.
+    "(CASE WHEN i <> 2 THEN l END)::VARCHAR[]", "(CASE WHEN i > 2 THEN st END)::STRUCT(b VARCHAR, a VARCHAR)",
+    "(CASE WHEN i > 3 THEN m END)::MAP(INTEGER, VARCHAR)", "struct_pack(p := l, q := i)::STRUCT(q VARCHAR, p DOUBLE[])",
+    "struct_pack(p := NULL, q := struct_pack(r := i, s := NULL))::STRUCT(p DATE, q STRUCT(s DATE[], r VARCHAR), t BLOB)",
+    "map_keys(m)::INTEGER[]", "map_values(m::MAP(INTEGER, VARCHAR))::DOUBLE[]", "coalesce(l::DOUBLE[], NULL)",
+    # What reads a value that was cast.
+    "(l::VARCHAR[])[1]", "len(l::VARCHAR[])", "list_contains(l::VARCHAR[], '200')", "l::INTEGER[] = l::INTEGER[]",
+    "struct_extract(st::STRUCT(z VARCHAR, a VARCHAR), 'a')", "l::VARCHAR[] IS NULL", "struct_pack(p := l::VARCHAR[], q := i)",
+])
+def test_sql_casts_of_nested_values(session, duck, expression, rows):
+    expect_duckdb(session, duck, f"SELECT i, {expression} AS x FROM n {rows} ORDER BY i")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT i % 2 AS k, list(i ORDER BY i)::VARCHAR[] AS l FROM n GROUP BY k ORDER BY k",
+    "SELECT list(l::DOUBLE[] ORDER BY i) AS x, any_value(l::VARCHAR[] ORDER BY i) AS y FROM n",
+    "SELECT arg_min(st::STRUCT(b VARCHAR, a VARCHAR), i) AS x FROM n",
+    "SELECT i, first_value(l::INTEGER[]) OVER (ORDER BY i DESC) AS x FROM n WHERE i > 2 ORDER BY i",
+    "SELECT CASE WHEN i = 4 THEN l::TINYINT[] END AS x FROM n ORDER BY i",
+])
+def test_sql_nested_casts_in_other_places(session, duck, sql):
+    expect_duckdb(session, duck, sql)
+
+
+@pytest.mark.parametrize(("expression", "error", "message"), [
+    ("l::TINYINT[]", ValueError, "does not fit int8"), ("ls::INTEGER[]", ValueError, "cannot be converted to int32"),
+    ("st::STRUCT(a TINYINT)", ValueError, "does not fit int8"), ("mx::MAP(INTEGER, BIGINT)", ValueError, "cannot be converted to int32"),
+    ("lst::STRUCT(a DATE)[]", TypeError, "cannot cast int64 to date32"), ("l::INTEGER[][]", TypeError, "cannot cast int64 to list"),
+    ("ll::INTEGER[]", TypeError, "cannot cast list"), ("l::INTEGER", TypeError, "cannot cast list"), ("i::INTEGER[]", TypeError, "cannot cast int64 to list"),
+    ("m::INTEGER[]", TypeError, "cannot cast map"), ("st::STRUCT(x INTEGER)", TypeError, "no field in common"),
+])
+def test_sql_nested_cast_errors(session, duck, expression, error, message):
+    with pytest.raises(error, match=message):
+        session.sql(f"SELECT {expression} FROM n").collect()
+    with pytest.raises(Exception, match="(?i)conver|cast"):
+        duck.sql(f"SELECT {expression} FROM n").fetchall()
+
+
+@pytest.mark.parametrize(("kind", "message"), [
+    ("INTEGER[2]", "only empty brackets"), ("VARCHAR[1:2]", "only empty brackets"), ("MAP(INTEGER)", "keys and values"),
+    ("MAP(INTEGER, INTEGER, INTEGER)", "keys and values"), ("STRUCT()", "expected identifier"), ("STRUCT(a INTEGER, a DATE)", "duplicate"),
+    ("STRUCT(a WHAT)", "unsupported SQL type: what"), ("INTEGER" + "[]" * 33, "exceeds 32"), ("STRUCT(a " * 20000, "exceeds"),
+], ids=lambda text: text[:30])
+def test_sql_nested_type_errors(session, kind, message):
+    with pytest.raises(ValueError, match=message):
+        session.sql(f"SELECT NULL::{kind}")
+
+
+def test_sql_tables_with_nested_columns(session, duck):
+    for run in (session.execute, duck.execute):
+        run("CREATE TABLE dst (i INTEGER, tags VARCHAR[], p STRUCT(x DOUBLE, y DATE), m MAP(VARCHAR, INTEGER))")
+        run("INSERT INTO dst SELECT i, l, struct_pack(y := DATE '2024-02-29', x := i), m FROM n")
+        run("INSERT INTO dst (i, tags) VALUES (5, NULL)")
+        run("INSERT INTO dst (i, p) VALUES (6, struct_pack(y := NULL, x := 1)), (7, NULL)")
+        run("UPDATE dst SET tags = tags::INTEGER[] WHERE i < 3")
+    expect_duckdb(session, duck, "SELECT * FROM dst ORDER BY i")
+    session.execute("DROP TABLE dst")
+    duck.execute("DROP TABLE dst")
+
+
+def test_python_nested_casts(session):
+    query, t = session.sql("SELECT * FROM n"), qe.Type
+    got = pa.table(query.select(
+        qe.col("l").cast(t.large_list(t.utf8)).alias("l"), qe.col("ls").try_cast(t.list_(t.int8)).alias("ls"),
+        qe.col("st").cast(t.struct([qe.Field("b", t.utf8), qe.Field("new", t.int8)])).alias("st"),
+        qe.col("m").try_cast(t.map_(t.int32, t.int8)).alias("m"),
+    ).collect())
+    got.validate(full=True)
+    assert got.to_pydict() == {
+        "l": [["1", "200"], None, [], [None, "3"]], "ls": [[1, None], None, [], [7]],
+        "st": [{"b": "x", "new": None}, None, {"b": "7", "new": None}, {"b": "8", "new": None}],
+        "m": [[(1, 1)], None, [], [(2, None), (3, None)]],
+    }
+    # SQL finds the field "a" for "A". Python takes names as they are.
+    with pytest.raises(TypeError, match="no field in common"):
+        query.select(qe.col("st").cast(t.struct([qe.Field("A", t.int64)])))
+    required = t.list_(qe.Field("item", t.int32, nullable=False))
+    with pytest.raises(TypeError, match="'item' can be null"):
+        query.select(qe.col("l").cast(required))
+
+
+def test_python_random_nested_casts(session):
+    source = random.Random(20261223)
+    numbers = [(pa.int16(), qe.Type.int16, int), (pa.int64(), qe.Type.int64, int), (pa.float64(), qe.Type.float64, float),
+               (pa.string(), qe.Type.utf8, lambda v: str(int(v)))]
+
+    def make(depth):
+        """An Arrow type, the type to cast to, a source of values, and what a value becomes."""
+        kind = source.choice("nlsm") if depth else "n"
+        null = lambda share, value: None if source.random() < share else value()
+        if kind == "n":
+            (arrow, _, write), (_, target, convert) = source.sample(numbers, 2)
+            if arrow == pa.float64():  # 7.0 is another text than 7.
+                target, convert = qe.Type.int16, int
+            return arrow, target, lambda: null(.15, lambda: write(source.randrange(-99, 99))), lambda v: None if v is None else convert(v)
+        if kind == "s":
+            parts = {f"f{i}": make(depth - 1) for i in range(source.randint(1, 3))}
+            kept = source.sample(sorted(parts), source.randint(1, len(parts)))
+            return (pa.struct([(name, part[0]) for name, part in parts.items()]), qe.Type.struct([qe.Field(name, parts[name][1]) for name in kept]),
+                    lambda: null(.1, lambda: {name: part[2]() for name, part in parts.items()}),
+                    lambda v: None if v is None else {name: parts[name][3](v[name]) for name in kept})
+        arrow, target, value, convert = make(depth - 1)
+        if kind == "m":
+            return (pa.map_(pa.int64(), arrow), qe.Type.map_(qe.Type.utf8, target),
+                    lambda: null(.1, lambda: [(source.randrange(9), value()) for _ in range(source.choice([0, 1, 3]))]),
+                    lambda v: None if v is None else [(str(key), convert(item)) for key, item in v])
+        lists = source.choice([(pa.list_, qe.Type.large_list), (pa.large_list, qe.Type.list_), (pa.list_, qe.Type.list_)])
+        return (lists[0](arrow), lists[1](target), lambda: null(.1, lambda: [value() for _ in range(source.choice([0, 1, 5]))]),
+                lambda v: None if v is None else [convert(item) for item in v])
+
+    for _ in range(150):
+        arrow, target, value, convert = make(4)
+        rows = [value() for _ in range(source.choice([1, 9, 200]))]
+        start, step = source.randrange(len(rows)), source.choice([1, 2])
+        table = pa.table({"i": range(len(rows)), "x": pa.array(rows, arrow)}).slice(start)
+        got = pa.table(qe.from_arrow(table).filter(qe.col("i") % step == 0).select(
+            qe.col("x").cast(target).alias("cast"), qe.col("x").try_cast(target).alias("tried")).collect())
+        got.validate(full=True)
+        want = [convert(row) for i, row in enumerate(rows) if i >= start and i % step == 0]
+        assert got.to_pydict() == {"cast": want, "tried": want}, (arrow, target)

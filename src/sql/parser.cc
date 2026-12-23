@@ -1829,13 +1829,19 @@ class Parser {
     return ParsePostfix();
   }
 
+  // CAST(value AS type), after AS or the two colons.
   ExprAst ParseTypeRef(Position p, ExprAst value) {
+    DepthGuard g(depth_, p);
     ExprAst cast;
     cast.kind = ExprKind::Cast;
     cast.pos = p;
     cast.args.push_back(std::move(value));
+    const auto pos = Peek().pos;
     std::string type_name = detail::FoldAscii(ParseIdent());
-    if (type_name == "double" && MatchKw("precision")) type_name = "double precision";
+    std::optional<Type> nested;
+    if ((type_name == "struct" || type_name == "row" || type_name == "map") && MatchSym("(")) {
+      nested = ParseNestedType(type_name == "map", pos);
+    } else if (type_name == "double" && MatchKw("precision")) type_name = "double precision";
     else if (type_name == "character" && MatchKw("varying")) type_name = "character varying";
     else if (type_name == "timestamp" && MatchKw("with")) {
       ExpectKw("time");
@@ -1859,8 +1865,49 @@ class Parser {
       }
     }
     cast.text = std::move(type_name);
+    // x::T[1] is not the first element of x::T, neither in DuckDB nor in PostgreSQL.
+    while (AtSym("[")) {
+      if (!nested) nested = ParseSqlType(cast);
+      Advance();
+      if (!MatchSym("]"))
+        Fail(Peek().pos, "a type takes only empty brackets, as in INTEGER[]; to read an element, write (x::type)[1]");
+      nested = NestedType(pos, [&] { return Type::List(*nested); });
+    }
+    if (nested) {
+      cast.args.resize(1);
+      cast.text = nested->ToString();
+      cast.resolved_type = std::make_shared<const Type>(std::move(*nested));
+    }
     FinalizeExpr(cast);
     return cast;
+  }
+
+  template <class Make>
+  static Type NestedType(Position pos, const Make& make) {
+    try {
+      return make();
+    } catch (const EngineError& error) {
+      Fail(pos, error.what());
+    }
+  }
+
+  // The type of a column, a field or the like, without a value.
+  Type ParseType() {
+    ExprAst none;
+    none.pos = Peek().pos;
+    return ParseSqlType(ParseTypeRef(Peek().pos, std::move(none)));
+  }
+
+  // STRUCT(name type, ...) or MAP(key, value), after the bracket.
+  Type ParseNestedType(bool map, Position pos) {
+    std::vector<Field> fields;
+    do {
+      std::string name = map ? (fields.empty() ? "key" : "value") : ParseIdent();
+      fields.push_back({std::move(name), ParseType(), !map || !fields.empty(), {}});
+    } while (MatchSym(","));
+    ExpectSym(")");
+    if (map && fields.size() != 2) Fail(pos, "MAP takes the types of its keys and values, as in MAP(VARCHAR, INTEGER)");
+    return NestedType(pos, [&] { return map ? Type::Map(std::move(fields[0]), std::move(fields[1])) : Type::Struct(std::move(fields)); });
   }
 
   ExprAst ParsePostfix() {
