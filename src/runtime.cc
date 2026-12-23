@@ -127,12 +127,14 @@ struct RuntimeState : MemoryObserver {
   // need, or run code of the host that goes on for long and even waits for what a cancel ends. If no worker is
   // free, the next CPU task that ends a turn does it, or the next I/O task that ends.
   void HandOverLocked() noexcept {
+    if (handed_over) return;  // Whoever takes that task finds this query too.
     const auto submit = [this](Executor& pool, std::size_t& slots) {
       if (slots >= pool.capacity()) return false;
       // std::function holds this without memory of its own, and the plain pool needs none either.
       const auto task = [this, taken = &slots] {
         std::unique_lock lock(mutex);
         --*taken;
+        handed_over = false;
         Pump(lock, taken);
       };
       static_assert(sizeof(task) <= 2 * sizeof(void*) && std::is_trivially_copyable_v<decltype(task)>);
@@ -143,7 +145,8 @@ struct RuntimeState : MemoryObserver {
       --slots;
       return false;
     };
-    if (!submit(*cpu, cpu_inflight) && !submit(*io, io_inflight)) cleanup_due.store(true, std::memory_order_relaxed);
+    handed_over = submit(*cpu, cpu_inflight) || submit(*io, io_inflight);
+    if (!handed_over) cleanup_due.store(true, std::memory_order_relaxed);
   }
 
   void CheckExternal() const {
@@ -922,6 +925,7 @@ struct RuntimeState : MemoryObserver {
   std::size_t stopping_queries = 0;
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
+  bool handed_over = false;  // A task of HandOverLocked is on its way and has not started.
   std::shared_ptr<RuntimeState> kept_by_itself;  // see CloseElsewhere
 };
 thread_local const RuntimeState::Frame* RuntimeState::Frame::current_ = nullptr;
