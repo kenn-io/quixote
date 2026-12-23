@@ -6,8 +6,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
-#include "timeseries/asof_join.h"
-#include "timeseries/series_index.h"
+#include "timeseries/series_probe.h"
 
 using namespace quixote;
 
@@ -16,8 +15,8 @@ using Rows = std::vector<std::vector<Cell>>;
 
 // Splits small inputs into many tasks for the queries that this thread starts.
 struct SmallSteps {
-  SmallSteps(size_t probe, size_t build) { detail::asof_step_rows = {probe, build}; }
-  ~SmallSteps() { detail::asof_step_rows = {}; }
+  SmallSteps(size_t probe, size_t build) { detail::series_step_rows = {probe, build}; }
+  ~SmallSteps() { detail::series_step_rows = {}; }
 };
 
 Schema Series(bool nullable = true) {
