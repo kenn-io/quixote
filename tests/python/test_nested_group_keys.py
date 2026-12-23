@@ -123,6 +123,8 @@ def test_every_type(session, duck, key, query):
         "SELECT CASE WHEN g = 1 THEN l END AS k, count(*) AS c FROM t GROUP BY k",
         "SELECT len(k) AS n, c FROM (SELECT map_keys(m) AS k, count(*) AS c FROM t GROUP BY k)",
         "SELECT l, count(DISTINCT s) AS a, count(DISTINCT id) AS b, count(DISTINCT t) AS c FROM t GROUP BY l",
+        "SELECT g, count(DISTINCT l) AS a, count(DISTINCT l) AS b, count(DISTINCT s) AS c FROM t GROUP BY g",
+        "SELECT l, count(DISTINCT l) AS a, max(g) AS s FROM t GROUP BY l",
         "SELECT count(DISTINCT l) FILTER (WHERE g = 1) AS a, count(DISTINCT l) AS b FROM t",
         "SELECT l, list(id ORDER BY id) AS ids FROM t GROUP BY l",
         "SELECT l, string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) AS ids FROM t GROUP BY ALL",
@@ -153,6 +155,25 @@ def test_python_queries(session, duck):
     distinct = pa.table(session.from_arrow(T).select("s", "m").distinct().collect())
     assert distinct.schema.equals(T.select(["s", "m"]).schema)
     assert rows(distinct) == rows(duck.sql("SELECT DISTINCT s, m FROM t").to_arrow_table())
+
+
+def test_no_query_reads_the_key_columns(session):
+    for aggregate in (qe.col("_key_0").any_value(), qe.col("_key_0_").any_value(), qe.col("_key_0").sum()):
+        for key, other in (("l", qe.count_rows()), ("g", qe.col("l").count_distinct())):
+            with pytest.raises(ValueError, match="unknown field: _key_0"):
+                session.from_arrow(T).group_by(key).agg(other.alias("c"), aggregate.alias("k"))
+    # A column of that name stays the user's.
+    table = pa.table({"_key_0": [1, 1, 2], "l": [[1], [1], [2]]})
+    out = session.from_arrow(table).group_by("l").agg(qe.col("_key_0").sum().alias("s")).collect()
+    assert sorted(row["s"] for row in pa.table(out).to_pylist()) == [2, 2]
+
+
+def test_required_fields_have_no_nulls(session):
+    required = pa.struct([pa.field("a", pa.int32(), nullable=False), pa.field("t", pa.string(), nullable=False)])
+    session.register("required", pa.table({"v": pa.array([{"a": 1, "t": "x"}, None, {"a": 1, "t": "x"}], required)}))
+    out = pa.table(session.sql("SELECT v, count(*) AS c FROM required GROUP BY v").collect())["v"].combine_chunks()
+    assert out.type == required and out.null_count == 1 and len(out) == 2
+    assert out.field("a").null_count == out.field("t").null_count == 0
 
 
 def test_keys_can_spill(tmp_path):

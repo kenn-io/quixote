@@ -40,19 +40,19 @@ std::vector<T> Pick(Random& random, size_t count, const std::vector<T>& from) {
   return out;
 }
 
-// `rows` values after an offset, from few enough that many are equal.
-Column Make(const Fixture& f, Random& random, const Type& type, uint64_t rows) {
+// `rows` values after an offset, from few enough that many are equal. No key of a map is null.
+Column Make(const Fixture& f, Random& random, const Type& type, uint64_t rows, bool nullable = true) {
   const auto skip = random() % 5;
   const auto count = rows + skip;
   Column out;
-  if (random() % 3) {
+  if (nullable && random() % 3) {
     std::vector<uint8_t> valid((count + 7) / 8);
     for (auto& byte : valid) byte = static_cast<uint8_t>(random() | random());
     out.validity = Values(f, valid);
   }
   switch (type.id()) {
     case TypeId::kStruct:
-      out.children = NestedColumns::Make(f.budget, type, count, [&](size_t i) { return Make(f, random, type.fields()[i].type, count); });
+      out.children = NestedColumns::Make(f.budget, type, count, [&](size_t i) { return Make(f, random, type.fields()[i].type, count, type.fields()[i].nullable); });
       break;
     case TypeId::kList: case TypeId::kLargeList: case TypeId::kMap: {
       std::vector<int64_t> ends{static_cast<int64_t>(random() % 2)};
@@ -60,7 +60,9 @@ Column Make(const Fixture& f, Random& random, const Type& type, uint64_t rows) {
       out.offset_width = type.offset_width();
       out.offsets = out.offset_width == 8 ? Values(f, ends) : Values(f, std::vector<int32_t>(ends.begin(), ends.end()));
       const auto length = static_cast<uint64_t>(ends.back());
-      out.children = NestedColumns::Make(f.budget, type, length, [&](size_t) { return Make(f, random, type.fields().front().type, length); });
+      out.children = NestedColumns::Make(f.budget, type, length, [&](size_t) { 
+        return Make(f, random, type.fields().front().type, length, type.fields().front().nullable);
+      });
       break;
     }
     case TypeId::Utf8: case TypeId::kLargeBinary: {
@@ -160,7 +162,7 @@ void KeysOrderAndDecode() {
 void DamagedKeys() {
   Fixture f;
   const auto type = Type::List(Type::Int32);
-  for (const std::string_view key : {std::string_view("", 0), std::string_view("\1\0\0", 3), std::string_view("\0\0", 2), std::string_view("\2", 1)}) {
+  for (const std::string_view key : {std::string_view("", 0), std::string_view("\1\0\0", 3), std::string_view("\0\0", 2), std::string_view("\2", 1), std::string_view("\3\0\0\0\0\0", 6)}) {
     bool failed = false;
     try {
       DecodeKeys(f.budget, type, 1, [&](size_t) -> StringValue { return key; });

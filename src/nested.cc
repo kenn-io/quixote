@@ -280,6 +280,8 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   if (!state) state = std::allocate_shared<NestedScratch>(std::pmr::polymorphic_allocator<NestedScratch>(resource), resource);
   auto& nested = *state;
   Vector result;
+  if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey)
+    throw EngineError(ErrorCode::Internal, "a nested key is part of another expression");
   if (expr.op == Op::StructPack) {
     nested.fields.clear();
     for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));

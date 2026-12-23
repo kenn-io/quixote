@@ -8,6 +8,7 @@
 
 #include "quixote/error.h"
 #include "kernels_visit.h"
+#include "nested_copy.h"
 #include "runtime.h"
 
 namespace quixote::detail {
@@ -27,6 +28,7 @@ decltype(auto) VisitWidth(const Type& type, const Visit& visit) {
   }
 }
 
+static_assert(std::endian::native == std::endian::little);
 template <class T>
 T BigEndian(T value) {
   if constexpr (sizeof(T) == 1) return value;
@@ -72,9 +74,9 @@ class Writer {
     ++size_;
   }
   void Text(std::string_view text) {
-    auto* to = Reserve(CheckedSize(text.size(), 2) + 1);
     bool plain = true;
     for (const char c : text) plain &= static_cast<uint8_t>(c) > kValue;
+    auto* to = Reserve(plain ? text.size() + 1 : CheckedSize(text.size(), 2) + 1);
     if (plain) {
       if (!text.empty()) std::memcpy(to, text.data(), text.size());
       to += text.size();
@@ -241,7 +243,9 @@ class Reader {
         to.values.insert(to.values.end(), bytes, bytes + (stop - at_));
         at_ = stop;
         if (Next() == kEnd) break;
-        to.values.push_back(static_cast<std::byte>(Next() - 1));
+        const char changed = Next();
+        if (changed != 1 && changed != 2) Damaged();
+        to.values.push_back(static_cast<std::byte>(changed - 1));
       }
       to.ends.push_back(to.values.size());
     } else {
@@ -273,8 +277,10 @@ class Reader {
 
  private:
   void Row(Built& to) {
-    if (Next() == kNull) Null(to);
-    else Value(to);
+    const char mark = Next();
+    if (mark == kNull) Null(to);
+    else if (mark == kValue) Value(to);
+    else Damaged();
   }
   char Peek() const {
     if (at_ == end_) Damaged();
@@ -319,15 +325,19 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level) {
   const auto& type = level.type;
   Column out;
   if (level.nulls) out.validity = Bits(budget, level.valid);
+  std::pmr::vector<uint8_t>(level.valid.get_allocator()).swap(level.valid);
   if (type.has_list_offsets() || type.has_byte_offsets()) {
     out.offset_width = type.offset_width();
     out.offsets = out.offset_width == 8
         ? Offsets<int64_t>(budget, level.ends, "nested value exceeds 64-bit offsets")
         : Offsets<int32_t>(budget, level.ends, type.is_nested() ? "list exceeds 32-bit offsets" : "byte data exceeds 32-bit offsets");
   }
+  std::pmr::vector<uint64_t>(level.ends.get_allocator()).swap(level.ends);
   if (type.is_nested()) {
     const auto length = type.has_list_offsets() ? level.children.front().rows : level.rows;
-    out.children = NestedColumns::Make(budget, type, length, [&](size_t i) { return Finish(budget, level.children[i]); });
+    out.children = NestedColumns::Make(budget, type, length, [&](size_t i) {
+      return StoredField(type.fields()[i], Finish(budget, level.children[i]));
+    });
   } else if (type.id() == TypeId::Boolean) {
     out.values = Bits(budget, {reinterpret_cast<const uint8_t*>(level.values.data()), level.values.size()});
   } else {

@@ -192,16 +192,11 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
     nested = nested || field.type.is_nested();
   }
   if (nested && kind != SetKind::UnionAll) {
-    NestedKeys types;
-    const auto encode = [&](const Query& query) {
-      BindNestedKeys(*query.data_->plan, types);
-      return Query(QueryData::Derive(query.data_, [](const auto& plan) {
-        NestedKeys unused;
-        return BindNestedKeys(plan, unused);
-      }));
-    };
+    const auto encode = [](const Query& query) { return Query(QueryData::Derive(query.data_, BindNestedKeys)); };
     const auto keys = SetOperation(encode(left), encode(other), kind);
-    return Query(QueryData::Derive(keys.data_, [types](const auto& plan) { return BindNestedValues(plan, types); }));
+    return Query(QueryData::Derive(keys.data_, [types = NestedTypes(schema)](const auto& plan) {
+      return BindNestedValues(plan, types);
+    }));
   }
   auto branches = std::make_shared<detail::SetPlan>(
       JoinChild{data->input, data->plan}, JoinChild{other.data_->input, other.data_->plan}, kind);

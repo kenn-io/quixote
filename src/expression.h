@@ -403,8 +403,9 @@ std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const
 BoundPlan BindDistinct(const BoundPlan&);
 // The types of the columns of a plan that hold the key of a list, struct or map; see nested_key.h.
 using NestedKeys = std::vector<std::optional<Type>>;
+NestedKeys NestedTypes(const Schema& schema);
 // The input with keys for its nested columns, and the plan with values again for such keys.
-BoundPlan BindNestedKeys(const BoundPlan& input, NestedKeys& types);
+BoundPlan BindNestedKeys(const BoundPlan& input);
 BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
