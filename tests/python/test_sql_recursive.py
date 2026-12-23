@@ -55,6 +55,8 @@ SAME = {
     "duplicate rows": "WITH RECURSIVE r(n) AS (SELECT * FROM (VALUES (1), (1)) UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
     "duplicates dropped": "WITH RECURSIVE r(n) AS (SELECT * FROM (VALUES (1), (1), (NULL), (NULL)) UNION SELECT n + 1 FROM r WHERE n < 3 OR n IS NULL) SELECT * FROM r",
     "VALUES first": "WITH RECURSIVE r(n) AS (VALUES (1), (10) UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+    "a short list of names": "WITH RECURSIVE r(n) AS (SELECT 1 AS a, 10 AS b UNION ALL SELECT n + 1, b * 2 FROM r WHERE n < 4) SELECT b, n FROM r",
+    "a short list in the last part": "WITH RECURSIVE r(n) AS (SELECT 1 AS a, 10 AS b UNION ALL SELECT x.z + 1, x.b + 1 FROM r AS x(z) WHERE x.z < 4) SELECT n, b FROM r",
     "names of the first part": "WITH RECURSIVE r AS (SELECT 1 AS \"N\", 'x' AS s UNION ALL SELECT n + 1, r.s || 'y' FROM r WHERE N < 3) SELECT n, s FROM r",
     # Everything before the last UNION comes first.
     "three parts": "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 2 FROM r WHERE n < 6) SELECT * FROM r",
@@ -184,6 +186,10 @@ def test_names_types_and_nulls(session):
     assert schema.types == [pa.int16(), pa.string(), pa.int64()] and all(field.nullable for field in schema)
     # Not recursive, so both parts decide on the type.
     assert rows(session.sql("WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT 2.5) SELECT sum(n) * 2 FROM r")) == [(7,)]
+    # A list of names can be shorter than the columns. The others keep the names of the first part, also for a NULL.
+    for last in ("SELECT n + 1, n * 2 FROM r WHERE n < 2", "SELECT 2, 2"):
+        table = session.sql(f"WITH RECURSIVE r(n) AS (SELECT 1 AS a, NULL AS b UNION ALL {last}) SELECT * FROM r").collect().to_arrow()
+        assert table.to_pylist() == [{"n": 1, "b": None}, {"n": 2, "b": 2}]
 
 
 def test_columns_without_a_name_keep_their_text(session):
@@ -195,6 +201,20 @@ def test_columns_without_a_name_keep_their_text(session):
     both = session.sql("SELECT * FROM unnamed UNION ALL SELECT * FROM unnamed").collect().to_arrow()
     assert both.column_names == ["1 + 1", "upper('a')"] and both.num_rows == 6
     session.execute("DROP VIEW unnamed")
+
+
+def test_many_nested_selects_in_each_round(session):
+    # Each level uses its column three times. Written out, one round would compute 3^40 of them.
+    levels = ", ".join(f"c{i} AS (SELECT CASE WHEN k > 5 THEN k - 3 ELSE k + 4 END AS k, i FROM c{i - 1})" for i in range(1, 41))
+    found = rows(session.sql(f"WITH RECURSIVE r(n, i) AS (SELECT 1, 0 UNION ALL (WITH c0(k) AS (SELECT * FROM r), {levels} "
+                             "SELECT k + 1, i + 1 FROM c40 WHERE i < 5)) SELECT n FROM r ORDER BY i"))
+    expected = [1]
+    for _ in range(5):
+        k = expected[-1]
+        for _ in range(40):
+            k = k - 3 if k > 5 else k + 4
+        expected.append(k + 1)
+    assert found == [(n,) for n in expected]
 
 
 def test_views_and_tables(session):
@@ -294,7 +314,15 @@ ERRORS = {
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n FROM r) SELECT * FROM r":
         (ValueError, "the same number of columns \\(2 vs 1\\)"),
     "WITH RECURSIVE r(n, m) AS (SELECT 1 UNION ALL SELECT n FROM r) SELECT * FROM r":
-        (ValueError, "CTE 'r' column alias count mismatch"),
+        (ValueError, "column 16: CTE 'r': column alias list has 2 names, but there is only 1 column"),
+    "WITH RECURSIVE r(n, m) AS (SELECT 1 UNION ALL SELECT 2) SELECT * FROM r":
+        (ValueError, "CTE 'r': column alias list has 2 names, but there is only 1 column"),
+    "WITH RECURSIVE r(n) AS (SELECT 1 AS a, 2 AS b UNION ALL SELECT a + 1, b FROM r WHERE n < 3) SELECT * FROM r":
+        (ValueError, "unknown column: a"),
+    "WITH RECURSIVE r(n) AS (SELECT 1 AS a, NULL AS b UNION ALL SELECT n + 1, 'x' FROM r WHERE b < 5 AND b = n::VARCHAR || 'x') SELECT * FROM r":
+        (ValueError, "column 'b' of the recursive query 'r' starts as a NULL without a type"),
+    "WITH RECURSIVE r(n, s) AS (SELECT 1, NULL UNION ALL SELECT n + 1, lag(s, 1, repeat('x', 100000000)) OVER () FROM r WHERE n < 3) SELECT * FROM r":
+        (qe.ResourceLimitError, "a constant takes more than 16 MiB"),
     "WITH RECURSIVE r(n) AS (SELECT list(a) FROM e UNION SELECT n FROM r) SELECT * FROM r":
         (TypeError, "UNION cannot compare lists, structs or maps"),
     "WITH RECURSIVE r(n) USING KEY (n) AS (SELECT 1 UNION SELECT n + 1 FROM r) SELECT * FROM r":
