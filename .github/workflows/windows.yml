@@ -85,7 +85,9 @@ jobs:
         run: |
           clang-cl --version
           uv run --no-sync python scripts/workspace.py check
-          cmake --preset windows -DCMAKE_BUILD_TYPE=Release
+          # The preset embeds debug information in every configuration. The cache need not
+          # hold it. The install below reuses this build, so it has the same settings.
+          cmake --preset windows -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=
           cmake --build --preset windows
           ctest --preset windows --no-tests=error -j 4
       - name: Run Python tests
@@ -95,7 +97,7 @@ jobs:
           uv pip install --no-build-isolation --no-deps \
             -C build-dir=build/windows \
             -C cmake.build-type=Release \
-            -C cmake.define.CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            -C cmake.define.CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= \
             -C cmake.define.QUIXOTE_DEVELOPER_MODE=true \
             -C cmake.define.BUILD_TESTING=true \
             -e .
