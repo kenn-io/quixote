@@ -1592,6 +1592,19 @@ class RowWindows : public WindowRanges {
     for (size_t i = 0; i < contexts; ++i) chain_.emplace_back(resource_.get(), plan.window->functions.size());
   }
 
+  // How many contexts get a range. More of them could never be open at once within the limit, and
+  // even the empty slots of many contexts would not fit a small one.
+  static size_t Slots(uint64_t limit, size_t contexts, uint64_t range_bytes) {
+    return std::clamp<uint64_t>(limit / range_bytes, 1, contexts);
+  }
+
+  InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) override {
+    if (index < jobs_.size()) return WindowRanges::Invoke(query, output, index);
+    if (output.stopped) return InvokeResult::Finished;
+    // Without a slot a context can still publish what waited for room.
+    return PublishBlocked(query, output).value_or(InvokeResult::Waiting);
+  }
+
   // The rows of a range. Where functions start far before it, it has more rows, so that they do
   // not evaluate most of them twice.
   static size_t RangeRows(RowReach reach, size_t chunk) { return chunk * (1 + reach.before / chunk); }
@@ -1830,7 +1843,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const auto bytes = eligible ? WindowRanges::RangeBytes(limit, *input, *plan, rows) : 0;
       if (eligible && needs)
         lazy->parallel = std::allocate_shared<RowWindows>(ResourceAllocator<RowWindows>(resource),
-            resource, budget, *input, *plan, contexts, rows, block_bits, bytes, *needs);
+            resource, budget, *input, *plan, RowWindows::Slots(limit, contexts, bytes), rows, block_bits, bytes, *needs);
       else if (eligible && PartitionWindows::Fits(limit, resource->ledger()->spill != nullptr, contexts, bytes))
         lazy->parallel = std::allocate_shared<PartitionWindows>(ResourceAllocator<PartitionWindows>(resource),
             resource, budget, *input, *plan, contexts, rows, block_bits, bytes);

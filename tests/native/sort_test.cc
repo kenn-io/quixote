@@ -1210,25 +1210,33 @@ void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
   }
 }
 
-// State for each context would exceed the budget. A few rows in one partition need none of it.
+// State for each context would exceed the budget. A few rows need none of it, with partitions or
+// without.
 void SmallWindowBudgetWithManyContexts() {
   using namespace quixote::detail;
-  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
-  Session session(runtime, 256 << 10);
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
-  input->batch = FixtureBatch(schema, {{1, 1, 2}, {3, 4, 5}});
-  input->finished = true;
-  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Sum().Alias("s")}).upstream;
-  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 1024);
-  std::vector<Batch> batches;
-  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
-    const auto result = invoke(state, index);
-    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
-    return output->finished ? InvokeResult::Finished : result;
-  });
-  query->Wait();
-  CHECK(Values(Table::FromBatches(plan->schema, std::move(batches)), 2) == (std::vector<Cell>{3, 7, 5}));
+  for (const bool partitioned : {true, false}) {
+    auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+    Session session(runtime, 256 << 10);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    input->batch = FixtureBatch(schema, {{1, 1, 2}, {3, 4, 5}});
+    input->finished = true;
+    std::vector<Expr> sums;
+    for (int f = 0; f < 20; ++f) sums.push_back(Col("v").Sum().Alias("s" + std::to_string(f)));
+    auto plan = BindWindow(BindInput(schema), partitioned ? std::vector<std::string>{"k"} : std::vector<std::string>{},
+                           {{"v"}}, sums).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 1024);
+    std::vector<Batch> batches;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+      return output->finished ? InvokeResult::Finished : result;
+    });
+    query->Wait();
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    for (size_t f = 0; f < 20; ++f)
+      CHECK(Values(result, 2 + f) == (partitioned ? std::vector<Cell>{3, 7, 5} : std::vector<Cell>{3, 7, 12}));
+  }
 }
 
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
