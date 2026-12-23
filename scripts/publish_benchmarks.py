@@ -454,9 +454,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("collect", help="Write the summary from a checkout of benchmark-data").add_argument("data", type=Path)
+    accept = commands.add_parser("accept", help="Check single results as `collect` would, before a set is complete")
+    accept.add_argument("directories", type=Path, nargs="+")
     commands.add_parser("write", help="Write the summary's numbers into the pages")
     commands.add_parser("check", help="Fail if a page differs from the summary")
     args = parser.parse_args()
+    if args.command == "accept":
+        found = sorted(path.parent for directory in args.directories for path in directory.rglob("suite.json"))
+        for directory in found:
+            loaded = _load(directory, {})
+            print(f"Accepted: {loaded['table']}, {', '.join(loaded['reports'])}")
+        if not found:
+            parser.exit(1, "There are no results.\n")
+        return
     if args.command == "collect":
         SUMMARY.write_text(json.dumps(collect(args.data), indent=1) + "\n")
         return

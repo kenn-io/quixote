@@ -100,57 +100,100 @@ def test_a_disturbed_result_does_not_count(tmp_path: Path):
     assert whole_set.missing({RELEASE: tmp_path}, OUT, [cell]) == ["tpch-1 v1 warm-session: quixote-sql-open (release) at 8 threads has 0 of 1 rounds"]
 
 
-@pytest.mark.parametrize("fails", [0, 1, 9])
-def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path, monkeypatch, capsys, fails: int):
-    """A stand-in for the suites writes what they would, but the first `fails` calls end with an error."""
-    machine = Machine("one", "One", (8,), ("clickbench",), 0.5)
-    monkeypatch.setattr(whole_set, "MACHINES", {("cpu", 8): machine})
-    monkeypatch.setattr(whole_set, "host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
-    monkeypatch.setattr(whole_set, "REPO_ROOT", tmp_path / "main")
-    release, calls, by_directory = tmp_path / "release", [], {}
-    for cell in whole_set.cells(machine):
-        for number in range(1, 6):
-            by_directory.setdefault((release if cell.part == RELEASE else tmp_path / "main", str(whole_set.directory(OUT, cell, number))), []).append((cell, number))
+class Suites:
+    """Stands in for the suites and the page script: writes what they would, unless `fails` says no."""
 
-    def suite(command: list[str], cwd: Path) -> subprocess.CompletedProcess:
-        calls.append(cwd)
-        if len(calls) <= fails:
-            return subprocess.CompletedProcess(command, 1)
+    def __init__(self, tmp_path: Path, monkeypatch, machine: Machine, fails=lambda number, command: False):
+        self.main, self.release, self.machine, self.fails, self.calls = tmp_path / "main", tmp_path / "release", machine, fails, []
+        for name, value in (("MACHINES", {("cpu", 8): machine}), ("host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8}), ("REPO_ROOT", self.main)):
+            monkeypatch.setattr(whole_set, name, value)
+        monkeypatch.setattr(whole_set.subprocess, "run", self.run)
+        self.arguments = ["whole_set.py", "--out", str(OUT), "--release", str(self.release), "--lock", str(tmp_path / "lock")]
+        self.monkeypatch = monkeypatch
+        for checkout in (self.main, self.release):
+            for cell in whole_set.cells(machine):
+                tables = checkout / whole_set.data_directory(cell.data, cell.files) / "tables"
+                tables.mkdir(parents=True, exist_ok=True)
+                (tables / "a.parquet").touch()
+
+    def start(self, *more: str) -> None:
+        self.monkeypatch.setattr(sys, "argv", [*self.arguments, *more])
+        whole_set.main()
+
+    def run(self, command: list[str], cwd: Path) -> subprocess.CompletedProcess:
         option = dict(zip(command, command[1:]))
-        for cell, number in by_directory[cwd, option["--out-dir"]]:
-            if cell.engine in option["--engines"].split(","):
-                _finish(cwd, cell, number, 100.0)
+        self.calls.append((cwd, command, option))
+        if self.fails(len(self.calls), command):
+            return subprocess.CompletedProcess(command, 1)
+        for engine in option.get("--engines", "").split(",") if "--engines" in option else ():
+            for threads in option["--threads"].split(","):
+                target = cwd / option["--out-dir"]
+                target.mkdir(parents=True, exist_ok=True)
+                name, path = result_name(engine, int(threads), option["--condition"]), target / "suite.json"
+                (target / name).write_text(json.dumps({"total_median_ms": 100.0}))
+                runs = json.loads(path.read_text())["runs"] if path.exists() else []
+                path.write_text(json.dumps({"runs": [*runs, {"engine": engine, "result": name}]}))
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(whole_set.subprocess, "run", suite)
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--release", str(release), "--lock", str(tmp_path / "lock")])
+
+CLICKBENCH = Machine("one", "One", (8, 4, 2), ("clickbench",), 0.5)
+
+
+@pytest.mark.parametrize("fails", [0, 1, 1000])
+def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path, monkeypatch, capsys, fails: int):
+    suites = Suites(tmp_path, monkeypatch, CLICKBENCH, lambda number, command: number <= fails)
     if fails > 1:
         with pytest.raises(SystemExit, match="This is not complete"):
-            whole_set.main()
+            suites.start()
     else:
-        whole_set.main()
+        suites.start()
         assert capsys.readouterr().out.endswith("The set is complete.\n")
-    assert set(calls) == {release, tmp_path / "main"}
+    assert {cwd for cwd, *_ in suites.calls} == {suites.main, suites.release}
+    suites.start("--missing")
+    assert ("nothing" in capsys.readouterr().out) == (fails <= 1)
 
 
 def test_a_part_can_be_measured_alone(tmp_path: Path, monkeypatch, capsys):
-    machine, ran = Machine("one", "One", (8, 4, 2), ("clickbench",), 0.5), []
-    monkeypatch.setattr(whole_set, "MACHINES", {("cpu", 8): machine})
-    monkeypatch.setattr(whole_set, "host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
-    monkeypatch.setattr(whole_set.subprocess, "run", lambda command, cwd: ran.append(dict(zip(command, command[1:]))) or subprocess.CompletedProcess(command, 0))
-    monkeypatch.setattr(whole_set, "measured", lambda checkouts, out, cell: [1.0] * cell.rounds)
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", str(tmp_path / "lock"), "--part", "others", "--condition", "first-run"])
-    whole_set.main()
+    suites = Suites(tmp_path, monkeypatch, CLICKBENCH)
+    suites.start("--part", "others", "--condition", "first-run")
     assert capsys.readouterr().out.endswith("This part of the set is complete.\n")
-    assert ran and not any("quixote" in o["--engines"] or o["--condition"] != FIRST_RUN for o in ran)
-    ran.clear()
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", str(tmp_path / "lock"), "--part", "others", "--threads", "8", "--threads", "2"])
-    whole_set.main()
-    assert {o["--threads"] for o in ran if o["--condition"] == WARM_SESSION} == {"8", "2"}
-    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", str(tmp_path / "lock")])
+    assert suites.calls and not any("quixote" in o["--engines"] or o["--condition"] != FIRST_RUN for *_, o in suites.calls)
+    suites.calls.clear()
+    suites.start("--part", "others", "--threads", "8", "--threads", "2")
+    assert {o["--threads"] for *_, o in suites.calls if o["--condition"] == WARM_SESSION} == {"8", "2"}
+    suites.arguments = [a for a in suites.arguments if a not in ("--release", str(suites.release))]
     with pytest.raises(SystemExit):
-        whole_set.main()
+        suites.start()
     assert "the release needs --release" in capsys.readouterr().err
+
+
+def test_a_set_starts_with_a_trial_that_the_page_script_accepts(tmp_path: Path, monkeypatch, capsys):
+    suites = Suites(tmp_path, monkeypatch, SMALL)
+    suites.start()
+    accepted = next(i for i, (_, command, _) in enumerate(suites.calls) if "accept" in command)
+    before, after = suites.calls[:accepted], suites.calls[accepted + 1:]
+    assert {(o["--data-dir"], o["--runs"], o["--threads"]) for *_, o in before} == {("build/tpch-data/sf1", "1", "8")}
+    assert {o["--condition"] for *_, o in before} == {FIRST_RUN, WARM_SESSION} and {cwd for cwd, *_ in before} == {suites.main, suites.release}
+    assert suites.calls[accepted][1][-2:] == [str(checkout / "build/set-trial") for checkout in (suites.main, suites.release)]
+    # The set does not count the trial.
+    assert after and all(o["--runs"] == "3" and "trial" not in o["--out-dir"] for *_, o in after)
+
+
+@pytest.mark.parametrize("broken", ["accept", "chdb"])
+def test_nothing_else_is_measured_after_a_failed_trial(tmp_path: Path, monkeypatch, broken: str):
+    suites = Suites(tmp_path, monkeypatch, SMALL, lambda _number, command: any(broken in word for word in command))
+    with pytest.raises(SystemExit, match="The trial failed, so nothing else was measured") as stopped:
+        suites.start()
+    assert ("chdb at 8 threads has 0 of 1 rounds" in str(stopped.value)) == (broken == "chdb")
+    assert all(o.get("--runs", "1") == "1" for *_, o in suites.calls)
+
+
+def test_missing_files_stop_the_command_before_it_measures(tmp_path: Path, monkeypatch, capsys):
+    suites = Suites(tmp_path, monkeypatch, SMALL)
+    (suites.release / "build/clickbench-data/partitioned-v2/tables/a.parquet").unlink()
+    with pytest.raises(SystemExit):
+        suites.start()
+    assert "partitioned-v2 has no files" in capsys.readouterr().err and not suites.calls
 
 
 def _in_memory(path: Path) -> bool:

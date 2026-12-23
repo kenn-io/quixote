@@ -462,6 +462,21 @@ def test_charts_tell_engines_apart_and_refuse_what_does_not_fit():
     assert all(x + 5 * len(text) < draw.WIDTH and y < float(svg.get("height")) for x, y, text in texts)
 
 
+def test_single_results_are_checked_before_a_set_is_complete(data: Path, monkeypatch, capsys):
+    def run(*directories: Path) -> None:
+        monkeypatch.setattr(sys, "argv", ["publish_benchmarks.py", "accept", *map(str, directories)])
+        publish.main()
+
+    run(round_of(data), round_of(data, FIRST_RUN, "clickbench-v2"))
+    out = capsys.readouterr().out
+    assert f"Accepted: {WARM}/v1, " in out and "Accepted: clickbench/epyc-7763/first-run/v2, " in out
+    write_suite(data / "ours", {(OPENED, 64): 100.0}, memory_limit="16 GiB")
+    with pytest.raises(ValueError, match="with limits of ours"):
+        run(data / "ours")
+    with pytest.raises(SystemExit):
+        run(data / "nothing")
+
+
 def test_check_fails_until_write_has_run(data: Path, tmp_path: Path, monkeypatch, capsys):
     describe(data, extra=CHARTS)
     page = tmp_path / "page.md"

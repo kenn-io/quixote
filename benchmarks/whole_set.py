@@ -8,6 +8,9 @@ checkout keeps its own results, in the same place, so no result names a director
 It takes hours. Stop it when you like and start it again with the same command: nothing
 that is complete runs twice. `--missing` only lists what a set still needs.
 
+It starts with a trial of a few minutes on the smallest data, and measures the set only if
+that is complete and the script that writes the page accepts it.
+
 A set has three parts: the other engines, the release of Quixote and one commit of main.
 `--part` measures some of them, so the first two need not wait for the commit.
 
@@ -19,7 +22,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -103,6 +106,11 @@ def cells(machine: Machine) -> list[Cell]:
     return found
 
 
+def trial(machine: Machine, wanted: list[Cell]) -> list[Cell]:
+    """One round with the smallest data, to find out in minutes whether every engine and every check works here."""
+    return [replace(cell, rounds=1) for cell in wanted if (cell.data, cell.files, cell.threads) == ("tpch-1", "v1", machine.threads[0])]
+
+
 def rounds_needed(cell: Cell, totals: Iterable[float]) -> int:
     """One more round than planned if those that we have disagree."""
     totals = list(totals)
@@ -127,7 +135,13 @@ def measured(checkouts: dict[str, Path], out: Path, cell: Cell) -> list[float]:
     return found
 
 
-def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Machine) -> list[tuple[str, list[str]]]:
+def data_directory(data: str, files: str) -> Path:
+    """Where a checkout keeps the files, as benchmarks/README.md makes them."""
+    name = "clickbench-data/partitioned" if data == "clickbench" else f"tpch-data/sf{data.removeprefix('tpch-')}"
+    return Path("build") / (name + ("-v2" if files == "v2" else ""))
+
+
+def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Machine, runs: int = 3) -> list[tuple[str, list[str]]]:
     """One round of these cells: for each suite the part that it belongs to, and its command."""
     by_threads: dict[tuple, list[Cell]] = {}
     for cell in todo:
@@ -138,12 +152,11 @@ def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Mach
         groups.setdefault((*sweep, tuple(cell.engine for cell in group)), []).append(group[0])
     found = []
     for (data, files, condition, part, engines), group in groups.items():
-        suite, scale = ("clickbench", "") if data == "clickbench" else ("tpch", data.removeprefix("tpch-"))
-        source = f"build/tpch-data/sf{scale}" if scale else "build/clickbench-data/partitioned"
+        suite = data.split("-")[0]
         command = ["uv", "run", "--no-sync", "python", f"benchmarks/{suite}/suite.py", "--condition", condition,
-                   "--data-dir", source + ("-v2" if files == "v2" else ""), "--out-dir", str(directory(out, group[0], number)),
+                   "--data-dir", str(data_directory(data, files)), "--out-dir", str(directory(out, group[0], number)),
                    "--engines", ",".join(engines if number % 2 else reversed(engines)),
-                   "--threads", ",".join(str(cell.threads) for cell in group), "--runs", "3",
+                   "--threads", ",".join(str(cell.threads) for cell in group), "--runs", str(runs),
                    "--max-background-cpus", str(machine.background_cpus), "--lock", str(lock)]
         if (number, files, group[0].threads) == (1, "v1", machine.threads[0]) and platform.system() == "Linux":
             # The clients run on Linux only: one machine is enough to see whether a script is fair. So does strace.
@@ -198,6 +211,25 @@ def missing(checkouts: dict[str, Path], out: Path, wanted: list[Cell]) -> list[s
     return found
 
 
+def measure(wanted: list[Cell], checkouts: dict[str, Path], out: Path, lock: Path, machine: Machine, runs: int = 3) -> list[str]:
+    """Run the suites until these cells are complete. Returns what is still missing."""
+    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    for number in range(1, MOST_ROUNDS + 1):
+        todo = [cell for cell in wanted if number <= cell.rounds or number <= rounds_needed(cell, measured(checkouts, out, cell))]
+        for part, command in commands(todo, number, out, lock.resolve(), machine, runs):
+            sets = parquet_files(checkouts[part])
+            data = checkouts[part] / command[command.index("--data-dir") + 1]
+            with shared_machine(lock, None, 600.0), beside_the_benchmark():
+                read = hold_in_memory(sets.pop(data), [path for files in sets.values() for path in files], memory)
+            print(f"== read {read / 1e9:.1f} GB of {data.name} that were not in memory", flush=True)
+            # A suite sets a result aside if the machine was busy. The second time it runs only what is missing.
+            for _ in range(2):
+                print("== " + " ".join(command[4:]), flush=True)
+                if not subprocess.run(command, cwd=checkouts[part]).returncode:
+                    break
+    return missing(checkouts, out, wanted)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True, help="Directory in each checkout for this set")
@@ -208,8 +240,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, action="append", help="Measure only this thread count now (repeatable)")
     parser.add_argument("--missing", action="store_true", help="Only list what the set still needs")
     args = parser.parse_args()
-    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: REPO_ROOT, RELEASE: args.release}
+    out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: REPO_ROOT, RELEASE: args.release and args.release.resolve()}
     parts = args.part or PARTS
     if out.is_absolute():
         parser.error("--out is a path inside of the checkout, such as build/sweeps/2026-12")
@@ -220,19 +251,22 @@ def main() -> None:
         parser.error("the release needs --release with its checkout")
     wanted = [cell for cell in cells(machine) if args.condition in (None, cell.condition) and cell.part in parts
               and cell.threads in (args.threads or machine.threads)]
-    for number in () if args.missing else range(1, MOST_ROUNDS + 1):
-        todo = [cell for cell in wanted if number <= cell.rounds or number <= rounds_needed(cell, measured(checkouts, out, cell))]
-        for part, command in commands(todo, number, out, args.lock.resolve(), machine):
-            sets = parquet_files(checkouts[part])
-            data = checkouts[part] / command[command.index("--data-dir") + 1]
-            with shared_machine(args.lock, None, 600.0), beside_the_benchmark():
-                read = hold_in_memory(sets.pop(data, []), [path for files in sets.values() for path in files], memory)
-            print(f"== read {read / 1e9:.1f} GB of {data.name} that were not in memory", flush=True)
-            # A suite sets a result aside if the machine was busy. The second time it runs only what is missing.
-            for _ in range(2):
-                print("== " + " ".join(command[4:]), flush=True)
-                if not subprocess.run(command, cwd=checkouts[part]).returncode:
-                    break
+    if args.missing:
+        print("\n".join(missing(checkouts, out, wanted) or ["nothing"]))
+        return
+    for part, data in dict.fromkeys((cell.part, data_directory(cell.data, cell.files)) for cell in wanted):
+        if not parquet_files(checkouts[part]).get(checkouts[part] / data):
+            parser.error(f"{checkouts[part] / data} has no files")
+    if small := trial(machine, wanted):
+        # Beside the set, which must not count it.
+        aside = out.with_name(f"{out.name}-trial")
+        lacking = measure(small, checkouts, aside, args.lock, machine, runs=1)
+        results = [str(path) for part in dict.fromkeys(cell.part for cell in small) if (path := checkouts[part] / aside).exists()]
+        check = ["uv", "run", "--no-sync", "python", "scripts/publish_benchmarks.py", "accept", *dict.fromkeys(results)]
+        if lacking or subprocess.run(check, cwd=REPO_ROOT).returncode:
+            sys.exit("\n".join([*lacking, "The trial failed, so nothing else was measured."]))
+        print("== The trial is complete, and the page script accepts it.", flush=True)
+    measure(wanted, checkouts, out, args.lock, machine)
     if lacking := missing(checkouts, out, wanted):
         sys.exit("\n".join([*lacking, "This is not complete."]))
     print("The set is complete." if wanted == cells(machine) else "This part of the set is complete.")
