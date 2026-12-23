@@ -76,6 +76,13 @@ OPERATORS = {
 UNARY = {"not", "abs", "sign", "negate"}
 SIGNED_ONLY = {"negate": (lambda a, b: -a, lambda a, b, t: wrap(-a, t))}
 DIVIDE = {"divide": (lambda a, b: a / b, lambda a, b, t: a / b)}
+# Every operator with every type that has it: only signed numbers have a negative.
+PAIRS = [
+    (operator, name)
+    for operator in [*OPERATORS, *SIGNED_ONLY, *DIVIDE]
+    for name in TYPES
+    if operator not in SIGNED_ONLY or name[0] == "i"
+]
 
 
 def operands(rng, name):
@@ -132,12 +139,9 @@ def check(session, rng, name, build, model, unary=False):
             rows([i == row or not f for i, f in enumerate(failed)], [True] * ROWS)
 
 
-@pytest.mark.parametrize("name", TYPES)
-@pytest.mark.parametrize("operator", [*OPERATORS, *SIGNED_ONLY, *DIVIDE])
+@pytest.mark.parametrize(("operator", "name"), PAIRS)
 def test_operators(session, name, operator):
     build, model = {**OPERATORS, **SIGNED_ONLY, **DIVIDE}[operator]
-    if operator in SIGNED_ONLY and name[0] == "u":
-        pytest.skip("only signed numbers have a negative")
     if operator == "divide":
         divide = lambda a, b, t: float(a) / float(b) if b else (float("inf") if a > 0 else float("-inf") if a else None)  # noqa: E731
         # 0 / 0 is NaN, which is equal to nothing; its rows are left out like failures.
@@ -215,13 +219,10 @@ def test_shifts_by_the_width_and_more(session, name):
                 one(session, name, "shift_left", value, count)
 
 
-@pytest.mark.parametrize("name", TYPES)
-@pytest.mark.parametrize("operator", [*OPERATORS, *SIGNED_ONLY, *DIVIDE])
+@pytest.mark.parametrize(("operator", "name"), PAIRS)
 def test_any_value_can_lie_under_a_null(session, name, operator):
     """A cast leaves what does not fit its type under a null, such as the smallest BIGINT in an INTEGER."""
     build = {**OPERATORS, **SIGNED_ONLY, **DIVIDE}[operator][0]
-    if operator in SIGNED_ONLY and name[0] == "u":
-        pytest.skip("only signed numbers have a negative")
     edges = [-(2**63), -(2**63) + 1, 2**63 - 1, 2**62, -(2**31), 2**32, -1, 0, 64, 300]
     pairs = [(x, y) for x in edges for y in edges]
     a, b = array([x for x, _ in pairs] + [6], [False] * 100 + [True], pa.int64(), 0), [y for _, y in pairs] + [2]
