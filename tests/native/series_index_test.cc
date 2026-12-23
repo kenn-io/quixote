@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <atomic>
 #include <numeric>
+#include <thread>
 #include "array_fixture.h"
 #include "timeseries/series_index.h"
 
@@ -15,12 +17,20 @@ struct Built {
   std::shared_ptr<QueryBudget> budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
   std::shared_ptr<BudgetResource> resource = std::make_shared<BudgetResource>(budget);
   SeriesIndex index;
-  Built(const std::vector<Rows>& batches, size_t task_rows) : index(resource, kSchema, {{0}, 1}, task_rows) {
+  Built(const std::vector<Rows>& batches, size_t task_rows, size_t threads) : index(resource, kSchema, {{0}, 1}, task_rows) {
     for (const auto& batch : batches) index.Append(budget, FixtureBatch(kSchema, batch, 1));
     const auto stopped = [] { return false; };
-    // The last task first: they may not depend on their order.
-    while (const auto tasks = index.NextPhase(stopped))
-      for (size_t task = tasks; task-- > 0;) index.RunTask(task, stopped);
+    while (const auto tasks = index.NextPhase(stopped)) {
+      // The last task first: they may not depend on their order. The end of the block waits for all threads.
+      std::atomic<size_t> left = tasks;
+      std::vector<std::jthread> others;
+      const auto work = [&] {
+        for (auto task = left.load(); task > 0;)
+          if (left.compare_exchange_weak(task, task - 1)) index.RunTask(task - 1, stopped), task = left.load();
+      };
+      for (size_t i = 1; i < threads; ++i) others.emplace_back(work);
+      work();
+    }
   }
   // The column v of the rows of a series, in the order of their positions.
   std::vector<Cell> Series(int64_t sym) {
@@ -43,52 +53,63 @@ struct Built {
   }
 };
 
-void KeepsRowsThatAreInOrder() {
+void KeepsRowsThatAreInOrder(size_t threads) {
   // Series 5 goes on in the next batch, and the series themselves have no order.
-  Built built({{{9, 5, 5}, {1, 3, 3}, {10, 11, 12}}, {{5, 7}, {4, 0}, {13, 14}}}, 2);
+  Built built({{{9, 5, 5}, {1, 3, 3}, {10, 11, 12}}, {{5, 7}, {4, 0}, {13, 14}}}, 2, threads);
   CHECK(!built.index.distributed() && built.index.series() == 3);
   CHECK(built.Series(9) == (std::vector<Cell>{10}));
   CHECK(built.Series(5) == (std::vector<Cell>{11, 12, 13}));
   CHECK(built.Series(7) == (std::vector<Cell>{14}) && built.Series(8).empty());
 }
 
-void DistributesOtherRows() {
+void DistributesOtherRows(size_t threads) {
   // By time with the series mixed. Rows with equal times keep their order.
-  Built mixed({{{1, 2, 1, 2}, {1, 1, 2, 2}, {10, 11, 12, 13}}, {{1, 1, 3}, {2, 5, 5}, {14, {}, 16}}}, 3);
+  Built mixed({{{1, 2, 1, 2}, {1, 1, 2, 2}, {10, 11, 12, 13}}, {{1, 1, 3}, {2, 5, 5}, {14, {}, 16}}}, 3, threads);
   CHECK(mixed.index.distributed() && mixed.index.series() == 3);
   CHECK(mixed.Series(1) == (std::vector<Cell>{10, 12, 14, {}}));
   CHECK(mixed.Series(2) == (std::vector<Cell>{11, 13}) && mixed.Series(3) == (std::vector<Cell>{16}));
   // Two sorted pieces of a series, as from one file for each day, but the later one first.
-  Built pieces({{{1, 1, 2}, {8, 9, 8}, {10, 11, 12}}, {{1, 1, 2}, {3, 8, 1}, {13, 14, 15}}}, 8);
+  Built pieces({{{1, 1, 2}, {8, 9, 8}, {10, 11, 12}}, {{1, 1, 2}, {3, 8, 1}, {13, 14, 15}}}, 8, threads);
   CHECK(pieces.Series(1) == (std::vector<Cell>{13, 10, 14, 11}));
   CHECK(pieces.Series(2) == (std::vector<Cell>{15, 12}));
   // A null key or time leaves the row out and changes nothing for the others.
-  Built nulls({{{1, {}, 1, 1}, {1, 2, {}, 3}, {10, 11, 12, 13}}}, 2);
+  Built nulls({{{1, {}, 1, 1}, {1, 2, {}, 3}, {10, 11, 12, 13}}}, 2, threads);
   CHECK(nulls.index.series() == 1 && nulls.Series(1) == (std::vector<Cell>{10, 13}));
 }
 
-void ManySeriesInAnyOrder() {
+void ManySeriesInAnyOrder(size_t threads) {
   // More than the 1,024 keys of one group of lookups, once in order and once backward with a second round.
   Rows forward(3), backward(3);
   for (int64_t i = 0; i < 2500; ++i) {
     forward[0].push_back(i * 7), forward[1].push_back(i), forward[2].push_back(i);
     backward[0].push_back((2499 - i) % 1250), backward[1].push_back(-i), backward[2].push_back(i);
   }
-  Built in_order({forward}, 300);
+  Built in_order({forward}, 300, threads);
   CHECK(!in_order.index.distributed() && in_order.index.series() == 2500);
   for (const int64_t i : {0, 1023, 1024, 2499}) CHECK(in_order.Series(i * 7) == (std::vector<Cell>{i}));
   CHECK(in_order.Series(1).empty());
-  Built mixed({backward}, 300);
+  Built mixed({backward}, 300, threads);
   CHECK(mixed.index.distributed() && mixed.index.series() == 1250);
   for (const int64_t sym : {0, 1, 1249}) CHECK(mixed.Series(sym) == (std::vector<Cell>{2499 - sym, 1249 - sym}));
 }
 
-void HandlesNoRows() {
-  Built empty({}, 4);
+void HandlesNoRows(size_t threads) {
+  Built empty({}, 4, threads);
   CHECK(empty.index.series() == 0 && empty.Series(1).empty());
   // Series 1 has a row but no time.
-  Built nothing({{{{}, 1}, {1, {}}, {1, 2}}}, 4);
+  Built nothing({{{{}, 1}, {1, {}}, {1, 2}}}, 4, threads);
   CHECK(nothing.index.series() == 1 && nothing.Series(1).empty());
+}
+
+// The bits of 0, 2^63 - 1, 2^63 and 2^64 - 1, which order differently as signed numbers.
+void ReadsUnsignedTimes() {
+  const auto batch = FixtureBatch({{kSchema.fields[1]}, {}}, {{0, INT64_MAX, INT64_MIN, INT64_MIN, -1}}, 1);
+  std::vector<int64_t> times(5);
+  ReadTimes(Type::UInt64, Columns(batch)[0], 0, times);
+  CHECK(std::ranges::is_sorted(times) && times[2] == times[3]);
+  const auto distance = [&](size_t a, size_t b) { return static_cast<uint64_t>(times[b]) - static_cast<uint64_t>(times[a]); };
+  CHECK(distance(0, 1) == INT64_MAX && distance(1, 2) == 1 && distance(0, 4) == UINT64_MAX);
+  CHECK(SearchTime<false>(times.data(), 0, 5, times[2], 0) == 4 && SearchTime<true>(times.data(), 0, 5, times[2], 4) == 2);
 }
 
 void SearchesFromAnyHint() {
@@ -105,9 +126,12 @@ void SearchesFromAnyHint() {
 }  // namespace
 
 int main() {
-  KeepsRowsThatAreInOrder();
-  DistributesOtherRows();
-  ManySeriesInAnyOrder();
-  HandlesNoRows();
+  for (const size_t threads : {1, 4}) {
+    KeepsRowsThatAreInOrder(threads);
+    DistributesOtherRows(threads);
+    ManySeriesInAnyOrder(threads);
+    HandlesNoRows(threads);
+  }
+  ReadsUnsignedTimes();
   SearchesFromAnyHint();
 }
