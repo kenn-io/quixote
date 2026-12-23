@@ -744,74 +744,71 @@ class Plan final : public ScanPlan {
       else for (const auto& part : bound->parts) part->layout.columns->Keep(c);
     };
     for (const auto& predicate : predicates) VisitColumnRefs(*predicate, keep);
-    // Widens the bounds of a column by those of one row group. False if they are not known.
-    // Row groups of one column lie side by side, so the loops take one column after the other.
-    const auto widen = [&](size_t c, const RowGroup& group, bool& known, int64_t& low, int64_t& high) {
-      const auto& layout = Layout(group);
-      if (!supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) return false;
-      const auto& column = group.Column(c);
-      if (column.null_count == group.rows) return true;
-      const auto bounds = IntegerBounds(column, layout.encodings[c]);
-      if (!bounds) return false;
-      low = known ? std::min(low, bounds->first) : bounds->first;
-      high = known ? std::max(high, bounds->second) : bounds->second;
-      known = true;
-      return true;
-    };
-
-    // Full-table row count and column bounds (used for full-domain NDV estimation).
-    const FileLayout& first = file ? static_cast<const FileLayout&>(metadata) : bound->parts.front()->layout;
     for (const auto& group : metadata.groups) out.total_rows += static_cast<uint64_t>(group.rows);
-    for (size_t c = 0; c < ncols; ++c) {
-      auto& dst = out.columns[c];
-      if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
-      for (const auto& group : metadata.groups)
-        if (group.rows > 0 && !widen(c, group, dst.has_total_bounds, dst.total_min_int, dst.total_max_int)) {
-          dst.has_total_bounds = false;
-          break;
-        }
-    }
-
+    std::vector<size_t> identity(ncols);
+    for (size_t c = 0; c < ncols; ++c) identity[c] = c;
+    ScanProjection proj;
+    proj.filtering = true;
+    proj.filters = identity;
+    proj.predicates = predicates;
+    std::vector<bool> survives(metadata.groups.size());
     if (positions) {
       out.surviving_rows = positions->size();
       out.surviving_groups = out.surviving_rows ? out.total_groups : 0;
-      return out;
-    }
-
-    std::vector<size_t> identity(ncols);
-    for (size_t c = 0; c < ncols; ++c) identity[c] = c;
-    if (!predicates.empty()) {
-      ScanProjection proj;
-      proj.filtering = true;
-      proj.filters = identity;
-      proj.predicates = predicates;
-      if (ContradictoryRanges(proj)) {
-        return out;
+    } else if (predicates.empty() || !ContradictoryRanges(proj)) {
+      for (size_t g = 0; g < metadata.groups.size(); ++g) {
+        const auto& group = metadata.groups[g];
+        if (!predicates.empty() && !MayMatch(Layout(group), group, identity, predicates)) continue;
+        ++out.surviving_groups;
+        out.surviving_rows += static_cast<uint64_t>(group.rows);
+        survives[g] = group.rows > 0;
       }
     }
 
-    std::vector<const RowGroup*> surviving;
-    for (const auto& group : metadata.groups) {
-      if (!predicates.empty() && !MayMatch(Layout(group), group, identity, predicates)) continue;
-      ++out.surviving_groups;
-      out.surviving_rows += static_cast<uint64_t>(group.rows);
-      if (group.rows > 0) surviving.push_back(&group);
-    }
+    // Column bounds over the whole table (for its number of distinct values) and over the
+    // surviving row groups. The row groups of one column lie side by side, so the loop takes
+    // one column after the other, and decodes each bound once for both.
+    const FileLayout& first = file ? static_cast<const FileLayout&>(metadata) : bound->parts.front()->layout;
+    const auto widen = [](bool& known, int64_t& low, int64_t& high, const std::pair<int64_t, int64_t>& by) {
+      low = known ? std::min(low, by.first) : by.first;
+      high = known ? std::max(high, by.second) : by.second;
+      known = true;
+    };
+    const bool any = std::ranges::find(survives, true) != survives.end();
     for (size_t c = 0; c < ncols; ++c) {
-      auto& dst = out.columns[c];
-      for (const auto* group : surviving)
-        if (!widen(c, *group, dst.has_int_bounds, dst.min_int, dst.max_int)) {
-          dst.has_int_bounds = false;
-          break;
+      if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
+      auto dst = out.columns[c];
+      bool total = true, surviving = any;  // Until the bounds of a row group are not known.
+      for (size_t g = 0; g < metadata.groups.size() && (total || surviving); ++g) {
+        const auto& group = metadata.groups[g];
+        if (group.rows <= 0 || (!total && !survives[g])) continue;
+        const auto& layout = Layout(group);
+        std::optional<std::pair<int64_t, int64_t>> bounds;
+        if (supports_int_bounds(layout.schema.fields[c].type, layout.encodings[c])) {
+          const auto& column = group.Column(c);
+          if (column.null_count == group.rows) continue;
+          bounds = IntegerBounds(column, layout.encodings[c]);
         }
+        if (!bounds) {
+          total = false;
+          if (survives[g]) surviving = false;
+          continue;
+        }
+        if (total) widen(dst.has_total_bounds, dst.total_min_int, dst.total_max_int, *bounds);
+        if (survives[g] && surviving) widen(dst.has_int_bounds, dst.min_int, dst.max_int, *bounds);
+      }
+      dst.has_total_bounds &= total;
+      dst.has_int_bounds &= surviving;
+      out.columns[c] = dst;
     }
     // Only predicates ask for null counts, and decoding a column for nothing costs time.
-    if (!surviving.empty())
+    if (any)
       for (const auto& predicate : predicates)
         VisitColumnRefs(*predicate, [&](size_t c) {
           int64_t nulls = 0;
-          for (const auto* group : surviving) {
-            const auto count = group->Column(c).null_count;
+          for (size_t g = 0; g < metadata.groups.size(); ++g) {
+            if (!survives[g]) continue;
+            const auto count = metadata.groups[g].Column(c).null_count;
             nulls = count < 0 || nulls < 0 ? -1 : nulls + count;
           }
           out.columns[c].null_count = nulls;

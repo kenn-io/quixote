@@ -579,6 +579,77 @@ void ColumnsOnDemand(const std::vector<std::byte>& file) {
   }
 }
 
+// Bounds of the whole table and of the row groups that a predicate leaves. A row group
+// without statistics spoils only the bounds it belongs to, and one of nulls spoils none.
+void EstimatesPrunedGroups(const std::string& dir) {
+  const auto path = (std::filesystem::path(dir) / "estimate.parquet").string();
+  const Schema schema{{{"gap", Type::Int64, false, {}}, {"down", Type::Int64, false, {}},
+                       {"sparse", Type::Int64, true, {}}, {"date", Type::Date32, false, {}}}, {}};
+  std::vector<Cell> gap, down, sparse, date;
+  for (int i = 0; i < 1000; ++i) {
+    gap.emplace_back(i);
+    down.emplace_back(500 - i);
+    sparse.emplace_back(i >= 700 && i < 800 ? Cell{} : Cell{i * 3});
+    date.emplace_back(i - 900);
+  }
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {gap, down, sparse, date})})),
+               path, {.row_group_rows = 100, .page_rows = 50});
+  auto file = ReadAll(path);
+  auto footer = Reference(file);
+  CHECK(footer && footer->row_groups.size() == 10);
+  const std::array<const std::vector<Cell>*, 4> values{&gap, &down, &sparse, &date};
+  for (size_t g = 0; g < 10; ++g)
+    for (size_t c = 0; c < 4; ++c) {
+      format::Statistics stats;
+      const auto first = (*values[c])[g * 100], last = (*values[c])[g * 100 + 99];
+      stats.__set_null_count(first ? 0 : 100);
+      if (first) {
+        const auto [low, high] = std::minmax(*first, *last);
+        const size_t width = c == 3 ? 4 : 8;
+        stats.__set_min_value(std::string(reinterpret_cast<const char*>(&low), width));
+        stats.__set_max_value(std::string(reinterpret_cast<const char*>(&high), width));
+      }
+      if (g != 2 || c != 0) footer->row_groups[g].columns[c].meta_data.__set_statistics(stats);
+    }
+  file = WithFooter(file, *footer, {1, 2, 3, 4, 5, 7});
+  const auto scan = MakeScan(std::make_shared<MemoryFile>(file), std::make_shared<quixote::detail::MemoryLedger>());
+
+  using Bounds = std::optional<std::pair<int64_t, int64_t>>;
+  // The rows with down <= literal are those from row 500 - literal on.
+  const auto check = [&](std::optional<int64_t> literal, size_t groups, const std::vector<Bounds>& surviving) {
+    std::vector<std::shared_ptr<const quixote::detail::BoundExpr>> predicates;
+    if (literal) {
+      using quixote::detail::BoundExpr;
+      using quixote::detail::Op;
+      auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false});
+      column->column = 1;
+      auto value = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Int64, false});
+      value->value = *literal;
+      auto compare = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, false});
+      compare->left = column;
+      compare->right = value;
+      predicates.push_back(compare);
+    }
+    const auto got = scan->EstimateScan(predicates);
+    CHECK(got && got->total_rows == 1000 && got->total_groups == 10);
+    CHECK(got->surviving_groups == groups && got->surviving_rows == groups * 100);
+    const std::vector<Bounds> total{{}, {{-499, 500}}, {{0, 2997}}, {{-900, 99}}};
+    for (size_t c = 0; c < total.size(); ++c) {
+      const auto& column = got->columns[c];
+      CHECK((column.has_total_bounds ? Bounds({column.total_min_int, column.total_max_int}) : Bounds()) == total[c]);
+      CHECK((column.has_int_bounds ? Bounds({column.min_int, column.max_int}) : Bounds()) == surviving[c]);
+      CHECK(column.null_count == (literal && groups && c == 1 ? 0 : -1));
+    }
+  };
+  check({}, 10, {{}, {{-499, 500}}, {{0, 2997}}, {{-900, 99}}});
+  check(300, 8, {{}, {{-499, 300}}, {{600, 2997}}, {{-700, 99}}});
+  check(200, 7, {{{300, 999}}, {{-499, 200}}, {{900, 2997}}, {{-600, 99}}});
+  check(-200, 3, {{{700, 999}}, {{-499, -200}}, {{2400, 2997}}, {{-200, 99}}});
+  check(-500, 0, {{}, {}, {}, {}});
+}
+
 std::vector<std::byte> ManyGroups(const std::string& dir) {
   const auto path = (std::filesystem::path(dir) / "groups.parquet").string();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"w", Type::Int64, true, {}}}, {}};
@@ -600,6 +671,7 @@ int main(int argc, char** argv) {
   CHECK(argc == 2);
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
+  EstimatesPrunedGroups(scratch.string());
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
   CHECK(reference && reference->row_groups.size() == 16);
