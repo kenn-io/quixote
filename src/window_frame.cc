@@ -1145,6 +1145,31 @@ class FramedFunctions {
   std::vector<std::unique_ptr<FrameBounds>> bounds_;
 };
 
+struct RangeFunctions::State {
+  explicit State(std::pmr::memory_resource* resource) : frames(resource) {}
+  std::vector<std::unique_ptr<FrameFunction>> functions;
+  FrameRows frames;
+};
+RangeFunctions::RangeFunctions(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+                               const Schema& input, std::span<const WindowFunction> functions, unsigned block_bits)
+    : state_(std::make_unique<State>(resource.get())) {
+  for (const auto& function : functions)
+    state_->functions.push_back(MakeFunction({resource, budget, function,
+        function.op == Op::CountRows ? Type::Int64 : input.fields[function.column].type, block_bits}));
+}
+RangeFunctions::RangeFunctions(RangeFunctions&&) noexcept = default;
+RangeFunctions::~RangeFunctions() = default;
+Column RangeFunctions::Evaluate(size_t function, Type output, std::span<const Batch> batches,
+                                std::span<const size_t> starts, std::span<const Stretch> stretches,
+                                std::span<const RowRange> ranges, const QueryState& query) {
+  auto& frames = state_->frames;
+  frames.partitions.clear();
+  for (const auto& stretch : stretches) frames.partitions.push_back({stretch.first, stretch.count, stretch.rows});
+  frames.ranges[0].assign(ranges.begin(), ranges.end());
+  const SortedInput rows{batches, starts, {}, {}};
+  return state_->functions[function]->Evaluate({rows, frames, 0, ranges.size(), output, Interrupt{query}});
+}
+
 WindowFrames::WindowFrames(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
                            const Schema& input, const WindowPlan& window, unsigned block_bits)
     : functions_(std::make_unique<FramedFunctions>(std::move(resource), std::move(budget), input, window, block_bits)) {}

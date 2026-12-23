@@ -69,6 +69,7 @@ InvokeResult SeriesProbe::Advance(QueryState& query, OutputState& output, std::a
       preparing_ = true;
       tasks = PrepareTasks();
     }
+    if (!tasks) Prepared();
   }
   remaining_.store(tasks, std::memory_order_relaxed);
   available_.store(tasks, std::memory_order_release);

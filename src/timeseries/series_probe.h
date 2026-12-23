@@ -36,9 +36,10 @@ class SeriesProbe {
     SeriesIndex::Lookup lookup;
   };
   virtual std::shared_ptr<Local> MakeLocal() = 0;
-  // More work on the finished index, in one phase of tasks.
+  // More work on the finished index, in one phase of tasks. Prepared() runs once, after all of them.
   virtual size_t PrepareTasks() { return 0; }
   virtual void Prepare(size_t /*task*/) {}
+  virtual void Prepared() {}
   // The output rows of a range. Runs on several contexts at the same time.
   virtual Batch Compute(const Range& range, Local& local, const QueryState& query) const = 0;
 

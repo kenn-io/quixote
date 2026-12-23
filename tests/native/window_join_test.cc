@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+#include <algorithm>
+#include <random>
+#include "array_fixture.h"
+#include "batches_source.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "runtime_factory.h"
+#include "timeseries/series_probe.h"
+#include "window_frame.h"
+
+using namespace quixote;
+
+namespace {
+using Rows = std::vector<std::vector<Cell>>;
+using V = std::vector<Cell>;
+
+struct SmallSteps {
+  SmallSteps(size_t probe, size_t build, unsigned block_bits) {
+    detail::series_step_rows = {probe, build, probe % 2 ? 0U : 65536U};
+    detail::window_frame_block_bits = block_bits;
+  }
+  ~SmallSteps() {
+    detail::series_step_rows = {};
+    detail::window_frame_block_bits = 12;
+  }
+};
+
+const Schema kSchema{{{"sym", Type::Int64, true, {}}, {"ts", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+
+Query Source(Session& session, const Rows& columns, size_t size) {
+  std::vector<Batch> batches;
+  for (size_t begin = 0; begin < columns[0].size(); begin += size) {
+    Rows part;
+    for (const auto& column : columns)
+      part.emplace_back(column.begin() + begin, column.begin() + std::min(column.size(), begin + size));
+    batches.push_back(FixtureBatch(kSchema, part, begin % 3));
+  }
+  return session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(kSchema, std::move(batches))));
+}
+std::vector<Expr> Everything() {
+  return {CountRows().Alias("n"), Col("v").Sum().Alias("sum"), Col("v").Min().Alias("min"), Col("v").Max().Alias("max"),
+          Col("v").FirstValue().Alias("first"), Col("v").LastValue().Alias("last"), Col("v").Count().Alias("count")};
+}
+// The aggregates of every left row, one column after the other.
+Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4) {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  const auto result = Source(session, left, batch_rows)
+      .WindowJoin(Source(session, right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", Everything(), std::move(range))
+      .Collect({.max_contexts = contexts});
+  for (size_t c = 0; c < left.size(); ++c) CHECK(Values(result, c) == left[c]);
+  Rows columns;
+  for (size_t c = left.size(); c < left.size() + Everything().size(); ++c) columns.push_back(Values(result, c));
+  return columns;
+}
+
+void AroundEvents() {
+  // Trades of series 1 at 5, 9, 10, 10 and 14, and one of series 2. The event at 10 has trades at its own time.
+  const Rows trades{{1, 1, 1, 1, 1, 2}, {5, 9, 10, 10, 14, 10}, {3, 1, 7, {}, 5, 100}};
+  const Rows events{{1, 1, 2, 3, 1}, {10, 100, 10, 10, {}}, {0, 1, 2, 3, 4}};
+  // [ts - 5, ts), as before an event
+  CHECK(Aggregates(events, trades, {-5, 0, true, false}) ==
+        (Rows{{2, 0, 0, 0, 0}, {4, {}, {}, {}, {}}, {1, {}, {}, {}, {}}, {3, {}, {}, {}, {}}, {3, {}, {}, {}, {}},
+              {1, {}, {}, {}, {}}, {2, 0, 0, 0, 0}}));
+  // [ts, ts + 4), as from the event on. The last value is the null of the second trade at 10.
+  CHECK(Aggregates(events, trades, {0, 4, true, false}) ==
+        (Rows{{2, 0, 1, 0, 0}, {7, {}, 100, {}, {}}, {7, {}, 100, {}, {}}, {7, {}, 100, {}, {}}, {7, {}, 100, {}, {}},
+              {{}, {}, 100, {}, {}}, {1, 0, 1, 0, 0}}));
+  // (ts - 5, ts + 4], and everything up to the event.
+  CHECK(Aggregates(events, trades, {-5, 4, false, true})[1] == (V{13, {}, 100, {}, {}}));
+  CHECK(Aggregates(events, trades, {{}, 0})[0] == (V{4, 5, 1, 0, 0}));
+  CHECK(Aggregates(events, trades, {1, {}})[0] == (V{1, 0, 0, 0, 0}));
+}
+
+void ExtremeTimes() {
+  const Rows right{{1, 1}, {INT64_MIN, INT64_MAX}, {1, 2}}, left{{1, 1}, {INT64_MIN, INT64_MAX}, {0, 0}};
+  CHECK(Aggregates(left, right, {-1, 1})[1] == (V{1, 2}));
+  CHECK(Aggregates(left, right, {1, {}})[0] == (V{1, 0}));
+}
+
+void AgreesWithAllPairs() {
+  std::mt19937 random(11);
+  const auto pick = [&](int64_t from, int64_t to) { return std::uniform_int_distribution<int64_t>(from, to)(random); };
+  for (int round = 0; round < 80; ++round) {
+    const auto make = [&](size_t rows, int order) {
+      std::vector<std::array<Cell, 3>> table(rows);
+      for (auto& [sym, ts, v] : table) {
+        sym = pick(0, 4), ts = pick(-15, 15), v = pick(0, 6) ? Cell{pick(-9, 9)} : Cell{};
+        if (order == 3 && !pick(0, 5)) (pick(0, 1) ? sym : ts) = {};
+      }
+      if (order == 1) std::ranges::stable_sort(table, {}, [](const auto& r) { return std::pair(r[0], r[1]); });
+      if (order == 2) std::ranges::stable_sort(table, {}, [](const auto& r) { return r[1]; });
+      Rows columns(3);
+      for (const auto& row : table) for (size_t c = 0; c < 3; ++c) columns[c].push_back(row[c]);
+      return columns;
+    };
+    const auto left = make(size_t(pick(1, 50)), round % 4), right = make(size_t(pick(1, 70)), round / 4 % 4);
+    const Cell from = pick(0, 4) ? Cell{pick(-8, 4)} : Cell{}, to = pick(0, 4) ? Cell{pick(from.value_or(-8), 8)} : Cell{};
+    TimeRange range;
+    if (from) range.start = *from;
+    if (to) range.end = *to;
+    range.include_start = pick(0, 1), range.include_end = pick(0, 1);
+    Rows expected(7);
+    for (size_t i = 0; i < left[0].size(); ++i) {
+      std::vector<std::pair<int64_t, size_t>> rows;
+      for (size_t j = 0; j < right[0].size(); ++j) {
+        if (!left[0][i] || !left[1][i] || !right[1][j] || left[0][i] != right[0][j]) continue;
+        const auto distance = *right[1][j] - *left[1][i];
+        if (from && (range.include_start ? distance < *from : distance <= *from)) continue;
+        if (to && (range.include_end ? distance > *to : distance >= *to)) continue;
+        rows.emplace_back(*right[1][j], j);
+      }
+      std::ranges::sort(rows);  // By time, and then in the order of the input.
+      Cell sum, low, high;
+      int64_t count = 0;
+      for (const auto& [time, j] : rows) {
+        const auto value = right[2][j];
+        if (!value) continue;
+        ++count;
+        sum = sum.value_or(0) + *value;
+        low = std::min(low.value_or(*value), *value);
+        high = std::max(high.value_or(*value), *value);
+      }
+      const V row{int64_t(rows.size()), sum, low, high, rows.empty() ? Cell{} : right[2][rows.front().second],
+                  rows.empty() ? Cell{} : right[2][rows.back().second], count};
+      for (size_t c = 0; c < row.size(); ++c) expected[c].push_back(row[c]);
+    }
+    const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
+    CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
+  }
+}
+
+// Each function reads a column of its own below the join. They must stay together when some are not needed.
+void PrunedFunctions() {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  const Rows left{{1, 2}, {10, 10}, {5, 6}}, right{{1, 1, 2}, {9, 10, 10}, {3, 4, 8}};
+  const auto joined = [&] {
+    return Source(session, left, 1).WindowJoin(Source(session, right, 2), {"sym"}, {"sym"}, "ts", "ts",
+        {Col("v").Sum().Alias("a"), CountRows().Alias("b"), Col("v").Multiply(Lit(int64_t{10})).Max().Alias("c"),
+         Col("v").Min().Alias("d")}, {-5, 0});
+  };
+  const auto some = joined().Select({Col("d"), Col("c")}).Collect({.max_contexts = 2});
+  CHECK(Values(some, 0) == (V{3, 8}) && Values(some, 1) == (V{40, 80}));
+  CHECK(Values(joined().Select({Col("b")}).Collect({.max_contexts = 2})) == (V{2, 1}));
+  CHECK(Values(joined().Select({Col("v")}).Collect({.max_contexts = 2})) == (V{5, 6}));
+  CHECK(Values(joined().Filter(Col("c").Greater(Lit(int64_t{50}))).Select({Col("v")}).Collect({.max_contexts = 2})) == (V{6}));
+}
+
+void Rejects() {
+  Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
+  const Rows rows{{1}, {1}, {1}};
+  const auto code = [&](std::vector<Expr> aggregates, TimeRange range) -> std::optional<ErrorCode> {
+    try {
+      (void)Source(session, rows, 1).WindowJoin(Source(session, rows, 1), {"sym"}, {"sym"}, "ts", "ts", aggregates, range);
+    } catch (const EngineError& error) { return error.code(); }
+    return {};
+  };
+  CHECK(code({Col("v").Sum().Alias("x")}, {-1, 0}) == std::nullopt);
+  CHECK(code({}, {-1, 0}) == ErrorCode::Invalid);
+  CHECK(code({Col("v").Sum()}, {-1, 0}) == ErrorCode::Invalid);
+  CHECK(code({Col("v").Sum().Alias("sym")}, {-1, 0}) == ErrorCode::Invalid);
+  CHECK(code({Col("v").Lag().Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
+  CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
+}
+}  // namespace
+
+int main() {
+  AroundEvents();
+  ExtremeTimes();
+  AgreesWithAllPairs();
+  PrunedFunctions();
+  Rejects();
+}

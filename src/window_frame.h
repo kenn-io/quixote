@@ -58,4 +58,25 @@ class WindowFrames {
  private:
   std::unique_ptr<FramedFunctions> functions_;
 };
+// Evaluates aggregates and value functions over ranges of rows that the caller finds, one for each output
+// row. They cost least if both ends mostly move forward, but may also step back or jump.
+class RangeFunctions {
+ public:
+  // Output rows whose ranges all lie within `rows`. Two of them with other rows must not start at the same row.
+  struct Stretch {
+    size_t first, count;
+    RowRange rows;
+  };
+  RangeFunctions(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const Schema& input,
+                 std::span<const WindowFunction> functions, unsigned block_bits);
+  RangeFunctions(RangeFunctions&&) noexcept;
+  ~RangeFunctions();
+  // `starts` has the first row of each batch. Every output row belongs to one stretch, and they are in order.
+  Column Evaluate(size_t function, Type output, std::span<const Batch> batches, std::span<const size_t> starts,
+                  std::span<const Stretch> stretches, std::span<const RowRange> ranges, const QueryState& query);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
 }  // namespace quixote::detail

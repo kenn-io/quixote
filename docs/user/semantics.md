@@ -516,6 +516,28 @@ floating-point numbers or decimals.
 The right input is held in memory and cannot spill to disk. It is fastest if the
 rows of each series lie together in the order of time, because it is then not sorted.
 
+### Aggregates around a time
+
+`news.window_join(trades, ...)` gives each news item aggregates over the trades of
+its symbol around its time. It keeps every left row once, in its order:
+
+```python
+news.window_join(
+    trades, qe.col("size").sum().alias("volume"), qe.count_rows().alias("trades"),
+    on="ts", by="sym", start=-timedelta(minutes=5), end=0, closed="left")
+```
+
+`start` and `end` count from the time of the left row, negative before it. Pass
+`None` for a side without an end. `closed` says whether rows exactly at the end
+points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
+takes the five minutes before the news and leaves out trades at its own time.
+
+It takes the aggregates of [window functions](#window-functions), and also
+`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+types: a sum of integers is a decimal, and null without rows. A count is then zero.
+Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
+floating-point sum can depend on how the left rows are divided into batches.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans

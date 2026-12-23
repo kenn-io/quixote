@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+#include "window_join.h"
+#include "../vendor/arrow/bit_util.h"
+#include "../window_frame.h"
+#include "series_probe.h"
+
+namespace quixote::detail {
+namespace {
+class WindowJoin final : public SeriesProbe {
+ public:
+  WindowJoin(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
+             size_t contexts, SeriesStepRows steps, unsigned block_bits)
+      : SeriesProbe(std::move(resource), std::move(budget), plan, {plan.right_keys, plan.asof->right_time}, contexts, steps),
+        aggregates_(*plan.asof->aggregates), block_bits_(block_bits), chunk_rows_(std::max<size_t>(1, steps.build)), max_hints_(steps.hints),
+        ordered_(resource_.get()), batches_(resource_.get()), starts_(resource_.get()) {
+    // The functions read only these columns.
+    const auto& fields = plan.right.plan->schema.fields;
+    inputs_.fields.assign(fields.begin(), fields.begin() + static_cast<std::ptrdiff_t>(aggregates_.functions.size()));
+  }
+
+ private:
+  struct Work final : Local {
+    Work(std::pmr::memory_resource* resource, RangeFunctions functions)
+        : Local(resource), functions(std::move(functions)), hints(resource) {}
+    RangeFunctions functions;
+    std::pmr::vector<RowRange> hints;  // For each series, near the last range found in it.
+  };
+  std::shared_ptr<Local> MakeLocal() override {
+    auto work = std::allocate_shared<Work>(ResourceAllocator<Work>(resource_), resource_.get(),
+        RangeFunctions(resource_, budget_, inputs_, aggregates_.functions, block_bits_));
+    if (index_->series() <= max_hints_) work->hints.resize(index_->series());
+    return work;
+  }
+
+  // The functions read their columns by position. If the rows are not in that order, put these columns
+  // into it once, so that the rows of a range lie side by side.
+  size_t PrepareTasks() override {
+    if (!index_->distributed()) {
+      for (const auto start : index_->starts()) starts_.push_back(start);
+      return 0;
+    }
+    for (size_t start = 0; start < index_->size(); start += chunk_rows_) starts_.push_back(start);
+    ordered_.resize(starts_.size());
+    return starts_.size();
+  }
+  void Prepare(size_t task) override {
+    const auto begin = starts_[task], count = std::min<size_t>(chunk_rows_, index_->size() - begin);
+    std::pmr::vector<uint32_t> positions(count, resource_.get());
+    for (size_t i = 0; i < count; ++i) positions[i] = static_cast<uint32_t>(begin + i);
+    std::pmr::vector<SeriesIndex::Row> rows(count, resource_.get());
+    index_->Locate(positions, rows);
+    std::pmr::vector<Column> columns(resource_.get());
+    for (size_t c = 0; c < inputs_.fields.size(); ++c) columns.push_back(index_->Gather(budget_, c, rows));
+    ordered_[task].emplace(MakeSinkBatch(budget_, inputs_, count, columns));
+  }
+  void Prepared() override {
+    for (auto& batch : ordered_) batches_.push_back(std::move(*batch));
+    ordered_.clear();
+  }
+
+  Batch Compute(const Range& range, Local& local, const QueryState& query) const override {
+    auto& work = static_cast<Work&>(local);
+    std::pmr::vector<RowRange> ranges(range.count, resource_.get());
+    std::pmr::vector<RangeFunctions::Stretch> stretches(resource_.get());
+    FindRanges(range, work, ranges, stretches);
+    const auto input = Columns(range.left);
+    const auto batches = index_->distributed() ? std::span<const Batch>(batches_) : index_->batches();
+    std::pmr::vector<Column> columns(resource_.get());
+    const auto& fields = plan_.schema.fields;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      const auto source = plan_.output_columns.empty() ? i : plan_.output_columns[i];
+      if (source < input.size()) {
+        columns.push_back(input[source]);
+        columns.back().offset += range.begin;
+      } else {
+        columns.push_back(work.functions.Evaluate(source - input.size(), fields[i].type, batches, starts_, stretches,
+                                                  ranges, query));
+      }
+    }
+    return MakeSinkBatch(budget_, plan_.schema, range.count, columns);
+  }
+
+  // The positions of the right rows for each left row.
+  void FindRanges(const Range& range, Work& work, std::span<RowRange> ranges,
+                  std::pmr::vector<RangeFunctions::Stretch>& stretches) const {
+    const auto left_time = plan_.asof->left_time;
+    const auto& time = Columns(range.left)[left_time];
+    std::pmr::vector<int64_t> times(range.count, resource_.get());
+    ReadTimes(plan_.left.plan->schema.fields[left_time].type, time, range.begin, times);
+    const auto* valid = time.validity.size() ? reinterpret_cast<const uint8_t*>(time.validity.data()) : nullptr;
+    const auto* all = index_->times().data();
+    // A place of its own for rows without a series, because no two stretches of rows may start at the same one.
+    const RowRange nowhere{index_->size(), index_->size()};
+    ForEachStretch(range, work, [&](size_t first, size_t count, uint32_t series) {
+      const auto rows = series == SeriesIndex::none ? SeriesIndex::Range{0, 0} : index_->range(series);
+      if (rows.begin == rows.end) {
+        stretches.push_back({first, count, nowhere});
+        std::fill_n(ranges.begin() + static_cast<std::ptrdiff_t>(first), count, nowhere);
+        return;
+      }
+      stretches.push_back({first, count, {rows.begin, rows.end}});
+      RowRange last = work.hints.empty() ? RowRange{rows.begin, rows.begin} : work.hints[series];
+      for (size_t i = first; i < first + count; ++i) {
+        if (valid && !bits::GetBit(valid, time.offset + range.begin + i)) {
+          ranges[i] = {last.begin, last.begin};
+          continue;
+        }
+        const auto begin = aggregates_.start ? Edge(all, rows, times[i] + *aggregates_.start, aggregates_.include_start, last.begin)
+                                             : rows.begin;
+        const auto end = aggregates_.end ? Edge(all, rows, times[i] + *aggregates_.end, !aggregates_.include_end, last.end)
+                                         : rows.end;
+        ranges[i] = last = {begin, std::max(begin, end)};
+      }
+      if (!work.hints.empty()) work.hints[series] = last;
+    });
+  }
+  // The first position after `time`, or the first one at it if `at` is set.
+  static uint32_t Edge(const int64_t* all, SeriesIndex::Range rows, Int128 time, bool at, size_t hint) {
+    if (time < INT64_MIN) return rows.begin;
+    if (time > INT64_MAX) return rows.end;
+    // A series that was never searched has no hint yet.
+    const auto near = std::clamp(static_cast<uint32_t>(hint), rows.begin, rows.end);
+    return at ? SearchTime<true>(all, rows.begin, rows.end, static_cast<int64_t>(time), near)
+              : SearchTime<false>(all, rows.begin, rows.end, static_cast<int64_t>(time), near);
+  }
+
+  const RangeAggregates& aggregates_;
+  const unsigned block_bits_;
+  const size_t chunk_rows_, max_hints_;
+  Schema inputs_;
+  std::pmr::vector<std::optional<Batch>> ordered_;
+  std::pmr::vector<Batch> batches_;  // By position, if that is not the source order.
+  std::pmr::vector<size_t> starts_;  // The first position of each batch.
+};
+
+std::optional<Int128> Distance(const FrameEdge& edge) {
+  if (edge.kind == FrameEdge::Unbounded) return {};
+  if (edge.kind == FrameEdge::Offset && (edge.months || edge.beyond))
+    throw EngineError(ErrorCode::Invalid, "the range of a window join must have a fixed length, not months");
+  // No two times lie further apart than 64 bits hold.
+  return std::clamp(edge.distance, -Int128{UINT64_MAX}, Int128{UINT64_MAX});
+}
+}  // namespace
+
+std::shared_ptr<const RangeAggregates> KeepAggregates(const RangeAggregates& all, std::span<const size_t> columns) {
+  auto kept = std::make_shared<RangeAggregates>(all);
+  kept->functions.clear();
+  for (const auto column : columns) {
+    if (column >= all.functions.size()) break;
+    kept->functions.push_back(all.functions[column]);
+    kept->functions.back().column = kept->functions.size() - 1;
+  }
+  return kept;
+}
+
+std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right,
+    const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
+    const std::string& left_time, const std::string& right_time, const std::vector<Expr>& aggregates,
+    const TimeRange& range) {
+  if (left_keys.size() != right_keys.size())
+    throw EngineError(ErrorCode::Invalid, "a window join needs as many keys on the left as on the right");
+  // The functions are those of a window over the right rows, with the same types and checks.
+  WindowFrame frame;
+  frame.start = range.start;
+  frame.end = range.end;
+  // Inside, each result gets a name that no column of the right input has. An aggregate may well be called
+  // like the column that it reads.
+  std::vector<Expr> renamed;
+  std::vector<std::string> output_names;
+  for (const auto& expression : aggregates) {
+    const auto& node = ExprAccess::Get(expression);
+    if (node.op != Op::Alias || node.name.empty())
+      throw EngineError(ErrorCode::Invalid, "the aggregates of a window join require an alias");
+    output_names.push_back(node.name);
+    auto name = "aggregate" + std::to_string(renamed.size());
+    const auto& taken = right.plan->schema.fields;
+    while (std::ranges::find(taken, name, &Field::name) != taken.end()) name += '_';
+    renamed.push_back(ExprAccess::Make(*node.left).Alias(std::move(name)));
+  }
+  const auto windowed = BindWindow(*right.plan, right_keys, {{right_time}}, renamed, frame);
+  const auto& bound = *windowed.upstream->window;
+  const auto& source = *windowed.upstream->upstream->upstream;  // Below the sort, with the values as columns.
+  const auto& output = windowed.schema.fields;
+  const auto first_output = output.size() - bound.functions.size();
+  const auto type = source.schema.fields[bound.keys.back().column].type;
+  auto result = std::make_shared<RangeAggregates>();
+  const auto edges = BindFrame(frame, {&type, 1});
+  // Nothing is bound for the range from the first row through the current time.
+  result->start = edges ? Distance(edges->start) : std::nullopt;
+  result->end = edges ? Distance(edges->end) : Int128{0};
+  result->include_start = range.include_start;
+  result->include_end = range.include_end;
+
+  auto inputs = BindInput(source.schema);
+  inputs.upstream = std::make_shared<BoundPlan>(source);
+  auto values = std::exchange(inputs.values, {});
+  inputs.schema.fields.clear();
+  const auto add = [&](size_t column, std::string name) {
+    inputs.values.push_back(values[column]);
+    inputs.schema.fields.push_back({std::move(name), source.schema.fields[column].type, source.schema.fields[column].nullable, {}});
+  };
+  for (const auto& function : bound.functions) {
+    if (function.op == Op::RowNumber || function.op == Op::Rank || function.op == Op::DenseRank ||
+        function.op == Op::Lag || function.op == Op::Lead)
+      throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
+    const auto i = result->functions.size();
+    // A function without an input still gets a column, so that columns and functions stay pairs.
+    add(function.op == Op::CountRows ? bound.keys.back().column : function.column, "value" + std::to_string(i));
+    result->functions.push_back(function);
+    result->functions.back().column = i;
+  }
+  std::vector<std::string> names;
+  for (size_t k = 0; k < bound.keys.size(); ++k) {
+    names.push_back("key" + std::to_string(k));
+    add(bound.keys[k].column, names.back());
+  }
+  auto left_names = left_keys;
+  left_names.push_back(left_time);
+  right.plan = std::make_shared<BoundPlan>(std::move(inputs));
+  auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_names, names, JoinType::Left, {}, "_right"));
+  AsofMatch match{plan->left_keys.back(), plan->right_keys.back(), false, false, {}, std::move(result)};
+  plan->left_keys.pop_back();
+  plan->right_keys.pop_back();
+  CheckSeriesTypes(plan->right.plan->schema, {plan->right_keys, match.right_time});
+  plan->asof = std::move(match);
+  plan->schema = plan->left.plan->schema;
+  for (size_t i = 0; i < output_names.size(); ++i) {
+    plan->schema.fields.push_back(output[first_output + i]);
+    plan->schema.fields.back().name = output_names[i];
+  }
+  (void)BindInput(plan->schema);  // Rejects names that are there twice.
+  return plan;
+}
+
+Invocation MakeWindowJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
+    std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
+    std::shared_ptr<std::atomic<bool>> built, size_t contexts) {
+  auto make = [plan = std::move(plan), contexts, steps = series_step_rows, block_bits = window_frame_block_bits](
+                  std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget) {
+    return std::allocate_shared<WindowJoin>(ResourceAllocator<WindowJoin>(resource), resource, budget, *plan, contexts,
+                                            steps, block_bits);
+  };
+  return RunSeriesProbe(std::move(make), std::move(left), std::move(right), std::move(output), std::move(built));
+}
+}  // namespace quixote::detail
