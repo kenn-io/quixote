@@ -67,6 +67,23 @@ def test_sql_quoted_literal_in_any_order(session):
     assert got.to_pydict() == {"a": [7, 7, 7], "b": [2, 3, None]}
 
 
+@pytest.mark.parametrize("operator", ["+", "-", "*", "/", "//", "%", "^"])
+@pytest.mark.parametrize("kind", ["TINYINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE", "DECIMAL(9,2)", "DECIMAL(38,10)"])
+def test_sql_arithmetic_with_a_quoted_number(session, kind, operator):
+    # The same as with a CAST, and of the type that the planner says. A comparison goes by that one.
+    for left, right in ((f"6::{kind}", "'4'"), ("'4'", f"6::{kind}")):
+        cast = f"{left} {operator} {right}".replace("'4'", f"'4'::{kind}")
+        table = pa.table(session.sql(f"SELECT {left} {operator} {right} AS a, {cast} AS b, typeof({left} {operator} {right}) AS c, typeof({cast}) AS d").collect())
+        assert table["a"].type == table["b"].type and table["a"].to_pylist() == table["b"].to_pylist()
+        assert table["c"].to_pylist() == table["d"].to_pylist()
+
+
+def test_sql_quoted_number_beside_a_quotient_of_floats(session):
+    session.register("r", pa.table({"f": pa.array([0.1, 0.25, None], pa.float32())}))
+    got = pa.table(session.sql("SELECT f / '1' = '0.1' AS a, f = '0.1' AS b, f * '2' = '0.5' AS c FROM r").collect())
+    assert got.to_pydict() == {"a": [True, False, None], "b": [True, False, None], "c": [False, True, None]}
+
+
 @pytest.mark.parametrize(("sql", "error", "message"), [
     ("SELECT * FROM t WHERE i = 'x'", ValueError, "column 27: 'x' cannot be converted to int32"), ("SELECT * FROM t WHERE i IN (1, 'x')", ValueError, "'x' cannot be converted to int64"),
     ("SELECT * FROM t WHERE i = ''", ValueError, "'' cannot be converted to int32"), ("SELECT * FROM t WHERE i = '3000000000'", ValueError, "'3000000000' cannot be converted to int32"),
