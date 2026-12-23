@@ -560,7 +560,7 @@ def test_page_indexes_streamed_groups(tmp_path):
         for i, name in enumerate(source.column_names):
             chunk = meta.row_group(g).column(i)
             assert chunk.has_offset_index
-            assert chunk.has_column_index == (g == 1 or name not in {"f", "blob"})
+            assert chunk.has_column_index == (g == 1 or name != "f")
     rows_arrow = pq.read_table(path).to_pylist()
     with duckdb.connect() as conn:
         rows_duck = conn.read_parquet(str(path)).to_arrow_table().to_pylist()

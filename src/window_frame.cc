@@ -1133,6 +1133,72 @@ bool WindowFrames::Handles(const WindowFunction& function) {
   }
 }
 
+namespace {
+// The rows of a frame relative to the current row, if both ends lie at a fixed number of rows.
+struct FixedFrame {
+  int64_t begin, end;  // The end is not part of the frame.
+};
+std::optional<FixedFrame> FixedRows(const WindowFunction& function, size_t limit) {
+  const auto* frame = function.frame.get();
+  if (!frame || frame->unit != WindowFrame::Unit::Rows || frame->exclude != WindowFrame::Exclude::None) return {};
+  const auto distance = [&](const FrameEdge& edge) -> std::optional<int64_t> {
+    if (edge.kind == FrameEdge::CurrentRow) return 0;
+    if (edge.kind != FrameEdge::Offset || edge.distance > Int128(limit) || edge.distance < -Int128(limit)) return {};
+    return static_cast<int64_t>(edge.distance);
+  };
+  const auto begin = distance(frame->start), last = distance(frame->end);
+  if (!begin || !last) return {};
+  return FixedFrame{*begin, *last + 1};
+}
+// Whether the bits of a result depend on where a fold of the frame was split.
+bool SplitMatters(Op op, Type input) { return IsVariance(op) || input.is_floating(); }
+}  // namespace
+
+std::optional<RowReach> WindowFrames::Reach(const WindowFunction& function, Type input, size_t limit) {
+  switch (function.op) {
+    case Op::RowNumber: return RowReach{};
+    case Op::Lag:
+    case Op::Lead:
+      if (function.ignore_nulls || function.offset > limit) return {};
+      return function.op == Op::Lag ? RowReach{size_t(function.offset), 0} : RowReach{0, size_t(function.offset)};
+    case Op::FirstValue:
+    case Op::LastValue:
+    case Op::NthValue:
+      if (function.ignore_nulls) return {};
+      break;
+    case Op::CountRows:
+    case Op::Count:
+    case Op::Sum:
+    case Op::Avg:
+    case Op::Min:
+    case Op::Max:
+    case Op::StddevSamp:
+    case Op::StddevPop:
+    case Op::VarSamp:
+    case Op::VarPop: break;
+    default: return {};
+  }
+  const auto frame = FixedRows(function, limit);
+  if (!frame) return {};
+  // StartFor goes back by less than one row more than the frame has.
+  const auto back = SplitMatters(function.op, input) ? std::max<int64_t>(0, frame->end - frame->begin) : 0;
+  return RowReach{size_t(std::max<int64_t>(0, back - frame->begin)), size_t(std::max<int64_t>(0, frame->end - 1))};
+}
+
+// A FoldWindow splits a frame at `split_`. The first split is where the first frame begins. It
+// moves when a frame begins after it, to the end of that frame. The frames here move by one row
+// at a time, so each split lies one row more than the length of a frame after the last. A new
+// FoldWindow splits at the start of its first frame. So it goes on like one that saw all rows
+// if that start is one of these splits.
+size_t WindowFrames::StartFor(const WindowFunction& function, Type input, size_t first) {
+  if (!Handles(function) || !SplitMatters(function.op, input)) return first;
+  const auto frame = FixedRows(function, SIZE_MAX >> 2);
+  if (!frame || frame->end - frame->begin <= 1) return first;
+  const auto split = std::max<int64_t>(0, frame->begin), begin = static_cast<int64_t>(first) + frame->begin;
+  if (begin <= split) return 0;
+  return first - size_t(begin - split) % size_t(frame->end - frame->begin + 1);
+}
+
 void WindowFrames::AddWorking(WorkingBound& bound, const WindowPlan& window) {
   const auto framed = std::ranges::count_if(window.functions, Handles);
   // Frame bounds of the rows being evaluated, and a block of partial results.

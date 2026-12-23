@@ -1818,6 +1818,10 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
     case Op::Add:
     case Op::Subtract:
     case Op::Multiply:
+    case Op::BitwiseAnd:
+    case Op::BitwiseOr:
+    case Op::BitwiseXor:
+    case Op::ShiftRight:
       return e.type.integer_bits() && CanProjectGroupKey(*e.left, columns) && CanProjectGroupKey(*e.right, columns);
     default:
       return false;
@@ -2993,7 +2997,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
         FailUngrouped(st, ast, pre_cols);
       }
-      for (const auto& a : ast.args) self(self, a);
+      try {
+        for (const auto& a : ast.args) self(self, a);
+      } catch (const EngineError&) {
+        RefuseUnsupportedCall(st, ast, pre_cols);
+        throw;
+      }
       if (ast.filter) self(self, *ast.filter);
       if (ast.window) {
         for (const auto& p : ast.window->partition_by) self(self, p);

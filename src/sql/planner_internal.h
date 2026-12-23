@@ -403,6 +403,17 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+// The functions of math_functions.cc, or nothing when `fn` is not one of them.
+std::optional<BoundVal> BindMathFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                         const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                         std::vector<WindowBinding>* windows);
+// One of &, |, <<, >> and xor on two integers.
+BoundVal BindBitOperator(PlannerState& st, std::string_view op, BoundVal l, BoundVal r, Position pos);
+// `what` names the function or operator in an error.
+BoundVal BindPower(PlannerState& st, const std::string& what, BoundVal base, BoundVal exponent, Position pos);
+// Whether BindMathFunction binds this name. All of these functions give NULL for a NULL argument.
+bool IsMathName(std::string_view fn);
+bool IsSqlIntegerLiteral(const ExprAst* ast);
 // The functions of date_functions.cc, or nothing when `fn` is not one of them.
 std::optional<BoundVal> BindDateFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
                                          const std::vector<ColumnRef>& cols, GroupEnv* group_env,
@@ -487,6 +498,9 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Fails if a call cannot work whatever its columns are, because the function is unknown or not
+// supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
+void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Reports a name in a grouped SELECT that is no group key.
 [[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
