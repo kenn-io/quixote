@@ -185,23 +185,23 @@ void WorkerDestroysTheSessionOfItsSource() {
 // it cannot wait for: it is one of its threads.
 void WorkerDestroysTheRuntime() {
   std::weak_ptr<detail::MemoryLedger> ledger;  // The last thing that a runtime gives up.
-  ControlledCall call;
+  const auto call = std::make_shared<ControlledCall>();  // The worker can use it longer than this test waits.
   {
     auto runtime = MakeTestRuntime({1, 1, 4 << 20});
     auto source = std::make_shared<Scripted>([] { return std::nullopt; });
     source->session = std::make_shared<Session>(runtime, 1 << 20);
     ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(*source->session));
-    source->next = [&call, source = source.get()]() -> std::optional<Batch> {
-      call();
+    source->next = [call, source = source.get()]() -> std::optional<Batch> {
+      (*call)();
       source->stream.reset();
       return {};
     };
     auto stream = source->session->FromSource(source).Stream();
-    call.entered.wait();
+    call->entered.wait();
     source->stream.emplace(std::move(stream));
   }
   CHECK(!ledger.expired());
-  call.release.count_down();
+  call->release.count_down();
   while (!ledger.expired()) std::this_thread::yield();
 }
 

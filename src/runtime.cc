@@ -1220,12 +1220,8 @@ Session::~Session() {
     return;
   }
   // The last owner was a source or a function of the host.
-  {
-    // What the catalog frees wakes the runtime, and that must not run the cancel hooks here.
-    const detail::RuntimeState::Frame frame(runtime, detail::RuntimeState::Frame::Kind::Cleanup);
-    runtime.DropSession(state_);
-    state_->catalog->Close();
-  }
+  runtime.DropSession(state_);
+  state_->catalog->Close();
   runtime.PumpElsewhere();
 }
 void Session::Cancel() noexcept {
