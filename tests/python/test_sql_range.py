@@ -183,6 +183,11 @@ def test_parameters():
         # The types are known before the values, so nothing can be wrong with the values yet.
         assert cursor.adbc_prepare("SELECT * FROM range(-9223372036854775808, ?)").types == [pa.int64()]
         assert cursor.adbc_prepare("SELECT * FROM range(1, ?, 0)").types == [pa.int64()]
+        # A parameter inside an argument is an integer as well.
+        for args in ("-?", "abs(?)", "0, -?, -1", "coalesce(?, 3)"):
+            assert cursor.adbc_prepare(f"SELECT * FROM range({args})").types == [pa.int64()], args
+        cursor.execute("SELECT * FROM range(-?)", (-3,))
+        assert cursor.fetchall() == [(0,), (1,), (2,)]
         cursor.execute("SELECT * FROM range(-9223372036854775808, ?)", (-9223372036854775806,))
         assert cursor.fetchall() == [(-9223372036854775808,), (-9223372036854775807,)]
         with pytest.raises(dbapi.Error, match="too many rows"):

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // The SQL table functions range and generate_series.
 #include <algorithm>
+#include <span>
 
 #include "series.h"
 #include "pipeline.h"
@@ -10,16 +11,29 @@
 
 namespace quixote::sql {
 namespace {
-BoundVal Argument(PlannerState& st, const std::string& fn, const ExprAst& arg) {
-  if (!IsStandaloneExpr(arg))
-    Fail(arg.pos, fn + " requires constant arguments, not columns or subqueries", ErrorCode::NotImplemented);
-  return BindExpr(st, arg, {});
+// The types of the arguments, before it is clear whether the series has integers or dates. What this
+// says about the types of parameters does not count, so it goes into a state of its own.
+std::vector<BoundVal> ProbeArguments(const PlannerState& st, const std::string& fn, std::span<const ExprAst> args) {
+  std::vector<std::vector<Type>> discard(st.inferred_params ? st.inferred_params->size() : 0);
+  PlannerState probe{st.session, st.per_call_tables, st.params};
+  if (st.inferred_params) probe.inferred_params = &discard;
+  probe.placeholder_type = st.placeholder_type;
+  probe.known_params = st.known_params;
+  std::vector<BoundVal> bound;
+  for (const auto& arg : args) {
+    if (!IsStandaloneExpr(arg))
+      Fail(arg.pos, fn + " requires constant arguments, not columns or subqueries", ErrorCode::NotImplemented);
+    bound.push_back(BindExpr(probe, arg, {}));
+  }
+  return bound;
 }
 
 bool IsTemporal(const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; }
 
 // The value of an argument as an integer or a timestamp, or nullopt for NULL.
-std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, BoundVal v, Type type, Position pos) {
+std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, const ExprAst& arg, Type type) {
+  const auto pos = arg.pos;
+  auto v = BindExpr(st, arg, {}, nullptr, nullptr, type);
   const bool text = v.literal_ast && v.literal_ast->kind == ExprKind::String;
   if (!v.is_untyped_null && !text && !(type == Type::Int64 ? v.type.integer_bits() != 0 : IsTemporal(v.type)))
     Fail(pos, fn + (type == Type::Int64 ? " requires integers" : " requires dates or timestamps with an INTERVAL"), ErrorCode::Type);
@@ -46,12 +60,19 @@ uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t 
   return static_cast<uint64_t>(rows);
 }
 
+// Whether an argument is INTERVAL ..., which has no value of its own.
+bool IsInterval(const ExprAst& arg) {
+  return arg.kind == ExprKind::Interval ||
+         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
+}
+
 // The step of a series of dates, or nullopt for NULL: an interval, or text with one, which a
-// parameter can hold. `bound` is absent for INTERVAL ..., which has no value of its own.
-std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& fn, const ExprAst& arg,
-                                          std::optional<BoundVal> bound) {
-  if (!bound || (!bound->is_untyped_null && !bound->type.is_text())) return ReadInterval(arg, fn);
-  auto v = CoerceTo(st, std::move(*bound), Type::Utf8, arg.pos);
+// parameter can hold.
+std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& fn, const ExprAst& arg) {
+  if (IsInterval(arg)) return ReadInterval(arg, fn);
+  auto v = BindExpr(st, arg, {}, nullptr, nullptr, Type::Utf8);
+  if (!v.is_untyped_null && !v.type.is_text()) return ReadInterval(arg, fn);  // fails, and says what it needs
+  v = CoerceTo(st, std::move(v), Type::Utf8, arg.pos);
   if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
   const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Utf8);
   if (!constant) return std::nullopt;
@@ -64,13 +85,13 @@ std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& f
 
 // A series of timestamps, in UTC if an end has a time zone.
 std::shared_ptr<detail::ScanPlan> CalendarSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
-                                                 std::vector<BoundVal> bound, bool with_stop) {
+                                                 const std::vector<BoundVal>& types, bool with_stop) {
   if (args.size() != 3) Fail(args[0].pos, fn + " of dates requires a start, a stop and a step such as INTERVAL 1 DAY");
   const auto zoned = [](const BoundVal& v) { return v.type.id() == TypeId::Timestamp && !v.type.timezone().empty(); };
-  const Type type = zoned(bound[0]) || zoned(bound[1]) ? Type::TimestampUtc() : Type::TimestampUs();
-  const auto start = Constant(st, fn, std::move(bound[0]), type, args[0].pos);
-  const auto stop = Constant(st, fn, std::move(bound[1]), type, args[1].pos);
-  const auto interval = IntervalStep(st, fn, args[2], bound.size() > 2 ? std::optional(std::move(bound[2])) : std::nullopt);
+  const Type type = zoned(types[0]) || zoned(types[1]) ? Type::TimestampUtc() : Type::TimestampUs();
+  const auto start = Constant(st, fn, args[0], type);
+  const auto stop = Constant(st, fn, args[1], type);
+  const auto interval = IntervalStep(st, fn, args[2]);
   if (!start || !stop || !interval) return detail::MakeSeries(fn, type, 0, 1, 0);
 
   const auto& step = *interval;
@@ -88,24 +109,18 @@ std::shared_ptr<detail::ScanPlan> CalendarSeries(PlannerState& st, const std::st
 }
 
 std::shared_ptr<detail::ScanPlan> IntegerSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
-                                                std::vector<BoundVal> bound, bool with_stop) {
+                                                bool with_stop) {
   bool any_null = false;
   int64_t start = 0, stop = 0, step = 1;
   int64_t* const slots[] = {&start, &stop, &step};
   for (size_t i = 0; i < args.size(); ++i) {
-    const auto value = Constant(st, fn, std::move(bound[i]), Type::Int64, args[i].pos);
+    const auto value = Constant(st, fn, args[i], Type::Int64);
     any_null |= !value;
     *slots[args.size() == 1 ? 1 : i] = value.value_or(1);
   }
   if (any_null) return detail::MakeSeries(fn, Type::Int64, 0, 1, 0);
   if (step == 0) Fail(args[2].pos, fn + " requires a step other than zero");
   return detail::MakeSeries(fn, Type::Int64, start, step, CountSteps(fn, start, stop, step, with_stop, args[0].pos));
-}
-
-// Whether the step makes the ends of a series timestamps.
-bool IsIntervalStep(const ExprAst& arg) {
-  return arg.kind == ExprKind::Interval ||
-         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
 }
 }  // namespace
 
@@ -116,13 +131,11 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
   const auto& args = ref.func_args;
   if (args.empty() || args.size() > 3) Fail(ref.pos, fn + " requires a stop, or a start, a stop and an optional step");
 
-  const bool by_interval = args.size() == 3 && IsIntervalStep(args[2]);
-  std::vector<BoundVal> bound;
-  for (size_t i = 0; i < args.size() - by_interval; ++i)
-    bound.push_back(Argument(st, fn, args[i]));
-  const bool dates = by_interval || std::ranges::any_of(bound, [](const auto& v) { return !v.is_untyped_null && IsTemporal(v.type); });
-  auto series = dates ? CalendarSeries(st, fn, args, std::move(bound), with_stop)
-                      : IntegerSeries(st, fn, args, std::move(bound), with_stop);
+  const bool by_interval = args.size() == 3 && IsInterval(args[2]);
+  const auto types = ProbeArguments(st, fn, std::span(args).first(args.size() - by_interval));
+  const bool dates = by_interval || std::ranges::any_of(types, [](const auto& v) { return !v.is_untyped_null && IsTemporal(v.type); });
+  auto series = dates ? CalendarSeries(st, fn, args, types, with_stop)
+                      : IntegerSeries(st, fn, args, with_stop);
 
   auto query = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(std::move(series)));
   // An alias also names the column. The function's name still finds it, as a second name.
