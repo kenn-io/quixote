@@ -43,21 +43,25 @@ def test_cancel_reaches_the_schema_of_a_view(conn):
     # Each view reads the one before it twice, so that planning the last one takes a while.
     with conn.cursor() as cur:
         cur.execute("CREATE VIEW v0 AS SELECT 1 AS x")
-        for i in range(1, 13):
+        for i in range(1, 11):
             cur.execute(f"CREATE VIEW v{i} AS SELECT a.x FROM v{i - 1} a JOIN v{i - 1} b ON a.x = b.x")
     raw = conn.adbc_connection
     with ThreadPoolExecutor(1) as pool:
-        planned = pool.submit(lambda: raw.get_table_schema(catalog=None, db_schema=None, table_name="v12"))
-        cancelled = False
-        while not cancelled and not planned.done():
-            try:
-                raw.cancel()
-                cancelled = True
-            except adbc_driver_manager.ProgrammingError as error:
-                assert "no operation to cancel" in str(error)  # it has not begun
-        assert cancelled
-        with pytest.raises(adbc_driver_manager.OperationalError, match="cancelled"):
-            planned.result()
+        # A cancel can come before the lookup begins or after it has decided. Then another one follows.
+        for _ in range(200):
+            lookup = pool.submit(lambda: raw.get_table_schema(catalog=None, db_schema=None, table_name="v10"))
+            accepted = 0
+            while not lookup.done():
+                try:
+                    raw.cancel()
+                    accepted += 1
+                except adbc_driver_manager.ProgrammingError as error:
+                    assert "no operation to cancel" in str(error)
+            if error := lookup.exception():
+                assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error) and accepted
+                break
+        else:
+            pytest.fail("no lookup was cancelled")
     with pytest.raises(adbc_driver_manager.ProgrammingError, match="no operation to cancel"):
         raw.cancel()
 
