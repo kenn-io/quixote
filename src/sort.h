@@ -98,9 +98,9 @@ class RowOrder {
 // ordered by the rest in the same passes, without going back to the columns.
 //
 // Every pass is stable, so rows equal on every key keep their source order.
-// In parallel, slices share the passes over a range that is longer than a
-// slice: the whole index first, then every long run of rows that tie. Each
-// slice orders the shorter runs that begin in it on its own.
+// In parallel, slices share the passes over long ranges, level by level: the
+// whole index first, then all long runs of rows that tie on its word at once,
+// and so on. Each slice orders the shorter runs that begin in it on its own.
 //
 // The sort uses two index entries per row and, for slices, a histogram each.
 // Slices also find the least and greatest value of the keys that may share a
@@ -138,7 +138,7 @@ class KeyOrder {
     return std::span<const uint64_t>(compact_ + begin, count) |
            std::views::transform([this](uint64_t value) { return Decode(value); });
   }
-  std::size_t slices() const { return range_.end > range_.begin ? 1 + (range_.end - range_.begin - 1) / quantum_ : 0; }
+  std::size_t slices() const { return active_; }
   bool RunSlice(std::size_t slice);
 
  private:
@@ -162,9 +162,9 @@ class KeyOrder {
   static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
   static void Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end);
   void Pack();
-  // Calls visit(batch, row, count) for the rows of a slice, in source order.
+  // Calls visit(batch, row, count) for these rows of the source order.
   template <class Visit>
-  void VisitSlice(std::size_t slice, Visit visit) const;
+  void VisitRows(std::size_t begin, std::size_t end, Visit visit) const;
   void MeasureSlice(std::size_t slice);
 
   uint64_t Word(const Entry& entry, uint32_t key, uint32_t part) const;
@@ -201,23 +201,36 @@ class KeyOrder {
   void FinishPasses(Walk& walk) const;
   void SortSmall(const Range& range, Entry* entries) const;
 
+  // A long range whose passes the slices share, and what Fill found in it.
+  struct Shared {
+    Range range{};
+    std::size_t first_slice = 0;
+    uint64_t first_word = 0, base = 0, suffix_mask = 0;
+    uint64_t differing = 0, low = 0, high = 0;
+    bool ordered = false, suffix_ordered = false;
+    bool in_scratch = false, has_runs = false;  // Whether to look for runs that need another word.
+    Passes passes;
+    bool passing() const { return passes.next < passes.count; }
+  };
   struct Slice {
     Walk walk;  // Its offsets serve the shared passes as well.
+    std::size_t shared = 0, begin = 0, end = 0;
     uint64_t differing = 0, low = 0, high = 0;
     bool ordered = false, suffix_ordered = false;
     std::size_t first = 0, last = 0;  // Where the first and the last run of the slice begin.
   };
   Status AdvanceSlices();
   Status Round(Phase phase);
-  Status StartRange(const Range& range);
-  Status FinishPasses();
-  Status NextRange();
+  void AddRange(const Range& range);
+  Status NextPass();
+  Status FindRuns();
+  Status NextLevel();
   Status Finish();
   void AllocateIndex();
   template <class T>
-  void FillSlice(std::size_t slice, T* entries);
+  void FillSlice(Slice& slice, T* entries);
   template <class T>
-  void PassSlice(std::size_t slice, const T* source, T* target);
+  void PassSlice(Slice& slice, const T* source, T* target);
   // The position occupies the low bits and never participates in ordering.
   uint64_t Encode(Entry e) const {
     return (e.word << position_bits_) | (uint64_t{e.batch} << row_bits_) | e.row;
@@ -230,11 +243,11 @@ class KeyOrder {
   uint64_t* compact_ = nullptr;
   uint64_t* compact_scratch_ = nullptr;
   std::pmr::vector<Slice> slices_;
-  std::pmr::vector<Range> long_runs_;
-  std::size_t digit_ = 0, prefix_ = 0;
-  uint64_t first_word_ = 0, word_base_ = 0, suffix_mask_ = 0;
-  Passes passes_;
-  bool filled_ = false, in_scratch_ = false;
+  // The ranges of this level, and the long runs in them that make the next one.
+  std::pmr::vector<Shared> level_;
+  std::pmr::vector<Range> next_level_;
+  std::size_t active_ = 0, digit_ = 0, prefix_ = 0, shared_ = 0;
+  bool filled_ = false;
 
   std::pmr::memory_resource* resource_;
   std::pmr::vector<KeyState> keys_;
@@ -254,7 +267,6 @@ class KeyOrder {
   std::pmr::vector<Start> starts_;
   std::pmr::vector<std::pair<uint64_t, uint64_t>> ranges_;
   Phase phase_ = Phase::Inspect;
-  Range range_{};  // What the slices order together.
   Walk walk_;      // Everything, without slices.
   std::size_t position_ = 0, run_begin_ = 0, build_batch_ = 0, measure_key_ = 0;
   bool in_order_ = true;

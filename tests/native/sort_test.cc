@@ -415,19 +415,19 @@ void KeyOrderMatchesStableComparisonSort() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
-// Rows that tie on a word need another one. Runs longer than a slice go through
-// further rounds of all slices, shorter ones are left to the slice they begin
-// in. Slices run on several threads, as in a query, and none may touch a run of
+// Rows that tie on a word need another one. All runs that are longer than two
+// slices go through the next rounds together, shorter ones are left to the slice
+// they begin in. Slices run on several threads, as in a query, and none may touch a run of
 // another one. The result is that of a stable comparison sort.
 void TiedRunsAcrossSlices() {
   using namespace quixote::detail;
   const Schema schema{{{"t", Type::Utf8}, {"x", Type::Int64}}};
   std::mt19937_64 random(9);
-  size_t repeated = 0, longest = 0;
+  size_t repeated = 0, longest = 0, most_rounds = 0;
   for (int round = 0; round < 240; ++round) {
     const size_t count = 2000 + random() % 1500, quantum = std::array{64, 100, 257, 1000}[random() % 4];
     // How many different strings there are, and what they have in common.
-    const size_t kinds = std::array<size_t, 5>{1, 3, 40, count / 2, 4 * count}[random() % 5];
+    const size_t kinds = std::array<size_t, 6>{1, 3, 12, 40, count / 2, 4 * count}[random() % 6];
     const std::string shared(std::array{0, 6, 7, 15, 70}[random() % 5], 'p');
     const bool nulls = random() % 3 == 0, one_long_run = random() % 4 == 0;
     std::vector<StringValue> texts;
@@ -482,9 +482,11 @@ void TiedRunsAcrossSlices() {
     const auto live = ledger->stats().working_live_bytes;
     {
       KeyOrder order(&resource, keys, batches, starts, quantum);
+      size_t rounds = 0;
       for (KeyOrder::Status status; (status = order.Step(rows, true)) != KeyOrder::Status::Sorted;) {
         if (status == KeyOrder::Status::Working) continue;
         CHECK(status == KeyOrder::Status::Parallel);
+        ++rounds;
         std::atomic<size_t> next = 0, most = 0;
         std::vector<std::thread> threads;
         for (int t = 0; t < 4; ++t)
@@ -501,11 +503,16 @@ void TiedRunsAcrossSlices() {
       }
       CHECK(order.size() == count);
       for (size_t i = 0; i < count; ++i) CHECK(starts[order[i].batch] + order[i].row == expected[i]);
+      // Each word takes up to 20 rounds: fill, two for each of eight digits, copy,
+      // find and order the runs. How many runs there are makes no difference.
+      const auto words = 3 + (shared.size() + 40) / 7;
+      CHECK(rounds <= 20 * words);
+      most_rounds = std::max(most_rounds, rounds);
     }
     CHECK(ledger->stats().working_live_bytes == live);
   }
   // Some slices need several calls. None orders much more than its own rows.
-  CHECK(repeated > 100 && longest < 100);
+  CHECK(repeated > 100 && longest < 100 && most_rounds > 30);
 }
 
 // Crossing zero changes the high bytes of every signed word. These values
