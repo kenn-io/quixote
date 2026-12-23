@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:27:39Z" }
 ---
 
 # SQL
@@ -81,7 +81,7 @@ Use `FROM read_vortex('sales.vortex')` to read a file or
 Both require [Vortex support](vortex.md) in Python or C++. The ADBC driver
 cannot read or write Vortex files.
 
-## Generate numbers
+## Generate numbers and dates
 
 `FROM range(stop)` counts from 0 up to, but not including, `stop`.
 `FROM range(start, stop, step)` starts and steps where you say, and the step may be
@@ -93,8 +93,18 @@ SELECT * FROM generate_series(10, 1, -4) AS n;  -- 10, 6, 2
 ```
 
 The column is a `BIGINT` with the name of the function, or of the alias if you give
-one. The arguments must be constants or parameters, not columns of another table.
-Dates are not supported yet.
+one. The arguments must be constants, parameters or expressions of them, such as
+`current_date - 7`, not columns of another table.
+
+With dates or timestamps, the step is an interval and the column is a `TIMESTAMP`:
+
+```sql
+SELECT CAST(d AS DATE) AS day
+FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
+```
+
+A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
+31 January and 29 February comes 29 March.
 
 ## Scripts, views and tables
 

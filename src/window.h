@@ -25,6 +25,8 @@ struct WindowFunction {
   std::shared_ptr<const BoundExpr> fallback, aggregate;
   // Null for the default frame, from the start of the partition through the current row's peers.
   std::shared_ptr<const BoundFrame> frame;
+  // Without a frame: it ends at the current row, not at its last peer.
+  bool by_row = false;
   bool ignore_nulls = false;
 };
 struct WindowPlan {

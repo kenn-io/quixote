@@ -12,6 +12,11 @@ import quixote as qe
 MiB = 1024**2
 
 
+def env_without_settings():
+    kept = lambda k: k != "PYTHONPATH" and (not k.startswith("QUIXOTE_") or k.startswith("QUIXOTE_TEST_"))
+    return {k: v for k, v in os.environ.items() if kept(k)}
+
+
 def test_runtime_host_defaults_and_derived_io_threads():
     with qe.Runtime() as rt:
         assert rt.cpu_threads >= 1
@@ -208,7 +213,7 @@ with qe.Session() as s:
     assert s.sql("SELECT 10 AS v").to_arrow().to_pydict() == {"v": [10]}
 print("LAZY_AND_CLEAN_EXIT_OK")
 """
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith("QUIXOTE_")}
+    env = env_without_settings()
     child = subprocess.run([sys.executable, "-I", "-c", program], env=env, capture_output=True, text=True, timeout=20)
     assert child.returncode == 0, child.stdout + child.stderr
     assert child.stdout.strip() == "LAZY_AND_CLEAN_EXIT_OK"
@@ -237,7 +242,7 @@ with qe.Runtime(cpu_threads=1, io_threads=1, memory_limit="16 MiB") as explicit_
 assert qe.sql("SELECT 5 AS n").to_arrow().to_pydict() == {"n": [5]}
 print("ENV_OK")
 """
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith("QUIXOTE_")}
+    env = env_without_settings()
     env.update({
         "QUIXOTE_CPU_THREADS": "2",
         "QUIXOTE_IO_THREADS": "1",
@@ -351,7 +356,7 @@ explicit_rt.close()
 assert qe.sql("SELECT 4 AS w").to_arrow().to_pydict() == {"w": [4]}
 print("FORK_OK")
 """
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH" and not k.startswith("QUIXOTE_")}
+    env = env_without_settings()
     env["QUIXOTE_CPU_THREADS"] = "2"
     child = subprocess.run([sys.executable, "-I", "-c", program], env=env, capture_output=True, text=True, timeout=20)
     assert child.returncode == 0, child.stdout + child.stderr

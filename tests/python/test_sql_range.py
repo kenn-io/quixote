@@ -1,4 +1,7 @@
 """The table functions range and generate_series, checked against DuckDB."""
+import datetime
+import os
+
 import duckdb
 import pyarrow as pa
 import pytest
@@ -13,6 +16,7 @@ def engines():
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
         session.register("t", T)
         db.register("t", T)
+        db.execute("SET TimeZone = 'UTC'")
         yield session, db
 
 
@@ -61,6 +65,68 @@ def test_same_rows_and_names_as_duckdb(engines, sql):
     assert rows(session, sql) == ([column[0] for column in cursor.description], cursor.fetchall())
 
 
+@pytest.mark.parametrize("arguments", [
+    "DATE '2024-02-27', DATE '2024-03-02', INTERVAL 1 DAY", "DATE '2024-03-02', DATE '2024-02-27', INTERVAL '-2 days'",
+    "TIMESTAMP '2024-01-01 10:00', TIMESTAMP '2024-01-01 12:15', INTERVAL 45 MINUTE", "DATE '2024-01-01', TIMESTAMP '2024-01-02 12:00', '6 hours'",
+    "DATE '2024-01-01', DATE '2024-01-10', INTERVAL '1 day 12 hours'", "DATE '2024-01-01', DATE '2024-02-01', INTERVAL 1 WEEK",
+    # A step of months starts from the value before it, so the 31st does not come back.
+    "DATE '2024-01-31', DATE '2024-06-30', INTERVAL 1 MONTH", "DATE '2024-01-31', DATE '2024-05-31', INTERVAL '1 month'",
+    "DATE '2024-05-31', DATE '2024-01-01', INTERVAL '-1 month'", "DATE '2024-05-31', DATE '2024-01-31', -INTERVAL 1 MONTH",
+    "DATE '2024-02-29', DATE '2029-02-28', INTERVAL 1 YEAR", "DATE '2023-10-31', DATE '2025-01-01', INTERVAL 1 QUARTER",
+    "DATE '2023-01-29', DATE '2024-04-01', INTERVAL '1 month 1 day'", "TIMESTAMP '2024-01-30 23:00', DATE '2024-04-30', INTERVAL '1 month 24 hours'",
+    "TIMESTAMP '2024-03-31 05:00', DATE '2023-10-01', INTERVAL '-1 month -1 day -2 hours'",
+    # No rows.
+    "DATE '2024-01-03', DATE '2024-01-01', INTERVAL 1 DAY", "DATE '2024-01-03', DATE '2024-01-01', INTERVAL 1 MONTH",
+    "DATE '2024-01-01', DATE '2024-02-01', INTERVAL '-1 month'", "DATE '2024-01-01', NULL, INTERVAL 1 DAY", "NULL, DATE '2024-01-01', INTERVAL 1 DAY",
+    "NULL, DATE '2024-01-01', '1 day'", "DATE '2024-01-01', DATE '2024-01-01', NULL",
+    "DATE '2024-01-01', DATE '2024-01-01', coalesce(NULL, NULL)", "DATE '2024-01-01', NULL, INTERVAL 0 DAY",
+    # Years before 1 and the last day that a timestamp can hold.
+    "DATE '0001-03-01', DATE '0002-01-01 (BC)', INTERVAL '-1 month'", "TIMESTAMP '294246-12-10', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 MONTH",
+    "TIMESTAMP '294247-01-09', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 DAY",
+    "TIMESTAMP '290308-03-01 (BC)', TIMESTAMP '290308-01-01 (BC)', INTERVAL '-1 month'",
+    "TIMESTAMPTZ '2024-01-31 10:00+02', TIMESTAMPTZ '2024-04-30 10:00+00', INTERVAL 1 MONTH", "CAST('2024-01-01' AS TIMESTAMP(0)), CAST('2024-01-02' AS TIMESTAMP(0)), INTERVAL 7 HOUR",
+])
+@pytest.mark.parametrize("function", ["range", "generate_series"])
+def test_series_of_dates(engines, function, arguments):
+    session, db = engines
+    ours = pa.table(session.sql(f"SELECT * FROM {function}({arguments})").collect())
+    theirs = db.sql(f"SELECT * FROM {function}({arguments})").to_arrow_table()
+    assert ours.column_names == [function]
+    assert ours.column(0).cast(pa.int64()).to_pylist() == theirs.column(0).cast(pa.int64()).to_pylist()
+    zone = "UTC" if "TIMESTAMPTZ" in arguments else None
+    assert ours.schema.types == [pa.timestamp("us", zone)]
+
+
+def test_a_long_series_of_months(engines):
+    # 359,988 months, which threads compute in parts. The sum depends on every one of them.
+    sql = ("SELECT count(*) AS n, min(d) AS a, max(d) AS b, sum(epoch_ms(d) // 1000) AS s, sum(day(d)) AS days "
+           "FROM generate_series(TIMESTAMP '0001-01-31 01:00', DATE '29999-12-31', INTERVAL '1 month') t(d)")
+    session, db = engines
+    expected = db.execute(sql.replace("min(d)", "epoch_us(min(d))").replace("max(d)", "epoch_us(max(d))")).fetchone()
+    table = pa.table(session.sql(sql).collect())
+    assert tuple(int(column.cast(pa.int64())[0].as_py()) for column in table.columns) == tuple(map(int, expected))
+
+
+def test_a_calendar_for_a_report(engines):
+    session, db = engines
+    sql = ("SELECT d.d, count(t.k) AS n FROM generate_series(DATE '2024-01-01', DATE '2024-01-10', INTERVAL 1 DAY) d "
+           "LEFT JOIN t ON DATE '2024-01-01' + CAST(t.k AS INTEGER) = d.d GROUP BY d.d ORDER BY d.d")
+    assert rows(session, sql)[1] == db.execute(sql).fetchall()
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) AS n, max(d) = CURRENT_DATE AS today FROM generate_series(CURRENT_DATE - 3, current_date, INTERVAL 1 DAY) t(d)",
+    "SELECT count(*) AS n, max(d) = now() AS now FROM generate_series(CURRENT_TIMESTAMP - INTERVAL 3 HOURS, current_timestamp, INTERVAL 1 HOUR) t(d)",
+    "SELECT count(*) AS n FROM range(year(CURRENT_DATE), year(CURRENT_DATE) + 5)",
+    # A column of that name in another table does not count.
+    "SELECT count(*) AS n, min(d) > DATE '2021-01-01' AS b FROM (SELECT DATE '2020-01-01' AS current_date) t, "
+    "range(CURRENT_DATE - 2, CURRENT_DATE, INTERVAL 1 DAY) r(d)",
+])
+def test_a_series_up_to_now(engines, sql):
+    session, db = engines  # which see different times, so no statement shows its own
+    assert rows(session, sql)[1] == db.execute(sql).fetchall()
+
+
 def test_rows_keep_their_order(engines):
     assert rows(engines[0], "SELECT * FROM range(0, 1500000, 3)") == (["range"], [(i,) for i in range(0, 1500000, 3)])
 
@@ -79,8 +145,17 @@ def test_the_column_is_a_bigint_without_nulls(engines):
     ("SELECT * FROM range('a')", ValueError, "line 1, column 21: range: invalid cast"),
     ("SELECT * FROM t, range(t.k) r", NotImplementedError, "constant arguments"),
     ("SELECT * FROM range((SELECT 2))", NotImplementedError, "constant arguments"),
+    ("SELECT * FROM range(\"current_date\", CURRENT_DATE, INTERVAL 1 DAY)", NotImplementedError, "constant arguments"),
+    ("SELECT * FROM t, range(t.current_date, CURRENT_DATE, INTERVAL 1 DAY)", NotImplementedError, "constant arguments"),
     ("SELECT * FROM generate_series(-9223372036854775807, 9223372036854775807)", ValueError, "too many rows"),
     ("SELECT range FROM range(3) t(x)", ValueError, "unknown column: range"),
+    ("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01')", ValueError, "of dates requires a start, a stop and a step"),
+    ("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01', 1)", NotImplementedError, "requires a constant INTERVAL"),
+    ("SELECT * FROM range(1, 5, INTERVAL 1 DAY)", TypeError, "requires dates or timestamps"),
+    ("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL 0 DAY)", ValueError, "a step other than zero"),
+    ("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL '1 month -1 day')", NotImplementedError, "both forward and back"),
+    ("SELECT * FROM range(DATE '2024-01-01', DATE '2024-02-01', INTERVAL '99999999999 months')", ValueError, "out of range"),
+    ("SELECT * FROM range(DATE '5881580-07-08', DATE '2024-02-01', INTERVAL 1 DAY)", ValueError, "does not fit"),
     # As in DuckDB, the two names of a column are two names: another table can have one of them, and a
     # GROUP BY has to use the name that the query selects.
     ("SELECT * FROM range(3) r NATURAL JOIN range(3) q", ValueError, "no column name in common"),
@@ -109,9 +184,25 @@ def test_parameters():
         cursor.execute("SELECT * FROM generate_series(?, ? + 1, ?)", (1, 6, 3))
         assert cursor.fetchall() == [(1,), (4,), (7,)]
         assert cursor.adbc_prepare("SELECT range + ? AS x FROM range(?)").types == [pa.int64(), pa.int64()]
+        dates = "SELECT CAST(d AS DATE) FROM generate_series(?, ?, INTERVAL 1 DAY) t(d)"
+        assert cursor.adbc_prepare(dates).types == [pa.timestamp("us")] * 2
+        cursor.execute(dates, (datetime.datetime(2024, 2, 28), datetime.datetime(2024, 3, 1)))
+        assert cursor.fetchall() == [(datetime.date(2024, 2, 28),), (datetime.date(2024, 2, 29),), (datetime.date(2024, 3, 1),)]
+        by_text = "SELECT count(*) FROM generate_series(DATE '2024-01-31', DATE '2024-04-30', ?)"
+        assert cursor.adbc_prepare(by_text).types == [pa.string()]
+        for step, count in (("1 month", 4), ("30 days", 4), ("-1 day", 0), (None, 0)):
+            cursor.execute(by_text, (step,))
+            assert cursor.fetchall() == [(count,)], step
+        with pytest.raises(dbapi.Error, match="requires a step other than zero"):
+            cursor.execute(by_text, ("0 days",))
         # The types are known before the values, so nothing can be wrong with the values yet.
         assert cursor.adbc_prepare("SELECT * FROM range(-9223372036854775808, ?)").types == [pa.int64()]
         assert cursor.adbc_prepare("SELECT * FROM range(1, ?, 0)").types == [pa.int64()]
+        # A parameter inside an argument is an integer as well.
+        for args in ("-?", "abs(?)", "0, -?, -1", "coalesce(?, 3)"):
+            assert cursor.adbc_prepare(f"SELECT * FROM range({args})").types == [pa.int64()], args
+        cursor.execute("SELECT * FROM range(-?)", (-3,))
+        assert cursor.fetchall() == [(0,), (1,), (2,)]
         cursor.execute("SELECT * FROM range(-9223372036854775808, ?)", (-9223372036854775806,))
         assert cursor.fetchall() == [(-9223372036854775808,), (-9223372036854775807,)]
         with pytest.raises(dbapi.Error, match="too many rows"):
@@ -120,3 +211,21 @@ def test_parameters():
         assert cursor.fetchall() == []
         cursor.execute("SELECT * FROM range(?)", (None,))
         assert cursor.fetchall() == []
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+@pytest.mark.parametrize("series, types", [
+    ("generate_series(DATE '2024-01-31', DATE '2024-04-30', ?)", [pa.string()]),
+    ("generate_series(?, ?, INTERVAL 1 DAY)", [pa.timestamp("us")] * 2), ("range(?, 9, ?)", [pa.int64()] * 2),
+])
+def test_parameters_beside_a_file_that_is_not_known(series, types):
+    # The path of the file is a parameter too, so no plan exists, and each part gives its own types.
+    pytest.importorskip("adbc_driver_manager.dbapi")
+    import quixote.adbc
+
+    with quixote.adbc.connect() as connection, connection.cursor() as cursor:
+        # Planning stops at the file, so it only reaches a series that comes before it.
+        before = cursor.adbc_prepare(f"SELECT count(*) FROM {series} s JOIN read_parquet(?) p ON TRUE")
+        assert before.types == [*types, pa.string()]
+        after = cursor.adbc_prepare(f"SELECT count(*) FROM read_parquet(?) p JOIN {series} s ON TRUE")
+        assert after.types == [pa.string(), *types]
