@@ -4091,6 +4091,25 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
+// Whether the rows of a join input are sorted by a key, as long as they keep the
+// order of the scan that they come from. Asks the file's metadata.
+bool ArrivesSorted(const JoinChild* input, size_t column) {
+  for (;;) {
+    const auto& plan = *input->plan;
+    if (plan.upstream || plan.aggregate || plan.single_row || !plan.order.empty()) return false;
+    const auto& key = *plan.values[column];
+    if (key.op != Op::Column) return false;
+    column = key.column;
+    std::array<int64_t, 32> bounds;
+    if (input->input->scan) return input->input->scan->SampleKeyBounds(column, bounds) != 0;
+    const auto& join = input->input->join;
+    if (!join) return false;
+    if (!join->output_columns.empty()) column = join->output_columns[column];
+    if (column >= join->left.plan->schema.fields.size()) return false;
+    input = &join->left;
+  }
+}
+
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
@@ -4838,6 +4857,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
+    // If the build rows come from another join, keeping their order makes its contexts
+    // wait for each other. That pays only for sorted keys, which need no hash table.
+    right->ordered_output = ordered || !join->right.input->join ||
+        (join->right_keys.size() == 1 && ArrivesSorted(&join->right, join->right_keys.front()));
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
