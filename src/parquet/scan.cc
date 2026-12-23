@@ -41,6 +41,8 @@
 
 namespace quixote::detail::parquet_scan {
 namespace {
+[[noreturn]] void FileChanged() { throw EngineError(ErrorCode::IO, "Parquet file changed since planning"); }
+
 #if defined(_WIN32)
 [[noreturn]] void IOError(DWORD error = GetLastError()) {
   throw EngineError(ErrorCode::IO, win32::ErrorText(error));
@@ -51,7 +53,8 @@ class LocalFile final : public VectoredFile {
   struct Version {
     uint64_t volume;
     uint64_t index;
-    int64_t changed;
+    int64_t size;
+    int64_t written, changed;
     bool operator==(const Version&) const = default;
   };
   const Version& version() const { return version_; }
@@ -62,24 +65,23 @@ class LocalFile final : public VectoredFile {
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
     if (file_ == INVALID_HANDLE_VALUE) IOError();
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(file_, &info)) {
+    if (!Describe(version_)) {
       const auto error = GetLastError(); CloseHandle(file_); IOError(error);
     }
-    size_ = static_cast<int64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
-    version_ = {info.dwVolumeSerialNumber, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow, 0};
-    if (!ChangeTime(version_.changed)) {
-      const auto error = GetLastError(); CloseHandle(file_); IOError(error);
-    }
-    regular_ = !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    size_ = version_.size;
   }
   bool SameFile(const LocalFile& other) const {
-    return regular_ && other.regular_ && version_.volume == other.version_.volume &&
+    return version_.volume == other.version_.volume &&
         version_.index == other.version_.index;
   }
   bool Unchanged() const {
-    int64_t changed;
-    return ChangeTime(changed) && changed == version_.changed;
+    Version current;
+    return Describe(current) && current.changed == version_.changed;
+  }
+  static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
+  bool SameContent() const override {
+    Version current;
+    return Describe(current) && current.size == version_.size && current.written == version_.written;
   }
   ~LocalFile() override { CloseHandle(file_); }
   int64_t size() const override { return size_; }
@@ -103,14 +105,17 @@ class LocalFile final : public VectoredFile {
     Read(offset + first.size() + gap, second);
   }
  private:
-  bool ChangeTime(int64_t& changed) const {
+  bool Describe(Version& version) const {
+    BY_HANDLE_FILE_INFORMATION info;
     FILE_BASIC_INFO basic;
-    if (!GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return false;
-    changed = basic.ChangeTime.QuadPart;
+    if (!GetFileInformationByHandle(file_, &info) ||
+        !GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return false;
+    version = {info.dwVolumeSerialNumber, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+               static_cast<int64_t>((uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow),
+               basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart};
     return true;
   }
   Version version_;
-  bool regular_;
   HANDLE file_;
   std::string path_;
   int64_t size_;
@@ -123,7 +128,8 @@ class LocalFile final : public VectoredFile {
   struct Version {
     dev_t device;
     ino_t inode;
-    std::pair<time_t, long> changed;
+    int64_t size;
+    std::pair<time_t, long> written, changed;
     bool operator==(const Version&) const = default;
   };
   const Version& version() const { return version_; }
@@ -136,7 +142,7 @@ class LocalFile final : public VectoredFile {
       const auto error = errno; ::close(fd_); errno = error; IOError();
     }
     size_ = stat.st_size;
-    version_ = {stat.st_dev, stat.st_ino, ChangeTime(stat)};
+    version_ = Describe(stat);
     regular_ = S_ISREG(stat.st_mode);
   }
   bool SameFile(const LocalFile& other) const {
@@ -144,8 +150,19 @@ class LocalFile final : public VectoredFile {
         version_.inode == other.version_.inode;
   }
   bool Unchanged() const {
-    struct stat current;
-    return ::fstat(fd_, &current) == 0 && version_.changed == ChangeTime(current);
+    struct stat stat;
+    return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
+  }
+  static Version VersionAt(const std::string& path) {
+    struct stat stat;
+    if (::stat(path.c_str(), &stat) < 0) IOError();
+    return Describe(stat);
+  }
+  bool SameContent() const override {
+    struct stat stat;
+    if (::fstat(fd_, &stat) < 0) return false;
+    const auto current = Describe(stat);
+    return current.size == version_.size && current.written == version_.written;
   }
   ~LocalFile() override { ::close(fd_); }
   int64_t size() const override { return size_; }
@@ -204,12 +221,13 @@ class LocalFile final : public VectoredFile {
     if (filled < second.size()) Read(offset + start + filled, second.subspan(filled));
   }
  private:
-  static std::pair<time_t, long> ChangeTime(const struct stat& stat) {
+  static Version Describe(const struct stat& stat) {
 #if defined(__APPLE__)
-    return {stat.st_ctimespec.tv_sec, stat.st_ctimespec.tv_nsec};
+    const auto &written = stat.st_mtimespec, &changed = stat.st_ctimespec;
 #else
-    return {stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec};
+    const auto &written = stat.st_mtim, &changed = stat.st_ctim;
 #endif
+    return {stat.st_dev, stat.st_ino, stat.st_size, {written.tv_sec, written.tv_nsec}, {changed.tv_sec, changed.tv_nsec}};
   }
   Version version_;
   bool regular_;
@@ -218,6 +236,11 @@ class LocalFile final : public VectoredFile {
   int64_t size_;
 };
 #endif
+
+// Whether the path still leads to the file that was planned.
+void CheckPath(const std::string& path, const LocalFile::Version& planned) {
+  if (LocalFile::VersionAt(path) != planned) FileChanged();
+}
 
 class Plan;
 
@@ -229,10 +252,11 @@ struct Partition {
   Partition(std::string path, const LocalFile& file, FileMetadata&& metadata,
             const std::shared_ptr<MemoryLedger>& ledger)
       : path(std::move(path)), version(file.version()), layout(std::move(metadata)),
-        charge(ledger, metadata.footer_bytes) {}
+        empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })), charge(ledger, metadata.footer_bytes) {}
   std::string path;
   LocalFile::Version version;
   FileLayout layout;
+  bool empty;  // No rows.
   MetadataCharge charge;
 };
 
@@ -252,10 +276,10 @@ struct Context {
   const VectoredFile* vectored = nullptr;
   const FileLayout* layout = nullptr;
   void OpenForRead() {
+    unverified = true;
     if (file) return;
     opened = std::make_unique<LocalFile>(partition->path);
-    if (opened->version() != partition->version)
-      throw EngineError(ErrorCode::IO, "Parquet file changed since planning");
+    if (opened->version() != partition->version) FileChanged();
     file = vectored = opened.get();
   }
 
@@ -311,6 +335,7 @@ struct Context {
   // Batches to filter before trying the key first again.
   uint32_t key_pause = 0, key_backoff = 1;
   bool pair_filters = false, allow_chunk_read = false;
+  bool unverified = false;  // Whether something was read since the last look at the file.
   ReadAheadPolicy blocking_io;
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
@@ -338,8 +363,11 @@ class State final : public ScanState {
   }
 #endif
  private:
+  ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
   bool ClaimRange(Context&);
+  void CheckUnopened(const Context&);
+  void CheckEmpty();
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
@@ -412,6 +440,8 @@ class State final : public ScanState {
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
   std::atomic<std::size_t> next_ticket_{0};
+  std::atomic<bool> empty_checked_{false};
+  std::pmr::vector<uint8_t> checked_{&resource_};  // For each of several files, read and set through atomic_ref.
 #if defined(__APPLE__)
   bool adaptive_io_ = false;
   std::atomic<bool> prefer_range_{false};
@@ -479,7 +509,10 @@ class Plan final : public ScanPlan {
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
        const std::optional<std::vector<std::string>>& columns)
       : file(std::move(input)), bound(std::make_shared<BoundMetadata>(*file, std::move(ledger), columns)),
-        metadata(bound->data) {}
+        metadata(bound->data) {
+    if (const auto given = file->path(); !given.empty())
+      path = PathText(std::filesystem::absolute(PathFromText(std::string(given))));
+  }
   Plan(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
        std::optional<std::vector<std::string>> columns)
       : bound(std::make_shared<BoundMetadata>(paths, std::move(ledger), std::move(columns))),
@@ -861,6 +894,7 @@ class Plan final : public ScanPlan {
     return std::make_unique<State>(*this, std::move(budget), projection, contexts, keys);
   }
   std::shared_ptr<File> file;
+  std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
   const FileMetadata& metadata;
@@ -1009,7 +1043,17 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
-  if ((plan.positions && plan.positions->empty()) || ContradictoryRanges(projection))
+  const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
+  // The footers settle some queries without a look at the data: which row groups can
+  // match, how many rows there are. So every file has to be the one that was planned.
+  // Of several, the contexts check those that they do not open when they get to them.
+  // Fetching positions continues a scan that has done this.
+  if (!plan.positions && !no_rows) {
+    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
+      CheckPath(plan.path, local->version());
+    checked_.resize(plan.bound->parts.size());
+  }
+  if (no_rows)
     next_ticket_ = plan.metadata.groups.size();
   else if (contexts > 1 && !selected_.empty() && !nested_selected_ && !plan.positions &&
            !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
@@ -1146,6 +1190,27 @@ bool State::ClaimRange(Context& context) {
   context.split = context.begin || context.end;
   if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
   return true;
+}
+
+// A file without rows has nothing to claim, but may have got some. The first context at the
+// end of the scan looks at all of these, and the query cannot finish before it.
+void State::CheckEmpty() {
+  if (checked_.empty() || empty_checked_.exchange(true, std::memory_order_relaxed)) return;
+  for (const auto& part : plan_.bound->parts)
+    if (part->empty) CheckPath(part->path, part->version);
+}
+
+// Without a look at its data a row group can be excluded or its rows counted. Then
+// nothing has opened its file, which compares the versions.
+void State::CheckUnopened(const Context& context) {
+  if (checked_.empty()) return;
+  const auto file = plan_.metadata.groups[context.group].file_index;
+  const auto& part = *plan_.bound->parts[file];
+  if (context.file && context.partition == &part) return;
+  std::atomic_ref checked(checked_[file]);
+  if (checked.load(std::memory_order_relaxed)) return;
+  CheckPath(part.path, part.version);
+  checked.store(1, std::memory_order_relaxed);
 }
 
 uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
@@ -1430,6 +1495,19 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
+  const auto result = ReadNext(query, index, max_rows, work);
+  // The file may have been written to since it was opened. Every page behind this
+  // result has been read, so it is good if the file still has its old content.
+  // While it waits, an I/O thread owns the context.
+  if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) return result;
+  auto& context = contexts_[index];
+  if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
+  if (result.status != ScanStatus::Finished) CheckUnopened(context);
+  return result;
+}
+
+ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_rows,
+                           ScanWork& work) {
   auto& context = contexts_[index];
   if (context.advance) {
     for (auto& column : context.filters) column.offset += context.advance;
@@ -1466,7 +1544,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   }
   if (!context.active) {
     do {
-      if (!ClaimRange(context)) return {ScanStatus::Finished, {}, 0};
+      if (!ClaimRange(context)) {
+        CheckEmpty();
+        return {ScanStatus::Finished, {}, 0};
+      }
     } while (!context.end);
     const auto& group = plan_.metadata.groups[context.group];
     const auto& layout = plan_.Layout(group);
@@ -2416,6 +2497,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
         auto bytes = column.input.read_buffer();
         bytes = bytes.first(std::min(bytes.size(), available_bytes));
         available_bytes -= bytes.size();
+        context.unverified = true;
         const auto read = context.file->ReadAvailable(column.input.read_offset(), bytes);
         column.input.AdvanceRead(read);
         blocked |= read < bytes.size();

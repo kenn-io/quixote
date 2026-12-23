@@ -28,6 +28,7 @@
 #include <ranges>
 #include <variant>
 #include "batch.h"
+#include "iterate.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
@@ -3951,6 +3952,8 @@ void Connect(ProfileSlot* child, ProfileSlot* parent) {
 PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
+  if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
+    throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -4096,10 +4099,14 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   return true;
 }
 
+// One output row for each input row, in the same order.
+bool IsProjection(const BoundPlan& plan) {
+  return !plan.upstream && !plan.aggregate && plan.predicates.empty() && plan.order.empty() &&
+         !plan.row_limit && !plan.single_row && !plan.window;
+}
+
 bool IsColumnProjection(const BoundPlan& plan) {
-  if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
-      plan.row_limit || plan.single_row || plan.window) return false;
-  return std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
+  return IsProjection(plan) && std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
 }
 
 // Flatten adjacent unions before creating channels. Unary plans between two
@@ -4806,6 +4813,25 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     input = std::make_shared<Input>(schema, channel);
+  } else if (const auto iterate = input->iterate) {
+    // No round has to run for rows that a LIMIT right above does not need.
+    std::optional<uint64_t> quota;
+    if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && IsProjection(*plans.back())) {
+      const auto& page = *plans[plans.size() - 2];
+      if (page.row_offset <= UINT64_MAX - *page.row_limit) quota = *page.row_limit + page.row_offset;
+    }
+    auto seed = Channel(output->profiler), channel = Channel(output->profiler);
+    AppendStages(stages, iterate->seed.input, iterate->seed.plan, seed, false, contexts, limit, {}, spill_enabled);
+    if (output->profiler) {
+      channel->op = output->profiler->Operator("RecursiveUnion", iterate->distinct ? "distinct" : "all");
+      Connect(seed->op, channel->op);
+    }
+    seed->consumer = stages.size();
+    auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), channel, input->schema, contexts, limit, quota);
+    stages.push_back({Timed(channel->op, [iteration = std::move(iteration)](QueryState& query, size_t index) {
+                        return iteration->Invoke(query, index);
+                      }), channel, begin});
+    input = std::make_shared<Input>(input->schema, channel);
   } else if (auto join = input->join) {
     // Internal identity projections can forward the join's own private batch.
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
@@ -4947,8 +4973,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers, bool spill_enabled) {
-  if (producers.empty() && !plan->upstream && !input->join && !input->set_op) {
+    std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
+  // A single stage sizes the memory reservation of its query. A round has none of its own.
+  if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();

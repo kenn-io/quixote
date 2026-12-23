@@ -168,14 +168,15 @@ def test_group_pruning(session, tmp_path):
     footer = pq.read_metadata(path)
     for i in [2, 3]:
         assert not footer.row_group(i).column(0).statistics.has_min_max
-    scan = session.scan_parquet(path)
     x = qe.col("x")
     # A numeric bound cannot rule out NaNs, which sort after every number.
-    assert list(map(bits, pa.table(scan.filter(x > 0.).collect())[0].to_pylist())) == [bits(math.nan)]
+    above = session.scan_parquet(path).filter(x > 0.)
+    assert list(map(bits, pa.table(above.collect())[0].to_pylist())) == [bits(math.nan)]
     with path.open("r+b") as file:
         for i in [0, 2, 3]:
             file.seek(footer.row_group(i).column(0).data_page_offset)
             file.write(b"\xff" * 8)
+    scan = session.scan_parquet(path)
     for predicate in [x == -0., x == qe.lit_float32(0), (x >= 0.) & (x <= 0.)]:
         assert list(map(bits, pa.table(scan.filter(predicate).collect())[0].to_pylist())) == list(map(bits, [0., -0.]))
     with pytest.raises(ValueError):

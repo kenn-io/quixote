@@ -525,6 +525,64 @@ Blocking callbacks supplied by external stream producers are not inherently
 interruptible; closing an import cannot promise to preempt such a callback.
 Slow sinks must suspend production without accumulating an unbounded backlog.
 
+### Memory kept between queries
+
+A runtime keeps freed memory K for its next requests, so that the kernel need not
+clear and map the same pages again (`src/page_heap.h`). K is outside the rules
+above. A, G and Q never contain it, so no query fails, waits or spills because
+memory is kept. Instead K yields: before a thread uses the memory that it takes,
+enough of K goes back to the system that used, held and kept memory fit into R
+together. Used and held memory can exceed R on their own while a result streams,
+and then nothing stays kept.
+K is also at most a quarter of R and at most 8 GiB by default. It is off where R
+is below 8 GiB, because keeping less than 2 GiB cost more than it saved.
+
+A thread that takes memory adds it to the used bytes, and compares the sum that
+this addition returned with R before it goes on. It does so also if the memory
+came from K. So of many threads the last one to add sees what all others have
+added, and once each has gone on the three fit. For a moment the counters can show
+more: another thread has added its bytes but has not gone on, or a block that is
+being freed counts twice. A thread that frees a block adds it to K before it takes
+it off the used or held bytes, and compares the sum afterwards. Pages count as
+kept until the system has them. Who needs room waits for pages that others are
+giving back.
+
+Requests from 64 KiB come from one reserved range of addresses. Freed space joins
+its neighbours and serves requests of any size, the best fit first. Keeping whole
+blocks by size does not work: blocks of one query rarely fit the next.
+
+The range is divided into parts, each with a lock: twice as many as the runtime
+has CPU threads, rounded up to a power of two, and at most 128. A thread always
+asks the same part. Requests below 1 MiB get kept
+memory from there or fresh pages, and never memory from another part. An earlier
+version looked in all parts. The buffers of a scan then went round between the
+threads: each used 9 MiB in turn where 1.4 MiB were in use, and TPC-H Q6 at 64
+threads took 12 to 22% more user cycles for the same instructions. Larger
+requests, such as the tables of a grouping, take kept memory wherever it is,
+because the threads that need them change from query to query.
+
+The heap also changes what the C library does with everything else. glibc returns
+the free end of its own memory beyond a limit that starts at 128 KiB, and raises
+the limit when a large block is freed. The engine's blocks used to do that by the
+way. With the heap glibc never sees them, so it returned what the planner had
+freed, and the next query mapped it again on one thread: 4.5 MiB and 3 to 5 ms for
+the footer of a Parquet file with 915 row groups. The heap therefore allocates and
+frees one block of 4 MiB when it is made. It sets no option of the C library, and a
+limit that the program has set stays as it is.
+
+All of K goes back when the runtime closes, and after two to two and a half
+seconds without a request. A thread that watches for this runs only while
+something is kept, and has ended when `Close()` returns. After a fork the
+child's copy takes no lock, gives nothing back and leaves its lists alone, since
+another thread may have been changing them.
+
+Under the address sanitizer nothing is kept by default, so that the C++ allocator
+can hold freed blocks back and find a use after free. The heap's own tests switch
+it on there. Kept pages, and a page behind each block, are then forbidden to
+touch. Only Linux with 4 KiB pages keeps memory so far. Other systems use the C++
+allocator as before. So do processes with a limit on their address space, and
+systems that count reserved addresses as used memory (`vm.overcommit_memory=2`).
+
 ## Arrow interoperability
 
 Use nanoarrow's C core for schema parsing, array views and validation helpers,
