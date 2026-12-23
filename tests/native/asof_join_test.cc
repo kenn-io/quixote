@@ -154,6 +154,47 @@ void PrunedColumnsAndLimit() {
   CHECK(Values(total, 0) == (std::vector<Cell>{100}) && Values(total, 1) == (std::vector<Cell>{99}));
 }
 
+// A source may leave out rows that find no match in a hash join. Here each left row counts, and a right row
+// counts by its time, so neither side may hear a range. This source leaves out all that it may.
+Query Skipping(Session& session, const Rows& columns, std::vector<size_t>& heard) {
+  return session.FromSource(Series(), [&heard, columns](const ScanRequest& request) {
+    Rows kept(request.columns.size());
+    for (size_t row = 0; row < columns[0].size(); ++row) {
+      const auto outside = [&](const auto& f) {
+        const auto& cell = columns[f.column][row];
+        return !cell || (f.min && *cell < f.min->value.as_int64()) || (f.max && *cell > f.max->value.as_int64());
+      };
+      if (std::ranges::any_of(request.filters, outside)) continue;
+      for (size_t c = 0; c < kept.size(); ++c) kept[c].push_back(columns[request.columns[c]][row]);
+    }
+    heard.push_back(request.filters.size());
+    const auto schema = request.Project(Series());
+    return std::make_shared<BatchesSource>(Table::FromBatches(schema, {FixtureBatch(schema, kept)}));
+  }, {.allow_join_bounds = true});
+}
+void SourcesHearNoRange() {
+  const Rows trades{{1, 1, 2, 9}, {10, 30, 30, 30}, {0, 1, 2, 3}};
+  const Rows quotes{{1, 1, 2, 7}, {5, 20, 90, 1}, {100, 101, 200, 700}};
+  using V = std::vector<Cell>;
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  std::vector<size_t> left, right;
+  const auto joined = Skipping(session, trades, left)
+      .AsofJoin(Skipping(session, quotes, right), {"sym"}, {"sym"}, "ts", "ts");
+  auto result = joined.Collect();
+  CHECK(Values(result, 2) == (V{0, 1, 2, 3}) && Values(result, 5) == (V{100, 101, {}, {}}));
+  CHECK(left == std::vector<size_t>{0} && right == std::vector<size_t>{0});
+  // A hash join above it looks for the source of its key, and must stop at the as-of join.
+  const auto keys = Source(session, Series(), {{2, 9}, {0, 0}, {0, 0}}, 2).Select({Col("sym").Alias("key")});
+  result = joined.Join(keys, {"sym"}, {"key"}).Sort({{"v"}}).Collect();
+  CHECK(Values(result, 2) == (V{2, 3}) && Values(result, 5) == (V{{}, {}}));
+  CHECK(left == (std::vector<size_t>{0, 0}) && right == (std::vector<size_t>{0, 0}));
+  // One below it on the left side tells its source a range as always.
+  result = Skipping(session, trades, left)
+      .Join(Source(session, Series(), {{2}, {0}, {0}}, 2), {"sym"}, {"sym"}, JoinType::LeftSemi)
+      .AsofJoin(Skipping(session, quotes, right), {"sym"}, {"sym"}, "ts", "ts", {.forward = true}).Collect();
+  CHECK(Values(result, 2) == (V{2}) && Values(result, 5) == (V{200}) && left.back() == 1 && right.back() == 0);
+}
+
 void ReaderStopsEarly() {
   Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
   Rows rows(3);
@@ -245,6 +286,7 @@ int main() {
   NoKeysAndEmptyInputs();
   AgreesWithAllPairs();
   PrunedColumnsAndLimit();
+  SourcesHearNoRange();
   ReaderStopsEarly();
   ErrorWhileCollecting();
   MemoryLimit();
