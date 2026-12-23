@@ -231,6 +231,9 @@ void SurvivesDamage(const std::vector<std::byte>& original, std::mt19937& random
       continue;
     }
     ++accepted;
+    // The first pass has checked every chunk, so decoding the columns cannot fail.
+    for (const auto& group : got->groups)
+      for (size_t c = 0; c < got->schema.fields.size(); ++c) { group.Column(c); group.Indexes(c); group.Nested(c); }
     if (ref && Flat(*ref) && !Encrypted(*ref)) Compare(*got, *ref, AllLeaves(*ref));
   }
 }
@@ -485,10 +488,12 @@ void IntegersOfEveryLength() {
   // Eleven bytes are too many for any integer.
   std::vector<uint8_t> endless(24, 0x80);
   endless.back() = 0;
-  CompactReader in(endless.data(), endless.data() + 16);
-  bool failed = false;
-  try { in.Int64(); } catch (const EngineError&) { failed = true; }
-  CHECK(failed);
+  for (const bool skipped : {false, true}) {
+    CompactReader in(endless.data(), endless.data() + 16);
+    bool failed = false;
+    try { skipped ? in.SkipInteger() : void(in.Int64()); } catch (const EngineError&) { failed = true; }
+    CHECK(failed);
+  }
 }
 
 // A footer that ends early at any byte is rejected, whatever the last value was.
