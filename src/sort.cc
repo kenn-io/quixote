@@ -377,6 +377,7 @@ class SortState {
     if (!heap_ && SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);
     for (const auto& key : plan_->order)
       order_keys_.push_back({key.column, plan_->schema.fields[key.column].type, key.descending, key.nulls_first});
+    order_slices_.resize(contexts_);
   }
 
   const Schema& SpillSchema() const { return external_->spill_schema; }
@@ -397,7 +398,7 @@ class SortState {
     if (mode == EmitMode::Done) return collect_ ? InvokeResult::Waiting : InvokeResult::Finished;
     if (mode == EmitMode::ParallelCollect) return ParallelCollectStep(query, index);
     if (mode == EmitMode::ParallelStream) return ParallelStreamStep(query, index);
-    if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query);
+    if (order_remaining_.load(std::memory_order_acquire)) return OrderSlice(query, index);
     if (index != 0) return InvokeResult::Waiting;
     if (external_ && external_->merge_count) return MergeStep(query);
     if (external_ && external_->flush && sorted_) {
@@ -637,17 +638,22 @@ class SortState {
  private:
   enum class EmitMode : uint8_t { Pending, Serial, ParallelCollect, ParallelStream, Done };
 
-  InvokeResult OrderSlice(QueryState& query) {
-    // Acquire a slice before touching keys_. A late caller may find
-    // the pass finished, or claim a slice of the next published pass.
-    auto available = order_available_.load(std::memory_order_relaxed);
-    do {
-      if (!available) return InvokeResult::Waiting;
-    } while (!order_available_.compare_exchange_weak(available, available - 1,
-                  std::memory_order_acquire, std::memory_order_relaxed));
+  InvokeResult OrderSlice(QueryState& query, std::size_t index) {
+    // A context keeps a slice that needs more than one step.
+    auto& slice = order_slices_[index];
+    if (!slice) {
+      // Acquire a slice before touching keys_. A late caller may find
+      // the pass finished, or claim a slice of the next published pass.
+      auto available = order_available_.load(std::memory_order_relaxed);
+      do {
+        if (!available) return InvokeResult::Waiting;
+      } while (!order_available_.compare_exchange_weak(available, available - 1,
+                    std::memory_order_acquire, std::memory_order_relaxed));
+      slice = available;
+    }
     ProfileScope phase(output_->op, "Sort.Radix");
-    // The rest of a slice is this worker's too, unless the query ends.
-    while (!keys_->RunSlice(available - 1) && !query.IsTerminal()) {}
+    if (!keys_->RunSlice(slice - 1)) return InvokeResult::Ready;
+    slice = 0;
     // Context zero can resume Step once all writes are visible.
     if (order_remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) query.Wake();
     return InvokeResult::Ready;
@@ -1675,6 +1681,7 @@ class SortState {
   std::vector<KeyOrder::Key> order_keys_;
   std::optional<KeyOrder> keys_;
   std::atomic<std::size_t> order_available_{0}, order_remaining_{0};
+  std::vector<std::size_t> order_slices_;  // For each context, one more than the slice it works on.
   bool compared_ = false;
   std::pmr::vector<uint64_t> batch_numbers_;
   std::pmr::vector<Batch> buffered_;
@@ -3087,8 +3094,9 @@ KeyOrder::Status KeyOrder::Round(Phase phase) {
   return Status::Parallel;
 }
 
-// Puts a range into this level and divides it into slices. Of the ranges after
-// the first level each has at least two slices of up to 1.5 times the quantum.
+// Puts a range into this level and divides it into at least two slices. A part of
+// the index is longer than two quanta. Its slices take up to 1.5, so that all
+// parts together never need more slices than the whole index.
 void KeyOrder::AddRange(const Range& range) {
   auto& shared = level_.emplace_back();
   shared.range = range;
@@ -3099,12 +3107,12 @@ void KeyOrder::AddRange(const Range& range) {
   shared.suffix_mask = shift < 64 ? (uint64_t{1} << shift) - 1 : 0;
   const Entry first = filled_ ? entries_[range.begin] : Entry{0, starts_.front().batch, 0};
   shared.first_word = Word(first, range.key, range.part);
-  const auto rows = range.end - range.begin, slices = filled_ ? rows / quantum_ : 1 + (rows - 1) / quantum_;
+  const auto rows = range.end - range.begin, slices = rows == count_ ? 1 + (rows - 1) / quantum_ : rows / quantum_;
   for (std::size_t i = 0; i < slices; ++i) {
     auto& slice = slices_[active_++];
     slice.shared = level_.size() - 1;
-    slice.begin = range.begin + (filled_ ? rows / slices * i + std::min(i, rows % slices) : i * quantum_);
-    slice.end = filled_ ? slice.begin + rows / slices + (i < rows % slices) : std::min(range.end, slice.begin + quantum_);
+    slice.begin = range.begin + rows / slices * i + std::min(i, rows % slices);
+    slice.end = slice.begin + rows / slices + (i < rows % slices);
   }
 }
 
