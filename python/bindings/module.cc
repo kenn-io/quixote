@@ -206,8 +206,10 @@ ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   if (!contexts.is_none()) options.max_contexts = Threads(contexts);
   return options;
 }
+// Also between two waits: whether this thread may go on.
 void CheckSignals() {
   if (PyErr_CheckSignals() != 0) throw nb::python_error();
+  CheckMayRun();
 }
 bool IsPathLike(nb::handle input) {
   return PyUnicode_Check(input.ptr()) || PyBytes_Check(input.ptr()) || PyByteArray_Check(input.ptr()) ||
@@ -284,11 +286,14 @@ auto Wait(Operation& operation, Finish finish) {
   } catch (...) {
     // Keep the original Python exception (including SIGINT) through the drain.
     auto first = std::current_exception();
-    { WithoutGil unlock; try { operation.Close(); } catch (...) {} }
+    if (!first) StopThread();
+    if (!CanFinish()) Abandon(std::make_shared<Operation>(std::move(operation)));
+    else { WithoutGil unlock; try { operation.Close(); } catch (...) {} }
     std::rethrow_exception(first);
   }
 }
 Table Materialize(const Query& query) {
+  CheckSignals();
   auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(query); }();
   return Wait(collection, [&] { return collection.Finish(); });
 }
@@ -459,9 +464,9 @@ bool FinishQueries() {
   WithoutGil unlock;
   bool finished = true;
   for (auto& runtime : open) finished &= detail::RuntimeAccess::FinishQueries(*runtime, ThreadsInside);
-  // Another thread may have dropped the last other reference meanwhile, and closing waits.
-  if (finished) open.clear();
-  else for (auto& runtime : open) Abandon(runtime);
+  if (!finished) GiveUp();
+  // Another thread may have dropped the last other reference meanwhile.
+  for (auto& runtime : open) Drop(runtime);
   return finished;
 }
 template <class T> void CloseNow(T& runtime_or_session) {
@@ -544,6 +549,7 @@ void RegisterErrors(nb::module_& module) {
   auto* state = PyInterpreterState_GetDict(PyInterpreterState_Get());
   if (!state || PyDict_SetItemString(state, "quixote.exception_types", types.ptr()) < 0) throw nb::python_error();
   nb::register_exception_translator([](const std::exception_ptr& error, void* payload) {
+    if (!error) StopThread();
     try { std::rethrow_exception(error); }
     catch (const PythonProducerError& e) { e.Restore(); }
     catch (const EngineError& e) {
@@ -553,9 +559,9 @@ void RegisterErrors(nb::module_& module) {
         case ErrorCode::Invalid: type = PyExc_ValueError; break;
         case ErrorCode::Type: type = PyExc_TypeError; break;
         case ErrorCode::ResourceLimit: type = PyTuple_GET_ITEM(types, 0); break;
-        // The end of the program has cancelled the query of a daemon thread. This ends the thread
-        // without a message, as Python would do soon. If it stopped while it writes one, Python
-        // would abort, because it could not flush stderr.
+        // The program ends, and this is a daemon thread. SystemExit ends it without a message, as
+        // Python would do soon. If it stopped while it writes one, Python would abort, because it
+        // could not flush stderr.
         case ErrorCode::Cancelled: type = LeftBehind() ? PyExc_SystemExit : PyTuple_GET_ITEM(types, 1); break;
         case ErrorCode::IO: type = PyExc_OSError; break;
         case ErrorCode::NotImplemented: type = PyExc_NotImplementedError; break;
@@ -568,12 +574,11 @@ void RegisterErrors(nb::module_& module) {
 }  // namespace
 
 void Bind(nb::module_& module) {
+  PrepareWithGil();
   // For quixote/__init__.py.
   module.def("_finish_queries", &FinishQueries,
              "Cancel running queries and wait for them, except for Python sources that do not return. Returns whether all have finished.");
-  module.def("_before_fork", &WithGil::BeforeFork);
-  module.def("_after_fork_in_parent", &WithGil::AfterForkInParent);
-  module.def("_after_fork_in_child", &WithGil::AfterForkInChild);
+  module.def("_after_fork_in_child", &AfterForkInChild);
   RegisterErrors(module);
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux keeps memory so far.")

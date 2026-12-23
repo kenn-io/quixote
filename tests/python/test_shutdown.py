@@ -11,6 +11,10 @@ import atexit, itertools, os, signal, sys, threading
 # Handlers from before the import run after Quixote's own.
 after_exit = []
 atexit.register(lambda: [handler() for handler in after_exit])
+# So do these fork hooks, which wait for a lock like the one of logging. The last one runs first.
+fork_lock, forking = threading.Lock(), threading.Event()
+if hasattr(os, "fork"):
+    for hook in (fork_lock.release, fork_lock.acquire, forking.set): os.register_at_fork(before=hook)
 
 import pyarrow as pa
 import quixote as qe
@@ -63,16 +67,6 @@ class Endless(Blocked):
 source = Endless(5)
 in_daemon(lambda: session.from_arrow(reader(source)).filter(qe.col("x") < 0).collect())
 source.inside.wait()""",
-    "daemon threads start new queries": """
-going = threading.Event()
-def consume():
-    for n in itertools.count():
-        try:
-            for _ in stream([batch] * 4): pass
-        except BaseException: pass
-        if n == 5: going.set()
-in_daemon(consume); in_daemon(consume)
-going.wait()""",
     "blocked source in a daemon thread": """
 source = Blocked(3)
 in_daemon(lambda: session.from_arrow(reader(source)).filter(qe.col("x") < 0).collect())
@@ -86,6 +80,24 @@ source = Blocked(1)
 open_stream = stream(source)
 next(open_stream)
 source.inside.wait()""",
+    "blocked source that returns during the shutdown": """
+class Late:
+    # Python deletes the module's variables after it has begun to shut down.
+    def __init__(self): self.go = threading.Event()
+    def __del__(self): self.go.set()
+late = Late()
+class Returning(Blocked):
+    def __init__(self, go): super().__init__(1); self.go = go
+    def __next__(self):
+        self.left -= 1
+        if self.left < 0:
+            self.inside.set()
+            self.go.wait()
+        return batch
+source = Returning(late.go)
+open_stream = stream(source)
+next(open_stream)
+source.inside.wait()""",
     "blocked source of a stream that a generator closes": """
 source = Blocked(1)
 def rows():
@@ -93,6 +105,37 @@ def rows():
 generator = rows()
 next(generator)
 source.inside.wait()""",
+    "blocked source of a stream in another library": """
+source = Blocked(1)
+exported = pa.RecordBatchReader.from_stream(stream(source))
+exported.read_next_batch()
+source.inside.wait()""",
+    "blocked source next to a busy runtime": """
+source = Blocked(1)
+open_stream = stream(source)
+next(open_stream)
+source.inside.wait()
+other = qe.Session(qe.Runtime(cpu_threads=2, io_threads=1, memory_limit="64 MiB"))
+going = threading.Event()
+def consume():
+    for n, _ in enumerate(other.from_arrow(reader(itertools.repeat(batch))).stream()):
+        if n == 5: going.set()
+in_daemon(consume)
+going.wait()""",
+    "daemon threads start new queries": """
+going = threading.Event()
+def consume():
+    for n in itertools.count():
+        try:
+            for _ in stream([batch] * 4): pass
+        except Exception: pass
+        if n == 5: going.set()
+in_daemon(consume); in_daemon(consume)
+going.wait()""",
+    # IDLE does this before it ends.
+    "exit handlers are deleted": """
+assert qe.from_arrow(reader([batch] * 3)).collect().num_rows == 3 * batch.num_rows
+atexit._clear()""",
 }
 
 
@@ -127,6 +170,43 @@ after_exit.append(later)
 open_stream = stream(itertools.repeat(batch))
 next(open_stream)""")
     assert (child.returncode, child.stdout, child.stderr) == (0, "END\nLATER\n", "")
+
+
+def test_exit_handlers_do_not_wait_for_a_blocked_source():
+    # A worker never comes back, so whatever would wait for it fails or leaves things where they are.
+    child = run("""
+source = Blocked(1)
+open_stream = stream(source)
+next(open_stream)
+source.inside.wait()
+exported = pa.RecordBatchReader.from_stream(stream([batch] * 100))
+dropped = stream([batch] * 100)
+def later():
+    global dropped
+    for wait in (lambda: next(open_stream), exported.read_next_batch, lambda: session.sql("SELECT 1 AS a").collect(),
+                 lambda: session.execute("SELECT 1 AS a"), lambda: next(session.sql("SELECT 1 AS a").stream())):
+        try: wait()
+        except (qe.CancelledError, OSError) as error: print(type(error).__name__, flush=True)
+    exported.close()
+    open_stream.close()
+    del dropped
+    session.close()
+    runtime.close()
+    print("CLOSED", flush=True)
+after_exit.append(later)""")
+    errors = ["CancelledError", "OSError", "CancelledError", "CancelledError", "CancelledError"]
+    assert (child.returncode, child.stdout.split()) == (0, ["END", *errors, "CLOSED"]), child.stderr
+
+
+def test_ordinary_threads_of_exit_handlers_can_run_queries():
+    child = run("""
+def work(): print("ROWS", qe.from_arrow(reader([batch] * 3)).collect().num_rows, flush=True)
+def later():
+    thread = threading.Thread(target=work, daemon=False)
+    thread.start()
+    thread.join()
+after_exit.append(later)""")
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nROWS 120000\n", "")
 
 
 def test_ordinary_threads_finish_their_queries():
@@ -189,6 +269,29 @@ open_stream = stream(source)
 next(open_stream)
 source.inside.wait()
 ends(os.fork())""",
+    # The child deletes the objects of the threads that it does not have.
+    "another thread has a stream": """
+going = threading.Event()
+def consume():
+    open_stream = stream(itertools.repeat(batch))
+    next(open_stream)
+    going.set()
+    threading.Event().wait()
+in_daemon(consume)
+going.wait()
+for _ in range(3): ends(os.fork())""",
+    "fork hook of another library waits for the engine": """
+held = threading.Event()
+def other():
+    with fork_lock:
+        held.set()
+        forking.wait()
+        assert session.from_arrow(reader([batch] * 3)).collect().num_rows == 3 * batch.num_rows
+thread = threading.Thread(target=other)
+thread.start()
+held.wait()
+ends(os.fork())
+thread.join()""",
     "source forks": """
 class Forking(Blocked):
     def __next__(self):

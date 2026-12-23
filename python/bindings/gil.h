@@ -3,32 +3,65 @@
 #include <nanobind/nanobind.h>
 #include <atomic>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <optional>
-#include <thread>
+#include <type_traits>
 #include <utility>
 
 // How the engine's threads and Python's shutdown get along.
 //
 // Python does not wait for threads that it has not started. Once it shuts down, no thread but the
-// one that ends it may get in any more. Up to 3.14 such a thread stops for ever, or gets in and
-// crashes. From 3.15 on it is refused (PEP 788). A worker reads Python sources and releases
-// Python objects, and destructors wait for workers. So without care the end of a program becomes
-// a crash or a wait without end.
+// one that ends it may get in any more. Up to 3.14 such a thread is ended or stops for ever, or
+// gets in and crashes. From 3.15 on it is refused (PEP 788). A worker reads Python sources and
+// releases Python objects, and destructors wait for workers. So without care the end of a program
+// becomes a crash or a wait without end.
 //
-// - Before the shutdown FinishQueries() cancels the queries and waits for them.
+// - Before the shutdown FinishQueries() cancels the queries and waits for them, and the threads
+//   that Python leaves behind can start no new ones: see CheckMayRun().
 // - During the shutdown WithGil refuses every other thread, and WithoutGil keeps the last one
 //   attached, which could not come back through WithGil.
 // - A worker that is inside a Python source when the shutdown begins never returns. Nobody may
 //   wait for the engine then: see CanFinish().
 namespace quixote::python {
 bool ShuttingDown() noexcept;
+// Whether the calling thread is inside Python, also after Python has shut down.
+bool IsAttached() noexcept;
+
+// Stops the calling thread for ever.
+[[noreturn]] void StopThread() noexcept;
+// Before 3.14 Python ends a thread that it does not let in any more. glibc does that by unwinding
+// the stack, and C++ aborts at the first function on it that is noexcept. This stops the thread
+// instead, like Python 3.14 does. Use it around calls that can take the GIL where such a function
+// is on the stack. Elsewhere `catch (...)` catches the unwinding, without an exception:
+// std::current_exception() is null then. Stop the thread there.
+#if defined(__GLIBC__) && PY_VERSION_HEX < 0x030E0000
+// Not with a catch clause: C++ aborts if this one runs while another exception is handled.
+struct StopOnUnwind {
+  ~StopOnUnwind() { if (!left && std::uncaught_exceptions() == exceptions) StopThread(); }
+  const int exceptions = std::uncaught_exceptions();
+  bool left = false;
+};
+template <class Enter> auto StopIfEnded(Enter&& enter) {
+  StopOnUnwind stop;
+  if constexpr (std::is_void_v<decltype(enter())>) {
+    enter();
+    stop.left = true;
+  } else {
+    auto result = enter();
+    stop.left = true;
+    return result;
+  }
+}
+#else
+template <class Enter> auto StopIfEnded(Enter&& enter) { return enter(); }
+#endif
 
 // Destructors and foreign C consumers may arrive with or without the GIL.
 class WithoutGil {
  public:
-  WithoutGil() : state_(PyGILState_Check() && !ShuttingDown() ? PyEval_SaveThread() : nullptr) {}
-  ~WithoutGil() { if (state_) PyEval_RestoreThread(state_); }
+  WithoutGil() : state_(IsAttached() && !ShuttingDown() ? PyEval_SaveThread() : nullptr) {}
+  ~WithoutGil() { if (state_) StopIfEnded([this] { PyEval_RestoreThread(state_); }); }
   WithoutGil(const WithoutGil&) = delete;
   WithoutGil& operator=(const WithoutGil&) = delete;
  private:
@@ -44,50 +77,48 @@ class WithGil {
   explicit operator bool() const noexcept { return inside_; }
   WithGil(const WithGil&) = delete;
   WithGil& operator=(const WithGil&) = delete;
-
-  // For os.register_at_fork.
-  static void BeforeFork();
-  static void AfterForkInParent();
-  static void AfterForkInChild();
-
  private:
   bool inside_ = false, counted_ = false;
 #if PY_VERSION_HEX >= 0x030F0000
-  void CloseGuard() noexcept;
-  static void CloseGuards(bool (*done)(const WithGil&)) noexcept;
-  // The shutdown waits while a guard is open, so the thread gets in or is refused, and never
-  // stops half-way. A fork copies the number of open guards but not the threads that would close
-  // them, and the child would wait for them at its end. So the open ones are in a list.
   PyThreadStateToken* token_ = nullptr;
-  PyInterpreterGuard* guard_ = nullptr;
-  bool leave_guard_ = false;
-  std::thread::id thread_;
-  WithGil *previous_ = nullptr, *next_ = nullptr;
 #else
   PyGILState_STATE state_{};
 #endif
 };
 
+// Prepares WithGil when the module is loaded.
+void PrepareWithGil();
+// Only the thread that forked lives on in the child.
+void AfterForkInChild();
+
 // The threads that are inside Python through a WithGil, or are about to get in.
 std::size_t ThreadsInside() noexcept;
-// False if Python is shutting down and a worker is inside a Python source, which it will never
-// leave. A wait for the engine would then not end.
-bool CanFinish() noexcept;
 // The program has begun to end in the calling thread.
 void BeginExit() noexcept;
-// Whether it has begun to end in another thread. Python stops daemon threads soon after that.
-bool LeftBehind() noexcept;
+// Whether the calling thread is one that Python stops soon because the program ends: a daemon
+// thread. Python waits for ordinary threads. Requires the GIL.
+bool LeftBehind();
+// A Python source has not returned at the exit. From now on nobody may wait for the engine.
+void GiveUp() noexcept;
+// False after GiveUp(), and if Python is shutting down while a worker is inside a Python source,
+// which it will never leave. A wait for the engine would not end.
+bool CanFinish() noexcept;
+// Throws Cancelled if the calling thread may start no query and wait for none. Requires the GIL.
+void CheckMayRun();
+
 // Keeps an object until the process ends.
 void Abandon(std::shared_ptr<void> object);
-template <class T> void Abandon(std::shared_ptr<T>& object) {
-  if (object) Abandon(std::shared_ptr<void>(std::move(object)));
-}
-template <class T> void Abandon(std::optional<T>& object) {
-  if (object) Abandon(std::shared_ptr<void>(std::make_shared<T>(std::move(*object))));
-}
 // Destroys handles of the engine in this order, which can wait for its threads.
 template <class... Handle> void Drop(Handle&... handles) {
-  if (!CanFinish()) { (Abandon(handles), ...); return; }
+  if (!CanFinish()) {
+    const auto abandon = [](auto& handle) {
+      if (!handle) return;
+      Abandon(std::make_shared<std::remove_reference_t<decltype(handle)>>(std::move(handle)));
+      handle.reset();
+    };
+    (abandon(handles), ...);
+    return;
+  }
   WithoutGil unlock;
   (handles.reset(), ...);
 }

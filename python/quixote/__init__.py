@@ -146,10 +146,10 @@ def close_default_session() -> None:
 
 def _shutdown() -> None:
     # No thread of the engine may need Python once it shuts down. Handlers that were registered
-    # before this one still run after it and can use Quixote as usual.
+    # before this one still run after it and can use Quixote as usual, unless a Python source
+    # does not return: closing would wait for it.
     if _native._finish_queries():
         _shutdown_defaults()
-    # Otherwise a Python source does not return, and closing would wait for it.
 
 
 def _shutdown_defaults() -> None:
@@ -173,11 +173,9 @@ def _shutdown_defaults() -> None:
 
 def _before_fork() -> None:
     _state_lock.acquire()
-    _native._before_fork()
 
 
 def _after_fork_in_parent() -> None:
-    _native._after_fork_in_parent()
     _state_lock.release()
 
 

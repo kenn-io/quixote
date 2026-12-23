@@ -21,7 +21,7 @@ struct ReleaseScope {
 };
 struct PythonOwner {
   explicit PythonOwner(nb::handle owner) : object(owner.inc_ref().ptr()) {}
-  ~PythonOwner() { if (ReleaseScope scope; scope) Py_DECREF(object); }
+  ~PythonOwner() { if (ReleaseScope scope; scope) StopIfEnded([this] { Py_DECREF(object); }); }
   PyObject* object;
 };
 // Only the root is replaced; its foreign release callback still sees the exact
@@ -30,7 +30,7 @@ template <class T> struct ForeignOwner {
   T original{};
   std::shared_ptr<PythonOwner> producer;
   ~ForeignOwner() {
-    if (ReleaseScope scope; scope) { Release(&original); producer.reset(); }
+    if (ReleaseScope scope; scope) StopIfEnded([this] { Release(&original); producer.reset(); });
   }
   static void Free(T* value) noexcept {
     if (!value->release) return;
@@ -118,20 +118,20 @@ struct PythonStream {
   std::shared_ptr<PythonOwner> producer;
   std::shared_ptr<CallbackError> error;
   ~PythonStream() {
-    if (ReleaseScope scope; scope) {
+    if (ReleaseScope scope; scope) StopIfEnded([this] {
       if (owns) Release(&original);
       producer.reset();
-    }
+    });
   }
   template <class T> int Call(T* out) noexcept {
     *out = {};
     WithGil lock;
     if (!lock) return ECANCELED;
     try {
-      const int code = [&] {
+      const int code = StopIfEnded([&] {
         if constexpr (std::is_same_v<T, ArrowSchema>) return original.get_schema(&original, out);
         else return original.get_next(&original, out);
-      }();
+      });
       if (PyErr_Occurred()) throw nb::python_error();
       if (code) { Release(out); return code; }
       WrapForeign(out, producer);
@@ -176,6 +176,8 @@ class PythonSource final : public BatchSource {
 // An exported live cursor retains its Session. A foreign consumer can call us
 // with the GIL held: release it before native execution or cancellation drains.
 struct CursorOwner {
+  // The native cursor goes before the last public Session owner.
+  ~CursorOwner() { Release(&inner.value); }
   Owned<ArrowArrayStream> inner;
   std::shared_ptr<Session> session;
   static CursorOwner& Get(ArrowArrayStream* stream) { return *static_cast<CursorOwner*>(stream->private_data); }
@@ -184,21 +186,18 @@ struct CursorOwner {
     return inner.get_schema(&inner, out);
   }
   static int Next(ArrowArrayStream* stream, ArrowArray* out) noexcept {
+    if (!CanFinish()) { *out = {}; return ECANCELED; }
     WithoutGil unlock; auto& inner = Get(stream).inner.value;
     return inner.get_next(&inner, out);
   }
   static const char* Error(ArrowArrayStream* stream) noexcept {
+    if (!CanFinish()) return "the program is ending and a Python source does not return";
     auto& inner = Get(stream).inner.value; return inner.get_last_error(&inner);
   }
   static void Free(ArrowArrayStream* stream) noexcept {
     stream->release = nullptr;
-    auto* state = static_cast<CursorOwner*>(stream->private_data);
-    if (!CanFinish()) return Abandon(std::shared_ptr<void>(state, [](void*) {}));
-    WithoutGil unlock;
-    // Release the native cursor before the last public Session owner.
-    Release(&state->inner.value);
-    delete state;
-    stream->private_data = nullptr;
+    std::unique_ptr<CursorOwner> state(static_cast<CursorOwner*>(std::exchange(stream->private_data, nullptr)));
+    Drop(state);
   }
 };
 }  // namespace

@@ -136,11 +136,13 @@ Use a fresh runtime to measure one query.
 Python cancels nothing by itself, so Quixote cancels the queries that still run
 when the program ends, and releases what they use. You need not close runtimes,
 sessions or streams for that. A query in a daemon thread ends that thread with
-`SystemExit`, which Python does not report. Functions that you gave to `atexit`
-before you imported Quixote run later than this and can still use it.
+`SystemExit`, which Python does not report, and so does a new one. Functions
+that you gave to `atexit` before you imported Quixote run later than this and
+can still use it.
 
 A Python source that does not return, such as a reader that waits for the
-network, does not hold up the end of the program. Its cleanup then does not run.
+network, does not hold up the end of the program. Its cleanup then does not run,
+and queries in later `atexit` functions raise `CancelledError`.
 
 ## Memory between queries
 

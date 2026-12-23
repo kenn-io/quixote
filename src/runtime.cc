@@ -693,26 +693,25 @@ struct RuntimeState : MemoryObserver {
   bool FinishQueries(const std::function<std::size_t()>& foreign) {
     if (IsForkedChild()) return true;
     CheckExternal();
-    // Queries that another thread starts from now on are not waited for.
-    std::vector<std::shared_ptr<QueryState>> running;
-    {
-      std::lock_guard lock(mutex);
-      running.assign(queries.begin(), queries.end());
-      for (const auto& query : running) CancelLocked(*query);
-    }
-    Pump();
     // Most sources return soon, and then everything can be released in order.
     const auto patience = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    std::unique_lock lock(mutex);
-    const auto finished = [&] {
-      return std::ranges::all_of(running, [](const auto& query) { return query->phase_ == QueryState::Phase::Done; });
-    };
-    while (!finished()) {
-      if (std::chrono::steady_clock::now() >= patience && cpu_inflight + io_inflight <= foreign()) return false;
+    for (;;) {
+      std::size_t busy = 0;
+      {
+        std::lock_guard lock(mutex);
+        // Every time: another thread may have been about to start one.
+        for (const auto& query : queries) {
+          CancelLocked(*query);
+          busy += std::max<std::size_t>(1, query->pending_ + query->hook_running_);
+        }
+      }
+      if (!busy) return true;
+      if (std::chrono::steady_clock::now() >= patience && busy <= foreign()) return false;
+      Pump();
+      std::unique_lock lock(mutex);
       // The other threads do not tell when they enter a source.
-      changed.wait_for(lock, std::chrono::milliseconds(10));
+      changed.wait_for(lock, std::chrono::milliseconds(10), [&] { return queries.empty(); });
     }
-    return true;
   }
 
   void Close() {
