@@ -97,13 +97,15 @@ def test_pair_statistics_of_large_and_undefined_numbers(engines):
 
 
 def test_a_filter_guards_the_arguments(engines):
-    for query in [
-        "SELECT arg_max(CAST(s AS INTEGER), id) FILTER (WHERE s <> 'bad') AS a FROM {t}",
-        "SELECT arg_min(id, CAST(s AS INTEGER)) FILTER (WHERE s <> 'bad') AS a FROM {t}",
-        "SELECT any_value(CAST(s AS INTEGER) ORDER BY id) FILTER (WHERE s <> 'bad') AS a FROM {t}",
+    for call, expected in [
+        ("arg_max(CAST(s AS INTEGER), id)", 42),
+        ("arg_min(id, CAST(s AS INTEGER))", 2),
+        ("any_value(CAST(s AS INTEGER) ORDER BY id)", 42),
+        ("regr_count(id, CAST(s AS INTEGER))", 1),
+        ("regr_count(CAST(s AS INTEGER), id)", 1),
     ]:
-        result = engines[0].sql(query.format(t="(VALUES (1, 'bad'), (2, '42'), (3, NULL)) t(id, s)")).collect()
-        assert pa.table(result)["a"].to_pylist() == [2 if "arg_min" in query else 42]
+        query = f"SELECT {call} FILTER (WHERE s <> 'bad') AS a FROM (VALUES (1, 'bad'), (2, '42'), (3, NULL)) t(id, s)"
+        assert pa.table(engines[0].sql(query).collect())["a"].to_pylist() == [expected], call
 
 
 def test_filters_and_neighbors_match_duckdb(engines):

@@ -1575,9 +1575,9 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
       // The other statistics need totals of the pairs. This one is a count of the rows with a pair.
       is_count = true;
       result_type = Type::Int64;
-      auto complete = a.expr.IsNotNull().And(b.expr.IsNotNull());
-      if (filter_cond) complete = filter_cond->And(std::move(complete));
-      raw_agg = IfElse(std::move(complete), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+      auto pair_or_null = IfElse(a.expr.IsNotNull().And(b.expr.IsNotNull()), Lit(int64_t{1}), LitNull(Type::Int64));
+      if (filter_cond) pair_or_null = IfElse(*filter_cond, std::move(pair_or_null), LitNull(Type::Int64));
+      raw_agg = pair_or_null.Count();
     }
   } else {
     // Repeating a value changes neither its AND nor its OR.
