@@ -311,6 +311,15 @@ struct StatementState {
   }
 };
 
+// Counts as work that ConnectionCancel can stop.
+struct Busy {
+  explicit Busy(std::atomic<int64_t>& count) : count(count) { ++count; }
+  ~Busy() { --count; }
+  Busy(const Busy&) = delete;
+  Busy& operator=(const Busy&) = delete;
+  std::atomic<int64_t>& count;
+};
+
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
 struct Operation {
   // The epoch is read before busy is raised, so a ConnectionCancel that sees this
@@ -1018,7 +1027,8 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
     std::vector<std::optional<Type>> inferred;
     try {
       inferred = sql::InferParameterTypes(*st.connection->session, stmt, {}, &known);
-    } catch (const EngineError&) {
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Cancelled) throw;
     }
     for (size_t c = 0; c < columns; ++c) {
       if (is_na[c] && c < inferred.size() && inferred[c]) row[c].type = *inferred[c];
@@ -1434,6 +1444,7 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
+    const Busy busy(*conn->busy);
     const auto found = detail::ActiveStatement::Plan(*conn->session, [&](const detail::ActiveStatement& statement) {
       const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
       const auto folded_name = detail::FoldAscii(name);
