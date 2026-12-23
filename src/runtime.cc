@@ -656,7 +656,8 @@ struct RuntimeState : MemoryObserver {
   }
 
   // The rule for whoever pumps and then releases the lock: if a query is due and nobody has claimed it, a task
-  // for it is on its way, or one that runs now looks for it before it ends.
+  // for it is on its way, or one that runs now looks for it before it ends. Only a thread that goes on with a
+  // cleanup may leave the lock without it.
   bool EachDueIsToldLocked() const noexcept {
     return !CleanupDueLocked() || handed_over ||
            (cleanup_due.load(std::memory_order_relaxed) && (cpu_inflight || io_inflight));
@@ -664,9 +665,6 @@ struct RuntimeState : MemoryObserver {
 
   // Claims the next query whose cancel hook or cleanup is due.
   std::shared_ptr<QueryState> NextCleanupLocked(bool& call_hook) noexcept {
-    // Whoever claims one passes on the rest. All CPU workers read this in each turn, so it changes only if it
-    // has to.
-    if (cleanup_due.load(std::memory_order_relaxed)) cleanup_due.store(false, std::memory_order_relaxed);
     std::shared_ptr<QueryState> next;
     if (stopping_queries) {
       const auto found = std::ranges::find_if(queries, [](const auto& query) { return IsDue(*query); });
@@ -684,6 +682,10 @@ struct RuntimeState : MemoryObserver {
         RemoveIo(*next);
       }
     }
+    // Another query can still wait for a CPU task to end. All CPU workers read this in each turn, so it
+    // changes only if it has to.
+    if (cleanup_due.load(std::memory_order_relaxed) && !CleanupDueLocked())
+      cleanup_due.store(false, std::memory_order_relaxed);
     return next;
   }
 
@@ -794,9 +796,10 @@ struct RuntimeState : MemoryObserver {
       bool call_hook = false;
       auto cleanup = PumpLocked(lock, true, call_hook);
       if (cleanup && slots) ++*slots;
-      // A hook can go on for long, and even wait for another query to end.
-      if (cleanup && CleanupDueLocked()) HandOverLocked();
-      assert(EachDueIsToldLocked());
+      // A hook can go on for long, and even wait for another query to end. A cleanup ends by itself, and then
+      // this thread looks again.
+      if (call_hook && CleanupDueLocked()) HandOverLocked();
+      assert((cleanup && !call_hook) || EachDueIsToldLocked());
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
       if (!cleanup) return;
