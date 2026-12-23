@@ -8,17 +8,9 @@ import pytest
 PRELUDE = '''
 import atexit, itertools, os, signal, sys, threading
 
-def later():
-    # Registered before Quixote's own handler, so it runs after that one.
-    table = pa.table(session.from_arrow(reader([batch] * 3)).select((qe.col("x") + 1).alias("y")).collect())
-    assert table.num_rows == 3 * batch.num_rows
-    assert qe.sql("SELECT 1 AS a").to_arrow().to_pydict() == {"a": [1]}
-    global left_open
-    left_open = stream([batch] * 100)
-    next(left_open)
-    print("LATER", flush=True)
-
-if "later" in sys.argv: atexit.register(later)
+# Handlers from before the import run after Quixote's own.
+after_exit = []
+atexit.register(lambda: [handler() for handler in after_exit])
 
 import pyarrow as pa
 import quixote as qe
@@ -104,8 +96,8 @@ source.inside.wait()""",
 }
 
 
-def run(program, *arguments):
-    return subprocess.run([sys.executable, "-W", "ignore", "-c", PRELUDE + program + '\nprint("END", flush=True)\n', *arguments],
+def run(program):
+    return subprocess.run([sys.executable, "-W", "ignore", "-c", PRELUDE + program + '\nprint("END", flush=True)\n'],
                           capture_output=True, text=True, timeout=30)
 
 
@@ -122,8 +114,50 @@ def test_program_ends_while_threads_are_busy(name):
 
 
 def test_exit_handlers_can_still_run_queries():
-    child = run("open_stream = stream(itertools.repeat(batch)); next(open_stream)", "later")
+    child = run("""
+def later():
+    table = pa.table(session.from_arrow(reader([batch] * 3)).select((qe.col("x") + 1).alias("y")).collect())
+    assert table.num_rows == 3 * batch.num_rows
+    assert qe.sql("SELECT 1 AS a").to_arrow().to_pydict() == {"a": [1]}
+    global left_open
+    left_open = stream([batch] * 100)
+    next(left_open)
+    print("LATER", flush=True)
+after_exit.append(later)
+open_stream = stream(itertools.repeat(batch))
+next(open_stream)""")
     assert (child.returncode, child.stdout, child.stderr) == (0, "END\nLATER\n", "")
+
+
+def test_ordinary_threads_finish_their_queries():
+    # Python joins these threads before it runs the exit handlers, so nothing is cancelled under them.
+    child = run("""
+open_stream = stream([batch] * 100)
+first = next(open_stream)
+def work():
+    threading.main_thread().join()  # The script has ended.
+    rows = first.num_rows + sum(b.num_rows for b in open_stream)
+    print("ROWS", rows + qe.from_arrow(reader([batch] * 3)).collect().num_rows, flush=True)
+threading.Thread(target=work).start()""")
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nROWS 4120000\n", "")
+
+
+def test_daemon_thread_ends_silently_when_the_program_does():
+    # A traceback could stop half-way, with stderr locked, and Python would then abort.
+    child = run("""
+going = threading.Event()
+def consume():
+    try:
+        for n, _ in enumerate(stream(itertools.repeat(batch))):
+            if n == 5: going.set()
+    except BaseException as error:
+        print(type(error).__name__, flush=True)
+        raise
+thread = threading.Thread(target=consume, daemon=True)
+thread.start()
+after_exit.append(thread.join)
+going.wait()""")
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nSystemExit\n", "")
 
 
 def test_query_during_shutdown_fails_instead_of_waiting():
