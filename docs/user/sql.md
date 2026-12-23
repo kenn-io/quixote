@@ -389,6 +389,8 @@ table as a value that means its whole row, as in `SELECT t FROM t`.
   not `5e-1`. DuckDB compares those keys in floating point instead. As in
   PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB
   raises an error, and `REAL` keys measure distances in `DOUBLE`.
+- Window functions with the same `PARTITION BY` and `ORDER BY` share one sort, even
+  if their frames differ. Exact totals over `PARTITION BY` alone share it too.
 - Window aggregates accept `FILTER (WHERE ...)`, and `count`, `sum` and `avg`
   accept `DISTINCT`. Write `IGNORE NULLS` inside the parentheses, as in
   `last_value(price IGNORE NULLS)`.

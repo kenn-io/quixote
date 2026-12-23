@@ -4378,6 +4378,36 @@ Silicon.
       such as `sum(x) OVER ()`. `percent_rank`, `cume_dist` and `ntile` need the number
       of all rows, so only their ranks run on all threads.
 
+- **Window functions of one SQL statement share a sort.** The planner gave each
+  function a window operator of its own, with a sort before it. `sum(x) OVER w,
+  rank() OVER w, lag(x) OVER w` sorted the table three times. Functions with the
+  same partitions and order now go into one operator. Their frames may differ,
+  because a function has a frame of its own there.
+
+    - **Totals of whole partitions join too**, such as `sum(x) OVER (PARTITION BY p)`
+      beside `rank() OVER (PARTITION BY p ORDER BY x)`. They take the sort of the other
+      window with a frame of all rows. `percent_rank`, `cume_dist` and `ntile` need
+      such a count and sorted twice for it. This holds for exact results only: the
+      last digits of a floating-point sum depend on the order of the rows.
+    - **Without partitions a function that needs one thread stays apart**, for example
+      a floating-point sum beside an exact one. Else it would keep the others on its
+      thread. That costs a second sort, as before.
+    - A window whose order only begins with the order of another one still has a sort of its own.
+    - 2,298 random statements with 2 to 6 window functions agreed with DuckDB 2.0.1.
+
+  Median of three runs in a warm session in milliseconds, on a busy 128-CPU
+  Threadripper 5995WX host with `-O2`:
+
+  | Window functions | 1.5M rows, 1 thread | 15M rows, 32 threads |
+  | --- | ---: | ---: |
+  | `sum`, `rank` and `lag` by customer | 445 → 227 | 511 → 254 |
+  | `sum` and a moving `avg` by customer | 421 → 288 | 335 → 235 |
+  | total and `rank` by customer | 330 → 233 | 341 → 211 |
+  | `percent_rank` by customer | 347 → 230 | 364 → 187 |
+  | `sum`, `rank` and `lag`, no partition | 319 → 171 | 365 → 129 |
+  | exact and floating-point `sum`, no partition | 285 → 285 | 948 → 789 |
+  | `sum` by customer alone | 210 → 220 | 240 → 190 |
+
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
   pairs against `a1a29ba1`. It won 13 of 14 pairs. The table gives median

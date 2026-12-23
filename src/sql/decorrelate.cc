@@ -866,6 +866,24 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
+bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
+    return AstStructurallyEqual(x, y, cols);
+  }) && std::ranges::equal(a.order_by, b.order_by, [&](const auto& x, const auto& y) {
+    return x.descending == y.descending && x.nulls_first == y.nulls_first && AstStructurallyEqual(x.expr, y.expr, cols);
+  });
+}
+
+bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  if (!a.frame || !b.frame) return !a.frame && !b.frame;
+  const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
+    return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
+           (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
+  };
+  return a.frame->unit == b.frame->unit && a.frame->exclude == b.frame->exclude &&
+         same_bound(a.frame->start, b.frame->start) && same_bound(a.frame->end, b.frame->end);
+}
+
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
   if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
     auto physical = [&](const ExprAst& c) {
@@ -893,30 +911,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
   if (a.window) {
-    const auto& wa = *a.window;
-    const auto& wb = *b.window;
-    if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
-    if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
-    for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
-    }
-    for (size_t i = 0; i < wa.order_by.size(); ++i) {
-      const auto& oa = wa.order_by[i];
-      const auto& ob = wb.order_by[i];
-      if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
-    }
-    if (wa.frame.has_value() != wb.frame.has_value()) return false;
-    if (wa.frame) {
-      const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
-        return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
-               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
-      };
-      if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
-          !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
-        return false;
-      }
-    }
+    if (detail::FoldAscii(a.window->ref_name) != detail::FoldAscii(b.window->ref_name)) return false;
+    if (!SameWindowKeys(*a.window, *b.window, cols) || !SameWindowFrame(*a.window, *b.window, cols)) return false;
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;

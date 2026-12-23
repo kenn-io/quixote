@@ -1817,13 +1817,27 @@ class RowWindows : public WindowRanges {
 };
 }  // namespace
 
+bool IgnoresOrder(const Schema& input, const WindowFunction& function) {
+  switch (function.op) {
+    case Op::CountRows: case Op::Count: case Op::CountDistinct: return true;
+    // Additions of floating-point numbers round, and of two equal zeros the first one counts.
+    case Op::Sum: case Op::Avg: case Op::SumDistinct: case Op::AvgDistinct: case Op::Min: case Op::Max:
+      return !TypeOf(input, function).is_floating() && !TypeOf(input, function).is_nested();
+    default: return false;
+  }
+}
+
+bool RunsOnRanges(const Schema& input, const Schema& output, const WindowPlan& window) {
+  const auto flat = [](const Field& f) { return !f.type.is_nested(); };
+  return std::ranges::all_of(input.fields, flat) && std::ranges::all_of(output.fields, flat) &&
+         (window.partition_keys || RowWindows::Find(input, window, sort_step_rows.output));
+}
+
 Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
                               std::shared_ptr<OutputState> output, size_t contexts) {
-  const auto flat = [](const Field& f) { return !f.type.is_nested(); };
   const auto chunk = sort_step_rows.output;
   const auto needs = RowWindows::Find(input->schema, *plan->window, chunk);
-  const bool eligible = (plan->window->partition_keys ? contexts > 1 : bool(needs)) &&
-      std::ranges::all_of(input->schema.fields, flat) && std::ranges::all_of(plan->schema.fields, flat);
+  const bool eligible = (needs || contexts > 1) && RunsOnRanges(input->schema, plan->schema, *plan->window);
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<WindowRanges> parallel;
