@@ -4559,6 +4559,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     const Query numbered = session.FromTable(
         collect(plan_from(session.FromTable(read), nullptr, prepared.numbered), options));
     int64_t affected = static_cast<int64_t>(read.num_rows());  // UPDATE without WHERE changes every row
+    check_cancelled();
     const Query planned = plan_from(numbered, active_resolver, prepared.rows);
     statement.reset();
     std::optional<Table> rows;

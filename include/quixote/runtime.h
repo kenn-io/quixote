@@ -152,11 +152,12 @@ class QUIXOTE_EXPORT Session {
   // with other arguments, on the thread that plans it and without a lock, and the returned
   // query then stands in FROM. The arguments are constants. Several threads can call it at
   // once. Cancel() and Close() cancel the token in its context and then the statement, whatever
-  // it returns. The rules for names are those of RegisterFunction,
-  // but the two kinds are apart: a name can stand for one function of each. The session
-  // keeps `function`, so it must not own the session.
+  // it returns. The rules for names are those of RegisterFunction, but the two kinds are apart:
+  // a name can stand for one function of each. The session keeps `function`, so it must not own
+  // the session.
   void RegisterTableFunction(std::string name, TableFunction function);
-  // Returns whether there was such a function. Queries already planned keep working.
+  // Returns whether there was such a function. Queries already planned keep working, and a
+  // statement that runs meanwhile can still call the function.
   bool UnregisterTableFunction(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
   Schema GetTableSchema(std::string_view name) const;

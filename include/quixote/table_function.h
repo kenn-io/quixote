@@ -47,7 +47,8 @@ class QUIXOTE_EXPORT TableFunctionCall {
 struct TableFunction {
   std::vector<TableFunctionParameter> parameters;
   // Returns the rows of a call as a query of the session, for example from FromSource(schema, open).
-  // Its columns can depend on the arguments.
+  // Its columns can depend on the arguments. The token of the context is for this call only and not for
+  // reading the rows; the source hears of a cancel through BatchSource::RequestCancel().
   std::function<Query(const BindContext&, const TableFunctionCall&)> bind;
 };
 }  // namespace quixote

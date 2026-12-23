@@ -314,16 +314,19 @@ series with the name `roots`:
 The details:
 
 - **What to return.** A query of `context.session()`, such as one from
-  `FromSource(schema, open)`. A query over a single `BatchSource` can run only once, and
-  so can the statement. The columns can depend on the arguments. From there the
+  `FromSource(schema, open)`. The columns can depend on the arguments. From there the
   call is a table like any other: you can filter it, join it and use it in a subquery
   or in `INSERT`. `AS t` names the table and `AS t(a, b)` also its columns.
-- **When it runs.** `bind` runs while a statement is planned. `EXPLAIN` and `LIMIT 0`
-  run `bind` too, but do not open the source.
+- **When it runs.** `bind` runs while a statement is planned, and again when you plan the
+  same text again. `EXPLAIN` and `LIMIT 0` run `bind` too, but do not open the source. A
+  planned query that you run twice calls `open` twice and `bind` no more. If `bind`
+  returned a query over a single `BatchSource`, it can run only once.
+- **The rows.** All that [Read your own data source](#read-your-own-data-source) says about
+  `open` and the source holds here too.
 - **Equal calls.** Calls with equal arguments in one statement are one call: `bind`
   runs once, and all of them read the same rows. The values must be exactly the same,
   however SQL writes them: `2` and `1 + 1` are. As with a catalog table that a query
-  reads twice, rows that one reader has not reached yet stay in memory and count toward
+  reads twice, Quixote can then keep all rows of the call in memory, and they count toward
   the memory limit.
 - **Arguments.** `call["stop"]` and `call.arguments()[0]` give a `Value` of the type that
   you registered. Read whole numbers with `as_int64()` or `as_uint64()`, a `REAL` or
@@ -354,17 +357,18 @@ The details:
   threads can call it at once. It may wait and may use the session. If it plans SQL that
   makes the same call again, that statement fails with "cyclic call of table function".
 - **Cancelling.** This works as for the lookup of a table: `context.cancel()` tells `bind`
-  to give up. See [Cancel a lookup that waits](#cancel-a-lookup-that-waits). It says nothing
-  about the rows, which come later: a query that is cancelled while it runs calls
-  `RequestCancel()` of its source, as for any table.
+  to give up. See [Cancel a lookup that waits](#cancel-a-lookup-that-waits). Do not use this
+  token in `open` or in the source: it can end with the planning. A query that is cancelled
+  while it runs calls `RequestCancel()` of its source, as for any table.
 - **Errors.** An exception from `bind` reaches the caller unchanged, unless the statement
   was cancelled. Then the statement says that.
 - **Names.** The rules are those of [scalar functions](#call-your-own-function): use a
   prefix, such as `acme_`. One name can stand for a scalar and a table function.
 - **Lifetime.** `UnregisterTableFunction(name)`, a new registration of the name and
   `Session::Close()` make the session drop the function. Queries that are already planned
-  keep working, except after `Close()`. Do not keep the session in `bind`: `context.session()` gives it to you, and
-  one function can then serve several sessions. `context` ends when `bind` returns.
+  keep working, except after `Close()`. None of these waits for a `bind` that runs on
+  another thread. Do not keep the session in `bind`: `context.session()` gives it to you,
+  and one function can then serve several sessions. `context` ends when `bind` returns.
 
 ## Call your own function
 

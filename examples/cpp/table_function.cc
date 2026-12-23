@@ -147,7 +147,7 @@ void Print(const Session& session, const char* sql) {
 
 int main() {
   Session session(Runtime::Make({2, 1, 64 * 1024 * 1024}), 16 * 1024 * 1024);
-  session.RegisterTableFunction("acme_series", {{{"name", Type::Utf8}, {"stop", Type::Int64}}, BindSeries});
+  session.RegisterTableFunction("acme_series", {.parameters = {{"name", Type::Utf8}, {"stop", Type::Int64}}, .bind = BindSeries});
 
   Print(session, "SELECT sum(square) AS total FROM acme_series('squares', 100) AS t WHERE n >= 95");
   // Both calls are the same, so BindSeries runs once.
