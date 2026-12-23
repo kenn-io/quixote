@@ -238,7 +238,8 @@ struct SharedRemap {
 // What the readers of a host's table need from the one source they share.
 struct TableDemand {
   ColMask columns;
-  // The stage of each reader that filters the table's rows, once each.
+  size_t readers = 0;
+  // The stage of each reader that filters the table's rows, once each. Readers can share one.
   std::set<const BoundPlan*> filters;
 };
 // Columns that all readers of a shared result, or of a host's table, need together.
@@ -325,6 +326,7 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& 
     if (child.input->open) {
       auto& table = demand.tables[child.input.get()];
       UnionMask(table.columns, cur);
+      ++table.readers;
       table.filters.insert(stages.front());
     }
     input_kept = ColMask(child.input->schema.fields.size(), 1);
@@ -687,7 +689,10 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
     ScanRequest request{map.cols, {}};
     // A row that one reader drops may be one that another needs.
     if (table.filters.size() == 1) request.filters = FilterHints(input->schema, **table.filters.begin());
-    auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open));
+    // The same holds for the keys of a join. It knows nothing about other readers.
+    auto bounds = input->allow_join_bounds && table.readers == 1 ? std::make_shared<SourceBounds>() : nullptr;
+    auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open, bounds));
+    opened->bounds = std::move(bounds);
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }
   PruneProducers(producers, demand, remaps);

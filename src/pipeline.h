@@ -50,6 +50,8 @@ struct Input {
   // A host's table. PruneColumns gives each execution a `source` in its place.
   std::shared_ptr<const OpenSource> open;
   std::optional<uint64_t> estimated_rows;  // what the host says about that table
+  bool allow_join_bounds = false;
+  std::shared_ptr<SourceBounds> bounds;  // for the source of this execution, if it may get them
   std::shared_ptr<const IteratePlan> iterate;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;

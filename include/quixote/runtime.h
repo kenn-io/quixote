@@ -81,6 +81,10 @@ struct SourceOptions {
   // A wrong number never makes a result wrong. But a join can then keep the larger side in memory,
   // so the query gets slower or fails at its memory limit. Without one, plans assume 10,000 rows.
   std::optional<uint64_t> estimated_rows{};
+  // Whether joins may tell the source the smallest and the largest key of their other side, in `min` and
+  // `max` of ScanRequest::filters. This shows the source values of another table: with one key, the key
+  // itself. So the application should decide about it, not a library that provides the source.
+  bool allow_join_bounds = false;
 };
 
 class QUIXOTE_EXPORT Session {

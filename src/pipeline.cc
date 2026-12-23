@@ -4300,40 +4300,67 @@ bool CanFilterProbe(JoinType type) {
          type == JoinType::RightSemi || type == JoinType::RightAnti;
 }
 
-// Follow a probe key through projections and left-side join outputs. Removing
-// a row early must preserve every expression that would have run on that row.
+// Where the rows of a join's probe side come from, and which column there is the key.
+struct ProbeKey {
+  const Input* input;
+  size_t column;
+  bool widened;  // The join compares a larger integer type than that of the column.
+};
+// Follows a probe key through projections and left-side join outputs to the scan or the host's source that
+// gives it. Removing a row early must preserve every expression that would have run on that row.
+std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
+  const JoinChild* probe = &join.left;
+  auto column = join.left_keys[key];
+  bool widened = false;
+  for (;;) {
+    const auto& plan = *probe->plan;
+    if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
+    const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
+    if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) return {};
+    const auto* e = plan.values[column].get();
+    if (e->type != Type::Int64 && e->type != Type::Int32 && e->type != Type::Date32) return {};
+    if (e->op == Op::Cast && e->type.integer_bits() && e->left->type.integer_bits() &&
+        (e->left->type.is_unsigned_integer() ? e->left->type.integer_bits() < e->type.integer_bits()
+                                             : e->left->type.integer_bits() <= e->type.integer_bits())) {
+      e = e->left.get();
+      widened = true;
+    }
+    if (e->op != Op::Column) return {};
+    column = e->column;
+    if (probe->input->scan || probe->input->bounds) return {{probe->input.get(), column, widened}};
+    const auto& nested = probe->input->join;
+    if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
+      return {};
+    if (!nested->output_columns.empty()) column = nested->output_columns[column];
+    if (column >= nested->left.plan->schema.fields.size()) return {};
+    probe = &nested->left;
+  }
+}
 std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   if (!CanFilterProbe(join.type)) return {};
   std::shared_ptr<JoinFilters> filters;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const JoinChild* probe = &join.left;
-    auto column = join.left_keys[k];
-    for (;;) {
-      const auto& plan = *probe->plan;
-      if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) break;
-      const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
-      if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) break;
-      const auto& e = *plan.values[column];
-      if (e.op != Op::Column || (e.type != Type::Int64 && e.type != Type::Int32 && e.type != Type::Date32))
-        break;
-      column = e.column;
-      if (probe->input->scan) {
-        if (!filters) {
-          filters = std::make_shared<JoinFilters>();
-          filters->scan = probe->input->scan;
-        }
-        filters->keys.push_back({k, column, {}});
-        break;
-      }
-      const auto& nested = probe->input->join;
-      if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
-        break;
-      if (!nested->output_columns.empty()) column = nested->output_columns[column];
-      if (column >= nested->left.plan->schema.fields.size()) break;
-      probe = &nested->left;
+    const auto found = FindProbeKey(join, k);
+    if (!found || !found->input->scan || found->widened) continue;
+    if (!filters) {
+      filters = std::make_shared<JoinFilters>();
+      filters->scan = found->input->scan;
     }
+    filters->keys.push_back({k, found->column, {}});
   }
   return filters;
+}
+JoinBounds BindSourceBounds(const JoinPlan& join) {
+  JoinBounds out;
+  if (!CanFilterProbe(join.type)) return out;
+  for (size_t k = 0; k < join.left_keys.size(); ++k) {
+    const auto found = FindProbeKey(join, k);
+    if (!found || !found->input->bounds) continue;
+    out.source = found->input->bounds;
+    out.keys.push_back({k, out.source->keys.size()});
+    out.source->keys.push_back({found->column});
+  }
+  return out;
 }
 
 }  // namespace
@@ -5182,7 +5209,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       Connect(right->op, joined->op);
     }
     left->consumer = right->consumer = stages.size();
-    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
+    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters), BindSourceBounds(*join)),
+                      joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
   }
