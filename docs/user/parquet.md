@@ -96,9 +96,12 @@ files are unsupported.
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
   group whose latest date is too early. Quixote writes these statistics for
-  narrow and unsigned integers, Binary, LargeBinary, LargeUtf8, Date64, Timestamp, Float32 and Float64.
-  Unsigned pruning uses type-ordered bounds. Floating-point bounds exclude
-  NaNs. The scan keeps groups that may contain a NaN matching the filter.
+  every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
+  exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
+  A cut minimum is a prefix of the value. A cut maximum is a prefix whose last
+  character is raised, so it still sorts after the value. If that is impossible in
+  one row group, as with 300 bytes of `0xFF`, the column has no maximum in any.
 - Quixote writes a page offset index for each column and a column index with
   per-page bounds and null counts. It omits the column index when a bound
   exceeds 256 bytes or the column chunk contains a NaN. A selective filter

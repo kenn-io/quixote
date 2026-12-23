@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: MIT
+"""The smallest and largest values that the writer records for each column chunk."""
+import datetime as dt
+import decimal
+import operator
+import os
+from decimal import Decimal
+
+import duckdb
+import polars as pl
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
+                                reason="requires the optional Parquet component")
+
+# In every type, the bytes of `low` sort after those of `high` if a writer or
+# reader compares them without regard to the sign, the byte order or the width.
+TYPES = {
+    "bool": (pa.bool_(), False, True),
+    "int8": (pa.int8(), -128, 127),
+    "int32": (pa.int32(), -257, 256),
+    "int64": (pa.int64(), -2**63, 2**40),
+    "uint64": (pa.uint64(), 256, 2**63),
+    "date32": (pa.date32(), dt.date(1969, 12, 30), dt.date(2026, 12, 23)),
+    "timestamp": (pa.timestamp("us"), dt.datetime(1969, 1, 1), dt.datetime(2026, 12, 23, 1, 2, 3, 4)),
+    "decimal9": (pa.decimal128(9, 2), Decimal("-1.29"), Decimal("2.56")),
+    "decimal18": (pa.decimal128(18, 2), Decimal("-1.29"), Decimal("2.56")),
+    "decimal38": (pa.decimal128(38, 2), Decimal("-1.29"), Decimal("9" * 36 + ".99")),
+    "string": (pa.string(), "Zebra", "\u00e9t\u00e9"),
+    "large_string": (pa.large_string(), "", "\U0010ffff"),
+    "binary": (pa.binary(), b"\x7f\xff", b"\x80"),
+    "large_binary": (pa.large_binary(), b"", b"\xff\x00"),
+}
+
+
+def write(table, path, **options):
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.from_arrow(table).sink_parquet(path, overwrite=True, **options)
+
+
+def footer(path, column):
+    """Null count, bounds as text and exactness for each row group, and the deprecated bounds."""
+    with duckdb.connect(config={"threads": 1}) as db:
+        return db.execute("""
+            SELECT stats_null_count, stats_min_value, stats_max_value, min_is_exact, max_is_exact, stats_min, stats_max
+            FROM parquet_metadata(?) WHERE path_in_schema = ? ORDER BY row_group_id
+        """, [str(path), column]).fetchall()
+
+
+@pytest.mark.parametrize("name", TYPES)
+def test_every_type_has_bounds(tmp_path, name):
+    dtype, low, high = TYPES[name]
+    path = tmp_path / "bounds.parquet"
+    # The extremes are in different pages, and the last group has no values.
+    write(pa.table({"x": pa.array([high, None, None, low, low, high, None, None, None], dtype)}),
+          path, row_group_rows=6, page_rows=2)
+    groups = [pq.read_metadata(path).row_group(i).column(0).statistics for i in range(2)]
+    assert (groups[0].min, groups[0].max, groups[0].null_count) == (low, high, 2)
+    assert not groups[1].has_min_max and groups[1].null_count == 3
+    first, last = footer(path, "x")
+    assert first[3:] == (True, True, None, None)
+    assert last == (3, None, None, None, None, None, None)
+
+
+@pytest.mark.parametrize(("low", "high", "cut_low", "cut_high"), [
+    # 256 bytes are kept, one more is not.
+    ("a" * 256, "b" * 256, "a" * 256, "b" * 256),
+    ("a" * 257, "b" * 257, "a" * 256, "b" * 255 + "c"),
+    # A cut never splits a character: two bytes for \u00e9 and four for the emoji.
+    ("a" + "\u00e9" * 200, "b" + "\u00e9" * 200, "a" + "\u00e9" * 127, "b" + "\u00e9" * 126 + "\u00ea"),
+    ("a" + "\U0001f600" * 80, "b" + "\U0001f600" * 80,
+     "a" + "\U0001f600" * 63, "b" + "\U0001f600" * 62 + "\U0001f601"),
+    # Nothing sorts after the last code point, so the character before it grows.
+    ("a", "b" + "\U0010ffff" * 80, "a", "c"),
+    (b"\x00" * 300, b"\x01" + b"\xff" * 300, b"\x00" * 256, b"\x02"),
+    (b"", b"\xfe" * 300, b"", b"\xfe" * 255 + b"\xff"),
+])
+def test_long_values_are_cut(tmp_path, low, high, cut_low, cut_high):
+    path = tmp_path / "long.parquet"
+    write(pa.table({"x": [high, None, low]}), path)
+    stats = pq.read_metadata(path).row_group(0).column(0).statistics
+    assert (stats.min, stats.max) == (cut_low, cut_high)
+    assert footer(path, "x")[0][3:5] == (cut_low == low, cut_high == high)
+
+
+@pytest.mark.parametrize("top", ["\U0010ffff" * 80, b"\xff" * 300])
+def test_column_without_an_upper_bound(tmp_path, top):
+    # No short value sorts after `top`. A reader that merges the bounds of the
+    # groups must not take the "b" of the second one for the largest value.
+    a, b = ("a", "b") if isinstance(top, str) else (b"a", b"b")
+    path = tmp_path / "open.parquet"
+    table = pa.table({"x": [a, top, a, b, None, None], "y": [a, b, a, b, a, b]})
+    write(table, path, row_group_rows=2, page_rows=2)
+    assert [group[3:5] for group in footer(path, "x")] == [(True, None), (True, None), (None, None)]
+    assert [group[3:5] for group in footer(path, "y")] == [(True, True)] * 3
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.filter(qe.col("x") > b).select("x").collect())["x"].to_pylist() == [top]
+        assert pa.table(scan.select(qe.col("x").max().alias("m")).collect())["m"].to_pylist() == [top]
+
+
+@pytest.mark.parametrize("name", [name for name in TYPES if name != "bool"])
+def test_scan_skips_our_groups_by_footer(tmp_path, name):
+    dtype, low, high = TYPES[name]
+    path = tmp_path / "skip.parquet"
+    write(pa.table({"x": pa.array([low, low, high, high, None, None], dtype)}), path, row_group_rows=2, page_rows=2)
+    literal = qe.lit_uint64 if name == "uint64" else qe.lit
+    x = qe.col("x")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        # Only the footer that the scan has read already is left of the file.
+        path.write_bytes(b"")
+        for predicate in (x < literal(low), x > literal(high), (x > literal(low)) & (x < literal(high))):
+            assert pa.table(scan.filter(predicate).collect()).num_rows == 0
+        with pytest.raises(OSError, match="truncated"):
+            scan.filter(x > literal(low)).collect()
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+@pytest.mark.parametrize("dtype", [pa.int32(), pa.int64()])
+def test_group_and_join_on_a_sorted_key(tmp_path, dtype, contexts):
+    # Exact bounds of a sorted key let a grouping finish the keys inside a row
+    # group early. Keys that continue in the next group must wait.
+    keys = [k for k in range(-60, 60) for _ in range(k % 5 + 1)]
+    values = [(i * 7919) % 101 - 50 for i in range(len(keys))]
+    path = tmp_path / "sorted.parquet"
+    table = pa.table({"k": pa.array(keys, dtype), "v": pa.array(values, pa.decimal128(12, 0))})
+    write(table, path, row_group_rows=16, page_rows=4)
+    sums = {}
+    for key, value in zip(keys, values):
+        sums[key] = sums.get(key, 0) + value
+    build = pa.table({"id": pa.array(range(-5, 200, 7), dtype)})
+    with make_runtime(cpu_threads=contexts) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        grouped = scan.group_by("k").agg(qe.col("v").sum().alias("s")).filter(qe.col("s") > Decimal(20))
+        actual = pa.table(grouped.collect(max_contexts=contexts))
+        assert sorted(zip(*actual.to_pydict().values())) == sorted((k, s) for k, s in sums.items() if s > 20)
+        joined = scan.join(session.from_arrow(build), left_on="k", right_on="id").select("k", "v")
+        actual = pa.table(joined.collect(max_contexts=contexts))
+        wanted = set(range(-5, 200, 7))
+        assert sorted(zip(*actual.to_pydict().values())) == sorted((k, v) for k, v in zip(keys, values) if k in wanted)
+
+
+def decimals(precision):
+    top = 10**precision - 1
+    units = [-top, 1 - top, -257, -256, -129, -128, -1, 0, 1, 127, 128, 255, 256, top - 1, top]
+    return [Decimal(n).scaleb(-2, decimal.Context(prec=38)) for n in units]
+
+
+# Neighbors of the points where a cut, a sign or a byte order goes wrong.
+EDGES = {
+    "int32": [-2**31, -257, -256, -129, -1, 0, 1, 127, 128, 255, 256, 2**31 - 1],
+    "int64": [-2**63 + 1, -2**32, -257, -1, 0, 1, 255, 256, 2**32, 2**62],
+    "date32": [dt.date(1, 1, 1), dt.date(1969, 12, 31), dt.date(1970, 1, 1), dt.date(1970, 9, 13), dt.date(9999, 12, 31)],
+    "decimal9": decimals(9),
+    "decimal18": decimals(18),
+    "decimal38": decimals(38),
+    "string": ["", "a" * 256, "a" * 257, "a" * 256 + "b", "a" * 255 + "b", "a" * 255 + "\u00e9", "a" * 255 + "\u00e9b",
+               "a" * 254 + "\u00e9b", "b", "z" * 300, "z" * 299 + "{", "\u00e9" * 150, "\U0010ffff" * 64, "\U0010ffff" * 65],
+    "binary": [b"", b"\x00" * 256, b"\x00" * 257, b"\x7f" * 300, b"\x80", b"\x80" + b"\xff" * 300, b"\x81",
+               b"\xff" * 256, b"\xff" * 257, b"\xff" * 300],
+}
+
+
+@pytest.mark.parametrize("name", EDGES)
+def test_readers_find_every_row(tmp_path, name):
+    dtype, edges = TYPES[name][0], EDGES[name]
+    # Every value ends one row group and starts the next one. The struct holds
+    # the same values, whose bounds are those of a nested column.
+    values = [value for value in sorted(edges) for _ in range(3)]
+    values[4] = values[9] = None
+    column = pa.array(values, dtype)
+    path = tmp_path / "edges.parquet"
+    write(pa.table({"id": range(len(values)), "x": column, "s": pa.StructArray.from_arrays([column], ["x"])}),
+          path, row_group_rows=2, page_rows=1)
+    dataset, frame = ds.dataset(path), pl.scan_parquet(path)
+    polars_type = frame.collect_schema()["x"]
+    with duckdb.connect(config={"threads": 1}) as db, make_runtime() as runtime, qe.Session(runtime) as session:
+        relation, scan = db.read_parquet(str(path)), session.scan_parquet(path)
+        for compare in (operator.lt, operator.le, operator.eq, operator.ge, operator.gt):
+            for edge in edges:
+                expected = [i for i, value in enumerate(values) if value is not None and compare(value, edge)]
+                found = {}
+                for path in ("x", "s.x"):
+                    predicate = compare(pc.field(*path.split(".")), pa.scalar(edge, dtype))
+                    found["pyarrow", path] = dataset.to_table(["id"], predicate)["id"].to_pylist()
+                    predicate = compare(duckdb.SQLExpression(path), duckdb.ConstantExpression(edge))
+                    found["duckdb", path] = [i for i, in relation.filter(predicate).select("id").fetchall()]
+                # Polars 2.0.0 cannot filter by a date or decimal in a struct, with or without bounds.
+                found["polars", "x"] = frame.filter(compare(pl.col("x"), pl.lit(edge, polars_type))).collect()["id"].to_list()
+                found["quixote", "x"] = pa.table(scan.filter(compare(qe.col("x"), qe.lit(edge))).collect())["id"].to_pylist()
+                assert found == dict.fromkeys(found, expected), (compare.__name__, edge)

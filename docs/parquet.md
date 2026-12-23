@@ -223,8 +223,9 @@ output uses INT32 at precision 1–9, INT64 at 10–18, and 16-byte big-endian
 FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
 and preserves precision/scale. Arrow
 field/schema metadata is omitted. Empty input produces
-a schema/footer with zero row groups. Statistics, nested types,
-encryption and remote output are outside this writer's scope.
+a schema/footer with zero row groups. Encryption and remote output are outside
+this writer's scope. Every column chunk has a null count and, if it
+holds values, its smallest and largest one in `min_value` and `max_value`.
 
 Preparation contexts encode separate columns of one row group in parallel,
 one page per invocation. Each owns its reusable page buffers and compression
