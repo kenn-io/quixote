@@ -46,6 +46,16 @@ def test_window_functions_share_a_sort(columns, sorts, threads):
         assert [operator["name"] for operator in result.profile.operators].count("Sort") == sorts
 
 
+def test_functions_over_one_window_see_tied_rows_in_one_order():
+    # The window over j sorts the rows by j. That must not reach the ties of the second function over k.
+    t = pa.table({"id": list(range(8)), "k": [1, 1, 1, 1, 2, 2, 2, 2], "j": [2, 1, 2, 1, 2, 1, 2, 1]})
+    with qe.Session(make_runtime()) as session:
+        rows = session.sql("SELECT id, row_number() OVER (ORDER BY k) AS a, rank() OVER (ORDER BY j) AS b, "
+                           "lag(id) OVER (ORDER BY k) AS c FROM t ORDER BY id", tables={"t": t}).collect().to_arrow()
+        assert rows["a"].to_pylist() == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert rows["c"].to_pylist() == [None, 0, 1, 2, 3, 4, 5, 6]
+
+
 def test_functions_over_one_window_keep_their_order_of_columns():
     query = f"""SELECT rank() OVER ({W}) AS z, sum(v) OVER ({W} ROWS 1 PRECEDING) AS y, sum(v) OVER ({W}) AS x, id,
                 sum(v) OVER ({W} ROWS 1 PRECEDING) + count(*) OVER (PARTITION BY p) AS w
