@@ -55,7 +55,7 @@ def _write_clickbench_suite(
                     q["peak_working_bytes"] = int(4.5 * (1024 ** 3))
                 queries.append(q)
             report = {
-                "engine": engine,
+                "condition": "warm-session", "engine": engine,
                 "version": version,
                 "threads": threads,
                 "runs": 3,
@@ -66,11 +66,11 @@ def _write_clickbench_suite(
                 "queries": queries,
                 **({"settings": {"options": CONFIGURATIONS[engine].options}} if engine in CONFIGURATIONS else {}),
             }
-            fname = f"{engine}-{threads}t.json"
+            fname = f"{engine}-{threads}t-warm-session.json"
             raw = (json.dumps(report, indent=2) + "\n").encode()
             (directory / fname).write_bytes(raw)
             runs.append({
-                "engine": engine,
+                "condition": "warm-session", "engine": engine,
                 "threads": threads,
                 "status": "ok",
                 "elapsed_s": 50.0,
@@ -90,7 +90,7 @@ def _write_clickbench_suite(
         "queries": [f"Q{qid:02d}" for qid in range(43)],
         "pin": pin,
         "numa_node": 0 if pin == "physical" else None,
-        "timed_runs": 3,
+        "condition": "warm-session", "timed_runs": 3,
         "host": {
             "platform": platform,
             "machine": "arm64" if platform.startswith("macOS") else "x86_64",
@@ -174,7 +174,7 @@ def test_load_clickbench_rejects_noisy_linux_and_tampered_report(tmp_path):
     data = charts.load_clickbench(valid, publication=True)
     assert set(data["totals"]) == {"quixote-sql", "duckdb", "datafusion"}
 
-    target = valid / "duckdb-64t.json"
+    target = valid / "duckdb-64t-warm-session.json"
     target.write_text(target.read_text() + " ")
     with pytest.raises(ValueError, match="contents differ"):
         charts.load_clickbench(valid, publication=True)
@@ -241,7 +241,7 @@ def test_clickbench_macos_and_svg_rendering(tmp_path):
         platform="macOS-27.2.1-arm64",
         cpu_model="arm",
         pin="none",
-        other_busy=None,
+        other_busy=0.05,
         threads_list=(18,),
     )
     epyc_data = charts.load_clickbench(epyc, publication=True)
@@ -268,7 +268,7 @@ def test_clickbench_macos_and_svg_rendering(tmp_path):
         assert "43/43 verified" in scaling_svg
 
 
-def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, monkeypatch):
+def test_tpch_macos_supports_cpu_label(tmp_path, monkeypatch):
     suite_dir = tmp_path / "m5max-tpch"
     suite_dir.mkdir()
     runs = []
@@ -288,7 +288,7 @@ def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, mo
             for i in range(1, 23)
         ]
         report = {
-            "engine": engine,
+            "condition": "warm-session", "engine": engine,
             "version": version,
             "threads": 18,
             "runs": 3,
@@ -296,14 +296,16 @@ def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, mo
             "query_memory_limit": "8 GiB" if engine.startswith("quixote") else None,
             "queries": queries,
         }
-        fname = f"{engine}-18t.json"
+        fname = f"{engine}-18t-warm-session.json"
         raw = (json.dumps(report, indent=2) + "\n").encode()
         (suite_dir / fname).write_bytes(raw)
         runs.append({
-            "engine": engine,
+            "condition": "warm-session", "engine": engine,
             "threads": 18,
             "cpus": [],
             "wall_s": 50.0,
+            "other_cpu_s": 100.0,  # Two CPUs, which a laptop may have.
+            "watched": "socket",
             "result": fname,
             "sha256": hashlib.sha256(raw).hexdigest(),
         })
@@ -313,7 +315,7 @@ def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, mo
         "source": {"commit": "e" * 40, "dirty": False},
         "pin": "none",
         "numa_node": None,
-        "timed_runs": 3,
+        "condition": "warm-session", "timed_runs": 3,
         "host": {
             "platform": "macOS-27.2.1-arm64",
             "machine": "arm64",
@@ -345,7 +347,7 @@ def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, mo
     ET.fromstring(summary)
     ET.fromstring(queries_svg)
     assert "Apple M5 Max" in summary
-    assert "OS thread scheduling (macOS)" in summary
+    assert "other processes at most 11.1%" in summary  # 2 of 18.
     assert "Apple M5 Max" in queries_svg
 
 

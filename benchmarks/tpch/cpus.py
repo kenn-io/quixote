@@ -96,12 +96,48 @@ def monitored_cpus(pinned: list[int]) -> list[int]:
     return with_siblings(pinned or allowed_cpus())
 
 
+def socket_cpus(pinned: list[int]) -> list[int]:
+    """Every logical CPU of the sockets that a run uses, or as `monitored_cpus` where the host does not say.
+
+    The cores of a socket share its memory and its last cache. With 16 threads copying memory on
+    other cores of the socket, ClickBench took 7% longer on 16 cores of an EPYC 7763. Copies on the
+    other socket changed nothing.
+    """
+    def package(cpu: int) -> str:
+        return (SYSFS / "cpu" / f"cpu{cpu}" / "topology" / "physical_package_id").read_text().strip()
+
+    watched = monitored_cpus(pinned)
+    try:
+        used = {package(cpu) for cpu in watched}
+        present = [int(path.name[3:]) for path in (SYSFS / "cpu").glob("cpu[0-9]*")]
+        return sorted(cpu for cpu in present if package(cpu) in used)
+    except (OSError, ValueError):  # A CPU that is offline has no package.
+        return watched
+
+
+def _macos_ticks() -> list[int] | None:
+    """Clock ticks of all CPUs since boot for programs, the system, and programs with a low priority."""
+    import ctypes
+
+    system = ctypes.CDLL(None)
+    system.mach_host_self.restype = ctypes.c_uint
+    ticks = (ctypes.c_uint * 4)()  # In this order: user, system, idle, nice.
+    host_cpu_load_info, count = 3, ctypes.c_uint(len(ticks))
+    if system.host_statistics(ctypes.c_uint(system.mach_host_self()), host_cpu_load_info, ticks, ctypes.byref(count)):
+        return None
+    return [ticks[0], ticks[1], ticks[3]]
+
+
 def busy_cpu_seconds(cpus: list[int], stat_path: Path = Path("/proc/stat")) -> float | None:
-    """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty."""
+    """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty.
+
+    macOS says it only for all of them. None where the system does not say.
+    """
     try:
         lines = stat_path.read_text().splitlines()
     except OSError:
-        return None
+        busy = _macos_ticks() if sys.platform == "darwin" and not cpus else None
+        return sum(busy) / os.sysconf("SC_CLK_TCK") if busy else None
     wanted = {f"cpu{c}" for c in cpus}
     ticks = 0
     for line in lines:
@@ -171,7 +207,7 @@ class Turns:
                  min_s: float = 20.0, pause_s: float = 5.0) -> None:
         self.file, self.limit, self.settle_timeout = file, limit, settle_timeout
         self.min_s, self.pause_s = min_s, pause_s
-        self.cpus = monitored_cpus([]) if file else []
+        self.cpus = socket_cpus([]) if file else []
         self.locked = file is not None
         self.started: float | None = None  # When this turn began.
 
@@ -244,6 +280,25 @@ def shared_machine(lock: Path | None, limit: float | None, settle_timeout: float
     with open(lock, "a") as file:
         fcntl.flock(file, fcntl.LOCK_EX)
         yield {**env, "BENCHMARK_LOCK_FD": str(file.fileno())}, (file.fileno(),)
+
+
+def busiest_stretch(report: dict, seconds: float = 20.0) -> float | None:
+    """The most CPUs that other processes used on average over queries in a row that took `seconds` or more together.
+
+    A mean over the whole run hides a program that starts near its end. None if the report does not say.
+    """
+    turns = report.get("turns") or [q.get("turn") or {} for q in report["queries"]]
+    if not turns or any("other_cpu_s" not in t for t in turns):
+        return None
+    seconds, most = min(seconds, sum(t["wall_s"] for t in turns)), 0.0
+    # The busiest stretch can be longer than `seconds`: two busy queries with a quiet one between them.
+    for first in range(len(turns)):
+        wall = other = 0.0
+        for turn in turns[first:]:
+            wall, other = wall + turn["wall_s"], other + turn["other_cpu_s"]
+            if wall >= seconds - 1e-9:
+                most = max(most, other / max(wall, 1e-3))
+    return round(most, 3)
 
 
 def turn_totals(report: dict) -> dict[str, float]:

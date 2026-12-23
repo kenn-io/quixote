@@ -105,12 +105,12 @@ def test_a_trace_without_the_expected_marks_is_an_error(tmp_path: Path, monkeypa
     seen: list[str] = []
     monkeypatch.setattr(suite, "run_engine", run)
     (tmp_path / "tables").mkdir()
-    args = argparse.Namespace(out_dir=tmp_path, data_dir=tmp_path, numa_node=0, lock=None, max_background_cpus=None, settle_timeout=1.0)
+    args = argparse.Namespace(condition="warm-session", out_dir=tmp_path, data_dir=tmp_path, numa_node=0, lock=None, max_background_cpus=None, settle_timeout=1.0)
     command = lambda engine, _args, _threads, out: (["run", "--engine", engine, "--out", str(out)], {})
     manifest: dict = {}
     queries = ["Q01", "Q02"]
     for threads in (4, 8, 64):
-        (tmp_path / f"duckdb-{threads}t.json").write_text(f"result at {threads} threads")
+        (tmp_path / f"duckdb-{threads}t-warm-session.json").write_text(f"result at {threads} threads")
     # Polars and chDB map files into memory, so a trace of reads would show zero. DataFusion ran into the
     # time limit and has no result, so nothing bounds how long it would run here.
     for threads in (8, 8, 64):
@@ -118,7 +118,7 @@ def test_a_trace_without_the_expected_marks_is_an_error(tmp_path: Path, monkeypa
         assert manifest["file_reads"]["duckdb"]["threads"] == threads and set(manifest["file_reads"]) == {"duckdb"}
     assert seen == ["duckdb", "duckdb"]
     # A new measurement may have other settings, so its reads are counted again.
-    (tmp_path / "duckdb-64t.json").write_text("another result at 64 threads")
+    (tmp_path / "duckdb-64t-warm-session.json").write_text("another result at 64 threads")
     suite.count_reads(["duckdb"], 64, args, [], manifest, lambda: None, command)
     assert seen == ["duckdb"] * 3
     queries.append("Q03")

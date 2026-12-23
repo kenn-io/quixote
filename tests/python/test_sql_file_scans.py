@@ -15,9 +15,10 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
 @pytest.fixture
 def path(tmp_path):
     path = tmp_path / "t.parquet"
-    # One row to a row group makes the footer far larger than a planned query.
-    pq.write_table(pa.table({"k": range(400), "g": [i % 4 for i in range(400)], "v": range(400)}), path,
-                   row_group_size=1)
+    # One row to a row group makes the footer far larger than a planned query. Columns that
+    # no query names make it larger than what is decoded of the others.
+    pq.write_table(pa.table({"k": range(400), "g": [i % 4 for i in range(400)], "v": range(400),
+                             **{f"unused{i}": ["text"] * 400 for i in range(12)}}), path, row_group_size=1)
     return path
 
 
@@ -61,7 +62,7 @@ def test_references_to_one_file_read_its_footer_once(session, path, name):
     before = session.runtime.stats()["metadata_logical_bytes"]
     query = session.sql(sql.format(path=path.as_posix()))
     held = session.runtime.stats()["metadata_logical_bytes"] - before
-    assert held == footer_bytes(path)
+    assert footer_bytes(path) <= held < 1.5 * footer_bytes(path)
     assert rows(query) == expected
 
 

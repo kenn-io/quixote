@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import duckdb_client
+from benchmarks import duckdb_client, first_run
 from benchmarks.clickbench import harness
 from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.clickbench.spec import query_sql
@@ -43,6 +43,7 @@ def main() -> None:
                         help="Settings from benchmarks/engines.py")
     parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
@@ -55,7 +56,9 @@ def main() -> None:
         with duckdb.connect(":memory:", config=config) as con:
             for name, value in options.items():
                 con.execute(f"SET {name} = {value}")
-            con.execute(f"CREATE VIEW hits AS SELECT * FROM read_parquet('{hits_glob}')")
+
+            def register() -> None:
+                con.execute(f"CREATE VIEW hits AS SELECT * FROM read_parquet('{hits_glob}')")
 
             def execute(qid: int) -> pa.Table:
                 return duckdb_client.fetch(con, query_sql(qid, byte_length_fn="STRLEN"))
@@ -63,6 +66,8 @@ def main() -> None:
             records = harness.time_queries(
                 data_dir,
                 execute,
+                register=register,
+                first_run=args.first_run,
                 runs=args.runs,
                 queries=harness.parse_queries(args.queries),
                 normalize=harness.normalize_sql_result,
@@ -76,6 +81,7 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={"memory_limit": args.memory_limit, "options": options},
     )
     harness.write_report(report, args.out)

@@ -200,12 +200,21 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   workers. Arena capacity is an upper bound; measure actual enqueued-task
   concurrency. Do not change process-wide TBB controls to force a library's
   requested worker count.
-- Draw benchmark charts only from complete `benchmarks/tpch/suite.py` output.
+- Follow [How we benchmark](docs/benchmarking.md) for every comparison with
+  another engine, and say with each time whether it is a first run or a warm
+  session. Draw benchmark charts only from complete output of the suites.
   Never render one from placeholder or invented numbers, even to check a
-  layout: a picture of made-up results was once passed on as a measurement. Use
-  a real results directory, or assert on the SVG text in a test. Published
-  TPC-H sweeps run from a clean checkout with `--max-background-cpus`, so
-  `suite.json` shows the machine was quiet.
+  layout: a picture of made-up results was once passed on as a measurement.
+  Use a real results directory, or assert on the SVG text in a test.
+- Take the time of another engine for a PR, commit, note or page only from
+  `suite.py`, or a script that takes its settings from `benchmarks/engines.py`,
+  and name those settings beside it.
+- Do not type benchmark numbers into `README.md` or `docs/user`. Run
+  `scripts/publish_benchmarks.py`, which checks the sweeps and writes the numbers
+  between markers. It cannot check two things. Before a sweep is published, have
+  another model argue what each engine's authors would suggest, try that, and keep
+  the review with the results. And look into a surprising number before you
+  publish it, above all when it favors Quixote.
 - Keep benchmark result files off `main` and off code branches. Commit a
   sweep's whole output directory to the orphan `benchmark-data` branch, and
   draw charts from a checkout of it at `build/benchmark-data`.
