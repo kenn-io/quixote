@@ -18,6 +18,8 @@ namespace quixote {
 class Table;
 class Query;
 class BatchSource;
+class FunctionEvaluator;
+class Type;
 struct ScanRequest;
 struct Schema;
 struct ExecutionOptions;
@@ -112,6 +114,20 @@ class QUIXOTE_EXPORT Session {
   // Returns whether there was such a catalog. Queries already planned keep working, and
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);
+  // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` in a SELECT list. Each
+  // execution calls `open` on an I/O thread before the first rows, at least once for each
+  // call that runs. A call does not run if there are no rows or nobody reads its result, and
+  // equal calls in one SELECT list are one call. `open` returns a new evaluator each time.
+  // Executions can call it at the same time. Planning never calls it.
+  // The answer must depend on the arguments alone: a call can be repeated, left out, or made
+  // for a row that the query drops later. Names that differ only in ASCII case are one name.
+  // Registering a name again replaces the function. The name of a built-in function is an
+  // error, so give yours a prefix: a later release can add a built-in with a plain name. The
+  // session keeps `open`, so it must not own the session.
+  void RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
+                        std::function<std::shared_ptr<FunctionEvaluator>()> open);
+  // Returns whether there was such a function. Queries already planned keep working.
+  bool UnregisterFunction(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;

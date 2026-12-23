@@ -605,7 +605,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     const auto& data = detail::QueryAccess::Data(leaves[leaf_idx].query);
     const auto& plan = *data.plan;
     node.repeatable = leaf_filter_safe[leaf_idx] && (data.input->table || data.input->scan) &&
-                      !plan.upstream && !plan.aggregate && !plan.window && !plan.row_limit &&
+                      !plan.upstream && !plan.aggregate && !plan.ExtendsRows() && !plan.row_limit &&
                       !plan.single_row && plan.order.empty();
     node.leaf_set.insert(leaf_idx);
     tree_nodes.push_back(std::move(node));

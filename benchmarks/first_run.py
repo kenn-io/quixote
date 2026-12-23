@@ -118,11 +118,16 @@ def merge(reports: list[dict], runs: int) -> dict:
             "summary": {**reports[0]["summary"], "passed": len(queries), "failed": 0, "total": len(queries)}}
 
 
-def disk_bytes_read() -> int:
-    """Bytes that the processes we waited for have read from a disk."""
+def disk_bytes_read(since: int | None = 0) -> int | None:
+    """Bytes that the processes we waited for have read from a disk, after `since`. None where the system does not say.
+
+    macOS counts how often a process read, and not how much.
+    """
     import resource  # Not on Windows, where the runners work and the suites do not.
 
-    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock * 512
+    if sys.platform != "linux" or since is None:
+        return None
+    return resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock * 512 - since
 
 
 def main() -> None:
@@ -152,7 +157,7 @@ def main() -> None:
                 before = disk_bytes_read()
                 command = [*args.command, "--first-run", "--runs", "1", "--queries", str(step[1]), "--out", str(out)]
                 done = subprocess.run(command, env=environment, stdout=subprocess.PIPE, text=True)
-                disk = disk_bytes_read() - before
+                disk = disk_bytes_read(before)
             if done.returncode or not out.exists():
                 print(done.stdout[-2000:], file=sys.stderr)
                 sys.exit(f"The first run of query {step[1]} failed.")

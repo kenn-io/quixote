@@ -115,12 +115,29 @@ def socket_cpus(pinned: list[int]) -> list[int]:
         return watched
 
 
+def _macos_ticks() -> list[int] | None:
+    """Clock ticks of all CPUs since boot for programs, the system, and programs with a low priority."""
+    import ctypes
+
+    system = ctypes.CDLL(None)
+    system.mach_host_self.restype = ctypes.c_uint
+    ticks = (ctypes.c_uint * 4)()  # In this order: user, system, idle, nice.
+    host_cpu_load_info, count = 3, ctypes.c_uint(len(ticks))
+    if system.host_statistics(ctypes.c_uint(system.mach_host_self()), host_cpu_load_info, ticks, ctypes.byref(count)):
+        return None
+    return [ticks[0], ticks[1], ticks[3]]
+
+
 def busy_cpu_seconds(cpus: list[int], stat_path: Path = Path("/proc/stat")) -> float | None:
-    """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty."""
+    """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty.
+
+    macOS says it only for all of them. None where the system does not say.
+    """
     try:
         lines = stat_path.read_text().splitlines()
     except OSError:
-        return None
+        busy = _macos_ticks() if sys.platform == "darwin" and not cpus else None
+        return sum(busy) / os.sysconf("SC_CLK_TCK") if busy else None
     wanted = {f"cpu{c}" for c in cpus}
     ticks = 0
     for line in lines:

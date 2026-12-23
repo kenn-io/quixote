@@ -97,6 +97,7 @@ const std::vector<Form>& Forms() {
       {"derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT k FROM ", n) + "t" + Repeat(") q", n); }, 20},
       {"union all", [](size_t n) { return Join(n + 1, " UNION ALL ", [](size_t) { return "SELECT k FROM t"; }); }, 100, 450},
       {"left join", [](size_t n) { return "SELECT count(*) FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }); }, 40, 200},
+      {"joins of joins", [](size_t n) { return "SELECT count(*) FROM t a0" + Join(n, "", [](size_t i) { return " LEFT JOIN t a" + std::to_string(i + 1); }) + Join(n, "", [n](size_t i) { return " ON a" + std::to_string(n - i - 1) + ".k = a" + std::to_string(n - i) + ".k"; }); }, 12, 200},
       {"concat arguments", [](size_t n) { return "SELECT concat(" + Join(n + 1, ", ", [](size_t) { return "'a'"; }) + ")"; }, 5000},
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
       {"cube", [](size_t n) { return "SELECT count(*) FROM t GROUP BY CUBE(" + Join(n, ", ", [](size_t i) { return "k + " + std::to_string(i); }) + ")"; }, 10, 10},
@@ -104,6 +105,19 @@ const std::vector<Form>& Forms() {
       {"recursions that read one another", [](size_t n) { return "WITH RECURSIVE c0(k) AS (SELECT 1 UNION SELECT k + 1 FROM c0 WHERE k < 3)" + Join(n, "", [](size_t i) { const auto x = "c" + std::to_string(i + 1); return ", " + x + "(k) AS (SELECT k FROM c" + std::to_string(i) + " UNION SELECT k + 1 FROM " + x + " WHERE k < 3)"; }) + " SELECT k FROM c" + std::to_string(n); }, 15, 100},
       {"recursions in each other's last part", [](size_t n) { return "SELECT k FROM (" + Join(n, "", [](size_t i) { const auto x = "r" + std::to_string(i); return "WITH RECURSIVE " + x + "(k) AS (SELECT 1 UNION SELECT k + 1 FROM " + x + " WHERE k < 3 AND k < ("; }) + "SELECT 4" + Join(n, "", [&](size_t i) { return ")) SELECT max(k) + 1 AS k FROM r" + std::to_string(n - 1 - i); }) + ") q"; }, 5, 30},
       {"limits that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT k FROM c" + std::to_string(i) + " LIMIT 9)"; }) + " SELECT k FROM c" + std::to_string(n); }, 300, 300},
+  };
+  return forms;
+}
+
+// The same with calls of the host function same(), each of which becomes a step of the plan.
+const std::vector<Form>& HostForms() {
+  static const std::vector<Form> forms = {
+      {"host calls", [](size_t n) { return "SELECT " + Repeat("same(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
+      {"add in a host call", [](size_t n) { return "SELECT same(k" + Repeat(" + 1", n) + ") FROM t"; }, 150},
+      {"host call in add", [](size_t n) { return "SELECT same(k)" + Repeat(" + 1", n) + " FROM t"; }, 150},
+      {"host calls side by side", [](size_t n) { return "SELECT " + Join(n, ", ", [](size_t i) { return "same(k + " + std::to_string(i) + ")"; }) + " FROM t"; }, 40, 300},
+      {"host calls in derived tables", [](size_t n) { return "SELECT k FROM " + Repeat("(SELECT same(k) AS k FROM ", n) + "t" + Repeat(") q", n); }, 20},
+      {"groups of a host call", [](size_t n) { const auto call = "same(k" + Repeat(" + 1", n) + ")"; return "SELECT " + call + ", count(*) FROM t GROUP BY " + call; }, 100},
   };
   return forms;
 }
@@ -213,8 +227,8 @@ bool IsDepthError(std::string_view text) {
 }
 
 // Runs every form at every size through `run`, which returns the error or an empty string.
-void RunForms(const char* api, const std::function<std::string(const std::string&)>& run) {
-  for (const auto& form : Forms()) {
+void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run) {
+  for (const auto& form : forms) {
     for (size_t size : kSizes) {
       if (size > form.most || (kSanitized && size > 150)) break;
       const auto error = run(form.sql(size));
@@ -229,6 +243,9 @@ void RunForms(const char* api, const std::function<std::string(const std::string
       CHECK(false);
     }
   }
+}
+
+void RunMixed(const char* api, const std::function<std::string(const std::string&)>& run) {
   constexpr uint32_t kStatements = kSanitized ? 30 : 500;
   size_t ran = 0;
   for (uint32_t seed = 0; seed < kStatements; ++seed) {
@@ -247,7 +264,13 @@ void SessionTest() {
   const auto runtime = Runtime::Make({.cpu_threads = 2});
   Session session(runtime);
   (void)session.Execute("CREATE TABLE t (k BIGINT); INSERT INTO t VALUES (1), (2), (3)");
-  RunForms("session", [&](const std::string& sql) -> std::string {
+  // With a host function in the session, the planner looks for calls in every statement.
+  struct Same final : FunctionEvaluator {
+    Batch Evaluate(const Batch& arguments) override { return arguments; }
+    void RequestCancel() noexcept override {}
+  };
+  session.RegisterFunction("same", {Type::Int64}, Type::Int64, [] { return std::make_shared<Same>(); });
+  const auto run = [&](const std::string& sql) -> std::string {
     try {
       const Query query = session.Sql(sql);
       (void)query.Explain();
@@ -257,7 +280,10 @@ void SessionTest() {
       CHECK(e.code() == ErrorCode::Invalid);
       return e.what();
     }
-  });
+  };
+  RunForms("session", Forms(), run);
+  RunForms("session", HostForms(), run);
+  RunMixed("session", run);
 }
 
 void AdbcTest() {
@@ -300,7 +326,8 @@ void AdbcTest() {
     return message;
   };
   CHECK(run("CREATE TABLE t (k BIGINT)", false).empty() && run("INSERT INTO t VALUES (1), (2), (3)", false).empty());
-  RunForms("adbc", [&](const std::string& sql) { return run(sql, true); });
+  RunForms("adbc", Forms(), [&](const std::string& sql) { return run(sql, true); });
+  RunMixed("adbc", [&](const std::string& sql) { return run(sql, true); });
   CHECK(driver.ConnectionRelease(&connection, &error) == ADBC_STATUS_OK);
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);
   if (driver.release) CHECK(driver.release(&driver, &error) == ADBC_STATUS_OK);

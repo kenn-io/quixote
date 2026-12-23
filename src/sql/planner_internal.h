@@ -262,6 +262,7 @@ struct PlannerState {
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
   std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
   std::set<std::string> active_views;
+  bool unknown_function = false;  // set before an error says so
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
@@ -308,6 +309,44 @@ struct PlannerState {
     return std::string(prefix) + std::to_string(next_col_id++);
   }
 };
+
+// The calls of host functions in one SELECT list (implemented in host_calls.cc).
+class HostCalls {
+ public:
+  HostCalls(PlannerState& st, Relation& rel) : st_(st), rel_(rel) {}
+  bool In(const std::vector<SelectItemAst>& items) const;
+  // Adds each call to the rows of the relation as a column, which then stands in its place.
+  void Take(std::vector<SelectItemAst>& items);
+  // What GROUP BY or ORDER BY `expr` means: the item as it is now if `expr` repeats one as it
+  // was written. Any other call in `expr` fails. ORDER BY can use aliases inside `expr`.
+  ExprAst GroupKey(const ExprAst& expr, const std::vector<SelectItemAst>& items) const;
+  ExprAst OrderKey(ExprAst expr, const std::vector<SelectItemAst>& items) const;
+  // Grouping treats a constant in its own way, and a column with the result is none.
+  void RefuseConstant() const;
+
+ private:
+  struct Call {
+    ExprAst written, column;
+    bool needed;  // Whether the query needs the call for every row.
+    bool constant;
+  };
+  bool In(const ExprAst& ast) const;
+  void Replace(ExprAst& ast, bool needed);
+  const ExprAst* Repeated(const ExprAst& expr, const std::vector<SelectItemAst>& items) const;
+  ExprAst AddColumn(const std::shared_ptr<const detail::HostFunction>& function, const ExprAst& call, bool needed);
+
+  PlannerState& st_;
+  Relation& rel_;
+  std::vector<Call> calls_;
+  std::vector<SelectItemAst> written_;  // The items before Take.
+};
+// The host function that `call` names, or null. Fails in a persistent view, which would
+// outlive the function.
+std::shared_ptr<const detail::HostFunction> FindHostFunction(const PlannerState& st, const ExprAst& call);
+// Fails when `expr` calls a host function. `place` says where, as in "WHERE".
+void RefuseHostCalls(const PlannerState& st, const ExprAst& expr, std::string_view place);
+// The same for the clauses in which no alias can stand for a call, or which look aliases up later.
+void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel);
 
 // A SELECT while it is planned, for the subqueries in it.
 struct PlannedSelect {
@@ -636,6 +675,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
+// Whether a quoted string takes this type without a CAST.
+bool QuotedStringCoercesTo(const Type& t);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);

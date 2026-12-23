@@ -6,11 +6,14 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "runtime_factory.h"
+#include "parquet/compact_reader.h"
 #include "parquet/file.h"
 #include "parquet/file_metadata.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +21,7 @@
 #include <iostream>
 #include <optional>
 #include <random>
+#include <thread>
 #include "test_platform.h"
 
 namespace {
@@ -93,9 +97,9 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
     const auto& group = got.groups[g];
     const auto& wire = ref.row_groups[g];
     CHECK(group.rows == wire.num_rows && group.ordinal == static_cast<uint64_t>(rows));
-    CHECK(group.columns.size() == leaves.size());
+    CHECK(got.schema.fields.size() == leaves.size());
     for (size_t c = 0; c < leaves.size(); ++c) {
-      const auto& range = group.columns[c];
+      const auto& range = group.Column(c);
       const auto& chunk = wire.columns[leaves[c]];
       const auto& column = chunk.meta_data;
       auto offset = column.data_page_offset;
@@ -106,10 +110,10 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
       CHECK(range.external == !chunk.file_path.empty());
       const bool indexed = chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length;
       if (indexed) {
-        CHECK(group.indexes.size() == leaves.size());
-        CHECK(group.indexes[c].offsets.offset == chunk.offset_index_offset &&
-              group.indexes[c].offsets.length == chunk.offset_index_length);
-        CHECK(group.indexes[c].data_offset == column.data_page_offset);
+        CHECK(group.indexed);
+        CHECK(group.Indexes(c).offsets.offset == chunk.offset_index_offset &&
+              group.Indexes(c).offsets.length == chunk.offset_index_length);
+        CHECK(group.Indexes(c).data_offset == column.data_page_offset);
       }
       const bool usable = column.__isset.statistics && column.num_values == wire.num_rows;
       const auto& stats = column.statistics;
@@ -142,7 +146,10 @@ void MatchesGeneratedReader(const std::vector<std::byte>& bytes) {
   const auto ref = Reference(bytes);
   CHECK(ref && Flat(*ref));
   const MemoryFile file(bytes);
-  Compare(ReadMetadata(file, {}), *ref, AllLeaves(*ref));
+  const auto all = ReadMetadata(file, {});
+  Compare(all, *ref, AllLeaves(*ref));
+  for (size_t c = 0; c < all.schema.fields.size(); ++c) all.columns->Keep(c);
+  Compare(all, *ref, AllLeaves(*ref));
   const auto fields = ref->schema.size() - 1;
   if (fields < 2) return;
   std::vector<std::string> names{ref->schema[fields].name, ref->schema[1].name};
@@ -192,6 +199,9 @@ void SurvivesDamage(const std::vector<std::byte>& original, std::mt19937& random
       continue;
     }
     ++accepted;
+    // The first pass has checked every chunk, so decoding the columns cannot fail.
+    for (const auto& group : got->groups)
+      for (size_t c = 0; c < got->schema.fields.size(); ++c) { group.Column(c); group.Indexes(c); group.Nested(c); }
     if (ref && Flat(*ref) && !Encrypted(*ref)) Compare(*got, *ref, AllLeaves(*ref));
   }
 }
@@ -297,6 +307,166 @@ void ColumnCountMustFitTheSchema(const std::vector<std::byte>& file) {
   CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})));
 }
 
+// Integers of one to ten bytes, read and passed over, against the generated writer. The
+// reader loads eight bytes at once, also when the integer is the last value.
+void IntegersOfEveryLength() {
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  std::mt19937_64 random(3);
+  std::vector<int64_t> values{0, -1, 1, INT64_MIN, INT64_MAX, INT32_MIN, INT32_MAX};
+  for (int bits = 1; bits < 63; ++bits)
+    for (const int64_t v : {int64_t{1} << bits, (int64_t{1} << bits) - 1, -(int64_t{1} << bits), int64_t(random() >> bits)})
+      values.push_back(v);
+  for (const auto value : values) {
+    auto encoded = std::make_shared<Transport>();
+    quixote_thrift::thrift::protocol::TCompactProtocolT<Transport> out(encoded);
+    out.writeI64(value);
+    uint8_t* data;
+    uint32_t length;
+    encoded->getBuffer(&data, &length);
+    std::vector<uint8_t> bytes(data, data + length);
+    // What follows must not matter, whether it looks like the end of an integer or not.
+    for (const uint8_t next : {0x00, 0xff}) {
+      bytes.resize(length);
+      bytes.resize(length + CompactReader::kPadding, next);
+      CompactReader read(bytes.data(), bytes.data() + length), skip = read;
+      CHECK(read.Int64() == value && !read.remaining());
+      skip.SkipInteger();
+      CHECK(!skip.remaining());
+      if (value == int32_t(value)) CHECK(CompactReader(bytes.data(), bytes.data() + length).Int32() == value);
+      CompactReader cut(bytes.data(), bytes.data() + length - 1);
+      for (const bool skipped : {false, true}) {
+        bool failed = false;
+        try { skipped ? cut.SkipInteger() : void(cut.Int64()); }
+        catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
+        CHECK(failed);
+      }
+    }
+  }
+  // Eleven bytes are too many for any integer.
+  std::vector<uint8_t> endless(24, 0x80);
+  endless.back() = 0;
+  for (const bool skipped : {false, true}) {
+    CompactReader in(endless.data(), endless.data() + 16);
+    bool failed = false;
+    try { skipped ? in.SkipInteger() : void(in.Int64()); } catch (const EngineError&) { failed = true; }
+    CHECK(failed);
+  }
+}
+
+// A footer that ends early at any byte is rejected, whatever the last value was.
+void EndsAtEveryByte(const std::vector<std::byte>& file) {
+  const auto length = FooterLength(file);
+  for (uint32_t keep = 1; keep < length; ++keep) {
+    std::vector<std::byte> cut(file.begin(), file.end() - 8 - (length - keep));
+    cut.insert(cut.end(), file.end() - 8, file.end());
+    std::memcpy(cut.data() + cut.size() - 8, &keep, 4);
+    CHECK(Rejected(cut));
+  }
+}
+
+// Threads may ask for entries of a column while another one keeps it. The memory of what is
+// kept is counted once and given back.
+void ColumnsOnDemand(const std::vector<std::byte>& file) {
+  for (int round = 0; round < 50; ++round) {
+    const auto ledger = std::make_shared<quixote::detail::MemoryLedger>();
+    {
+      const auto metadata = ReadMetadata(MemoryFile(file), {}, false, ledger);
+      const auto before = ledger->stats().metadata_logical_bytes;
+      CHECK(before >= metadata.footer_bytes);
+      const auto width = metadata.schema.fields.size();
+      std::vector<std::vector<int64_t>> seen(4);
+      std::vector<std::thread> threads;
+      for (auto& mine : seen)
+        threads.emplace_back([&] {
+          for (size_t c = 0; c < width; ++c) {
+            if (&mine != &seen.front()) metadata.columns->Keep(c);
+            for (const auto& group : metadata.groups) mine.push_back(group.Column(c).offset);
+          }
+        });
+      for (auto& thread : threads) thread.join();
+      for (const auto& mine : seen) CHECK(mine == seen.front());
+      const auto kept = ledger->stats().metadata_logical_bytes;
+      const auto ranges = width * metadata.groups.size() * sizeof(ColumnRange);
+      CHECK(kept >= before + ranges && kept < before + 2 * ranges);
+      for (size_t c = 0; c < width; ++c) metadata.columns->Keep(c);
+      CHECK(ledger->stats().metadata_logical_bytes == kept);
+    }
+    CHECK(ledger->stats().metadata_logical_bytes == 0);
+  }
+}
+
+// Bounds of the whole table and of the row groups that a predicate leaves. A row group
+// without statistics spoils only the bounds it belongs to, and one of nulls spoils none.
+void EstimatesPrunedGroups(const std::string& dir) {
+  const auto path = (std::filesystem::path(dir) / "estimate.parquet").string();
+  const Schema schema{{{"gap", Type::Int64, false, {}}, {"down", Type::Int64, false, {}},
+                       {"sparse", Type::Int64, true, {}}, {"date", Type::Date32, false, {}}}, {}};
+  std::vector<Cell> gap, down, sparse, date;
+  for (int i = 0; i < 1000; ++i) {
+    gap.emplace_back(i);
+    down.emplace_back(500 - i);
+    sparse.emplace_back(i >= 700 && i < 800 ? Cell{} : Cell{i * 3});
+    date.emplace_back(i - 900);
+  }
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {gap, down, sparse, date})})),
+               path, {.row_group_rows = 100, .page_rows = 50});
+  auto file = ReadAll(path);
+  auto footer = Reference(file);
+  CHECK(footer && footer->row_groups.size() == 10);
+  const std::array<const std::vector<Cell>*, 4> values{&gap, &down, &sparse, &date};
+  for (size_t g = 0; g < 10; ++g)
+    for (size_t c = 0; c < 4; ++c) {
+      format::Statistics stats;
+      const auto first = (*values[c])[g * 100], last = (*values[c])[g * 100 + 99];
+      stats.__set_null_count(first ? 0 : 100);
+      if (first) {
+        const auto [low, high] = std::minmax(*first, *last);
+        const size_t width = c == 3 ? 4 : 8;
+        stats.__set_min_value(std::string(reinterpret_cast<const char*>(&low), width));
+        stats.__set_max_value(std::string(reinterpret_cast<const char*>(&high), width));
+      }
+      footer->row_groups[g].columns[c].meta_data.__set_statistics(stats);
+    }
+  footer->row_groups[2].columns[0].meta_data.__isset.statistics = false;
+  file = WithFooter(file, *footer, {1, 2, 3, 4, 5, 7});
+  const auto scan = MakeScan(std::make_shared<MemoryFile>(file), std::make_shared<quixote::detail::MemoryLedger>());
+
+  using Bounds = std::optional<std::pair<int64_t, int64_t>>;
+  // The rows with down <= literal are those from row 500 - literal on.
+  const auto check = [&](std::optional<int64_t> literal, size_t groups, const std::vector<Bounds>& surviving) {
+    std::vector<std::shared_ptr<const quixote::detail::BoundExpr>> predicates;
+    if (literal) {
+      using quixote::detail::BoundExpr;
+      using quixote::detail::Op;
+      auto column = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false});
+      column->column = 1;
+      auto value = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Int64, false});
+      value->value = *literal;
+      auto compare = std::make_shared<BoundExpr>(BoundExpr{Op::LessEqual, Type::Boolean, false});
+      compare->left = column;
+      compare->right = value;
+      predicates.push_back(compare);
+    }
+    const auto got = scan->EstimateScan(predicates);
+    CHECK(got && got->total_rows == 1000 && got->total_groups == 10);
+    CHECK(got->surviving_groups == groups && got->surviving_rows == groups * 100);
+    const std::vector<Bounds> total{{}, {{-499, 500}}, {{0, 2997}}, {{-900, 99}}};
+    for (size_t c = 0; c < total.size(); ++c) {
+      const auto& column = got->columns[c];
+      CHECK((column.has_total_bounds ? Bounds({column.total_min_int, column.total_max_int}) : Bounds()) == total[c]);
+      CHECK((column.has_int_bounds ? Bounds({column.min_int, column.max_int}) : Bounds()) == surviving[c]);
+      CHECK(column.null_count == (literal && groups && c == 1 ? 0 : -1));
+    }
+  };
+  check({}, 10, {{}, {{-499, 500}}, {{0, 2997}}, {{-900, 99}}});
+  check(300, 8, {{}, {{-499, 300}}, {{600, 2997}}, {{-700, 99}}});
+  check(200, 7, {{{300, 999}}, {{-499, 200}}, {{900, 2997}}, {{-600, 99}}});
+  check(-200, 3, {{{700, 999}}, {{-499, -200}}, {{2400, 2997}}, {{-200, 99}}});
+  check(-500, 0, {{}, {}, {}, {}});
+}
+
 std::vector<std::byte> ManyGroups(const std::string& dir) {
   const auto path = (std::filesystem::path(dir) / "groups.parquet").string();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"w", Type::Int64, true, {}}}, {}};
@@ -318,13 +488,17 @@ int main(int argc, char** argv) {
   CHECK(argc == 2);
   const auto scratch = MakeTestDirectory("quixote-footer");
   const auto groups = ManyGroups(scratch.string());
+  EstimatesPrunedGroups(scratch.string());
   std::filesystem::remove_all(scratch);
   const auto reference = Reference(groups);
   CHECK(reference && reference->row_groups.size() == 16);
   // The generated file and the fixtures listed as readable must decode and
   // agree with the generated reader. Which files those are comes from
   // cases.txt, not from whether the reader under test accepts them.
+  IntegersOfEveryLength();
   MatchesGeneratedReader(groups);
+  EndsAtEveryByte(groups);
+  ColumnsOnDemand(groups);
   FieldOrderDoesNotChangeTheResult(groups);
   ColumnCountMustFitTheSchema(groups);
   std::vector<std::vector<std::byte>> files{groups};

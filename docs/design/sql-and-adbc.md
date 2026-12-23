@@ -142,6 +142,13 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
   Looking up a name that the thread is already looking up is an error, as a cyclic
   view is. `ListTables` plans views without host catalogs, so it never calls a function.
+- **Host functions** (`Session::RegisterFunction`): kept by case-folded name in the same
+  snapshot. `host_calls.cc` takes each call out of the SELECT list, after aliases in the
+  list are resolved and before GROUP BY and later clauses read it, and adds a plan step
+  (`BoundPlan::call`) on top of FROM and WHERE. The item then reads the step's column, so
+  the call is never folded, pushed down, copied or pruned as an expression. Every other
+  place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
+  can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -170,6 +177,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `bool Unregister(std::string_view name);`
   - `void RegisterCatalog(std::string name, <function (schema, table) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
+  - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
+  - `bool UnregisterFunction(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`
   - `Schema GetTableSchema(std::string_view name) const;`
   - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
