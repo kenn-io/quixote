@@ -1977,6 +1977,12 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     assert branch_sha_calls == ["main", "main"]
 
 
+@pytest.mark.parametrize("attempts, minutes", [(0, 30), (1, 30), (2, 60), (3, 120), (4, 120), (5000, 120)])
+def test_the_pause_after_noisy_runs_has_a_limit(attempts: int, minutes: float) -> None:
+    record = pr_smoke.PRRecord(last_seen_sha="sha", sha_first_seen_at=0.0, inconclusive_attempts=attempts)
+    assert pr_smoke._pause_seconds(record, 1800) == minutes * 60
+
+
 def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Path) -> None:
     clock, noisy, order = [1000.0], {"sha_1", "sha_2"}, []
     open_prs = [_make_pr(1, "sha_1"), _make_pr(2, "sha_2")]

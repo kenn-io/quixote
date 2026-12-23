@@ -650,7 +650,7 @@ def evaluate_pr_trust(
 
 def _pause_seconds(record: PRRecord, cooldown_seconds: float) -> float:
     """How long a head waits after a run: twice as long after each noisy one, up to a limit."""
-    doublings = max(0, record.inconclusive_attempts - 1)
+    doublings = min(max(0, record.inconclusive_attempts - 1), 16)  # Far past the limit, and still a number.
     return max(cooldown_seconds, min(cooldown_seconds * 2.0**doublings, MAX_COOLDOWN_SECONDS))
 
 

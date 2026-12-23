@@ -168,10 +168,12 @@ To find out:
    processor cycles if you can. How far the builds of one version lie apart tells you how far
    to trust the difference.
 
-Count instructions too, but do not stop there. More instructions are more work. Equal ones do
-not prove that nothing changed: lines that a query never runs can still make the compiler
-arrange a busy function worse. One change ran 0.3% more instructions and needed 1.6 to 4% more
-cycles, until its new lines moved into a function of their own.
+Count instructions too, with one thread. Then the count is exact, and more instructions are
+more work. With many threads it varies, because the order in which threads meet changes how much
+each of them groups. Equal instructions do not prove that nothing changed: lines that a query
+never runs can still make the compiler arrange a busy function worse. One change ran 0.3% more
+instructions and needed 1.6 to 4% more cycles, until its new lines moved into a function of
+their own.
 
 The bot that comments on pull requests (`benchmarks/tpch/pr_smoke.py`) starts with one build of
 each version. If a total or a query moves by more than its limit, it makes three more builds of
