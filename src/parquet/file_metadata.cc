@@ -870,7 +870,7 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
 // What a scan uses from one ColumnChunk and its ColumnMetaData.
 struct ChunkStatistics {
   std::optional<int64_t> null_count, nan_count;
-  // The footer outlives group conversion. Copy only the usable pair of bounds.
+  // Views into the footer. Only one pair of bounds is usable.
   std::optional<std::string_view> max, min, max_value, min_value;
   std::optional<bool> max_exact, min_exact;
 };
@@ -1404,7 +1404,8 @@ FileMetadata ReadFile(const File& file, const std::optional<std::vector<std::str
     Invalid("invalid Parquet magic");
   uint32_t length = 0;
   for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
-  if (!length || length > size - 12) Invalid("invalid Parquet footer length");
+  if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
+    Invalid("invalid Parquet footer length");
   const auto footer_start = size - 8 - length;
   auto bytes = std::make_unique_for_overwrite<uint8_t[]>(size_t{length} + CompactReader::kPadding);
   file.Read(footer_start, std::as_writable_bytes(std::span(bytes.get(), length)));
