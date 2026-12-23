@@ -144,7 +144,10 @@ void MatchesGeneratedReader(const std::vector<std::byte>& bytes) {
   const auto ref = Reference(bytes);
   CHECK(ref && Flat(*ref));
   const MemoryFile file(bytes);
-  Compare(ReadMetadata(file, {}), *ref, AllLeaves(*ref));
+  const auto all = ReadMetadata(file, {});
+  Compare(all, *ref, AllLeaves(*ref));
+  for (size_t c = 0; c < all.schema.fields.size(); ++c) all.columns->Keep(c);
+  Compare(all, *ref, AllLeaves(*ref));
   const auto fields = ref->schema.size() - 1;
   if (fields < 2) return;
   std::vector<std::string> names{ref->schema[fields].name, ref->schema[1].name};
@@ -354,8 +357,8 @@ void EndsAtEveryByte(const std::vector<std::byte>& file) {
   }
 }
 
-// Threads may ask for the same column at the same time. All get the same copy, and the
-// memory of what was decoded is counted once and given back.
+// Threads may ask for entries of a column while another one keeps it. The memory of what is
+// kept is counted once and given back.
 void ColumnsOnDemand(const std::vector<std::byte>& file) {
   for (int round = 0; round < 50; ++round) {
     const auto ledger = std::make_shared<quixote::detail::MemoryLedger>();
@@ -364,16 +367,22 @@ void ColumnsOnDemand(const std::vector<std::byte>& file) {
       const auto before = ledger->stats().metadata_logical_bytes;
       CHECK(before >= metadata.footer_bytes);
       const auto width = metadata.schema.fields.size();
-      std::vector<std::vector<const FooterColumns::Column*>> seen(4, std::vector<const FooterColumns::Column*>(width));
+      std::vector<std::vector<int64_t>> seen(4);
       std::vector<std::thread> threads;
       for (auto& mine : seen)
-        threads.emplace_back([&] { for (size_t c = 0; c < width; ++c) mine[c] = &(*metadata.columns)[c]; });
+        threads.emplace_back([&] {
+          for (size_t c = 0; c < width; ++c) {
+            if (&mine != &seen.front()) metadata.columns->Keep(c);
+            for (const auto& group : metadata.groups) mine.push_back(group.Column(c).offset);
+          }
+        });
       for (auto& thread : threads) thread.join();
       for (const auto& mine : seen) CHECK(mine == seen.front());
-      const auto decoded = ledger->stats().metadata_logical_bytes;
-      CHECK(decoded >= before + width * metadata.groups.size() * sizeof(ColumnRange));
-      CHECK(&metadata.groups.back().Column(0) == &seen.front()[0]->ranges.back());
-      CHECK(ledger->stats().metadata_logical_bytes == decoded);
+      const auto kept = ledger->stats().metadata_logical_bytes;
+      const auto ranges = width * metadata.groups.size() * sizeof(ColumnRange);
+      CHECK(kept >= before + ranges && kept < before + 2 * ranges);
+      for (size_t c = 0; c < width; ++c) metadata.columns->Keep(c);
+      CHECK(ledger->stats().metadata_logical_bytes == kept);
     }
     CHECK(ledger->stats().metadata_logical_bytes == 0);
   }

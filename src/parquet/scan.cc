@@ -238,7 +238,7 @@ struct ColumnCursor {
 };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
-      : decoder(budget), columns(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource) {}
+      : decoder(budget), columns(resource), chunks(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
   const File* file = nullptr;
@@ -254,6 +254,7 @@ struct Context {
 
   ZstdDecoder decoder;
   std::pmr::vector<ColumnCursor> columns;
+  std::pmr::vector<ColumnRange> chunks;  // Of the current row group, one for each of `columns`.
   std::pmr::vector<int16_t> levels;
   std::pmr::vector<uint32_t> indices, position_matches;
   std::pmr::vector<uint64_t> mask;
@@ -727,6 +728,12 @@ class Plan final : public ScanPlan {
       }
     };
 
+    // Several estimates go through the same columns.
+    const auto keep = [&](size_t c) {
+      if (file) metadata.columns->Keep(c);
+      else for (const auto& part : bound->parts) part->layout.columns->Keep(c);
+    };
+    for (const auto& predicate : predicates) VisitColumnRefs(*predicate, keep);
     // Widens the bounds of a column by those of one row group. False if they are not known.
     // Row groups of one column lie side by side, so the loops take one column after the other.
     const auto widen = [&](size_t c, const RowGroup& group, bool& known, int64_t& low, int64_t& high) {
@@ -743,9 +750,11 @@ class Plan final : public ScanPlan {
     };
 
     // Full-table row count and column bounds (used for full-domain NDV estimation).
+    const FileLayout& first = file ? static_cast<const FileLayout&>(metadata) : bound->parts.front()->layout;
     for (const auto& group : metadata.groups) out.total_rows += static_cast<uint64_t>(group.rows);
     for (size_t c = 0; c < ncols; ++c) {
       auto& dst = out.columns[c];
+      if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
       for (const auto& group : metadata.groups)
         if (group.rows > 0 && !widen(c, group, dst.has_total_bounds, dst.total_min_int, dst.total_max_int)) {
           dst.has_total_bounds = false;
@@ -1158,18 +1167,17 @@ void State::PlanReadGroup(Context& context) {
   context.group_bytes = 0;
   context.has_body = false;
   if (nested_selected_ || !adaptive_io_ || selected_.size() < 2 || selected_.size() > 32768) return;
-  const auto& group = plan_.metadata.groups[context.group];
   // Reuse bounded row scratch for physical order, independent of projection.
   auto& order = context.indices;
   order.resize(selected_.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](auto a, auto b) {
-    return group.Column(selected_[a]).offset < group.Column(selected_[b]).offset;
+    return context.chunks[a].offset < context.chunks[b].offset;
   });
-  const auto begin = group.Column(selected_[order.front()]).offset;
+  const auto begin = context.chunks[order.front()].offset;
   auto end = begin;
   for (auto c : order) {
-    const auto& column = group.Column(selected_[c]);
+    const auto& column = context.chunks[c];
     if (column.offset != end || column.length > (4U << 20) - (end - begin)) {
       order.clear();
       return;
@@ -1448,6 +1456,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
 #endif
     context.columns.clear();
     context.columns.reserve(selected_.size());
+    context.chunks.clear();
+    context.chunks.reserve(selected_.size());
     // Read small eager chunks in one pass when the grant has ample room.
     // Deferred payloads and indexed pages retain their exact skip boundaries.
     size_t chunk_limit = 0;
@@ -1459,7 +1469,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
     for (auto c : selected_) {
-      const auto& column = group.Column(c);
+      const auto& column = context.chunks.emplace_back(group.Column(c));
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
@@ -1529,7 +1539,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
             selection.locations.resize(selected_.size());
             for (size_t i = 0; i < selected_.size(); ++i) {
               const auto c = selected_[i];
-              ReadLocations(*context.file, group.Column(c), group.Indexes(c),
+              ReadLocations(*context.file, context.chunks[i], group.Indexes(c),
                             layout.footer_start, group.rows, selection.locations[i]);
             }
           }
@@ -1566,9 +1576,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
 #if defined(__APPLE__)
     if (context.range_read) {
       auto bytes = std::move(context.group_buffer).Freeze();
-      const auto& group = plan_.metadata.groups[context.group];
       for (std::size_t c = 0; c < selected_.size(); ++c) {
-        const auto& column = group.Column(selected_[c]);
+        const auto& column = context.chunks[c];
         context.columns[c].input = PageInput(budget_, column.offset,
             bytes.Slice(column.offset - context.group_begin, column.length));
       }
@@ -2238,10 +2247,9 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
 }
 
 bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
-  const auto& group = plan_.metadata.groups[context.group];
-  if (group.Column(selected_[b]).offset < group.Column(selected_[a]).offset) std::swap(a, b);
-  const auto& left = group.Column(selected_[a]);
-  const auto& right = group.Column(selected_[b]);
+  if (context.chunks[b].offset < context.chunks[a].offset) std::swap(a, b);
+  const auto& left = context.chunks[a];
+  const auto& right = context.chunks[b];
   const auto left_end = left.offset + left.length;
   if (left_end > right.offset || (left_end != right.offset && !allow_gap)) return false;
   auto& first = context.columns[a].input;
@@ -2260,8 +2268,7 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
         gap > (64U << 10) || gap > second.read_size() ||
         gap > (first.read_size() + second.read_size()) / 2) return false;
     // A deferred payload must stay unread even if it fits in the gap.
-    for (auto c : selected_) {
-      const auto& other = group.Column(c);
+    for (const auto& other : context.chunks) {
       if (other.offset < right.offset && other.offset + other.length > left_end) return false;
     }
   }

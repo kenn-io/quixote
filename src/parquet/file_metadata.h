@@ -41,16 +41,11 @@ struct ColumnIndexes {
 
 // The metadata of the selected columns of one file. A footer describes every
 // column of every row group, and a query reads few of them. This keeps the
-// footer's bytes and decodes a column for all row groups when it is first
-// asked for. Threads may ask at the same time.
+// footer's bytes and decodes an entry when it is asked for. Planning goes
+// through all row groups of a column, often several times. Keep decodes such
+// a column once. Threads may call every member at the same time.
 class FooterColumns {
  public:
-  struct Column {
-    std::vector<ColumnRange> ranges;               // One for each row group. Blank for a nested column.
-    std::vector<ColumnIndexes> indexes;            // The same, or empty if no row group has any.
-    std::vector<std::vector<ColumnRange>> nested;  // The leaves of a nested column, for each row group.
-    std::optional<MetadataCharge> charge;
-  };
   // Where a column's leaves are in `positions`, and what decides how to read their bounds.
   struct Source {
     struct Leaf { size_t slot; bool type_order; };
@@ -62,24 +57,36 @@ class FooterColumns {
   // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
   // Every chunk has been checked.
   FooterColumns(std::unique_ptr<uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
-                std::vector<int64_t> rows, std::vector<uint32_t> positions, bool indexed,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions,
                 std::shared_ptr<MemoryLedger>);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
-  const Column& operator[](size_t column) const {
-    const auto* decoded = columns_[column].load(std::memory_order_acquire);
-    return decoded ? *decoded : Decode(column);
+  void Keep(size_t column) const;
+  // Blank for a nested column, which has no chunk of its own.
+  ColumnRange Range(size_t column, size_t group) const {
+    const auto* kept = columns_[column].load(std::memory_order_acquire);
+    return kept ? kept->ranges[group] : ReadRange(column, group);
   }
+  ColumnIndexes Indexes(size_t column, size_t group) const;
+  // The leaves of a nested column.
+  std::vector<ColumnRange> Nested(size_t column, size_t group) const;
 
  private:
-  const Column& Decode(size_t column) const;
+  struct Column {
+    std::vector<ColumnRange> ranges;
+    std::optional<MetadataCharge> charge;
+  };
+  ColumnRange ReadRange(size_t column, size_t group) const;
+  const uint8_t* Position(size_t group, const Source::Leaf& leaf) const {
+    return footer_.get() + positions_[group * slots_ + leaf.slot];
+  }
   std::unique_ptr<uint8_t[]> footer_;
   size_t footer_bytes_;
   std::shared_ptr<const Sources> sources_;
   std::vector<int64_t> rows_;
   std::vector<uint32_t> positions_;
-  bool indexed_;
+  size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;
   std::unique_ptr<std::atomic<const Column*>[]> columns_;
@@ -92,9 +99,9 @@ struct RowGroup {
   size_t index;          // In its file.
   bool indexed;          // Whether a selected column has a page index.
   size_t file_index = 0;
-  const ColumnRange& Column(size_t c) const { return (*footer)[c].ranges[index]; }
-  const ColumnIndexes& Indexes(size_t c) const { return (*footer)[c].indexes[index]; }
-  const std::vector<ColumnRange>& Nested(size_t c) const { return (*footer)[c].nested[index]; }
+  ColumnRange Column(size_t c) const { return footer->Range(c, index); }
+  ColumnIndexes Indexes(size_t c) const { return footer->Indexes(c, index); }
+  std::vector<ColumnRange> Nested(size_t c) const { return footer->Nested(c, index); }
 };
 struct NestedLeaf { ParquetLeaf path; ValueEncoding encoding; };
 struct FileLayout {

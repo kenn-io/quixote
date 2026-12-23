@@ -703,7 +703,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  const auto stats_at = [&](size_t slot) -> const ColumnRange& { return group.Column(filters[slot]); };
+  const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
@@ -1336,7 +1336,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   return std::move(*groups);
 }
 
-ColumnRange ReadRange(const Chunk& chunk) {
+ColumnRange MakeRange(const Chunk& chunk) {
   auto offset = chunk.data_page_offset;
   if (chunk.dictionary_page_offset) offset = std::min(offset, *chunk.dictionary_page_offset);
   if (chunk.index_page_offset) offset = std::min(offset, *chunk.index_page_offset);
@@ -1347,7 +1347,7 @@ ColumnRange ReadRange(const Chunk& chunk) {
   return range;
 }
 
-ColumnIndexes ReadIndexes(const Chunk& chunk, bool type_order) {
+ColumnIndexes MakeIndexes(const Chunk& chunk, bool type_order) {
   ColumnIndexes indexes;
   if (!chunk.offset_index_offset || !chunk.offset_index_length) return indexes;
   indexes.data_offset = chunk.data_page_offset;
@@ -1425,9 +1425,8 @@ FileMetadata ReadFile(const File& file, const std::optional<std::vector<std::str
     rows += group_rows;
   }
   if (rows != schema.rows) Invalid("Parquet row counts disagree");
-  const bool indexed = std::ranges::find(decoded.indexed, true) != decoded.indexed.end();
   result.columns = std::make_shared<const FooterColumns>(std::move(bytes), length, schema.sources,
-      std::move(decoded.rows), std::move(decoded.positions), indexed, std::move(ledger));
+      std::move(decoded.rows), std::move(decoded.positions), std::move(ledger));
   for (auto& group : result.groups) group.footer = result.columns.get();
   return result;
 }
@@ -1435,10 +1434,10 @@ FileMetadata ReadFile(const File& file, const std::optional<std::vector<std::str
 
 FooterColumns::FooterColumns(std::unique_ptr<uint8_t[]> footer, size_t footer_bytes,
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
-                             std::vector<uint32_t> positions, bool indexed, std::shared_ptr<MemoryLedger> ledger)
+                             std::vector<uint32_t> positions, std::shared_ptr<MemoryLedger> ledger)
     : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
-      rows_(std::move(rows)), positions_(std::move(positions)), indexed_(indexed), ledger_(std::move(ledger)),
-      columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
+      rows_(std::move(rows)), positions_(std::move(positions)), slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
+      ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t));
 }
@@ -1447,43 +1446,40 @@ FooterColumns::~FooterColumns() {
   for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
 }
 
-const FooterColumns::Column& FooterColumns::Decode(size_t c) const {
+ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
   const auto& source = (*sources_)[c];
-  const auto groups = rows_.size();
-  const auto slots = groups ? positions_.size() / groups : 0;
-  const auto read = [&](size_t group, const Source::Leaf& leaf) {
-    return GroupDecoder::ReadChunk({footer_.get() + positions_[group * slots + leaf.slot], footer_.get() + footer_bytes_});
-  };
+  if (source.type.is_nested()) return {};
+  const auto& leaf = source.leaves.front();
+  const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
+  auto range = MakeRange(chunk);
+  ReadStatistics(chunk, rows_[group], source.type, leaf.type_order, range);
+  return range;
+}
+
+ColumnIndexes FooterColumns::Indexes(size_t c, size_t group) const {
+  const auto& source = (*sources_)[c];
+  if (source.type.is_nested()) return {};
+  const auto& leaf = source.leaves.front();
+  return MakeIndexes(GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_}), leaf.type_order);
+}
+
+std::vector<ColumnRange> FooterColumns::Nested(size_t c, size_t group) const {
+  std::vector<ColumnRange> leaves;
+  for (const auto& leaf : (*sources_)[c].leaves)
+    leaves.push_back(MakeRange(GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_})));
+  return leaves;
+}
+
+void FooterColumns::Keep(size_t c) const {
+  if (columns_[c].load(std::memory_order_acquire)) return;
   auto column = std::make_unique<Column>();
-  uint64_t bytes = sizeof(Column);
-  if (source.type.is_nested()) {
-    // The field itself has no chunk, so nothing is known of it.
-    column->ranges.resize(groups);
-    if (indexed_) column->indexes.resize(groups);
-    column->nested.resize(groups);
-    for (size_t g = 0; g < groups; ++g) {
-      column->nested[g].reserve(source.leaves.size());
-      for (const auto& leaf : source.leaves) column->nested[g].push_back(ReadRange(read(g, leaf)));
-    }
-    bytes += groups * (sizeof(column->nested.front()) + source.leaves.size() * sizeof(ColumnRange));
-  } else {
-    const auto& leaf = source.leaves.front();
-    column->ranges.reserve(groups);
-    if (indexed_) column->indexes.reserve(groups);
-    for (size_t g = 0; g < groups; ++g) {
-      const auto chunk = read(g, leaf);
-      auto& range = column->ranges.emplace_back(ReadRange(chunk));
-      ReadStatistics(chunk, rows_[g], source.type, leaf.type_order, range);
-      if (indexed_) column->indexes.push_back(ReadIndexes(chunk, leaf.type_order));
-    }
-  }
-  bytes += groups * (sizeof(ColumnRange) + (indexed_ ? sizeof(ColumnIndexes) : 0));
-  if (ledger_) column->charge.emplace(ledger_, bytes);
-  // Another thread may have decoded the column in the meantime. Then use its copy.
-  const Column* first = nullptr;
-  if (columns_[c].compare_exchange_strong(first, column.get(), std::memory_order_acq_rel, std::memory_order_acquire))
-    return *column.release();
-  return *first;
+  column->ranges.reserve(rows_.size());
+  for (size_t g = 0; g < rows_.size(); ++g) column->ranges.push_back(ReadRange(c, g));
+  if (ledger_) column->charge.emplace(ledger_, sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange));
+  // Another thread may have kept the column in the meantime. Then drop this copy.
+  const Column* none = nullptr;
+  if (columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed))
+    column.release();
 }
 
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
