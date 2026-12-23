@@ -1456,7 +1456,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q);
             // A spill would write the queued rows too, and with them the groups that the limit drops.
-            if (!spillable && GroupLimit() && g.size() >= seen - seen / 16) radix_->Defer(GroupRowBytes());
+            if (!spillable && GroupLimit() && g.size() >= seen - seen / 16) radix_->Defer();
             radix_active_.store(true, std::memory_order_release);
           }
         }

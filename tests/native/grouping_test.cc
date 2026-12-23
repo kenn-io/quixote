@@ -3497,37 +3497,62 @@ void PartitionedFilteredAndComputedInputs() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// A query that keeps ten groups of an input in which almost every row starts one
-// fits into memory that does not hold all groups, with no directory to spill to.
-// The rows of the second input repeat groups after a while. There the groups fit
-// into the limit, and the rows do not.
+// A query that keeps few groups of an input in which almost every row starts one
+// leaves its rows in the queues, and so fits into memory that does not hold all
+// groups. No directory to spill to is set. The other inputs begin in the same way,
+// but then their rows repeat groups, and would not fit if they stayed queued.
 void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
-  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"one", Type::Int64, false, {}},
+                       {"v", Type::Int64, true, {}}}, {}};
   constexpr int64_t kPerBatch = 4096;
   auto runtime = MakeTestRuntime({4, 1, 256 << 20});
   Session session(runtime, 192 << 20);
-  struct Case { int64_t batches, distinct; uint64_t limit; };
-  for (const auto& [batches, distinct, limit] :
-       {Case{40, 40 * kPerBatch, 18 << 20}, Case{120, 5 * kPerBatch, 9 << 20}}) {
+  struct Case {
+    int64_t batches;
+    int64_t (*group)(int64_t row);
+    uint64_t limit;
+  };
+  const Case cases[] = {
+      {40, [](int64_t row) { return row; }, 14 << 20},
+      // Every context sees only new groups at first, and all contexts see the same ones.
+      {120, [](int64_t row) { return row % (5 * kPerBatch); }, 12 << 20},
+      // The rows begin to repeat groups after the first samples.
+      {120, [](int64_t row) { return row < 15 * kPerBatch ? row : row % kPerBatch; }, 16 << 20},
+      // One group, or three, take all or most of the later rows. The partition that is the sample has none of them.
+      {120, [](int64_t row) { return row < 5 * kPerBatch ? row : 7; }, 12 << 20},
+      {80, [](int64_t row) { return row < 5 * kPerBatch || row % 8 == 0 ? row : row % 3; }, 14 << 20},
+  };
+  for (const auto& [batches, group_of, limit] : cases) {
     std::vector<Batch> input;
     for (int64_t batch = 0; batch < batches; ++batch) {
-      std::vector<std::vector<Cell>> columns(3);
+      std::vector<std::vector<Cell>> columns(4);
       for (int64_t row = batch * kPerBatch; row < (batch + 1) * kPerBatch; ++row) {
-        const int64_t group = row % distinct * 7919;
-        columns[0].push_back(group % 5 ? Cell{group << 20} : Cell{});
+        const int64_t group = group_of(row) * 7919;
+        columns[0].push_back(group % 50 ? Cell{group << 20} : Cell{});
         columns[1].push_back(group);
-        columns[2].push_back(row % 11 ? Cell{row} : Cell{});
+        columns[2].push_back(1);
+        columns[3].push_back(row % 11 ? Cell{row * 31 % 1000003} : Cell{});
       }
       input.push_back(FixtureBatch(schema, columns));
     }
-    // No two of the largest sums are equal, so there is one right answer.
-    const auto top = session.FromTable(Table::FromBatches(schema, input))
-        .GroupBy({Col("a"), Col("b")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
-        .Sort({{"s", true}}).Limit(10);
-    const auto expected = SortedRows(top.Collect({.max_contexts = 1}));
-    CHECK(expected.size() == 10);
-    CHECK(SortedRows(top.Collect({.memory_limit = limit, .max_contexts = 4})) == expected);
-    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    const auto table = session.FromTable(Table::FromBatches(schema, input));
+    const auto v = Col("v");
+    // Staged rows with one key become one row if the query only counts and adds. Extremes keep them apart.
+    const std::vector<Expr> sums{CountRows().Alias("n"), v.Sum().Alias("s"), v.Avg().Alias("m")};
+    const std::vector<Expr> extremes{CountRows().Alias("n"), v.Max().Alias("hi"), v.Min().Alias("lo")};
+    const std::pair<Query, uint64_t> queries[] = {
+        {table.GroupBy({Col("a"), Col("b")}, sums).Sort({{"s", true}, {"b"}}).Limit(10), limit},
+        {table.GroupBy({Col("b"), Col("one")}, extremes).Sort({{"hi", true}, {"b"}}).Limit(7, 3), limit},
+        // Many groups have the count of the last one that is kept, and all of them stay until the end.
+        {table.GroupBy({Col("b")}, sums).Sort({{"n"}, {"b", true}}).Limit(5), 64 << 20},
+        {table.GroupBy({Col("a"), Col("b")}, extremes).Filter(Col("n").Greater(Lit(int64_t{1})))
+             .Sort({{"lo"}, {"b"}}).Limit(10), 64 << 20},
+    };
+    for (const auto& [query, memory] : queries) {
+      const auto expected = SortedRows(query.Collect({.max_contexts = 1}));
+      CHECK(SortedRows(query.Collect({.memory_limit = memory, .max_contexts = 4})) == expected);
+      CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    }
   }
 }
 

@@ -97,9 +97,9 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // starts a group and the pipeline keeps few groups of each partition, Defer
 // leaves the rows in their queues until the input ends. Then each context
 // groups one partition at a time, and only those tables take memory. One
-// partition drains all the same, as a sample. If its latest rows mostly
-// repeat groups, or if the queues leave too little room for the tables at
-// the end, the other partitions drain from then on too.
+// partition drains all the same, as a sample. If many of its latest rows
+// repeat groups, the others drain from then on too. A partition that gets far
+// more rows than the sampled one has groups with many rows, and drains alone.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
@@ -113,12 +113,14 @@ class RadixGroupState {
   // Each worker keeps a chunk per partition. Oversized rows travel alone.
   static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
-  // The partition that drains while rows are deferred, and how many of its
-  // rows make a sample. Any partition will do: the hash of a key chooses it.
+  // The partition that Defer leaves draining, and how many of its rows make
+  // a sample. Any partition will do: the hash of a key chooses it.
   static constexpr size_t kSampledPartition = 0;
-  static constexpr size_t kSampleRows = 8192;
-  // Deferred rows move from the staging chunks to blocks of at most this size.
-  // So the chunks stay in the cache, and the queues take few allocations.
+  static constexpr size_t kSampleRows = 1024;
+  // Deferred rows move from the staging chunks to blocks of at least this size,
+  // if the memory allows it. So the chunks stay in the cache, and the queues take
+  // few allocations. glibc gives freed memory back to the system from 64 KiB. With
+  // smaller blocks it piled up, and one context gave back all of it at the end.
   static constexpr size_t kBlockBytes = 64 << 10;
 
   struct StagedChunk {
@@ -151,11 +153,11 @@ class RadixGroupState {
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
 
-  // Leaves rows in the queues; see above. `group_bytes` is what a group takes
-  // in its table. Call it before any worker scatters rows. Rows with text
-  // drain as usual: their text is in memory twice while a partition is
-  // grouped, and the limit does not free the text of the groups it drops.
-  void Defer(size_t group_bytes);
+  // Leaves rows in the queues; see above. Call it before any worker scatters
+  // rows. Rows with text drain as usual: their text is in memory twice while a
+  // partition is grouped, and the limit does not free the text of the groups
+  // it drops.
+  void Defer();
 
   // Whether the worker has handed over all the groups it held when the
   // partitions were made, and how many groups of its current state it has
@@ -318,8 +320,11 @@ class RadixGroupState {
     std::pmr::vector<Batch> partial_batches;
     std::pmr::vector<StagedChunk> free_chunks;
     std::atomic<size_t> queued_rows{0};
-    // More rows are queued than usual because they were deferred. Guarded by mu.
-    bool backlog = false;
+    // The rows queued since the last pass over this partition began, without
+    // those that were deferred. Guarded by mu.
+    size_t arrived_rows = 0;
+    // Drains also while the others defer their rows.
+    std::atomic<bool> drains{false};
     std::atomic<bool> draining{false};
     uint32_t null_group = UINT32_MAX;
     std::optional<SwissTable> swiss;
@@ -341,8 +346,6 @@ class RadixGroupState {
           drain_partials(r), drain_chunks(r) {}
   };
 
-  // Deferred, then Backlog until the queues are down to their usual limit.
-  enum class Draining : uint8_t { Usual, Deferred, Backlog };
   uint64_t FreeBytes() const;
   void FlushChunkToPartition(WorkerState& w, size_t p);
   // Adds the tile row `src` to row `place` of a chunk if that has the same key
@@ -360,7 +363,7 @@ class RadixGroupState {
   void SampleGroups(size_t rows);
   void DeferChunk(WorkerState& w, size_t p);
   size_t QueueBlock(StagedChunk& block, size_t p);
-  void DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q, bool backlog);
+  void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
   void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
@@ -380,8 +383,9 @@ class RadixGroupState {
   size_t max_queued_rows_;
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};
-  std::atomic<Draining> draining_{Draining::Usual};
-  size_t block_bytes_ = 0, group_bytes_ = 0;
+  std::atomic<bool> deferring_{false};
+  size_t block_bytes_ = 0;
+  std::atomic<size_t> sampled_input_rows_{0};
   // The rows of the current sample, and the groups before it. Only the context
   // that drains the sampled partition uses them.
   size_t sampled_rows_ = 0, sampled_groups_ = 0;
