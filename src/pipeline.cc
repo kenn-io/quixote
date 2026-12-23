@@ -1016,7 +1016,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        work = Acquire<spillable>(query, index, remaining, wake_after_lock);
+        work = Acquire<spillable>(query, remaining, wake_after_lock);
         if (!work) {
           if (eof_ && active_ == 0) {
             if (ordered_.empty()) return InvokeResult::Ready;
@@ -1995,7 +1995,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   template<bool spillable>
-  std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining, bool& wake_producer) {
+  std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
@@ -2008,7 +2008,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           eof_ = true;
         }
       } else if (input_->source_replay) {
-        if (!input_->source_replay->Pull(query, context, input_, current_)) return {};
+        if (!input_->source_replay->Pull(query, input_, current_)) return {};
         eof_ = !current_;
       } else if (input_->channel) {
         auto& channel = *input_->channel;
@@ -2029,7 +2029,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (reading_) return {};
         if (!received_ready_) {
           reading_ = true;
-          query.StartIO(context, [self = shared_from_this(), &query] {
+          query.StartStreamRead([self = shared_from_this(), &query] {
             std::optional<Batch> batch;
             try { batch = self->input_->source->Next(); }
             catch (const EngineError& error) {
@@ -5369,10 +5369,6 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
-        // Replay reads belong to all readers and own their state independently.
-        // The next branch can consume cached rows while that read is pending.
-        const auto replay = stage.source_input ? stage.source_input->source_replay : nullptr;
-        if (replay && replay->ReadingOn(index)) release();
         return InvokeResult::Waiting;
       }
       release();
