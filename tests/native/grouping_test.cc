@@ -3193,15 +3193,22 @@ void PartitionedStoredRows() {
 }
 
 // The same for numbers that come first in an order. They are kept beside the group and not as bytes.
+// Each batch has better rows than the ones before it. So the rows to keep arrive last, as single rows, and
+// their numbers occur nowhere else.
 void PartitionedKeptNumbers() {
   using namespace quixote::detail;
+  constexpr int64_t kLast = 11;
   const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, true, {}}, {"o", Type::Int64, true, {}}}, {}};
-  const std::array<StringValue, 8> keys{"a", "b", "a", {}, "b", "c", "a", {}};
+  const std::array<StringValue, 6> keys{"a", "a", "b", "b", "c", {}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
   const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
-  const auto numbers = FixtureBatch({{schema.fields[1], schema.fields[2]}, {}},
-                                    {{12, {}, 10, -1, 6, {}, 9, 5}, {3, 1, -2, {}, 2, 4, 7, {}}});
-  const auto batch = MakeBatch(budget, schema, keys.size(), std::array{key, Columns(numbers)[0], Columns(numbers)[1]});
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i <= kLast; ++i) {
+    // The first row of "b" loses its value in the end. Rows of "c" never have one, and the null group has no order.
+    const auto numbers = FixtureBatch({{schema.fields[1], schema.fields[2]}, {}},
+        {{i, 4 + i, i < kLast ? Cell{i} : Cell{}, 4 + i, {}, -1}, {-1 - i, 1 + i, -1 - i, 1 + i, i, {}}});
+    batches.push_back(MakeBatch(budget, schema, keys.size(), std::array{key, Columns(numbers)[0], Columns(numbers)[1]}));
+  }
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 48 << 20);
   const auto v = Col("v"), o = Col("o");
@@ -3210,7 +3217,7 @@ void PartitionedKeptNumbers() {
     return e.Cast(Type::Decimal128(18, 0)).Multiply(LitDecimal("36893488147419103232"));
   };
   const auto high = v.TryCast(Type::UInt64).Multiply(LitUInt64(uint64_t{1} << 60));
-  const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, {batch, batch, batch})))
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches)))
       .GroupBy({Col("k")}, {v.ArgMin(o).Alias("least"), v.First({{"o"}}).Alias("first"),
                             v.First({{"o", true, true}}).Alias("last"), high.ArgMax(o).Alias("high"),
                             wide(v).ArgMin(o.Cast(Type::Float64)).Alias("wide"), CountRows().Alias("n")})
@@ -3219,11 +3226,13 @@ void PartitionedKeptNumbers() {
       .Collect({.max_contexts = 2, .profile = true});
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
+  // 15 in the top four bits.
+  const std::string top = "I:-1152921504606846976";
   CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
-      {"<NULL>", "<NULL>", "I:-1", "I:-1", "<NULL>", "<NULL>", "I:6"},
-      {"S:a", "I:10", "I:10", "I:9", "I:-8070450532247928832", "I:1", "I:9"},
-      {"S:b", "I:6", "<NULL>", "I:6", "I:6917529027641081856", "I:1", "I:6"},
-      {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:3"}}));
+      {"<NULL>", "<NULL>", "I:-1", "I:-1", "<NULL>", "<NULL>", "I:12"},
+      {"S:a", "I:11", "I:11", "I:15", top, "I:1", "I:24"},
+      {"S:b", "I:10", "<NULL>", "I:15", top, "I:1", "I:24"},
+      {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:12"}}));
 }
 
 // The same text keys reach a partition first as groups and then as rows.
