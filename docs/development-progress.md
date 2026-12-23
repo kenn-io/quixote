@@ -2705,11 +2705,7 @@ measured on Apple Silicon.
   one row. With a million groups of 15 rows DuckDB needs a third of the time,
   and `row_number` in Quixote is slightly faster than `first`. Almost every
   thread meets almost every group there, so 32 partial states of a group are
-  merged at the end. Quixote has a grouping that avoids this by sending each key
-  to one partition. It refuses every aggregate whose operand is a struct, which
-  also covers `list` and `string_agg`. On another host `median` over a million
-  groups took it and needed 114 ms, `list` 304 ms and `arg_max` 356 ms. Carrying
-  the stored bytes of one row through the partitions is the next step.
+  merged at the end. The next note is about that.
 
   DuckDB turns `first(x ORDER BY y)` into a running comparison, but it keeps the
   general form of an ordered aggregate for `arg_max(x, y ORDER BY z)`, which
@@ -2731,6 +2727,55 @@ measured on Apple Silicon.
     - At one thread TPC-H at SF 1 took as many user instructions as `61a84211`,
       and ClickBench over three of its files 0.25% more.
     - `arg_max(x, y, n)` and these aggregates with `OVER` are not supported.
+
+- **`list`, `string_agg`, `arg_max`, `first`, `corr` and their relatives use the
+  [partitioned grouping](#hash-partitioned-grouping-for-many-groups):** it sends
+  each key to one partition once a context holds many groups, so that nothing is
+  left to merge at the end. It used to refuse these aggregates, because their
+  operand is a struct. A row now travels as the bytes that the aggregate would
+  store for that row alone, and the partition merges them as it merges the state
+  of a context.
+
+  Milliseconds and peak working memory at SF 10, against `01abc004`, `-O2`, best
+  run of two processes for each build in alternation. 16 threads ran on one
+  socket of a quiet dual 64-core EPYC 7763 host, 32 threads on a 128-CPU
+  Threadripper 5995WX host over ten copies of SF 1:
+
+  | 15M orders by a computed key | 16 threads, EPYC | Peak, MiB | 32 threads | Peak, MiB |
+  | --- | ---: | ---: | ---: | ---: |
+  | `arg_max`, 100,000 groups | 204 → 188 | 359 → 331 | 134 → 102 | 623 → 365 |
+  | `arg_max`, 300,000 groups | 355 → 206 | 1,066 → 310 | 211 → 110 | 1,099 → 386 |
+  | `arg_max`, 1 million groups | 565 → 240 | 1,960 → 322 | 346 → 120 | 1,920 → 382 |
+  | `first` by two keys, 1 million groups | 597 → 246 | 1,962 → 316 | 344 → 123 | 1,861 → 385 |
+  | `corr`, 100,000 groups | 165 → 190 | 308 → 353 | 112 → 104 | 613 → 406 |
+  | `corr`, 1 million groups | 566 → 243 | 2,020 → 396 | 301 → 127 | 2,116 → 497 |
+  | `list`, 1 million groups | 515 → 266 | 2,170 → 712 | 311 → 166 | 2,305 → 949 |
+  | `string_agg`, 1 million groups | 584 → 314 | 2,740 → 1,012 | 358 → 173 | 2,635 → 1,083 |
+
+    - **`corr` over 100,000 groups is 15% slower at 16 threads.** Its state has a
+      fixed size and adding a pair to it is cheap. With 150 rows for each group a
+      context absorbs about nine rows in its own table for each state that is
+      merged. Through the partitions every row travels. With fewer than about
+      65,000 groups at 16 threads nothing changes, and from 300,000 on the
+      partitions win.
+    - Leaving a grouping in its contexts when the last batch brought few new
+      groups was tried and dropped. It helped `corr`, `arg_max` and one integer
+      sum by one integer key. With two decimal sums the partitions were faster
+      from 70,000 groups on, whatever the keys, so it would have slowed down
+      common queries.
+    - At first, writing each row field by field took about half of the time of
+      `first` over 100,000 groups. A small buffer, a cheaper look at the type and
+      fetching the stored bytes ahead of time took `arg_max` over 60M rows in a
+      million groups from 1,274 to 694 ms.
+    - Sending only the two numbers of a pair in place of its 48 bytes of totals
+      took another 2 to 10% off `corr`. It was left out, because the stored state
+      would have had two forms.
+    - A long value is copied once more on its way. `arg_max` over strings of
+      about 2 KB in 200,000 groups went from 689 to about 1,100 ms. With 400 bytes
+      the partitions were still faster. `max` over such strings behaves the same.
+    - `covar_pop` by part and supplier at SF 1 now runs in 256 MiB, where 512 MiB
+      were too little. In four such queries every limit that was enough before
+      still is, with and without a spill directory.
 
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
