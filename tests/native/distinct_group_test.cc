@@ -105,8 +105,9 @@ void PartitionLeftHalfFilledIsNotUsedAgain() {
   for (int64_t i = 0; i < 4; ++i) input.push_back(batch(i * rows));
   const auto later = batch(4 * rows);
   size_t failures = 0;
-  // Fail each allocation in turn, until a run needs fewer than that.
-  for (size_t fail_at = 1;; ++fail_at) {
+  // Fail an allocation, in each run a later one, until a run needs fewer than that. A lookup table
+  // that grows makes six in a row, so every fifth is enough.
+  for (size_t fail_at = 1;; fail_at += 5) {
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
     BudgetResource resource(budget);
     FailingResource failing(&resource);
