@@ -178,6 +178,43 @@ void HandoverLeavesTheHookToOthers() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// A query is refused when another one hands out its memory, and the task that shall clean it up cannot start.
+// Then the call that found it does it.
+void CleanupThatCannotBeHandedOverIsNotLost(Mode mode) {
+  constexpr uint64_t kMiB = 1 << 20;
+  Control control;
+  current = &control;
+  control.mode = mode;
+  auto runtime = RuntimeAccess::Make({1, 1, 8 * kMiB}, MakeCpu);
+  Session session(runtime, 6 * kMiB);
+  Buffer held;
+  std::latch parked(1);
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (held.size()) return InvokeResult::Finished;
+    held = MutableBuffer::Allocate(state.budget(), 3 * kMiB).Freeze();
+    parked.count_down();
+    return InvokeResult::Waiting;
+  }, 4 * kMiB);
+  parked.wait();
+  control.delegate->Drain();
+  std::atomic<std::thread::id> cleaned{};
+  auto queued = RuntimeAccess::Start(session, [](QueryState&, std::size_t) { return InvokeResult::Finished; },
+                                     {}, [&] { cleaned = std::this_thread::get_id(); });
+  CHECK(!queued->WaitFor(0ms));
+  control.release.count_down();
+  control.armed = true;
+  active->Export(held);
+  bool refused = false;
+  try { queued->Wait(); }
+  catch (const EngineError& error) { refused = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(refused && !control.armed && cleaned.load() == std::this_thread::get_id());
+  active->Wake();
+  active->Wait();
+  held = {};
+  runtime->Close();
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
 void IndependentStartDuringSubmit() {
   Control control;
   current = &control;
@@ -355,6 +392,7 @@ int main() {
     for (auto mode : {Mode::BeforeAccept, Mode::Reject, Mode::Throw, Mode::ForeignThrow}) Cancellation(mode);
     EarlyCompletion();
     HandoverLeavesTheHookToOthers();
+    for (auto mode : {Mode::Reject, Mode::Throw}) CleanupThatCannotBeHandedOverIsNotLost(mode);
     IndependentStartDuringSubmit();
     ReadyWorkerProgressDuringExternalSubmit();
     FinishOutputDoesNotDispatchDuringDrain();

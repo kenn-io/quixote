@@ -13,6 +13,7 @@
 #include <list>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #ifndef _WIN32
 #include <unistd.h>
@@ -135,17 +136,20 @@ struct RuntimeState : MemoryObserver {
       if (!on_io && cpu_full) return cleanup_due.store(true, std::memory_order_relaxed);
       ++(on_io ? io_inflight : cpu_inflight);
     }
-    const auto done = [this, on_io] {
-      std::lock_guard lock(mutex);
-      --(on_io ? io_inflight : cpu_inflight);
-    };
+    // std::function holds this without memory of its own, and the plain pool needs none either.
+    const auto task = [this, on_io] { GiveBackSlot(on_io); Pump(); };
+    static_assert(sizeof(task) <= 2 * sizeof(void*) && std::is_trivially_copyable_v<decltype(task)>);
     try {
-      if ((on_io ? io : cpu)->Submit([this, done] { done(); Pump(); })) return;
+      if ((on_io ? io : cpu)->Submit(task)) return;
     } catch (...) {}
-    done();
-    // The end of a frame pumps in any case. A worker can also destroy something of the host between two
-    // tasks, such as the exception that a query failed with. Then nobody else may come.
+    GiveBackSlot(on_io);
+    // Only TBB can fail here, without memory. The end of a frame pumps in any case. Without a frame nobody
+    // else may come, so this thread does it, although it can hold a lock.
     if (!Frame::Active(*this)) Pump();
+  }
+  void GiveBackSlot(bool on_io) noexcept {
+    std::lock_guard lock(mutex);
+    --(on_io ? io_inflight : cpu_inflight);
   }
 
   void CheckExternal() const {
