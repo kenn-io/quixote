@@ -11,6 +11,11 @@ Over all 22 queries the remembered sizes now help: 30.1 s, against 31.5 s withou
 run 26.12.2 with its defaults. The measurements are in `26.12.2/`. Everything below is
 about 26.11.1.
 
+**chDB 4.5.1 contains 26.11.1, and we run it with its defaults, too.** A single query can
+become slower, but all of TPC-H SF 100 becomes faster on two of three machines. Two rounds
+each: 53.1 s against 56.0 s on the server, 383 s against 410 s on the mini-PC. On the laptop
+it is 55.4 s (one round) against 54.5 s.
+
 ## What we saw
 
 Q9 three times in one process, 18 threads, defaults except that the query condition

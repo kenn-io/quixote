@@ -31,7 +31,7 @@ socket of an AMD EPYC 7763 server and our published (`v1`) files, unless a line 
 
 | What their authors could ask | What we did |
 | --- | --- |
-| Sizes of earlier joins | ClickHouse remembers them and plans the next run with them. In 26.12.2 that helps TPC-H (30.1 s, from 31.5 s), so it stays on. chDB contains 26.11.1, where Q9 became slower with it, so there it is off. |
+| Sizes of earlier joins | ClickHouse remembers them and plans the next run with them. That helps TPC-H SF 100 on the server: ClickHouse takes 30.1 s, from 31.5 s, and chDB 53.1 s, from 56.0 s. On the mini-PC chDB takes 383 s, from 410 s. On the laptop it is 2% slower with it. One setting counts for all machines, so it stays on for both. |
 | `use_query_condition_cache` | Off for both. It keeps which parts of a file passed a filter, and that is a part of a result. |
 | ClickBench columns are nullable in our files | `schema_inference_make_columns_nullable = 0`, tried once with 26.11.1: slower (8.9 s, from 7.4 s). |
 | Compile expressions at once and not during the timed runs | Tried once with 26.11.1: no difference (7.43 s and 7.37 s). |
