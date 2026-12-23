@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:40:34Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:45:02Z" }
 ---
 
 # C++
@@ -123,15 +123,14 @@ you already have an Arrow C Stream of the requested columns, return
   values of its parameters. If you send hints to a server, it sees them.
 - **When there is no hint.** A filter can always come without one. That is so for
   `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
-  can fail. If a query reads the table twice, the source is opened once for both. It then
-  gets no hints, even if both parts have the same `WHERE`, unless both read one filtered
-  `Query` that you built in C++.
+  can fail. If a query reads the table twice, the source is opened once for both, and
+  usually gets no hints, even if both parts have the same `WHERE`.
 - **Size.** If you know about how many rows the table has, say so with
   `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
   side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
-  table, not what a filter leaves. A wrong number never makes a result wrong. But if a
-  large table claims to be small, a join keeps it in memory. The query is then slower, or
-  fails at its memory limit.
+  table, not what a filter leaves. A wrong number never makes a result wrong, although a
+  `LIMIT` without an order can pick other rows. But if a large table claims to be small, a
+  join keeps it in memory. The query is then slower, or fails at its memory limit.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

@@ -30,9 +30,8 @@ class QUIXOTE_EXPORT Value {
   static Value Null(Type type);
   static Value Int64(detail::WholeNumber auto value) { return Integer(Type::Int64, value); }
   static Value UInt64(detail::WholeNumber auto value) { return Integer(Type::UInt64, value); }
-  static Value Float64(std::floating_point auto value) {
-    return {Type::Float64, std::bit_cast<int64_t>(static_cast<double>(value)), {}};
-  }
+  static Value Float64(std::same_as<double> auto value) { return {Type::Float64, std::bit_cast<int64_t>(value), {}}; }
+  static Value Float64(std::same_as<float> auto value) { return Float64(static_cast<double>(value)); }
   static Value Float32(std::same_as<float> auto value) { return {Type::Float32, std::bit_cast<int32_t>(value), {}}; }
   static Value Boolean(std::same_as<bool> auto value) { return {Type::Boolean, value, {}}; }
   static Value Utf8(std::string_view text) { return {Type::Utf8, 0, std::string(text)}; }

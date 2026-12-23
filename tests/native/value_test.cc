@@ -179,7 +179,7 @@ static_assert(!MakesInt64<bool> && !MakesInt64<char> && !MakesInt64<double>);
 template <class T> concept MakesFloat = requires(T value) { Value::Float32(value); };
 static_assert(MakesFloat<float> && !MakesFloat<double> && !MakesFloat<int>);
 template <class T> concept MakesFloat64 = requires(T value) { Value::Float64(value); };
-static_assert(MakesFloat64<double> && MakesFloat64<float> && !MakesFloat64<int64_t>);
+static_assert(MakesFloat64<double> && MakesFloat64<float> && !MakesFloat64<long double> && !MakesFloat64<int64_t>);
 template <class T> concept MakesUtf8 = requires(T value) { Value::Utf8(value); };
 static_assert(MakesUtf8<const char*> && MakesUtf8<std::string> && !MakesUtf8<std::nullptr_t>);
 }  // namespace
