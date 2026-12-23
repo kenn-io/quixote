@@ -86,8 +86,7 @@ class LocalFile final : public VectoredFile {
     int64_t changed;
     return ChangeTime(changed) && changed == version_.changed;
   }
-  // Renaming or deleting the open file does not change what a reader finds in it.
-  bool SameContent() const {
+  bool SameContent() const override {
     BY_HANDLE_FILE_INFORMATION info;
     return GetFileInformationByHandle(file_, &info) && Size(info) == size_ &&
         CompareFileTime(&info.ftLastWriteTime, &written_) == 0;
@@ -168,8 +167,7 @@ class LocalFile final : public VectoredFile {
     struct stat current;
     return ::fstat(fd_, &current) == 0 && version_.changed == ChangeTime(current);
   }
-  // Renaming or deleting the open file does not change what a reader finds in it.
-  bool SameContent() const {
+  bool SameContent() const override {
     struct stat current;
     return ::fstat(fd_, &current) == 0 && current.st_size == size_ && WriteTime(current) == written_;
   }
@@ -288,8 +286,6 @@ struct Context {
       : decoder(budget), columns(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
-  const LocalFile* local = nullptr;
-  bool unverified = false;  // Whether something was read since the last look at the file.
   const File* file = nullptr;
   const VectoredFile* vectored = nullptr;
   const FileLayout* layout = nullptr;
@@ -298,7 +294,7 @@ struct Context {
     if (file) return;
     opened = std::make_unique<LocalFile>(partition->path);
     if (opened->version() != partition->version) FileChanged();
-    file = vectored = local = opened.get();
+    file = vectored = opened.get();
   }
 
   ZstdDecoder decoder;
@@ -353,6 +349,7 @@ struct Context {
   // Batches to filter before trying the key first again.
   uint32_t key_pause = 0, key_backoff = 1;
   bool pair_filters = false, allow_chunk_read = false;
+  bool unverified = false;  // Whether something was read since the last look at the file.
   ReadAheadPolicy blocking_io;
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
@@ -1068,12 +1065,10 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   }
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
-  const auto* local = dynamic_cast<const LocalFile*>(plan.file.get());
   for (std::size_t i = 0; i < contexts; ++i) {
     auto& context = contexts_.emplace_back(budget_, &resource_);
     context.file = plan.file.get();
     context.vectored = vectored;
-    context.local = local;
     context.layout = &plan.metadata;
   }
 }
@@ -1451,7 +1446,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   // result has been read, so it is good if the file still has its old content.
   auto& context = contexts_[index];
   if (context.unverified && result.status != ScanStatus::Waiting && result.status != ScanStatus::Yield) {
-    if (context.local && !context.local->SameContent()) FileChanged();
+    if (!context.file->SameContent()) FileChanged();
     context.unverified = false;
   }
   return result;
@@ -1540,7 +1535,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     // and metadata-only projections need no page reads.
     if (!plan_.file && !selected_.empty() && context.layout != &layout) {
       context.opened.reset();
-      context.file = context.vectored = context.local = nullptr;
+      context.file = context.vectored = nullptr;
       context.partition = plan_.bound->parts[group.file_index].get();
     }
     context.layout = &layout;
