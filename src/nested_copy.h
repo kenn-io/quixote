@@ -3,6 +3,7 @@
 #include "batch.h"
 
 namespace quixote::detail {
+class QueryState;
 // `count` rows of a column from `begin` on, where the column's own offset is part of `begin`. Without a
 // column, as many nulls.
 struct ColumnRun {
@@ -18,9 +19,10 @@ inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint
     runs.push_back({column, begin, 1});
 }
 
-// A new column with these rows, `count` in all, of any type. It shares no buffer with them.
+// A new column with these rows, `count` in all, of any type. It shares no buffer with them. A caller that
+// repeats rows gives its query, so that a cancel does not wait for gigabytes of long lists.
 Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
-                uint64_t count);
+                uint64_t count, const QueryState* query = nullptr);
 Column GatherNested(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Column& column,
-                    std::span<const uint32_t> rows);
+                    std::span<const uint32_t> rows, const QueryState* query = nullptr);
 }  // namespace quixote::detail

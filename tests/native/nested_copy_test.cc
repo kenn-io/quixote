@@ -8,6 +8,8 @@
 #include "memory.h"
 #include "nested_copy.h"
 #include "quixote/error.h"
+#include "runtime.h"
+#include "runtime_factory.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -141,9 +143,19 @@ void StopsWithItsQuery() {
   Column rows;
   rows.children = NestedColumns::Make(f.source, type, 2, [&](size_t i) { return i ? text : numbers; });
   const std::vector<uint32_t> both{1, 0};
-  CHECK(GatherNested(f.budget, type, rows, both).children->length == 2);
-  f.budget->Stop();
-  Throws(ErrorCode::Cancelled, "stopped", [&] { GatherNested(f.budget, type, rows, both); });
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  bool checked = false;
+  auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    CHECK(GatherNested(query.budget(), type, rows, both, &query).children->length == 2);
+    query.Cancel();
+    Throws(ErrorCode::Cancelled, "copy of nested values cancelled",
+           [&] { GatherNested(query.budget(), type, rows, both, &query); });
+    checked = true;
+    return InvokeResult::Finished;
+  });
+  Throws(ErrorCode::Cancelled, "", [&] { run->Wait(); });
+  CHECK(checked);
 }
 }  // namespace
 

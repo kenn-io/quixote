@@ -163,7 +163,6 @@ struct RuntimeState : MemoryObserver {
     if (query.phase_ != QueryState::Phase::Stopping) ++stopping_queries;
     query.phase_ = QueryState::Phase::Stopping;
     query.terminal_.store(true, std::memory_order_release);
-    if (query.budget_) query.budget_->Stop();
     RemoveCpu(query);
     RemoveIo(query);
     PublishRunnable(query);

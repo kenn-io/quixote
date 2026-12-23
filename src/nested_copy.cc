@@ -9,15 +9,15 @@
 #include <string>
 
 #include "quixote/error.h"
+#include "runtime.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 
 namespace quixote::detail {
 namespace {
-// A join can repeat a long list for each of its rows, which copies gigabytes in one call.
 class StopCheck {
  public:
-  explicit StopCheck(const QueryBudget& budget) : budget_(budget) {}
+  explicit StopCheck(const QueryState* query) : query_(query) {}
   // Call it before copying this many bytes.
   void Add(uint64_t bytes) {
     if (bytes_ < kEvery) bytes_ += bytes;
@@ -26,11 +26,11 @@ class StopCheck {
 
  private:
   void Check(uint64_t bytes) {
-    if (budget_.IsStopped()) throw EngineError(ErrorCode::Cancelled, "query stopped while it copied nested values");
+    if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "copy of nested values cancelled");
     bytes_ = bytes;
   }
   static constexpr uint64_t kEvery = 8 << 20;
-  const QueryBudget& budget_;
+  const QueryState* query_;
   uint64_t bytes_ = kEvery;  // The first call checks.
 };
 
@@ -107,11 +107,11 @@ void CopyValues(std::span<const ColumnRun> runs, std::byte* to, StopCheck stop) 
 }
 
 Buffer CopyFixed(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
-                 uint64_t count) {
+                 uint64_t count, const QueryState* query) {
   const auto width = ValueBitWidth(type) / 8;
   auto out = MutableBuffer::Allocate(budget, width ? CheckedSize(count, width) : (count + 7) / 8);
   if (!count) return std::move(out).Freeze();
-  const StopCheck stop(*budget);
+  const StopCheck stop(query);
   switch (width) {
     case 0: {
       auto* to = reinterpret_cast<uint8_t*>(out.data());
@@ -171,11 +171,11 @@ uint64_t CopyOffsets(std::span<const ColumnRun> runs, Offset* to, bool elements,
 }  // namespace
 
 Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, std::span<const ColumnRun> runs,
-                uint64_t count) {
+                uint64_t count, const QueryState* query) {
   Column out;
   out.validity = CopyValidity(budget, runs, count);
   if (!type.is_nested() && !type.has_byte_offsets()) {
-    out.values = CopyFixed(budget, type, runs, count);
+    out.values = CopyFixed(budget, type, runs, count, query);
     return out;
   }
   BudgetResource resource(budget);
@@ -189,7 +189,7 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
         run.column = &run.column->children->columns[field];
         run.begin += run.column->offset;
       }
-      return CopyRuns(budget, type.fields()[field].type, inner, count);
+      return CopyRuns(budget, type.fields()[field].type, inner, count, query);
     });
     return out;
   }
@@ -201,12 +201,12 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
       : CopyOffsets(runs, reinterpret_cast<int32_t*>(offsets.data()), elements, inner);
   if (elements) {
     out.children = NestedColumns::Make(budget, type, size, [&](size_t) {
-      return CopyRuns(budget, type.fields().front().type, inner, size);
+      return CopyRuns(budget, type.fields().front().type, inner, size, query);
     });
   } else {
     auto values = MutableBuffer::Allocate(budget, size);
     auto* to = values.data();
-    StopCheck stop(*budget);
+    StopCheck stop(query);
     for (const auto& part : inner) {
       stop.Add(part.count);
       std::memcpy(to, part.column->values.data() + part.begin, part.count);
@@ -219,10 +219,10 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
 }
 
 Column GatherNested(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Column& column,
-                    std::span<const uint32_t> rows) {
+                    std::span<const uint32_t> rows, const QueryState* query) {
   BudgetResource resource(budget);
   std::pmr::vector<ColumnRun> runs(&resource);
   for (const auto row : rows) AddRow(runs, &column, row);
-  return CopyRuns(budget, type, runs, rows.size());
+  return CopyRuns(budget, type, runs, rows.size(), query);
 }
 }  // namespace quixote::detail

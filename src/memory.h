@@ -131,12 +131,7 @@ class QueryBudget {
   void Close() noexcept;
   bool RestrictRemaining(uint64_t additional_bytes);
   const std::shared_ptr<BudgetState>& state() const noexcept { return state_; }
-  // The query is over, by an error, a cancel or its complete result. A long loop that knows only the
-  // budget can throw ErrorCode::Cancelled then, which the runtime takes for a worker that gives up.
-  void Stop() noexcept { stopped_.store(true, std::memory_order_release); }
-  bool IsStopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
  private:
-  std::atomic<bool> stopped_{false};
   std::shared_ptr<BudgetState> state_;
 };
 
