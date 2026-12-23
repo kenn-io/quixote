@@ -827,18 +827,19 @@ class SilentEvaluator : public FunctionEvaluator {
 void RowsDoNotWaitForACall() {
   // The rows of the first input are all that the limit needs. The second input reads the calls
   // twice, so they run once, in front of the query, and one of them never returns. It must not keep
-  // rows of the first input back. Which worker starts that call is open, hence the many runs.
+  // rows of the first input back. AStepLeavesItsContextFree checks the same in one step alone. Here
+  // it depends on the worker that starts the call: without the rule, about every second run hung.
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   const Batch pair = FixtureBatch(schema, {{2, 3}});
-  constexpr uint64_t kRows = 100000;
+  constexpr uint64_t kRows = 6 * 4096;  // six batches of the join, so that some wait for the reader
   auto runtime = MakeTestRuntime({2, 2, 128 << 20});
   Session session(runtime, 32 << 20);
   const auto table = [&](std::vector<Batch> batches) { return session.FromTable(Table::FromBatches(schema, std::move(batches))); };
   const auto many = table({FixtureBatch(schema, {std::vector<Cell>(kRows, Cell{2})})});
   session.RegisterQuery("calls", table(std::vector<Batch>(12, pair)));
   detail::host_call_rows = 2;
-  for (int run = 0; run < 36; ++run) {
-    SilentHost host(1 + run % 6);
+  for (int run = 0; run < 12; ++run) {
+    SilentHost host(4 + run % 3);
     session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] { return std::make_shared<SilentEvaluator>(host); });
     const auto calls = session.Sql("WITH c AS (SELECT acme_wait(x) AS x FROM calls) SELECT x FROM c");
     const auto matching = [&](const Query& rows) { return rows.Join(calls, {"x"}, {"x"}, JoinType::LeftSemi); };
