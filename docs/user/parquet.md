@@ -2,7 +2,7 @@
 type: Guide
 title: "Parquet"
 description: "Read and write Parquet data using the Python and C++ interfaces."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-09T18:33:46Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:15:35Z" }
 ---
 
 # Parquet

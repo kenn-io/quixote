@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
 #include "check.h"
+#include "failing_new.h"
 #include "parquet/file.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -38,13 +39,14 @@ struct Fixture {
   }
   uint64_t held() const { return runtime->stats().metadata_logical_bytes; }
   std::string Path(const std::string& name) const { return (dir / name).string(); }
-  // `rows` numbers from `start` on. Numbers of one length give files of one size.
-  void Write(const std::string& path, int64_t start, int rows = 300) {
+  // `rows` numbers from `start` on. Numbers of one length give files of one size. Small row groups
+  // make a long footer with few rows.
+  void Write(const std::string& path, int64_t start, uint32_t rows = 300, uint32_t group_rows = 100) {
     const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
     std::vector<Cell> values;
-    for (int i = 0; i < rows; ++i) values.emplace_back(start + i);
+    for (uint32_t i = 0; i < rows; ++i) values.emplace_back(start + i);
     WriteParquet(session->FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), path,
-                 {.compression = ParquetCompression::Uncompressed, .row_group_rows = 100, .page_rows = 100, .overwrite = true});
+                 {.compression = ParquetCompression::Uncompressed, .row_group_rows = group_rows, .page_rows = group_rows, .overwrite = true});
   }
   int64_t Smallest(const std::string& table) { return *Values(session->Sql("SELECT min(v) FROM " + table).Collect())[0]; }
   // Old statistics would exclude new rows.
@@ -69,6 +71,15 @@ std::optional<uint64_t> BytesRead() {
   return {};
 }
 
+// The length of a file's footer, from its last bytes.
+uint64_t FooterBytes(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  in.seekg(-8, std::ios::end);
+  uint64_t length = 0;
+  for (int i = 0; i < 4; ++i) length |= uint64_t(uint8_t(in.get())) << (8 * i);
+  return length;
+}
+
 // How many files this process has open, where the system tells.
 size_t OpenFiles() {
   std::error_code error;
@@ -86,24 +97,31 @@ std::vector<std::string> Files(const Fixture& f, size_t count) {
 void ReadsFootersOnce(size_t count) {
   Fixture f;
   const auto paths = Files(f, count);
-  for (size_t i = 0; i < count; ++i) f.Write(paths[i], 1000 + 1000 * i, 5000);
+  uint64_t footers = 0;
+  for (size_t i = 0; i < count; ++i) {
+    f.Write(paths[i], 1000 + 1000 * i, 200, 2);
+    footers += FooterBytes(paths[i]);
+  }
+  CHECK(footers > 5000 * count);
   f.before = f.held();
   const auto open = OpenFiles();
+  const auto unread = BytesRead();
   RegisterParquetAt(*f.session, "t", paths, Later());
+  if (const auto end = BytesRead(); unread && end) CHECK(*end - *unread >= footers && *end - *unread < 2 * footers);
   CHECK(f.held() > f.before && OpenFiles() == open);
   const auto start = BytesRead();
   {
     const auto query = f.session->Sql("SELECT min(v), max(v) FROM t");
-    if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 1000);  // One footer has more.
+    if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 1000);
     const auto result = query.Collect();
-    CHECK(Values(result, 0)[0] == 1000 && Values(result, 1)[0] == int64_t(1000 * count + 4999));
+    CHECK(Values(result, 0)[0] == 1000 && Values(result, 1)[0] == int64_t(1000 * count + 199));
   }
   CHECK(f.held() == f.before);
   // From then on every statement reads them itself.
   const auto again = BytesRead();
   {
     const auto query = f.session->Sql("SELECT min(v) FROM t");
-    if (const auto end = BytesRead(); again && end) CHECK(*end - *again > 1000 * count);
+    if (const auto end = BytesRead(); again && end) CHECK(*end - *again >= footers && *end - *again < 2 * footers);
     CHECK(Values(query.Collect())[0] == 1000);
   }
   CHECK(f.held() == f.before);
@@ -234,7 +252,7 @@ class Watching final : public BatchSource {
 void LongStatementsDropTheRest() {
   Fixture f;
   f.Write(f.Path("small"), 1000);
-  f.Write(f.Path("large"), 1000, 20000);
+  f.Write(f.Path("large"), 1000, 400, 2);
   f.session->Execute("CREATE TABLE copied (v BIGINT)");
   f.before = f.held();
   RegisterParquetAt(*f.session, "large", {f.Path("large")}, Later());
@@ -255,25 +273,25 @@ void LongStatementsDropTheRest() {
 // INSERT plans a SELECT * once to count its columns, and then again.
 void PlansTwiceReadsOnce() {
   Fixture f;
-  f.Write(f.Path("t"), 1000, 20000);
+  f.Write(f.Path("t"), 1000, 400, 2);
   f.session->Execute("CREATE TABLE copied (v BIGINT)");
   f.before = f.held();
   RegisterParquetAt(*f.session, "t", {f.Path("t")}, Later());
-  const auto footer = f.held() - f.before;
+  const auto footer = FooterBytes(f.Path("t"));
   const auto run = [&] {
     const auto start = BytesRead();
-    CHECK(f.session->Execute("INSERT INTO copied SELECT * FROM t").rows_affected == 20000);
+    CHECK(f.session->Execute("INSERT INTO copied SELECT * FROM t").rows_affected == 400);
     const auto end = BytesRead();
     return start && end ? std::optional(*end - *start) : std::nullopt;
   };
   const auto first = run(), second = run();
-  if (first && second) CHECK(*second > *first + footer * 3 / 2);  // The second one reads the footer twice.
+  if (first && second) CHECK(*second - *first >= 2 * footer && *second - *first < 3 * footer);  // The second one reads it twice.
 }
 
 void CountsItsFooters() {
   Fixture f;
   const auto paths = Files(f, 3);
-  for (const auto& path : paths) f.Write(path, 1000, 5000);
+  for (const auto& path : paths) f.Write(path, 1000, 100, 2);
   f.before = f.held();
   for (const auto& given : {paths, {paths.front()}}) {
     RegisterParquetAt(*f.session, "t", given, Later());
@@ -281,13 +299,32 @@ void CountsItsFooters() {
     auto left = detail::CatalogAccess::Get(*f.session)->TakeOpened();
     CHECK(left && left->size() == 1);
     const auto bytes = left->begin()->second->bytes();
-    CHECK(bytes <= held && bytes > held / 2);
+    CHECK(bytes == given.size() * FooterBytes(paths.front()) && bytes <= held);
     left.reset();
     CHECK(f.held() == f.before);
   }
 }
 
 bool Empty(const std::unique_ptr<detail::OpenedFilesMap>& files) { return !files || files->empty(); }
+
+// Without memory at any point, the name reads either the old files or the new ones, as the
+// registration says.
+void FailsBeforeTheNameChanges() {
+  Fixture f;
+  f.Write(f.Path("old"), 5000);
+  f.Write(f.Path("new"), 1000);
+  bool failed = true;
+  for (int n = 0; failed && n < 5000; ++n) {
+    RegisterParquetAt(*f.session, "t", {f.Path("old")}, Later());
+    failed = false;
+    FailNewAfter(n);
+    try { RegisterParquetAt(*f.session, "t", {f.Path("new")}, Later()); }
+    catch (const std::exception&) { failed = true; }
+    FailNewAfter(-1);
+    CHECK(f.Below(2000) == (failed ? 0 : 300));
+  }
+  CHECK(!failed);
+}
 
 void KeepsToTheLimit() {
   struct Fake final : detail::OpenedFiles {
@@ -329,5 +366,6 @@ int main() {
   LongStatementsDropTheRest();
   PlansTwiceReadsOnce();
   CountsItsFooters();
+  FailsBeforeTheNameChanges();
   KeepsToTheLimit();
 }
