@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:21:56Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # SQL
@@ -105,6 +105,10 @@ FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
 
 A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
 31 January and 29 February comes 29 March.
+
+A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
+To give the columns of a table other names, write them after an alias:
+`FROM main.sales AS s(day, amount)`.
 
 ## Scripts, views and tables
 
@@ -260,7 +264,17 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   `FLOAT` or `DOUBLE` prints the shortest digits that read back as the same
   number, such as `0.1`, `100000.0` or `1e+16`. A `DECIMAL` prints all its
   decimal places and always a digit before the point; DuckDB prints
-  `DECIMAL(3,3)` as `.125`. Casts between `VARCHAR` and `BLOB` are not supported.
+  `DECIMAL(3,3)` as `.125`.
+- A cast between `VARCHAR` and `BLOB` uses DuckDB's notation: `\xAA` is one byte
+  and every other ASCII character stands for itself. `'a\x41'::BLOB` has the
+  bytes of `aA`, and `X'00ff41'::VARCHAR` is `\x00\xFFA`. The text also writes
+  quotes and backslashes as `\x27`, `\x22` and `\x5C`.
+- `encode(text)` returns the UTF-8 bytes of a text. `decode(blob)` returns the
+  text of such bytes and raises an error for others. PostgreSQL's functions of
+  these names take a format and work the other way round.
+- A quoted literal beside a `BLOB` is a `BLOB`, as in `b = 'abc'`. Any other
+  text needs a `CAST`, and so does a `BLOB` where text is expected: `upper(b)`
+  is an error.
 
 ### Dates and times
 

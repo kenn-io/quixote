@@ -11,8 +11,13 @@ thread count. `engines.py` lists the configurations of the other engines, with
 their settings, what each keeps in memory between queries and a link to its
 documentation. A suite gives Quixote the memory limits and I/O threads of a program that
 sets none. Unless `--engines` says otherwise, the suites run one
-configuration per engine. A chart shows one configuration of an engine and names its
-settings. If a directory holds more, choose with `--exclude-engine`.
+configuration per engine. To look at a sweep, draw it by thread count. The chart shows one
+configuration of an engine and names its settings. If a directory holds more, choose with
+`--engines`:
+
+```sh
+uv run --no-sync python scripts/publish_benchmarks.py local build/tpch-results/sf10
+```
 
 `--condition` is required, because it says what a time means:
 
