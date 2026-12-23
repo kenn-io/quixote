@@ -1929,12 +1929,27 @@ class Parser {
     return expr;
   }
 
+  // [a, b], after the bracket.
+  QUIXOTE_OWN_FRAME ExprAst ParseListLiteral(Position p) {
+    ExprAst list;
+    list.kind = ExprKind::Call;
+    list.pos = p;
+    list.text = "__list_literal";
+    if (!AtSym("]")) {
+      do { list.args.push_back(ParseExpr()); } while (MatchSym(","));
+    }
+    ExpectSym("]");
+    FinalizeExpr(list);
+    return list;
+  }
+
   // {'a': 1, b: 2}, after the brace.
   QUIXOTE_OWN_FRAME ExprAst ParseStructLiteral(Position p) {
     ExprAst fields;
     fields.kind = ExprKind::Call;
     fields.pos = p;
     fields.text = "struct_pack";
+    if (AtSym("}")) Fail(Peek().pos, "a struct needs at least one field, as in {'a': 1}");
     do {
       if (Peek().kind != TokKind::String && Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent)
         Fail(Peek().pos, "expected the name of a field, as in {'a': 1}, got " + Describe(Peek()));
@@ -2315,18 +2330,7 @@ class Parser {
     }
     // A list: [a, b] or ARRAY[a, b].
     if (t.kind == TokKind::Ident && t.folded == "array" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "[") Advance();
-    if (MatchSym("[")) {
-      ExprAst arr;
-      arr.kind = ExprKind::Call;
-      arr.pos = p;
-      arr.text = "__list_literal";
-      if (!AtSym("]")) {
-        do { arr.args.push_back(ParseExpr()); } while (MatchSym(","));
-      }
-      ExpectSym("]");
-      FinalizeExpr(arr);
-      return arr;
-    }
+    if (MatchSym("[")) return ParseListLiteral(p);
     if (MatchSym("{")) return ParseStructLiteral(p);
 
     if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {

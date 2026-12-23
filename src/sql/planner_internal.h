@@ -137,6 +137,14 @@ struct KeyJoin {
   Query joined;
 };
 
+// Which parts of a list or struct have no type of their own yet: the elements of [] and [NULL], or the
+// field of {'a': NULL}. Their type says INTEGER until another value or a CAST decides.
+struct Untyped {
+  std::vector<size_t> params;  // of a part without a type: the parameters that would take it
+  // Of a value that has such parts: those, by the name of the field, or "" for the elements of a list.
+  std::vector<std::pair<std::string, std::shared_ptr<const Untyped>>> parts;
+};
+
 struct BoundVal {
   Expr expr;
   Type type = Type::Int64;
@@ -148,6 +156,7 @@ struct BoundVal {
   // True when this value depends on an unbound parameter placeholder during inference
   // (so constant folding must not substitute placeholder NULLs).
   bool has_param = false;
+  std::shared_ptr<const Untyped> untyped_parts;
 };
 
 struct CteEntry {
@@ -678,11 +687,16 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
+bool IsQuotedStringLiteral(const BoundVal& v);
+Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);
 // The common type of values such as the arms of a CASE, or nothing if all are a bare NULL.
-std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals);
+// `untyped` receives the parts of the result that still have no type.
+std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals,
+                                     std::shared_ptr<const Untyped>* untyped = nullptr);
+BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast);
 
 // Helper to determine the Quixote output type of a bound expression on a given column scope.
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr);

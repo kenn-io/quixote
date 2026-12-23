@@ -305,34 +305,35 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   std::vector<std::vector<BoundVal>> bound_rows;
   bound_rows.reserve(rows.size());
   std::vector<std::optional<Type>> unified(ncols);
+  const bool given = column_types && column_types->size() == ncols;
   for (const auto& r : rows) {
     std::vector<BoundVal> br;
     br.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      if (column_types && column_types->size() == ncols) {
+      if (given) {
         const Type& target = (*column_types)[c];
         auto bv = BindExpr(st, r[c], empty_cols, nullptr, nullptr, target);
-        Expr cast = bv.is_untyped_null
-                        ? CoerceTo(st, std::move(bv), target, r[c].pos).expr
-                        : SqlCast(std::move(bv.expr), bv.type, target, r[c].pos, bv.literal_ast);
+        Expr cast = CastTo(st, std::move(bv), target, r[c].pos, false).expr;
         unified[c] = target;
         br.push_back({std::move(cast), target, false, nullptr});
         continue;
       }
-      auto bv = BindExpr(st, r[c], empty_cols);
-      if (!bv.is_untyped_null) {
-        if (!unified[c]) unified[c] = bv.type;
-        else if (!bv.type.is_nested()) unified[c] = CommonSqlType(*unified[c], bv.type, r[c].pos);
-      }
-      br.push_back(std::move(bv));
+      br.push_back(BindExpr(st, r[c], empty_cols));
     }
     bound_rows.push_back(std::move(br));
   }
-  for (size_t c = 0; c < ncols; ++c) {
-    if (column_types || !unified[c] || !unified[c]->is_nested()) continue;
+  for (size_t c = 0; !given && c < ncols; ++c) {
     std::vector<std::pair<const BoundVal*, Position>> values;
     for (size_t r = 0; r < rows.size(); ++r) values.emplace_back(&bound_rows[r][c], rows[r][c].pos);
-    unified[c] = CommonResultType(values);
+    const auto nested = [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); };
+    if (std::ranges::any_of(values, nested)) {
+      unified[c] = CommonResultType(values);
+      continue;
+    }
+    for (const auto& [v, vpos] : values)
+      if (!v->is_untyped_null && !IsQuotedStringLiteral(*v)) unified[c] = unified[c] ? CommonSqlType(*unified[c], v->type, vpos) : v->type;
+    for (const auto& [v, vpos] : values)
+      if (IsQuotedStringLiteral(*v)) unified[c] = WithQuotedLiteral(unified[c], *v, vpos);
   }
 
   std::vector<std::string> phys_names;
