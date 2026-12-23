@@ -597,6 +597,52 @@ void BlockedIOAndFirstFailure() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+// The only context goes on while its query reads a stream. Here the read even waits for that.
+void StreamReadLeavesItsContextFree() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  std::latch called_again{1};
+  std::atomic<bool> read{false};
+  int calls = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (++calls == 1) {
+      state.StartStreamRead([&] {
+        called_again.wait();
+        read = true;
+        state.Wake();
+      });
+      return InvokeResult::Ready;
+    }
+    if (calls == 2) called_again.count_down();
+    return read ? InvokeResult::Finished : InvokeResult::Waiting;
+  });
+  query->Wait();
+  CHECK(read && calls >= 2);
+
+  // One I/O thread, so the second read waits for the first one. A cancelled query does not begin it.
+  ControlledCall first;
+  auto held = std::make_shared<int>(0);
+  bool second = false;
+  auto cancelled = RuntimeAccess::Start(session, [&, held](QueryState& state, std::size_t) {
+    state.StartStreamRead([&] { first(); });
+    state.StartStreamRead([&, held] { second = true; });
+    return InvokeResult::Waiting;
+  });
+  first.entered.wait();
+  cancelled->Cancel();
+  CHECK(!cancelled->WaitFor(0ms));
+  first.release.count_down();
+  CHECK(Failed(cancelled, ErrorCode::Cancelled));
+  CHECK(!second && held.use_count() == 1);
+
+  auto failed = RuntimeAccess::Start(session, [](QueryState& state, std::size_t) {
+    state.StartStreamRead([] { throw EngineError(ErrorCode::IO, "the stream broke"); });
+    return InvokeResult::Waiting;
+  });
+  CHECK(Failed(failed, ErrorCode::IO));
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
 void PendingIOCancellationAndSessionClose() {
   auto runtime = MakeTestRuntime({1, 1, MiB});
   Session first(runtime, 4096), second(runtime, 4096);
@@ -1402,6 +1448,7 @@ int main() {
     ConcurrentWakeAndDirectHandoffStress();
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
+    StreamReadLeavesItsContextFree();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();

@@ -426,6 +426,59 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
+  void LaunchStreamReadLocked(const std::shared_ptr<QueryState>& query) noexcept {
+    ++query->pending_;
+    ++io_inflight;
+    --query->io_ready_;
+    --query->stream_reads_queued_;
+    try {
+      if (!io->Submit([query] { query->runtime_->RunStreamRead(query); }))
+        throw EngineError(ErrorCode::Internal, "executor rejected a reserved task slot");
+      RefreshIo(*query);
+    } catch (...) {
+      --query->pending_;
+      --io_inflight;
+      FailLocked(*query, std::current_exception());
+    }
+  }
+
+  void RunStreamRead(const std::shared_ptr<QueryState>& query) noexcept {
+    const auto cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
+    std::exception_ptr error;
+    try {
+      QueryState::StreamRead read;
+      {
+        std::lock_guard lock(mutex);
+        if (query->phase_ == QueryState::Phase::Active) {
+          read = std::move(query->stream_reads_.front());
+          query->stream_reads_.erase(query->stream_reads_.begin());
+        }
+      }
+      if (read.body) {
+        ProfileScope io(read.profile);
+        read.body();
+      }
+    } catch (...) {
+      error = std::current_exception();
+    }
+    if (query->profiler)
+      query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
+    std::shared_ptr<QueryState> cleanup;
+    bool call_hook = false;
+    {
+      std::unique_lock lock(mutex);
+      --query->pending_;
+      --io_inflight;
+      if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+        FailLocked(*query, std::move(error));
+      cleanup = PumpLocked(lock, call_hook);
+    }
+    if (cleanup) {
+      RunCleanup(std::move(cleanup), call_hook);
+      Pump();
+    }
+  }
+
   void WakeLocked(QueryState& query) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
     for (auto& context : *query.contexts_) {
@@ -575,7 +628,8 @@ struct RuntimeState : MemoryObserver {
         RemoveIo(query);
         std::size_t index = 0;
         while (index < query.context_count_ && !(*query.contexts_)[index].io_pending) ++index;
-        if (index == query.context_count_) {
+        if (query.stream_reads_queued_) LaunchStreamReadLocked(*query.registry_position_);
+        else if (index == query.context_count_) {
           try { throw EngineError(ErrorCode::Internal, "runnable I/O query has no pending context"); }
           catch (...) { FailLocked(query, std::current_exception()); }
         } else LaunchLocked(*query.registry_position_, index, false, lock);
@@ -617,6 +671,7 @@ struct RuntimeState : MemoryObserver {
     } else {
       // Captures may release foreign arrays or call host code; keep locks free.
       cleanup->contexts_.reset();
+      cleanup->stream_reads_.clear();
       cleanup->context_resource_.reset();
       cleanup->prepared_ = {};
       cleanup->cancel_hook_ = {};
@@ -817,6 +872,24 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
     ++io_ready_;
     runtime_->RefreshIo(*this);
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
+    cleanup = runtime_->PumpLocked(lock, call_hook);
+  }
+  if (cleanup) {
+    runtime_->RunCleanup(std::move(cleanup), call_hook);
+    runtime_->Pump();
+  }
+}
+
+void QueryState::StartStreamRead(std::function<void()> body) {
+  std::shared_ptr<QueryState> cleanup;
+  bool call_hook = false;
+  {
+    std::unique_lock lock(runtime_->mutex);
+    if (phase_ != Phase::Active) return;
+    stream_reads_.push_back({std::move(body), profiler ? ProfileScope::Current() : nullptr});
+    ++stream_reads_queued_;
+    ++io_ready_;
+    runtime_->RefreshIo(*this);
     cleanup = runtime_->PumpLocked(lock, call_hook);
   }
   if (cleanup) {
