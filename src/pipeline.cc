@@ -1807,7 +1807,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (wake) query.Wake();
   }
 
-  // Hands on the next piece that is held back, if its turn has come and the consumer has room.
+  // Hands on the next piece that is held back, if its turn has come and the consumer has nothing to do.
+  // While it has, its own context can still combine the piece with those that follow.
   bool PushHeld() {
     const auto turn = std::ranges::find_if(*held_, [&](const Held& held) {
       return !held.pieces.empty() && held.pieces.front().ordinal == ordered_.next();
@@ -1816,7 +1817,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& piece = turn->pieces.front();
     if (piece.batch) {
       std::lock_guard output_lock(output_->mutex);
-      if (output_->failed || output_->Full()) return false;
+      if (output_->failed || output_->batch) return false;
       ProfileScope publish(output_->op);
       turn->rows -= piece.batch->num_rows();
       turn->bytes -= piece.bytes;
