@@ -155,6 +155,56 @@ def check_without_failures(session, rng, name, build, model):
     assert out["x"].to_pylist() == [model(x, y, name) for x, y in rows]
 
 
+WIDENS = [("int8", "int64"), ("int64", "int8"), ("uint8", "int64"), ("int32", "int64"), ("uint32", "int64"),
+          ("int8", "int16"), ("uint8", "int32"), ("int16", "uint8"), ("uint16", "uint8"), ("uint8", "uint32")]  # fmt: skip
+
+
+@pytest.mark.parametrize(("left", "right"), WIDENS)
+@pytest.mark.parametrize("operator", [name for name in OPERATORS if name not in UNARY])
+def test_operands_of_two_types(session, left, right, operator):
+    """The result has the wider type, and so has what a shift or a sum has room for."""
+    build, model = OPERATORS[operator]
+    rng = random.Random(f"{left} {right} {operator}")
+    a, b = operands(rng, left), operands(rng, right)
+    if operator.startswith("shift"):
+        # Counts around the width of each type, and few that are out of any range.
+        b = [rng.choice([0, 1, 5, 7, 8, 15, 16, 31, 32, 62, 63, 64]) for _ in b]
+    result = session.from_arrow(pa.table({"a": pa.array(a[:1], TYPES[left][0]), "b": pa.array(b[:1], TYPES[right][0])}))
+    name = result.select(build(qe.col("a"), qe.col("b")).alias("x")).schema.fields[0].type
+    wide = next((n for n in (left, right) if TYPES[n][1] == name), "int64")
+    assert operator in ("less", "less_equal", "equal", "not_equal") or TYPES[wide][1] == name
+    want = [model(x, y, wide) for x, y in zip(a, b, strict=True)]
+    valid = [w is not None for w in want]
+    table = pa.table({"a": array(a, valid, TYPES[left][0], 3), "b": array(b, [True] * ROWS, TYPES[right][0], 3)})
+    out = pa.table(session.from_arrow(table).select(build(qe.col("a"), qe.col("b")).alias("x")).collect())
+    assert out["x"].to_pylist() == want[3:]
+    if not all(valid):
+        row = valid.index(False)
+        table = pa.table({"a": pa.array([a[row]], TYPES[left][0]), "b": pa.array([b[row]], TYPES[right][0])})
+        with pytest.raises((ValueError, OverflowError, ArithmeticError, RuntimeError)):
+            session.from_arrow(table).select(build(qe.col("a"), qe.col("b")).alias("x")).collect()
+
+
+@pytest.mark.parametrize(
+    ("expression", "values", "arrow", "expected"),
+    [
+        ("v << 5", [4, 200], "uint8", [128, 6400]),
+        ("v << 8", [4, 200], "uint8", [1024, 51200]),
+        ("v << 4", [2**30, 1], "int32", [2**34, 16]),
+        ("v >> 8", [-5, 5, -128], "int8", [-1, 0, -1]),
+        ("v >> 32", [-7, 7], "int32", [-1, 0]),
+        ("v >> 64", [-7, 7], "int32", [0, 0]),
+        ("v % 300", [-128, 127], "int8", [-128, 127]),
+        ("v * 1000", [-128, 127], "int8", [-128000, 127000]),
+        ("v & 511", [-1, 5], "int8", [511, 5]),
+        ("v // -1", [-128, 127], "int8", [128, -127]),
+    ],
+)
+def test_literals_in_sql_are_wide(session, expression, values, arrow, expected):
+    session.register("narrow", pa.table({"v": pa.array(values, TYPES[arrow][0])}))
+    assert pa.table(session.sql(f"SELECT {expression} AS x FROM narrow").collect())["x"].to_pylist() == expected
+
+
 @pytest.mark.parametrize("to", [*TYPES, "float64"])
 @pytest.mark.parametrize("name", TYPES)
 def test_casts(session, name, to):

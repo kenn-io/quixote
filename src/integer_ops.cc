@@ -69,7 +69,11 @@ int64_t Remainder(int64_t a, int64_t b) {
 // there is none. A value must be defined for all operands, because a null has any in storage.
 template <class Run>
 bool VisitOperator(const BoundExpr& expr, const Run& run) {
-  const auto& type = expr.left->type;
+  // A shift has a wider result than its first operand if the count is wider: a TINYINT column shifted by a
+  // BIGINT has room for 63 bits.
+  const bool by_result = expr.op == Op::ShiftLeft || expr.op == Op::ShiftRight || expr.op == Op::BitwiseNot || expr.op == Op::Abs;
+  if (by_result && !HasLanes(expr.type)) return false;
+  const auto& type = by_result ? expr.type : expr.left->type;
   const auto [least, greatest] = RangeOf(type);
   const int bits = type.integer_bits();
   // A narrow result keeps its low bits.
