@@ -127,6 +127,12 @@ void OtherNamesNeverReachIt() {
                              {{"feedback.public.reviews", given}}).Collect()) == Cells{4});
   FAILS_WITH("unknown table or view: feedback.reviews", f.session.Sql("SELECT 1 FROM feedback.reviews"));
   FAILS_WITH("unknown catalog: other", f.session.Sql("SELECT 1 FROM other.public.reviews"));
+  // Parentheses make it a function, which a catalog does not have. The functions of the session are in main.
+  CHECK(f.Run("SELECT * FROM main.range(2)") == (Cells{0, 1}) && f.Run("SELECT * FROM quixote.main.range(1)") == Cells{0});
+  for (const std::string call : {"feedback.public.reviews(id, rating)", "feedback.public.reviews(1)", "feedback.main.range(2)", "main.public.range(2)",
+                                 "main.main.range(2)"})
+    CHECK(Fails(ErrorCode::NotImplemented, [&] { (void)f.session.Sql("SELECT 1 FROM " + call); })
+              .find("unknown table function: " + call.substr(0, call.find('('))) != std::string::npos);
   CHECK(f.host.calls.empty());
   // A schema of the host may be called temp.
   f.host.tables["temp.reviews"] = [&] { return f.session.FromTable(Reviews({3}, {3})); };
