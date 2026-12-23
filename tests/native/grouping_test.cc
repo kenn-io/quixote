@@ -1404,7 +1404,7 @@ void IdleMergeContextSleeps() {
   CHECK(std::ranges::all_of(counts, [](Cell count) { return count == 2; }));
 }
 
-void FinalGroupWakeCanRunCancellationHook() {
+void FinalGroupWakeCanFailTheQuery() {
   using namespace quixote::detail;
   static thread_local OutputState* publishing;
   // Run one context at a time until the table appears. Its publishing worker
@@ -1434,24 +1434,21 @@ void FinalGroupWakeCanRunCancellationHook() {
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
   auto output = std::make_shared<OutputState>();
   auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, 2, 24 << 20).invoke;
-  bool ran_at_publication = false;
+  bool dropped = false;
   auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
     publishing = output.get();
     const auto result = invoke(state, index);
     publishing = nullptr;
     return output->table ? InvokeResult::Finished : result;
   }, {}, [&] {
-    ran_at_publication = publishing == output.get() && output->table && output->table->num_rows() == keys.size();
-    // Probe from a different thread so a regression fails without wedging Fail().
-    bool unlocked = false;
-    std::thread probe([&] { unlocked = std::unique_lock(output->mutex, std::try_to_lock).owns_lock(); });
-    probe.join();
-    if (unlocked) output->Fail();
+    // The hook waits for the end of the task, and finds the table that it published.
+    dropped = !publishing && output->table && output->table->num_rows() == keys.size();
+    output->Fail();
   }, 2);
   bool rejected = false;
   try { query->Wait(); }
   catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
-  CHECK(rejected && ran_at_publication);
+  CHECK(rejected && dropped);
   CHECK(output->failed && !output->table);
   invoke = {};
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
@@ -3831,6 +3828,6 @@ int main(int argc, char** argv) {
     HashText64BoundariesAndDiffusion();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
-    FinalGroupWakeCanRunCancellationHook();
+    FinalGroupWakeCanFailTheQuery();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

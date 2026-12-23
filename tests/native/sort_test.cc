@@ -190,7 +190,7 @@ void EofWakeCanRunCancellationHook() {
     worker = std::this_thread::get_id();
     submission.reject = true;
     // Empty input reaches EOF without an earlier wake. The EOF wake readies
-    // context one; rejected submission runs the real runtime's hook inline.
+    // context one; its submission is rejected, and the end of this task runs the hook.
     InvokeResult result;
     do { result = invoke(state, index); } while (result == InvokeResult::Ready);
     return result;

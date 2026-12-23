@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:28:49Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:31:49Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -382,6 +382,15 @@ children. The engine owns futures, readiness, cancellation, fairness, and byte
 admission. Keep this contract free of TBB types and worker indices. Implement a
 plain fixed thread pool and a TBB backend as measured alternatives. The plain pool is the initial default. TBB selection stays explicit until it
 earns a default change.
+
+The cancel hook of a query and its final cleanup can need the query's locks, and
+they can call the host. They run only where a thread holds no engine lock: at the
+end of a task, or in the call that stopped the query (`Pump`). A wake, an I/O start, a
+new query and a free only admit queries and start tasks (`PumpTasks`): the caller can
+hold a lock, also one of the host. If a hook or a cleanup is due then, the body of a CPU
+task leaves it to the end of the task, which comes after the current turn. Any other
+thread gives it to a worker. The same holds for a call that stops a query from the body
+of a CPU task.
 
 Blocking collection requires a caller outside that runtime's workers. Reject
 `Collect()` from an imported producer before submitting or consuming its child

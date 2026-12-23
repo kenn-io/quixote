@@ -523,8 +523,9 @@ struct LoneStep {
 };
 
 void AStepWakesOthersWithoutItsLocks() {
-  // A thread that wakes a query can have to run the cancel hook of any query that is ending, and
-  // the hook can lead to the step that wakes.
+  // The end of the task that wakes a query can have to run the cancel hook of any query that is
+  // ending, and the hook can lead to the step that woke. A wake itself runs no hook, so a lock held
+  // there would not show. This checks that the hook runs after the step and that the queries end.
   for (const bool ended : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
@@ -548,7 +549,7 @@ void AStepWakesOthersWithoutItsLocks() {
       go.wait();
       stepped = std::this_thread::get_id();
       done = true;
-      return lone.step.invoke(state, context);  // The hook hangs if this wakes with a lock it needs.
+      return lone.step.invoke(state, context);
     }, {}, {}, 2);
     parked.wait();
     // Takes the other worker. Then the context above is parked, and nobody else can meet the hook.
@@ -573,7 +574,8 @@ void AStepWakesOthersWithoutItsLocks() {
 
 void AStepFreesBatchesWithoutItsLocks() {
   // Freeing memory that a query gave to its caller wakes the runtime too. A source can pass such
-  // batches on, here one with rows for a call or one without any.
+  // batches on, here one with rows for a call or one without any. As above, a lock held there would
+  // not show. This checks that the hook runs after it, and that the step goes on after both batches.
   for (const bool empty : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
@@ -599,7 +601,7 @@ void AStepFreesBatchesWithoutItsLocks() {
         go.wait();
         freed = std::this_thread::get_id();
       }
-      return lone.step.invoke(state, context);  // The hook hangs if this frees with a lock it needs.
+      return lone.step.invoke(state, context);
     });
     ready.wait();
     // Takes every worker that is not in the step. Then nobody else can meet the hook.

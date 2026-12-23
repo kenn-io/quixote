@@ -205,6 +205,73 @@ void WorkerDestroysTheRuntime() {
   while (!ledger.expired()) std::this_thread::yield();
 }
 
+// Lets a test wait between the end of a CPU task and the end of what the task holds.
+class SlowToForget final : public detail::Executor {
+ public:
+  static inline ControlledCall* gate = nullptr;  // for the next task
+  static std::unique_ptr<Executor> Make(std::size_t workers) { return std::make_unique<SlowToForget>(workers); }
+  explicit SlowToForget(std::size_t workers) : pool_(MakeTestExecutor(workers)) {}
+  bool Submit(std::function<void()> body) override {
+    return pool_->Submit([body = std::move(body), gate = std::exchange(gate, nullptr)]() mutable {
+      body();
+      if (gate) (*gate)();
+      body = {};
+    });
+  }
+  std::size_t capacity() const noexcept override { return pool_->capacity(); }
+  std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool_->metadata_bytes(); }
+  bool IsWorker() const noexcept override { return pool_->IsWorker(); }
+  void Drain() override { pool_->Drain(); }
+  void Close() override { pool_->Close(); }
+
+ private:
+  std::unique_ptr<Executor> pool_;
+};
+
+// A query keeps the exception that it failed with. If its caller is faster, the worker destroys both after
+// the end of its task. The exception of the host can own a stream.
+void WorkerDropsTheStreamOfAnException() {
+  auto runtime = detail::RuntimeAccess::Make({1, 2, 4 << 20}, SlowToForget::Make);
+  Session session(runtime, 1 << 20);
+  // The cancel of the stream needs the lock that the host holds while it drops the stream.
+  std::mutex mutex;
+  ControlledCall call, forget;
+  struct Owner {
+    std::mutex& mutex;
+    std::optional<ResultStream> stream;
+    ~Owner() {
+      std::lock_guard lock(mutex);
+      stream.reset();
+    }
+  };
+  struct HostError : std::runtime_error {
+    explicit HostError(std::shared_ptr<Owner> owner) : runtime_error("host"), owner(std::move(owner)) {}
+    std::shared_ptr<Owner> owner;
+  };
+  auto owner = std::make_shared<Owner>(mutex, session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { call(); return {}; },
+      [&] {
+        std::lock_guard lock(mutex);
+        call.release.count_down();
+      })).Stream());
+  const std::weak_ptr<Owner> alive = owner;
+  call.entered.wait();
+  SlowToForget::gate = &forget;
+  auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState&, std::size_t) -> detail::InvokeResult {
+    throw HostError(std::move(owner));
+  });
+  bool failed = false;
+  try { query->Wait(); }
+  catch (const HostError&) { failed = true; }
+  CHECK(failed);
+  forget.entered.wait();
+  query.reset();
+  CHECK(!alive.expired());
+  forget.release.count_down();
+  call.release.wait();  // Hangs if nobody delivers the cancel, or if the worker does it under the lock.
+  CHECK(alive.expired());
+}
+
 // The session has the result of a query, and frees it. That wakes the runtime while the host still
 // holds a lock around the destructor, which it also takes when it hears of the cancel.
 void DroppedSessionFreesItsTablesUnderALock() {
@@ -512,6 +579,7 @@ int main() {
     WorkerDropsAStreamItStarted();
     WorkerDestroysTheSessionOfItsSource();
     WorkerDestroysTheRuntime();
+    WorkerDropsTheStreamOfAnException();
     DroppedSessionFreesItsTablesUnderALock();
     TwoThreadsDropTheSameQuery();
     CallerDestroysTheSessionOfAQuery();
