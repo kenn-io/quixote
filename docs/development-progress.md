@@ -1722,10 +1722,31 @@ measured on Apple Silicon.
   - `metadata_logical_bytes` now counts what a scan holds: the footer, the
     positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
     footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
-    join it holds 34 MB, because the estimate asks for the bounds of all 11
-    numeric columns and the scan keeps them.
-  - Those 11 columns are also most of what is left at SF 100 from paths. The
-    join estimate uses only the key and filter columns.
+    join it held 34 MB, because the estimate asked for the bounds of all 11
+    numeric columns and the scan keeps them. The next entry changes that.
+- **A join estimate reads the bounds of only those columns that it uses:** the
+  planner now tells a scan which columns those are: join keys, group keys,
+  filters, and sums with a condition on them. The join order estimates its tables
+  once, when it knows which columns are compared.
+
+  The same measurement as above, `cd60fc25` without and with this change, three
+  alternating blocks each, planning plus clean-up:
+
+  | Statements | Tables from | Before | After |
+  | --- | --- | ---: | ---: |
+  | 22 TPC-H, SF 100 | paths | 877 / 883 / 893 ms | 560 / 554 / 571 ms |
+  | 22 TPC-H, SF 100 | opened scans | 74 / 74 / 74 ms | 36 / 36 / 37 ms |
+  | 43 ClickBench, 100 files | paths | 381 / 379 / 381 ms | 374 / 372 / 378 ms |
+
+  - An opened SF 100 `lineitem` scan holds 19 MB after a join on its order key
+    instead of 32 MB. All eight tables hold 27 MB after Q3 instead of 39 MB, and
+    37 MB after all 22 statements instead of 43 MB.
+  - Plans do not change: 219 TPC-H and ClickBench plans at four scales and 1,012
+    random joins are identical. A build that made every estimate with all columns
+    and with the needed ones found no difference in 197,611 of them.
+  - A statement asks for the same estimate more than once: 163 times in the 22
+    statements, of which 78 differ. Remembering them would save about 7% of the
+    time in estimates, because the scan keeps what it has decoded.
 - **A query notices that a Parquet file changed after planning.** A scan of one
   file never looked. After the file was rewritten in place, a filter for the new
   rows returned nothing, because the old statistics excluded every row group. A
