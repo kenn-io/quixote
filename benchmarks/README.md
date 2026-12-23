@@ -143,13 +143,17 @@ uv run --no-sync python benchmarks/whole_set.py --out build/sweeps/2026-12 \
   --release ../quixote-release --lock build/machine.lock
 ```
 
-It starts with a trial of a few minutes: every engine once on SF 1. If a result is missing, or the
-script that writes the page would not accept it, the command stops there and says why. The
-whole set takes 8 to 29 hours, depending on the machine. Stop it when you like and start it again
-with the same command. `--missing` lists what the set still needs, and `--condition` measures
-one of the two conditions. `--part others --part release` measures what does not depend on
-`main`, so that part can start before we choose a commit, and `--threads` picks thread counts. A machine has to be in `MACHINES`, with
-its thread counts, its data and the load of other programs that it may have.
+It starts with a trial of a few minutes: every engine once on SF 1, so each checkout needs those
+files too. If a result is missing, or the script that writes the page would not accept it, the
+command stops there and says why. The whole set takes 8 to 29 hours, depending on the machine.
+Stop it when you like and start it again with the same command. `--missing` lists what the set
+still needs. `--condition` measures one of the two conditions, and `--threads` picks thread
+counts. A machine has to be in `MACHINES`, with its thread counts, its data and the load of
+other programs that it may have.
+
+`--part others --part release` measures what does not depend on `main`, so it can start before
+we choose a commit. A suite goes on only at the commit where it began. So leave this checkout
+where it is until the set is complete, and name a second one with `--main` for that commit.
 
 ## Publishing results
 

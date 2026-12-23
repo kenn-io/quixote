@@ -12,7 +12,9 @@ It starts with a trial of a few minutes on the smallest data, and measures the s
 that is complete and the script that writes the page accepts it.
 
 A set has three parts: the other engines, the release of Quixote and one commit of main.
-`--part` measures some of them, so the first two need not wait for the commit.
+`--part` measures some of them, so the first two need not wait for the commit. A suite
+goes on only at the commit where it began. So leave this checkout where it is until the
+set is complete, and name another one with `--main` when the commit of main is there.
 
 scripts/publish_benchmarks.py writes no page from a set in which anything is missing.
 docs/benchmarking.md explains the rules.
@@ -105,9 +107,13 @@ def cells(machine: Machine) -> list[Cell]:
     return found
 
 
-def trial(machine: Machine, wanted: list[Cell]) -> list[Cell]:
-    """One round with the smallest data, to find out in minutes whether every engine and every check works here."""
-    return [replace(cell, rounds=1) for cell in wanted if (cell.data, cell.files, cell.threads) == ("tpch-1", "v1", machine.threads[0])]
+def trial(wanted: list[Cell]) -> list[Cell]:
+    """One round with the smallest data, to find out in minutes whether every engine and every check works here.
+
+    That is TPC-H SF 1, also on a machine whose set does not have it.
+    """
+    top = max(cell.threads for cell in wanted)
+    return list(dict.fromkeys(replace(cell, data="tpch-1", files="v1", threads=top, rounds=1) for cell in wanted))
 
 
 def rounds_needed(cell: Cell, totals: Iterable[float]) -> int:
@@ -233,6 +239,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, required=True, help="Directory in each checkout for this set")
     parser.add_argument("--release", type=Path, help="Checkout of the last release with these benchmark scripts")
+    parser.add_argument("--main", type=Path, default=REPO_ROOT, help="Checkout of the commit of main to measure, if it is not this one")
     parser.add_argument("--lock", type=Path, required=True, help="Lock file that all benchmarks on this machine share")
     parser.add_argument("--condition", choices=(WARM_SESSION, FIRST_RUN), help="Measure only one of the two conditions now")
     parser.add_argument("--part", choices=PARTS, action="append", help="Measure only this part now (repeatable)")
@@ -241,7 +248,7 @@ def main() -> None:
     args = parser.parse_args()
     from benchmarks.tpch.harness import host_info  # Not above: it needs PyArrow, and the documentation build reads this file without it.
 
-    out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: REPO_ROOT, RELEASE: args.release and args.release.resolve()}
+    out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: args.main.resolve(), RELEASE: args.release and args.release.resolve()}
     parts = args.part or PARTS
     if out.is_absolute():
         parser.error("--out is a path inside of the checkout, such as build/sweeps/2026-12")
@@ -252,21 +259,23 @@ def main() -> None:
         parser.error("the release needs --release with its checkout")
     wanted = [cell for cell in cells(machine) if args.condition in (None, cell.condition) and cell.part in parts
               and cell.threads in (args.threads or machine.threads)]
+    if not wanted:
+        parser.error("no part of the set on this machine fits these options")
     if args.missing:
         print("\n".join(missing(checkouts, out, wanted) or ["nothing"]))
         return
-    for part, data in dict.fromkeys((cell.part, data_directory(cell.data, cell.files)) for cell in wanted):
+    small = trial(wanted)
+    for part, data in dict.fromkeys((cell.part, data_directory(cell.data, cell.files)) for cell in (*small, *wanted)):
         if not parquet_files(checkouts[part]).get(checkouts[part] / data):
             parser.error(f"{checkouts[part] / data} has no files")
-    if small := trial(machine, wanted):
-        # Beside the set, which must not count it.
-        aside = out.with_name(f"{out.name}-trial")
-        lacking = measure(small, checkouts, aside, args.lock, machine, runs=1)
-        results = [str(path) for part in dict.fromkeys(cell.part for cell in small) if (path := checkouts[part] / aside).exists()]
-        check = ["uv", "run", "--no-sync", "python", "scripts/publish_benchmarks.py", "accept", *dict.fromkeys(results)]
-        if lacking or subprocess.run(check, cwd=REPO_ROOT).returncode:
-            sys.exit("\n".join([*lacking, "The trial failed, so nothing else was measured."]))
-        print("== The trial is complete, and the page script accepts it.", flush=True)
+    # Beside the set, which must not count it.
+    aside = out.with_name(f"{out.name}-trial")
+    lacking = measure(small, checkouts, aside, args.lock, machine, runs=1)
+    results = [str(path) for part in dict.fromkeys(cell.part for cell in small) if (path := checkouts[part] / aside).exists()]
+    check = ["uv", "run", "--no-sync", "python", "scripts/publish_benchmarks.py", "accept", *dict.fromkeys(results)]
+    if lacking or subprocess.run(check, cwd=REPO_ROOT).returncode:
+        sys.exit("\n".join([*lacking, "The trial failed, so nothing else was measured."]))
+    print("== The trial is complete, and the page script accepts it.", flush=True)
     measure(wanted, checkouts, out, args.lock, machine)
     if lacking := missing(checkouts, out, wanted):
         sys.exit("\n".join([*lacking, "This is not complete."]))

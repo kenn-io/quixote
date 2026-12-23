@@ -31,6 +31,7 @@ TIMES = {"duckdb": 200.0, CACHED: 150.0, OPENED: 100.0, "quixote": 90.0}
 
 def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]], *, clickbench: bool = False, clients: dict | None = None,
                 options: dict | None = None, condition: str | None = WARM_SESSION, first_core: int = 0, other_cpus: float = 0.01,
+                turns: list[float] | None = None, version: str = "1.0",
                 temporary: str = "ext4", commit: str = MAIN, **changes) -> None:
     """One suite in which every query of a run takes the given time, or the given samples."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -40,9 +41,11 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
         middle = sorted(samples)[1]
         queries = [{"query": f"Q{n:02d}", "status": "pass", "median_ms": middle, "samples_ms": samples,
                     **({"peak_working_bytes": 300 << 20} if engine == OPENED else {}),
+                    # Ten seconds each, during which other programs used that many CPUs.
+                    **({} if turns == [] else {"turn": {"wall_s": 10.0, "cpu_s": 9.0, "other_cpu_s": 10 * (turns[n] if turns and n < len(turns) else 0.0)}}),
                     **({"register_ms": [ms / 10 for ms in samples]} if condition == FIRST_RUN else {})}
                    for n in (range(43) if clickbench else range(1, 23))]
-        raw = json.dumps({**named, "engine": engine, "version": "1.0", "threads": threads, "runs": 3, "queries": queries,
+        raw = json.dumps({**named, "engine": engine, "version": version, "threads": threads, "runs": 3, "queries": queries,
                           "total_median_ms": len(queries) * middle,
                           "settings": {"options": CONFIGURATIONS[engine].options if engine in CONFIGURATIONS and options is None else options}}).encode()
         name = result_name(engine, threads, condition) if condition else f"{engine}-{threads}t.json"
@@ -55,7 +58,7 @@ def write_suite(directory: Path, runs: dict[tuple[str, int], float | list[float]
     checks = {engine: {"ok": True, "version": "1.0", "threads": 64, "script_ms": 3300.0, "client_ms": 3000.0,
                        **({"explained": "Its client has another allocator."} if engine.startswith("datafusion") else {})}
               for engine, _ in runs if engine.startswith(("duckdb", "datafusion")) and condition == WARM_SESSION}
-    reads = {engine: {"most_footers": {"count": 2 if engine == "duckdb" else 1, "query": "Q21", "file": "x"}}
+    reads = {engine: {"threads": 64, "most_footers": {"count": 2 if engine == "duckdb" else 1, "query": "Q21", "file": "x"}}
              for engine, _ in runs if engine.startswith(("duckdb", "quixote"))}
     suite = {**named, "source": {"commit": commit, "dirty": False}, "host": HOST, "dataset_sha256": "a" * 64, "manifest_sha256": "1" * 64,
              "timed_runs": 3, "pin": "physical", "numa_node": 0, "io_threads": "default", "memory_limit": "default", "runs": records,
@@ -246,7 +249,7 @@ def test_a_missing_query_or_a_wrong_answer_is_refused(data: Path, edit, message:
     ({"other_cpus": 6.0}, "other processes used"),
     ({"temporary": "tmpfs"}, "temporary files went into memory"),
     ({"first_core": 64}, "other cores at 64 threads"),
-    ({"clients": {CACHED: {"ok": False, "version": "1.0"}}}, "slower than its own client"),
+    ({"clients": {CACHED: {"ok": False, "version": "1.0", "threads": 64}}}, "slower than its own client"),
     ({"runs": {("chdb-fresh-plans", 64): 100.0}, "data_scale": "100", "dirty": True}, None),
 ])
 def test_a_round_that_cannot_be_trusted_is_refused(data: Path, suite: dict, message: str | None):
@@ -289,18 +292,48 @@ def test_no_round_is_there_twice_and_none_is_left_out(data: Path):
         publish.collect(data)
 
 
-def test_a_changed_setting_needs_the_defaults_beside_it_and_a_review(data: Path):
-    write_suite(data / "new", {("datafusion-metadata-cache", 64): 120.0})
-    path = data / "new" / result_name("datafusion-metadata-cache", 64, WARM_SESSION)
-    path.write_text(path.read_text().replace('"version": "1.0"', '"version": "2.0"'))
-    change(data / "new", lambda suite: suite["runs"][0].update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+@pytest.mark.parametrize("engine, files", [("chdb", V2), ("datafusion-metadata-cache", {})])
+def test_no_engine_changes_its_version_within_a_set(data: Path, engine: str, files: dict):
+    write_suite(data / "new", {(engine, 64): 120.0}, version="2.0", **files)
     describe(data, "new")
-    with pytest.raises(ValueError, match="datafusion-metadata-cache 2.0, but no suite of this benchmark has the defaults, datafusion"):
+    with pytest.raises(ValueError, match=f"{engine} 2.0, and another result has 1.0"):
         publish.collect(data)
-    describe(data)
+
+
+def test_a_changed_setting_needs_the_defaults_beside_it_and_a_review(data: Path):
+    for path in (data / "set").rglob("suite.json"):
+        change(path.parent, lambda suite: suite.update(runs=[r for r in suite["runs"] if r["engine"] != "datafusion"]))
+        for report in path.parent.glob("datafusion-64t-*.json"):
+            report.unlink()
+    with pytest.raises(ValueError, match="no suite of this benchmark has the defaults, datafusion"):
+        publish.collect(data)
+    write_set(data)
     (data / "review.md").write_text("\n")
     with pytest.raises(ValueError, match="review.md is empty"):
         publish.collect(data)
+
+
+@pytest.mark.parametrize("turns, message", [
+    ([0.0, 0.7, 0.1, 0.8, 0.0], "other programs kept 0.53 CPUs busy for 20 seconds beside duckdb-metadata-cache"),
+    ([], "no record of other programs during each query"),
+])
+def test_a_busy_stretch_counts_although_the_whole_run_was_quiet(data: Path, turns: list[float], message: str):
+    write_suite(data / "new", {(CACHED, 64): 150.0}, turns=turns)
+    describe(data, "new")
+    with pytest.raises(ValueError, match=message):
+        publish.collect(data)
+
+
+def test_files_that_matter_at_one_thread_count_have_a_row(data: Path):
+    for number in (1, 2):
+        path = round_of(data, name="tpch-100-v2", number=number) / result_name("polars", 8, WARM_SESSION)
+        report = json.loads(path.read_text())
+        for query in report["queries"]:
+            query.update(median_ms=query["median_ms"] / 2, samples_ms=[ms / 2 for ms in query["samples_ms"]])
+        path.write_text(json.dumps({**report, "total_median_ms": report["total_median_ms"] / 2}))
+        change(path.parent, lambda suite: next(r for r in suite["runs"] if r["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    table = publish.render(f"threads {WARM}", publish.collect(data))
+    assert "| Polars plans 1.0 | v1 | 2.67 s | 16.00 s |\n| Polars plans 1.0 | v2 | 2.67 s | 8.00 s |" in table
 
 
 def _older(data: Path, directory: Path, condition: str = WARM_SESSION, **more) -> None:
@@ -327,12 +360,15 @@ def test_a_result_without_a_condition_counts_only_if_its_checksum_is_listed(data
     (data / "published.toml").write_text(text)
     with pytest.raises(ValueError, match="no engine reports"):
         chdb()
-    write_suite(data / "old", {("chdb", 64): 121.0, ("polars", 64): 121.0}, condition=None)
+    write_suite(data / "old", {("chdb", 64): 121.0, ("polars", 64): 121.0}, condition=None, turns=[], file_reads={
+        "chdb": {"threads": 64, "most_footers": {"count": 9, "query": "Q01", "file": "x"}}})
     _older(data, data / "old", set_aside="Other programs used 2.6 CPUs for 20 seconds.")
     entries = json.loads((data / "older.json").read_text())
     next(e for e in entries["results"] if "polars" in e["file"]).pop("set_aside")
     (data / "older.json").write_text(json.dumps(entries))
     assert sorted(chdb()) == [2.64, 2.666, 2.693]
+    # Nor does what the suite recorded beside it.
+    assert "chdb" not in publish.collect(data)["reads"]["tpch-100/warm-session"]
 
 
 @pytest.mark.parametrize("change_entry", [{"condition": "warm"}, {"load": ""}])

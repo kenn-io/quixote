@@ -37,6 +37,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, configurations_of, ran_as_configured  # noqa: E402
+from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
 from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
@@ -111,7 +112,7 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
     clickbench = suite.get("benchmark") == "clickbench"
     loaded = (charts._load_single_clickbench if clickbench else charts._load_single_scaling)(directory, older=older)
     host = suite["host"]
-    machine = MACHINES[host["cpu_model"], host["visible_cpus"]].name
+    machine = MACHINES[host["cpu_model"], host["visible_cpus"]]
     if suite["pin"] != "physical" and not charts._is_macos_suite(suite):
         raise ValueError(f"{directory}: the engines were not bound to cores, so nobody can say how many they had")
     if any(report.get("summary", {}).get("simd_ok") is False for series in loaded["reports"].values() for report in series.values()):
@@ -119,6 +120,12 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
     for engine, series in loaded["reports"].items():
         if not all(ran_as_configured(engine, report) for report in series.values()):
             raise ValueError(f"{directory}: {engine} ran with other settings than benchmarks/engines.py has, which the page would show")
+        for report in series.values():
+            # The list of older results says what is known about them.
+            if (most := busiest_stretch(report)) is None and not report["older"]:
+                raise ValueError(f"{directory}: {engine} has no record of other programs during each query; run the suite with --lock")
+            if (most or 0.0) > machine.background_cpus:
+                raise ValueError(f"{directory}: other programs kept {most:.2f} CPUs busy for 20 seconds beside {engine}")
         limits = {name: suite[name] for name in ("io_threads", "memory_limit", "query_memory_limit", "max_spill_bytes") if name in suite}
         if engine in QUIXOTE and not set(limits.values()) <= {"default", "none"}:
             raise ValueError(f"{directory}: Quixote ran with limits of ours, and not with its defaults: {limits}")
@@ -127,7 +134,7 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
     files = (suite.get("rewrite") or {}).get("parquet_version")
     # V1 files that DuckDB wrote are a control, not the published V1 files.
     files = {None: "v1", "V1": "v1-duckdb", "V2": "v2"}[files]
-    return {**loaded, "table": f"{'clickbench' if clickbench else 'tpch-' + suite['data_scale']}/{machine}/{condition_of(suite, directory)}/{files}"}
+    return {**loaded, "table": f"{'clickbench' if clickbench else 'tpch-' + suite['data_scale']}/{machine.name}/{condition_of(suite, directory)}/{files}"}
 
 
 def _pool(rounds: list[dict]) -> dict:
@@ -181,6 +188,7 @@ def collect(data: Path) -> dict:
     clients: dict[str, dict[str, dict[str, list[dict]]]] = {}
     reads: dict[str, dict] = {}
     cores: dict[tuple[str, int], list[int]] = {}
+    versions: dict[str, str] = {}
     for directory in directories:
         name, loaded = directory.relative_to(data).as_posix(), _load(directory, older)
         suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
@@ -194,18 +202,24 @@ def collect(data: Path) -> dict:
         for threads, cpus in loaded["placements"].items():
             if cores.setdefault((f"{benchmark}/{machine}", threads), cpus) != cpus:
                 raise ValueError(f"{name} used other cores at {threads} threads than the rounds before it")
-        for engine, check in suite.get("client_checks", {}).items():
+        # What a suite recorded beside a result counts only if the result does.
+        def recorded(field: str) -> list[tuple[str, dict]]:
+            return [(engine, entry) for engine, entry in suite.get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
+
+        for engine, check in recorded("client_checks"):
             if not check["ok"]:
                 raise ValueError(f"{name}: our script made {engine} slower than its own client did")
             clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
                 {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
-        for engine, count in suite.get("file_reads", {}).items():
+        for engine, count in recorded("file_reads"):
             reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], spec), count["most_footers"])
         for engine, series in loaded["reports"].items():
             shown = _name(engine, loaded["commits"][engine], spec)
             version = "" if "@" in shown else f"main ({spec['main'][:8]})" if engine in QUIXOTE else loaded["versions"][engine]
-            if table["engines"].setdefault(shown, {"version": version, "threads": {}})["version"] != version:
-                raise ValueError(f"{name}: {engine} {version} is not the version of the other rounds, {table['engines'][shown]['version']}")
+            family = CONFIGURATIONS[engine].engine if engine in CONFIGURATIONS else shown
+            if versions.setdefault(family, version) != version:
+                raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
+            table["engines"].setdefault(shown, {"version": version, "threads": {}})
             for threads, report in series.items():
                 pooled.setdefault((loaded["table"], shown, threads), []).append(report)
     for (table, engine, threads), rounds in sorted(pooled.items(), key=lambda item: -item[0][2]):
@@ -216,7 +230,7 @@ def collect(data: Path) -> dict:
             raise ValueError(f"the files of {name} were not made from the v1 files beside them")
         for engine, result in table["engines"].items():
             defaults = configurations_of(CONFIGURATIONS[engine].engine)[0] if engine in CONFIGURATIONS else engine
-            if not any(t["engines"].get(defaults, {}).get("version") == result["version"] for n, t in tables.items()
+            if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
     if lacking := _missing(tables, clients, spec["release"]):
@@ -264,7 +278,7 @@ class Pages:
     def _rows(self, place: str) -> list[tuple[str, str, dict]]:
         """(engine, files, result) for each engine on one machine, v1 before v2.
 
-        An engine that takes as long with the v2 files as with the v1 files has one row.
+        An engine that takes as long with the v2 files as with the v1 files, at every thread count, has one row.
         """
         tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
         rows = []
@@ -275,8 +289,8 @@ class Pages:
                 v1, v2 = (tables[files].get(engine) for files in ("v1", "v2"))
                 if not v1 or not v2:
                     raise ValueError(f"there is no result for {engine} in {place}")
-                top = str(max(map(int, v1["threads"])))
-                rows += [(engine, "v1", v1)] + ([] if _equal(v1["threads"][top], v2["threads"][top]) else [(engine, "v2", v2)])
+                same = all(_equal(cell, v2["threads"][n]) for n, cell in v1["threads"].items() if n in v2["threads"])
+                rows += [(engine, "v1", v1)] + ([] if same else [(engine, "v2", v2)])
         return rows
 
     def _without_v2(self, rows: list[tuple[str, str, dict]]) -> list[str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -109,10 +110,11 @@ class Suites:
         monkeypatch.setattr(whole_set, "REPO_ROOT", self.main)
         monkeypatch.setattr("benchmarks.tpch.harness.host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
         monkeypatch.setattr(whole_set.subprocess, "run", self.run)
+        monkeypatch.setattr(whole_set, "physical_cores", lambda node: [])  # Asking the system before every suite takes a while.
         self.arguments = ["whole_set.py", "--out", str(OUT), "--release", str(self.release), "--lock", str(tmp_path / "lock")]
         self.monkeypatch = monkeypatch
         for checkout in (self.main, self.release):
-            for cell in whole_set.cells(machine):
+            for cell in (*whole_set.cells(machine), *whole_set.trial(whole_set.cells(machine))):
                 tables = checkout / whole_set.data_directory(cell.data, cell.files) / "tables"
                 tables.mkdir(parents=True, exist_ok=True)
                 (tables / "a.parquet").touch()
@@ -120,6 +122,10 @@ class Suites:
     def start(self, *more: str) -> None:
         self.monkeypatch.setattr(sys, "argv", [*self.arguments, *more])
         whole_set.main()
+
+    def ran(self) -> list[dict[str, str]]:
+        """The options of every suite that was started."""
+        return [option for _, _, option in self.calls if "--engines" in option]
 
     def run(self, command: list[str], cwd: Path) -> subprocess.CompletedProcess:
         option = dict(zip(command, command[1:]))
@@ -140,10 +146,11 @@ class Suites:
 CLICKBENCH = Machine("one", "One", (8, 4, 2), ("clickbench",), 0.5)
 
 
-@pytest.mark.parametrize("fails", [0, 1, 1000])
-def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path, monkeypatch, capsys, fails: int):
-    suites = Suites(tmp_path, monkeypatch, CLICKBENCH, lambda number, command: number <= fails)
-    if fails > 1:
+@pytest.mark.parametrize("fails", ["never", "once", "after the trial"])
+def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path, monkeypatch, capsys, fails: str):
+    suites = Suites(tmp_path, monkeypatch, CLICKBENCH, lambda number, command: {
+        "never": False, "once": number == 1, "after the trial": "--runs" in command and command[command.index("--runs") + 1] == "3"}[fails])
+    if fails == "after the trial":
         with pytest.raises(SystemExit, match="This is not complete"):
             suites.start()
     else:
@@ -151,31 +158,37 @@ def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path
         assert capsys.readouterr().out.endswith("The set is complete.\n")
     assert {cwd for cwd, *_ in suites.calls} == {suites.main, suites.release}
     suites.start("--missing")
-    assert ("nothing" in capsys.readouterr().out) == (fails <= 1)
+    assert ("nothing" in capsys.readouterr().out) == (fails != "after the trial")
 
 
 def test_a_part_can_be_measured_alone(tmp_path: Path, monkeypatch, capsys):
     suites = Suites(tmp_path, monkeypatch, CLICKBENCH)
     suites.start("--part", "others", "--condition", "first-run")
     assert capsys.readouterr().out.endswith("This part of the set is complete.\n")
-    assert suites.calls and not any("quixote" in o["--engines"] or o["--condition"] != FIRST_RUN for *_, o in suites.calls)
+    assert suites.ran() and not any("quixote" in o["--engines"] or o["--condition"] != FIRST_RUN for o in suites.ran())
     suites.calls.clear()
     suites.start("--part", "others", "--threads", "8", "--threads", "2")
-    assert {o["--threads"] for *_, o in suites.calls if o["--condition"] == WARM_SESSION} == {"8", "2"}
+    assert {o["--threads"] for o in suites.ran() if o["--condition"] == WARM_SESSION} == {"8", "2"}
+    with pytest.raises(SystemExit):
+        suites.start("--threads", "3")
+    assert "no part of the set" in capsys.readouterr().err
     suites.arguments = [a for a in suites.arguments if a not in ("--release", str(suites.release))]
     with pytest.raises(SystemExit):
         suites.start()
     assert "the release needs --release" in capsys.readouterr().err
 
 
-def test_a_set_starts_with_a_trial_that_the_page_script_accepts(tmp_path: Path, monkeypatch, capsys):
-    suites = Suites(tmp_path, monkeypatch, SMALL)
+@pytest.mark.parametrize("machine", [SMALL, CLICKBENCH], ids=["with SF 1", "without SF 1"])
+def test_a_set_starts_with_a_trial_that_the_page_script_accepts(tmp_path: Path, monkeypatch, machine: Machine):
+    suites = Suites(tmp_path, monkeypatch, machine)
     suites.start()
     accepted = next(i for i, (_, command, _) in enumerate(suites.calls) if "accept" in command)
     before, after = suites.calls[:accepted], suites.calls[accepted + 1:]
     assert {(o["--data-dir"], o["--runs"], o["--threads"]) for *_, o in before} == {("build/tpch-data/sf1", "1", "8")}
     assert {o["--condition"] for *_, o in before} == {FIRST_RUN, WARM_SESSION} and {cwd for cwd, *_ in before} == {suites.main, suites.release}
     assert suites.calls[accepted][1][-2:] == [str(checkout / "build/set-trial") for checkout in (suites.main, suites.release)]
+    engines = {(cwd, engine) for cwd, _, o in after for engine in o["--engines"].split(",")}
+    assert {(cwd, engine) for cwd, _, o in before for engine in o["--engines"].split(",")} == engines
     # The set does not count the trial.
     assert after and all(o["--runs"] == "3" and "trial" not in o["--out-dir"] for *_, o in after)
 
@@ -189,16 +202,23 @@ def test_nothing_else_is_measured_after_a_failed_trial(tmp_path: Path, monkeypat
     assert all(o.get("--runs", "1") == "1" for *_, o in suites.calls)
 
 
+def test_main_can_come_from_another_checkout(tmp_path: Path, monkeypatch):
+    # A suite goes on only at the commit where it began, so the other engines stay where they are.
+    suites, chosen = Suites(tmp_path, monkeypatch, SMALL), tmp_path / "chosen"
+    shutil.copytree(suites.main, chosen)
+    suites.start("--main", str(chosen))
+    ours = {cwd: {engine for c, _, o in suites.calls if c == cwd and "--engines" in o for engine in o["--engines"].split(",")}
+            for cwd in (suites.main, chosen, suites.release)}
+    assert "quixote-sql-open-keys" in ours[chosen] and all("quixote" in engine for engine in ours[chosen] | ours[suites.release])
+    assert "duckdb" in ours[suites.main] and not any("quixote" in engine for engine in ours[suites.main])
+
+
 def test_missing_files_stop_the_command_before_it_measures(tmp_path: Path, monkeypatch, capsys):
     suites = Suites(tmp_path, monkeypatch, SMALL)
     (suites.release / "build/clickbench-data/partitioned-v2/tables/a.parquet").unlink()
     with pytest.raises(SystemExit):
         suites.start()
     assert "partitioned-v2 has no files" in capsys.readouterr().err and not suites.calls
-
-
-def _in_memory(path: Path) -> bool:
-    return first_run.read_missing([path]) == 0
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="the system cannot let go of a file")
@@ -208,14 +228,16 @@ def test_a_machine_with_little_memory_lets_go_of_the_other_files(tmp_path: Path)
         path.write_bytes(b"x" * (1 << 20))
         with path.open("rb") as file:
             os.fsync(file.fileno())  # Only then can the system drop it.
+    with other.open("rb") as file:
+        os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    if not first_run.read_missing([other]):
+        pytest.skip("this file system keeps its files in memory")
     link.hardlink_to(ours)
     assert whole_set.hold_in_memory([ours], [other], memory=5 << 20) == 0
-    assert _in_memory(ours) and _in_memory(other)
-    whole_set.hold_in_memory([ours], [link, other], memory=3 << 20)
-    kept = _in_memory(ours)
-    if _in_memory(other):
-        pytest.skip("this file system keeps its files in memory")
-    assert kept
+    assert first_run.read_missing([ours, other]) == 0  # All of them fit.
+    assert whole_set.hold_in_memory([ours], [link, other], memory=3 << 20) == 0
+    assert first_run.read_missing([ours]) == 0
+    assert first_run.read_missing([other]) == other.stat().st_size
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux can bind a process")

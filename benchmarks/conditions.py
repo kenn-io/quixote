@@ -55,4 +55,4 @@ def read_report(path: Path, older: dict[str, dict]) -> dict:
     """A report of a suite. Its condition comes from the list of older results only if it names none itself."""
     raw = path.read_bytes()
     report, known = json.loads(raw), older.get(hashlib.sha256(raw).hexdigest(), {})
-    return {"condition": known.get("condition"), "set_aside": known.get("set_aside"), **report}
+    return {"condition": known.get("condition"), "set_aside": known.get("set_aside"), **report, "older": bool(known)}
