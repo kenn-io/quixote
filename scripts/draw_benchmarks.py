@@ -18,9 +18,9 @@ INK = {"light": {"card": "#fafafa", "line": "#e4e4e7", "text": "#09090b", "muted
 COLORS = {name: dict(zip(("light", "dark"), colors)) for name, colors in {
     "Quixote SQL": ("#257de0", "#338ced"), "DuckDB": ("#f47230", "#e76624"), "Quixote plans": ("#00b894", "#00a888"),
     "ClickHouse local": ("#f2a600", "#d28e05"), "DataFusion": ("#ee7fac", "#e24d8b"), "Polars plans": ("#6a4ce2", "#9887ef"),
-    "chDB": ("#ec4647", "#eb6263")}.items()}
+    "chDB": ("#ec4647", "#eb6263"), "Acero plans": ("#008a17", "#0aac23")}.items()}
 SHAPES = {"Quixote SQL": "circle", "DuckDB": "square", "Quixote plans": "ring", "ClickHouse local": "triangle", "DataFusion": "diamond",
-          "Polars plans": "cross", "chDB": "wedge"}
+          "Polars plans": "cross", "chDB": "wedge", "Acero plans": "dash"}
 
 # One row of a chart: engine, files (v1 or v2), and seconds by thread count.
 Row = tuple[str, str, dict[int, float]]
@@ -65,7 +65,7 @@ class _Svg:
         engine, earlier = _engine(name)
         color, card = COLORS[engine][self.mode], self.ink["card"]
         path = {"circle": "M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z", "ring": "M-4 0a4 4 0 1 0 8 0a4 4 0 1 0 -8 0Z", "square": "M-4 -4H4V4H-4Z",
-                "triangle": "M0 -5L5 4H-5Z", "wedge": "M0 5L5 -4H-5Z", "diamond": "M0 -5L5 0L0 5L-5 0Z",
+                "triangle": "M0 -5L5 4H-5Z", "wedge": "M0 5L5 -4H-5Z", "dash": "M-6 -2.5H6V2.5H-6Z", "diamond": "M0 -5L5 0L0 5L-5 0Z",
                 "cross": "M-5 -2H-2V-5H2V-2H5V2H2V5H-2V2H-5Z"}[SHAPES[engine]]
         fill, stroke = (card, color) if SHAPES[engine] == "ring" else (color, card)
         self.lines.append(f'  <path transform="translate({x:.1f} {y:.1f})" d="{path}" fill="{fill}" stroke="{stroke}" stroke-width="2" paint-order="stroke"' + (f' opacity="{PALE}"' if earlier else "") + "/>")
@@ -155,7 +155,8 @@ def scaling(title: str, subtitle: str, footer: str, rows: list[Row], mode: str) 
         svg.text(x + 16, line + 4, engine, color="muted")
     for i, (files, lines) in enumerate(panels):
         start = left + i * (width + gap)
-        svg.text(start, top - 14, f"Files {files}", color="muted", weight=650)
+        if len(panels) > 1:
+            svg.text(start, top - 14, f"Files {files}", color="muted", weight=650)
         for tick in (t for t in grid if low <= t <= high):
             svg.rule(start, y(tick), start + width, y(tick))
             if i == 0:
