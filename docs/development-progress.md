@@ -1772,7 +1772,7 @@ measured on Apple Silicon.
 
   | Table | Footers | Before | After | Held until then |
   | --- | ---: | ---: | ---: | ---: |
-  | ClickBench, 100 files | 5.7 MB | 8.2 / 8.3 ms | 0.4 / 0.4 ms | 5.9 MB |
+  | ClickBench, 100 files | 5.7 MB | 8.2 / 8.3 ms | 0.7 / 0.7 ms | 5.9 MB |
   | ClickBench, one file, 763 row groups | 6.8 MB | 10.2 / 10.2 ms | 0.2 / 0.2 ms | 7.2 MB |
   | `lineitem`, SF 100 | 16.8 MB | 21.6 / 21.5 ms | 0.2 / 0.1 ms | 18.0 MB |
 
@@ -1780,8 +1780,8 @@ measured on Apple Silicon.
 
   - A file that changed less than two seconds before its registration is not kept.
     Some file systems count time in steps, so another change could go unnoticed.
-  - The statement opens each file to compare it, which takes about 0.2 ms of the time
-    saved for 100 files. NFS asks its server again when a file is opened, but may
+  - The statement opens each file to compare it. That takes 0.3 ms for 100 files more
+    than a look at each path. NFS asks its server again when a file is opened, but may
     answer a question about a path from its cache for some seconds. Not tried on NFS.
   - A session keeps at most 64 MiB of footers. `metadata_logical_bytes` counts them.
     A session that registers tables and never reads a file holds them until it closes.
