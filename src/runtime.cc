@@ -791,6 +791,9 @@ struct RuntimeState : MemoryObserver {
   }
   // Also for the end of a task. Then `slots` counts the tasks of its pool, and this worker stays counted while
   // it runs a hook or a cleanup, so that nobody queues work behind it. Releases the lock.
+  // Each task ends in here with the lock held. As a function of its own, it cost queries of 0.1 ms with 8 users
+  // 2 to 3 % more time, and GCC decides that by the size of the rare parts.
+  [[gnu::always_inline]]
   void Pump(std::unique_lock<std::mutex>& lock, std::size_t* slots) noexcept {
     for (;;) {
       bool call_hook = false;
