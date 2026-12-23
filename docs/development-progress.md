@@ -1644,7 +1644,11 @@ measured on Apple Silicon.
   The last file has one million rows, written by Quixote with bounds for all 105
   columns. Its footer has the shape of one file with all rows.
 
-@@ROUNDS@@
+  - Whole queries at 32 threads, tables from paths, all 65 answers verified:
+    ClickBench 9.24 s before and 8.76 s after in one round against `de5af6dd`,
+    10.19 to 10.33 s and 9.89 to 10.14 s in three rounds against `8d82b4bf`. TPC-H
+    SF 10 is level. At SF 100 and 64 threads, Q6 from a path falls from 280 to
+    230 ms and Q3 from 545 to 497 ms.
   - `metadata_logical_bytes` now counts what a scan holds: the footer, the
     positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
     footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
