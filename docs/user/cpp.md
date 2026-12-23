@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T23:55:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:28:31Z" }
 ---
 
 # C++
@@ -354,7 +354,9 @@ The details:
   threads can call it at once. It may wait and may use the session. If it plans SQL that
   makes the same call again, that statement fails with "cyclic call of table function".
 - **Cancelling.** This works as for the lookup of a table: `context.cancel()` tells `bind`
-  to give up. See [Cancel a lookup that waits](#cancel-a-lookup-that-waits).
+  to give up. See [Cancel a lookup that waits](#cancel-a-lookup-that-waits). It says nothing
+  about the rows, which come later: a query that is cancelled while it runs calls
+  `RequestCancel()` of its source, as for any table.
 - **Errors.** An exception from `bind` reaches the caller unchanged, unless the statement
   was cancelled. Then the statement says that.
 - **Names.** The rules are those of [scalar functions](#call-your-own-function): use a

@@ -21,7 +21,7 @@ Query detail::TableFunctionAccess::Bind(const BindContext& context, const TableF
   return function.bind(context, TableFunctionCall(std::move(data)));
 }
 
-const std::vector<Value>& TableFunctionCall::arguments() const noexcept { return data_->arguments; }
+std::span<const Value> TableFunctionCall::arguments() const noexcept { return data_->arguments; }
 
 const Value& TableFunctionCall::operator[](std::string_view parameter) const {
   for (size_t i = 0; i < data_->names.size(); ++i)
@@ -34,15 +34,11 @@ const Value& TableFunctionCall::operator[](std::string_view parameter) const {
 
 namespace quixote::sql {
 namespace {
-bool IsNumber(const Type& type) {
-  return type.integer_bits() || type.is_floating() || type.id() == TypeId::Decimal128;
-}
-
 // Whether SQL can take a value of this type for `type` without a CAST. The value decides if it does.
 bool CanConvert(const BoundVal& value, const Type& type) {
   if (value.is_untyped_null) return true;
   if (value.type.is_nested() || (value.type.is_floating() && type.id() == TypeId::Decimal128)) return false;
-  return (IsNumber(value.type) && IsNumber(type)) || ConvertsImplicitly(value, type);
+  return (IsNumeric(value.type) && IsNumeric(type)) || ConvertsImplicitly(value, type);
 }
 
 // The digits of a number that is written in decimal, and the power of ten of the last one that is not 0.
@@ -102,7 +98,7 @@ std::optional<Value> Convert(PlannerState& st, const BoundVal& value, const Type
     from = CoerceTo(st, std::move(from), to, pos);
     return FoldConstant(st.session, std::move(from.expr), to);
   };
-  const bool number = IsNumber(value.type) && value.type != type;
+  const bool number = IsNumeric(value.type) && value.type != type;
   std::optional<Expr> converted;
   try {
     converted = cast(value, type);

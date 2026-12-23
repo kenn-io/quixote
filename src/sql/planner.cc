@@ -253,8 +253,8 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   return q;
 }
 
-// Thrown only during InferParameterTypes when a table function path parameter has no bound
-// value yet, after recording its expected Utf8 type.
+// Thrown only while the types of parameters are found, when an argument of a table function has no
+// value yet. The type that the function expects is recorded before.
 struct UnboundTableParam {};
 
 std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& ref, std::string_view format) {

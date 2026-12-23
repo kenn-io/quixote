@@ -2,6 +2,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,8 +31,9 @@ struct TableFunctionParameter {
 // One call of a table function in a statement. It can be copied, and a copy can outlive the call.
 class QUIXOTE_EXPORT TableFunctionCall {
  public:
-  // One value for each parameter, in order and of its type. Each can be NULL.
-  const std::vector<Value>& arguments() const noexcept;
+  // One value for each parameter, in order and of its type. Each can be NULL. They live as long as
+  // this call or a copy of it.
+  std::span<const Value> arguments() const noexcept;
   // The argument for the parameter of this name, in any ASCII case. Fails if there is none.
   const Value& operator[](std::string_view parameter) const;
 
