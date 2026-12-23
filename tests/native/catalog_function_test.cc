@@ -874,7 +874,7 @@ void TheEndDecidesForReads() {
   Fixture f;
   // Planning a file comes after the last chance that a lookup has, and before the error.
   int planned = 0;
-  detail::CatalogAccess::SetFormatHooks(f.session, "parquet", {.scan = [&](const Session& session, const auto&) {
+  detail::CatalogAccess::SetFormatHooks(f.session, "parquet", {.scan = [&](const Session& session, const auto&...) {
     ++planned;
     f.session.Cancel();
     return session.FromTable(Reviews({1}, {1}));
@@ -1222,7 +1222,7 @@ void ListingAsksNoHost() {
 void CancelEndsTheSearchForTypes() {
   Fixture f;
   int planned = 0;
-  detail::CatalogAccess::SetFormatHooks(f.session, "parquet", {.scan = [&](const Session& session, const auto&) {
+  detail::CatalogAccess::SetFormatHooks(f.session, "parquet", {.scan = [&](const Session& session, const auto&...) {
     if (++planned == 1) f.session.Cancel();
     return session.FromTable(Reviews({1}, {1}));
   }, .inspect = {}, .write = {}});
