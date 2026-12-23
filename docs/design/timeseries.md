@@ -2,7 +2,7 @@
 type: Explanation
 title: "Time series operators"
 description: "Explain how operators find rows by series and time, and what they need from their input."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:02:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:02:05Z" }
 ---
 
 # Time series operators
