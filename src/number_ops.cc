@@ -108,6 +108,8 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
       if (to.least <= least && to.greatest >= greatest) return run(same);
       return run(same, [to](int64_t a, int64_t) { return a < to.least || a > to.greatest; });
     }
+    case Op::Divide:  // a DOUBLE for whole numbers too
+      return run([](int64_t a, int64_t b) { return ToLane(static_cast<double>(a) / static_cast<double>(b)); });
     case Op::Modulo:
       return run(Remainder, [](int64_t, int64_t b) { return b == 0; });
     case Op::IntDivide:
@@ -177,14 +179,16 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
       return int64_t{x > 0} - int64_t{x < 0};
     });
     case Op::Cast: {
-      if (expr.type == Type::Float64)
-        return run([](int64_t a, int64_t) { return ToLane(static_cast<double>(FromLane<Float>(a))); });
-      if (expr.type == Type::Float32)
-        return run([](int64_t a, int64_t) { return ToLane(static_cast<float>(FromLane<Float>(a))); },
+      if constexpr (sizeof(Float) == 4) {
+        if (expr.type == Type::Float64)
+          return run([](int64_t a, int64_t) { return ToLane(static_cast<double>(FromLane<float>(a))); });
+      } else if (expr.type == Type::Float32) {
+        return run([](int64_t a, int64_t) { return ToLane(static_cast<float>(FromLane<double>(a))); },
                    [](int64_t a, int64_t) {
-                     const auto x = FromLane<Float>(a);
+                     const auto x = FromLane<double>(a);
                      return std::isfinite(x) && !std::isfinite(static_cast<float>(x));
                    });
+      }
       if (!HasLanes(expr.type)) return false;
       const auto to = RangeOf(expr.type);
       const auto convert = [&](const auto& whole) {
@@ -203,15 +207,6 @@ bool VisitFloatOperator(const BoundExpr& expr, const Run& run) {
     default: return false;
   }
 }
-
-// A quotient is a DOUBLE for whole numbers too.
-void Divide(const Type& left, const Type& right, uint64_t count, Block& a, Block& b, int64_t* to) {
-  for (auto [type, lanes] : {std::pair{&left, &a}, std::pair{&right, &b}})
-    if (type->integer_bits())
-      for (uint64_t i = 0; i < count; ++i) (*lanes)[i] = ToLane(static_cast<double>((*lanes)[i]));
-  for (uint64_t i = 0; i < count; ++i)
-    to[i] = ToLane(FromLane<double>(a[i]) / FromLane<double>(b[i]));
-}
 }  // namespace
 
 bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count,
@@ -219,16 +214,15 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   if (!CanLoad(left) || (expr.right && !CanLoad(right))) return false;
   const auto& type = expr.left->type;
   const auto& other = expr.right ? expr.right->type : type;
-  const auto number = [](const Type& type) { return HasLanes(type) || type == Type::Float64; };
-  const bool divide = expr.op == Op::Divide && number(type) && number(other);
-  if (!divide && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
+  if (!(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
   };
   // Out here, so that a compiler does not make room for them once for each operator.
-  Block a, b{}, result;
-  // Calls block(rows, a, b, result) for each block, and puts the results in their places.
+  Block a, b, result;
+  // Calls block(rows, a, b, result) for each block, and puts the results in their places. An operator with one
+  // operand gets it as `b` too, and does not look.
   const auto each = [&](const auto& block) {
     const auto total = selection ? selection->size() : count;
     for (uint64_t at = 0; at < total; at += kBlock) {
@@ -237,14 +231,11 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       if (expr.right) Load(right, rows, b);
       if (validity) for (uint64_t i = 0; i < rows.count; ++i) bits::SetBitTo(validity, rows[i], valid(rows[i]));
       auto* to = selection ? result.data() : values + at;
-      block(rows, a, b, to);
+      block(rows, a, expr.right ? b : a, to);
       if (selection) for (uint64_t i = 0; i < rows.count; ++i) values[rows.selected[i]] = to[i];
     }
     return true;
   };
-  if (divide) return each([&](const Rows& rows, Block& a, Block& b, int64_t* to) {
-    Divide(expr.left->type, expr.right->type, rows.count, a, b, to);
-  });
   const bool null_instead = expr.op == Op::Cast && (expr.value & 2);  // TRY_CAST
   const auto run = [&](const auto& value, const auto&... fails) {
     return each([&](const Rows& rows, const Block& a, const Block& b, int64_t* to) {

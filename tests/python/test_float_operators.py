@@ -17,7 +17,8 @@ ROWS = 700  # more than two of the blocks that the engine evaluates at once
 INF, NAN = math.inf, math.nan
 TYPES = {"double": (pa.float64(), qe.Type.float64, "<d"), "float": (pa.float32(), qe.Type.float32, "<f")}
 SPECIAL = [0.0, -0.0, INF, -INF, NAN, 1.0, -1.0, 0.5, -0.5, 1.5, 2.5, -2.5, 1e-310, 5e-324, 1.7e308, -1.7e308, 3e38, 1e-45,
-           2.0**31, -(2.0**31), 2.0**31 - 1, 2.0**63, -(2.0**63), 2.0**53 + 2, 0.1, 1e16]  # fmt: skip
+           2.0**31, -(2.0**31), 2.0**31 - 1, 2.0**63, -(2.0**63), 2.0**53 + 2, 0.1, 1e16, -5e-324, -1e-310, -1e-45,
+           127.5, 126.5, -128.5, -128.51, -0.6, 2.0**32, 2.0**32 - 1, 2.0**63 - 1024, -(2.0**63) - 2048]  # fmt: skip
 
 
 def narrow(value, kind):
@@ -131,7 +132,7 @@ def test_operators(session, kind, operator):
     check(session, random.Random(f"{kind} {operator}"), kind, build, model, operator in UNARY)
 
 
-INTEGERS = {"int8": (-(2**7), 2**7 - 1), "int32": (-(2**31), 2**31 - 1), "int64": (-(2**63), 2**63 - 1),
+INTEGERS = {"int8": (-(2**7), 2**7 - 1), "int16": (-(2**15), 2**15 - 1), "uint16": (0, 2**16 - 1), "int32": (-(2**31), 2**31 - 1), "int64": (-(2**63), 2**63 - 1),
             "uint8": (0, 2**8 - 1), "uint32": (0, 2**32 - 1), "uint64": (0, 2**64 - 1)}  # fmt: skip
 
 
@@ -157,19 +158,40 @@ def test_sql_rounds_half_to_even(session, kind):
         session.sql("SELECT CAST(x AS TINYINT) FROM halves").collect()
 
 
+@pytest.mark.parametrize("kind", TYPES)
+def test_try_cast_gives_null_where_a_cast_fails(session, kind):
+    values = [narrow(v, kind) for v in SPECIAL * 20]
+    hidden = [i % 3 > 0 for i in range(len(values))]
+    session.register("special", pa.table({"x": array(values, hidden, TYPES[kind][0], 0), "i": range(len(values))}))
+    for where, kept in (("", 1), (" WHERE i % 2 = 0", 2)):
+        got = pa.table(session.sql("SELECT TRY_CAST(x AS BIGINT) AS b, TRY_CAST(x AS UTINYINT) AS u, TRY_CAST(x AS FLOAT) AS f "
+                                   f"FROM special{where} ORDER BY i").collect())  # fmt: skip
+        rows = [(v, k) for i, (v, k) in enumerate(zip(values, hidden, strict=True)) if i % kept == 0]
+        for name, (least, greatest) in {"b": INTEGERS["int64"], "u": INTEGERS["uint8"]}.items():
+            whole = [round(v) if k and math.isfinite(v) and least <= round(v) <= greatest else None for v, k in rows]
+            assert got[name].to_pylist() == whole
+        near = [narrow(v, "float") for v, _ in rows]
+        near = [n if k and math.isinf(n) == math.isinf(v) else None for n, (v, k) in zip(near, rows, strict=True)]
+        assert [key(x) for x in got["f"].to_pylist()] == [key(x) for x in near]
+
+
 def test_casts_between_float_and_double(session):
-    values = [v for v in SPECIAL if abs(v) < 3.5e38 or not math.isfinite(v)] * 30
+    # The last DOUBLE that rounds to the greatest FLOAT, and the first that is out of range.
+    last, first = float.fromhex("0x1.fffffeffffffffp127"), float.fromhex("0x1.ffffffp127")
+    values = [v for v in [*SPECIAL, last, -last] if abs(v) < first or not math.isfinite(v)] * 30
     wide = pa.table({"x": pa.array(values, pa.float64())})
     out = pa.table(session.from_arrow(wide).select(qe.col("x").cast(qe.Type.float32).alias("x")).collect())["x"]
     assert out.type == pa.float32() and [key(x) for x in out.to_pylist()] == [key(narrow(v, "float")) for v in values]
     back = session.from_arrow(pa.table({"x": out})).select(qe.col("x").cast(qe.Type.float64).alias("x"))
     assert [key(x) for x in pa.table(back.collect())["x"].to_pylist()] == [key(narrow(v, "float")) for v in values]
-    with pytest.raises(ValueError, match="cast overflow"):
-        session.from_arrow(pa.table({"x": [1.0] * 400 + [1e39]})).select(qe.col("x").cast(qe.Type.float32)).collect()
+    for value in (first, -first, 1e39):
+        with pytest.raises(ValueError, match="cast overflow"):
+            session.from_arrow(pa.table({"x": [1.0] * 400 + [value]})).select(qe.col("x").cast(qe.Type.float32)).collect()
 
 
 def test_integers_become_the_nearest_number(session):
-    values = [0, -1, 2**24 + 1, 2**53 + 1, -(2**53) - 1, 2**63 - 1, -(2**63), 2**62 + 2**37 + 1] * 40
+    # By way of DOUBLE, the last one would become the FLOAT below.
+    values = [0, -1, 2**24 + 1, 2**53 + 1, -(2**53) - 1, 2**63 - 1, -(2**63), 2**62 + 2**38 + 1] * 40
     query = session.from_arrow(pa.table({"i": pa.array(values, pa.int64())}))
     out = pa.table(query.select(qe.col("i").cast(qe.Type.float64).alias("d"), qe.col("i").cast(qe.Type.float32).alias("f")).collect())
     assert out["d"].to_pylist() == [float(v) for v in values]
@@ -204,6 +226,25 @@ def test_sums_add_in_order(session, where):
     assert pa.table(result).to_pylist() == [
         {"s": total, "a": total / len(kept), "lo": min(kept), "hi": max(kept), "c": len(kept)}
     ]
+
+
+@pytest.mark.parametrize("values", [SPECIAL, [-0.0, 0.0], [0.0, -0.0], [-0.0], [NAN, 1.0], [INF, 1.0], [None], []])
+def test_a_computed_value_is_aggregated_like_a_column(values):
+    table = pa.table({"x": pa.array(values * 9, pa.float64()), "zero": pa.array([0.0] * len(values) * 9, pa.float64())})
+    calls = "sum({0}) AS s, avg({0}) AS a, min({0}) AS lo, max({0}) AS hi, count({0}) AS c"
+    with qe.Session(qe.Runtime(cpu_threads=1)) as one:
+        one.register("t", table)
+        one.register("stored", pa.table(one.sql("SELECT x * 1.0::DOUBLE AS y FROM t").collect()))
+        computed = pa.table(one.sql(f"SELECT {calls.format('x * 1.0::DOUBLE')} FROM t").collect()).to_pylist()[0]
+        column = pa.table(one.sql(f"SELECT {calls.format('y')} FROM stored").collect()).to_pylist()[0]
+        assert {k: key(v) for k, v in computed.items()} == {k: key(v) for k, v in column.items()}
+        # A division by zero that nobody reads is no error, and one that is read is.
+        hidden = one.sql("SELECT sum(CASE WHEN zero <> 0 THEN x // zero END) AS s, sum(x // 1.0::DOUBLE) AS t FROM t").collect()
+        assert pa.table(hidden)["s"].to_pylist() == [None]
+        assert pa.table(one.sql("SELECT sum(x // zero) AS s FROM t WHERE zero <> 0").collect())["s"].to_pylist() == [None]
+        if values and values[0] is not None:
+            with pytest.raises(ValueError, match="division"):
+                one.sql("SELECT sum(x // zero) FROM t").collect()
 
 
 @pytest.mark.parametrize("kind", TYPES)
