@@ -112,11 +112,12 @@ def test_repeated_subqueries_have_a_limit(session, level):
     ("SELECT k FROM x x0 WHERE EXISTS ({sql})", "SELECT EXISTS ({sql}) AS a FROM x x{i} WHERE x{i}.k = x{o}.k AND a AND a"),
 ], ids=["alias", "correlated"])
 def test_a_statement_with_two_faults_has_one_error(session, statement, level):
-    """It repeats its subqueries too often, and nests too deeply for a small stack. The stack decides which error it is."""
+    """It repeats its subqueries too often. For a small stack it can also nest too deeply, which depends on the compiler."""
     sql = "SELECT 1 FROM x"
     for i in range(40, 0, -1):
         sql = level.format(sql=sql, i=i, o=i - 1)
-    for kib, error in ((512, "SQL nesting depth exceeds limit"), (65536, "more than 20000 SELECTs to plan")):
+    too_many = "more than 20000 SELECTs to plan"
+    for kib, error in ((512, f"SQL nesting depth exceeds limit|{too_many}"), (65536, too_many)):
         with pytest.raises(ValueError, match=error):
             with_large_stack(lambda: session.sql(statement.format(sql=sql)), kib)
 
