@@ -393,8 +393,10 @@ bool SessionCatalog::UnregisterHost(std::string_view name) {
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
+  OpenedFilesMap opened;
   std::lock_guard lock(admission_);
   closed_ = true;
+  opened = TakeOpened();
   hosts.swap(hosts_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
@@ -409,6 +411,26 @@ FileFormatSqlHooks SessionCatalog::GetFormatHooks(std::string_view format) {
 void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks) {
   std::lock_guard lock(hooks_mutex_);
   format_hooks_[std::move(format)] = std::move(hooks);
+}
+
+void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> paths,
+                                 std::shared_ptr<const OpenedFiles> files) {
+  std::pair key(std::move(format), std::move(paths));
+  std::shared_ptr<const OpenedFiles> replaced;  // Released after the lock.
+  std::scoped_lock lock(admission_, opened_mutex_);
+  if (closed_) return;
+  if (const auto it = opened_.find(key); it != opened_.end()) {
+    replaced = std::move(it->second);
+    opened_.erase(it);
+  }
+  uint64_t bytes = files->bytes();
+  for (const auto& [_, other] : opened_) bytes += other->bytes();
+  if (bytes <= kMostOpenedBytes) opened_.emplace(std::move(key), std::move(files));
+}
+
+OpenedFilesMap SessionCatalog::TakeOpened() noexcept {
+  std::lock_guard lock(opened_mutex_);
+  return std::exchange(opened_, {});
 }
 
 std::string FileFormatLabel(std::string_view format) {

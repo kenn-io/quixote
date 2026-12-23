@@ -19,10 +19,19 @@ std::string FoldAscii(std::string_view text);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 
+// What a file format learned about files when they were registered, for the first statement that
+// reads them. Only the format knows what is inside. It holds no file open.
+struct OpenedFiles {
+  virtual ~OpenedFiles() = default;
+  virtual uint64_t bytes() const = 0;
+};
+using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
+
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
-  std::function<Query(const Session&, const std::vector<std::string>&)> scan;
+  // The last argument may be null. The format has to check that the files are still the same.
+  std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
   std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite,
                               ExecutionOptions, const std::function<bool()>& cancelled)>
@@ -213,6 +222,13 @@ class SessionCatalog {
   FileFormatSqlHooks GetFormatHooks(std::string_view format);
   void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
+  // Registering files reads their metadata, and the next statement needs it again. It takes
+  // everything that is here and drops what it does not read, so nothing stays for long. Until
+  // then a session holds at most kMostOpenedBytes. Files beyond that are read twice.
+  static constexpr uint64_t kMostOpenedBytes = 64 << 20;
+  void LeaveOpened(std::string format, std::vector<std::string> paths, std::shared_ptr<const OpenedFiles> files);
+  OpenedFilesMap TakeOpened() noexcept;
+
  private:
   bool owns_database_;
   mutable std::mutex admission_;
@@ -220,6 +236,8 @@ class SessionCatalog {
   std::shared_ptr<const HostCatalogs> hosts_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
+  std::mutex opened_mutex_;
+  OpenedFilesMap opened_;
 };
 
 // Internal access for file-format hooks, ADBC shared catalogs, and SQL planner.

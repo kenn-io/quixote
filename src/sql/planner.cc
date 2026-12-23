@@ -205,7 +205,9 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
                 const std::vector<std::string>& paths) {
   auto& opened = st.file_scans[{format, paths}];
   if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
-  Query q = hooks.scan(st.session, paths);
+  if (!st.left_open) st.left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
+  const auto left = st.left_open->extract({format, paths});
+  Query q = hooks.scan(st.session, paths, left ? left.mapped() : nullptr);
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }

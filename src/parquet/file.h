@@ -23,4 +23,7 @@ std::shared_ptr<File> OpenFile(const std::string& path);
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows);
+// RegisterParquet with a clock that is ahead by some seconds. The first statement gets the footers
+// of files that have not changed for a while, and a test cannot wait for that.
+void RegisterParquetAhead(Session&, std::string name, std::vector<std::string> paths, int64_t seconds);
 }  // namespace quixote::detail::parquet_scan
