@@ -77,19 +77,19 @@ def test_visible_order_does_not_depend_on_the_workers(files, workers, key, how):
 
 
 @pytest.mark.parametrize("nested", ["inner", "right_semi"])
-@pytest.mark.parametrize(("left_on", "right_on", "gathers"), [
-    ("key", "other", True), ("key", "id", False),
-    (["key", "none"], ["other", "zero"], True), (["key", "none"], ["id", "zero"], False),
-    (["key", "same"], ["id", "text"], True)])
-def test_only_a_sorted_key_keeps_the_small_batches_in_order(files, left_on, right_on, gathers, nested):
+@pytest.mark.parametrize(("left_on", "right_on"), [
+    ("key", "other"), ("key", "id"),
+    (["key", "none"], ["other", "zero"]), (["key", "none"], ["id", "zero"]),
+    (["key", "same"], ["id", "text"])])
+def test_answer_does_not_depend_on_the_order_of_the_build_side(files, left_on, right_on, nested):
+    """Nobody sees the order below the sums, so the keys decide how each build side is read.
+
+    tests/native/build_order_test.cc has that decision. The number of batches does not show it, because an
+    ordered scan combines small ones, and how many depends on the scheduler.
+    """
     expected = joined("inner", right_on if isinstance(right_on, str) else right_on[0])
     with qe.Runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit="1 GiB") as s:
         result = query(s, files, "inner", left_on, right_on, nested).select(
-            qe.count_rows().alias("n"), qe.col("u").sum().alias("u"), qe.col("row").sum().alias("row")).collect(profile=True)
+            qe.count_rows().alias("n"), qe.col("u").sum().alias("u"), qe.col("row").sum().alias("row")).collect()
     assert pa.table(result).to_pylist() == [
         {"n": len(expected), "u": sum(r[0] for r in expected), "row": sum(r[1] for r in expected)}]
-    # Only the facts have a filter. The step above it hands on 300 rows from 150 row groups.
-    operators = {op["id"]: op for op in result.profile.operators}
-    kept = next(op for op in operators.values() if op["name"] == "Filter")
-    scan = operators[kept["parent_id"]]
-    assert scan["rows_out"] == 300 and (scan["batches_out"] < GROUPS / 2) == gathers

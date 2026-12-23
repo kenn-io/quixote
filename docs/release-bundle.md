@@ -53,10 +53,12 @@ cmake --build build/cpp --parallel 4
 ./build/cpp/quixote_catalog
 ./build/cpp/quixote_catalog_cancel
 ./build/cpp/quixote_scalar_function
+./build/cpp/quixote_merge_sets
 ```
 
 Expected output: `total=36 rows=3`, then `events=5` and `largest=990`, then
-`lookup: eu.orders` and `total=55`, `cancelled`, then `most=2`. On Apple Silicon, use
+`lookup: eu.orders` and `total=55`, then `cancelled`, then `most=2`, then
+`home: visits=12, users=4` and `shop: visits=2, users=1`. On Apple Silicon, use
 `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake
 `parquet` component and link `Quixote::parquet` to read or write Parquet files.
