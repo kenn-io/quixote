@@ -308,18 +308,21 @@ two-phase plan, so it also helps queries that filter on their only payload.
   against the bound. The other columns decode only pages that hold a candidate,
   so an expensive string search runs on few rows. If more than half the rows of
   a batch remain, the next batches filter first as before.
+- **Text.** A text or binary key bounds row groups only, not single rows. The
+  bound holds the first 64 bytes of the string and whether more follow. If more
+  follow, only strings that differ within these bytes are excluded, because the
+  rest is unknown. Eight bytes would be too few: most URLs begin alike.
 - **Ties.** With one key, rows equal to the bound lose only if their slice
   starts after the bounding row. With several keys they always stay.
 - **Order.** The scan visits groups out of source order, so the channel to the
   top-K carries source positions on one context too.
 
-The bound applies when the first sort key is a plain integer, date or timestamp
-column, or a decimal of up to 18 digits stored in at most eight bytes. No
-predicate or projected value may be able to raise an error, because skipping a
-row would hide it. While the worst row's key is null there is no bound.
-Floating-point and string keys never publish one. Scans that receive join
-filters or share pages with another scan ignore the bound, and so does the
-Vortex scan.
+The bound applies when the first sort key is a plain integer, date, timestamp,
+text or binary column, or a decimal of up to 18 digits stored in at most eight
+bytes. No predicate or projected value may be able to raise an error, because
+skipping a row would hide it. While the worst row's key is null there is no
+bound. Floating-point keys never publish one. Scans that receive join filters or
+share pages with another scan ignore the bound, and so does the Vortex scan.
 
 ## Implementation choices and Linux measurements
 

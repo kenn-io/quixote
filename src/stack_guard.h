@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <new>
+#include <utility>
+
+// Queries nest as deep as their author likes, and most of the engine walks them with
+// functions that call themselves. No query may overflow the stack, so:
+// - A function that calls itself with a frame of more than about 500 bytes starts with
+//   CheckStack. Smaller ones rely on DepthLimit, which bounds a syntax tree when it is built.
+// - Trees behind shared pointers link their nodes with TreePtr, which destroys them in a
+//   loop, because a destructor cannot throw.
+// A main thread has 8 MiB on Linux and macOS and 1 MiB on Windows. A thread that a macOS
+// program starts has 512 KiB.
+namespace quixote::detail {
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define QUIXOTE_LARGE_FRAMES 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define QUIXOTE_LARGE_FRAMES 1
+#endif
+#endif
+#ifdef QUIXOTE_LARGE_FRAMES
+inline constexpr size_t kFrameScale = 4;
+#else
+inline constexpr size_t kFrameScale = 1;
+#endif
+// What the functions below a check may use. The largest frame in the engine is 12 KB. On Windows
+// an error is also handled here, with every destructor it runs, on top of the function that threw.
+// That took 36 KB in 30,000 random statements.
+inline constexpr size_t kStackReserve = kFrameScale * 64 * 1024;
+// The most that walking, copying or destroying a syntax tree takes for each level.
+inline constexpr size_t kStackPerLevel = kFrameScale * 640;
+
+// The bytes the calling thread can still use, or SIZE_MAX on a stack the system does not
+// know, such as that of a fiber.
+size_t StackLeft() noexcept;
+[[noreturn]] void ThrowStackDepth();
+
+// Throws when the stack is nearly used up. `levels` is the depth of the tree that remains.
+inline void CheckStack(size_t levels = 0) {
+  if (StackLeft() < kStackReserve + levels * kStackPerLevel) ThrowStackDepth();
+}
+
+// The depth a syntax tree may have on this thread, at most `most`. It leaves room to plan it.
+inline size_t DepthLimit(size_t most) noexcept {
+  const size_t left = StackLeft();
+  return left <= kStackReserve ? 0 : std::min(most, (left - kStackReserve) / (kFrameScale * 1024));
+}
+
+// Never destroys a value, where that would overflow the stack and there is no memory to avoid it.
+template <class T>
+void Abandon(T value) noexcept {
+  alignas(T) std::byte kept[sizeof(T)];
+  ::new (kept) T(std::move(value));
+}
+
+// Releases the root of a tree. A node that this frees hands its own children to the outermost
+// call, so the depth of the tree does not matter.
+void ReleaseTree(std::shared_ptr<const void> node) noexcept;
+
+// A link from a node of a tree to its child.
+template <class T>
+class TreePtr : public std::shared_ptr<T> {
+ public:
+  using std::shared_ptr<T>::shared_ptr;
+  TreePtr() = default;
+  TreePtr(std::shared_ptr<T> other) noexcept : std::shared_ptr<T>(std::move(other)) {}
+  TreePtr(const TreePtr&) = default;
+  TreePtr(TreePtr&&) noexcept = default;
+  TreePtr& operator=(const TreePtr&) = default;
+  TreePtr& operator=(TreePtr&&) noexcept = default;
+  ~TreePtr() {
+    if (this->get()) ReleaseTree(std::move(*this));
+  }
+};
+}  // namespace quixote::detail
+
+// Clang gives every variable of a function its own stack slot, also when no two of them live
+// at the same time. A function that calls itself and has many cases therefore puts each case
+// in a lambda marked with this, so that a call takes only the space of the case it runs:
+//   case Kind::Binary: return [&]() QUIXOTE_OWN_FRAME -> Result { ... }();
+#if defined(__GNUC__) || defined(__clang__)
+#define QUIXOTE_OWN_FRAME __attribute__((noinline))
+#else
+#define QUIXOTE_OWN_FRAME
+#endif

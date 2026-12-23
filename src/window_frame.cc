@@ -943,8 +943,8 @@ template <class Key>
 class DistinctInFrame : public FrameFunction {
  public:
   explicit DistinctInFrame(FunctionContext context)
-      : FrameFunction(std::move(context)), ids_(context_.resource.get()), rows_of_(context_.resource.get()),
-        tree_(context_.resource.get()) {}
+      : FrameFunction(std::move(context)), entries_(context_.resource.get()), ids_(context_.resource.get()),
+        rows_of_(context_.resource.get()), tree_(context_.resource.get()) {}
 
   Column Evaluate(const FunctionInput& input) override {
     const auto& function = context_.function;
@@ -984,18 +984,22 @@ class DistinctInFrame : public FrameFunction {
   }
 
  private:
+  struct Entry {
+    Key key;
+    size_t row;
+  };
   static constexpr uint32_t kNull = UINT32_MAX;
+  static constexpr size_t kKeptEntries = 4096;
 
   void Number(RowRange rows, ColumnCursor& column, const Interrupt& interrupt) {
-    struct Entry {
-      Key key;
-      size_t row;
-    };
     const auto count = rows.end - rows.begin;
     if (count >= kNull) throw EngineError(ErrorCode::ResourceLimit, "too many rows in a partition for DISTINCT");
     base_ = rows.begin;
     ids_.assign(count, kNull);
-    std::pmr::vector<Entry> entries(context_.resource.get());
+    // Reserving memory writes to counters that every thread shares. With a buffer of its own for
+    // each of a million small partitions, the threads mostly waited for those counters.
+    auto& entries = entries_;
+    entries.clear();
     entries.reserve(count);
     ForEachIn(rows, interrupt, [&](size_t row) {
       if (column.Valid(row)) entries.push_back({KeyAt(column, row), row});
@@ -1011,7 +1015,8 @@ class DistinctInFrame : public FrameFunction {
       ids_[entries[i].row - base_] = id;
     }
     const size_t values = entries.empty() ? 0 : size_t(id) + 1;
-    std::pmr::vector<Entry>(entries.get_allocator()).swap(entries);  // Make room for the counts.
+    if (entries.capacity() > kKeptEntries)
+      std::pmr::vector<Entry>(entries.get_allocator()).swap(entries);  // Make room for the counts.
     rows_of_.assign(values, 0);
     distinct_ = 0;
     sum_ = {};
@@ -1037,6 +1042,7 @@ class DistinctInFrame : public FrameFunction {
   }
 
   size_t base_ = 0;
+  std::pmr::vector<Entry> entries_;     // To sort the values of a partition.
   std::pmr::vector<uint32_t> ids_;      // For each row of the partition.
   std::pmr::vector<uint32_t> rows_of_;  // How many rows of the frame hold each value.
   std::pmr::vector<double> tree_;

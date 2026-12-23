@@ -135,6 +135,53 @@ int CompareBounds(Type type, std::string_view a, std::string_view b) {
   return cmp(x, y);
 }
 
+namespace {
+// Raises a cut prefix above every value that starts with it: the last byte
+// that can grow does, and the bytes after it go. Text stays valid UTF-8,
+// because a continuation byte below 0xBF or an ASCII byte below 0x7F can always
+// grow by one. False if no byte can grow.
+bool RaisePrefix(std::pmr::string& out, size_t start, bool text) {
+  while (out.size() > start) {
+    const auto last = uint8_t(out.back());
+    if (last != 0xff && !(text && (last == 0x7f || last == 0xbf))) {
+      out.back() = char(last + 1);
+      return true;
+    }
+    // Drop the whole character, down to its lead byte.
+    bool continues = false;
+    do {
+      continues = text && (uint8_t(out.back()) & 0xc0) == 0x80;
+      out.pop_back();
+    } while (continues && out.size() > start);
+  }
+  return false;
+}
+}
+
+ChunkBounds AppendByteBounds(std::pmr::string& out, Type type, std::string_view low, std::string_view high) {
+  constexpr size_t longest = 256;
+  auto prefix = [&](std::string_view value) {
+    if (value.size() <= longest) return value;
+    auto size = longest;
+    // Readers decode text bounds, so a cut must not split a character.
+    if (type.is_text()) while (size && (uint8_t(value[size]) & 0xc0) == 0x80) --size;
+    return value.substr(0, size);
+  };
+  ChunkBounds result;
+  result.start = out.size();
+  // A prefix never sorts after the value that it was cut from.
+  out.append(prefix(low));
+  result.lower_size = out.size() - result.start;
+  result.has_lower = true;
+  result.lower_exact = result.lower_size == low.size();
+  const auto upper = out.size();
+  out.append(prefix(high));
+  result.upper_exact = out.size() - upper == high.size();
+  result.has_upper = result.upper_exact || RaisePrefix(out, upper, type.is_text());
+  result.upper_size = out.size() - upper;
+  return result;
+}
+
 void AppendIndexes(ByteBuffer& bytes, Type type, std::span<const PageSummary> pages, std::string_view values, bool bounds,
                    ColumnSummary& c) {
   Compact p(std::make_shared<Output>(bytes));
@@ -193,7 +240,8 @@ void AppendIndexes(ByteBuffer& bytes, Type type, std::span<const PageSummary> pa
 // Stream the supported footer fields through the vendored protocol. The field
 // layout follows the pinned generated types; summaries and bytes are PMR-owned.
 void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression codec,
-                  std::span<const int64_t> rows, std::span<const ColumnSummary> columns, int64_t index_offset) {
+                  std::span<const int64_t> rows, std::span<const ColumnSummary> columns, std::string_view bounds,
+                  int64_t index_offset) {
   if (rows.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet row groups");
   const ParquetSchema layout(schema);
   const auto begin = bytes.size(), fields = layout.leaves.size();
@@ -278,6 +326,12 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     total_rows += count;
   }
   I64(p, 3, total_rows);
+  // A reader that merges the bounds of all row groups can take a missing upper
+  // bound for "no larger value" and then drop rows, as DataFusion 52 does. If one
+  // chunk of a column has values but no upper bound, no chunk gets one.
+  std::vector<bool> bounded(fields, true);
+  for (std::size_t i = 0; i < columns.size(); ++i)
+    if (columns[i].bounds.has_lower && !columns[i].bounds.has_upper) bounded[i % fields] = false;
   p.writeFieldBegin("row_groups", T_LIST, 4); p.writeListBegin(T_STRUCT, rows.size());
   for (std::size_t r = 0; r < rows.size(); ++r) {
     int64_t uncompressed = 0, compressed = 0;
@@ -302,17 +356,22 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
       const auto type = layout.leaves[c].type;
-      if (NeedsIntegerAnnotation(type) || type.is_floating() || type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp) {
-        p.writeFieldBegin("statistics", T_STRUCT, 12);
-        p.writeStructBegin("Statistics");
-        I64(p, 3, column.null_count);
-        if (column.bounds) {
-          p.Bound(5, column.bounds->upper);
-          p.Bound(6, column.bounds->lower);
-        }
-        if (type.is_floating()) I64(p, 9, column.nan_count);
-        End(p);
+      const auto& range = column.bounds;
+      const bool has_upper = range.has_upper && bounded[c];
+      p.writeFieldBegin("statistics", T_STRUCT, 12);
+      p.writeStructBegin("Statistics");
+      I64(p, 3, column.null_count);
+      if (has_upper) p.Bound(5, range.Upper(bounds));
+      if (range.has_lower) p.Bound(6, range.Lower(bounds));
+      if (type.is_floating()) {
+        // Bounds of floats leave out NaNs and widen zero to both signs, so
+        // they are not marked as exact.
+        I64(p, 9, column.nan_count);
+      } else {
+        if (has_upper) { p.writeFieldBegin("", T_BOOL, 7); p.writeBool(range.upper_exact); }
+        if (range.has_lower) { p.writeFieldBegin("", T_BOOL, 8); p.writeBool(range.lower_exact); }
       }
+      End(p);
       if (type.has_byte_offsets()) {
         p.writeFieldBegin("size_statistics", T_STRUCT, 16);
         p.writeStructBegin("SizeStatistics");

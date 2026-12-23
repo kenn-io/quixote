@@ -16,6 +16,7 @@
 
 #include "quixote/memory.h"
 #include "quixote/error.h"
+#include "page_heap.h"
 
 namespace quixote::detail {
 
@@ -34,6 +35,17 @@ struct MemoryLedger {
 #ifndef _WIN32
   pid_t owner_pid = getpid();
 #endif
+  // Only the ledger of a runtime has one. Every allocation and every free reads this pointer
+  // and the epoch above, so nothing that changes often shares their cache line.
+  std::unique_ptr<PageHeap> pages;
+  // Whoever has added to used or held memory calls this before the memory is used, so that kept
+  // pages go back first, and whoever has freed a block of the heap calls it after that.
+  // `working` is what `working_live` was right after the change. The last one to change it sees
+  // what all others have added. Do not read it again for this: every allocation changes it, so
+  // with many threads each more reading moves its cache line once more and slows all of them.
+  void MakeRoom(uint64_t working) const noexcept {
+    if (pages) pages->MakeRoom(working + held.load(std::memory_order_seq_cst));
+  }
   bool IsForkedChild() const noexcept {
     return owner_fork_epoch != CurrentForkEpoch();
   }
@@ -51,11 +63,13 @@ struct MemoryLedger {
   void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
   void NotifyRelease() noexcept;
-  mutable std::mutex mutex;
+  alignas(64) mutable std::mutex mutex;
   MemoryStats counters;
   alignas(64) std::atomic<uint64_t> working_live{0};
   alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
+  // Changes under the mutex.
+  alignas(64) std::atomic<uint64_t> held{0};
   std::weak_ptr<MemoryObserver> observer;
 };
 
@@ -75,10 +89,12 @@ class MetadataCharge {
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState() = default;
-  virtual bool Reserve(uint64_t bytes, bool optional = false);
-  bool Claim(uint64_t bytes, bool optional, uint64_t& usage);
+  // Returns the working bytes of all queries with these, or nothing if an optional request does not fit.
+  virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
+  std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
   uint64_t Available() noexcept;
-  void ReleaseWorking(uint64_t bytes) noexcept;
+  // Returns the working bytes of all queries without these.
+  uint64_t ReleaseWorking(uint64_t bytes) noexcept;
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
   const uint64_t limit;

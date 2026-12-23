@@ -149,6 +149,11 @@ def children_cpu_seconds() -> float:
     return usage.ru_utime + usage.ru_stime
 
 
+def _own_cpu_seconds() -> float:
+    """CPU time of this process and of the clients it ran to completion."""
+    return time.process_time() + children_cpu_seconds()
+
+
 class Turns:
     """Share a host with other benchmarks, query by query, through a locked file.
 
@@ -185,10 +190,13 @@ class Turns:
             if not self.locked:
                 fcntl.flock(self.file, fcntl.LOCK_EX)
                 self.locked = True
-            busy = background_cpus(self.cpus) if self.limit is not None else None
-            if busy is None or busy <= self.limit:
-                self.started = time.monotonic()
-                return
+            # The engine that had the lock before us can still be giving its memory back. So keep
+            # the lock for a few seconds; whoever queues again would meet the next engine's end.
+            for _ in range(5):
+                busy = background_cpus(self.cpus) if self.limit is not None else None
+                if busy is None or busy <= self.limit:
+                    self.started = time.monotonic()
+                    return
             self._end()
             time.sleep(4.0)
         raise RuntimeError(f"other processes keep {busy} of the benchmark's CPUs busy (limit {self.limit})")
@@ -209,11 +217,11 @@ class Turns:
             return
         if self.started is None:
             self._begin()
-        busy, own, begin = busy_cpu_seconds(self.cpus), time.process_time(), time.monotonic()
+        busy, own, begin = busy_cpu_seconds(self.cpus), _own_cpu_seconds(), time.monotonic()
         try:
             yield usage
         finally:
-            usage.update(wall_s=round(time.monotonic() - begin, 3), cpu_s=round(time.process_time() - own, 3))
+            usage.update(wall_s=round(time.monotonic() - begin, 3), cpu_s=round(_own_cpu_seconds() - own, 3))
             if busy is not None:
                 other = busy_cpu_seconds(self.cpus) - busy - usage["cpu_s"]
                 usage["other_cpu_s"] = round(max(0.0, other), 3)

@@ -69,14 +69,15 @@ struct LevelStep {
 // validity and element counts of every shared ancestor, even across pages.
 struct NestedReader::Assembly {
   Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, int64_t rows,
-           std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer)
-      : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer),
+           std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer, std::string_view file)
+      : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer), file(file),
         leaves(leaves), ranges(std::move(ranges)), root(field, &resource), steps(&resource), scratch(&resource),
         selected(&resource), parts(&resource) {}
   std::shared_ptr<QueryBudget> budget;
   BudgetResource& resource;
   ZstdDecoder& decoder;
   int64_t rows, footer;
+  std::string_view file;
   std::span<const NestedLeaf> leaves;
   std::vector<ColumnRange> ranges;
   Node root;
@@ -103,7 +104,7 @@ struct NestedReader::Assembly {
     reader.emplace(budget, decoder, path.type, path.definition != 0, range.values,
                    range.codec, leaves[leaf].encoding);
     reader->SetPageLevels(*levels);
-    reader->SetName(root.field.name);
+    reader->SetSource(root.field.name, file);
     Node* node = &root;
     int16_t def = 0, rep = 0;
     for (size_t i = 0;; ++i) {
@@ -182,10 +183,10 @@ struct NestedReader::Assembly {
 
 NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field,
                            int64_t rows, std::span<const NestedLeaf> leaves,
-                           std::vector<ColumnRange> ranges, int64_t footer)
+                           std::vector<ColumnRange> ranges, int64_t footer, std::string_view file)
     : resource_(budget),
       assembly_(std::allocate_shared<Assembly>(std::pmr::polymorphic_allocator<Assembly>(&resource_),
-          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer)) {}
+          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer, file)) {}
 NestedReader::~NestedReader() = default;
 bool NestedReader::owns_decoder() const {
   return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();

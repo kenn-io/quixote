@@ -276,6 +276,7 @@ void ArrowFilter::Bind(const BoundPlan& plan, std::span<const size_t> positions,
   // columns for the string tests. Preserve checked expressions and their order.
   using Expr = std::shared_ptr<const BoundExpr>;
   auto rewrite = [&](auto&& self, const Expr& expr) -> Expr {
+    CheckStack();
     if (expr->op == Op::And || expr->op == Op::Or || expr->op == Op::Not) {
       auto copy = std::make_shared<BoundExpr>(*expr);
       copy->left = self(self, expr->left);
