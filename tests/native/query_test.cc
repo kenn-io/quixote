@@ -256,6 +256,29 @@ void DecimalFloat32Limits() {
   }
 }
 
+void DecimalFloat64Limits() {
+  using namespace quixote::detail;
+  struct Case { Int128 coefficient; int scale; double nearest; };
+  const Int128 odd = (Int128{1} << 53) + 1;  // Between two values of a double.
+  const Case cases[] = {
+      {odd * 10, 1, 0x1p53}, {odd * 10 + 1, 1, 0x1p53 + 2}, {odd * 10 - 1, 1, 0x1p53}, {-odd * 10 - 1, 1, -0x1p53 - 2},
+      {odd * 5, 1, 0x1p52}, {(odd + 2) * 5, 1, 0x1p52 + 2}, {Int128{1} << 53, 22, 9.007199254740992e-07}, {Int128{1} << 53, 23, 9.007199254740992e-08},
+      {DecimalPower(38) - 1, 0, 1e38}, {DecimalPower(38) - 1, 38, 1.}, {1, 38, 1e-38}, {0, 38, 0.},
+      {kInt128Min, 0, -0x1p127}, {kInt128Max, 0, 0x1p127}, {kInt128Min, 1, -1.7014118346046923e37}, {kInt128Max, 38, 1.7014118346046923},
+  };
+  for (const auto& test : cases)
+    CHECK(std::bit_cast<uint64_t>(DecimalToFloat64(test.coefficient, test.scale)) == std::bit_cast<uint64_t>(test.nearest));
+
+  // A sum of more than 128 bits: 2^40 times the largest decimal, and the smallest.
+  for (const bool negative : {false, true}) {
+    DecimalSum sum;
+    sum.Add(negative ? 1 - DecimalPower(38) : DecimalPower(38) - 1);
+    for (int i = 0; i < 40; ++i) sum.Merge(DecimalSum{sum});
+    CHECK(sum.Average(uint64_t{1} << 40, 0) == (negative ? -1e38 : 1e38));
+    CHECK(sum.Average(uint64_t{1} << 40, 38) == (negative ? -1. : 1.));
+  }
+}
+
 void MathKernelTests() {
   // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
   auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
@@ -487,6 +510,51 @@ void CastsBetweenTextAndBytes() {
     }
     CHECK(threw);
   }
+}
+
+void CastsOfNestedValues() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const std::array<StringValue, 5> words{"1", "300", {}, "x", "-7"};
+  const std::array<int32_t, 5> ends{0, 2, 2, 4, 5};
+  const auto from = Type::List(Type::Utf8);
+  const Schema schema{{{"i", Type::Int64, false}, {"l", from, false}}};
+  const std::array<int64_t, 4> rows{0, 1, 2, 3};
+  Column lists;
+  lists.offsets = Buffer::Copy(budget, std::as_bytes(std::span(ends)));
+  lists.children = NestedColumns::Make(budget, from, words.size(), [&](size_t) {
+    return MakeStrings(budget, words.size(), 4, [&](size_t i) { return words[i]; });
+  });
+  const std::vector columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(rows)))}, lists};
+  const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, rows.size(), columns)}));
+
+  // The lists are ['1', '300'], [], [NULL, 'x'] and ['-7'].
+  const auto cast = Col("l").TryCast(Type::LargeList(Type::Int8));
+  const auto result = query.Select({cast.Alias("cast"), cast.ListLength().Alias("size"), cast.ListElement(0).Cast(Type::Int64).Alias("first"),
+                                    cast.ListElement(1).Cast(Type::Int64).Alias("second")}).Collect();
+  CHECK(result.schema().fields[0].type == Type::LargeList(Type::Int8));
+  CHECK(Values(result, 1) == (std::vector<Cell>{2, 0, 2, 1}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, {}, {}, -7}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{{}, {}, {}, {}}));
+
+  // A value that does not fit only matters in a row that is read.
+  const auto strict = Col("l").Cast(Type::List(Type::Int16));
+  CHECK(Values(query.Filter(Col("i").NotEqual(Lit(int64_t{2}))).Select({strict.ListLength()}).Collect()) ==
+        (std::vector<Cell>{2, 0, 1}));
+  const auto fails = [&](const Expr& expr, std::string_view message) {
+    try {
+      (void)query.Select({expr}).Collect();
+    } catch (const EngineError& error) {
+      return std::string_view(error.what()).find(message) != std::string_view::npos;
+    }
+    return false;
+  };
+  CHECK(fails(strict, "a string cannot be converted to int16"));
+  CHECK(fails(Col("l").Cast(Type::Int64), "cannot cast list"));
+  CHECK(fails(Col("l").Cast(Type::Map(Type::Utf8, Type::Utf8)), "cannot cast list"));
+  CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
 }
 
 void DecimalQueries() {
@@ -3334,6 +3402,7 @@ int main() {
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();
+    DecimalFloat64Limits();
     DecimalQueries();
     MathKernelTests();
     MathFunctionAndBitTests();
@@ -3341,6 +3410,7 @@ int main() {
     DateFunctionTests();
     TryCastTests();
     CastsBetweenTextAndBytes();
+    CastsOfNestedValues();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();

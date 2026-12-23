@@ -26,6 +26,7 @@ enum class Op {
   IntDivide,
   Negate,
   Cast,
+  CastPart,
   Avg,
   Min,
   Max,
@@ -334,6 +335,10 @@ struct BoundExpr {
   std::shared_ptr<const TimeFormat> time_format;  // what `text` says
   std::shared_ptr<const RegexProgram> regex;
   std::vector<TreePtr<const BoundExpr>> fields;
+  // A cast to a nested type: how to convert the elements of a list, the keys and values
+  // of a map, or what goes into each field of a struct. These read a part of the value
+  // (CastPart) and no column, so they are not among the fields.
+  std::vector<TreePtr<const BoundExpr>> part_casts;
 };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
