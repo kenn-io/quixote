@@ -58,7 +58,7 @@ bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<co
   CheckStack();
   if (expr.op == Op::Column) {
     BoundEncodedColumn(bytes, expr.type, columns[expr.column], begin, rows);
-  } else if (expr.op == Op::StructPack) {
+  } else if (expr.op == Op::StructPack || expr.op == Op::ListPack) {
     bytes.Add(rows, 1 + sizeof(uint64_t));
     for (const auto& field : expr.fields) {
       bytes.Add(rows, sizeof(uint64_t));
@@ -127,7 +127,7 @@ CellValue DecodeCell(const Type& type, std::string_view bytes) {
 }
 uint64_t ListSize(NestedRow v) {
   if (!v.encoded.empty()) return Word(v.encoded, 0) / 8 - 1;
-  if (v.packed_fields) return v.size;
+  if (v.packed_fields || v.across) return v.size;
   const auto i = v.column->offset + v.row;
   return StringOffset(*v.column, i+1) - StringOffset(*v.column, i);
 }
@@ -144,7 +144,8 @@ CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
     return DecodeCell(type.fields()[type.has_list_offsets() ? 0 : i].type, v.encoded.substr(first, last-first));
   }
   if (v.packed_fields)
-    return type.has_list_offsets() ? CellAt(type.fields().front().type, v.packed_fields[0], v.row + i)
+    return v.across ? CellAt(type.fields().front().type, v.packed_fields[i], v.row)
+         : type.has_list_offsets() ? CellAt(type.fields().front().type, v.packed_fields[0], v.row + i)
                                    : CellAt(type.fields()[i].type, v.packed_fields[i], v.row);
   const auto row = v.column->offset + v.row;
   if (type.has_list_offsets())
@@ -435,7 +436,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   auto* resource = scratch.slots.get_allocator().resource();
   auto& nested = NestedOf(scratch, slot);
   Vector result;
-  if (expr.op == Op::StructPack) {
+  if (expr.op == Op::StructPack || expr.op == Op::ListPack) {
     nested.fields.clear();
     for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));
     result.packed_fields = nested.fields.data();
@@ -444,6 +445,14 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     for (const auto& v : nested.fields) if (v.errors) {
       for (size_t i = 0; i < errors.size(); ++i) errors[i] |= v.errors[i];
       result.errors = errors.data();
+    }
+    if (expr.op == Op::ListPack) {
+      const uint64_t size = nested.fields.size();
+      nested.rows.resize(count);
+      for (uint64_t row = 0; row < count; ++row)
+        nested.rows[row] = {.row = row, .packed_fields = result.packed_fields, .size = size, .across = true};
+      result.packed_fields = nullptr;
+      result.nested_rows = nested.rows.data();
     }
     return result;
   }

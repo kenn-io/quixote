@@ -177,6 +177,7 @@ enum class Op {
   Lag,
   Lead,
   StructPack,
+  ListPack,
   StructField,
   ListLength,
   ListElement,

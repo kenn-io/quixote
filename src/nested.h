@@ -11,8 +11,10 @@ struct NestedRow {
   const Vector* packed_fields = nullptr;
   std::string_view encoded;
   const BoundExpr* map_projection = nullptr;
-  // Of a list whose elements are packed_fields[0], from `row` on.
+  // Of a list whose elements are packed_fields[0], from `row` on, or if they are `across`,
+  // each packed_fields[i] at `row`.
   uint64_t size = 0;
+  bool across = false;
 };
 struct NestedScratch {
   explicit NestedScratch(std::pmr::memory_resource* r) : rows(r), fields(r) {}

@@ -19,6 +19,12 @@ Expr StructPack(std::vector<std::pair<std::string, Expr>> fields) {
   node.fields = std::move(fields);
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr ListPack(std::vector<Expr> values) {
+  detail::ExprNode node{detail::Op::ListPack};
+  node.fields.reserve(values.size());
+  for (auto& value : values) node.fields.emplace_back(std::string(), std::move(value));
+  return detail::ExprAccess::Make(std::move(node));
+}
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
@@ -714,6 +720,7 @@ bool IsAggregate(Op op) {
 using BindReduction = std::function<Binding(const ExprNode&)>;
 
 Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
+Type UnifyTerms(std::span<Binding> terms, Op op);
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr);
@@ -767,25 +774,31 @@ std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to
   return casts;
 }
 
-// A struct that is packed only to be cast takes its values in the right types from the start.
-// So a NULL among them can become anything. Nothing if the names or null rules do not allow it.
+// A struct or list that is packed only to be cast takes its values in the right types from the start.
+// So a NULL or an empty list among them can become anything. Nothing if the cast is an error.
 std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int64_t mode, const BoundPlan& input,
                                     const BindReduction* extract) {
-  std::vector<Field> given;
-  for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
-  ExprNode cast{Op::StructPack};
-  bool found = false;
-  for (const auto& field : type.fields()) {
-    const auto* part = SameField(given, field.name, mode);
-    found |= part != nullptr;
-    const auto* value = part ? &pack.fields[part - given.data()].second : nullptr;
-    const bool null = !value || ExprAccess::Get(*value).op == Op::TypedNull;
-    cast.fields.emplace_back(field.name, null ? LitNull(field.type) : CastAs(*value, field.type, mode));
+  const auto cast_to = [&](const Expr* value, const Type& to) {
+    return !value || ExprAccess::Get(*value).op == Op::TypedNull ? LitNull(to) : CastAs(*value, to, mode);
+  };
+  ExprNode cast{pack.op};
+  if (pack.op == Op::ListPack) {
+    for (const auto& [_, value] : pack.fields) cast.fields.emplace_back(std::string(), cast_to(&value, type.value_field().type));
+  } else {
+    std::vector<Field> given;
+    for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
+    bool found = false;
+    for (const auto& field : type.fields()) {
+      const auto* part = SameField(given, field.name, mode);
+      found |= part != nullptr;
+      cast.fields.emplace_back(field.name, cast_to(part ? &pack.fields[part - given.data()].second : nullptr, field.type));
+    }
+    if (!found) return std::nullopt;
   }
-  if (!found) return std::nullopt;
   auto bound = Bind(cast, input, false, extract);
-  for (size_t i = 0; i < type.fields().size(); ++i)
-    if (bound.field.type.fields()[i].nullable && !type.fields()[i].nullable) return std::nullopt;
+  // The type of a list says that its elements can be null, even if none of these can.
+  for (size_t i = 0; i < cast.fields.size(); ++i)
+    if (bound.expr->fields[i]->nullable && !type.fields()[pack.op == Op::ListPack ? 0 : i].nullable) return std::nullopt;
   auto packed = std::make_shared<BoundExpr>(*bound.expr);
   packed->type = bound.field.type = type;
   bound.expr = std::move(packed);
@@ -946,9 +959,24 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Struct(std::move(fields));
     return {result, {"struct", result->type, false}};
   }();
+  if (node.op == Op::ListPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    std::vector<Binding> values;
+    values.reserve(node.fields.size());
+    for (const auto& [_, expr] : node.fields) values.push_back(Bind(ExprAccess::Get(expr), input, false, extract));
+    const auto item = values.empty() ? Type(Type::Int32) : UnifyTerms(values, node.op);
+    std::string name = "list(";
+    for (auto& value : values) {
+      if (!result->fields.empty()) name += ", ";
+      name += value.field.name;
+      result->fields.push_back(std::move(value.expr));
+    }
+    result->type = Type::List(item);
+    return {result, {name + ")", result->type, false}};
+  }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
-  if (node.op == Op::Cast && node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct)
+  if (node.op == Op::Cast && ((node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct) ||
+                              (node.left->op == Op::ListPack && node.type.is_list())))
     if (auto packed = BindPackedAs(*node.left, node.type, node.value, input, extract)) return std::move(*packed);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::StructField) return [&]() QUIXOTE_OWN_FRAME -> Binding {
@@ -1761,35 +1789,27 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
 }
 
-Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
-  const Op op = root.op;
-  const char* op_name = op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : "least";
-  // Resolve one type for the whole argument list before binding its balanced
-  // evaluation tree. Pairwise promotion would depend on the argument order.
-  std::vector<Binding> terms;
-  auto collect = [&](auto& self, const ExprNode& node) -> void {
-    CheckStack();
-    if (node.op != op) {
-      terms.push_back(Bind(node, input, false, extract));
-      return;
-    }
-    self(self, *node.left);
-    self(self, *node.right);
-  };
-  collect(collect, root);
+const char* TermsName(Op op) {
+  return op == Op::Coalesce ? "coalesce" : op == Op::Greatest ? "greatest" : op == Op::Least ? "least" : "a list";
+}
+
+// Gives all terms the one type that they have in common, but for what is nullable in a nested one.
+Type UnifyTerms(std::span<Binding> terms, Op op) {
+  const char* op_name = TermsName(op);
+  const bool keeps = op == Op::Coalesce || op == Op::ListPack;
   auto type = terms.front().field.type;
-  if (op != Op::Coalesce && type.is_nested())
+  if (!keeps && type.is_nested())
     throw EngineError(ErrorCode::Type, std::string(op_name) + " does not support nested types");
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (op == Op::Coalesce && type.is_nested()) {
+    if (keeps && type.is_nested()) {
       for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
     } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
     else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
     else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
     else if (all([](Type t) { return t.integer_bits(); })) {
       for (const auto& term : terms) type = CommonInteger(type, term.field.type);
-    } else if (op != Op::Coalesce && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
+    } else if (!keeps && all([](Type t) { return t.id() == TypeId::Decimal128; })) {
       int max_int = 0, max_scale = 0;
       for (const auto& term : terms) {
         max_int = std::max(max_int, term.field.type.precision() - term.field.type.scale());
@@ -1805,6 +1825,26 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
     } else throw EngineError(ErrorCode::Type, std::string(op_name) + " requires compatible argument types");
     if (!type.is_nested()) for (auto& term : terms) Widen(term, type);
   }
+  return type;
+}
+
+Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
+  const Op op = root.op;
+  const char* op_name = TermsName(op);
+  // Resolve one type for the whole argument list before binding its balanced
+  // evaluation tree. Pairwise promotion would depend on the argument order.
+  std::vector<Binding> terms;
+  auto collect = [&](auto& self, const ExprNode& node) -> void {
+    CheckStack();
+    if (node.op != op) {
+      terms.push_back(Bind(node, input, false, extract));
+      return;
+    }
+    self(self, *node.left);
+    self(self, *node.right);
+  };
+  collect(collect, root);
+  const auto type = UnifyTerms(terms, op);
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
     CheckStack();

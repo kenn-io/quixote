@@ -215,7 +215,7 @@ std::vector<Token> Tokenize(std::string_view input) {
         continue;
       }
     }
-    if (std::string_view("+-*/%<>=~(),.;[]:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
+    if (std::string_view("+-*/%<>=~(),.;[]{}:&|^").find(static_cast<char>(c)) != std::string_view::npos) {
       advance();
       tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
       continue;
@@ -1926,6 +1926,24 @@ class Parser {
     return expr;
   }
 
+  // {'a': 1, b: 2}, after the brace.
+  QUIXOTE_OWN_FRAME ExprAst ParseStructLiteral(Position p) {
+    ExprAst fields;
+    fields.kind = ExprKind::Call;
+    fields.pos = p;
+    fields.text = "struct_pack";
+    do {
+      if (Peek().kind != TokKind::String && Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent)
+        Fail(Peek().pos, "expected the name of a field, as in {'a': 1}, got " + Describe(Peek()));
+      fields.arg_names.push_back(Advance().text);
+      ExpectSym(":");
+      fields.args.push_back(ParseExpr());
+    } while (MatchSym(","));
+    ExpectSym("}");
+    FinalizeExpr(fields);
+    return fields;
+  }
+
   // value[a], or value[a:b] where either end can be left out, after the bracket.
   QUIXOTE_OWN_FRAME ExprAst ParseSubscript(ExprAst&& value) {
     const Position p = Peek().pos;
@@ -2292,7 +2310,8 @@ class Parser {
       e.text = Advance().text;
       return e;
     }
-    // Array literal ['a', 'b'] for read_parquet(['a.parquet', 'b.parquet'])
+    // A list: [a, b] or ARRAY[a, b].
+    if (t.kind == TokKind::Ident && t.folded == "array" && Peek(1).kind == TokKind::Symbol && Peek(1).text == "[") Advance();
     if (MatchSym("[")) {
       ExprAst arr;
       arr.kind = ExprKind::Call;
@@ -2305,6 +2324,7 @@ class Parser {
       FinalizeExpr(arr);
       return arr;
     }
+    if (MatchSym("{")) return ParseStructLiteral(p);
 
     if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {
       const bool quoted = t.kind == TokKind::QuotedIdent;

@@ -1129,6 +1129,12 @@ void Bind(nb::module_& module) {
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
     return StructPack(std::move(values));
   });
+  module.def("list_", [](nb::args args) {
+    std::vector<Expr> values;
+    values.reserve(args.size());
+    for (auto arg : args) values.push_back(Expression(arg));
+    return ListPack(std::move(values));
+  }, "Return a list of these values in each row. No values give an empty list of int32; cast it to another type.");
   module.def("make_date", [](nb::handle year, nb::handle month, nb::handle day) {
     return MakeDate(Expression(year), Expression(month), Expression(day));
   }, "year"_a, "month"_a, "day"_a, "Build a Date32 from integers; a row out of range is an error.");

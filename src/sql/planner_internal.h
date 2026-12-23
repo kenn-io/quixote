@@ -681,6 +681,8 @@ bool QuotedStringCoercesTo(const Type& t);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);
+// The common type of values such as the arms of a CASE, or nothing if all are a bare NULL.
+std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals);
 
 // Helper to determine the Quixote output type of a bound expression on a given column scope.
 Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr);

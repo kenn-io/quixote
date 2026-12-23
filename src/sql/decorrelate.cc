@@ -18,6 +18,7 @@
 #include <ranges>
 #include <sstream>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -1183,10 +1184,64 @@ std::optional<Type> IntegerOperandAsDecimal(const BoundVal& v) {
   }
   return IntegerAsDecimal(v.type);
 }
+// A value or a part of one. A part of a column has no node.
+struct TypedNode {
+  Type type;
+  const detail::ExprNode* node = nullptr;
+};
+// The common type of nested values, or nothing if none has a type. The elements of [] and [NULL]
+// say nothing about it, nor does the field of {'a': NULL}.
+std::optional<Type> CommonNestedType(std::span<const TypedNode> values, Position pos) {
+  detail::CheckStack();
+  const auto all = [&](auto is) { return std::ranges::all_of(values, [&](const TypedNode& v) { return is(v.type); }); };
+  if (values.empty()) return std::nullopt;
+  const auto part = [&](std::vector<TypedNode>& parts, const Type& type, const Expr* value) {
+    const auto* node = value ? &detail::ExprAccess::Get(*value) : nullptr;
+    if (!node || node->op != detail::Op::TypedNull || type != Type::Int32) parts.push_back({type, node});
+  };
+  if (all([](const Type& t) { return t.is_list(); })) {
+    std::vector<TypedNode> items;
+    bool large = false;
+    for (const auto& [type, node] : values) {
+      large |= type.offset_width() == 8;
+      if (!node || node->op != detail::Op::ListPack) part(items, type.value_field().type, nullptr);
+      else for (const auto& [_, value] : node->fields) part(items, type.value_field().type, &value);
+    }
+    const auto item = CommonNestedType(items, pos).value_or(Type::Int32);
+    return large ? Type::LargeList(item) : Type::List(item);
+  }
+  if (all([](const Type& t) { return t.id() == TypeId::kStruct; })) {
+    std::vector<std::pair<std::string, std::vector<TypedNode>>> fields;
+    std::unordered_map<std::string, size_t> places;
+    for (const auto& [type, node] : values) {
+      for (size_t i = 0; i < type.fields().size(); ++i) {
+        const auto& field = type.fields()[i];
+        const auto place = places.try_emplace(detail::FoldAscii(field.name), fields.size());
+        if (place.second) fields.push_back({field.name, {}});
+        part(fields[place.first->second].second, field.type, node && node->op == detail::Op::StructPack ? &node->fields[i].second : nullptr);
+      }
+    }
+    std::vector<Field> common;
+    for (const auto& [name, parts] : fields) common.push_back({name, CommonNestedType(parts, pos).value_or(Type::Int32)});
+    return Type::Struct(std::move(common));
+  }
+  Type common = values.front().type;
+  for (const auto& value : values.subspan(1)) common = CommonSqlType(common, value.type, pos);
+  return common;
+}
+
+}  // namespace
+
 // Order-independent common type across CASE arms or COALESCE arguments.
 // When any operand is Decimal128, bare SQL integer literals keep their significant
 // digit count so expressions like CASE ... ELSE 0 or COALESCE(d, 0) stay narrow.
 std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, Position>> vals) {
+  if (std::ranges::any_of(vals, [](const auto& v) { return !v.first->is_untyped_null && v.first->type.is_nested(); })) {
+    std::vector<TypedNode> values;
+    for (const auto& [v, _] : vals)
+      if (!v->is_untyped_null) values.push_back({v->type, &detail::ExprAccess::Get(v->expr)});
+    return CommonNestedType(values, vals.back().second);
+  }
   bool any_decimal = false;
   bool any_float = false;
   for (const auto& [v, _] : vals) {
@@ -1207,6 +1262,8 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
   }
   return result;
 }
+
+namespace {
 // True when an untyped-null expression contains no conditions or operands that
 // could throw if discarded (e.g. bare NULL or COALESCE(NULL, NULL)).
 bool IsPureUntypedNullNode(const detail::ExprNode& node) {
@@ -1361,7 +1418,8 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
   } else if (b.type.id() == TypeId::Decimal128 && IsSqlIntegerLiteral(a.literal_ast)) {
     if (auto dt = IntegerOperandAsDecimal(a)) a = CoerceTo(st, std::move(a), *dt, pos);
   }
-  const Type common = CommonSqlType(a.type, b.type, pos);
+  const std::array<std::pair<const BoundVal*, Position>, 2> both{{{&a, pos}, {&b, pos}}};
+  const Type common = a.type.is_nested() && b.type.is_nested() ? *CommonResultType(both) : CommonSqlType(a.type, b.type, pos);
   return {CoerceTo(st, std::move(a), common, pos), CoerceTo(st, std::move(b), common, pos)};
 }
 
@@ -3514,6 +3572,25 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
 
       // Nested functions
+      if (fn == "__list_literal" || fn == "list_value" || fn == "list_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        const auto wanted = expected_type && expected_type->is_list() ? std::optional(expected_type->value_field().type) : std::nullopt;
+        std::vector<BoundVal> values;
+        values.reserve(ast.args.size());
+        for (const auto& a : ast.args) values.push_back(BindExpr(st, a, cols, group_env, windows, wanted));
+        std::vector<std::pair<const BoundVal*, Position>> refs;
+        for (size_t i = 0; i < values.size(); ++i) refs.emplace_back(&values[i], ast.args[i].pos);
+        const auto common = CommonResultType(refs);
+        const Type item = common ? *common : wanted.value_or(Type::Int32);
+        std::vector<Expr> items;
+        bool has_param = false;
+        for (size_t i = 0; i < values.size(); ++i) {
+          has_param |= values[i].has_param;
+          if (!common && !wanted) RecordParamDefault(st, values[i], item);
+          items.push_back(common || wanted ? CoerceTo(st, std::move(values[i]), item, ast.args[i].pos).expr
+                                           : RewriteUntypedNullExpr(std::move(values[i].expr), item));
+        }
+        return {ListPack(std::move(items)), Type::List(item), false, nullptr, {}, has_param};
+      }();
       if (fn == "struct_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.empty()) Fail(ast.pos, "STRUCT_PACK requires at least 1 field");
         std::vector<std::pair<std::string, Expr>> fields;

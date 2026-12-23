@@ -321,11 +321,18 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
       }
       auto bv = BindExpr(st, r[c], empty_cols);
       if (!bv.is_untyped_null) {
-        unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
+        if (!unified[c]) unified[c] = bv.type;
+        else if (!bv.type.is_nested()) unified[c] = CommonSqlType(*unified[c], bv.type, r[c].pos);
       }
       br.push_back(std::move(bv));
     }
     bound_rows.push_back(std::move(br));
+  }
+  for (size_t c = 0; c < ncols; ++c) {
+    if (column_types || !unified[c] || !unified[c]->is_nested()) continue;
+    std::vector<std::pair<const BoundVal*, Position>> values;
+    for (size_t r = 0; r < rows.size(); ++r) values.emplace_back(&bound_rows[r][c], rows[r][c].pos);
+    unified[c] = CommonResultType(values);
   }
 
   std::vector<std::string> phys_names;
