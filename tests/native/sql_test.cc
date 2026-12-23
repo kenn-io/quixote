@@ -699,6 +699,23 @@ void JoinsPushdownAndCteTests() {
   CHECK(IntValues(exc, 0) == (std::vector<std::optional<int64_t>>{3}));
 }
 
+// Threads divide a series into parts of 131,072 rows.
+void SeriesTests() {
+  Session s(MakeTestRuntime({4, 1, 64 << 20}), 48 << 20);
+  const auto rows = [&](const std::string& sql) { return s.Sql(sql).Collect().num_rows(); };
+  for (int n : {0, 1, 131071, 131072, 131073, 700000}) {
+    const auto series = "range(" + std::to_string(n) + ") r";
+    CHECK(rows("SELECT * FROM " + series) == n);
+    CHECK(rows("SELECT * FROM " + series + " WHERE r % 7 = 3") == (n + 3) / 7);
+    const auto sum = std::to_string(int64_t{n} * (n - 1) / 2);
+    CHECK(rows("SELECT 1 FROM (SELECT coalesce(sum(r), 0) AS a, count(*) AS c FROM " + series + ") q WHERE a = " + sum +
+               " AND c = " + std::to_string(n)) == 1);
+  }
+  CHECK(rows("SELECT * FROM range(1000000000000) LIMIT 5") == 5);
+  CHECK(rows("SELECT * FROM range(300000) a JOIN generate_series(299999, 0, -3) b ON a.a = b.b") == 100000);
+  CHECK(rows("SELECT * FROM generate_series(9223372036854775806, 9223372036854775807)") == 2);
+}
+
 void SharedCatalogAndDdlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   auto shared_db = std::make_shared<detail::DatabaseCatalog>();
@@ -3065,6 +3082,7 @@ int main() {
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();
   JoinsPushdownAndCteTests();
+  SeriesTests();
   SharedCatalogAndDdlTests();
   CatalogConsistencyTests();
   FailedRegistrationTests();

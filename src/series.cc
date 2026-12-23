@@ -74,7 +74,7 @@ class Plan final : public ScanPlan {
     auto& column = estimate.columns.emplace_back();
     column.null_count = 0;
     if (bounds_.rows) {
-      const auto [low, high] = std::minmax(bounds_.first, bounds_.At(bounds_.rows - 1));
+      const auto [low, high] = std::minmax({bounds_.first, bounds_.At(bounds_.rows - 1)});
       column.has_int_bounds = column.has_total_bounds = true;
       column.min_int = column.total_min_int = low;
       column.max_int = column.total_max_int = high;
