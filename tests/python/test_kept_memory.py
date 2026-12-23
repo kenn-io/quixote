@@ -84,6 +84,46 @@ def test_a_query_gets_its_whole_limit_after_a_large_one(table):
     assert outcomes[0] == outcomes[1]
 
 
+@needs_kept_memory
+def test_a_query_never_shows_the_bytes_of_an_earlier_one(table, tmp_path):
+    # Kept blocks still hold what the last query wrote. Whatever the next one leaves unwritten,
+    # such as values behind nulls and the space between columns, must not carry that out.
+    marker = b"\xc3\x5a\x96\xe1\x2d\x78\xb4\x1f" * 3  # Nothing that a bitmap or a number here can be.
+    old = pa.table({"k": pa.array(range(ROWS)), "b": pa.array([marker] * ROWS, pa.binary()),
+                    "a": pa.array([int.from_bytes(marker[:8], "little", signed=True)] * ROWS)})
+
+    def buffers(result):
+        return [b for column in result.columns for chunk in column.chunks for b in chunk.buffers() if b]
+
+    reused = 0
+    # One thread, because each takes small blocks only from its own part of the kept memory.
+    with make_runtime(cpu_threads=1, memory_limit="256 MiB", kept_memory_limit="128 MiB") as runtime, \
+            qe.Session(runtime) as session:
+        session.register("t", table)
+        session.register("old", old)
+
+        def leave_marker():
+            result = pa.table(session.sql("SELECT a, b FROM old ORDER BY k DESC").collect())
+            assert marker in buffers(result)[-1].to_pybytes()
+            return [(b.address, b.address + b.size) for b in buffers(result)]
+
+        # Results of several sizes, so that some of them get the memory of the old one.
+        for part in range(2, 12):
+            new = "SELECT CASE WHEN k % 3 = 0 THEN k END AS a, CASE WHEN k % 5 = 0 THEN CAST(k AS VARCHAR) END AS b, " \
+                  f"CASE WHEN k % 7 = 0 THEN CAST(k AS DOUBLE) END AS c, k % 2 = 0 AS d FROM t WHERE k % 11 < {part}"
+            marked = leave_marker()
+            result = buffers(pa.table(session.sql(new).collect()))
+            reused += any(b.address < end and begin < b.address + b.size for b in result for begin, end in marked)
+            assert not any(marker[:16] in b.to_pybytes() for b in result)
+            del result
+            if os.environ.get("QUIXOTE_TEST_PARQUET"):
+                leave_marker()
+                path = tmp_path / f"{part}.parquet"
+                session.execute(f"COPY ({new}) TO '{path}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)")
+                assert marker[:16] not in path.read_bytes()
+    assert reused  # Otherwise this test would prove nothing.
+
+
 def test_kept_memory_limit_rejects_what_is_no_size():
     with pytest.raises(ValueError, match="kept_memory_limit"):
         make_runtime(kept_memory_limit="4 GB")
