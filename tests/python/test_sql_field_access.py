@@ -98,6 +98,7 @@ def test_a_field_of_any_value(session, duck, value, expected):
         ("SELECT DISTINCT (s).a AS v FROM t ORDER BY v", [7, 8, None]),
         ("SELECT DISTINCT (s).a, id FROM t ORDER BY t.s.a, t.id", [7, 8, None]),
         ("SELECT DISTINCT ON (s.a) (s).a FROM t ORDER BY (t.s).a", [7, 8, None]),
+        ("SELECT DISTINCT s.a, id FROM t ORDER BY s['a'], id", [7, 8, None]),
         # An alias of the SELECT list.
         ("SELECT s.a, s AS q FROM t ORDER BY (q).a", [7, 8, None]),
         ("SELECT id, s AS q FROM t WHERE (q).a = 8", [2]),
@@ -111,7 +112,7 @@ def test_where_a_field_can_stand(session, duck, query, expected):
     assert duck.sql(query).to_arrow_table().column(0).to_pylist() == expected
 
 
-SPELLINGS = ["s.a", "t.s.a", "(s).a", "(t.s).a", "struct_extract(s, 'a')", "(s).A"]
+SPELLINGS = ["s.a", "t.s.a", "(s).a", "(t.s).a", "struct_extract(s, 'a')", "(s).A", "s['a']", "t.s['A']"]
 
 
 @pytest.mark.parametrize("key", SPELLINGS)
@@ -123,7 +124,15 @@ def test_every_spelling_is_the_same_group_key(session, key, item):
 
 @pytest.mark.parametrize(
     ("key", "item"),
-    [("s.n.x", "t.s.n.x"), ("(s).n.x", "s.n.x"), ("s['a']", "s['a']"), ("l[1].a", "(l[1]).a"), ("(m).k", "(t.m).k")],
+    [
+        ("s.n.x", "t.s.n.x"),
+        ("(s).n.x", "s.n.x"),
+        ("s['n'].x", "s.n['X']"),
+        ("l[1].a", "(l[1]).a"),
+        ("l[1]['a']", "l[1]['a']"),
+        ("(m).k", "(t.m).k"),
+        ("(m).k", "m['k']"),
+    ],
 )
 def test_group_keys_of_deeper_fields(session, key, item):
     rows = pa.table(session.sql(f"SELECT {item} AS v FROM t GROUP BY {key} ORDER BY 1").collect())
@@ -131,7 +140,7 @@ def test_group_keys_of_deeper_fields(session, key, item):
 
 
 def test_another_field_is_not_the_group_key(session):
-    for item, key in [("(s).n.x", "(s).a"), ("(s).a", "id"), ("s.a", "s.n.x"), ("(m).k", "(m).K")]:
+    for item, key in [("(s).n.x", "(s).a"), ("(s).a", "id"), ("s.a", "s.n.x"), ("(m).k", "(m).K"), ("m['k']", "m['K']")]:
         with pytest.raises(ValueError, match="must appear in the GROUP BY clause"):
             session.sql(f"SELECT {item} FROM t GROUP BY {key}").collect()
 

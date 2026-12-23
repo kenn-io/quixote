@@ -856,11 +856,12 @@ bool ContainsSubquery(const ExprAst& ast) {
 
 namespace {
 bool IsFieldAccess(const ExprAst& ast) {
-  return ast.kind == ExprKind::Call && (ast.text == "struct_field" || ast.text == "struct_extract") &&
+  return (ast.kind == ExprKind::Subscript ||
+          (ast.kind == ExprKind::Call && (ast.text == "struct_field" || ast.text == "struct_extract"))) &&
          ast.args.size() == 2 && ast.args[1].kind == ExprKind::String;
 }
 
-// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a and (s).a give the
+// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
 // same. Empty for any other expression.
 std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   std::vector<const std::string*> names;  // the last field first
