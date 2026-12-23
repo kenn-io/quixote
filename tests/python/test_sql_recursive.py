@@ -172,10 +172,15 @@ def test_types_that_a_null_takes(session):
     for value, kind in (("DATE '2024-01-01'", pa.date32()), ("'x'", pa.string()), ("1.5", pa.decimal128(2, 1)), ("n::INTEGER", pa.int32()),
                         ("n::SMALLINT", pa.int16()), ("n::TINYINT", pa.int8()), ("coalesce(v, n::SMALLINT)", pa.int16()),
                         ("v", pa.int32()), ("max(v) OVER ()", pa.int32()), ("CASE WHEN v IS NULL OR v > DATE '2024-01-01' THEN DATE '2024-02-02' END", pa.date32()),
-                        ("CASE WHEN v IS NULL THEN 'x' ELSE v || 'y' END", pa.string()), ("coalesce(v, n > 5)", pa.bool_()), ("struct_pack(a := n)", pa.struct([("a", pa.int64())])), ("n > 1", pa.bool_())):
+                        ("CASE WHEN v IS NULL THEN 'x' ELSE v || 'y' END", pa.string()), ("coalesce(v, n > 5)", pa.bool_()), ("struct_pack(a := n)", pa.struct([("a", pa.int64())])), ("n > 1", pa.bool_()),
+                        # hour() takes nothing but a timestamp.
+                        ("CASE WHEN v IS NULL OR hour(v) = 5 THEN TIMESTAMP '2024-01-01 05:00:00' END", pa.timestamp("us"))):
         table = session.sql(f"WITH RECURSIVE r(n, v) AS (SELECT 1, NULL UNION ALL SELECT n + 1, {value} FROM r WHERE n < 2) "
                             "SELECT v FROM r ORDER BY n").collect().to_arrow()
         assert table.schema.types == [kind] and table["v"].null_count == (2 if value in ("v", "max(v) OVER ()") else 1), value
+    # Two columns with functions that take different types.
+    assert rows(session.sql("WITH RECURSIVE r(n, t, x) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, TIMESTAMP '2024-01-01 05:00:00', 'a' FROM r "
+                            "WHERE n < 3 AND (t IS NULL OR hour(t) = 5) AND (x IS NULL OR upper(x) = 'A')) SELECT count(t), max(x) FROM r")) == [(2, "a")]
 
 
 def test_names_types_and_nulls(session):

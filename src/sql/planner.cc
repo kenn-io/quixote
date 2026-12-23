@@ -3718,7 +3718,7 @@ std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns,
   std::exception_ptr other, same;
   std::optional<std::string> type_error;
   bool one_type_error = true;
-  for (const Type& guess : {Type::Int8, Type::Int32, Type::Utf8, Type::Date32, Type::Boolean}) {
+  for (const Type& guess : {Type::Int8, Type::Int32, Type::Utf8, Type::Date32, Type::Boolean, Type::Timestamp(TimeUnit::Micro)}) {
     std::vector<Type> types(columns, guess);
     try {
       // A column can take the type of another one of them.
