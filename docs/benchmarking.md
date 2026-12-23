@@ -108,7 +108,7 @@ of a difference that alone makes.
 | | Server | Mini-PC | Laptop |
 | --- | --- | --- | --- |
 | Processor | AMD EPYC 7763, one of two sockets | AMD Ryzen AI 9 HX 370 | Apple M5 Max |
-| Cores we use | 64, also 32, 16 and 8 | 12 (4 fast and 8 compact), also 8 | 18 (6 fast and 12 others), also 8 |
+| Cores we use | 64, also 32, 16 and 8 | 12 (4 fast and 8 compact), also 8 | 18 (6 fast and 12 others) |
 | Memory | 251 GiB on that socket | 28 GiB | 128 GiB |
 | Clock | `schedutil`, 1.5 to 3.5 GHz | `amd-pstate`, `balance_performance`, up to 5.2 GHz | set by macOS |
 
@@ -146,7 +146,8 @@ Other programs must not use more than half a processor on the socket that we mea
 
 A laptop is never that quiet. There the other programs together may use two and a half cores,
 and nothing runs while somebody works on it. Its speed also changes with its temperature. So
-the page says how far its rounds are apart, which is how far to trust a total.
+the page says how far its rounds are apart, which is how far to trust a total. We measure it with
+all its cores only, because somebody works on it during the day.
 
 ## Answers and failures
 
