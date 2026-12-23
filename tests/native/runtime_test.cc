@@ -739,9 +739,13 @@ void UncontendedReadyTurnsShareOneDispatch() {
   });
   Session session(runtime, 4096);
   int turns = 0;
+  // If the query ends before its start is over, the start hands the cleanup over in a second task.
+  std::latch started{1};
   auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (!turns) started.wait();
     return ++turns == 100 ? InvokeResult::Finished : InvokeResult::Ready;
   });
+  started.count_down();
   query->Wait();
   CHECK(turns == 100);
   CHECK(submissions == 1);

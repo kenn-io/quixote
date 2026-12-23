@@ -1075,9 +1075,10 @@ void QueryState::Fail(std::exception_ptr error) noexcept {
 
 void QueryState::MarkPublished() noexcept {
   if (IsForkedChild()) return;
+  std::exception_ptr unused;  // It goes after the lock, see FailLocked.
   std::lock_guard lock(runtime_->mutex);
   published_ = true;
-  if (error_ && IsCancellation(error_)) error_ = nullptr;
+  if (error_ && IsCancellation(error_)) unused = std::exchange(error_, nullptr);
 }
 
 void QueryState::FinishOutput() noexcept {
