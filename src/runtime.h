@@ -104,7 +104,6 @@ class QueryState {
   std::atomic<bool> terminal_{false};
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;
-  bool dropped_ = false;  // a destructor cancelled this query without waiting, see DroppedHere
   bool serial_start_;
 };
 
