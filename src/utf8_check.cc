@@ -43,19 +43,38 @@ struct Neon {
     static constexpr uint8_t most[16] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xf0 - 1, 0xe0 - 1, 0xc0 - 1};
     return vqsubq_u8(v, vld1q_u8(most));
   }
+  static Vec AtLeast(Vec v, uint8_t b) { return vcgeq_u8(v, vdupq_n_u8(b)); }
+  static Vec Equal(Vec v, uint8_t b) { return vceqq_u8(v, vdupq_n_u8(b)); }
+  // As signed numbers the bytes 80 to BF are the smallest.
+  static Vec Continuation(Vec v) { return vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(-64)); }
   static bool AnyHighBit(Vec v) { return vmaxvq_u8(v) >= 0x80; }
   static bool Any(Vec v) { return vmaxvq_u8(v) != 0; }
 };
 }
 #endif
 
-bool ValidUtf8(const uint8_t* data, size_t size) noexcept {
+bool ValidUtf8(const uint8_t* data, size_t size, [[maybe_unused]] size_t readable) noexcept {
 #if defined(QUIXOTE_HAS_UTF8_AVX2)
   static const bool avx2 = __builtin_cpu_supports("avx2");
-  if (avx2) return ValidUtf8Avx2(data, size);
+  if (avx2) return ValidUtf8Avx2(data, size, readable);
 #elif defined(__aarch64__)
-  return utf8_block::Valid<Neon>(data, size);
+  return utf8_block::Valid<Neon>(data, size, readable);
 #endif
   return ValidUtf8Scalar(data, size);
+}
+
+bool ValidPlainStrings(const uint8_t* page, const uint32_t* offsets, size_t count, size_t end,
+                       [[maybe_unused]] size_t limit) noexcept {
+#if defined(QUIXOTE_HAS_UTF8_AVX2)
+  static const bool avx2 = __builtin_cpu_supports("avx2");
+  if (avx2) return ValidPlainStringsAvx2(page, offsets, count, end, limit);
+#elif defined(__aarch64__)
+  return utf8_block::ValidPlain<Neon>(page, offsets, count, end, limit);
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    const size_t start = offsets[i] + 4;
+    if (!ValidUtf8Scalar(page + start, (i + 1 < count ? offsets[i + 1] : end) - start)) return false;
+  }
+  return true;
 }
 }

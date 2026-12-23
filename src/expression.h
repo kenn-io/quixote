@@ -5,6 +5,7 @@
 #include "quixote/expression.h"
 #include "quixote/query.h"
 #include "decimal.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 enum class Op {
@@ -109,6 +110,10 @@ enum class Op {
   Epoch,
   DateAddInterval,
   DateDiff,
+  Strftime,
+  Strptime,
+  MakeDate,
+  MakeTime,
   Chr,
   Hex,
   Md5,
@@ -131,6 +136,15 @@ enum class Op {
   AnyValue,
   // All values of a group as one binary value, and the aggregates that read it; see collected.h.
   Collect,
+  // The one row of a group that comes first in an order, and its value.
+  KeepFirst,
+  FirstKept,
+  // Means and sums of products of a group's number pairs, and the statistics they give.
+  CoMoments,
+  Corr,
+  CovarPop,
+  CovarSamp,
+  RegrSlope,
   QuantileCont,
   QuantileDisc,
   StringAgg,
@@ -177,6 +191,7 @@ inline bool OwnsStringBytes(Op op) {
     case Op::FormatInteger:
     case Op::FormatFloat32:
     case Op::FormatTemporal:
+    case Op::Strftime:
     case Op::FormatDecimal:
     case Op::Lower:
     case Op::Upper:
@@ -209,6 +224,9 @@ inline bool CanFailOnARow(Op op) {
     case Op::DateTrunc:
     case Op::DateAddInterval:
     case Op::DateDiff:
+    case Op::Strptime:
+    case Op::MakeDate:
+    case Op::MakeTime:
     case Op::Abs:
     case Op::RegexpReplace:
     case Op::LPad:
@@ -236,9 +254,9 @@ struct ExprNode {
   std::string name;
   int64_t value = 0;
   Type type = Type::Int64;
-  std::shared_ptr<const ExprNode> left, right;
+  TreePtr<const ExprNode> left, right;
   Int128 decimal = 0;
-  std::shared_ptr<const ExprNode> otherwise;
+  TreePtr<const ExprNode> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::vector<std::pair<std::string, Expr>> fields;
@@ -256,30 +274,40 @@ struct ExprAccess {
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
-  static Expr Collect(Expr value);
+  // An aggregate that stores bytes. `order` is that of the keys KeepFirst compares.
+  static Expr Store(Op op, Expr operand, Int128 order);
   struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
-  // string_agg or list of `value` over the rows where `condition`, if any, is true.
+  // string_agg, list or the first `value` over the rows where `condition`, if any, is true. `option` is
+  // whether to take each value once, or for FirstKept how many of the value and keys must not be null.
   static Expr OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator = {},
-                               bool distinct = false, std::optional<Expr> condition = {});
+                               int64_t option = 0, std::optional<Expr> condition = {});
+  // The value at the least or greatest `by`, over rows where both are present. `ties` orders equal ones.
+  static Expr ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition = {},
+                         std::vector<OrderKey> ties = {});
+  // A statistic of the rows where `y`, `x` and any condition are present and true.
+  static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
 };
 struct RegexProgram;
+class TimeFormat;
 struct BoundExpr {
   Op op;
   Type type;
   bool nullable;
   std::size_t column = 0;
   int64_t value = 0;
-  std::shared_ptr<const BoundExpr> left, right;
+  TreePtr<const BoundExpr> left, right;
   Int128 decimal = 0;
   std::string text;
-  std::shared_ptr<const BoundExpr> otherwise;
+  TreePtr<const BoundExpr> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
+  std::shared_ptr<const TimeFormat> time_format;  // what `text` says
   std::shared_ptr<const RegexProgram> regex;
-  std::vector<std::shared_ptr<const BoundExpr>> fields;
+  std::vector<TreePtr<const BoundExpr>> fields;
 };
 template <typename Visit>
 void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
+  CheckStack();
   if (expr.op == Op::Column) visit(expr.column);
   if (expr.left) VisitColumnRefs(*expr.left, visit);
   if (expr.right) VisitColumnRefs(*expr.right, visit);
@@ -288,6 +316,7 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
 }
 template <typename Map>
 std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+  CheckStack();
   if (!expr) return {};
   auto copy = std::make_shared<BoundExpr>(*expr);
   if (expr->op == Op::Column) copy->column = map(expr->column);
@@ -310,7 +339,7 @@ struct BoundPlan {
   enum class Distinct { None, Rows };
   Distinct distinct = Distinct::None;
   std::vector<std::shared_ptr<const BoundExpr>> keys;
-  std::shared_ptr<const BoundPlan> upstream;
+  TreePtr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
   bool single_row = false;

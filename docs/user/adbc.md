@@ -59,6 +59,7 @@ read resolved values with `AdbcDatabaseGetOption` or
 | `quixote.io_threads` | `min(cpu_threads, 8)` |
 | `quixote.memory_limit` | 80% of available RAM |
 | `quixote.query_memory_limit` | A quarter of `quixote.memory_limit` |
+| `quixote.kept_memory_limit` | See [memory between queries](python.md#memory-between-queries). `0` keeps none |
 
 ## Other languages
 

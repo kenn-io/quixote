@@ -87,6 +87,26 @@ def test_deeply_nested_subqueries_are_planned(session, form):
     with_large_stack(lambda: session.sql(nest(form, 24)))
 
 
+# Each level uses the subquery inside it twice, so 15 levels ask for more than 2^15 of them.
+@pytest.mark.parametrize("level", [
+    "SELECT EXISTS ({sql}) AS a FROM x WHERE a",
+    "SELECT row_number() OVER w + rank() OVER w FROM x WINDOW w AS (PARTITION BY EXISTS ({sql}))",
+    "SELECT EXISTS ({sql}) AS a FROM x x{i} WHERE x{i}.k = x{o}.k AND a AND a",
+    "SELECT EXISTS ({sql}) AS a FROM x x{i} WHERE x{i}.k = x{o}.k AND (a OR a)",
+    "SELECT x{i}.k FROM x x{i} WHERE x{i}.k = x{o}.k AND x{i}.k IN ({sql}) AND x{i}.k IN ({sql})",
+], ids=["alias", "window", "exists", "exists or", "in"])
+def test_repeated_subqueries_have_a_limit(session, level):
+    def nested(levels):
+        sql = f"SELECT x{levels}.k FROM x x{levels}"
+        for i in range(levels - 1, 0, -1):
+            sql = level.format(sql=sql, i=i, o=i - 1)
+        return f"SELECT k FROM x x0 WHERE k > 0 AND EXISTS ({sql})"
+
+    assert with_large_stack(lambda: session.sql(nested(6)).collect()).num_rows == 3
+    with pytest.raises(ValueError, match="more than 20000 SELECTs to plan.*temporary table"):
+        with_large_stack(lambda: session.sql(nested(16)))
+
+
 @pytest.mark.parametrize("view", [
     "SELECT k FROM x WHERE EXISTS (SELECT 1 FROM v{next} WHERE v{next}.k = x.k)",
     "SELECT x.k FROM x, LATERAL (SELECT k FROM v{next} WHERE v{next}.k = x.k) l",

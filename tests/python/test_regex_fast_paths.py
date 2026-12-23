@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Behavioral tests for regex anchored, ASCII self-loop, and zero-copy replace paths."""
 
+import random
+
 import duckdb
 import pyarrow as pa
 import pytest
@@ -52,6 +54,45 @@ def test_url_host_extraction_matches_duckdb_including_utf8_and_newlines():
     ]
     _check_against_duckdb(values, pattern, r"\1")
     _check_against_duckdb(values, pattern, r"[\1]")
+
+
+# Each pattern can only begin with some characters, or, last in the list, with any or none.
+@pytest.mark.parametrize("pattern", [
+    "([aeiou]+)", r"(\s+)", r"([a-c]|\d)x?", "(é|[xy])+", "([^a-z]+)", "([😀-😂]|b)a*", "(?i)([k-m])", "(?m)^([ab])", "(?m)([ab])$",
+    # The Kelvin sign and the long s fold to ASCII letters.
+    "(?i)([ks])", "(?i)(s|zz)", "(ab|[cd]e)+", r"(\w)(\w)", "(a+?)b", "([^é]b)", "(x*)", "(b|)", r"(?s)(.)\n", "($)", "(?m)(^)",
+])
+@pytest.mark.parametrize("rewrite", ["-", "", r"<\1\1>"])
+def test_skipping_to_the_first_character(pattern, rewrite):
+    alphabet = ["a", "b", "c", "e", "x", "k", "K", " ", "7", "\n", "é", "и", "😀", "z", "s", "\u212a", "\u017f"]
+    state = random.Random(7)
+    # Lengths rise and fall, so results do and do not fit the storage of earlier ones.
+    values = ["".join(state.choices(alphabet, k=n)) for n in [0, 1, 2, 3, 5, 9, 40, 4, 200, 0, 17, 300, 6] * 12]
+    _check_against_duckdb([None, *values, "zzzz", "\n\n", "éa", "aé", "z\u212a", "z\u017f"], pattern, rewrite)
+
+
+@pytest.mark.parametrize("pattern,group", [
+    ("(a)|(b)", 2), ("(a)?(b)(c)", 3), ("((a)|b)+(c)?", 2), ("(a)(b)?(c)?(d)?(e)?(f)?(g)?(h)?(i)?", 9),
+    # The search for z runs far past each match, so the matcher indexes the text.
+    ("(a.*z)|(a)", 2), ("([ab].*z)|([ab])", 2),
+])
+def test_captures_that_take_no_part(pattern, group):
+    values = ["a", "b", "ab", "bc", "abc", "abcdefghi", "abcd", "xbxaxc", "", "a" * 200, "a" * 300, "a" * 10,
+              "b" * 150 + "a" * 150, "a" * 200 + "z" + "a" * 200] * 2
+    rewrite = "<" + ":".join(rf"\{i}" for i in range(1, group + 1)) + ">"
+    _check_against_duckdb(values, pattern, rewrite, group=group)
+
+
+def test_a_row_that_overflows_between_others():
+    # The row in the middle would be 2 GiB, and a condition discards it. It must
+    # not disturb the storage that the rows after it reuse.
+    values = ["a" * 10, "a" * 65536, "a" * 2, "aba", "a" * 65536, "", "a" * 11]
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        source = session.from_arrow(pa.record_batch({"s": values}))
+        s = qe.col("s")
+        replaced = s.regexp_replace("a", "b" * 32768, replace_all=True)
+        result = source.select(qe.if_else(s.byte_length() < 100, replaced, qe.lit("long")).alias("r")).collect(memory_limit="16 MiB")
+        assert pa.table(result)["r"].to_pylist() == [v.replace("a", "b" * 32768) if len(v) < 100 else "long" for v in values]
 
 
 @pytest.mark.parametrize("flags", ["", "(?s)", "(?i)", "(?m)"])

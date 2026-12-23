@@ -192,6 +192,12 @@ class RadixGroupState {
   // finds none releases the partition's SwissTable lookup storage.
   bool DrainPartitionFinal(size_t p, size_t max_rows = SIZE_MAX);
 
+  // Counts the distinct tuples of a drained partition for each prefix, up to
+  // `max_rows` a call, and puts the counts in place of the tuples. Returns
+  // whether it is done. The tuples stay as they are if the first of them show
+  // that most tuples start a prefix, which leaves little to add up.
+  bool CountPrefixes(size_t p, const BoundPlan& count, size_t max_rows = 32768);
+
   // The worker or partition a context took at end of input, or to write to
   // disk, and has not finished; or SIZE_MAX. Only that context reads or
   // writes its value.
@@ -297,6 +303,9 @@ class RadixGroupState {
     std::pmr::vector<uint32_t> drain_gids;
     std::pmr::vector<Batch> drain_partials;
     std::pmr::vector<StagedChunk> drain_chunks;
+    // The counts of the tuples that CountPrefixes has seen.
+    std::shared_ptr<GroupState> counts;
+    size_t counted = 0;
 
     explicit Partition(std::pmr::memory_resource* r)
         : queue(r), partial_batches(r), free_chunks(r),

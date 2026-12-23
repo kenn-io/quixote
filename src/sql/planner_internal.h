@@ -18,6 +18,7 @@
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/types.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 class ScanPlan;
@@ -26,6 +27,8 @@ class ScanPlan;
 namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
+// Each use of a view or an alias plans the subquery it stands for, so nesting such uses multiplies them.
+constexpr size_t kMaxPlannedSelects = 20'000;
 
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
@@ -85,9 +88,9 @@ struct Relation {
   // The inner join that produced `query`, when it looked each row of one input
   // up by a key of the other. Whoever reads it must check `query` is still that
   // join's output: a filter or a column added afterwards is not part of it.
-  std::shared_ptr<const KeyJoin> key_join;
+  detail::TreePtr<const KeyJoin> key_join;
   // A left or right equijoin whose preserved input has a declared key.
-  std::shared_ptr<const OuterJoin> outer_join;
+  detail::TreePtr<const OuterJoin> outer_join;
   // The table or registered query this relation reads, when it was built by
   // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
   std::shared_ptr<const SourceRead> source;
@@ -97,7 +100,7 @@ struct Relation {
   std::shared_ptr<const GroupFilter> group_filter;
   // What an outer join, or the inner joins on one side of it, were planned from. Conditions that
   // arrive later can still go below the join.
-  std::shared_ptr<const JoinInputs> inputs;
+  detail::TreePtr<const JoinInputs> inputs;
   // Subqueries in an expression add columns to these rows one after another. While `query` is
   // still `after`, `before` has the same rows without those columns, so that the next subquery
   // can read its outer columns there and not from all the joins before it.
@@ -195,6 +198,16 @@ struct OuterContext {
 
 struct PlannedSelect;
 
+// The SQL of a view with its syntax tree, which points into this text. A short string holds its
+// characters itself, so this must stay where it is.
+struct ParsedView {
+  explicit ParsedView(std::string text) : sql(std::move(text)), statement(ParseStatement(sql)) {}
+  ParsedView(const ParsedView&) = delete;
+  ParsedView& operator=(const ParsedView&) = delete;
+  const std::string sql;
+  const StatementAst statement;
+};
+
 struct PlannerState {
   const Session& session;
   const std::map<std::string, Query>& per_call_tables;
@@ -228,6 +241,8 @@ struct PlannerState {
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
+  size_t planned_selects = 0;  // how many so far, each time one is planned
+  void CountSelect(Position pos);  // fails for one too many
   // What the planner learned about a subquery the first time it planned it. Finding this out again
   // would plan the subqueries inside it twice, and so double the work with each level.
   struct SubqueryFacts {
@@ -240,7 +255,7 @@ struct PlannerState {
   }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
-  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
@@ -383,6 +398,10 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+// The functions of date_functions.cc, or nothing when `fn` is not one of them.
+std::optional<BoundVal> BindDateFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                         const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                         std::vector<WindowBinding>* windows);
 // Gives a parameter a type for the case that nothing else in the statement does.
 void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target);
 // The position in s[position], substr and their kind: an integer that can be negative.
@@ -397,6 +416,8 @@ BoundVal DefaultUntypedNull(PlannerState& st, BoundVal val, Type fallback);
 // any conditions/operands (e.g. CASE WHEN 1 % 0 = 0 THEN NULL ELSE NULL END).
 Expr RewriteUntypedNullExpr(Expr expr, Type target);
 bool IsPureUntypedNullExpr(const Expr& expr);
+// Joins the terms of a long AND, OR or concatenation into a tree of little depth.
+Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const);
 void AppendUniqueParam(std::vector<size_t>& out, size_t idx);
 void CollectUntypedParams(const BoundVal& val, std::vector<size_t>& out);
 void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices, Type target);
@@ -444,9 +465,10 @@ class CteScope {
 
 // Correlated subqueries (names in decorrelate.cc, rewrite in unnest.cc).
 
-// Whether `ast` names something in `cols`: any column with that name (even an ambiguous one) or, for
-// qualifier.name, a struct column named by the qualifier. Such a reference belongs to that scope. An
-// ambiguous one is reported when it is bound there.
+// Whether `ast` names something in `cols`: any column with that name (even an ambiguous one), a table
+// with that name, whose rows it then means, or, for qualifier.name, a struct column named by the
+// qualifier. Such a reference belongs to that scope. An ambiguous one, and a row, which is not
+// supported, are reported when they are bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
 // Settles the names in one condition of the ON of a join, before the tables after it are collected.
@@ -455,9 +477,13 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 // before it, which a comma or parentheses separate from the join. A subquery gets its OnScope.
 void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves,
                    const std::vector<size_t>& starts);
+// The same for an outer, semi or anti join, whose condition reads only the columns of its two sides.
+void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Reports a name in a grouped SELECT that is no group key.
+[[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {

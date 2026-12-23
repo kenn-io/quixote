@@ -132,6 +132,56 @@ def test_subquery_in_on_reads_its_own_join(session, db, before, condition):
     assert rows and [tuple(r.values()) for r in pa.table(session.sql(sql).collect()).to_pylist()] == rows
 
 
+# WHERE used to pass the condition to the one table whose s has fields.
+@pytest.mark.parametrize("clauses", [
+    "WHERE s.f > 1", "WHERE s.f > n.k", "WHERE s.f IN (SELECT k FROM u)", "WHERE EXISTS (SELECT 1 FROM u WHERE u.k = s.f)",
+    "GROUP BY b.k HAVING max(s.f) > 1", "GROUP BY b.k HAVING s.f > 1", "ORDER BY s.f",
+])
+@pytest.mark.parametrize("other", ["x AS s", "struct_pack(g := x) AS s"])
+def test_field_of_an_ambiguous_column_is_refused_in_every_clause(session, clauses, other):
+    with pytest.raises(ValueError, match="ambiguous column reference: s"):
+        session.sql(f"SELECT b.k FROM b JOIN (SELECT k, {other} FROM a) n ON n.k = b.k {clauses}")
+
+
+# Each of these joins used to read the one table whose s has fields.
+@pytest.mark.parametrize("join", ["LEFT", "RIGHT", "FULL", "SEMI", "ANTI"])
+@pytest.mark.parametrize("condition", ["b.k = n.k AND s.f > 1", "n.k = s.f", "b.k = s.f"])
+@pytest.mark.parametrize("tables", ["b {} JOIN {} n", "{1} n {0} JOIN b"])
+def test_field_of_an_ambiguous_column_is_refused_in_every_join(session, join, condition, tables):
+    with pytest.raises(ValueError, match="ambiguous column reference: s"):
+        session.sql(f"SELECT 1 FROM {tables.format(join, '(SELECT k, x AS s FROM a)')} ON {condition}")
+
+
+# A table called s changes nothing while it has no column f.
+@pytest.mark.parametrize("s", ["(SELECT k, x AS s FROM a) s", "(SELECT k, x FROM a) s JOIN (SELECT k, x AS s FROM a) n ON n.k = s.k"])
+def test_field_of_an_ambiguous_column_beside_a_table_of_that_name(session, s):
+    with pytest.raises(ValueError, match="ambiguous column reference: s"):
+        session.sql(f"SELECT s.f FROM {s} JOIN b ON b.k = s.k")
+
+
+def test_filter_on_one_table_reaches_it_beside_a_column_of_its_name(session):
+    sql = "SELECT s.k FROM (SELECT k, x AS f FROM a) s CROSS JOIN (SELECT k AS {} FROM u) o WHERE s.k + s.f > 1"
+    assert session.sql(sql.format("s")).explain() == session.sql(sql.format("t")).explain()
+
+
+# In DuckDB and PostgreSQL, n is a row of the inner table n here. It used to be the column n further out.
+@pytest.mark.parametrize("sql", [
+    "SELECT id FROM o WHERE EXISTS (SELECT 1 FROM u AS n WHERE n IS NOT NULL)",
+    "SELECT id FROM o WHERE id IN (SELECT n.k FROM u AS n WHERE n IS NOT NULL)",
+    "SELECT id FROM o WHERE id > (SELECT count(*) FROM u AS n WHERE n IS NOT NULL)",
+    "SELECT id FROM o, LATERAL (SELECT k FROM u AS n WHERE n IS NOT NULL AND k = id) q",
+    "SELECT id FROM o WHERE EXISTS (SELECT 1 FROM u AS n GROUP BY k HAVING count(n) > 0)",
+    "SELECT o.id FROM o JOIN (u AS n JOIN u ON n.k = u.k AND n IS NOT NULL) ON o.id = u.k",
+    "SELECT o.id FROM o, u AS n JOIN u ON n.k = u.k AND n IS NOT NULL WHERE o.id = u.k",
+    "SELECT o.id FROM o, u AS n JOIN u ON n.k = u.k AND EXISTS (SELECT 1 FROM u WHERE n IS NOT NULL) WHERE o.id = u.k",
+    "SELECT count(*) FROM u AS n WHERE n IS NOT NULL",
+    "SELECT k, count(n) FROM u AS n GROUP BY k",
+])
+def test_table_name_is_not_a_column_further_out(session, sql):
+    with pytest.raises(NotImplementedError, match="'n' is a table here"):
+        session.sql(sql, tables={"o": pa.table({"id": [1, 2], "n": [None, 5]})})
+
+
 # The types differ, so this equality is an expression and not a plain key.
 def test_condition_in_on_and_where_is_one_join_key(session):
     one = "SELECT n.k FROM (SELECT CAST(k AS INTEGER) AS k FROM a) n JOIN b ON n.k = b.k"
@@ -164,12 +214,13 @@ def test_current_date_in_on(session, db, tables, rows):
 
 
 # Both tables of the join have a column s. At most one of the two has a field f.
-@pytest.mark.parametrize("tables", [
-    "b JOIN (SELECT k, x AS s FROM a) n ON n.k = b.k AND {on}",
-    "b, (SELECT k, z AS s FROM u) m JOIN (SELECT k, x AS s FROM a) n ON n.k = m.k AND {on}",
+@pytest.mark.parametrize("tables, error, message", [
+    ("b JOIN (SELECT k, x AS s FROM a) n ON n.k = b.k AND {on}", ValueError, "ambiguous column reference: s"),
+    ("b, (SELECT k, z AS s FROM u) m JOIN (SELECT k, x AS s FROM a) n ON n.k = m.k AND {on}",
+     NotImplementedError, "'s.f' in ON from a table before its join"),
 ])
-def test_field_of_an_ambiguous_column_is_refused(session, tables):
+def test_field_of_an_ambiguous_column_is_refused(session, tables, error, message):
     with pytest.raises(ValueError, match="ambiguous column reference: s"):
         session.sql(f"SELECT n.k FROM {tables.format(on='s.f > 1')}")
-    with pytest.raises((ValueError, NotImplementedError), match="s.f"):
+    with pytest.raises(error, match=message):
         session.sql(f"SELECT n.k FROM {tables.format(on='EXISTS (SELECT 1 FROM u WHERE u.k < s.f)')}")

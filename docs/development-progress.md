@@ -97,6 +97,81 @@ partitioned grouping off, builds with and without this change alternated over
 samples with the change ran from 55 to 75 ms. Not measured on Linux or on the
 TPC-H queries.
 
+### Memory kept between queries
+
+ClickBench's large groupings spent much of their time on memory that the previous
+query had just returned. At 64 threads Q18, Q32, Q33 and Q34 took about 700,000
+page faults each, and the kernel cleared those pages again every time. A runtime
+now keeps freed memory until it has been idle for about two seconds, at most a
+quarter of its memory limit and 8 GiB. The rules are in
+[engine.md](design/engine.md#memory-kept-between-queries).
+
+One socket of a quiet dual 64-core EPYC 7763 host, compared with `8d82b4b`: the
+total over a suite's queries of each query's median time, with one runtime for all
+queries, a memory limit of 64 GiB and 16 GiB a query. At 32 and 64 threads, and for
+TPC-H at 8, both builds took turns query by query in one process. The other rows
+come from separate processes that took turns. Each total is the range over the
+rounds:
+
+| Suite | Threads | Rounds | Before | After | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ClickBench | 64 | 3 | 8.06–8.18 s | 6.98–7.01 s | −13 to −15% |
+| ClickBench | 32 | 2 | 10.39–10.52 s | 8.53–8.57 s | −18 to −19% |
+| ClickBench | 8 | 3 | 26.1–26.5 s | 24.2–24.3 s | −8% |
+| ClickBench, 12 queries | 1 | 3 | 113.1–114.7 s | 105.8–106.4 s | −7% |
+| ClickBench, V2 files | 64 | 1 | 10.42 s | 7.95 s | −24% |
+| ClickBench, V2 files | 32 | 1 | 12.94 s | 9.43 s | −27% |
+| TPC-H SF 10 | 64 | 7 | 1.60–1.67 s | 1.61–1.68 s | 0 to +2% |
+| TPC-H SF 10 | 32 | 2 | 1.85–1.88 s | 1.88 s | 0 to +1% |
+| TPC-H SF 10 | 8 | 2 | 5.59–5.60 s | 5.59–5.61 s | 0% |
+| TPC-H SF 10 | 1 | 3 | 40.8–40.9 s | 40.9–41.0 s | 0% |
+
+The large groupings gain most: at 64 threads Q18, Q33 and Q34 take 27 to 28%
+less time and Q32 39%. At 32 threads and more, one query was slower by over 2%
+in every round of the ordinary files: Q10 at 32 threads, with 89 instead of 84
+ms.
+
+On a 12-core AMD Ryzen AI 9 HX 370 mini-PC with 28 GiB of memory, 12 threads and the
+default limits, separate processes took turns for three rounds. ClickBench went
+from 36.7 to 35.4 s (−3%), with V2 files from 40.3 to 39.3 s (−2%). TPC-H at SF 100
+went from 45.5 to 43.8 s (−4%), with V2 files from 28.2 to 25.4 s (−10%). The SF 100
+files fill 22.6 GiB of the page cache there, and no run had to read them again.
+
+The price is memory while queries follow each other. After the ClickBench queries
+at 64 threads the process held 8.8 GiB instead of 1.9 GiB. Three seconds later
+it held 0.8 GiB instead of 1.8 GiB, because the C++ allocator had kept much of its
+memory without a limit in time.
+
+Two costs in TPC-H at 64 threads came to 3 to 5 ms and to 1 to 3% a query before
+they were found:
+
+- **glibc's own memory.** The heap hides the engine's large blocks from glibc,
+  which then returned what the planner had freed after each query, and one thread
+  mapped it again. The heap now frees one block of 4 MiB when it is made, from
+  which glibc learns to keep more. 1 MiB was too little for a footer of 915 row
+  groups, and 32 MiB left more memory behind for no gain in time.
+- **A second read of a shared counter.** After each allocation the check for room
+  read the bytes in use again. With 64 threads that moved the counter's cache line
+  once more for everyone. It now uses the value that the claim returned.
+
+What is left at 64 threads cannot be told from chance. In three rounds TPC-H took
+0.2 to 0.8% more time with this change, and −0.2 to 0.6% more with the old code
+when the new file was only linked in and never used.
+
+What did not work:
+
+- **Whole blocks by size.** Blocks of one query rarely fit the next. With 1 GiB
+  kept, ClickBench at 64 threads took 9.0 s against 7.8 s without, and with 8 GiB
+  7.5 s.
+- **Taking kept memory from any part of the heap.** The small buffers of a scan
+  went round between the threads. Each thread used 9 MiB in turn where 1.4 MiB
+  were in use, and Q6 took 12 to 22% more user cycles for the same instructions.
+- **Other ways to choose a block.** Parts by core instead of by thread, the block
+  freed last first, block starts spread over the page, and sharing between threads
+  only from 16 MiB on gained nothing.
+
+Nothing is kept on macOS and Windows, where it has not been measured.
+
 ## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept
@@ -251,6 +326,94 @@ for n in 64 8; do
     --query-memory-limit '8 GiB' --require-all
 done
 ```
+
+### Distinct counts of skewed keys
+
+`COUNT(DISTINCT v)` by `k` first finds the distinct pairs `(k, v)` and then
+counts the pairs of each `k`. If `v` was declared without nulls, one stage did
+both. It split the pairs by `k` alone, so that one context owned each key and
+could count it. If one key has most of the pairs, that context works while the
+others wait. In ClickBench Q10 one of 165 phone models has 92% of the pairs.
+With nulls allowed, two stages ran instead and had no such limit. So Q10 took
+four times as long at 64 threads on files that declare their columns required as
+on files that do not (#418).
+
+The plan depended on nulls only because the binder writes `COUNT(v)` as
+`COUNT(*)` where `v` cannot be null, and the shortcut knew just that form. Now
+both take the shortcut, and no context has to own a key. The first stage may
+return several partial counts for a key, and the next one adds them up:
+
+- **At the end of input** the pairs still split by key. A sample of 128 pairs
+  for each context finds the keys that have more pairs than a partition should
+  hold. Only their pairs split by key and value. If there is no such key, every
+  count is complete, and the next stage passes the rows on as they come.
+- **With many pairs** the first stage now uses the same hash partitions as any
+  other grouping, by key and value. Each partition counts its pairs by key before
+  it hands them on, if that saves the next stage at least a quarter of its rows.
+  The first pairs of a partition tell: Chao's estimator takes the number of keys
+  from those seen once and twice.
+- **After a spill** the pairs of a partition go to the next stage as they are. A
+  second pass over the disk to count them is gone.
+
+One socket of a quiet dual 64-core EPYC 7763 host, `-O2` builds of `669f62b0` and
+this change, so before #416 and #422. With 64 threads: range of nine runs in three
+alternating rounds. With 32 threads: median of two runs. With 8 threads: one run.
+DuckDB wrote the ClickBench files, as Parquet V2, and declared every column
+required.
+
+| Query, required columns | 64 threads | 32 threads | 8 threads |
+| --- | ---: | ---: | ---: |
+| ClickBench Q10: users by phone model | 262–290 → 65–80 ms | 277 → 76 ms | 316 → 165 ms |
+| ClickBench Q11: users by phone and model | 236–263 → 70–81 ms | 251 → 85 ms | 322 → 181 ms |
+| ClickBench Q13: users by search phrase | 266–285 → 280–304 ms | 475 → 344 ms | 1,350 → 1,015 ms |
+| `URL`s by `RegionID` | 3.00–3.29 → 1.74–1.92 s | 3.28 → 2.20 s | 6.32 → 4.48 s |
+| Regions by search phrase | 325–405 → 300–310 ms | 499 → 379 ms | 1,354 → 1,264 ms |
+| TPC-H Q16, SF 10 | 50–80 → 50–58 ms | 48 → 47 ms | 108 → 38 ms |
+| TPC-H Q16, SF 100 | 128–159 → 129–139 ms | 156 → 151 ms | |
+
+On the published ClickBench files, whose columns allow nulls, `URL`s by `RegionID`
+took 5% less at 64 threads, and the other queries stayed within 2%. At 32 threads
+the 43 ClickBench queries went from 10,321 to 10,327 ms and the 22 TPC-H SQL
+queries at SF 10 from 1,746 to 1,750 ms, as sums of medians over three alternating
+rounds, with every answer checked.
+
+Q10, Q11 and Q13 ran again on `8d82b4bf`, nine times each. Q10 and Q11 gained the
+same. Q13 is the query that gets slower:
+
+| Q13 | 64 threads | 32 threads |
+| --- | ---: | ---: |
+| Required columns | 276 → 287 ms | 442 → 337 ms |
+| Nullable columns | 275 → 289 ms | 316 → 330 ms |
+
+It has 10.7 million pairs with 6.0 million keys, and no key is large. For required
+columns the old plan merged by key, so its counts were final. The partitions split
+by key and value, so nearly all pairs go through a second grouping. In return no
+pair is held twice, and with 8 or 32 threads that saves more than the second
+grouping costs. For nullable columns the second grouping was there before. It
+counted rows then, and now it adds up a number for each.
+
+Memory. The smallest limit without a spill directory was compared for about 260
+random queries. In sum it fell by 21%. A count of distinct texts by a required
+key, with 150,000 rows on four contexts, needed 40 MiB and now 16, because pairs
+whose values are mostly new texts are no longer packed into words. That made each
+context store every text and the merge store it again. Small inputs can need
+more: up to 1.8 times as much with 60,000 to 200,000 rows on eight contexts, for
+example 38 instead of 22 MiB. The difference is gone at 3.2 million rows.
+
+Random queries were compared with exact counts while the change was built, about
+40,000 in all and 2,600 with the final code. They used spills, limits from 8 MiB
+and, in part, a build with lower thresholds. The final code had no wrong count.
+
+Tried and dropped:
+
+- No partitions at all for these counts, only the merge at the end of input. Q13
+  at 8 threads held 70% more memory. It took 23% longer in a quick test on
+  another, busier machine.
+- The general merge for pairs that were not packed. It held every pair twice, and
+  four of the random queries no longer fitted in 24 MiB.
+- Counting in every partition. In Q13 most phrases occur once, so it saved the
+  next stage 7% of its rows and cost 5% more time and 20% more memory. The share
+  of pairs that repeat a key did not show this, because a few phrases are common.
 
 ### Group merge on more than eight contexts
 
@@ -673,8 +836,8 @@ after. These counts exclude waits inside the system allocator. This check
 did not measure elapsed time or repeat the Apple Silicon runs.
 
 A context keeps a partition it takes back for the rest of the query, even
-when a short run of rows filled the queue. Groupings with a nested key,
-a distinct prefix or a filter on their sums do not use partitioning. A
+when a short run of rows filled the queue. Groupings with a nested key
+or a filter on their sums do not use partitioning. A
 grouping that spills writes the partitions to disk and continues as before.
 
 #### Repeated keys in partitioned grouping
@@ -1151,6 +1314,24 @@ measured on Apple Silicon.
   mean what they do in DuckDB and the third raises an error. Each of the 502
   words in DuckDB 2.0.1's `duckdb_keywords()` was tried as a bare column and
   table alias; every other difference is a word that one engine rejects.
+- Deeply nested SQL no longer overflows the stack. With a Clang build on a
+  512 KiB thread, `k + 1 + 1 ...` crashed at 21 terms, because one function that
+  calls itself took 22 KiB. It now runs to about 340 terms and then raises an
+  error. Fifty kinds of deep statement, each at about 60 sizes, ran or raised an
+  error on stacks of 512 KiB, 1 MiB and 8 MiB with GCC and Clang builds. So did 616
+  pairs of one deep form around another, and 171,000 random statements that nest
+  them, with `LATERAL`, correlated subqueries, ordered aggregates and joins
+  without an equality among them. Counting the depth of each expression alone was not enough: a long
+  `UNION ALL` around a deep expression still crashed. Chains of
+  `AND` and `OR`, `concat` arguments, rows of `VALUES` and grouping sets are built
+  as balanced trees. On two threads, 3,000 rows of `VALUES` with a function call
+  went from 2.6 s to 0.16 s, and a `CUBE` of ten columns from 0.74 s to 0.10 s.
+  On Windows an error near the end of the stack still crashed in 10 of 100 blocks of
+  100 random statements, because the destructors it runs execute on top of the
+  function that threw. Syntax trees are now destroyed in a loop. After that, 30,000
+  statements left at least 28 KB of a 512 KiB stack.
+  Limitation: a stack that the system does not know, such as a fiber's, is not
+  checked.
 - SQL has string subscripts and slices (`s[1]`, `s[-3:]`), `trim`, `ltrim` and
   `rtrim` with the characters to remove, `hex`, `to_hex`, `md5`, `bit_length` and
   `strlen`, and `substr` takes expressions for its start and length. A negative
@@ -1381,6 +1562,15 @@ measured on Apple Silicon.
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
+- **Date functions in SQL.** `strftime`, `strptime`, `make_date` and `make_time`
+  are engine operations with Python and C++ spellings. `dayname`, `last_day`,
+  `epoch_ms`, `to_timestamp`, `time_bucket` and compound intervals are built from
+  them and from existing operations. On 600,000 random timestamps between the
+  years 1 and 9999, every format specifier, bucket width and interval tried gave
+  DuckDB 2.0.1's answer. `time_bucket` with a width of one calendar unit is
+  planned as `date_trunc`. Limitations: `strptime` refuses week numbers and time
+  zone names, `time_bucket` takes no origin, and `INTERVAL (column) DAY`, `age()`
+  and `ts - ts` are still missing. The last two need an interval column type.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.
@@ -1427,6 +1617,38 @@ measured on Apple Silicon.
     The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
     52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
     planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
+- **A query notices that a Parquet file changed after planning.** A scan of one
+  file never looked. After the file was rewritten in place, a filter for the new
+  rows returned nothing, because the old statistics excluded every row group. A
+  scan of several files looked only at files whose data it read. Now every file
+  that a result depends on is compared by device, inode, size, write time and
+  change time, and open files once more after each read. 0.5.1 has the bug.
+
+  The check costs one `stat` for a scan of one file, and one for each file that no
+  thread opens. Four alternating blocks for each build on one socket of a quiet dual
+  64-core EPYC 7763 host against `8d82b4bf` (`-O2`, opened scans, medians):
+
+  | Query | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `count(*)`, ClickBench, 100 files | 32 | 3.90 ms | 4.13 ms |
+  | ClickBench Q1, 100 files | 32 | 8.08 ms | 8.23 ms |
+  | ClickBench Q19, 100 files | 32 | 8.23 ms | 8.13 ms |
+  | TPC-H Q6, SF 10, one file | 64 | 22.8 ms | 23.1 ms |
+  | TPC-H Q6, SF 100, one file | 64 | 200.5 ms | 198.7 ms |
+
+  All 65 ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.26–10.31 s before and 10.28–10.37 s after, TPC-H 1.72–1.74 s
+  and 1.74–1.75 s.
+
+  Limitations:
+    - A write through a mapping that was already written to moves no time. Older
+      Linux kernels count file times in steps of milliseconds. A change within
+      such a step is noticed only if the size changes.
+    - A statement that reads one file twice fails if the file is replaced in
+      between, although its first scan would have been right.
+    - 16 more bytes in each scan context made Zstd 10% slower in a query of 1 ms,
+      with the same number of instructions. The placement of the decompression
+      buffers matters and is left to chance.
 - **Spilled joins probe in ranges that fill a batch (#151):** a spilled join
   stopped getting faster after 4 threads. Its contexts took 1,024 probe rows
   at a time and published in order, so at 8 threads they mostly waited for
@@ -1502,13 +1724,45 @@ measured on Apple Silicon.
   the voluntary context switches per run rose from about 29,000 to about
   36,000, because 32 contexts now feed the consumer after the probe where one
   did; a join that spilled still emits these rows from one context.
+- **Every context assigns rows to the partitions of a spilled join (#151):**
+  one context at a time hashed the rows and listed them by partition, under the
+  join's lock. That took about 157 ms per run of the inner join below, and
+  about 310 ms at the 64 MiB limit. A context now takes a slice of up to 32,768
+  rows under the lock and assigns its rows outside it. Each slice has its own
+  row lists, read in slice order, so rows keep their input order. A flush waits
+  for the slices taken before it. A join with room for only one context keeps
+  the lock.
+
+  Apple M1 Pro, `-O2`, `8d82b4bf` before and after, SF 10, 8 CPU and 8 I/O
+  threads, two series of seven alternating pairs, medians of series 1 /
+  series 2. `lineitem` with `l_quantity < 10` probes 15M `orders` rows:
+
+  | Join | Limit | Before | After | Median change per pair |
+  | --- | ---: | ---: | ---: | ---: |
+  | Inner | 480 MiB | 576 / 589 ms | 512 / 503 ms | −11.6% / −14.6% |
+  | Right | 480 MiB | 699 / 685 ms | 642 / 633 ms | −8.9% / −7.7% |
+  | Inner | 64 MiB | 1,699 / 1,697 ms | 1,663 / 1,672 ms | −1.5% / −1.4% |
+  | Inner, in memory (control) | 8 GiB | 170 / 173 ms | 171 / 165 ms | −0.5% / −4.1% |
+
+  - Fewer pairs: a left join took 8% less time and a join with four matches per
+    row 5% less at 8 threads (five pairs). The inner join took 6% less at 4
+    threads and 1% less at 2 (four pairs), and was unchanged at 1 (+0.7%, seven
+    pairs).
+  - The 64 MiB limit gains little: a flush there holds one or two slices, so few
+    contexts can work at once. Its CPU time rises by about 5%. At 480 MiB, CPU
+    time falls by about 2% and context switches by 7% to 9%.
+  - A first version woke the other contexts after every slice. At the 64 MiB
+    limit that gained nothing (between 0% and 2% slower).
+  - An earlier pair of series ran beside other work and is not used: its control
+    moved between −31% and +64% per pair.
+  - Not measured on Linux or above 8 threads.
 - **Several I/O threads write the partitions of a spilled join (#151):** one
   I/O task gathered and wrote all 17 partitions of a flush in turn, 188 ms per
   run of the inner join below. Up to four contexts now share a flush. Each
   partition has its own file and only one flush is live, so rows keep their
-  order. Partitioning keeps a context and scans keep an I/O thread. With fewer
-  than three I/O threads, or a query limit below 64 MiB, one task writes as
-  before.
+  order. Partitioning keeps a context and scans keep an I/O thread. With one or
+  two contexts, fewer than three I/O threads, or a query limit below 64 MiB,
+  one task writes as before.
 
   Apple M1 Pro, `-O2`, `8550e50` before and after, SF 10, 8 CPU and 4 I/O
   threads, two series of seven alternating pairs, medians of series 1 /
@@ -1530,8 +1784,8 @@ measured on Apple Silicon.
   - A first version also shared a flush with one or two I/O threads. At 4 CPU
     threads that made the inner join 1% and 4% slower, since the writers took
     the I/O threads the scans needed.
-  - Rows are still assigned to partitions by one thread, under the join's
-    lock: 149 ms per run. Not measured on Linux or on a slow disk.
+  - One thread still assigned rows to partitions here, under the join's lock;
+    the entry above changes that. Not measured on a slow disk.
 - **A large build that becomes a scan filter is filled on every context:** a
   semi join, or an inner join that needs no column of its build side and has
   unique build keys, is settled by an exact bitmap of the build keys that the
@@ -1708,23 +1962,46 @@ measured on Apple Silicon.
       ms of filter CPU. Ordering conditions by cost is not done.
     - Measured on Linux x86-64 only, on a host too busy to resolve
       differences under about 5%.
-- **Parquet string dictionaries must be valid UTF-8.** A STRING column with the
+- **Text read from Parquet must be valid UTF-8.** A STRING column with the
   bytes `ff fe` used to be read without an error, and the result was not valid
-  Arrow text. Every dictionary entry is now checked once, when its page is
-  decoded. The error names the column. Text in pages without a dictionary is not
-  checked, nor is text from Arrow or Vortex inputs.
+  Arrow text. A dictionary is now checked once, when its page is decoded. A
+  string from any other page is checked when it leaves the reader, which covers
+  results, keys, expressions, late reads and nested leaves. The error names the
+  column and the file. Limitations:
+    - A filter or `octet_length` that works on the page itself does not check
+      the text, so damage that only such a query reads raises no error. DuckDB
+      reports it. With the check there, ClickBench Q20–Q22 took 8 to 14%
+      longer and a search in `Title` 21% (three rounds, 32 threads).
+    - Text from Arrow and Vortex inputs is not checked.
+    - Apple Silicon timings are unmeasured.
 
-  The check copies about 8 KiB of entries at a time, puts zeros in place of the
-  lengths between them and runs a vector kernel over the block. The zeros also
-  separate a character that is split across two entries. On one core the kernel
-  checks ASCII at about 70 GB/s and Russian text at 16 GB/s.
+  A check costs less if it covers many strings. The four bytes of a PLAIN length
+  below 128 are ASCII, so one check can run across them into the next string: a
+  string that ends inside a character is an error next to ASCII anyway. Only a
+  length with a high bit in one of its bytes ends the run. On blocks of 64 URLs
+  in the cache of one Zen 3 core this reaches 34 GB/s, against 7 GB/s for one string
+  at a time. In a scan the gain was smaller than that suggests. Mispredicted
+  branches, which a benchmark on repeated blocks hides, are the likely reason.
+  String dictionaries are checked this way, without the copy they needed before.
 
-  Against `451fb34e` on a quiet dual 64-core EPYC 7763 host, `-O2`, one thread,
-  one round: queries that only scan ClickBench's `URL`, whose dictionaries are
-  large, take 2.4 to 3.9% longer (`"URL" <> ''` 5,278 and 5,484 ms, `max("URL")`
-  7,768 and 7,956 ms). Scans of other text columns move by -0.5 to +1.7%, and
-  TPC-H SF 10 takes 40.7 and 40.8 s. At 32 threads no scan changes by more than
-  2.5%. Apple Silicon timings are unmeasured.
+  Against `8d82b4bf` on a quiet dual 64-core EPYC 7763 host, one socket, `-O2`,
+  best runs of three alternating rounds:
+
+  | Query | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `max("Title")` | 1 | 6,998–7,132 ms | 7,875–7,912 ms |
+  | `max("Title")` | 32 | 260–266 ms | 289–291 ms |
+  | `max("URL")` | 1 | 7,853–8,308 ms | 8,301–8,354 ms |
+  | `max("URL")` | 32 | 303–310 ms | 324–331 ms |
+  | `max("SearchPhrase")` | 32 | 115–116 ms | 118–121 ms |
+  | `max(l_comment)` | 32 | 120–122 ms | 126–132 ms |
+  | `count(*)` where `"URL" LIKE '%google%'` | 32 | 232 ms | 233–238 ms |
+  | ClickBench, 43 queries | 32 | 10.29–10.44 s | 10.29–10.41 s |
+  | ClickBench, CPU time | 32 | 224.0–224.8 s | 225.5–226.2 s |
+  | TPC-H SF 10, 22 queries | 32 | 1.73–1.74 s | 1.73–1.75 s |
+
+  `Title` costs most. Almost every 64 bytes of it contain Cyrillic text, so the
+  check can hardly ever take its shorter path for ASCII.
 - **Parquet scans search strings before copying them.** A literal substring
   filter on PLAIN pages keeps the byte offset of each surviving value until
   the scan needs its contents. For a single literal without nulls the scan
@@ -1855,9 +2132,48 @@ measured on Apple Silicon.
   fewer instructions. A row group sorted against the requested order costs up to
   2% more.
 
-  Limitations: string and floating-point keys publish no bound, so Q25 does not
-  gain. With 64 contexts the first 64 row groups start before a bound exists.
-  The Vortex scan does not use one. Apple Silicon is unmeasured.
+  Limitations: floating-point keys publish no bound, and text keys only one for
+  whole row groups (next entry). With 64 contexts the first 64 row groups start
+  before a bound exists. The Vortex scan does not use one. Apple Silicon is
+  unmeasured.
+- **A top-K over text skips row groups too.** `ORDER BY "URL" DESC LIMIT 10` read
+  every row group, although the statistics show that few can hold a winner. The
+  bound that number keys had now also exists for text and binary keys. It holds
+  the first 64 bytes of the worst string that is kept. The scan starts with the
+  row groups that can hold the best strings and skips those that cannot win. It
+  does not compare single strings.
+
+  Best runs in milliseconds, three alternating rounds against `8d82b4bf` on one
+  socket of a quiet dual 64-core EPYC 7763 host (`-O2`, ClickBench and TPC-H
+  SF 10):
+
+  | Query | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `"URL"` by `"URL" DESC`, 10 rows | 1 | 6,715–6,751 | 132–144 |
+  | | 32 | 356–362 | 107–146 |
+  | `"SearchPhrase"` by itself `DESC`, 10 rows | 1 | 1,692–1,700 | 52–53 |
+  | | 32 | 89–90 | 31–33 |
+  | `"SearchPhrase", "UserID"` by `"SearchPhrase"`, 10 rows | 1 | 1,728–1,734 | 16 |
+  | | 32 | 87–89 | 19–22 |
+  | `"Title", "URL"` by `"Title" DESC, "URL"`, 10 rows | 32 | 580–604 | 140–147 |
+  | `l_comment` by itself, 10 rows | 1 | 2,741–2,756 | 37–42 |
+  | | 32 | 99–102 | 26–29 |
+  | `"URL"` where not empty by `"URL"`, 10 rows | 32 | 354–368 | 274–287 |
+  | ClickBench Q25 | 1 | 1,214–1,218 | 1,215–1,235 |
+  | | 32 | 71–74 | 72–74 |
+
+  All 43 ClickBench queries together take 10.32–10.37 s before and 10.18–10.28 s
+  after, the 22 TPC-H queries 1.74–1.78 s and 1.73–1.79 s, and all answers verify.
+
+  Limitations:
+    - Q25 orders the phrases that are not empty. Every row group also has an empty
+      one, so its minimum says nothing and no group can be skipped. Comparing the
+      strings inside the pages with the bound could save at most about 30% of
+      Q25, because the scan has to decompress every dictionary first.
+    - Strings that share their first 64 bytes cannot be told apart.
+    - A file needs `min_value` and `max_value` with a declared order. Bounds in the
+      deprecated fields may be in the order of signed bytes and are ignored.
+    - Page indexes are not used. Apple Silicon is unmeasured.
 - **Repeated and narrow dictionary values decode faster.** Most ClickBench
   columns are 16-bit integers with long repeated runs. Counting or summing one
   spent a quarter to a third of its time storing decoded values. GCC compiles
@@ -2170,7 +2486,8 @@ measured on Apple Silicon.
       that size as noise.
     - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
     - It needs the declared keys. The other tables must keep nearly all their
-      rows: a filter on `customer` turns the reuse off for this join order.
+      rows: for this join order, a filter on `customer` turns the reuse off
+      when the planner estimates that it drops more than 10% of the rows.
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the
@@ -2415,6 +2732,45 @@ measured on Apple Silicon.
   An earlier four-core run with competing work was 7% slower and flagged Q9.
   The effect did not recur below the 0.5-CPU background limit. Apple Silicon
   remains unmeasured.
+- **Regular expressions skip to the first byte that can begin a match.** The
+  matcher tried its whole start at every position of the text. For a pattern
+  that begins with one literal it already jumped to the next such byte. It now
+  also collects the bytes that can begin a match of any other pattern that
+  cannot match the empty string, such as `[aeiou]+`, `\s+` or `(a|b)c`, and
+  skips all others. Two smaller costs went as well: a new path through the
+  pattern no longer clears room for ten captures, and replacement writes each
+  row directly into the buffer that earlier rows left. It runs the pattern a
+  second time only if that buffer is too small.
+
+  Against `90d7bc25` on a quiet dual 64-core EPYC 7763 host, one socket, `-O2`,
+  best runs of three alternating rounds on 32 threads (SF 10 and ClickBench):
+
+  | Query | Before | After | CPU time |
+  | --- | ---: | ---: | ---: |
+  | `regexp_replace(c_comment, '[aeiou]+', '-', 'g')` | 1,830–1,921 ms | 418–436 ms | 24.1 to 6.0 s |
+  | `regexp_replace(c_comment, '\s+', '', 'g')` | 569–1,236 ms | 184–204 ms | 13.0 to 2.5 s |
+  | `regexp_replace(c_comment, '(\w+) (\w+)', '\2 \1', 'g')` | 1,119–1,200 ms | 351–444 ms | 24.9 to 7.7 s |
+  | `regexp_replace(c_address, '\d', '#', 'g')` | 174–458 ms | 41–71 ms | 3.8 to 0.9 s |
+  | `regexp_extract(o_comment, '[xyz]\w+')` | 700–704 ms | 145–147 ms | 20.1 to 4.2 s |
+  | `regexp_matches(o_comment, '(special\|pending) +(requests\|deposits)')` | 2,302–2,311 ms | 294–296 ms | 66.2 to 8.5 s |
+  | `regexp_matches("URL", '[?&]q=[^&]+')` | 8,599–8,622 ms | 853–857 ms | 221 to 20.9 s |
+
+  On one thread the first four take 15.3 to 3.5 s, 10.7 to 1.7 s, 24.7 to 7.5 s
+  and 3.8 to 0.8 s. All 43 ClickBench queries together take 10.14–10.31 s before
+  and 10.31–10.32 s after, and the 22 TPC-H queries 1.74–1.76 s both times.
+
+  About 244,000 random patterns, replacements and texts were compared with
+  DuckDB 2.0.1, with empty matches, groups, flags and damaged patterns. Of the
+  190,824 cases that both accept, 26 differ. All 26 are `regexp_matches` on a
+  pattern with an empty group next to other text, such as `(?:)x`, where DuckDB
+  finds no match but its own `regexp_replace` does.
+
+  Limitations:
+    - A pattern that can match the empty string, such as `x*`, still starts at
+      every position.
+    - A pattern that can begin with any byte, such as `.`, gains nothing from
+      the skip.
+    - Measured on Linux x86-64 only.
 - **Functions that build a string no longer allocate one for every row:**
   `upper(c_comment)` over 1.5M customers took about 400 ms on one thread,
   630 ms on four and about 1,000 ms on sixteen, and its CPU time rose from
@@ -2443,8 +2799,8 @@ measured on Apple Silicon.
 
   `length(c_comment)` and `substr(c_comment, 3, 10)`, which build nothing,
   took 14–15 ms before and 13–17 ms after. Limitations:
-    - `regexp_replace` gains little: its time is the regular expression
-      engine's, about 7.7 µs a row here.
+    - `regexp_replace` gains little: its time was the regular expression
+      engine's, about 7.7 µs a row here. The entry above is about that part.
     - The casts did not change: their strings are short enough to have needed
       no allocation.
     - Other code that allocates through the budget once a row or once a group
@@ -2647,6 +3003,90 @@ measured on Apple Silicon.
       `string_agg(repeat(s, 100), ',')`, can exceed a small budget before the
       grouping spills. `GROUP BY` and `max` over such a string do that too.
     - `median(x) OVER (...)` and a list of quantiles are not supported.
+    - A Parquet or Vortex scan reads lengths in place of text for
+      `median(octet_length(s))`, but not for `list(octet_length(s))`. An
+      aggregate with an order or a condition of its own takes a struct, and the
+      rule for lengths looks only at a plain operand. Results are the same.
+
+  Milliseconds at SF 10 on one socket of a quiet dual 64-core EPYC 7763 host,
+  32 threads on 32 pinned cores. Separate processes alternated between an `-O2`
+  build of `61a84211` and DuckDB 2.0.1 with its metadata cache. A value is the
+  median of three rounds with the lowest and highest, and a round the median of
+  three runs after a warm-up. Footers stayed in memory in both, no keys were
+  declared, and all answers agreed. DuckDB's own client was within 20% of these
+  times. DuckDB 2.0.1 wrote the v1 files, and a 2.1 development build rewrote
+  them as v2:
+
+  | Statement | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | median of all orders | 393 (370–403) | 268 (265–292) | 389 (382–401) | 270 (254–278) |
+  | 0.9 quantile of an integer column | 382 (333–385) | 211 (182–217) | 365 (332–376) | 202 (185–228) |
+  | median by order status, 3 groups | 392 (391–396) | 172 (162–178) | 403 (393–419) | 157 (156–157) |
+  | median and sum by order date, 2,406 groups | 181 (149–193) | 288 (287–289) | 180 (176–181) | 287 (286–296) |
+  | median by supplier, 100,000 groups of 600 | 312 (311–317) | 542 (523–569) | 264 (264–265) | 494 (480–512) |
+  | median by customer, 1 million groups of 15 | 161 (160–164) | 217 (196–223) | 154 (152–157) | 202 (179–207) |
+  | three quantiles by customer | 176 (176–177) | 501 (493–510) | 167 (166–168) | 473 (458–502) |
+
+  How the rows are spread over groups matters more than how many there are.
+  With many groups every thread works on groups of its own. The three quantiles
+  by customer read one collected set of values, so they cost little more than
+  one median. With one group or three, a single thread joins the values that the
+  others collected and selects from them. In a profile of 15 million values the
+  selection alone took about 150 ms. Several threads could select from one large
+  group together. That has not been tried.
+
+- **`arg_max`, ordered `first` and `last`, `corr`, the covariances and
+  `regr_slope`:** these use the path above with a state that does not grow with the
+  rows of a group. `arg_max(x, y)` and `first(x ORDER BY y)` keep one row, the first
+  in their order. `arg_max` puts `y` before the keys of its own `ORDER BY`, so
+  that those decide between rows that tie. The statistics keep a count, two
+  means and three sums of products, and add up partial groups with Chan's
+  method.
+
+  Milliseconds, measured like the table above, with this change on `61a84211`:
+
+  | Statement | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `first`, newest order by customer, 1 million groups | 390 (383–413) | 127 (121–138) | 387 (378–397) | 106 (103–119) |
+  | the same through `row_number` | 360 (349–371) | 216 (214–216) | 372 (358–375) | 199 (197–202) |
+  | `arg_max(o_clerk, o_orderkey)` by customer | 484 (431–484) | 126 (125–126) | 466 (433–485) | 108 (105–111) |
+  | `first`, earliest line by supplier, 100,000 groups of 600 | 351 (349–370) | 288 (283–290) | 327 (327–330) | 250 (245–250) |
+  | `first`, clerk of the largest order by status, 3 groups | 52 (47–55) | 53 (51–53) | 41 (35–42) | 34 (34–36) |
+  | the same through `arg_max` with an `ORDER BY` for ties | 50 (49–55) | 1,212 (1,200–1,225) | 38 (37–38) | 1,222 (1,204–1,257) |
+  | `corr` of price and quantity, all lines | 123 (122–132) | 78 (73–95) | 102 (101–102) | 67 (55–85) |
+  | `regr_slope` by supplier, 100,000 groups of 600 | 344 (344–348) | 255 (253–255) | 319 (318–325) | 217 (209–220) |
+  | `regr_slope` by return flag and status, 4 groups | 131 (131–135) | 97 (95–98) | 114 (110–114) | 71 (70–71) |
+
+  With few groups the two engines are close, and what is left is the cost of
+  one row. With a million groups of 15 rows DuckDB needs a third of the time,
+  and `row_number` in Quixote is slightly faster than `first`. Almost every
+  thread meets almost every group there, so 32 partial states of a group are
+  merged at the end. Quixote has a grouping that avoids this by sending each key
+  to one partition. It refuses every aggregate whose operand is a struct, which
+  also covers `list` and `string_agg`. On another host `median` over a million
+  groups took it and needed 114 ms, `list` 304 ms and `arg_max` 356 ms. Carrying
+  the stored bytes of one row through the partitions is the next step.
+
+  DuckDB turns `first(x ORDER BY y)` into a running comparison, but it keeps the
+  general form of an ordered aggregate for `arg_max(x, y ORDER BY z)`, which
+  sorts the rows of each group. So the same question takes it 53 or 1,212 ms.
+  Quixote plans both in one way.
+
+  Fetching the stored bytes of a group ahead of time took the two statements
+  over 100,000 groups from 805 and 690 ms to 402 and 344 ms in earlier runs of
+  the v1 files. Each row needs three loads that depend on each other: the
+  accumulator, its string and the bytes.
+
+    - Every row is compared with the kept one through its stored bytes. Reading
+      them into the cell that nested values use took up to a third of the time
+      of `first` over 10,000 groups on one thread. A smaller struct replaced it.
+    - Casting both numbers of a pair to `DOUBLE` in the batch, before the
+      aggregate, was tried and dropped. It took 57% more instructions than
+      converting them in the aggregate, because the cast converts each value
+      through 128 bits.
+    - At one thread TPC-H at SF 1 took as many user instructions as `61a84211`,
+      and ClickBench over three of its files 0.25% more.
+    - `arg_max(x, y, n)` and these aggregates with `OVER` are not supported.
 
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
@@ -2858,6 +3298,54 @@ problem, and this change does not solve it.
 Borrowing the bytes from the page measured the same as copying them once, and a
 `LIMIT 100` result would have kept the whole page. Not measured on Apple
 Silicon.
+
+## Footer bounds of the Parquet files that Quixote writes
+
+Until December 2026 the writer recorded a minimum and maximum in the footer only
+for narrow and unsigned integers, binary, large strings, Date64, timestamps and
+floats. Nobody had decided against the others. The first writer had no
+statistics, and each type that came later added its own. Every column chunk now
+has them, taken from the bounds of its pages or, for text and binary, from one
+more comparison for each page.
+
+What the files taught us about other readers (PyArrow 26, DuckDB 2.0.1, Polars
+2.0.0, DataFusion 52), with 114,868 random filters on our files and on the same
+rows without statistics:
+
+- **A missing bound is not harmless.** DataFusion merges the bounds of all row
+  groups and takes a missing maximum for "nothing larger". `max()` is then wrong
+  and filters drop rows. This happens when a cut value cannot be raised, for
+  example 300 bytes of `0xFF`. The writer therefore leaves the maximum out of
+  every row group of such a column.
+- **`is_max_value_exact` matters.** DataFusion answers `min()` and `max()` from
+  exact bounds without reading a page.
+- **NaN is still a trap.** Bounds leave out NaN, as the format says. DataFusion
+  sorts NaN above all numbers but trusts the bounds, so `x > 5` can lose NaN rows.
+  Files from PyArrow have the same problem, and our float columns did not change.
+- **Not every reader tests a bound.** With a maximum that is too low in its last
+  byte, DataFusion, PyArrow and our own scan lose rows. DuckDB and Polars return
+  them, so an agreement with those two proves little about cut text.
+
+A bound has at most 256 bytes, like those of the page index. On ClickBench a limit
+of 64 bytes would save a sixth of what the bounds add to the footer, and it would
+lose the difference between long URLs with one prefix.
+
+The planner gains more than the scan. Over TPC-H SF 1 files that we wrote, 7 of
+the 22 SQL plans change, and all 22 are now the plans that the original files get.
+The page index had already saved most reads. A top-K on `l_orderkey` still goes
+from 2.10 to 0.09 MB, and a range of keys skips 45 of 46 row groups by the footer.
+
+`2c03122b` against `8d82b4bf`, one socket of a quiet dual 64-core EPYC 7763 host,
+alternating runs, output in memory:
+
+| Write | Runs each | Before | After | Footer |
+| --- | ---: | ---: | ---: | ---: |
+| `lineitem`, SF 10, 32 threads | 4 | 19.05 to 19.57 s | 19.25 to 19.60 s | 0.49 to 0.67 MB |
+| ClickBench, 12 of 100 files, 32 threads | 3 | 22.41 to 22.76 s | 22.41 to 22.67 s | 0.76 to 0.91 MB |
+| `orders`, SF 10, one thread | 2 | 7.80 to 7.83 s | 7.75 to 7.85 s | 0.07 to 0.11 MB |
+
+The files grow by about 0.01%. Peak working memory stays the same within 0.5%. Not
+measured on Apple Silicon.
 
 ## Vortex scan and writer
 
@@ -3257,6 +3745,44 @@ Silicon.
 
 ## Sort and window throughput
 
+- **The workers prepare a parallel sort as well (#197).** In a sort of 15M orders
+  by customer and key on 16 threads, the ordering phase took about 140 ms, and
+  76 of them ran on one thread at a time. 60 ms went to finding the least and
+  greatest value of each key, which decides whether the keys share a word.
+  Another 12 ms went to writing one entry per batch into the new index. These
+  entries lie closer together than the 2 MiB pages of the index, so the first
+  write to each page made the kernel zero all 240 MB on that thread.
+
+  Slices now measure the keys. They find their rows through a table of where each
+  batch starts, so the workers touch the index first, when they fill it.
+
+  Best of six runs in milliseconds, two alternating blocks for each build, on one
+  socket of a quiet dual 64-core EPYC 7763 host against `8d82b4bf` (`-O2`, SF 10
+  Parquet, SQL collection). The cores ran at nearly the same clock rate for both
+  builds, 3.07 and 3.08 GHz on 16 threads and 2.9 and 3.0 GHz on 64.
+
+  | Orders by | Threads | Before | After | On one thread at a time |
+  | --- | ---: | ---: | ---: | ---: |
+  | Customer, order key | 16 | 213, 216 | 145, 147 | 76 to 2–3 |
+  | | 64 | 264, 266 | 189, 196 | 84–89 to 6–11 |
+  | Date, order key | 16 | 139, 139 | 104, 106 | 41–42 to 2 |
+  | | 64 | 208, 209 | 166, 169 | 46 to 4–6 |
+  | Customer | 16 | 139, 140 | 132, 133 | 14–15 to 2 |
+  | | 64 | 196, 198 | 184, 185 | 18–19 to 5–11 |
+
+  All 65 ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.07–11.02 s before and 10.32–10.82 s after, TPC-H 1.80–1.84 s
+  and 1.76–1.84 s. Q18 looked 9% slower there. Over 48 more runs of each build its
+  medians differ by 0.9%.
+
+  If the tables for slices do not fit the query's memory, the sort goes on
+  with one thread, in the memory that a serial sort needs. Limitations:
+    - Only the first word of a sort key is ordered in parallel. Rows that tie on
+      it go to one thread. `ORDER BY o_clerk, o_orderkey` spends 4.4 of 4.6 s
+      there, because all of these strings begin alike.
+    - A sort that spills to disk still orders each run on one thread.
+    - Apple Silicon is unmeasured.
+
 - **Fit the parallel sort index in one word per row (#197).** Sorting
   15M order keys by date and key took 12–17% less time and 13% less
   CPU. Peak working memory fell from 632 to 404 MiB. The sorter already
@@ -3381,6 +3907,28 @@ Silicon.
   stop inlining `AccumulateFrame`, which runs for every peer group, so that
   function is now always inline.
 
+  `COUNT`, `SUM` and `AVG` of `DISTINCT` values sort the values of each
+  partition. Each partition used to reserve a buffer for that and free it.
+  Reserving memory writes to counters that all threads of a query share, so with
+  many small partitions the threads mostly waited for those counters. The buffer
+  now stays with the function, up to 4,096 rows. A larger one is still freed
+  before the values are counted. `count(DISTINCT o_custkey)` by `o_orderkey` over
+  15M rows in 1.5M partitions, on a 128-CPU Threadripper 5995WX host, `-O2`,
+  median of three alternating processes against `8d82b4bf`:
+
+  | Threads | Elapsed | CPU time of the window |
+  | ---: | ---: | ---: |
+  | 8 | 548 → 223 ms | 2,770 → 474 ms |
+  | 16 | 455 → 186 ms | 5,186 → 541 ms |
+  | 32 | 404 → 228 ms | 8,919 → 605 ms |
+  | 64 | 446 → 426 ms | 13,910 → 628 ms |
+
+  Four distinct counts in one window over 1.5M rows with a partition each went
+  from 1,055–1,193 to 36–37 ms at 16 threads. Partitions of 4,000 rows and more
+  took the same time. Peak memory did not change by more than 3 MiB, and the same
+  limits between 64 MiB and 2 GiB were enough. Above 16 threads the elapsed time
+  is not spent in the window function.
+
   New forms took this long on a quiet dual 64-core EPYC 7763 host (SF 10 orders,
   16 threads, best of three, one run before the review fixes):
 
@@ -3424,8 +3972,11 @@ Silicon.
   Completed ranges wait their turn to publish, which costs some memory.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
-  Unpartitioned windows, variable-width or nested columns, spill-enabled
-  runtimes and budgets below 64 MiB per context keep the serial evaluator.
+  Unpartitioned windows, variable-width or nested columns and budgets below
+  64 MiB per context keep the serial evaluator. With a spill directory the
+  ranges may take an eighth of the budget, so that 256 MiB per context are
+  needed. After a sort that did spill, the window had one reader in all cases
+  tried.
 
   Under heavy load the sum without `ORDER BY` fell from 988 to 661 ms
   and from 867 to 595 ms. Voluntary context switches fell 76% and 81%.

@@ -711,6 +711,7 @@ struct RuntimeState : MemoryObserver {
     }
     cpu->Close();
     io->Close();
+    if (ledger->pages) ledger->pages->Close();
   }
 
   RuntimeOptions options;
@@ -1004,6 +1005,10 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
+  state->ledger->pages = detail::PageHeap::Make({
+      .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
+                      options.memory_limit),
+      .memory_limit = options.memory_limit, .threads = options.cpu_threads});
   state->ledger->observer = state;
   return std::shared_ptr<Runtime>(new Runtime(std::move(state)));
 }
@@ -1020,6 +1025,10 @@ MemoryStats Runtime::stats() const {
 std::size_t Runtime::cpu_threads() const noexcept { return state_->options.cpu_threads; }
 std::size_t Runtime::io_threads() const noexcept { return state_->options.io_threads; }
 uint64_t Runtime::memory_limit() const noexcept { return state_->options.memory_limit; }
+uint64_t Runtime::kept_memory_limit() const noexcept {
+  const auto& pages = state_->ledger->pages;
+  return pages ? pages->cap() : 0;
+}
 
 Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
     : runtime_(std::move(runtime)) {

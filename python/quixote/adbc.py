@@ -46,8 +46,9 @@ def driver_path() -> pathlib.Path:
 def connect(*, db_kwargs: Mapping[str, str] | None = None, conn_kwargs: Mapping[str, str] | None = None):
     """Open a DB-API 2.0 connection to a new in-memory Quixote database.
 
-    db_kwargs accepts quixote.cpu_threads, quixote.io_threads, quixote.memory_limit
-    and quixote.query_memory_limit (byte counts and thread counts as strings).
+    db_kwargs accepts quixote.cpu_threads, quixote.io_threads, quixote.memory_limit,
+    quixote.query_memory_limit and quixote.kept_memory_limit (byte counts and thread
+    counts as strings).
     """
     from adbc_driver_manager import dbapi
 

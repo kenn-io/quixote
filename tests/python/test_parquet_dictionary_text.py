@@ -64,7 +64,7 @@ def test_every_use_of_the_column_reports_it(tmp_path, name, version):
     with make_runtime() as rt, qe.Session(rt) as session:
         session.register("t", path)
         for sql in QUERIES:
-            with pytest.raises(ValueError, match='column "name" has a dictionary string that is not valid UTF-8'):
+            with pytest.raises(ValueError, match='column "name" has a string that is not valid UTF-8, in file ".*t.parquet"'):
                 session.sql(sql).collect()
         assert pa.table(session.sql("SELECT i FROM t WHERE i > 1").collect())["i"].to_pylist() == [2, 3]
 
