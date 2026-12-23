@@ -3976,12 +3976,12 @@ void StopStages(std::span<Stage> stages) {
   }
 }
 // A shared part runs in front of the stages that read it, so a limit above them does not stop it. Stops
-// those that have no reader left. One of them can read another one before it.
+// those whose readers have all stopped. One of them can read another one before it.
 void StopUnreadParts(std::vector<Stage>& stages) {
   for (size_t i = stages.size(); i-- > 0;) {
     const auto& part = stages[i];
     if (!part.producer || part.output->finished || part.output->stopped) continue;
-    if (std::ranges::all_of(part.producer->read_by, [](const auto& reader) { return reader->stopped || reader->finished; }))
+    if (std::ranges::all_of(part.producer->read_by, [](const auto& reader) { return reader->stopped.load(); }))
       StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
   }
 }
