@@ -418,7 +418,7 @@ bool SessionCatalog::UnregisterFunction(std::string_view name) {
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
-  OpenedFilesMap opened;
+  std::unique_ptr<OpenedFilesMap> opened;
   std::shared_ptr<const HostFunctions> functions;
   std::lock_guard lock(admission_);
   closed_ = true;
@@ -446,21 +446,22 @@ void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> pa
   std::shared_ptr<const OpenedFiles> replaced;  // Released after the lock.
   std::scoped_lock lock(admission_, opened_mutex_);
   if (closed_) return;
-  if (const auto it = opened_.find(key); it != opened_.end()) {
+  if (!opened_) opened_ = std::make_unique<OpenedFilesMap>();
+  if (const auto it = opened_->find(key); it != opened_->end()) {
     replaced = std::move(it->second);
     opened_bytes_ -= replaced->bytes();
-    opened_.erase(it);
+    opened_->erase(it);
   }
   if (!files || files->bytes() > kMostOpenedBytes - opened_bytes_) return;
   const auto bytes = files->bytes();
-  opened_.emplace(std::move(key), std::move(files));
+  opened_->emplace(std::move(key), std::move(files));
   opened_bytes_ += bytes;
 }
 
-OpenedFilesMap SessionCatalog::TakeOpened() noexcept {
+std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
   std::lock_guard lock(opened_mutex_);
   opened_bytes_ = 0;
-  return std::exchange(opened_, {});
+  return std::move(opened_);
 }
 
 std::string FileFormatLabel(std::string_view format) {

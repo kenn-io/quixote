@@ -279,13 +279,15 @@ void CountsItsFooters() {
     RegisterParquetAt(*f.session, "t", given, Later());
     const auto held = f.held() - f.before;
     auto left = detail::CatalogAccess::Get(*f.session)->TakeOpened();
-    CHECK(left.size() == 1);
-    const auto bytes = left.begin()->second->bytes();
+    CHECK(left && left->size() == 1);
+    const auto bytes = left->begin()->second->bytes();
     CHECK(bytes <= held && bytes > held / 2);
-    left.clear();
+    left.reset();
     CHECK(f.held() == f.before);
   }
 }
+
+bool Empty(const std::unique_ptr<detail::OpenedFilesMap>& files) { return !files || files->empty(); }
 
 void KeepsToTheLimit() {
   struct Fake final : detail::OpenedFiles {
@@ -300,16 +302,16 @@ void KeepsToTheLimit() {
   leave("b", most / 2 + 1);  // Too much together with the first.
   leave("c", most / 2);
   auto taken = catalog.TakeOpened();
-  CHECK(taken.size() == 2 && taken.contains({"parquet", {"a"}}) && taken.contains({"parquet", {"c"}}));
-  CHECK(catalog.TakeOpened().empty());
+  CHECK(taken && taken->size() == 2 && taken->contains({"parquet", {"a"}}) && taken->contains({"parquet", {"c"}}));
+  CHECK(Empty(catalog.TakeOpened()));
   leave("a", most);
-  CHECK(catalog.TakeOpened().size() == 1);
+  CHECK(catalog.TakeOpened()->size() == 1);
   leave("a", most);
   leave("a", most + 1);  // Replaces the first, and is too large itself.
-  CHECK(catalog.TakeOpened().empty());
+  CHECK(Empty(catalog.TakeOpened()));
   catalog.Close();
   leave("a", 1);
-  CHECK(catalog.TakeOpened().empty());
+  CHECK(Empty(catalog.TakeOpened()));
 }
 }  // namespace
 

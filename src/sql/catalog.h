@@ -235,7 +235,7 @@ class SessionCatalog {
   // files remove what an earlier registration of the same paths has left.
   static constexpr uint64_t kMostOpenedBytes = 64 << 20;
   void LeaveOpened(std::string format, std::vector<std::string> paths, std::shared_ptr<const OpenedFiles> files);
-  OpenedFilesMap TakeOpened() noexcept;
+  std::unique_ptr<OpenedFilesMap> TakeOpened() noexcept;  // Null if there is nothing.
 
  private:
   bool owns_database_;
@@ -246,7 +246,7 @@ class SessionCatalog {
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   std::mutex opened_mutex_;
-  OpenedFilesMap opened_;
+  std::unique_ptr<OpenedFilesMap> opened_;  // Moving a map allocates on Windows, and Close must not.
   uint64_t opened_bytes_ = 0;
 };
 
