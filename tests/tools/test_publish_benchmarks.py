@@ -373,6 +373,14 @@ def test_a_failure_names_the_thread_counts_of_each_file_set(data: Path):
     assert "with 64 threads (files v1):" in table and "with 8 threads (files v2):" in table and "64 and 8 threads" not in table
 
 
+@pytest.mark.parametrize("condition, cells", [(WARM_SESSION, "1 |  |"), (FIRST_RUN, " | 1 |")])
+def test_an_engine_that_fails_in_one_condition_keeps_its_reads_in_the_other(data: Path, condition: str, cells: str):
+    fail(data, where=f"{condition}/clickbench-*")
+    describe(data, extra=FAILURE)
+    reads = publish.render("reads clickbench", publish.collect(data))
+    assert re.search(rf"\| Quixote SQL 0.5.1, [^|]* \| {re.escape(cells)}", reads), reads
+
+
 def test_a_place_where_every_engine_fails_has_no_table_of_queries(data: Path, monkeypatch):
     fail(data)
     describe(data, extra=FAILURE)
@@ -401,6 +409,7 @@ def test_a_copied_failure_is_no_other_round(data: Path):
     ({}, "", r"quixote-sql-open@0.5.1 at 64 threads failed, and no \[\[failure\]\] in published.toml says so: exit code 1"),
     ({"error": NO_MEMORY.replace("Q32", "Q18")}, FAILURE, "no ..failure.. in published.toml says so"),
     ({"error": "stopped by signal 9 Query Q32 failed."}, FAILURE, "no ..failure.. in published.toml says so"),
+    ({"error": f"{NO_MEMORY} no such column Query Q40 failed."}, FAILURE, "no ..failure.. in published.toml says so"),
     ({}, FAILURE.replace("@0.5.1", ""), "no ..failure.. in published.toml says so"),
     ({"rounds": "2"}, FAILURE, "fails in some rounds of clickbench/epyc-7763/first-run/v1 and not in others"),
     (None, FAILURE, "has a ..failure.. of quixote-sql-open@0.5.1 at Q32, but nothing fails like this"),

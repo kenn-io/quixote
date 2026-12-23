@@ -251,8 +251,10 @@ def collect(data: Path) -> dict:
                 raise ValueError(f"{name} has a copy of the run of {run['engine']} that failed in {first}, which is no other round")
             shown = _name(run["engine"], suite["source"]["commit"], spec)
             # A failure is a result only if somebody looked into it and wrote it down. Then the page shows it.
+            # A run can go on after a query that failed, so an entry fits only if no other query failed too.
+            queries = set(re.findall(r"Query (Q\d+) failed", run["error"]))
             entry = next((f for f in failures if (f["data"], f["machine"], f["engine"]) == (benchmark, machine, shown)
-                          and f["error"] in run["error"] and f"Query {f['query']} failed" in run["error"]), None)
+                          and f["error"] in run["error"] and queries == {f["query"]}), None)
             if entry is None:
                 raise ValueError(f"{name}: {shown} at {run['threads']} threads failed, and no [[failure]] in published.toml says so: {run['error']}")
             failed.setdefault((loaded["table"], shown, run["threads"]), []).append(entry)
@@ -471,9 +473,11 @@ class Pages:
         lines = [f"{DATA[data]}. The engine reads the footer of one file at most this often in one query.", "",
                  f"| Engine | {TITLES[FIRST_RUN]} | {TITLES[WARM_SESSION]} |", "| --- | ---: | ---: |"]
         first, warm = (self.summary["reads"].get(f"{data}/{condition}", {}) for condition in (FIRST_RUN, WARM_SESSION))
-        for engine in first:
+        for engine in dict.fromkeys([*first, *warm]):
             settings = OURS[engine.split("@")[0]][1] if engine.split("@")[0] in OURS else CONFIGURATIONS[engine].settings
-            cells = (f"{n['count']} ({n['query']})" if n["count"] > 1 else str(n["count"]) for n in (first[engine], warm[engine]))
+            # Nobody counts the reads of an engine that fails.
+            cells = ("" if n is None else f"{n['count']} ({n['query']})" if n["count"] > 1 else str(n["count"])
+                     for n in (first.get(engine), warm.get(engine)))
             lines.append(f"| {_label(engine)}, {settings} | " + " | ".join(cells) + " |")
         return "\n".join(lines)
 
