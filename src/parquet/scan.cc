@@ -768,7 +768,8 @@ class Plan final : public ScanPlan {
     return total;
   }
   std::optional<ScanFilterEstimate> EstimateScan(
-      std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+      std::span<const std::shared_ptr<const BoundExpr>> predicates,
+      const std::vector<bool>& wanted) const override {
     ScanFilterEstimate out;
     const size_t ncols = metadata.schema.fields.size();
     out.total_groups = metadata.groups.size();
@@ -831,6 +832,7 @@ class Plan final : public ScanPlan {
     };
     const bool any = std::ranges::find(survives, true) != survives.end();
     for (size_t c = 0; c < ncols; ++c) {
+      if (!wanted[c]) continue;
       if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
       auto dst = out.columns[c];
       bool total = true, surviving = any;  // Until the bounds of a row group are not known.

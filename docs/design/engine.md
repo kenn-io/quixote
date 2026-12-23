@@ -350,7 +350,8 @@ validates the plan and skips the input. Output uses the ordinary channel,
 handoff, first-error, and drain contracts. The output mutex protects
 publication. Materialization and retained-input cleanup happen outside the
 output mutex, because foreign array release callbacks and exported-buffer
-accounting can re-enter cancellation synchronously. Publication rechecks failure
+accounting can re-enter cancellation synchronously. The same holds for rows that
+a limit drops and for the build side of a finished join. Publication rechecks failure
 after cleanup, and the EOF wake also runs unlocked. Sort comparisons check
 cancellation every 4096 comparisons, and each invocation checks cancellation
 before doing more work. Parallel and external sorting require separate workload evidence. No sort
@@ -367,7 +368,9 @@ I/O thread, `512 MiB` memory), with `RuntimeOptions::HostDefaults()`,
 helpers. On top of those explicit primitives, the Python package exposes a
 lazily initialized process-default `Runtime` (using `HostDefaults()` and
 optional `QUIXOTE_*` environment overrides) and process-default `Session`,
-cleaned up on interpreter exit and reset in forked children. Calling
+cleaned up on interpreter exit and reset in forked children. The exit also
+cancels the queries of all other runtimes, because no engine thread can enter
+Python once it shuts down (`python/bindings/gil.h`). Calling
 `qe.Session()` without a runtime attaches a fresh isolated catalog to that
 shared default runtime rather than spawning another thread pool.
 

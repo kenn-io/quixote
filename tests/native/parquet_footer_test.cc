@@ -755,7 +755,7 @@ void EstimatesPrunedGroups(const std::string& dir) {
       compare->right = value;
       predicates.push_back(compare);
     }
-    const auto got = scan->EstimateScan(predicates);
+    const auto got = scan->EstimateScan(predicates, std::vector<bool>(4, true));
     CHECK(got && got->total_rows == 1000 && got->total_groups == 10);
     CHECK(got->surviving_groups == groups && got->surviving_rows == groups * 100);
     const std::vector<Bounds> total{{}, {{-499, 500}}, {{0, 2997}}, {{-900, 99}}};
@@ -764,6 +764,20 @@ void EstimatesPrunedGroups(const std::string& dir) {
       CHECK((column.has_total_bounds ? Bounds({column.total_min_int, column.total_max_int}) : Bounds()) == total[c]);
       CHECK((column.has_int_bounds ? Bounds({column.min_int, column.max_int}) : Bounds()) == surviving[c]);
       CHECK(column.null_count == (literal && groups && c == 1 ? 0 : -1));
+    }
+    // Leaving a column out changes nothing about the others.
+    for (size_t left_out = 0; left_out < total.size(); ++left_out) {
+      std::vector<bool> wanted(total.size(), true);
+      wanted[left_out] = false;
+      const auto fewer = scan->EstimateScan(predicates, wanted);
+      CHECK(fewer->total_rows == got->total_rows && fewer->surviving_rows == got->surviving_rows);
+      for (size_t c = 0; c < total.size(); ++c) {
+        const auto &column = fewer->columns[c], &all = got->columns[c];
+        CHECK(column.has_total_bounds == (all.has_total_bounds && c != left_out));
+        CHECK(column.has_int_bounds == (all.has_int_bounds && c != left_out));
+        if (column.has_total_bounds) CHECK(column.total_min_int == all.total_min_int && column.total_max_int == all.total_max_int);
+        if (column.has_int_bounds) CHECK(column.min_int == all.min_int && column.max_int == all.max_int);
+      }
     }
   };
   check({}, 10, {{}, {{-499, 500}}, {{0, 2997}}, {{-900, 99}}});

@@ -154,9 +154,12 @@ class ScanPlan {
   // other than the text it decodes. Nothing if the scan cannot tell.
   virtual std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t /*cap*/) const { return {}; }
   // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
-  // Predicate column indices must be in scan schema coordinates.
+  // Predicate column indices must be in scan schema coordinates. `wanted` has an entry for
+  // each column of the schema. The bounds of a column that is not wanted stay unknown,
+  // because reading them from a large footer takes most of the time to plan a join.
   virtual std::optional<ScanFilterEstimate> EstimateScan(
-      std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/) const {
+      std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/,
+      const std::vector<bool>& /*wanted*/) const {
     return {};
   }
   // Build a scan over the same schema that delivers exactly the rows at the

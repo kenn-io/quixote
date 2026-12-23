@@ -398,10 +398,19 @@ the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
-Windows consume their input before emitting batches of up to 4,096 rows. The
-sort, retained input and window state must fit the query budget. Windows do not
-spill. A distinct aggregate and `ignore_nulls` also keep up to 40 bytes for
-each row of the largest partition, and exceeding the budget raises
+Partitions run on several threads. Without partitions these do as well:
+`row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
+without `DISTINCT` over a frame with a fixed number of rows, and running
+`count`, `min`, `max` and integer or decimal `sum` and `avg`. A running total of
+floating-point numbers stays on one thread, because its last digits would
+otherwise change with the number of threads. If an exact total will do, cast the
+numbers to a decimal type first. Other frames without partitions also use one
+thread, and so does the whole window if one of its functions needs it.
+
+The sort and the window state must fit the query budget, and windows do not
+spill. A window that runs on one thread without partitions keeps all of its
+input in memory. A distinct aggregate and `ignore_nulls` also keep up to 40
+bytes for each row of the largest partition, and exceeding the budget raises
 `ResourceLimitError`.
 
 ## Appending queries

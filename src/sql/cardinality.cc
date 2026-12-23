@@ -572,15 +572,65 @@ struct PlanMemoKeyHash {
   }
 };
 
-struct EstimateMemo {
-  std::unordered_map<PlanMemoKey, QueryStats, PlanMemoKeyHash> plans;
-  std::unordered_map<const Input*, QueryStats> compound_inputs;
+// Which columns need an NDV or bounds. Columns past the end do not.
+using Columns = std::vector<bool>;
+
+bool Has(const Columns& columns, size_t c) { return c < columns.size() && columns[c]; }
+
+void Mark(Columns& columns, size_t c) {
+  if (c >= columns.size()) columns.resize(c + 1);
+  columns[c] = true;
+}
+
+// An estimate and the columns that it was made for. A plan that a query reads twice can be
+// asked for other columns the second time.
+struct Estimate {
+  QueryStats stats;
+  Columns wanted;
 };
 
-QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo& memo);
+// The estimate if it has every wanted column. Otherwise adds the columns that it has to
+// `wanted`, so that the next one serves both.
+template <typename Map>
+const QueryStats* FindEstimate(const Map& map, const typename Map::key_type& key, Columns& wanted) {
+  const auto it = map.find(key);
+  if (it == map.end()) return nullptr;
+  const auto& known = it->second.wanted;
+  bool all = true;
+  for (size_t c = 0; c < wanted.size(); ++c) all &= !wanted[c] || Has(known, c);
+  if (all) return &it->second.stats;
+  for (size_t c = 0; c < known.size(); ++c)
+    if (known[c]) Mark(wanted, c);
+  return nullptr;
+}
+
+struct EstimateMemo {
+  std::unordered_map<PlanMemoKey, Estimate, PlanMemoKeyHash> plans;
+  std::unordered_map<const Input*, Estimate> compound_inputs;
+};
+
+QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo);
+
+// The columns whose NDV a stage needs from its input, to give that of the `wanted` columns
+// and its number of rows.
+Columns NeededFromInput(const BoundPlan& stage, const Columns& wanted) {
+  // These pass their input's columns on.
+  if (stage.single_row || stage.row_limit || stage.window || !stage.order.empty()) return wanted;
+  Columns needed;
+  const auto need = [&](const std::shared_ptr<const BoundExpr>& value) {
+    if (const auto* column = UnwrapLosslessCol(value.get())) Mark(needed, column->column);
+  };
+  if (stage.aggregate) {
+    std::ranges::for_each(stage.keys, need);
+  } else {
+    for (size_t i = 0; i < stage.values.size(); ++i)
+      if (Has(wanted, i)) need(stage.values[i]);
+  }
+  return needed;
+}
 
 QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
-                         EstimateMemo& memo) {
+                         Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
@@ -616,15 +666,24 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   }
 
   if (input.join || input.set_op) {
-    if (auto it = memo.compound_inputs.find(&input); it != memo.compound_inputs.end()) {
-      return it->second;
-    }
+    if (const auto* known = FindEstimate(memo.compound_inputs, &input, wanted)) return *known;
   }
 
   if (input.join) {
     const auto& j = *input.join;
-    QueryStats left = EstimatePlan(*j.left.input, *j.left.plan, memo);
-    QueryStats right = EstimatePlan(*j.right.input, *j.right.plan, memo);
+    const size_t left_columns = j.left.plan->schema.fields.size();
+    const bool only_right = j.type == JoinType::RightSemi || j.type == JoinType::RightAnti;
+    Columns from_left, from_right;
+    for (size_t i = 0; i < wanted.size(); ++i) {
+      if (!wanted[i]) continue;
+      const size_t c = !j.output_columns.empty() ? j.output_columns.at(i) : only_right ? left_columns + i : i;
+      if (c < left_columns) Mark(from_left, c);
+      else Mark(from_right, c - left_columns);
+    }
+    for (const auto key : j.left_keys) Mark(from_left, key);
+    for (const auto key : j.right_keys) Mark(from_right, key);
+    QueryStats left = EstimatePlan(*j.left.input, *j.left.plan, std::move(from_left), memo);
+    QueryStats right = EstimatePlan(*j.right.input, *j.right.plan, std::move(from_right), memo);
 
     std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
     key_ndvs.reserve(j.left_keys.size());
@@ -700,14 +759,14 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
         stats.col_ndv[i] = combined_ndv(i);
       }
     }
-    memo.compound_inputs.emplace(&input, stats);
+    memo.compound_inputs.insert_or_assign(&input, Estimate{stats, std::move(wanted)});
     return stats;
   }
 
   if (input.set_op) {
     const auto& s = *input.set_op;
-    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, memo);
-    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, memo);
+    QueryStats left = EstimatePlan(*s.left.input, *s.left.plan, {}, memo);
+    QueryStats right = EstimatePlan(*s.right.input, *s.right.plan, {}, memo);
     switch (s.kind) {
       case detail::SetKind::UnionAll:
         stats.rows = left.rows + right.rows;
@@ -724,7 +783,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
         stats.base_rows = left.base_rows;
         break;
     }
-    memo.compound_inputs.emplace(&input, stats);
+    memo.compound_inputs.insert_or_assign(&input, Estimate{stats, std::move(wanted)});
     return stats;
   }
 
@@ -733,12 +792,10 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   return stats;
 }
 
-QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo& memo) {
+QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo) {
   detail::CheckStack();
   const PlanMemoKey key{&input, &plan};
-  if (auto it = memo.plans.find(key); it != memo.plans.end()) {
-    return it->second;
-  }
+  if (const auto* known = FindEstimate(memo.plans, key, wanted)) return *known;
 
   std::vector<const BoundPlan*> stages;
   for (const BoundPlan* cur = &plan; cur; cur = cur->upstream.get()) {
@@ -746,8 +803,25 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
   }
 
   const BoundPlan* bottom = stages.back();
-  const auto scan = input.scan ? input.scan->EstimateScan(bottom->predicates) : std::nullopt;
-  QueryStats stats = EstimateInput(input, scan, memo);
+  Columns needed = wanted;
+  for (const auto* stage : stages) needed = NeededFromInput(*stage, needed);
+  std::optional<detail::ScanFilterEstimate> scan;
+  if (input.scan) {
+    auto bounds = needed;
+    for (const auto& predicate : bottom->predicates)
+      detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
+    // A condition on a sum needs the largest value of its column; see RequiredGroupSize.
+    if (bottom->aggregate && stages.size() > 1)
+      for (const auto& predicate : stages[stages.size() - 2]->predicates)
+        detail::VisitColumnRefs(*predicate, [&](size_t c) {
+          if (c < bottom->keys.size()) return;
+          const auto& value = *bottom->values[c - bottom->keys.size()];
+          if (value.op == Op::Sum && value.left && value.left->op == Op::Column) Mark(bounds, value.left->column);
+        });
+    bounds.resize(input.schema.fields.size());
+    scan = input.scan->EstimateScan(bottom->predicates, bounds);
+  }
+  QueryStats stats = EstimateInput(input, scan, std::move(needed), memo);
   const std::vector<ScanColumnStats> unknown;
   std::optional<double> having_cap;
 
@@ -859,7 +933,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, EstimateMemo&
     stats.col_ndv = std::move(next_ndv);
   }
 
-  memo.plans.emplace(key, stats);
+  memo.plans.insert_or_assign(key, Estimate{stats, std::move(wanted)});
   return stats;
 }
 
@@ -909,10 +983,15 @@ JoinCardEstimate EstimateEquiJoinCardinality(
   return {out_rows, out_base};
 }
 
-QueryStats EstimateQueryStats(const Query& query) {
+QueryStats EstimateQueryStats(const Query& query, std::span<const std::string> columns) {
   const auto& data = detail::QueryAccess::Data(query);
+  const auto& fields = data.plan->schema.fields;
+  Columns wanted;
+  for (const auto& name : columns)
+    if (const auto field = std::ranges::find(fields, name, &Field::name); field != fields.end())
+      Mark(wanted, field - fields.begin());
   EstimateMemo memo;
-  return EstimatePlan(*data.input, *data.plan, memo);
+  return EstimatePlan(*data.input, *data.plan, std::move(wanted), memo);
 }
 
 double EstimateCardinality(const Query& query) {
