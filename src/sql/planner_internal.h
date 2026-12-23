@@ -364,9 +364,12 @@ struct PlannedSelect {
 // Shared helper functions across planner.cc and decorrelate.cc:
 Table MakeDummyOneRowTable();
 Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows);
+// `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
                     const std::vector<std::string>* override_names = nullptr);
+// The error for a list of names after an alias, a WITH query or a view.
+std::string TooManyNames(size_t names, size_t columns);
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);

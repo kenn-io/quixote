@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:28:20Z" }
 ---
 
 # SQL
@@ -351,6 +351,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
   `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
   `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- A list of column names after an alias can be shorter than the columns. In
+  `FROM sales AS s(day)` the other columns keep their names. The same holds for
+  `WITH s(day) AS (...)` and `CREATE VIEW s(day) AS ...`.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
