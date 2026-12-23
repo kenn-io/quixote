@@ -717,7 +717,88 @@ using BindReduction = std::function<Binding(const ExprNode&)>;
 Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
-             const BindReduction* extract = nullptr) {
+             const BindReduction* extract = nullptr);
+
+// The field of a struct that a cast puts into the field `name`, or null if that is a new one.
+// SQL does not look at the case of a name.
+const Field* SameField(std::span<const Field> fields, std::string_view name, int64_t mode) {
+  const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
+  auto same = std::ranges::find(fields, name, &Field::name);
+  if (same == fields.end() && (mode & 1))
+    same = std::ranges::find_if(fields, [&](const Field& f) { return std::ranges::equal(f.name, name, {}, lower, lower); });
+  return same == fields.end() ? nullptr : &*same;
+}
+
+Expr CastAs(const Expr& value, const Type& type, int64_t mode) {
+  return mode & 1 ? ExprAccess::RoundingCast(value, type, (mode & 2) != 0) : mode & 2 ? value.TryCast(type) : value.Cast(type);
+}
+
+// What becomes of the parts of a nested value in a cast to `to`: the elements of a list, the
+// keys and values of a map, or one entry for each field of a struct. `mode` is that of the cast.
+std::vector<TreePtr<const BoundExpr>> PartCasts(const Type& from, const Type& to, int64_t mode) {
+  CheckStack();
+  const auto fail = [&](const std::string& why = {}) {
+    throw EngineError(ErrorCode::Type, "cannot cast " + from.ToString() + " to " + to.ToString() + why);
+  };
+  const bool maps = from.id() == TypeId::kMap && to.id() == TypeId::kMap;
+  const bool structs = from.id() == TypeId::kStruct && to.id() == TypeId::kStruct;
+  if (!maps && !structs && !(from.is_list() && to.is_list())) fail();
+  // The entries stay in their order, which other keys can break: 2 and 10 as text.
+  if (maps && to.keys_sorted() && !(from.keys_sorted() && from.key_field().type == to.key_field().type))
+    fail(": its keys may not be in order");
+  const auto source = maps ? from.fields().front().type.fields() : from.fields();
+  const auto target = maps ? to.fields().front().type.fields() : to.fields();
+  BoundPlan parts;
+  for (const auto& field : source) {
+    auto part = std::make_shared<BoundExpr>(BoundExpr{Op::CastPart, field.type, field.nullable});
+    part->column = parts.values.size();
+    parts.values.push_back(std::move(part));
+    parts.schema.fields.push_back(field);
+  }
+  std::vector<TreePtr<const BoundExpr>> casts;
+  bool found = false;
+  for (size_t i = 0; i < target.size(); ++i) {
+    const auto* part = structs ? SameField(source, target[i].name, mode) : &source[i];
+    const auto value = part ? Col(part->name) : LitNull(target[i].type);
+    auto bound = Bind(ExprAccess::Get(CastAs(value, target[i].type, mode)), parts, false);
+    found |= part != nullptr;
+    // TRY_CAST makes a map null if it cannot convert one of its keys.
+    if (!target[i].nullable && bound.field.nullable && !(maps && i == 0 && !source[i].nullable))
+      fail(": '" + target[i].name + "' can be null");
+    casts.push_back(std::move(bound.expr));
+  }
+  if (!found) fail(": they have no field in common");
+  return casts;
+}
+
+// A struct that is packed only to be cast takes its values in the right types from the start.
+// So a NULL among them can become anything. Nothing if the names or null rules do not allow it, or
+// if the cast leaves a value out. That one can still fail.
+std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int64_t mode, const BoundPlan& input,
+                                    const BindReduction* extract) {
+  std::vector<Field> given;
+  for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
+  ExprNode cast{Op::StructPack};
+  size_t taken = 0;
+  for (const auto& field : type.fields()) {
+    const auto* part = SameField(given, field.name, mode);
+    taken += part != nullptr;
+    const auto* value = part ? &pack.fields[part - given.data()].second : nullptr;
+    const bool null = !value || ExprAccess::Get(*value).op == Op::TypedNull;
+    cast.fields.emplace_back(field.name, null ? LitNull(field.type) : CastAs(*value, field.type, mode));
+  }
+  if (taken != given.size()) return std::nullopt;
+  auto bound = Bind(cast, input, false, extract);
+  for (size_t i = 0; i < type.fields().size(); ++i)
+    if (bound.expr->fields[i]->nullable && !type.fields()[i].nullable) return std::nullopt;
+  auto packed = std::make_shared<BoundExpr>(*bound.expr);
+  packed->type = bound.field.type = type;
+  bound.expr = std::move(packed);
+  return bound;
+}
+
+Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
+             const BindReduction* extract) {
   CheckStack();
   if (extract && IsAggregate(node.op)) return (*extract)(node);
   if (IsDistinctAggregate(node.op))
@@ -868,6 +949,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::vector<Field> fields;
     for (const auto& [name, expr] : node.fields) {
       auto child = Bind(ExprAccess::Get(expr), input, false, extract);
+      // As in a list, any part can be null, whatever this value is. SQL says so too.
+      child.field.nullable = true;
       child.field.name = name;
       fields.push_back(std::move(child.field));
       result->fields.push_back(std::move(child.expr));
@@ -877,6 +960,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::Coalesce || node.op == Op::Greatest || node.op == Op::Least)
     return BindCoalesce(node, input, extract);
+  if (node.op == Op::Cast && node.left->op == Op::StructPack && node.type.id() == TypeId::kStruct)
+    if (auto packed = BindPackedAs(*node.left, node.type, node.value, input, extract)) return std::move(*packed);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::StructField) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto fields = left.field.type.fields();
@@ -1496,6 +1581,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }();
+  if (node.op == Op::Cast && (left.field.type.is_nested() || node.type.is_nested())) return [&]() QUIXOTE_OWN_FRAME -> Binding {
+    if (left.field.type == node.type) return left;
+    const bool try_cast = (node.value & 2) != 0;
+    result->part_casts = PartCasts(left.field.type, node.type, node.value);
+    result->left = left.expr;
+    result->value = node.value;
+    result->type = binding.field.type = node.type;
+    result->nullable = binding.field.nullable = left.field.nullable || try_cast;
+    binding.field.name = (try_cast ? "try_cast(" : "cast(") + left.field.name + ")";
+    if (left.expr->op == Op::TypedNull) binding.expr = std::make_shared<BoundExpr>(BoundExpr{Op::TypedNull, node.type, true});
+    return binding;
+  }();
   if (node.op == Op::Negate || node.op == Op::Cast) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
       throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
@@ -2078,18 +2175,28 @@ size_t SortColumn(const Schema& schema, const std::string& name) {
 }  // namespace
 
 BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& partitions,
-                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions,
-                     const WindowFrame& frame) {
-  if (expressions.empty()) throw EngineError(ErrorCode::Invalid, "window requires expressions");
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions, const WindowFrame& frame) {
+  const FramedExpressions calls{expressions, frame};
+  return BindWindow(input, partitions, order, {&calls, 1});
+}
+
+BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& partitions,
+                     const std::vector<SortKey>& order, std::span<const FramedExpressions> calls) {
+  if (std::ranges::all_of(calls, [](const auto& call) { return call.expressions.empty(); }))
+    throw EngineError(ErrorCode::Invalid, "window requires expressions");
   auto projected = StageInput(input);
   const auto source = BindInput(input.schema);
   auto result = BindInput(input.schema);
   auto window = std::make_shared<WindowPlan>();
   std::vector<Type> order_types;
   for (const auto& key : order) order_types.push_back(input.schema.fields[SortColumn(input.schema, key.name)].type);
-  const auto bound_frame = BindFrame(frame, order_types);
-  for (const auto& expression : expressions) {
-    const auto& alias = ExprAccess::Get(expression);
+  std::vector<std::pair<const Expr*, std::shared_ptr<const BoundFrame>>> framed;
+  for (const auto& [expressions, frame] : calls) {
+    const auto bound = BindFrame(frame, order_types);
+    for (const auto& expression : expressions) framed.emplace_back(&expression, bound);
+  }
+  for (const auto& [expression, bound_frame] : framed) {
+    const auto& alias = ExprAccess::Get(*expression);
     if (alias.op != Op::Alias || alias.name.empty())
       throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
     const auto& node = *alias.left;

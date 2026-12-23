@@ -173,13 +173,7 @@ void StoreMoments(const PairMoments& moments, std::pmr::string& state) {
 }
 double NumberAt(const Type& type, const Vector& values, uint64_t row) {
   const auto lane = ReadLane(values, row);
-  if (type.is_floating()) return FloatValue(lane, type);
-  // Converting 128 bits takes a function call. Most numbers fit in 64.
-  const auto narrow = [](Int128 n) {
-    const auto low = static_cast<int64_t>(n);
-    return low == n ? static_cast<double>(low) : static_cast<double>(n);
-  };
-  return type.scale() ? narrow(lane) / narrow(DecimalPower(type.scale())) : narrow(lane);
+  return type.is_floating() ? FloatValue(lane, type) : DecimalToFloat64(lane, type.scale());
 }
 PairMoments PairAt(const BoundExpr& aggregate, const Vector& values, uint64_t row) {
   const auto fields = aggregate.left->type.fields();
