@@ -193,13 +193,7 @@ void SourceReplay::DropConsumed() {
   }
 }
 
-bool SourceReplay::ReadingOn(size_t context) {
-  std::lock_guard lock(mutex_);
-  return reading_context_ == context;
-}
-
-bool SourceReplay::Pull(QueryState& query, size_t context, const std::shared_ptr<Input>& input,
-                        std::optional<Batch>& batch) {
+bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch) {
   std::unique_lock lock(mutex_);
   auto& reader = readers_[input->replay_reader];
   if (reader.output->stopped) return false;
@@ -240,10 +234,9 @@ bool SourceReplay::Pull(QueryState& query, size_t context, const std::shared_ptr
     return true;
   }
   if (eof_) return true;
-  if (reading_context_) return false;
-  reading_context_ = context;
+  if (std::exchange(reading_, true)) return false;
   lock.unlock();
-  query.StartIO(context, [this, input, &query] {
+  query.StartStreamRead([this, input, &query] {
     std::optional<Batch> next;
     try { next = input->source->Next(); }
     catch (const EngineError& error) {
@@ -258,7 +251,7 @@ bool SourceReplay::Pull(QueryState& query, size_t context, const std::shared_ptr
       std::lock_guard guard(mutex_);
       if (!Stopped()) pending_ = std::move(next);
       eof_ = !pending_;
-      reading_context_.reset();
+      reading_ = false;
     }
     query.Wake();
   });

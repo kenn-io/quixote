@@ -14,9 +14,7 @@ struct SetPlan {
 struct SourceReplay {
   size_t AddReader(std::shared_ptr<OutputState> output);
   void Claim(Input& input, const std::shared_ptr<QueryBudget>& budget);
-  bool Pull(QueryState& query, size_t context, const std::shared_ptr<Input>& input,
-            std::optional<Batch>& batch);
-  bool ReadingOn(size_t context);
+  bool Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch);
   void Cancel(BatchSource& source);
   void StopReader(BatchSource& source);
 
@@ -35,8 +33,7 @@ struct SourceReplay {
   std::optional<Batch> pending_;
   uint64_t offset_ = 0;
   size_t begin_ = 0;
-  std::optional<size_t> reading_context_;
-  bool eof_ = false;
+  bool reading_ = false, eof_ = false;
   std::atomic<bool> claimed_{false}, cancelled_{false};
 };
 
