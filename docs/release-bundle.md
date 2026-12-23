@@ -55,8 +55,8 @@ cmake --build build/cpp --parallel 4
 ./build/cpp/quixote_merge_sets
 ```
 
-Expected output: `total=36 rows=3`, then `events=5` and `largest=990`, then
-`lookup: eu.orders` and `total=55`, then `most=2`, then
+Expected output: `total=36 rows=3`, then `events=5, sent 5` and
+`latest=98, sent 33`, then `lookup: eu.orders` and `total=55`, then `most=2`, then
 `home: visits=12, users=4` and `shop: visits=2, users=1`. On Apple Silicon, use
 `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake

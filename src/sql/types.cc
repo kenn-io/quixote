@@ -311,10 +311,11 @@ Type ParseSqlType(const ExprAst& cast_node) {
   Fail(cast_node.pos, "unsupported SQL type: " + cast_node.text);
 }
 
-namespace {
 bool IsNumeric(Type t) {
   return t.integer_bits() || t.is_floating() || t.id() == TypeId::Decimal128;
 }
+
+namespace {
 int IntegerDecimalDigits(Type t) {
   switch (t.id()) {
     case TypeId::Int8: case TypeId::UInt8: return 3;

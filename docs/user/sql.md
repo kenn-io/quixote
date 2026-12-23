@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:12:56Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:24:58Z" }
 ---
 
 # SQL
@@ -258,6 +258,10 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
   looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
   `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
+  and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
+  `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
+  before it runs. Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
 - Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
