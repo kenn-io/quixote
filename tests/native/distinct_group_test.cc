@@ -3,6 +3,7 @@
 #include "distinct_group.h"
 #include "quixote/query.h"
 #include <array>
+#include <memory_resource>
 #include <set>
 
 using namespace quixote;
@@ -62,10 +63,75 @@ void SpillAcrossContexts(const Type& binary, size_t max_rows, size_t max_bytes,
   }
   CHECK((pairs == decltype(pairs){{0, 7}, {1, 8}, {{}, 7}, {1, INT64_MAX}}));
 }
+
+// Fails the allocation it is told to, as a query at its memory limit does.
+class FailingResource final : public std::pmr::memory_resource {
+ public:
+  explicit FailingResource(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+  size_t allocations = 0;
+  size_t fail_at = SIZE_MAX;
+
+ private:
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    if (++allocations == fail_at) throw EngineError(ErrorCode::ResourceLimit, "memory limit exceeded");
+    return upstream_->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* p, size_t bytes, size_t alignment) override { upstream_->deallocate(p, bytes, alignment); }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  std::pmr::memory_resource* upstream_;
+};
+
+// A context that runs out of memory while it adds tuples to a partition can leave its lookup table
+// half grown. The query has failed, but other contexts are still in their batches. None of them may
+// add to that partition: a probe of such a table reads outside of it, or never ends.
+void PartitionLeftHalfFilledIsNotUsedAgain() {
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::shared_ptr<const BoundPlan> group = std::make_shared<BoundPlan>(
+      BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").CountDistinct(), CountRows()}));
+  while (group && !DistinctState::HasDistinct(*group)) group = group->upstream;
+  CHECK(group);
+  const auto storage = DistinctStoragePlan(group);
+  const auto operands = DistinctOperands(*group, *storage);
+  constexpr int64_t rows = 8192;
+  auto batch = [&](int64_t first) {
+    std::vector<Cell> keys, values;
+    for (int64_t i = first; i < first + rows; ++i) {
+      keys.push_back(i);
+      values.push_back(i % 7);
+    }
+    return FixtureBatch(schema, {keys, values});
+  };
+  std::vector<Batch> input;
+  for (int64_t i = 0; i < 4; ++i) input.push_back(batch(i * rows));
+  const auto later = batch(4 * rows);
+  size_t failures = 0;
+  // Fail each allocation in turn, until a run needs fewer than that.
+  for (size_t fail_at = 1;; ++fail_at) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+    BudgetResource resource(budget);
+    FailingResource failing(&resource);
+    DistinctState state(&failing, budget, *group, operands, 2);
+    KernelScratch scratch(&resource);
+    failing.allocations = 0;
+    failing.fail_at = fail_at;
+    try {
+      for (const auto& b : input) state.IngestBatch(0, scratch, Columns(b), 0, rows, {});
+      break;
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      ++failures;
+    }
+    failing.fail_at = SIZE_MAX;
+    // Another context, still in its batch, brings tuples for every partition.
+    state.IngestBatch(1, scratch, Columns(later), 0, rows, {});
+  }
+  CHECK(failures > 0);
+}
 }
 
 int main() {
   LateNullKeys();
+  PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});
     SpillAcrossContexts(type, 8, 1, {1, 1, 1, 1, 1});
