@@ -217,17 +217,12 @@ Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(
   for (size_t i = 0; i < fields.size(); ++i)
     if (schema.fields[i].type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "recursive query column type mismatch at " + schema.fields[i].name);
-  // A stream can be read once, and a host's table can give other rows when it is opened again.
-  if (AnyPart(*next.data_, [](const QueryData& part) { return !part.left && (part.input->source || part.input->open); }))
-    throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot read a stream");
-  // A round has no way to tell the host that it need not finish, and would ask again for the same rows.
-  (void)AnyPart(*next.data_, [](const QueryData& part) {
-    for (auto stage = part.plan.get(); stage; stage = stage->upstream.get())
-      if (stage->call) throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot call host function '" +
-                                                                        stage->call->function->name + "'");
-    return false;
-  });
-  auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->plan}, next.data_, std::move(working), distinct);
+  // A round has no way to tell the host that it need not finish.
+  if (const auto* function = HostFunctionIn(*next.data_))
+    throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot call host function '" + function->name + "'");
+  auto kept = KeptParts(next.data_, *working);
+  auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->plan}, next.data_, std::move(working), distinct,
+                                               std::move(kept));
   auto input = std::make_shared<Input>(std::move(schema), std::move(iterate));
   return Query(std::make_shared<QueryData>(data->binding, std::move(input), std::move(plan), data));
 }
@@ -275,9 +270,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
     result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
   } else if (input.iterate) {
-    const auto& [seed, step, working, distinct, outer] = *input.iterate;
-    result = std::string(distinct ? "recursive union (" : "recursive union all (") +
-             ExplainPlan(*seed.input, *seed.plan) + ", " + ExplainPlan(*step->input, *step->plan) + ")";
+    const auto& recursion = *input.iterate;
+    result = std::string(recursion.distinct ? "recursive union (" : "recursive union all (") +
+             ExplainPlan(*recursion.seed.input, *recursion.seed.plan) + ", " +
+             ExplainPlan(*recursion.step->input, *recursion.step->plan) + ")";
   } else {
     result = input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
   }

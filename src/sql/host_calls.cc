@@ -249,12 +249,12 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   const std::vector<BoundParam> params;
   PlannerState st{session, tables, params};
   st.catalog.functions = nullptr;
-  // The parser knows some functions only by their number of arguments.
-  for (const auto* arguments : {"()", "(NULL)", "(NULL, NULL)", "(NULL, NULL, NULL)"}) {
+  // The parser knows some functions only by their number of arguments, and some stand in FROM.
+  for (const auto& call : {name + "()", name + "(NULL)", name + "(NULL, NULL)", name + "(NULL, NULL, NULL)",
+                           "* FROM " + name + "(NULL)"}) {
     st.unknown_function = false;
     try {
-      const auto parsed = ParseStatement("SELECT " + name + arguments);
-      (void)BindExpr(st, std::get<SelectAst>(std::get<QueryAst>(parsed.body).body).items.front().expr, {});
+      (void)PlanQuery(st, std::get<QueryAst>(ParseStatement("SELECT " + call).body));
     } catch (const EngineError&) {
       // Not callable like this, unless the planner found no such function.
     }

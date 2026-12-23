@@ -902,7 +902,9 @@ void OtherUsesAreRefusedWhilePlanning() {
 
 void NamesAreChecked() {
   Fixture f;
-  for (const std::string name : {"abs", "LOWER", "sum", "median", "row_number", "last", "coalesce", "if", "date_add"}) {
+  // Also functions that stand in FROM.
+  for (const std::string name : {"abs", "LOWER", "sum", "median", "row_number", "last", "coalesce", "if", "date_add",
+                                 "sin", "atan2", "xor", "range", "Generate_Series", "read_parquet"}) {
     const auto error = Fails([&] { f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, f.open()); });
     if (error.code() != ErrorCode::Invalid || !Has(error.what(), name) || !Has(error.what(), "built-in"))
       throw std::runtime_error(name + ": got: " + error.what());

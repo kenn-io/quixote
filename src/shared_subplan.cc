@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "column_pruning.h"
+#include "host_function.h"
 #include "iterate.h"
 #include "scan_predicate.h"
 #include "sort.h"
 #include <algorithm>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace quixote::detail {
 std::shared_ptr<QueryData> QueryData::Derive(std::shared_ptr<const QueryData> parent, BindUnary bind) {
@@ -66,8 +68,23 @@ Batch PackReplay(const std::shared_ptr<QueryBudget>& budget, BudgetResource* res
 }
 }  // namespace
 
+SharedReader::SharedReader(std::shared_ptr<SharedResult> part, std::shared_ptr<OutputState> output)
+    : part_(std::move(part)), output_(std::move(output)) {
+  std::lock_guard lock(part_->output->mutex);
+  part_->readers.push_back(output_);
+}
+
+void SharedReader::Release() noexcept {
+  const auto part = std::exchange(part_, nullptr);
+  if (!part) return;
+  std::optional<Table> last;  // freed after the lock
+  std::lock_guard lock(part->output->mutex);
+  part->readers.erase(std::ranges::find(part->readers, output_));
+  if (part->readers.empty()) last.swap(part->output->table);
+}
+
 InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
-  std::optional<Table> retired;
+  std::optional<Table> retired, unread;
   std::unique_lock lock(output->mutex);
   if (!output->table || output->finished || query.IsTerminal()) return result;
   const auto& table = *output->table;
@@ -124,6 +141,7 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     output->table.emplace(std::move(combined));
   }
   packed.reset();
+  if (readers.empty()) unread.swap(output->table);
   output->finished = true;
   output->Notify();
   return result;
@@ -330,39 +348,81 @@ size_t OrderDependentStages(const BoundPlan& plan) {
   return count;
 }
 
+using KeptNodes = std::vector<std::shared_ptr<const QueryData>>;
+
+template <class F>
+void ForEachInput(const QueryData& node, F visit) {
+  if (node.left) visit(*node.left);
+  if (node.right) visit(*node.right);
+  if (node.IsRecursion())
+    for (const auto& kept : node.input->iterate->kept) visit(*kept);
+}
+
+// Whether `match` accepts a part of a recursion's step that runs in each round, also in the steps of the
+// recursions inside it.
+bool AnyChangingPart(const QueryData& step, const KeptNodes& kept, const std::function<bool(const QueryData&)>& match) {
+  std::unordered_set<const QueryData*> seen;  // a plan can use one part many times
+  for (const auto& node : kept) seen.insert(node.get());
+  const auto visit = [&](auto& self, const QueryData& node) -> bool {
+    CheckStack();
+    if (!seen.insert(&node).second) return false;
+    if (match(node)) return true;
+    bool found = false;
+    ForEachInput(node, [&](const QueryData& input) { found = found || self(self, input); });
+    return found;
+  };
+  return visit(visit, step);
+}
+
+// A streaming limit may stop its inputs before their first read, or
+// after a prefix of an unbounded stream. Keep those pipelines pull-based.
+bool StopsItsInput(const QueryData& node) {
+  return node.plan->row_limit && (!*node.plan->row_limit || !node.left || node.left->plan->order.empty());
+}
+
 // Whether the node itself is where a second evaluation could differ: it reads a stream
 // source, which can be read once, or a host's table, whose rows may differ when it is
 // opened again, or it adds an order-dependent stage to its input, or the step of a recursion
-// does one of these. Every other node repeats its rows when its inputs do.
+// does. Every other node repeats its rows when its inputs do.
 bool EvaluatesOnce(const QueryData& node) {
-  if (node.IsRecursion()) return AnyPart(*node.input->iterate->step, EvaluatesOnce);
+  if (node.IsRecursion()) {
+    const auto& plan = *node.input->iterate;
+    return AnyChangingPart(*plan.step, plan.kept, EvaluatesOnce);
+  }
   if (!node.left) return node.input->source || node.input->open;
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 
+QueryPlan BuildPlan(const QueryData&, size_t contexts,
+                    const std::unordered_map<const QueryData*, std::shared_ptr<SharedResult>>& kept = {});
+
 class SharedPlanner {
  public:
+  // `kept` has the parts that a recursion keeps from round to round, for the plan of its step.
+  using Kept = std::unordered_map<const QueryData*, std::shared_ptr<SharedResult>>;
+  explicit SharedPlanner(const Kept& kept) : kept_(kept) {}
+
   void Visit(const QueryData& node) {
     CheckStack();
     if (!uses_.try_emplace(&node).second) {
       has_repeated_node = true;
       return;
     }
+    if (kept_.contains(&node)) {
+      order_.push_back(&node);
+      return;
+    }
     uses_.at(&node).once = EvaluatesOnce(node);
-    // A streaming limit may stop its inputs before their first read, or
-    // after a prefix of an unbounded stream. Keep those pipelines pull-based.
-    if (node.plan->row_limit &&
-        (!*node.plan->row_limit || !node.left || node.left->plan->order.empty()))
-      streaming_limit = true;
-    if (node.left) Visit(*node.left);
-    if (node.right) Visit(*node.right);
+    has_recursion = has_recursion || node.IsRecursion();
+    streaming_limit = streaming_limit || StopsItsInput(node);
+    ForEachInput(node, [&](const QueryData& input) { Visit(input); });
     if (node.input->join && node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
         node.input->join->type == JoinType::LeftSemi || node.input->join->type == JoinType::RightSemi ||
         node.input->join->type == JoinType::RightAnti)) {
       // A keyed probe may use a different filter in each branch. Preserve
       // access to Parquet even if the common prefix contains a projection.
-      for (auto probe = node.left.get(); probe; probe = probe->left.get())
+      for (auto probe = node.left.get(); probe; probe = kept_.contains(probe) ? nullptr : probe->left.get())
         uses_.at(probe).probe = true;
     }
     order_.push_back(&node);
@@ -379,25 +439,30 @@ class SharedPlanner {
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
+      if (kept_.contains(&node)) continue;
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
-      for (const auto* input : {node.left.get(), node.right.get()}) {
-        if (!input) continue;
-        auto& upstream = uses_.at(input);
+      ForEachInput(node, [&](const QueryData& input) {
+        auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
-        upstream.needs_values = upstream.needs_values || NeedsValues(node, *input);
+        upstream.needs_values = upstream.needs_values || NeedsValues(node, input);
         // A union can emit a prefix before either branch finishes. Keep its
         // inputs pull-based through unary stages and the probe side of joins.
         // A join build still consumes its full input and can reuse a producer.
         const bool union_branch = node.right && node.input->set_op && node.input->set_op->kind == SetKind::UnionAll;
-        if (union_branch || (use.streams_to_union && !use.share && input == node.left.get()))
+        if (union_branch || (use.streams_to_union && !use.share && (&input == node.left.get() || node.IsRecursion())))
           upstream.streams_to_union = true;
-      }
+      });
     }
     for (const auto* node : order_) {
       auto& use = uses_.at(node);
+      if (const auto kept = kept_.find(node); kept != kept_.end()) {
+        const auto& schema = node->plan->schema;
+        use.result = {std::make_shared<Input>(schema, kept->second), std::make_shared<BoundPlan>(BindInput(schema))};
+        continue;
+      }
       JoinChild result{node->input, node->plan};
       if (node->right) {
         auto left = uses_.at(node->left.get()).result;
@@ -414,12 +479,26 @@ class SharedPlanner {
           }
         }
       } else if (node->IsRecursion()) {
-        auto seed = uses_.at(node->left.get()).result;
-        if (seed.input != node->left->input) {
-          auto recursion = std::make_shared<IteratePlan>(*node->input->iterate);
-          recursion->seed = std::move(seed);
-          result.input = std::make_shared<Input>(node->input->schema, std::move(recursion));
+        auto recursion = std::make_shared<IteratePlan>(*node->input->iterate);
+        recursion->seed = uses_.at(node->left.get()).result;
+        Kept kept;
+        for (const auto& part : recursion->kept) {
+          const auto& part_use = uses_.at(part.get());
+          const auto& input = part_use.result;
+          std::shared_ptr<SharedResult> rows;
+          if (part_use.share || kept_.contains(part.get())) {
+            // Another part of the query, or the recursion around this one, has these rows already.
+            rows = input.input->shared;
+            recursion->borrowed.push_back(rows);
+          } else {
+            rows = std::make_shared<SharedResult>();
+            rows->output->internal_sink = true;
+            recursion->inputs.push_back({input.input, input.plan, rows});
+          }
+          kept.emplace(part.get(), std::move(rows));
         }
+        recursion->round = BuildPlan(*recursion->step, contexts, kept);
+        result.input = std::make_shared<Input>(node->input->schema, std::move(recursion));
       } else if (node->left) {
         const auto& parent = uses_.at(node->left.get()).result;
         result.input = parent.input;
@@ -441,7 +520,7 @@ class SharedPlanner {
     }
     return uses_.at(order_.back()).result;
   }
-  bool streaming_limit = false, has_repeated_node = false;
+  bool streaming_limit = false, has_repeated_node = false, has_recursion = false;
   std::vector<SharedProducer> producers;
  private:
   struct Use {
@@ -450,28 +529,21 @@ class SharedPlanner {
     bool once = false;
     JoinChild result;
   };
+  const Kept& kept_;
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;
 };
 
-// Copies the plan of a round where it leads to rows or to running state of that round.
-class RoundPlan {
+// Copies a plan where it leads to running state, so that each run of it has its own. A plan is a template:
+// a query can run a recursion in several places, and a recursion runs its step in each round.
+class PlanCopy {
  public:
-  explicit RoundPlan(std::span<const WorkingTable> working) : working_(working) {
-    for (const auto& [placeholder, rows] : working) {
-      // The query's own rows can have storage that a table from outside must not have, such as narrow
-      // decimals. They are read like any other part of a query that has finished.
-      auto result = std::make_shared<SharedResult>();
-      result->output->internal_sink = true;
-      result->output->table = rows;
-      result->output->finished = true;
-      inputs_.emplace(placeholder.get(), std::make_shared<Input>(placeholder->schema, std::move(result)));
-    }
-  }
+  void Replace(const Input& input, std::shared_ptr<Input> by) { inputs_.emplace(&input, std::move(by)); }
+  // New results for `producers`, which read only those before them.
   std::vector<SharedProducer> Copy(std::span<const SharedProducer> producers) {
     std::vector<SharedProducer> copies;
     for (const auto& producer : producers) {
-      auto input = Copy(producer.input);  // before its own result: it reads only earlier ones
+      auto input = Copy(producer.input);
       auto result = std::make_shared<SharedResult>();
       result->output->internal_sink = true;
       result->coalesce = producer.result->coalesce;
@@ -480,11 +552,17 @@ class RoundPlan {
     }
     return copies;
   }
+  std::shared_ptr<SharedResult> Copy(const std::shared_ptr<SharedResult>& result) const {
+    const auto it = results_.find(result.get());
+    return it == results_.end() ? result : it->second;
+  }
   std::shared_ptr<Input> Copy(const std::shared_ptr<Input>& input) {
+    CheckStack();
     if (const auto it = inputs_.find(input.get()); it != inputs_.end()) return it->second;
     auto copy = input;
     if (input->shared) {
-      copy = std::make_shared<Input>(input->schema, results_.at(input->shared.get()));
+      if (auto result = Copy(input->shared); result != input->shared)
+        copy = std::make_shared<Input>(input->schema, std::move(result));
     } else if (const auto& join = input->join) {
       auto left = Copy(join->left.input), right = Copy(join->right.input);
       if (left != join->left.input || right != join->right.input) {
@@ -499,53 +577,126 @@ class RoundPlan {
         copy = std::make_shared<Input>(input->schema, std::make_shared<SetPlan>(
             JoinChild{std::move(left), set->left.plan}, JoinChild{std::move(right), set->right.plan}, set->kind));
     } else if (input->iterate) {
+      has_recursion = true;
+      // Still a template. Only what it reads from outside is replaced.
       auto plan = std::make_shared<IteratePlan>(*input->iterate);
       plan->seed.input = Copy(plan->seed.input);
-      plan->outer.assign(working_.begin(), working_.end());
+      for (auto& result : plan->borrowed) result = Copy(result);
+      for (auto& producer : plan->inputs) producer.input = Copy(producer.input);
+      for (auto& producer : plan->round.producers) producer.input = Copy(producer.input);
+      plan->round.root.input = Copy(plan->round.root.input);
       copy = std::make_shared<Input>(input->schema, std::move(plan));
     }
     inputs_.emplace(input.get(), copy);
     return copy;
   }
+  bool has_recursion = false;
 
  private:
-  std::span<const WorkingTable> working_;
   std::unordered_map<const Input*, std::shared_ptr<Input>> inputs_;
   std::unordered_map<const SharedResult*, std::shared_ptr<SharedResult>> results_;
 };
-}  // namespace
 
-QueryPlan PlanQuery(const QueryData& data, size_t contexts) {
+QueryPlan BuildPlan(const QueryData& data, size_t contexts, const SharedPlanner::Kept& kept) {
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
-  QueryPlan plan{{data.input, data.plan}, {}, RuntimeAccess::Ledger(data.binding)->spill != nullptr};
-  if (data.input->join || data.input->set_op || data.input->iterate) {
-    SharedPlanner planner;
+  if (data.input->join || data.input->set_op || data.input->iterate || !kept.empty()) {
+    SharedPlanner planner(kept);
     planner.Visit(data);
-    if (planner.has_repeated_node) {
+    if (planner.has_repeated_node || planner.has_recursion || !kept.empty()) {
       auto built = planner.Build(data.input->join && !planner.streaming_limit, contexts);
-      if (!planner.producers.empty()) {
-        plan.root = std::move(built);
-        plan.producers = std::move(planner.producers);
-      }
+      if (!planner.producers.empty() || planner.has_recursion || !kept.empty())
+        return {std::move(built), std::move(planner.producers)};
     }
   }
-  PruneColumns(plan.root, plan.producers);
-  return plan;
+  return {{data.input, data.plan}, {}};
 }
+}  // namespace
 
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
-  const auto plan = PlanQuery(data, contexts);
-  return MakePipeline(ReuseGroupedProbePages(plan.root.input), plan.root.plan, std::move(output), collect, contexts,
-                      limit, plan.producers, plan.spill_enabled);
+  const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
+  auto [root, producers] = BuildPlan(data, contexts);
+  PruneColumns(root, producers);
+  return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
+                      limit, producers, spill_enabled);
 }
 
-PreparedPipeline PrepareRound(const QueryPlan& plan, std::span<const WorkingTable> working,
-                              std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit) {
-  RoundPlan round(working);
-  const auto producers = round.Copy(plan.producers);
-  return MakePipeline(ReuseGroupedProbePages(round.Copy(plan.root.input)), plan.root.plan, std::move(output), true,
-                      contexts, limit, producers, plan.spill_enabled, true);
+std::shared_ptr<const IteratePlan> StartRecursion(const IteratePlan& plan) {
+  PlanCopy copy;
+  auto run = std::make_shared<IteratePlan>(plan);
+  run->inputs = copy.Copy(plan.inputs);
+  for (auto& producer : run->round.producers) producer.input = copy.Copy(producer.input);
+  run->round.root.input = copy.Copy(run->round.root.input);
+  return run;
+}
+
+PreparedPipeline PrepareRound(const QueryPlan& plan, const WorkingTable& working, std::shared_ptr<OutputState> output,
+                              size_t contexts, uint64_t limit, bool spill_enabled) {
+  // The query's own rows can have storage that a table from outside must not have, such as narrow
+  // decimals. They are read like any other part of a query that has finished.
+  auto rows = std::make_shared<SharedResult>();
+  rows->output->internal_sink = true;
+  rows->output->table = working.rows;
+  rows->output->finished = true;
+  PlanCopy copy;
+  copy.Replace(*working.placeholder, std::make_shared<Input>(working.placeholder->schema, rows));
+  const auto producers = copy.Copy(plan.producers);
+  auto root = copy.Copy(plan.root.input);
+  // A recursion inside the step can read them in each of its own rounds, so none of those is the last reader.
+  if (copy.has_recursion) rows->readers.push_back(nullptr);
+  return MakePipeline(ReuseGroupedProbePages(root), plan.root.plan, std::move(output), true, contexts, limit, producers,
+                      spill_enabled, true);
+}
+
+const HostFunction* HostFunctionIn(const QueryData& step) {
+  const HostFunction* found = nullptr;
+  (void)AnyChangingPart(step, {}, [&](const QueryData& node) {
+    for (auto stage = node.plan.get(); stage && !found; stage = stage->upstream.get())
+      if (stage->call) found = stage->call->function.get();
+    return found != nullptr;
+  });
+  return found;
+}
+
+std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
+                                                        const Input& working) {
+  std::unordered_map<const QueryData*, bool> changes;
+  const auto changing = [&](auto& self, const QueryData& node) -> bool {
+    CheckStack();
+    if (const auto it = changes.find(&node); it != changes.end()) return it->second;
+    bool result = node.input.get() == &working;
+    ForEachInput(node, [&](const QueryData& input) { result = self(self, input) || result; });
+    // The step of a recursion inside this one can read the rows of this one directly.
+    if (node.IsRecursion()) result = self(self, *node.input->iterate->step) || result;
+    return changes[&node] = result;
+  };
+  // A LIMIT in the step can end a round before it needs a part, or before the part has run in full. Then
+  // only what can be read once is kept, as SharedPlanner does for the shared parts of a query.
+  bool limited = false;
+  std::unordered_set<const QueryData*> seen;
+  const auto find_limit = [&](auto& self, const QueryData& node) -> void {
+    CheckStack();
+    if (!seen.insert(&node).second || !changing(changing, node)) return;
+    limited = limited || StopsItsInput(node);
+    ForEachInput(node, [&](const QueryData& input) { self(self, input); });
+  };
+  find_limit(find_limit, *step);
+  seen.clear();
+  KeptNodes kept;
+  const auto visit = [&](auto& self, const std::shared_ptr<const QueryData>& node) -> void {
+    CheckStack();
+    if (!seen.insert(node.get()).second) return;
+    if (!changing(changing, *node) && (EvaluatesOnce(*node) || (!limited && HasSharedWork(*node)))) {
+      kept.push_back(node);
+      return;
+    }
+    if (node->left) self(self, node->left);
+    if (node->right) self(self, node->right);
+    if (node->IsRecursion())
+      for (const auto& part : node->input->iterate->kept) self(self, part);
+  };
+  visit(visit, step);
+  return kept;
 }
 }  // namespace quixote::detail

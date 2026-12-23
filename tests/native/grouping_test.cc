@@ -1554,7 +1554,6 @@ void SharedInputReleasedBeforeGroupedOutput(const std::filesystem::path& path) {
   auto runtime = MakeTestRuntime({1, 1, 8 << 20, path});
   Session session(runtime, limit);
   auto shared = std::make_shared<SharedResult>();
-  shared->readers = 1;
   auto input = std::make_shared<Input>(schema, shared);
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
   auto output = std::make_shared<OutputState>();

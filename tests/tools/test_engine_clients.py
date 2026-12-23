@@ -61,7 +61,7 @@ def test_a_failed_or_untimed_statement_is_an_error(clickhouse: clients.ClickHous
 
 
 def _report(engine: str, **milliseconds: float) -> dict:
-    return {"engine": engine, "threads": 8, "version": "1",
+    return {"condition": "warm-session", "engine": engine, "threads": 8, "version": "1",
             "queries": [{"query": query, "status": "pass", "median_ms": ms} for query, ms in milliseconds.items()]}
 
 
@@ -158,7 +158,7 @@ def test_every_explanation_rests_on_a_run_without_our_script():
 def test_a_suite_names_the_engines_that_our_scripts_slow_down(tmp_path: Path, monkeypatch):
     client_ms = {"duckdb": 1000.0, "datafusion": 800.0}
     for engine in ("duckdb", "datafusion", "chdb"):
-        (tmp_path / f"{engine}-8t.json").write_text(json.dumps(_report(engine, Q01=1000.0)))
+        (tmp_path / f"{engine}-8t-warm-session.json").write_text(json.dumps(_report(engine, Q01=1000.0)))
 
     def run(cmd: list[str], env: dict, timeout: float | None, pass_fds: tuple = ()) -> bool:
         engine, out = (cmd[cmd.index(option) + 1] for option in ("--configuration", "--out"))
@@ -169,7 +169,7 @@ def test_a_suite_names_the_engines_that_our_scripts_slow_down(tmp_path: Path, mo
 
     monkeypatch.setattr(suite, "run_engine", run)
     monkeypatch.setattr(suite, "wait_until_quiet", lambda *_: None)
-    args = argparse.Namespace(out_dir=tmp_path, data_dir=tmp_path, runs=3, queries=None, numa_node=0, lock=None,
+    args = argparse.Namespace(condition="warm-session", out_dir=tmp_path, data_dir=tmp_path, runs=3, queries=None, numa_node=0, lock=None,
                               max_background_cpus=None, settle_timeout=1.0)
     manifest: dict = {}
     for _ in range(2):  # The second time, a resumed suite runs no client again. One engine timed out and has no result.

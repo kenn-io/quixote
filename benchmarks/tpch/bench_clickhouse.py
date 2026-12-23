@@ -18,6 +18,7 @@ says how to get the client. DuckDB only provides the query text.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from pathlib import Path
 import sys
 
@@ -25,11 +26,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import clickhouse, clients
+from benchmarks import clickhouse, clients, first_run
 from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.tpch.cpus import stop_children_too
 from benchmarks.tpch import harness
-from benchmarks.tpch.spec import TPCH_TABLES
+from benchmarks.tpch.spec import TPCH_SPECS, TPCH_TABLES
 
 
 def main() -> None:
@@ -42,17 +43,24 @@ def main() -> None:
                         help="Settings from benchmarks/engines.py")
     parser.add_argument("--client", type=Path, help="Path to the clickhouse binary")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
     stop_children_too()
 
     data_dir = args.data_dir.resolve()
     queries = clickhouse.tpch_queries()
     options = {"join_use_nulls": "1", **CONFIGURATIONS[args.configuration].options}
-    views = {table: (data_dir / "tables" / f"{table}.parquet").as_posix() for table in TPCH_TABLES}
-    local = clients.ClickHouse(views, args.threads, options, args.client)
+
+    def client(tables: Iterable[str]) -> clients.ClickHouse:
+        views = {table: (data_dir / "tables" / f"{table}.parquet").as_posix() for table in tables}
+        return clients.ClickHouse(views, args.threads, options, args.client)
+
+    local = client(TPCH_TABLES)
     records = harness.time_queries(
         data_dir,
         measure=lambda qid, runs: local.measure(queries[qid], runs),
+        measure_first=lambda qid: client(TPCH_SPECS[qid].tables).measure_first(queries[qid]),
+        first_run=args.first_run,
         runs=args.runs,
         queries=harness.parse_queries(args.queries),
         normalize=harness.normalize_sql_result,
@@ -64,6 +72,7 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={"query_settings": local.settings, "options": CONFIGURATIONS[args.configuration].options,
                   "q08_double_denominator": True},
     )

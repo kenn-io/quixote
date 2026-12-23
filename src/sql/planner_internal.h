@@ -47,6 +47,9 @@ struct ColumnRef {
   // For a column that JOIN ... USING merged: the physical names of the columns behind it,
   // which stay in the relation, hidden.
   std::vector<std::string> merged_from;
+  // A second name for the column before it. Queries can use it like any other, but no star
+  // shows it and no NATURAL JOIN joins on it.
+  bool second_name = false;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It
@@ -378,6 +381,8 @@ bool IsAggregateName(std::string_view fn);
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
+// Whether an expression has a value of its own, without columns, subqueries or aggregates.
+bool IsStandaloneExpr(const ExprAst& ast);
 // With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
@@ -437,6 +442,17 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+// The functions of math_functions.cc, or nothing when `fn` is not one of them.
+std::optional<BoundVal> BindMathFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                         const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                         std::vector<WindowBinding>* windows);
+// One of &, |, <<, >> and xor on two integers.
+BoundVal BindBitOperator(PlannerState& st, std::string_view op, BoundVal l, BoundVal r, Position pos);
+// `what` names the function or operator in an error.
+BoundVal BindPower(PlannerState& st, const std::string& what, BoundVal base, BoundVal exponent, Position pos);
+// Whether BindMathFunction binds this name. All of these functions give NULL for a NULL argument.
+bool IsMathName(std::string_view fn);
+bool IsSqlIntegerLiteral(const ExprAst* ast);
 // The functions of date_functions.cc, or nothing when `fn` is not one of them.
 std::optional<BoundVal> BindDateFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
                                          const std::vector<ColumnRef>& cols, GroupEnv* group_env,
@@ -521,6 +537,9 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Fails if a call cannot work whatever its columns are, because the function is unknown or not
+// supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
+void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Reports a name in a grouped SELECT that is no group key.
 [[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
@@ -648,6 +667,9 @@ using WhereConjuncts = std::function<std::vector<ExprAst>(const std::vector<Colu
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where);
 // Plans FROM and its WHERE.
 Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereConjuncts& where);
+
+// range and generate_series, or nullopt for another table function (series.cc).
+std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
