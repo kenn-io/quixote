@@ -1442,7 +1442,8 @@ void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
 void SerialWindowFillsItsOutput() {
   using namespace quixote::detail;
   const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
-  for (const size_t room : {1, 3, 100}) {
+  // Each function takes a step of its own for every batch.
+  for (const auto& [functions, room] : std::vector<std::pair<size_t, size_t>>{{1, 1}, {1, 3}, {1, 100}, {3, 1}, {3, 3}, {3, 100}}) {
     auto runtime = MakeTestRuntime({1, 1, 16 << 20});
     Session session(runtime, 8 << 20);
     auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
@@ -1451,10 +1452,12 @@ void SerialWindowFillsItsOutput() {
     // Each input batch gives an output batch.
     for (int64_t b = 0; b < 5; ++b) input->PushBatch(FixtureBatch(schema, {{2 * b, 2 * b + 1}}));
     input->finished = true;
-    auto plan = BindWindow(BindInput(schema), {}, {}, {Col("v").Sum().Alias("s")}).upstream;
+    std::vector<Expr> sums_of_all;
+    for (size_t f = 0; f < functions; ++f) sums_of_all.push_back(Col("v").Sum().Alias("s" + std::to_string(f)));
+    auto plan = BindWindow(BindInput(schema), {}, {}, sums_of_all).upstream;
     auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
     std::vector<Cell> values, sums;
-    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    auto query = RuntimeAccess::Start(session, [&, functions = functions, room = room](QueryState& state, size_t) {
       while (!output->Count()) CHECK(invoke(state, 0) != InvokeResult::OutputBlocked);
       CHECK(output->Count() == std::min<size_t>(room, 5));
       CHECK(output->finished == (room == 100));
@@ -1462,7 +1465,7 @@ void SerialWindowFillsItsOutput() {
         while (auto batch = output->TakeBatch()) {
           const auto table = Table::FromBatches(plan->schema, {*batch});
           std::ranges::copy(Values(table, 0), std::back_inserter(values));
-          std::ranges::copy(Values(table, 1), std::back_inserter(sums));
+          for (size_t f = 0; f < functions; ++f) std::ranges::copy(Values(table, 1 + f), std::back_inserter(sums));
         }
         if (output->finished) return InvokeResult::Finished;
         (void)invoke(state, 0);
@@ -1470,7 +1473,7 @@ void SerialWindowFillsItsOutput() {
     });
     query->Wait();
     CHECK(values == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
-    CHECK(sums == std::vector<Cell>(10, 45));
+    CHECK(sums == std::vector<Cell>(10 * functions, 45));
     invoke = {};
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
@@ -2602,7 +2605,7 @@ void WindowStreamingPartitionsBoundedMemory() {
     bool done = false;
     {
       std::lock_guard lock(output->mutex);
-      done = output->finished && !output->batch && output->extra.empty();
+      done = output->finished && !output->Count();
     }
     if (done) return InvokeResult::Finished;
     return InvokeResult::Ready;

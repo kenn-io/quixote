@@ -557,8 +557,8 @@ class WindowState {
     }
     // The thread that returns from here goes on with a batch that it published. If that was the only
     // one, no other thread is woken, and one thread does the window and all that follows in turn.
-    // So this publishes what the output has room for.
-    for (size_t batches = 0; batches < kBatchesInOneStep; ++batches) {
+    // So this publishes what the output has room for. A step evaluates one column of a batch.
+    for (size_t batches = 0, steps = 0; batches < kBatchesInOneCall; ++steps) {
       {
         std::lock_guard lock(output.mutex);
         if (output.failed) return InvokeResult::Cancelled;
@@ -574,14 +574,16 @@ class WindowState {
         query.Wake();
         return InvokeResult::Finished;
       }
-      if (!CanEmit() || (batches && query.ShouldYield())) return InvokeResult::Ready;
+      if (!CanEmit() || (steps && query.ShouldYield())) return InvokeResult::Ready;
       ProfileScope emit(output.op);
       auto batch = Emit(query);
-      if (!batch) return InvokeResult::Ready;
+      if (!batch && in_frame_) return InvokeResult::Ready;  // The next steps may be many.
+      if (!batch) continue;
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
       if (output.stopped) return InvokeResult::Finished;
       Publish(output, std::move(*batch));
+      ++batches;
     }
     return InvokeResult::Ready;
   }
@@ -1130,6 +1132,7 @@ class WindowState {
   }
 
   std::optional<Batch> Emit(const QueryState& query) {
+    in_frame_ = false;
     const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
@@ -1188,6 +1191,7 @@ class WindowState {
         const size_t end = fn.by_row ? row + 1 : peers_[peer + 1];
         if (!AccumulateFrame(fn, in_type, state, start, end, remaining,
                              b, cur_batch_start, cur_batch_end, cur_col, cur_view)) {
+          in_frame_ = true;
           return {};
         }
         const auto same_frame = std::min(count - next_cell_, end - row);
@@ -1213,7 +1217,7 @@ class WindowState {
 
   static constexpr size_t quantum = 4096;
   static constexpr size_t kMeasuredRows = 32768;  // In one step of Measure().
-  static constexpr size_t kBatchesInOneStep = 32;  // Of `quantum` rows, in one call of Invoke().
+  static constexpr size_t kBatchesInOneCall = 32;  // Of `quantum` rows, by Invoke().
   // Bits of changed_: the row starts a peer group, and it starts a partition.
   static constexpr uint8_t kPeer = 1, kPartition = 2;
   std::shared_ptr<BudgetResource> resource_;
@@ -1235,6 +1239,7 @@ class WindowState {
   size_t rows_ = 0, position_ = 0, next_cell_ = 0, emit_count_ = 0;
   size_t stop_ = 0;  // Where the output ends, once that is known.
   bool sealed_ = false;
+  bool in_frame_ = false;  // Whether Emit() used up its rows before it had added up a frame.
 };
 
 // Contexts evaluate ranges of a window's input at the same time, and the results leave in order.
