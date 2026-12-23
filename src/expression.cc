@@ -1875,10 +1875,18 @@ BoundPlan BindCollected(const BoundPlan&, const std::vector<Expr>& keys, const s
 
 bool IsComputed(const BoundExpr& e) { return e.op != Op::Column && e.op != Op::Literal && e.op != Op::TypedNull; }
 
+// Without the casts from one integer type to another, which keep the number. Selects that lie on top
+// of each other can add any number of casts, and every cast is asked. So this looks through a few.
+const BoundExpr& WithoutIntegerCasts(const BoundExpr& expr) {
+  const auto* e = &expr;
+  for (int casts = 0; casts < 8 && e->op == Op::Cast && e->type.integer_bits() && e->left->type.integer_bits(); ++casts)
+    e = e->left.get();
+  return *e;
+}
 // The number that a literal stands for, also after a cast to another integer type.
-std::optional<Int128> LiteralInteger(const BoundExpr& e) {
-  if (e.op == Op::Cast && e.type.integer_bits()) return LiteralInteger(*e.left);
-  if (e.op != Op::Literal || (!e.type.integer_bits() && e.type.id() != TypeId::Decimal128)) return {};
+std::optional<Int128> LiteralInteger(const BoundExpr& expr) {
+  const auto& e = WithoutIntegerCasts(expr);
+  if (e.op != Op::Literal || !(e.type.integer_bits() || (e.type.id() == TypeId::Decimal128 && e.type.scale() == 0))) return {};
   return LiteralNumber(e);
 }
 // The least and the greatest value of an integer type.
@@ -1895,12 +1903,15 @@ std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
   }
   return IntegerRange(e.type);
 }
-bool NeverZero(const BoundExpr& e) {
+bool NeverZero(const BoundExpr& expr) {
+  const auto& e = WithoutIntegerCasts(expr);
+  if (e.op == Op::Literal && e.type.id() == TypeId::Decimal128) return e.decimal != 0;
   if (const auto value = LiteralInteger(e)) return *value != 0;
   if (e.op == Op::Literal && e.type == Type::Float64) return std::bit_cast<double>(e.value) != 0;
-  if (e.op == Op::Cast && e.type.integer_bits() && e.left->type.integer_bits()) return NeverZero(*e.left);
   // NULLIF(x, 0). The division by a null is a null.
-  return e.op == Op::NullIf && LiteralInteger(*e.right) == Int128{0};
+  if (e.op != Op::NullIf) return false;
+  const auto& zero = WithoutIntegerCasts(*e.right);
+  return zero.op == Op::Literal && zero.type.id() == TypeId::Decimal128 ? zero.decimal == 0 : LiteralInteger(zero) == Int128{0};
 }
 // Whether every value of the decimal type `from` fits the decimal type `to`.
 bool FitsType(const Type& from, const Type& to) {

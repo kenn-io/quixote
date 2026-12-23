@@ -203,11 +203,19 @@ void CancellationHookAllowsUnrelatedCompletion() {
 }
 
 // Another thread cancels two queries, and the hook of the first one keeps it busy. So the hook of
-// the second one is due, and runs in the first other thread that cleans up. Every worker must be
-// in the body of a task meanwhile, because the end of a task cleans up.
+// the second one is due, and runs in the first other thread that cleans up. This keeps the I/O worker
+// busy. The CPU worker must be in the body of a task, because the end of a task cleans up.
 class DueHook {
  public:
-  explicit DueHook(const std::shared_ptr<Runtime>& runtime) : session_(runtime, 4096) {
+  explicit DueHook(const std::shared_ptr<Runtime>& runtime) : session_(runtime, 4096), reading_(runtime, 4096) {
+    reader_ = RuntimeAccess::Start(reading_, [&, started = false](QueryState& state, std::size_t index) mutable {
+      if (std::exchange(started, true)) return InvokeResult::Finished;
+      state.StartIO(index, [&] { read_(); });
+      return InvokeResult::Waiting;
+    });
+    read_.entered.wait();
+  }
+  void Cancel() {
     const auto idle = [](QueryState&, std::size_t) { return InvokeResult::Waiting; };
     first_ = RuntimeAccess::Start(session_, idle, {}, [&] { busy_(); });
     second_ = RuntimeAccess::Start(session_, idle, {}, [&] { thread_ = std::this_thread::get_id(); });
@@ -217,6 +225,8 @@ class DueHook {
   ~DueHook() {
     busy_.release.count_down();
     canceller_.join();
+    read_.release.count_down();
+    reader_->Wait();
     for (const auto& query : {first_, second_}) (void)Failed(query, ErrorCode::Cancelled);
   }
   bool Ran() const { return thread_.load() != std::thread::id(); }
@@ -225,10 +235,10 @@ class DueHook {
   void Wait() { CHECK(Failed(second_, ErrorCode::Cancelled) && Ran()); }
 
  private:
-  Session session_;
-  ControlledCall busy_;
+  Session session_, reading_;
+  ControlledCall busy_, read_;
   std::atomic<std::thread::id> thread_{};
-  std::shared_ptr<QueryState> first_, second_;
+  std::shared_ptr<QueryState> first_, second_, reader_;
   std::thread canceller_;
 };
 
@@ -246,7 +256,7 @@ void TaskBodyRunsNoHook() {
       return InvokeResult::Finished;
     })->Wait();
     auto idle = RuntimeAccess::Start(stopped, [](QueryState&, std::size_t) { return InvokeResult::Waiting; });
-    std::optional<DueHook> hook;
+    std::optional<DueHook> hook(std::in_place, runtime);
     ControlledCall body;
     bool ran_inside = true, ran_after = false;
     std::shared_ptr<QueryState> started;
@@ -269,13 +279,13 @@ void TaskBodyRunsNoHook() {
           break;
         case Call::Cancel: stopped.Cancel(); break;
       }
-      ran_inside = hook->RanHere();  // An I/O task that ends meanwhile may run it.
+      ran_inside = hook->RanHere();
       if (call == Call::Cancel) return InvokeResult::Ready;  // The hook runs before the next turn.
       state.Wake();
       return InvokeResult::Finished;
     }, {}, {}, 2);
     body.entered.wait();
-    hook.emplace(runtime);
+    hook->Cancel();
     body.release.count_down();
     query->Wait();
     hook->Wait();
@@ -298,20 +308,21 @@ void OutsideFreeRunsNoHook() {
     return InvokeResult::Finished;
   })->Wait();
   ControlledCall body;
-  auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
-    body();
-    return InvokeResult::Finished;
-  });
-  body.entered.wait();
   {
     DueHook hook(runtime);
+    auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      body();
+      return InvokeResult::Finished;
+    });
+    body.entered.wait();
+    hook.Cancel();
     held = {};
     const bool ran = hook.RanHere();
     body.release.count_down();
     hook.Wait();
     CHECK(!ran);
+    busy->Wait();
   }
-  busy->Wait();
 }
 
 // A call that hands out memory or frees it can also find that a waiting query no longer fits. No task of that
@@ -371,6 +382,68 @@ void RefusedQueryDoesNotWaitForALongTask() {
   read.release.count_down();
   active->Wait();
   reader->Wait();
+}
+
+// Two queries are refused at once while all workers are busy. A caller claims the first one, and its hook takes
+// long. The long task must still make room for the second one.
+void ASlowHookDoesNotHideTheNextOne() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 400 * MiB), other(runtime, MiB);
+  ControlledCall read, body;
+  auto reader = RuntimeAccess::Start(session, [&, started = false](QueryState& state, std::size_t index) mutable {
+    if (std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [&] { read(); });
+    return InvokeResult::Waiting;
+  }, MiB);
+  read.entered.wait();
+  Buffer held;
+  std::atomic<bool> over{false};
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (!held.size()) {
+      held = MutableBuffer::Allocate(state.budget(), 128 * MiB).Freeze();
+      body();
+    }
+    return over ? InvokeResult::Finished : InvokeResult::Ready;
+  }, 200 * MiB);
+  body.entered.wait();
+  const auto nothing = [](QueryState&, std::size_t) { return InvokeResult::Finished; };
+  std::latch hooking{1}, second{1};
+  auto first_refused = RuntimeAccess::Start(session, nothing, {}, [&] { hooking.count_down(); second.wait(); });
+  auto second_refused = RuntimeAccess::Start(session, nothing, {}, [&] { second.count_down(); });
+  active->Export(held);
+  std::thread caller([&] { other.Cancel(); });
+  hooking.wait();
+  body.release.count_down();
+  CHECK(Failed(second_refused, ErrorCode::ResourceLimit));  // Hangs if the task does not hear of it.
+  caller.join();
+  CHECK(Failed(first_refused, ErrorCode::ResourceLimit));
+  over = true;
+  read.release.count_down();
+  active->Wait();
+  reader->Wait();
+}
+
+// The same with free workers. One task is on its way for both queries, and the first hook waits for the second.
+void ASlowHookDoesNotKeepTheHandOver() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 400 * MiB);
+  Buffer held;
+  std::latch parked{1}, second{1};
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (held.size()) return InvokeResult::Finished;
+    held = MutableBuffer::Allocate(state.budget(), 128 * MiB).Freeze();
+    parked.count_down();
+    return InvokeResult::Waiting;
+  }, 200 * MiB);
+  parked.wait();
+  const auto nothing = [](QueryState&, std::size_t) { return InvokeResult::Finished; };
+  auto first_refused = RuntimeAccess::Start(session, nothing, {}, [&] { second.wait(); });
+  auto second_refused = RuntimeAccess::Start(session, nothing, {}, [&] { second.count_down(); });
+  active->Export(held);
+  CHECK(Failed(second_refused, ErrorCode::ResourceLimit));  // Hangs if nobody hears of it.
+  CHECK(Failed(first_refused, ErrorCode::ResourceLimit));
+  active->Wake();
+  active->Wait();
 }
 
 void HandoffRechecksQueuedAdmission() {
@@ -666,9 +739,13 @@ void UncontendedReadyTurnsShareOneDispatch() {
   });
   Session session(runtime, 4096);
   int turns = 0;
+  // If the query ends before its start is over, the start hands the cleanup over in a second task.
+  std::latch started{1};
   auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (!turns) started.wait();
     return ++turns == 100 ? InvokeResult::Finished : InvokeResult::Ready;
   });
+  started.count_down();
   query->Wait();
   CHECK(turns == 100);
   CHECK(submissions == 1);
@@ -765,6 +842,94 @@ void BlockedIOAndFirstFailure() {
   CHECK(invocations == 1 && cancellations == 1);
   CHECK(runtime->stats().active_reserved_bytes == 0);
   CHECK(runtime->stats().working_live_bytes == 0);
+}
+
+// The only context goes on while its query reads a stream. Here the read even waits for that.
+void StreamReadLeavesItsContextFree() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  std::latch called_again{1};
+  std::atomic<bool> read{false};
+  int calls = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (++calls == 1) {
+      state.StartStreamRead([&] {
+        called_again.wait();
+        read = true;
+        state.Wake();
+      });
+      return InvokeResult::Ready;
+    }
+    if (calls == 2) called_again.count_down();
+    return read ? InvokeResult::Finished : InvokeResult::Waiting;
+  });
+  query->Wait();
+  CHECK(read && calls >= 2);
+
+  // One I/O thread, so the second read waits for the first one. A cancelled query does not begin it.
+  ControlledCall first;
+  auto held = std::make_shared<int>(0);
+  bool second = false;
+  auto cancelled = RuntimeAccess::Start(session, [&, held](QueryState& state, std::size_t) {
+    state.StartStreamRead([&] { first(); });
+    state.StartStreamRead([&, held] { second = true; });
+    return InvokeResult::Waiting;
+  });
+  first.entered.wait();
+  cancelled->Cancel();
+  CHECK(!cancelled->WaitFor(0ms));
+  first.release.count_down();
+  CHECK(Failed(cancelled, ErrorCode::Cancelled));
+  CHECK(!second && held.use_count() == 1);
+
+  auto failed = RuntimeAccess::Start(session, [](QueryState& state, std::size_t) {
+    state.StartStreamRead([] { throw EngineError(ErrorCode::IO, "the stream broke"); });
+    return InvokeResult::Waiting;
+  });
+  CHECK(Failed(failed, ErrorCode::IO));
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+// The read of one query has the only I/O thread. Another query ends while its own read still waits for that
+// thread: it does not wait along, and its read never begins.
+void QueryEndsBeforeItsStreamReadBegins() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  enum class End { Finished, Error, Cancel, OutputTaken };
+  for (const auto end : {End::Finished, End::Error, End::Cancel, End::OutputTaken}) {
+    ControlledCall busy;
+    std::atomic<bool> done{false};
+    auto other = RuntimeAccess::Start(session, [&, begun = false](QueryState& state, std::size_t) mutable {
+      if (!std::exchange(begun, true))
+        state.StartStreamRead([&] {
+          busy();
+          done = true;
+          state.Wake();
+        });
+      return done ? InvokeResult::Finished : InvokeResult::Waiting;
+    });
+    busy.entered.wait();
+    bool read = false;
+    auto held = std::make_shared<int>(0);
+    std::latch queued{1};
+    auto query = RuntimeAccess::Start(session, [&, held](QueryState& state, std::size_t) {
+      state.StartStreamRead([&, held] { read = true; });
+      queued.count_down();
+      if (end == End::Error) throw EngineError(ErrorCode::Type, "the query failed");
+      return end == End::Finished ? InvokeResult::Finished : InvokeResult::Waiting;
+    });
+    queued.wait();
+    if (end == End::Cancel) query->Cancel();
+    if (end == End::OutputTaken) query->FinishOutput();
+    if (end == End::Error) CHECK(Failed(query, ErrorCode::Type));
+    else if (end == End::Cancel) CHECK(Failed(query, ErrorCode::Cancelled));
+    else query->Wait();
+    query.reset();
+    CHECK(!done && held.use_count() == 1);
+    busy.release.count_down();
+    other->Wait();
+    CHECK(!read);
+  }
 }
 
 void PendingIOCancellationAndSessionClose() {
@@ -1560,6 +1725,8 @@ int main() {
     OutsideFreeRunsNoHook();
     RefusedQueryIsCleanedUpByAFreeWorker();
     RefusedQueryDoesNotWaitForALongTask();
+    ASlowHookDoesNotHideTheNextOne();
+    ASlowHookDoesNotKeepTheHandOver();
     HandoffRechecksQueuedAdmission();
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();
@@ -1576,6 +1743,8 @@ int main() {
     ConcurrentWakeAndDirectHandoffStress();
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
+    StreamReadLeavesItsContextFree();
+    QueryEndsBeforeItsStreamReadBegins();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
