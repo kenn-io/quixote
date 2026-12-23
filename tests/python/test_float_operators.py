@@ -204,3 +204,19 @@ def test_sums_add_in_order(session, where):
     assert pa.table(result).to_pylist() == [
         {"s": total, "a": total / len(kept), "lo": min(kept), "hi": max(kept), "c": len(kept)}
     ]
+
+
+@pytest.mark.parametrize("kind", TYPES)
+def test_every_nan_has_the_same_text(session, kind):
+    # With and without a sign, and with other bits, as a sum of two NaN can have. A zero keeps its sign.
+    arrow, bits = TYPES[kind][0], [0x7FF8 << 48, 0xFFF8 << 48, (0x7FF8 << 48) + 1, (0xFFF8 << 48) + 1]
+    if kind == "float":
+        bits = [0x7FC0 << 16, 0xFFC0 << 16, (0x7FC0 << 16) + 1, (0xFFC0 << 16) + 1]
+    nans = pa.array(bits * 100, pa.uint64() if kind == "double" else pa.uint32()).view(arrow)
+    table = pa.table({"x": nans, "y": pa.concat_arrays([nans[1:], nans[:1]]), "z": pa.array([-0.0] * 400, arrow)})
+    session.register("texts", table)
+    for value in ("x", "-x", "x + y", "x * y", "x - z", "z / z"):
+        text = pa.table(session.sql(f"SELECT DISTINCT CAST({value} AS VARCHAR) AS v FROM texts").collect())
+        assert text["v"].to_pylist() == ["nan"], value
+    assert pa.table(session.sql("SELECT count(DISTINCT x + y) AS n FROM texts").collect())["n"].to_pylist() == [1]
+    assert pa.table(session.sql("SELECT DISTINCT CAST(z AS VARCHAR) AS v FROM texts").collect())["v"].to_pylist() == ["-0.0"]
