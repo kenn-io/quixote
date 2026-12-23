@@ -4206,9 +4206,9 @@ Silicon.
       random cases on 1, 2, 4 and 16 threads had the same bits as `main` on one
       thread, with `NaN`, infinities, signed zeros and numbers that nearly cancel.
       Without the extra rows 16 of 20 cases differed.
-    - Those rows are evaluated twice. With frames of 20,000 rows a range has three
-      times as many rows, so that one thread executes 7% more instructions and not
-      14% more.
+    - Those rows are evaluated twice. A range has more rows where frames are long,
+      up to three times as many. With frames of 20,000 rows one thread executes 7%
+      more instructions than before.
     - **Memory:** with a spill directory a `sum` over 4.5M rows ran in 48 MiB,
       where one thread needed 128 MiB before and 16 threads 192 MiB. While memory
       is short only one range is open at a time. Without one, a limit of 256 MiB
