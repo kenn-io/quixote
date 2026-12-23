@@ -140,7 +140,8 @@ void TestErrorInARound(const Files& files, std::size_t workers) {
 // The groups of each round exceed the budget. The set of the recursion stays small.
 void TestRoundsSpill(const Files& files, std::size_t workers) {
   auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20,
-                                  .spill_directory = files.dir / "spill", .max_spill_bytes = 1 << 30});
+                                  .spill_directory = std::filesystem::canonical(files.dir / "spill"),
+                                  .max_spill_bytes = 1 << 30});
   Session session(runtime, 6 << 20);
   const auto edges = ScanParquet(session, files.edges);
   const auto query = Recursive(session, "SELECT 0::BIGINT AS n",
