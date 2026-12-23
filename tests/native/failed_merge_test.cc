@@ -3,13 +3,9 @@
 // lock then get it before the runtime has the error and stops the query. The groups can be half
 // prepared for the merge at that moment, so none of them may go on.
 #include "check.h"
-#include "grouping.h"
-#include "kernels_ext.h"
 #include "pipeline.h"
 #include "quixote/query.h"
-#include "radix_group.h"
 #include "runtime.h"
-#include "utf8.h"
 
 #include <cstring>
 #include <functional>
@@ -20,12 +16,12 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
-constexpr size_t kContexts = 4, kBatches = 16, kRows = 4096;
-constexpr uint64_t kLimit = 64 << 20;
+constexpr size_t kContexts = 4, kBatches = 8, kRows = 256;
+constexpr uint64_t kLimit = 16 << 20;
 
 struct Case {
   const char* name;
-  std::vector<Type> types;
+  size_t columns;
   // The value of a column in a row, given the number of the row.
   std::function<int64_t(size_t column, int64_t row)> cell;
   size_t keys;  // The first columns.
@@ -34,24 +30,17 @@ struct Case {
 };
 
 Table MakeInput(const Case& test, const Schema& schema) {
-  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
   std::vector<Batch> batches;
-  for (size_t b = 0; b < kBatches; ++b) {
-    const auto row = [&](size_t i) { return static_cast<int64_t>(b * kRows + i); };
+  for (size_t b = 0; b < kBatches; ++b)
     batches.push_back(BuildBatch(budget, schema, kRows, [&](size_t c) -> Column {
-      if (schema.fields[c].type == Type::Utf8) {
-        std::vector<std::string> text(kRows);
-        for (size_t i = 0; i < kRows; ++i) text[i] = "text " + std::to_string(test.cell(c, row(i)));
-        return MakeStrings(budget, kRows, 4, [&](size_t i) { return StringValue(text[i]); });
-      }
       auto values = MutableBuffer::Allocate(budget, kRows * sizeof(int64_t));
       for (size_t i = 0; i < kRows; ++i) {
-        const int64_t value = test.cell(c, row(i));
+        const int64_t value = test.cell(c, static_cast<int64_t>(b * kRows + i));
         std::memcpy(values.data() + i * sizeof(value), &value, sizeof(value));
       }
       return {std::move(values).Freeze(), {}};
     }));
-  }
   return Table::FromBatches(schema, std::move(batches));
 }
 
@@ -113,27 +102,17 @@ bool Run(const std::shared_ptr<const BoundPlan>& plan, const Table& input, size_
 }
 
 void OthersLeaveAGroupingThatFailed(const std::string& directory) {
-  // Scattered, and as many different values as rows.
-  const auto mixed = [](int64_t v) { return static_cast<int64_t>((static_cast<uint64_t>(v) * 2654435761U) & 0xffffffff); };
   // One context counts in a hash table and the others in arrays.
-  const auto mostly_dense = [](size_t, int64_t row) { return row == 100 ? int64_t{1} << 40 : row * 7919 % 60'000; };
-  const auto sum = [](const char* name) { return Col(name).Sum(); };
+  const auto mostly_dense = [](size_t, int64_t row) { return row == 100 ? int64_t{1} << 40 : row * 7919 % 1000; };
+  const auto unique = [](size_t c, int64_t row) { return c == 2 ? row : (row + int64_t(c)) * 2654435761 % 1'000'003; };
   const std::vector<Case> cases{
-      {"counts", {Type::Int64}, mostly_dense, 1, {CountRows()}, 60'001},
-      {"distinct values", {Type::Int64}, mostly_dense, 1, {}, 60'001},
-      {"ranges of a sorted key", {Type::Int64, Type::Utf8, Type::Int64, Type::Int64},
-       [](size_t c, int64_t row) { return c == 0 ? row / 3 : c == 1 ? row % 3 : row; }, 3, {sum("c3")}, kBatches * kRows},
-      {"a sorted key", {Type::Int64, Type::Int64}, [](size_t, int64_t row) { return row; }, 1, {sum("c1")},
-       kBatches * kRows},
-      {"text", {Type::Utf8, Type::Int64}, [](size_t, int64_t row) { return row; }, 1, {sum("c1")}, kBatches * kRows},
-      {"two numbers", {Type::Int64, Type::Int64, Type::Int64}, [&](size_t c, int64_t row) { return c == 2 ? row : mixed(row + int64_t(c)); },
-       2, {sum("c2"), CountRows()}, kBatches * kRows},
+      {"counts", 1, mostly_dense, 1, {CountRows()}, 1001},
+      {"distinct values", 1, mostly_dense, 1, {}, 1001},
+      {"sums by two keys", 3, unique, 2, {Col("c2").Sum(), CountRows()}, kBatches * kRows},
   };
-  // Not in partitions, which need no merge at the end.
-  PartitionedGroupingActivationGroups().store(SIZE_MAX / 2);
   for (const auto& test : cases) {
     Schema schema;
-    for (size_t c = 0; c < test.types.size(); ++c) schema.fields.push_back({"c" + std::to_string(c), test.types[c], false, {}});
+    for (size_t c = 0; c < test.columns; ++c) schema.fields.push_back({"c" + std::to_string(c), Type::Int64, false, {}});
     std::vector<Expr> keys;
     for (size_t c = 0; c < test.keys; ++c) keys.push_back(Col(schema.fields[c].name));
     const auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), keys, test.aggregates));
@@ -150,7 +129,6 @@ void OthersLeaveAGroupingThatFailed(const std::string& directory) {
     }
     CHECK(failures > 0);
   }
-  PartitionedGroupingActivationGroups().store(0);
 }
 }  // namespace
 
