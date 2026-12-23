@@ -2,7 +2,7 @@
 type: Reference
 title: "Queries"
 description: "Query nullable columns with filters, projections and scalar or grouped aggregates."
-generated: { by: claude-code/claude-opus-5-5, at: "2026-12-06T18:30:45Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:10:18Z" }
 ---
 
 # Queries
@@ -148,9 +148,11 @@ drops a call whose result nobody reads. The step of a recursion cannot call a ho
 function: a round does not pass on a cancel, and would ask again for rows that do not
 change. Its seed can.
 
-The request also carries ranges that `FilterHints` derives from the leaf's filter
-with `BindIntegerRange`. It stops at the first predicate that can raise an error,
-since a skipped row would hide it. It sends none when the readers have different
+The request also carries conditions on single columns that `FilterHints` derives from
+the leaf's filter: ranges with `BindIntegerRange`, equal and unequal texts with
+`StringPredicate`, and tests for NULL. It stops at the first predicate that can raise an
+error, since a skipped row would hide it. Conditions that contradict each other are left
+out down to one that is true of every row that passes. It sends none when the readers have different
 filter stages. The plan keeps its filter.
 
 Failure discards unpublished output and drains accepted work before surfacing
