@@ -7,6 +7,8 @@ namespace quixote::detail {
 // Read on the submitting thread. Tests can lower them to split small inputs.
 struct SeriesStepRows {
   size_t probe = 32768, build = 65536;
+  // With more series than this, a context remembers only where the last match of the current one was.
+  size_t hints = 65536;
 };
 inline thread_local SeriesStepRows series_step_rows;
 
@@ -65,16 +67,22 @@ class SeriesProbe {
 
  private:
   InvokeResult Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
-  InvokeResult Advance(QueryState& query, std::unique_lock<std::mutex>& lock, std::atomic<bool>& built);
+  InvokeResult Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built);
+  InvokeResult Advance(QueryState& query, OutputState& output, std::atomic<bool>& built);
   InvokeResult Probe(QueryState& query, size_t context, OutputState& left, OutputState& output);
   bool Publish(OutputState& output);
   InvokeResult Finish(OutputState& output);
 
   const size_t probe_rows_;
+  // Whether a context may take rows of the right input.
+  std::atomic<bool> collecting_{true};
+  // The tasks of a phase that nobody has started, and those that are not finished. The last one to finish
+  // starts the next phase.
+  std::atomic<size_t> available_{0}, remaining_{0};
+  bool preparing_ = false;  // Written between two phases.
+
   // Protects everything below, apart from the Local of the context that runs.
   std::mutex mutex_;
-  bool advancing_ = false, preparing_ = false;
-  size_t tasks_ = 0, next_task_ = 0, finished_tasks_ = 0;
   std::optional<Batch> current_;
   uint64_t position_ = 0;
   uint64_t assigned_ = 0, published_ = 0;

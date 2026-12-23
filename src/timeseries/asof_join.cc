@@ -6,15 +6,12 @@
 
 namespace quixote::detail {
 namespace {
-// With more series than this, a context remembers only where the last match of the current one was.
-constexpr size_t kMaxHints = 1U << 16;
-
 class AsofJoin final : public SeriesProbe {
  public:
   AsofJoin(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
            size_t contexts, SeriesStepRows steps)
       : SeriesProbe(std::move(resource), std::move(budget), plan, {plan.right_keys, plan.asof->right_time}, contexts, steps),
-        match_(*plan.asof) {}
+        match_(*plan.asof), max_hints_(steps.hints) {}
 
  private:
   struct Hints final : Local {
@@ -64,7 +61,7 @@ class AsofJoin final : public SeriesProbe {
     ReadTimes(plan_.left.plan->schema.fields[match_.left_time].type, time, range.begin, times);
     const auto* valid = time.validity.size() ? reinterpret_cast<const uint8_t*>(time.validity.data()) : nullptr;
     const auto* all = index_->times().data();
-    const bool keep = index_->series() <= kMaxHints;
+    const bool keep = index_->series() <= max_hints_;
     if (keep && !hints.last) hints.last.emplace(index_->series(), resource_.get());
     ForEachStretch(range, hints, [&](size_t first, size_t count, uint32_t series) {
       if (series == SeriesIndex::none) return;
@@ -86,6 +83,7 @@ class AsofJoin final : public SeriesProbe {
   }
 
   const AsofMatch match_;
+  const size_t max_hints_;
 };
 }  // namespace
 

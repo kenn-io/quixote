@@ -15,7 +15,7 @@ using Rows = std::vector<std::vector<Cell>>;
 
 // Splits small inputs into many tasks for the queries that this thread starts.
 struct SmallSteps {
-  SmallSteps(size_t probe, size_t build) { detail::series_step_rows = {probe, build}; }
+  SmallSteps(size_t probe, size_t build, size_t hints = 65536) { detail::series_step_rows = {probe, build, hints}; }
   ~SmallSteps() { detail::series_step_rows = {}; }
 };
 
@@ -26,6 +26,8 @@ Schema Series(bool nullable = true) {
 Query Source(Session& session, const Schema& schema, const Rows& columns, size_t size) {
   std::vector<Batch> batches;
   for (size_t begin = 0; begin < columns[0].size(); begin += size) {
+    // A source may hand over batches without rows.
+    if (begin % 2) batches.push_back(FixtureBatch(schema, Rows(columns.size())));
     Rows part;
     for (const auto& column : columns)
       part.emplace_back(column.begin() + begin, column.begin() + std::min(column.size(), begin + size));
@@ -126,7 +128,7 @@ void AgreesWithAllPairs() {
       }
       expected.push_back(best);
     }
-    const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)));
+    const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)), size_t(pick(0, 1) * 100));
     CHECK(Matches(left, right, options, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
   }
 }
@@ -168,6 +170,54 @@ void ReaderStopsEarly() {
   stream.Close();
 }
 
+// A source that fails while other threads build must end the query, and not hang or crash it.
+void ErrorWhileCollecting() {
+  class Failing final : public BatchSource {
+   public:
+    const Schema& schema() const override { return schema_; }
+    std::optional<Batch> Next() override {
+      if (++calls_ > 20) throw EngineError(ErrorCode::IO, "no more quotes");
+      return FixtureBatch(schema_, {{1, 1}, {calls_, calls_}, {1, 2}});
+    }
+    void RequestCancel() noexcept override {}
+
+   private:
+    const Schema schema_ = Series();
+    int64_t calls_ = 0;
+  };
+  const SmallSteps steps(2, 2);
+  for (int round = 0; round < 20; ++round) {
+    Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+    std::optional<ErrorCode> code;
+    try {
+      (void)Source(session, Series(), {{1, 1, 1}, {1, 2, 3}, {1, 2, 3}}, 1)
+          .AsofJoin(session.FromSource(std::make_shared<Failing>()), {"sym"}, {"sym"}, "ts", "ts").Collect({.max_contexts = 4});
+    } catch (const EngineError& error) { code = error.code(); }
+    CHECK(code == ErrorCode::IO);
+  }
+}
+
+void MemoryLimit() {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  Rows quotes(3);
+  for (int64_t i = 0; i < 20000; ++i) quotes[0].push_back(i % 7), quotes[1].push_back(-i), quotes[2].push_back(i);
+  const Rows trades{{1, 2}, {0, -5}, {0, 0}};
+  // Any limit either suffices for the right answer or gives an error.
+  size_t failed = 0;
+  for (uint64_t kib = 64; kib <= 8192; kib *= 2) {
+    try {
+      const auto result = Source(session, Series(), trades, 1)
+          .AsofJoin(Source(session, Series(), quotes, 4096), {"sym"}, {"sym"}, "ts", "ts")
+          .Collect({.memory_limit = kib << 10, .max_contexts = 4});
+      CHECK(Values(result, 5) == (std::vector<Cell>{1, 9}));
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      ++failed;
+    }
+  }
+  CHECK(failed > 0 && failed < 8);
+}
+
 void Rejects() {
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
   const Schema other{{{"sym", Type::Date32, true, {}}, {"ts", Type::Float64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
@@ -196,5 +246,7 @@ int main() {
   AgreesWithAllPairs();
   PrunedColumnsAndLimit();
   ReaderStopsEarly();
+  ErrorWhileCollecting();
+  MemoryLimit();
   Rejects();
 }

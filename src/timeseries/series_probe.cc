@@ -16,13 +16,29 @@ InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState&
   return Probe(query, context, left, output);
 }
 
+// Runs a task of the phase at hand, or takes more rows if the index does not have all of them yet.
 InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
-  std::unique_lock lock(mutex_, std::try_to_lock);
-  if (!lock || built || advancing_) return InvokeResult::Waiting;
-  ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
-  if (!tasks_) {
-    // One context at a time takes rows, so that the index gets them in their order.
-    bool wake = false, finished = false, any = false;
+  auto available = available_.load(std::memory_order_relaxed);
+  do {
+    if (!available) return Collect(query, right, output, built);
+  } while (!available_.compare_exchange_weak(available, available - 1, std::memory_order_acquire, std::memory_order_relaxed));
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
+    if (preparing_) Prepare(available - 1);
+    else index_->RunTask(available - 1, [&] { return query.IsTerminal(); });
+  }
+  if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) return InvokeResult::Ready;
+  return Advance(query, output, built);
+}
+
+// One context at a time takes rows, so that the index gets them in their order.
+InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
+  // Whoever clears the flag has the index to itself. After an error it stays cleared, because the index
+  // may then be incomplete, and other contexts can still come here before the query ends.
+  if (!collecting_.exchange(false, std::memory_order_acquire)) return InvokeResult::Waiting;
+  bool wake = false, finished = false, any = false;
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
     for (;;) {
       std::optional<Batch> batch;
       {
@@ -32,43 +48,31 @@ InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputSta
       }
       if (!batch) break;
       any = true;
-      if (output.op) output.op->Input(batch->num_rows());
+      if (output.op) output.op->BuildInput(batch->num_rows());
       index_->Append(budget_, std::move(*batch));
     }
-    if (!finished) {
-      lock.unlock();
-      if (wake) query.Wake();
-      return any ? InvokeResult::Ready : InvokeResult::Waiting;
-    }
-    return Advance(query, lock, built);
   }
-  if (next_task_ == tasks_) return InvokeResult::Waiting;
-  const auto task = next_task_++;
-  lock.unlock();
-  if (preparing_) Prepare(task);
-  else index_->RunTask(task, [&] { return query.IsTerminal(); });
-  lock.lock();
-  if (++finished_tasks_ == tasks_) return Advance(query, lock, built);
-  return InvokeResult::Ready;
+  if (finished) return Advance(query, output, built);
+  collecting_.store(true, std::memory_order_release);
+  if (wake) query.Wake();
+  return any ? InvokeResult::Ready : InvokeResult::Waiting;
 }
 
-// Starts the next phase of the index. Other contexts must not wait for the lock during the work that
-// one thread has to do in between.
-InvokeResult SeriesProbe::Advance(QueryState& query, std::unique_lock<std::mutex>& lock, std::atomic<bool>& built) {
-  advancing_ = true;
-  lock.unlock();
-  auto tasks = preparing_ ? 0 : index_->NextPhase([&] { return query.IsTerminal(); });
-  if (!tasks && !preparing_) {
-    tasks = PrepareTasks();
-    preparing_ = true;
+// Starts the next phase. Only the context that finished the last one comes here.
+InvokeResult SeriesProbe::Advance(QueryState& query, OutputState& output, std::atomic<bool>& built) {
+  size_t tasks = 0;
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
+    if (!preparing_) tasks = index_->NextPhase([&] { return query.IsTerminal(); });
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (!tasks && !preparing_) {
+      preparing_ = true;
+      tasks = PrepareTasks();
+    }
   }
-  if (query.IsTerminal()) return InvokeResult::Cancelled;
-  lock.lock();
-  tasks_ = tasks;
-  next_task_ = finished_tasks_ = 0;
-  advancing_ = false;
+  remaining_.store(tasks, std::memory_order_relaxed);
+  available_.store(tasks, std::memory_order_release);
   if (!tasks) built.store(true, std::memory_order_release);
-  lock.unlock();
   query.Wake();
   return InvokeResult::Ready;
 }
@@ -89,18 +93,17 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     waiting_ = true;
     return leave(InvokeResult::OutputBlocked);
   }
-  if (!current_) {
+  while (!current_) {
     bool finished;
     {
       std::lock_guard in(left.mutex);
       current_ = left.TakeBatch(&consumed);
-      finished = !current_ && left.finished;
+      finished = left.finished;
     }
+    if (!current_) return leave(finished && assigned_ == published_ ? Finish(output) : InvokeResult::Waiting);
+    if (output.op) output.op->ProbeInput(current_->num_rows());
     position_ = 0;
-    if (current_ && output.op) output.op->ProbeInput(current_->num_rows());
-    if (current_ && !current_->num_rows()) current_.reset();
-    if (!current_ && finished && assigned_ == published_) return leave(Finish(output));
-    if (!current_) return leave(consumed ? InvokeResult::Ready : InvokeResult::Waiting);
+    if (!current_->num_rows()) current_.reset();
   }
   std::optional<Batch> batch = current_;
   const Range range{*batch, position_, size_t(std::min<uint64_t>(probe_rows_, current_->num_rows() - position_))};
