@@ -19,6 +19,10 @@ A marker in a page names one of the functions of `Pages` below and its arguments
 
 docs/benchmarking.md says what the two conditions are. Each has tables and charts of
 its own, and all of them name it.
+
+To look at a sweep that is not for publication, draw it as it is:
+
+  uv run --no-sync python scripts/publish_benchmarks.py local build/tpch-results/sf10
 """
 from __future__ import annotations
 
@@ -36,7 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
-from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, ran_as_configured  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, describe, ran_as_configured  # noqa: E402
 from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
 from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
@@ -61,6 +65,7 @@ OURS = {
     "quixote-sql-open": ("Quixote SQL", "opened scans", "footers"),
     "quixote-sql-open-keys": ("Quixote SQL with declared keys", "opened scans, declared primary keys", "footers"),
     "polars": ("Polars plans", "hand-written lazy queries", "nothing"),
+    "acero": ("Acero plans", "hand-written plans", "nothing"),
 }
 
 
@@ -108,7 +113,7 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
     """One suite's reports, checked as for a chart: complete, unchanged, verified, clean and quiet."""
     suite = read_report(directory / "suite.json", older)
     clickbench = suite.get("benchmark") == "clickbench"
-    loaded = (charts._load_single_clickbench if clickbench else charts._load_single_scaling)(directory, older=older)
+    loaded = (charts.load_clickbench if clickbench else charts.load_tpch)(directory, older=older)
     host = suite["host"]
     machine = MACHINES[host["cpu_model"], host["visible_cpus"]]
     # The list of older results says what went wrong in their suites.
@@ -456,6 +461,45 @@ def charts_of(summary: dict) -> dict[str, str]:
     return drawings
 
 
+def cannot_draw(engines: list[str]) -> str:
+    """Why these engines do not fit into one chart, or nothing."""
+    if unknown := [e for e in engines if e not in OURS and e not in CONFIGURATIONS]:
+        return f"the charts do not know {', '.join(unknown)}"
+    if len({_label(e).split(" with ")[0] for e in engines}) < len(engines):
+        return f"a chart shows one configuration of an engine; choose from {', '.join(engines)}"
+    return ""
+
+
+def local_chart(directory: Path, mode: str, engines: list[str] | None = None) -> str:
+    """One sweep by thread count, for whoever ran it. It says what would keep the sweep from being published."""
+    clickbench = json.loads((directory / "suite.json").read_text()).get("benchmark") == "clickbench"
+    loaded = (charts.load_clickbench if clickbench else charts.load_tpch)(directory, publication=False, engines=engines)
+    suite, records, totals = loaded["suite"], loaded["records"], loaded["totals"]
+    if problem := cannot_draw(list(totals)):
+        raise ValueError(f"{directory}: {problem} (--engines)")
+    for run in suite["runs"]:
+        if run.get("status", "ok") != "ok" and (not engines or run["engine"] in engines):
+            raise ValueError(f"{directory}: {run['engine']} at {run['threads']} threads: {run['status']} ({run.get('error')}), and the chart would "
+                             "not say so; measure it again or leave it out (--engines)")
+    share = charts.clickbench_other_cpu_share if clickbench else charts.other_cpu_share
+    busy = [share(r) for r in records if r.get("other_busy_cpus" if clickbench else "other_cpu_s") is not None]
+    rewrite = suite.get("rewrite")
+    settings = {}
+    for e in totals:
+        used = [(report.get("settings") or {}).get("options") for report in loaded["reports"][e].values()]
+        if any(options != used[0] for options in used):
+            raise ValueError(f"{directory}: {e} ran with other settings at some thread counts, so one line cannot join them")
+        settings[e] = OURS[e][1] if e in OURS else "settings not recorded" if used[0] is None else describe(used[0])
+    footer = " ".join([
+        ", ".join(f"{_label(e)} {loaded['versions'][e]} ({settings[e]})" for e in totals) + ".",
+        f"Parquet {rewrite['parquet_version']} files by {rewrite['writer']}." if rewrite else "Published files.",
+        f"Source {suite['source']['commit'][:10]}" + (" with uncommitted changes." if suite["source"]["dirty"] else "."),
+        f"Other processes used at most {max(busy):.1%} of the cores." if len(busy) == len(records) else "Other processes were not measured."])
+    title = f"{TITLES[suite['condition']]}: " + ("ClickBench" if clickbench else f"TPC-H SF {suite['data_scale']}")
+    return draw.scaling(f"{title} by thread count", f"{suite['host']['cpu_model']}, logarithmic scales, lower is better", footer,
+                        [(_label(engine).split(" with ")[0], "v1", times) for engine, times in totals.items()], mode)
+
+
 def update(pages: list[Path], summary: dict | None, *, write: bool) -> list[Path]:
     """The pages whose numbers differ from the summary. With `write`, correct them."""
     changed = {}
@@ -486,6 +530,9 @@ def main() -> None:
     accept.add_argument("directories", type=Path, nargs="+")
     commands.add_parser("write", help="Write the summary's numbers into the pages")
     commands.add_parser("check", help="Fail if a page differs from the summary")
+    local = commands.add_parser("local", help="Draw one sweep by thread count, next to its results")
+    local.add_argument("directory", type=Path)
+    local.add_argument("--engines", type=lambda names: names.split(","), help="Leave out all others")
     args = parser.parse_args()
     if args.command == "accept":
         found = sorted(path.parent for directory in args.directories for path in directory.rglob("suite.json"))
@@ -494,6 +541,10 @@ def main() -> None:
             print(f"Accepted: {loaded['table']}, {', '.join(loaded['reports'])}")
         if not found:
             parser.exit(1, "There are no results.\n")
+        return
+    if args.command == "local":
+        for mode in ("light", "dark"):
+            (args.directory / f"scaling-{mode}.svg").write_text(local_chart(args.directory, mode, args.engines))
         return
     if args.command == "collect":
         SUMMARY.write_text(json.dumps(collect(args.data), indent=1) + "\n")

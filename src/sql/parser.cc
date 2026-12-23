@@ -1309,10 +1309,14 @@ class Parser {
     // Table function or table name
     std::string c, s, n;
     ParseQualifiedName(c, s, n);
-    if (AtSym("(") && c.empty() && s.empty()) {
+    // Parentheses right after a name are always a call, also if a table has that name. Names for the
+    // columns of a table come after an alias.
+    if (AtSym("(")) {
       auto ref = std::make_shared<TableRefAst>();
       ref->kind = TableRefKind::TableFunc;
       ref->pos = p;
+      ref->catalog = std::move(c);
+      ref->schema = std::move(s);
       ref->name = detail::FoldAscii(n);
       ExpectSym("(");
       if (!AtSym(")")) {
