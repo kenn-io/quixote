@@ -786,7 +786,11 @@ struct RuntimeState : MemoryObserver {
     for (;;) {
       bool call_hook = false;
       auto cleanup = PumpLocked(lock, true, call_hook);
-      if (cleanup && slots) ++*slots;
+      if (cleanup && slots) {
+        ++*slots;
+        // A hook can go on for long, and even wait for another query to end.
+        if (CleanupDueLocked()) HandOverLocked();
+      }
       lock.unlock();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_unlocked);)
       if (!cleanup) return;

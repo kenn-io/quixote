@@ -412,6 +412,29 @@ void ASlowHookDoesNotHideTheNextOne() {
   reader->Wait();
 }
 
+// The same with free workers. One task is on its way for both queries, and the first hook waits for the second.
+void ASlowHookDoesNotKeepTheHandOver() {
+  auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
+  Session session(runtime, 400 * MiB);
+  Buffer held;
+  std::latch parked{1}, second{1};
+  auto active = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    if (held.size()) return InvokeResult::Finished;
+    held = MutableBuffer::Allocate(state.budget(), 128 * MiB).Freeze();
+    parked.count_down();
+    return InvokeResult::Waiting;
+  }, 200 * MiB);
+  parked.wait();
+  const auto nothing = [](QueryState&, std::size_t) { return InvokeResult::Finished; };
+  auto first_refused = RuntimeAccess::Start(session, nothing, {}, [&] { second.wait(); });
+  auto second_refused = RuntimeAccess::Start(session, nothing, {}, [&] { second.count_down(); });
+  active->Export(held);
+  CHECK(Failed(second_refused, ErrorCode::ResourceLimit));  // Hangs if nobody hears of it.
+  CHECK(Failed(first_refused, ErrorCode::ResourceLimit));
+  active->Wake();
+  active->Wait();
+}
+
 void HandoffRechecksQueuedAdmission() {
   auto runtime = MakeTestRuntime({1, 1, 512 * MiB});
   Session session(runtime, 384 * MiB);
@@ -1688,6 +1711,7 @@ int main() {
     RefusedQueryIsCleanedUpByAFreeWorker();
     RefusedQueryDoesNotWaitForALongTask();
     ASlowHookDoesNotHideTheNextOne();
+    ASlowHookDoesNotKeepTheHandOver();
     HandoffRechecksQueuedAdmission();
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();
