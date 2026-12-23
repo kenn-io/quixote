@@ -3497,6 +3497,40 @@ void PartitionedFilteredAndComputedInputs() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A query that keeps ten groups of an input in which almost every row starts one
+// fits into memory that does not hold all groups, with no directory to spill to.
+// The rows of the second input repeat groups after a while. There the groups fit
+// into the limit, and the rows do not.
+void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  constexpr int64_t kPerBatch = 4096;
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  struct Case { int64_t batches, distinct; uint64_t limit; };
+  for (const auto& [batches, distinct, limit] :
+       {Case{40, 40 * kPerBatch, 18 << 20}, Case{120, 5 * kPerBatch, 9 << 20}}) {
+    std::vector<Batch> input;
+    for (int64_t batch = 0; batch < batches; ++batch) {
+      std::vector<std::vector<Cell>> columns(3);
+      for (int64_t row = batch * kPerBatch; row < (batch + 1) * kPerBatch; ++row) {
+        const int64_t group = row % distinct * 7919;
+        columns[0].push_back(group % 5 ? Cell{group << 20} : Cell{});
+        columns[1].push_back(group);
+        columns[2].push_back(row % 11 ? Cell{row} : Cell{});
+      }
+      input.push_back(FixtureBatch(schema, columns));
+    }
+    // No two of the largest sums are equal, so there is one right answer.
+    const auto top = session.FromTable(Table::FromBatches(schema, input))
+        .GroupBy({Col("a"), Col("b")}, {CountRows().Alias("n"), Col("v").Sum().Alias("s"), Col("v").Avg().Alias("m")})
+        .Sort({{"s", true}}).Limit(10);
+    const auto expected = SortedRows(top.Collect({.max_contexts = 1}));
+    CHECK(expected.size() == 10);
+    CHECK(SortedRows(top.Collect({.memory_limit = limit, .max_contexts = 4})) == expected);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
 // Heavy skew: 4,096 cold keys, then 90% of the rows on one key, for the cache of repeated keys.
 void PartitionedHotKeyCache() {
   using namespace quixote::detail;
@@ -3773,6 +3807,7 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
       DistinctAggregatesStayOffThePartitions();
+      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {

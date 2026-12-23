@@ -2421,6 +2421,24 @@ void GroupState::ReserveReplay(uint64_t rows, uint64_t bytes) {
   decimal_sums_.reserve(rows * decimal_count_);
 }
 
+void GroupState::Reserve(size_t groups) {
+  keys_.reserve(groups * key_count_);
+  valid_.reserve(groups * key_count_);
+  accumulators_.reserve(groups * aggregate_count_);
+  decimal_sums_.reserve(groups * decimal_count_);
+}
+
+void GroupState::ShrinkToFit() {
+  auto shrink = [](auto& data) {
+    if (data.capacity() / 2 > data.size()) data.shrink_to_fit();
+  };
+  shrink(keys_);
+  shrink(valid_);
+  shrink(accumulators_);
+  shrink(decimal_sums_);
+  shrink(hashes_);
+}
+
 void GroupState::MergePartials(const Batch& batch) {
   const auto single_bytes = SingleRowBytes(plan);
   const auto short_bytes = ShortPartialBytes(plan);

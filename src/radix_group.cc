@@ -276,9 +276,58 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
   return true;
 }
 
+uint64_t RadixGroupState::FreeBytes() const {
+  const auto& state = *budget_->state();
+  return state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed));
+}
+
+void RadixGroupState::Defer(size_t group_bytes) {
+  if (!layout_.text_offsets.empty()) return;
+  group_bytes_ = group_bytes;
+  block_bytes_ = std::min<size_t>(kBlockBytes, FreeBytes() / 8 / (workers_.size() * num_partitions_));
+  for (auto& w : workers_) {
+    w.blocks.reserve(num_partitions_);
+    for (size_t p = 0; p < num_partitions_; ++p) w.blocks.emplace_back(table_resource_);
+  }
+  draining_.store(Draining::Deferred, std::memory_order_relaxed);
+}
+
+void RadixGroupState::DeferChunk(WorkerState& w, size_t p) {
+  auto& st = w.staging[p];
+  auto& block = w.blocks[p];
+  if (!block.count) block.rows.reserve(block_bytes_ + chunk_rows_ * layout_.row_stride);
+  block.rows.insert(block.rows.end(), st.rows.begin(), st.rows.begin() + st.count * layout_.row_stride);
+  block.count += st.count;
+  st.count = 0;
+  if (block.rows.size() < block_bytes_) return;
+  // At the end of the input every context groups a partition, perhaps one as large as this.
+  const uint64_t tables = uint64_t{workers_.size()} * QueueBlock(block, p) * group_bytes_;
+  if (tables > FreeBytes() / 3 * 2) draining_.store(Draining::Backlog, std::memory_order_relaxed);
+}
+
+// Returns the rows that the partition has queued.
+size_t RadixGroupState::QueueBlock(StagedChunk& block, size_t p) {
+  auto& part = partitions_[p];
+  const size_t rows = block.count;
+  if (!rows) return part.queued_rows.load(std::memory_order_relaxed);
+  block.queued_bytes = block.rows.capacity();
+  queued_bytes_.fetch_add(block.queued_bytes, std::memory_order_relaxed);
+  std::lock_guard lock(part.mu);
+  part.queue.push_back(std::move(block));
+  block.count = 0;
+  const size_t queued = part.queued_rows.fetch_add(rows, std::memory_order_relaxed) + rows;
+  part.backlog = queued >= max_queued_rows_;
+  return queued;
+}
+
 void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   auto& st = w.staging[p];
   if (!st.count) return;
+  const auto draining = draining_.load(std::memory_order_relaxed);
+  if (!w.blocks.empty() && p != kSampledPartition) {
+    if (draining == Draining::Deferred) return DeferChunk(w, p);
+    QueueBlock(w.blocks[p], p);
+  }
   StagedChunk full(table_resource_);
   full.rows.swap(st.rows);
   full.text.swap(st.text);
@@ -289,17 +338,27 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
   auto& part = partitions_[p];
   size_t p_rows = 0;
+  bool backlog;
   {
     std::lock_guard lock(part.mu);
     part.queue.push_back(std::move(full));
     p_rows = part.queued_rows.fetch_add(added_rows, std::memory_order_relaxed) + added_rows;
+    backlog = part.backlog &= p_rows >= max_queued_rows_;
     if (!part.free_chunks.empty()) {
       st = std::move(part.free_chunks.back());
       part.free_chunks.pop_back();
     }
   }
+  if (draining == Draining::Deferred) {
+    if (p_rows >= kDrainThresholdRows) DrainPartitionTry(w, p);
+    return;
+  }
+  if (draining == Draining::Backlog) {
+    backlog = true;
+    if (total_q < max_queued_bytes_) draining_.store(Draining::Usual, std::memory_order_relaxed);
+  }
   if (p_rows >= kDrainThresholdRows || total_q >= max_queued_bytes_) {
-    DrainOrTakeBack(w, p, p_rows, total_q);
+    DrainOrTakeBack(w, p, p_rows, total_q, backlog);
     if (queued_bytes_.load(std::memory_order_relaxed) >= max_queued_bytes_) {
       for (size_t off = 1; off < num_partitions_ && w.drain_rows; ++off) {
         const size_t q = (p + off) & (num_partitions_ - 1);
@@ -316,9 +375,10 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
 // when this context could not drain it and its queue is past the limit.
 // Waiting for the drain would park this context, and queueing more would grow
 // without bound. From here this context groups the partition's rows itself,
-// as it did before the partitions existed.
-void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q) {
-  if (!DrainPartitionTry(w, p) &&
+// as it did before the partitions existed. A backlog of deferred rows says
+// nothing about how fast rows arrive, and every batch drains more than it queues.
+void RadixGroupState::DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q, bool backlog) {
+  if (!DrainPartitionTry(w, p) && !backlog &&
       (p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_)) {
     w.own_part[p] = 1;
   }
@@ -780,6 +840,8 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   auto& w = workers_[worker];
   if (w.eof_flushed) return;
   w.eof_flushed = true;
+  for (size_t p = 0; p < w.blocks.size(); ++p) QueueBlock(w.blocks[p], p);
+  std::pmr::vector<StagedChunk>(table_resource_).swap(w.blocks);
   for (size_t p = 0; p < num_partitions_; ++p) {
     auto& st = w.staging[p];
     if (st.count) {
@@ -1147,16 +1209,29 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     ch.text.clear();
   }
   // Recycle chunks into the partition free list so workers avoid BudgetResource mutex traffic.
+  // A block of deferred rows can be too small to fill again, or far larger than a chunk.
   if (!chunks.empty()) {
     std::lock_guard lock(part.mu);
     for (auto& ch : chunks) {
-      if (part.free_chunks.size() < max_recycled_chunks_ && ch.text.capacity() <= kChunkTextBytes * 2) {
+      if (part.free_chunks.size() < max_recycled_chunks_ && ch.rows.size() == chunk_rows_ * layout_.row_stride &&
+          ch.text.capacity() <= kChunkTextBytes * 2) {
         part.free_chunks.push_back(std::move(ch));
       }
     }
   }
   chunks.clear();
+  if (p == kSampledPartition && draining_.load(std::memory_order_relaxed) == Draining::Deferred) SampleGroups(rows);
   return rows;
+}
+
+// A group in its table takes as much memory as two or three queued rows.
+void RadixGroupState::SampleGroups(size_t rows) {
+  sampled_rows_ += rows;
+  if (sampled_rows_ < kSampleRows) return;
+  const size_t groups = targets_[kSampledPartition].state->size();
+  if (groups - sampled_groups_ < sampled_rows_ / 2) draining_.store(Draining::Backlog, std::memory_order_relaxed);
+  sampled_rows_ = 0;
+  sampled_groups_ = groups;
 }
 
 bool RadixGroupState::DrainPartitionTry(WorkerState& w, size_t p) {
@@ -1209,6 +1284,9 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
       }
     }
     EnsurePartitionInitialized(p);
+    // Almost every deferred row starts a group, so the arrays need not grow step by step.
+    if (draining_.load(std::memory_order_relaxed) == Draining::Deferred && !targets_[p].state->size())
+      targets_[p].state->Reserve(part.queued_rows.load(std::memory_order_relaxed));
     if (partial) {
       MergePartitionPartials(p, *partial);
       rows += partial->num_rows();
@@ -1235,10 +1313,8 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   auto& tuples = *target.state;
   if (!part.counts) {
     // Each context may hold counts beside its tuples, and a growing array twice.
-    const auto& state = *budget_->state();
-    const uint64_t used = state.used.load(std::memory_order_relaxed), free = state.limit - std::min(state.limit, used);
     const uint64_t row = 2 * (32 + 9 * count.keys.size() + sizeof(Accumulator));
-    if (free / workers_.size() / row < tuples.size()) return true;
+    if (FreeBytes() / workers_.size() / row < tuples.size()) return true;
     const std::pmr::polymorphic_allocator<GroupState> allocator(table_resource_);
     part.counts = std::allocate_shared<GroupState>(allocator, table_resource_, count, &*target.key_storage);
   }
