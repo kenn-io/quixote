@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:10:18Z" }
 ---
 
 # C++
@@ -88,10 +88,10 @@ in batches. Register the query under a name to use it in SQL as often as you lik
 --8<-- "examples/cpp/table_source.cc"
 ```
 
-The program prints `events=5` and `largest=990`. The first query asks for column
-`id` from 95 on, so the source starts there. The second asks for column `n` of
-every row. A query that just counts rows asks for no columns: return batches with
-the right number of rows and no columns. If you already have an Arrow C Stream of
+The program prints `events=5, sent 5` and `latest=98, sent 33`. The first query asks
+for column `id` from 95 on, so the source sends five rows of its hundred. The second
+asks for the events of one site. A query that just counts rows asks for no columns:
+return batches with the right number of rows and no columns. If you already have an Arrow C Stream of
 the requested columns, return `ImportStream(&stream)` instead of writing a class.
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
@@ -101,15 +101,24 @@ the requested columns, return `ImportStream(&stream)` instead of writing a class
   both opens both. Two queries that run together each call `open`, possibly at the
   same time.
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
-  send less, use `request.ranges`. Each entry has a `column`, which is a position in
-  the registered schema, and a `min`, a `max` or both. Values equal to `min` or
-  `max` are inside the range. You may leave out rows that are outside a range or
-  have a null in that column, but no others. Ranges come from comparisons of an
-  integer or date column with constants, such as `id >= 95` or `BETWEEN`. Dates are
-  numbers here: days since 1970 for Date32 and milliseconds for Date64. Many
-  filters give no range. Examples are a filter with `OR`, a filter on a UInt64
-  column, a filter that follows one that can fail, and different filters in a query
-  that reads the table twice.
+  send less, use `request.filters`. Each entry has a `column`, which is a position in
+  the registered schema, and says what a row needs there to pass:
+    - `min` and `max`: the smallest and largest value of an integer or date column,
+      from filters such as `id >= 95` or `BETWEEN`. Both ends are inside.
+    - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
+    - `none_of`: it must have none of these, from `site <> 'oslo'`.
+    - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
+      and whenever one of the others is set.
+
+    Each of them stands for itself. Use the ones you like, leave out the rows that
+    break them, and no others. A later release can fill them for more types, so skip an
+    entry if you do not handle the type of its column. `as_int64()` reads a date as
+    days since 1970 for Date32 and as milliseconds for Date64. Text is compared byte by
+    byte.
+- **When there is no hint.** A filter can always come without one. That is so for
+  `OR`, `IN`, `LIKE`, a filter on a UInt64 column, and one that follows a filter that
+  can fail. If a query reads the table twice, the source is opened once for both, and
+  gets hints only if both use the same filter.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

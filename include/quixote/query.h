@@ -12,6 +12,7 @@
 #include "quixote/batch.h"
 #include "quixote/expression.h"
 #include "quixote/runtime.h"
+#include "quixote/value.h"
 
 namespace quixote {
 namespace detail { struct Input; struct CallPlan; }
@@ -57,17 +58,21 @@ struct ScanRequest {
   // the number of rows matters.
   std::vector<std::size_t> columns;
 
-  // Bounds on the values that can pass the query's filter, at most one range for
-  // each integer or date column, never for UInt64. Both ends are inclusive and fit
-  // the column's type, and min <= max. An absent end is open. Dates use their
-  // stored numbers: days for Date32, milliseconds for Date64.
-  struct Range {
-    std::size_t column;  // Position in the registered schema.
-    std::optional<int64_t> min, max;
+  // EXPERIMENTAL: this struct can still change.
+  // What a row needs in one column to pass the query's filter. Each member is a condition
+  // of its own. A source may leave out the rows that break one, and no others. It may also
+  // use only some members or none: the query filters every row again. A later release can
+  // give conditions for more types, so ignore a filter on a column whose type you do not
+  // handle. Values have the type of the column.
+  struct Filter {
+    enum class Nulls : uint8_t { Any, None, Only };
+    std::size_t column;            // Position in the registered schema.
+    Nulls nulls = Nulls::Any;      // None if a null cannot pass, so also beside each condition below.
+    std::optional<Value> min, max; // Both ends inclusive, and min <= max. For integers but UInt64, and dates.
+    std::vector<Value> one_of;     // The value is one of these. Empty if there is no such condition. For text.
+    std::vector<Value> none_of;    // The value is none of these. For text.
   };
-  // A source may skip rows outside any of these ranges or with a null in such a
-  // column, and no others. It may also ignore them: the query filters every row.
-  std::vector<Range> ranges;
+  std::vector<Filter> filters;     // At most one for each column.
 };
 struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;

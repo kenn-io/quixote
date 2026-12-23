@@ -6,60 +6,100 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 using namespace quixote;
 
-// One batch in Arrow's C layout. It owns the values until Quixote releases it.
+// Event 0 to 99 of three sites. A real source would ask a service or read a file here.
+struct Event {
+  int64_t id;
+  std::string site;
+};
+Event ReadEvent(int64_t id) {
+  static const std::string sites[] = {"lima", "oslo", "rome"};
+  return {id, sites[id % 3]};
+}
+
+// Whether an event can pass the filter of the query. Quixote applies the filter anyway, so
+// a source may use less of it than this one, or nothing.
+bool CanPass(const Event& event, const ScanRequest& request) {
+  for (const auto& filter : request.filters) {
+    if (filter.column == 0 && filter.min && event.id < filter.min->as_int64()) return false;
+    if (filter.column == 0 && filter.max && event.id > filter.max->as_int64()) return false;
+    if (filter.column == 1 && !filter.one_of.empty() && std::ranges::count(filter.one_of, Value(event.site)) == 0)
+      return false;
+  }
+  return true;
+}
+
+// The columns `id` and `site` of some events in Arrow's C layout. It lives until Quixote
+// releases the batch.
 struct EventBatch {
-  std::vector<std::vector<int64_t>> values;
-  std::vector<const void*> buffers;
+  explicit EventBatch(const std::vector<Event>& events) {
+    for (const auto& event : events) {
+      ids.push_back(event.id);
+      sites += event.site;
+      ends.push_back(static_cast<int32_t>(sites.size()));
+    }
+    id_buffers[1] = ids.data();
+    site_buffers[1] = ends.data();
+    site_buffers[2] = sites.data();
+  }
+  std::vector<int64_t> ids;
+  std::vector<int32_t> ends{0};
+  std::string sites;
+  // The first buffer of each column says which values are null: here none are.
+  const void* id_buffers[2]{};
+  const void* site_buffers[3]{};
+  const void* no_nulls = nullptr;
   std::vector<ArrowArray> columns;
   std::vector<ArrowArray*> pointers;
-  const void* no_nulls = nullptr;
 };
 
-// Events 0 to 99. A real source would ask a service or read a file here.
 class EventSource : public BatchSource {
  public:
-  EventSource(Schema schema, const ScanRequest& request)
-      : schema_(std::move(schema)), columns_(request.columns) {
-    // Leave out events that cannot pass the filter. Quixote applies it anyway.
-    for (const auto& range : request.ranges) {
-      if (range.column == 0 && range.min) row_ = std::clamp<int64_t>(*range.min, 0, 100);
-    }
-  }
+  EventSource(Schema schema, ScanRequest request, int64_t& sent)
+      : schema_(std::move(schema)), request_(std::move(request)), sent_(sent) {}
   const Schema& schema() const override { return schema_; }
 
   std::optional<Batch> Next() override {
-    if (row_ == 100) return std::nullopt;
-    const auto rows = std::min<int64_t>(50, 100 - row_);
-    auto batch = std::make_unique<EventBatch>();
+    std::vector<Event> events;
+    for (; next_ < 100 && events.size() < 50; ++next_) {
+      if (auto event = ReadEvent(next_); CanPass(event, request_)) events.push_back(std::move(event));
+    }
+    if (events.empty()) return std::nullopt;
+    sent_ += static_cast<int64_t>(events.size());
+    return Export(events);
+  }
+
+  // Next() never blocks here. A source that waits must make Next() return.
+  void RequestCancel() noexcept override {}
+
+ private:
+  // Hands the requested columns over without a copy.
+  Batch Export(const std::vector<Event>& events) const {
+    const auto rows = static_cast<int64_t>(events.size());
+    auto batch = std::make_unique<EventBatch>(events);
+    const auto no_release = [](auto* released) noexcept { released->release = nullptr; };
     std::vector<ArrowSchema> fields;
-    for (const auto column : columns_) {
-      auto& values = batch->values.emplace_back();
-      for (int64_t i = 0; i < rows; ++i) values.push_back(column == 0 ? row_ + i : (row_ + i) * 10);
-      batch->buffers.insert(batch->buffers.end(), {nullptr, values.data()});
-      fields.push_back({"l", column == 0 ? "id" : "n", nullptr, 0, 0, nullptr, nullptr,
-                        [](ArrowSchema* s) noexcept { s->release = nullptr; }, nullptr});
+    for (const auto column : request_.columns) {
+      const bool id = column == 0;
+      fields.push_back({id ? "l" : "u", id ? "id" : "site", nullptr, 0, 0, nullptr, nullptr, no_release, nullptr});
+      batch->columns.push_back({rows, 0, 0, id ? 2 : 3, 0, id ? batch->id_buffers : batch->site_buffers, nullptr, nullptr,
+                                no_release, nullptr});
     }
     std::vector<ArrowSchema*> field_pointers;
-    for (std::size_t i = 0; i < columns_.size(); ++i) {
-      batch->columns.push_back({rows, 0, 0, 2, 0, &batch->buffers[2 * i], nullptr, nullptr,
-                                [](ArrowArray* a) noexcept { a->release = nullptr; }, nullptr});
-      field_pointers.push_back(&fields[i]);
-    }
+    for (auto& field : fields) field_pointers.push_back(&field);
     for (auto& column : batch->columns) batch->pointers.push_back(&column);
-    const auto width = static_cast<int64_t>(columns_.size());
-    ArrowSchema schema{"+s", "", nullptr, 0, width, field_pointers.data(), nullptr,
-                       [](ArrowSchema* s) noexcept { s->release = nullptr; }, nullptr};
+    const auto width = static_cast<int64_t>(fields.size());
+    ArrowSchema schema{"+s", "", nullptr, 0, width, field_pointers.data(), nullptr, no_release, nullptr};
     ArrowArray array{rows, 0, 0, 1, width, &batch->no_nulls, batch->pointers.data(), nullptr,
                      [](ArrowArray* a) noexcept {
                        delete static_cast<EventBatch*>(a->private_data);
                        a->release = nullptr;
                      }, batch.get()};
     batch.release();
-    row_ += rows;
     try {
       return ImportArray(&schema, &array);
     } catch (...) {
@@ -70,33 +110,33 @@ class EventSource : public BatchSource {
     }
   }
 
-  // Next() never blocks here. A source that waits must make Next() return.
-  void RequestCancel() noexcept override {}
-
- private:
   Schema schema_;
-  std::vector<std::size_t> columns_;
-  int64_t row_ = 0;
+  ScanRequest request_;
+  int64_t& sent_;
+  int64_t next_ = 0;
 };
 
 int main() {
-  const Schema events{{{"id", Type::Int64, false, {}}, {"n", Type::Int64, false, {}}}, {}};
+  const Schema events{{{"id", Type::Int64, false, {}}, {"site", Type::Utf8, false, {}}}, {}};
   auto runtime = Runtime::Make({2, 1, 64 * 1024 * 1024});
   Session session(runtime, 16 * 1024 * 1024);
-  session.RegisterQuery("events", session.FromSource(events, [events](const ScanRequest& request) {
+  int64_t sent = 0;
+  session.RegisterQuery("events", session.FromSource(events, [&sent, events](const ScanRequest& request) {
     Schema schema{{}, events.metadata};
     for (const auto column : request.columns) schema.fields.push_back(events.fields[column]);
-    return std::make_shared<EventSource>(std::move(schema), request);
+    return std::make_shared<EventSource>(std::move(schema), request, sent);
   }));
 
   for (const auto* sql : {"SELECT count(*) AS events FROM events WHERE id >= 95",
-                          "SELECT max(n) AS largest FROM events"}) {
+                          "SELECT max(id) AS latest FROM events WHERE site = 'rome'"}) {
+    sent = 0;
     const auto result = session.Sql(sql).Collect();
     ArrowSchema schema{};
     ArrowArray array{};
     ExportArray(result.batches().front(), &schema, &array);
     std::cout << schema.children[0]->name << '='
-              << static_cast<const int64_t*>(array.children[0]->buffers[1])[array.children[0]->offset] << '\n';
+              << static_cast<const int64_t*>(array.children[0]->buffers[1])[array.children[0]->offset]
+              << ", sent " << sent << '\n';
     array.release(&array);
     schema.release(&schema);
   }

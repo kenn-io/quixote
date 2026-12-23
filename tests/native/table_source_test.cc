@@ -8,6 +8,7 @@
 #include <functional>
 #include <iostream>
 #include <latch>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -29,11 +30,11 @@ using namespace quixote;
 namespace {
 using Columns = std::vector<std::size_t>;
 
-// One row of the host's table. `n` is null in the row where it has no value.
+// One row of the host's table. `n` and `name` are null in the rows where they have no value.
 struct Event {
   int64_t id;
   std::optional<int64_t> n;
-  std::string name;
+  std::optional<std::string> name;
   int64_t day;
 };
 const Schema kEvents{{{"id", Type::Int64, false, {}},
@@ -87,6 +88,13 @@ Batch HostBatch(const std::vector<Event>& rows, const Columns& columns,
     if (bytes) std::memcpy(buffer.data(), data, bytes);
     return buffer.data();
   };
+  auto validity = [&](auto has_value) -> void* {
+    if (std::ranges::all_of(rows, has_value)) return nullptr;
+    std::vector<uint8_t> valid((rows.size() + 7) / 8);
+    for (std::size_t r = 0; r < rows.size(); ++r)
+      if (has_value(rows[r])) valid[r / 8] |= uint8_t(1u << (r % 8));
+    return store(valid.data(), valid.size());
+  };
   const auto length = static_cast<int64_t>(rows.size());
   for (const auto c : columns) {
     const auto& field = kEvents.fields[c];
@@ -95,23 +103,17 @@ Batch HostBatch(const std::vector<Event>& rows, const Columns& columns,
       std::vector<int32_t> offsets{0};
       std::string text;
       for (const auto& row : rows) {
-        text += row.name;
+        text += row.name.value_or("");
         offsets.push_back(static_cast<int32_t>(text.size()));
       }
+      const void* bits = validity([](const Event& row) { return row.name.has_value(); });
       auto* stored = store(offsets.data(), offsets.size() * sizeof(int32_t));
       array->offsets.push_back(static_cast<int32_t*>(stored));
-      list = {nullptr, stored, store(text.data(), text.size())};
+      list = {bits, stored, store(text.data(), text.size())};
     } else {
       std::vector<int64_t> values;
-      std::vector<uint8_t> valid((rows.size() + 7) / 8);
-      bool nulls = false;
-      for (std::size_t r = 0; r < rows.size(); ++r) {
-        const auto value = c == 0 ? rows[r].id : c == 1 ? rows[r].n : std::optional(rows[r].day);
-        values.push_back(value.value_or(-1));
-        if (value) valid[r / 8] |= uint8_t(1u << (r % 8));
-        nulls |= !value;
-      }
-      const void* bits = nulls ? store(valid.data(), valid.size()) : nullptr;
+      for (const auto& row : rows) values.push_back(c == 0 ? row.id : c == 1 ? row.n.value_or(-1) : row.day);
+      const void* bits = c == 1 ? validity([](const Event& row) { return row.n.has_value(); }) : nullptr;
       list = {bits, store(values.data(), values.size() * sizeof(int64_t))};
     }
     array->children.push_back({length, list[0] ? -1 : 0, 0, static_cast<int64_t>(list.size()), 0, list.data(), nullptr, nullptr,
@@ -795,39 +797,52 @@ void ResultsMatchAnInMemoryTable() {
   CHECK(counted.Select({Col("n")}).Collect().schema().metadata == schema.metadata);
 }
 
-// "2:3..8" is a range of the third column, "2:3.." one without an upper end.
-std::string Show(const std::vector<ScanRequest::Range>& ranges) {
+// "2:3..8" is a range of the third column, "2:3.." one without an upper end. "10:='x'" is a text
+// that a value must equal and "10:!'x'" one that it must not. "2:null" and "2:not null" stand
+// alone; beside every other condition a null cannot pass.
+std::string Show(const std::vector<ScanRequest::Filter>& filters) {
+  using Nulls = ScanRequest::Filter::Nulls;
   std::string out;
-  for (const auto& r : ranges) {
-    if (!out.empty()) out += ' ';
-    out += std::to_string(r.column) + ':' + (r.min ? std::to_string(*r.min) : "") + ".." +
-           (r.max ? std::to_string(*r.max) : "");
+  for (const auto& f : filters) {
+    std::string conditions;
+    if (f.min || f.max) conditions = (f.min ? f.min->ToString() : "") + ".." + (f.max ? f.max->ToString() : "");
+    for (const auto& value : f.one_of) conditions += "='" + value.as_string() + "'";
+    for (const auto& value : f.none_of) conditions += "!'" + value.as_string() + "'";
+    CHECK(f.nulls != Nulls::Any && (conditions.empty() || f.nulls == Nulls::None));
+    if (conditions.empty()) conditions = f.nulls == Nulls::Only ? "null" : "not null";
+    out += (out.empty() ? "" : " ") + std::to_string(f.column) + ':' + conditions;
   }
   return out;
 }
 
-// Which filters turn into ranges. The table is empty; only the request counts.
-void FiltersBecomeRanges() {
+// Which filters turn into hints. The table is empty; only the request counts.
+void FiltersBecomeHints() {
   const Schema typed{{{"i8", Type::Int8}, {"i32", Type::Int32}, {"i64", Type::Int64}, {"u8", Type::UInt8},
                       {"u64", Type::UInt64}, {"d32", Type::Date32}, {"d64", Type::Date64()}, {"f", Type::Float64},
                       {"dec", Type::Decimal128(10, 2)}, {"ts", Type::TimestampUs()}, {"s", Type::Utf8},
-                      {"b", Type::Boolean}}, {}};
+                      {"b", Type::Boolean}, {"ls", Type::LargeUtf8()}, {"bin", Type::Binary()}}, {}};
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 16 << 20);
   std::string seen;
   int opens = 0;
   session.RegisterQuery("t", session.FromSource(typed, [&](const ScanRequest& request) {
     ++opens;
-    seen = Show(request.ranges);
-    for (const auto& r : request.ranges) CHECK(std::ranges::count(request.columns, r.column) == 1);
+    seen = Show(request.filters);
+    for (const auto& f : request.filters) {
+      CHECK(std::ranges::count(request.columns, f.column) == 1);
+      std::vector<Value> values = f.one_of;
+      values.insert(values.end(), f.none_of.begin(), f.none_of.end());
+      for (const auto& end : {f.min, f.max}) if (end) values.push_back(*end);
+      for (const auto& value : values) CHECK(value.type() == typed.fields[f.column].type && !value.is_null());
+    }
     return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
                                          [](int) -> std::optional<Batch> { return {}; });
   }));
-  auto expect = [&](const std::string& sql, const std::string& ranges) {
+  auto expect = [&](const std::string& sql, const std::string& hints) {
     opens = 0;
     (void)session.Sql(sql).Collect();
-    if (opens != 1 || seen != ranges)
-      throw std::runtime_error(sql + ": expected '" + ranges + "', got '" + seen + "'");
+    if (opens != 1 || seen != hints)
+      throw std::runtime_error(sql + ": expected '" + hints + "', got '" + seen + "'");
   };
   const std::pair<const char*, const char*> filters[]{
       {"i64 >= 95", "2:95.."},
@@ -845,8 +860,8 @@ void FiltersBecomeRanges() {
       {"i64 >= 10 AND i64 <> 10", "2:10.."},
       {"u8 >= 250", "3:250.."},
       {"CAST(i8 AS BIGINT) > 5", "0:6.."},
-      {"d32 >= DATE '1970-02-01'", "5:31.."},
-      {"d32 < DATE '1969-12-31'", "5:..-2"},
+      {"d32 >= DATE '1970-02-01'", "5:1970-02-01.."},
+      {"d32 < DATE '1969-12-31'", "5:..1969-12-30"},
       // Every value of the type passes, or none does. A host that narrows a bound
       // to the column's type must not be handed one that does not fit.
       {"i8 <= 1000", ""},
@@ -861,10 +876,47 @@ void FiltersBecomeRanges() {
       {"i64 > 5 AND i64 < 3", ""},
       // A host may read a hinted column as Int64. A UInt64 value need not fit.
       {"u64 >= 5", ""},
-      // Not a single range, or not an integer or a date.
+      // Texts, compared byte by byte.
+      {"s = 'x'", "10:='x'"},
+      {"'x' = s", "10:='x'"},
+      {"s = ''", "10:=''"},
+      {"s <> 'x'", "10:!'x'"},
+      {"NOT (s = 'x')", "10:!'x'"},
+      {"NOT (s <> 'x')", "10:='x'"},
+      {"s <> 'x' AND s <> 'y' AND s <> 'x'", "10:!'x'!'y'"},
+      {"s = 'x' AND s <> 'y'", "10:='x'!'y'"},
+      {"s = 'Ärger'", "10:='Ärger'"},
+      {"ls = 'x'", "12:='x'"},
+      {"i64 > 5 AND s = 'x' AND i8 = 1", "0:1..1 2:6.. 10:='x'"},
+      // No row passes. Each value alone is still a condition that all rows would meet.
+      {"s = 'x' AND s = 'y'", "10:='x'"},
+      // Nulls, in a column of any type.
+      {"i64 IS NULL", "2:null"},
+      {"i64 IS NOT NULL", "2:not null"},
+      {"NOT (i64 IS NULL)", "2:not null"},
+      {"s IS NULL AND f IS NOT NULL", "7:not null 10:null"},
+      {"dec IS NULL AND bin IS NULL AND b IS NOT NULL", "8:null 11:not null 13:null"},
+      {"i64 IS NOT NULL AND i64 > 5", "2:6.."},
+      {"s IS NOT NULL AND s <> 'x'", "10:!'x'"},
+      // Again no row passes, and the range is one of the conditions.
+      {"i64 IS NULL AND i64 > 5", "2:6.."},
+      {"s IS NULL AND s IS NOT NULL", "10:not null"},
+      // Not a condition on the values of one column that a hint can say.
       {"i64 <> 5", ""},
-      {"i64 IS NULL", ""},
       {"i64 IS NULL OR i64 > 5", ""},
+      {"s = 'x' OR s = 'y'", ""},
+      {"s = 'x' OR i64 > 5", ""},
+      {"s IS NULL OR s = 'x'", ""},
+      {"s IS DISTINCT FROM 'x'", ""},
+      {"s > 'x'", ""},
+      {"s LIKE 'x%'", ""},
+      {"NOT (s LIKE 'x%')", ""},
+      {"starts_with(s, 'x')", ""},
+      {"upper(s) = 'X'", ""},
+      {"s = ls", ""},
+      {"i64 + 1 IS NULL", ""},
+      {"(i64 > 5) IS NULL", ""},
+      {"(s = 'x') IS NOT NULL", ""},
       {"i64 IS NOT DISTINCT FROM 5", ""},
       {"i64 > 5 OR i8 > 5", ""},
       {"i64 + 1 > 5", ""},
@@ -874,15 +926,16 @@ void FiltersBecomeRanges() {
       {"f > 1", ""},
       {"dec > 1", ""},
       {"ts > TIMESTAMP '2020-01-01 00:00:00'", ""},
-      {"s = 'x'", ""},
       {"b", ""},
       // The first filter can fail for a row that the second would exclude.
       {"i64 > 5 AND CAST(s AS INTEGER) = 3", "2:6.."},
       {"CAST(s AS INTEGER) = 3 AND i64 > 5", ""},
-      {"s = 'x' AND i64 > 5", "2:6.."},
+      {"s = '3' AND CAST(s AS INTEGER) = 3", "10:='3'"},
+      {"CAST(s AS INTEGER) = 3 AND s = '3'", ""},
+      {"CAST(s AS INTEGER) = 3 AND s IS NOT NULL", ""},
   };
-  for (const auto& [filter, ranges] : filters)
-    expect(std::string("SELECT count(*) FROM t WHERE ") + filter, ranges);
+  for (const auto& [filter, hints] : filters)
+    expect(std::string("SELECT count(*) FROM t WHERE ") + filter, hints);
 
   expect("SELECT count(*) FROM (SELECT i64 AS x FROM t) WHERE x > 5", "2:6..");
   expect("SELECT i64 FROM t WHERE i64 > 5 ORDER BY i8 LIMIT 3", "2:6..");
@@ -897,11 +950,15 @@ void FiltersBecomeRanges() {
   // A union gives each reader its own filter. A join shares the table unfiltered.
   expect("SELECT i64 FROM t WHERE i64 > 5 UNION ALL SELECT i64 FROM t WHERE i64 < 3", "");
   expect("SELECT count(*) FROM t a JOIN t b ON a.i64 = b.i64 WHERE a.i64 > 5", "");
+  expect("SELECT count(*) FROM t a JOIN t b ON a.i64 = b.i64 WHERE a.s = 'x'", "");
+  // A test for NULL above an outer join looks for rows without a match.
+  expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.i64 IS NULL", "");
+  expect("SELECT count(*) FROM (SELECT 1 AS k) f LEFT JOIN t ON f.k = t.i64 WHERE t.s IS NULL", "");
 
   // Filters that SQL splits or cannot write.
   auto table = session.FromSource(typed, [&](const ScanRequest& request) {
     ++opens;
-    seen = Show(request.ranges);
+    seen = Show(request.filters);
     return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
                                          [](int) -> std::optional<Batch> { return {}; });
   });
@@ -911,17 +968,17 @@ void FiltersBecomeRanges() {
     CHECK(opens == 1);
     return seen;
   };
-  auto ranges = [&](const Expr& filter) { return requested(table.Filter(filter).Select({CountRows()})); };
+  auto hints = [&](const Expr& filter) { return requested(table.Filter(filter).Select({CountRows()})); };
   const auto over_five = Col("i64").Greater(Lit(int64_t{5}));
-  CHECK(ranges(over_five.And(Col("i8").Equal(Lit(int64_t{3})))) == "0:3..3 2:6..");
+  CHECK(hints(over_five.And(Col("i8").Equal(Lit(int64_t{3})))) == "0:3..3 2:6..");
   // An And that can fail evaluates both sides for every row.
-  CHECK(ranges(over_five.And(Col("s").Cast(Type::Int64).Equal(Lit(int64_t{3})))).empty());
+  CHECK(hints(over_five.And(Col("s").Cast(Type::Int64).Equal(Lit(int64_t{3})))).empty());
   // Both readers use the same filter, so they drop the same rows.
   const auto filtered = table.Filter(over_five);
   CHECK(requested(filtered.UnionAll(filtered)) == "2:6..");
   // Milliseconds, and the last one that is before the date.
   const auto day = std::chrono::sys_days{std::chrono::year{1970} / 1 / 3};
-  CHECK(ranges(Col("d64").Less(Lit(day))) == "6:..172799999");
+  CHECK(hints(Col("d64").Less(Lit(day))) == "6:..1970-01-02");
 }
 
 // A source may use all of a hint, part of it or nothing. The answer stays.
@@ -931,23 +988,33 @@ void SkippingRowsKeepsTheAnswer() {
   for (std::size_t i = 0; i < rows.size(); i += 5) rows[i].n = {};
   for (std::size_t i = 0; i < 95; ++i) rows[i].name = "word";
   for (std::size_t i = 95; i < 100; ++i) rows[i].name = "7";
+  for (std::size_t i = 1; i < 95; i += 10) rows[i].name = {};
+  for (std::size_t i = 2; i < 95; i += 10) rows[i].name = "";
   Session memory(runtime, 8 << 20);
   memory.RegisterTable("events", Table::FromBatches(kEvents, {HostBatch(rows, {0, 1, 2, 3})}));
 
-  enum class Use { Nothing, LowerEnd, Everything };
+  enum class Use { Nothing, Min, Max, OneOf, NoneOf, Nulls, Everything };
+  constexpr Use kUses[]{Use::Nothing, Use::Min, Use::Max, Use::OneOf, Use::NoneOf, Use::Nulls, Use::Everything};
   int64_t delivered = 0;
   auto host = [&](Use use) {
     return [&, use](const ScanRequest& request) {
-      auto value = [](const Event& e, std::size_t column) {
-        return column == 0 ? std::optional(e.id) : column == 1 ? e.n : std::optional(e.day);
+      const auto value = [](const Event& e, std::size_t column) -> std::optional<Value> {
+        if (column == 2) return e.name ? std::optional<Value>(*e.name) : std::nullopt;
+        const auto number = column == 0 ? std::optional(e.id) : column == 1 ? e.n : std::optional(e.day);
+        return number ? std::optional<Value>(*number) : std::nullopt;
       };
+      const auto uses = [use](Use member) { return use == member || use == Use::Everything; };
       std::vector<Event> kept;
       for (const auto& row : rows) {
         bool skip = false;
-        for (const auto& r : request.ranges) {
-          const auto v = value(row, r.column);
-          if (use == Use::Nothing) continue;
-          skip |= !v || (r.min && *v < *r.min) || (use == Use::Everything && r.max && *v > *r.max);
+        for (const auto& f : request.filters) {
+          using Nulls = ScanRequest::Filter::Nulls;
+          const auto v = value(row, f.column);
+          if (uses(Use::Min) && f.min) skip |= !v || v->as_int64() < f.min->as_int64();
+          if (uses(Use::Max) && f.max) skip |= !v || v->as_int64() > f.max->as_int64();
+          if (uses(Use::OneOf) && !f.one_of.empty()) skip |= !v || !std::ranges::count(f.one_of, *v);
+          if (uses(Use::NoneOf) && !f.none_of.empty()) skip |= !v || std::ranges::count(f.none_of, *v);
+          if (uses(Use::Nulls)) skip |= f.nulls == (v ? Nulls::Only : Nulls::None);
         }
         if (!skip) kept.push_back(row);
       }
@@ -959,14 +1026,16 @@ void SkippingRowsKeepsTheAnswer() {
           });
     };
   };
-  Session sessions[]{Session(runtime, 8 << 20), Session(runtime, 8 << 20), Session(runtime, 8 << 20)};
-  for (const auto use : {Use::Nothing, Use::LowerEnd, Use::Everything}) {
-    auto& session = sessions[static_cast<int>(use)];
+  for (const auto use : kUses) {
+    Session session(runtime, 8 << 20);
     session.RegisterQuery("events", session.FromSource(kEvents, host(use)));
     for (const std::string where : {
              "n >= 95", "n < 7", "n BETWEEN 10 AND 20 AND day = 1", "n = 5", "n = 6", "id <> 3", "n IS NULL",
              "n IS NULL OR n > 90", "n > 50 AND name = '7'", "id > 90 AND n IS NULL", "n > 98 OR id < 2",
-             "NOT (n < 90)", "n > 5 AND n < 3", "id >= 95 AND CAST(name AS INTEGER) = 7"}) {
+             "NOT (n < 90)", "n > 5 AND n < 3", "id >= 95 AND CAST(name AS INTEGER) = 7", "name = '7'", "name = ''",
+             "name <> 'word'", "name <> 'word' AND name <> ''", "name = 'word' AND name = '7'", "name IS NULL",
+             "name IS NOT NULL AND n IS NULL", "name IS NULL AND name = '7'", "name = '7' OR name IS NULL",
+             "NOT (name = 'word')", "name = '7' AND n > 96", "n IS NULL AND n > 5"}) {
       for (const std::string rows_of : {"SELECT id FROM events WHERE " + where + " LIMIT 3",
                                         "SELECT id FROM (SELECT * FROM events LIMIT 97) WHERE " + where}) {
         if (Values(session.Sql(rows_of).Collect({.max_contexts = 1})) !=
@@ -985,8 +1054,18 @@ void SkippingRowsKeepsTheAnswer() {
     Fails(ErrorCode::Invalid, [&] {
       (void)session.Sql("SELECT count(*) FROM events WHERE CAST(name AS INTEGER) = 7 AND id >= 95").Collect();
     });
-    (void)session.Sql("SELECT sum(n) FROM events WHERE n BETWEEN 11 AND 14").Collect();
-    CHECK(delivered == (use == Use::Nothing ? 100 : use == Use::LowerEnd ? 72 : 4));
+    // What the source sent, so that the answers above are not those of a source that ignores every hint.
+    const auto sent = [&](const std::string& where) {
+      (void)session.Sql("SELECT count(*) FROM events WHERE " + where).Collect();
+      return delivered;
+    };
+    const auto expected = [use](std::map<Use, int64_t> by_member, int64_t everything) {
+      return use == Use::Everything ? everything : by_member.contains(use) ? by_member.at(use) : 100;
+    };
+    CHECK(sent("n BETWEEN 11 AND 14") == expected({{Use::Min, 72}, {Use::Max, 12}, {Use::Nulls, 80}}, 4));
+    CHECK(sent("name = '7'") == expected({{Use::OneOf, 5}, {Use::Nulls, 90}}, 5));
+    CHECK(sent("name <> 'word'") == expected({{Use::NoneOf, 15}, {Use::Nulls, 90}}, 15));
+    CHECK(sent("n IS NULL") == expected({{Use::Nulls, 20}}, 20));
   }
 }
 
@@ -1076,7 +1155,7 @@ int main() {
       {"early end", SourcesEndBeforeTheQueryDoes},
       {"cancel while opening", CancelDuringOpenEndsTheQuery},
       {"same results", ResultsMatchAnInMemoryTable},
-      {"ranges", FiltersBecomeRanges},
+      {"hints", FiltersBecomeHints},
       {"skipped rows", SkippingRowsKeepsTheAnswer},
       {"replay budget", ReplayingMoreThanTheBudgetFails},
       {"dropped stream", DroppingAStreamReleasesTheSourceButNotItsBatches},
