@@ -45,6 +45,9 @@ inline bool GetValidBit(const std::byte* row, size_t bit_index) noexcept {
   return (static_cast<uint8_t>(row[4 + (bit_index >> 3)]) >> (bit_index & 7)) & 1u;
 }
 
+// In a staged rank: the number that belongs to it is valid. Ranks themselves end far below.
+constexpr UInt128 kKeptValid = UInt128{1} << 127;
+
 // These aggregates take a condition, the value and ordering keys, or two numbers, as a struct.
 inline bool StagesRowState(const BoundExpr& agg) { return StoresBytes(agg.op) && agg.left->type.is_nested(); }
 
@@ -57,7 +60,7 @@ bool RadixGroupLayout::Supports(const BoundPlan& plan) {
   }
   for (const auto& agg : plan.values) {
     if (agg->type.is_nested()) return false;
-    if (agg->left && agg->left->type.is_nested() && !StagesRowState(*agg)) return false;
+    if (agg->left && agg->left->type.is_nested() && !StagesRowState(*agg) && agg->op != Op::KeepNumber) return false;
   }
   return true;
 }
@@ -140,7 +143,10 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
     } else {
       layout.mergeable = false;
       const Type in_type = agg->left->type;
-      if (in_type.has_byte_offsets() || StagesRowState(*agg)) {
+      if (agg->op == Op::KeepNumber) {
+        layout.aggs.push_back({AggKind::KeptNumber, off, agg->type.id() == TypeId::Decimal128});
+        off += sizeof(UInt128) + (layout.aggs.back().input_wide128 ? sizeof(Int128) : sizeof(int64_t));
+      } else if (in_type.has_byte_offsets() || StagesRowState(*agg)) {
         layout.aggs.push_back({in_type.has_byte_offsets() ? AggKind::ExtendedText : AggKind::RowState, off, false});
         layout.text_offsets.push_back(off);
         off += sizeof(StrRef);
@@ -656,6 +662,20 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         if (const auto err = FirstError(v, {}, eval_count, tile_sel, false))
           ThrowFailure(scratch, *expr.left, input, eval_begin, eval_count, *err);
       }
+      if (slot.kind == RadixGroupLayout::AggKind::KeptNumber) {
+        const RankedNumbers numbers(expr, v);
+        const size_t width = slot.input_wide128 ? sizeof(Int128) : sizeof(int64_t);
+        for (size_t r = 0; r < n; ++r) {
+          RankedNumber next;
+          if (!numbers.Read(row_at(r), next)) continue;
+          std::byte* dst = rows_base + r * stride;
+          SetValidBit(dst, bit_idx);
+          const auto rank = next.rank | (next.valid ? kKeptValid : 0);
+          std::memcpy(dst + slot.offset, &rank, sizeof(rank));
+          std::memcpy(dst + slot.offset + sizeof(rank), &next.value, width);  // The low bytes come first.
+        }
+        continue;
+      }
       if (slot.kind == RadixGroupLayout::AggKind::RowState) {
         const size_t ts = text_slot_idx++;
         for (size_t r = 0; r < n; ++r) {
@@ -1066,6 +1086,23 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           AccumulateExtended(expr, sv, 0, accs[static_cast<size_t>(gid) * A + a],
                              WideAggregate(expr) ? &state.Decimal(gid, a) : nullptr,
                              state.aggregate_storage, &state.kept_strings);
+        }
+        break;
+      case RadixGroupLayout::AggKind::KeptNumber:
+        for (size_t r = 0; r < n; ++r) {
+          const std::byte* src = rows + r * stride;
+          if (!GetValidBit(src, bit_idx)) continue;
+          UInt128 rank;
+          std::memcpy(&rank, src + as.offset, sizeof(rank));
+          RankedNumber next{rank & ~kKeptValid, 0, (rank & kKeptValid) != 0};
+          if (as.input_wide128) {
+            std::memcpy(&next.value, src + as.offset + sizeof(rank), sizeof(Int128));
+          } else {
+            int64_t value;
+            std::memcpy(&value, src + as.offset + sizeof(rank), sizeof(value));
+            next.value = expr.type == Type::UInt64 ? Int128{static_cast<uint64_t>(value)} : Int128{value};
+          }
+          KeepNumber(accs[static_cast<size_t>(gids[r]) * A + a], state.Decimal(gids[r], a), next);
         }
         break;
       case RadixGroupLayout::AggKind::RowState:

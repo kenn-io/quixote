@@ -24,7 +24,7 @@ bool RightOnly(JoinType type) {
 bool IsNonThrowingAggregate(const BoundExpr& expr) {
   if (expr.op == Op::CountRows) return true;
   if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue ||
-      StoresBytes(expr.op) || IsBitwiseAggregate(expr.op))
+      StoresBytes(expr.op) || expr.op == Op::KeepNumber || IsBitwiseAggregate(expr.op))
     return expr.left && IsNonThrowingScanExpr(*expr.left);
   return false;
 }

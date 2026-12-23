@@ -130,8 +130,8 @@ Expr detail::ExprAccess::SumDistinct(Expr value) {
 Expr detail::ExprAccess::AvgDistinct(Expr value) {
   return Make({Op::AvgDistinct, {}, 0, Type::Float64, value.node_});
 }
-Expr detail::ExprAccess::Store(Op op, Expr operand, Int128 order) {
-  ExprNode node{op, {}, 0, Type::LargeBinary(), operand.node_};
+Expr detail::ExprAccess::Store(Op op, Expr operand, Int128 order, int64_t required) {
+  ExprNode node{op, {}, required, Type::LargeBinary(), operand.node_};
   node.decimal = order;
   return Make(std::move(node));
 }
@@ -708,7 +708,8 @@ Type ConditionalType(Binding& yes, Binding& no) {
 
 bool IsAggregate(Op op) {
   return IsVariance(op) || IsBitwiseAggregate(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
-         op == Op::Count || op == Op::CountRows || StoresBytes(op) || IsDistinctAggregate(op) || ReadsCollected(op);
+         op == Op::Count || op == Op::CountRows || StoresBytes(op) || op == Op::KeepNumber || IsDistinctAggregate(op) ||
+         ReadsCollected(op);
 }
 
 using BindReduction = std::function<Binding(const ExprNode&)>;
@@ -769,7 +770,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     else {
       auto child = Bind(*node.left, input, false);
       if (child.field.type.is_nested() && node.op != Op::Count && node.op != Op::AnyValue &&
-          !StoresBytes(node.op) && node.op != Op::ListAgg && node.op != Op::FirstKept)
+          !StoresBytes(node.op) && node.op != Op::KeepNumber && node.op != Op::ListAgg && node.op != Op::FirstKept)
         throw EngineError(ErrorCode::Type, "nested aggregation supports count, any_value, first, arg_min, arg_max and list");
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
@@ -825,6 +826,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->type = binding.field.type = Type::LargeBinary();
         result->decimal = node.decimal;
       }
+      if (node.op == Op::KeepNumber) {
+        result->type = binding.field.type = child.field.type.fields()[1].type;
+        result->decimal = node.decimal;
+        result->value = node.value;
+      }
       const char* name;
       switch (node.op) {
         case Op::Collect: name = "collect"; break;
@@ -842,7 +848,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         case Op::CovarPop: name = "covar_pop"; break;
         case Op::CovarSamp: name = "covar_samp"; break;
         case Op::RegrSlope: name = "regr_slope"; break;
-        case Op::KeepFirst: case Op::CoMoments:
+        case Op::KeepFirst: case Op::KeepNumber: case Op::CoMoments:
         case Op::Sum: name = "sum"; break;
         case Op::Min: name = "min"; break;
         case Op::Max: name = "max"; break;
@@ -2195,8 +2201,9 @@ namespace {
 // What is stored for an aggregate: the value alone for a quantile, a struct of the condition,
 // the value and the ordering keys for an ordered aggregate, or of the condition and both
 // numbers of a pair. A row that the filter excludes has nulls for the others, so an
-// expression that fails there does no harm.
-Expr CollectedOperand(const ExprNode& node, const BoundPlan& input) {
+// expression that fails there does no harm. Without `test_nulls` the condition does not look at the
+// fields that must not be null.
+Expr CollectedOperand(const ExprNode& node, const BoundPlan& input, bool test_nulls = true) {
   auto value = ExprAccess::Make(*node.left);
   if (IsQuantile(node.op)) return value;
   auto condition = node.otherwise ? ExprAccess::Make(*node.otherwise) : Lit(true);
@@ -2210,7 +2217,7 @@ Expr CollectedOperand(const ExprNode& node, const BoundPlan& input) {
   }
   std::vector<std::pair<std::string, Expr>> fields{{"condition", condition}, {"value", value}};
   for (const auto& [name, key] : node.fields) fields.emplace_back("key" + std::to_string(fields.size()), guard(key));
-  const auto required = node.op == Op::StringAgg ? 1 : node.op == Op::FirstKept ? node.value : 0;
+  const auto required = !test_nulls ? 0 : node.op == Op::StringAgg ? 1 : node.op == Op::FirstKept ? node.value : 0;
   for (int64_t f = 1; f <= required; ++f) fields[0].second = fields[0].second.And(fields[f].second.IsNotNull());
   return StructPack(std::move(fields));
 }
@@ -2229,6 +2236,7 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
   struct Stored {
     Op op;
     Int128 order;  // Of the row to keep. Collected rows are put in order later.
+    int64_t required;
     std::shared_ptr<const BoundExpr> operand;
     size_t reduction;
   };
@@ -2250,20 +2258,28 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
       throw EngineError(ErrorCode::Invalid, reader.field.name + " must be a top-level reduction");
     const auto* node = &ExprAccess::Get(expr);
     while (node->op == Op::Alias) node = node->left.get();
-    const auto operand = CollectedOperand(*node, input);
-    auto bound = Bind(ExprAccess::Get(operand), input, false).expr;
-    const auto op = StoredAggregate(node->op);
+    auto op = StoredAggregate(node->op);
     const auto order = op == Op::KeepFirst ? node->decimal : Int128{0};
+    auto operand = CollectedOperand(*node, input, op != Op::KeepFirst);
+    auto bound = Bind(ExprAccess::Get(operand), input, false).expr;
+    int64_t required = 0;
+    if (op == Op::KeepFirst && KeepsNumber(bound->type.fields())) {
+      op = Op::KeepNumber;
+      required = node->value;
+    } else if (op == Op::KeepFirst && node->value) {
+      operand = CollectedOperand(*node, input);
+      bound = Bind(ExprAccess::Get(operand), input, false).expr;
+    }
     const auto known = std::ranges::find_if(stored, [&](const Stored& s) {
-      return s.op == op && s.order == order && BoundExprEqual(s.operand, bound);
+      return s.op == op && s.order == order && s.required == required && BoundExprEqual(s.operand, bound);
     });
     if (known != stored.end()) {
       outputs.push_back({known->reduction, std::move(reader)});
       continue;
     }
-    stored.push_back({op, order, std::move(bound), reductions.size()});
+    stored.push_back({op, order, required, std::move(bound), reductions.size()});
     outputs.push_back({reductions.size(), std::move(reader)});
-    reductions.push_back(ExprAccess::Store(op, operand, order).Alias(prefix + std::to_string(stored.size())));
+    reductions.push_back(ExprAccess::Store(op, operand, order, required).Alias(prefix + std::to_string(stored.size())));
   }
   const auto groups = keys.empty() && !distinct ? BindSelect(input, reductions) : BindGroupBy(input, keys, reductions);
   auto plan = StageInput(groups);
@@ -2277,6 +2293,11 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
     const auto column = keys.size() + reduction;
     if (!reader) {
       plan.schema.fields.push_back(fields[column]);
+      plan.values.push_back(values[column]);
+      continue;
+    }
+    if (ExprAccess::Get(reductions[reduction]).left->op == Op::KeepNumber) {
+      plan.schema.fields.push_back(std::move(reader->field));
       plan.values.push_back(values[column]);
       continue;
     }

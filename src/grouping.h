@@ -370,6 +370,10 @@ class GroupState {
   DecimalSum& Decimal(std::size_t id, std::size_t aggregate) {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
+  // The slot of the first group, and how many lie between two groups.
+  std::pair<DecimalSum*, std::size_t> DecimalSlots(std::size_t aggregate) {
+    return {decimal_sums_.data() + decimal_indices_[aggregate], decimal_count_};
+  }
   const DecimalSum& Decimal(std::size_t id, std::size_t aggregate) const {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }

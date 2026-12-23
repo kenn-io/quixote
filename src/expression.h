@@ -155,6 +155,7 @@ enum class Op {
   Collect,
   // The one row of a group that comes first in an order, and its value.
   KeepFirst,
+  KeepNumber,
   FirstKept,
   // Means and sums of products of a group's number pairs, and the statistics they give.
   CoMoments,
@@ -304,8 +305,9 @@ struct ExprAccess {
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
-  // An aggregate that stores bytes. `order` is that of the keys KeepFirst compares.
-  static Expr Store(Op op, Expr operand, Int128 order);
+  // An aggregate of collected.h over the struct that it stores. `order` is that of the keys KeepFirst and
+  // KeepNumber compare, and `required` how many fields of a KeepNumber must not be null.
+  static Expr Store(Op op, Expr operand, Int128 order, int64_t required = 0);
   struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
   // string_agg, list or the first `value` over the rows where `condition`, if any, is true. `option` is
   // whether to take each value once, or for FirstKept how many of the value and keys must not be null.
