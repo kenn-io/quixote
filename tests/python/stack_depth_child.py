@@ -16,6 +16,14 @@ FORMS = {  # name: (SQL of a size, a size that has to run, its answer)
     "subqueries": (lambda n: "SELECT " + "(SELECT " * n + "7" + ")" * n + " AS x", 10, 7),
     "left join": (lambda n: "SELECT count(*) AS x FROM t a" + "".join(
         f" LEFT JOIN t a{i} ON a.k = a{i}.k" for i in range(min(n, 200))), 40, 3),
+    # The planner takes these conditions through every join, and the second turns all of them into inner joins.
+    "filtered left join": (lambda n: "SELECT count(*) AS x FROM t a" + "".join(
+        f" LEFT JOIN t a{i} ON a.k = a{i}.k" for i in range(min(n, 200))) + " WHERE a.k > 1", 40, 2),
+    "opened left join": (lambda n: "SELECT count(*) AS x FROM t a" + "".join(
+        f" LEFT JOIN t a{i} ON a{i - 1 if i else ''}.k = a{i}.k" for i in range(min(n, 200))) + f" WHERE a{min(n, 200) - 1}.k > 1", 40, 2),
+    "right-deep left join": (lambda n: "SELECT count(*) AS x FROM t a" + "".join(
+        f" LEFT JOIN (t a{i}" for i in range(min(n, 200))) + "".join(
+        f") ON a{i - 1 if i else ''}.k = a{i}.k AND a{i}.k < 3" for i in reversed(range(min(n, 200)))) + " WHERE a.k > 1", 15, 2),
     "fused": (lambda n: "WITH c0 AS (SELECT k FROM t)" + "".join(
         f", c{i + 1} AS (SELECT k + 1 AS k FROM c{i})" for i in range(n)) + f" SELECT max(k) AS x FROM c{n}", 1500, 1503),
 }

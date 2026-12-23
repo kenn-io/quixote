@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "radix_group.h"
+#include "collected.h"
 #include "kernels_visit.h"
 #include "string_ops_view.h"
 #include "text_hash.h"
@@ -44,6 +45,9 @@ inline bool GetValidBit(const std::byte* row, size_t bit_index) noexcept {
   return (static_cast<uint8_t>(row[4 + (bit_index >> 3)]) >> (bit_index & 7)) & 1u;
 }
 
+// These aggregates take a condition, the value and ordering keys, or two numbers, as a struct.
+inline bool StagesRowState(const BoundExpr& agg) { return StoresBytes(agg.op) && agg.left->type.is_nested(); }
+
 }  // namespace
 
 bool RadixGroupLayout::Supports(const BoundPlan& plan) {
@@ -53,7 +57,7 @@ bool RadixGroupLayout::Supports(const BoundPlan& plan) {
   }
   for (const auto& agg : plan.values) {
     if (agg->type.is_nested()) return false;
-    if (agg->left && agg->left->type.is_nested()) return false;
+    if (agg->left && agg->left->type.is_nested() && !StagesRowState(*agg)) return false;
   }
   return true;
 }
@@ -136,8 +140,8 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
     } else {
       layout.mergeable = false;
       const Type in_type = agg->left->type;
-      if (in_type.has_byte_offsets()) {
-        layout.aggs.push_back({AggKind::ExtendedText, off, false});
+      if (in_type.has_byte_offsets() || StagesRowState(*agg)) {
+        layout.aggs.push_back({in_type.has_byte_offsets() ? AggKind::ExtendedText : AggKind::RowState, off, false});
         layout.text_offsets.push_back(off);
         off += sizeof(StrRef);
       } else if (in_type.id() == TypeId::Decimal128 || in_type == Type::UInt64) {
@@ -652,6 +656,21 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         if (const auto err = FirstError(v, {}, eval_count, tile_sel, false))
           ThrowFailure(scratch, *expr.left, input, eval_begin, eval_count, *err);
       }
+      if (slot.kind == RadixGroupLayout::AggKind::RowState) {
+        const size_t ts = text_slot_idx++;
+        for (size_t r = 0; r < n; ++r) {
+          const uint64_t ri = row_at(r);
+          if (!IsValid(v, ri) || !Collects(v, ri)) continue;
+          const size_t off = w.tile_text_copy.size();
+          AppendRowState(expr, v, ri, w.tile_text_copy);
+          if (w.tile_text_copy.size() > UINT32_MAX)
+            throw EngineError(ErrorCode::ResourceLimit, "aggregate values exceed tile arena");
+          SetValidBit(rows_base + r * stride, bit_idx);
+          tile_strs[r * text_count + ts] = {nullptr, static_cast<uint32_t>(off),
+                                            static_cast<uint32_t>(w.tile_text_copy.size() - off)};
+        }
+        continue;
+      }
       if (slot.kind == RadixGroupLayout::AggKind::Count) {
         if (!v.validity) {
           for (size_t r = 0; r < n; ++r) SetValidBit(rows_base + r * stride, bit_idx);
@@ -1047,6 +1066,17 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
           AccumulateExtended(expr, sv, 0, accs[static_cast<size_t>(gid) * A + a],
                              WideAggregate(expr) ? &state.Decimal(gid, a) : nullptr,
                              state.aggregate_storage, &state.kept_strings);
+        }
+        break;
+      case RadixGroupLayout::AggKind::RowState:
+        for (size_t r = 0; r < n; ++r) {
+          const std::byte* src = rows + r * stride;
+          PrefetchStored(accs + a, A, state.aggregate_storage, gids, r);
+          if (!GetValidBit(src, bit_idx)) continue;
+          RadixGroupLayout::StrRef ref;
+          std::memcpy(&ref, src + as.offset, sizeof(ref));
+          MergeCollected(expr, accs[static_cast<size_t>(gids[r]) * A + a], state.aggregate_storage,
+                         {chunk.text.data() + ref.offset, ref.length}, 1);
         }
         break;
       case RadixGroupLayout::AggKind::ExtendedText: {
