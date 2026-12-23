@@ -1890,12 +1890,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainOrdered() {
     bool drained = false;
     while (ordered_.front_ready()) {
+      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
+      // query, and the hook of this one takes the lock.
+      std::optional<Batch> batch, current, received;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
       uint64_t ordinal = 0;
-      auto batch = ordered_.Take(&ordinal);
+      batch = ordered_.Take(&ordinal);
       drained = true;
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
@@ -1917,8 +1920,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current_.reset();
-          received_.reset();
+          current.swap(current_);
+          received.swap(received_);
           output_->limit_reached = true;
         }
       }
@@ -4117,6 +4120,37 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
+// Whether the build rows arrive sorted by the first key, as long as they keep the order
+// of the scan that they come from, and the join has a use for that. It indexes one or two
+// integer keys without a hash table if they are sorted. Asks the file's metadata.
+bool UsesSortedBuild(const JoinPlan& plan) {
+  const auto indexed = [&](size_t key) {
+    const auto type = plan.right.plan->schema.fields[key].type;
+    return type == Type::Int64 || type == Type::Int32 || type == Type::Date32;
+  };
+  if (plan.right_keys.empty() || plan.right_keys.size() > 2 || !std::ranges::all_of(plan.right_keys, indexed))
+    return false;
+  const JoinChild* input = &plan.right;
+  size_t column = plan.right_keys.front();
+  for (;;) {
+    const auto& stage = *input->plan;
+    if (stage.upstream || stage.aggregate || stage.single_row || !stage.order.empty()) return false;
+    const auto& key = *stage.values[column];
+    if (key.op != Op::Column) return false;
+    column = key.column;
+    std::array<int64_t, 32> bounds;
+    if (input->input->scan) return input->input->scan->SampleKeyBounds(column, bounds) != 0;
+    const auto& join = input->input->join;
+    if (!join) return false;
+    if (!join->output_columns.empty()) column = join->output_columns[column];
+    // These two hand on their build rows, in order, and no column of the probe side.
+    const bool right_only = join->type == JoinType::RightSemi || join->type == JoinType::RightAnti;
+    const auto& source = right_only ? join->right : join->left;
+    if (column >= source.plan->schema.fields.size()) return false;
+    input = &source;
+  }
+}
+
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
@@ -4875,6 +4909,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
+    // If the build rows come from another join, keeping their order makes its contexts
+    // wait for each other. That pays only for sorted keys that need no hash table.
+    right->ordered_output = ordered || !join->right.input->join || UsesSortedBuild(*join);
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full

@@ -3369,10 +3369,12 @@ class JoinState {
   // rows has published its own buffers. Downstream joins can reuse the index
   // and scratch.
   InvokeResult FinishProbe(OutputState& output) {
-    std::lock_guard lock(output.mutex);
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
+    // Not before: freeing build rows can run host code or the cancel hook of a query, and the
+    // hook of this one takes the lock.
+    std::lock_guard lock(output.mutex);
     output.finished = true;
     output.Notify();
     return InvokeResult::Finished;

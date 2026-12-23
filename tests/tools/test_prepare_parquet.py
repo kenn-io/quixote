@@ -36,7 +36,7 @@ def _dataset(root, *, rows=7000, row_group_size=2048):
         "scale": "tiny", "row_group_size": row_group_size,
         "tables": {"orders": {"file": "tables/orders.parquet", "rows": rows, "bytes": path.stat().st_size,
                               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}},
-        "queries": {"Q01": {"file": "golden/q01.parquet", "rows": 1, "duckdb_median_ms": 5.0}},
+        "queries": {"Q01": {"file": "golden/q01.parquet", "rows": 1}},
     }))
     return table
 

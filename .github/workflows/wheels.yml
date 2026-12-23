@@ -105,9 +105,8 @@ jobs:
           path: build/release/source
       - name: Restore matching compiler cache
         # Pull requests and main reuse earlier objects; release tags and manual
-        # runs compile from source. Check the header/build-config hash across
-        # both the current branch and main before falling back so a stale PR
-        # cache cannot shadow a newer matching cache on main.
+        # runs compile from source. Only pushes to main save caches, so pull
+        # requests always restore main's matching header cache before falling back.
         id: ccache-restore
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/cache/restore@v6.1.0
@@ -283,8 +282,16 @@ jobs:
           overwrite: true
           retention-days: 7
       - name: Compiler cache statistics
+        id: ccache-stats
         if: always()
-        run: prefix/ccache/ccache --show-stats --verbose || true
+        run: |
+          prefix/ccache/ccache --show-stats --verbose || true
+          writes=$( (prefix/ccache/ccache --print-stats 2>/dev/null || true) | tr -d '\r' | awk '$1 == "local_storage_write" { print $2 }')
+          if [ "${writes:-0}" -gt 0 ]; then
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "save=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
@@ -294,7 +301,7 @@ jobs:
           overwrite: true
           retention-days: 7
       - name: Save compiler cache
-        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.ccache-restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ccache-stats.outputs.save == 'true'
         uses: actions/cache/save@v6.1.0
         with:
           path: prefix/ccache-store

@@ -66,9 +66,6 @@ class QueryEvalRecord:
     peak_reserved_bytes: int | None = None
     peak_spilled_bytes: int | None = None
     total_spilled_bytes: int | None = None
-    duckdb_ms: float | None = None
-    duckdb_threads: int | None = None
-    ratio_vs_duckdb: float | None = None
     turn: dict | None = None  # What the machine did during this query, if it is shared.
     error: str | None = None
 
@@ -420,7 +417,6 @@ def run_eval(
     tables_dir = data_dir / ("vortex" if file_format == "vortex" else "tables")
     if file_format == "vortex":
         prepare_vortex.verify(data_dir)
-    duckdb_threads = None if first_run else manifest.get("threads")
     sql_queries = harness.load_tpch_sql_queries() if frontend == "sql" else {}
 
     def verified_paths(names: tuple[str, ...]) -> set[Path]:
@@ -434,8 +430,6 @@ def run_eval(
         builder = TPCH_QUERIES[qid]
         golden_info = manifest["queries"][qname]
         golden_table = pq.read_table(data_dir / golden_info["file"])
-        # The data set has warm times of DuckDB, which no first run may be compared with.
-        duckdb_ms = None if first_run else golden_info.get("duckdb_median_ms")
         allowed_paths = verified_paths(spec.tables)
 
         def _run_once(run_threads: int, run_io_threads: int, profile: bool = profile) -> tuple[pa.Table, QuerySample]:
@@ -489,8 +483,6 @@ def run_eval(
                     query=qname,
                     status="fail",
                     rows=cmp_res.rows,
-                    duckdb_ms=duckdb_ms,
-                    duckdb_threads=duckdb_threads,
                     error=cmp_res.error,
                 )
 
@@ -503,8 +495,6 @@ def run_eval(
                         query=qname,
                         status="fail",
                         rows=cmp_1t.rows,
-                        duckdb_ms=duckdb_ms,
-                        duckdb_threads=duckdb_threads,
                         error=f"1-thread mismatch: {cmp_1t.error}",
                     )
 
@@ -529,12 +519,6 @@ def run_eval(
             med_ms = round(statistics.median(wall_samples), 3)
             min_ms = round(min(wall_samples), 3)
             med_cpu = round(statistics.median(s.cpu_ms for s in samples), 3)
-            # Only report a Quixote/DuckDB ratio when thread counts match.
-            ratio = (
-                round(med_ms / duckdb_ms, 3)
-                if (duckdb_ms and duckdb_ms > 0 and duckdb_threads == threads)
-                else None
-            )
             return QueryEvalRecord(
                 query=qname,
                 status="pass",
@@ -549,24 +533,17 @@ def run_eval(
                 peak_spilled_bytes=max(s.peak_spilled_bytes for s in memory),
                 total_spilled_bytes=max(s.total_spilled_bytes for s in memory),
                 peak_reserved_bytes=max(s.peak_reserved_bytes for s in memory),
-                duckdb_ms=duckdb_ms,
-                duckdb_threads=duckdb_threads,
-                ratio_vs_duckdb=ratio,
             )
         except NotImplementedError as exc:
             return QueryEvalRecord(
                 query=qname,
                 status="unimplemented",
-                duckdb_ms=duckdb_ms,
-                duckdb_threads=duckdb_threads,
                 error=str(exc),
             )
         except Exception as exc:
             return QueryEvalRecord(
                 query=qname,
                 status="fail",
-                duckdb_ms=duckdb_ms,
-                duckdb_threads=duckdb_threads,
                 error=f"{type(exc).__name__}: {exc}",
             )
 
@@ -610,7 +587,6 @@ def run_eval(
         "max_spill_bytes": max_spill_bytes,
         "threads": threads,
         "io_threads": io_threads,
-        "duckdb_threads": duckdb_threads,
         "duckdb_package": manifest.get("duckdb_package"),
         "summary": {
             "passed": passed,
@@ -628,34 +604,26 @@ def run_eval(
 def _print_report(report: dict) -> None:
     s = report["summary"]
     simd_label = s["simd_status"].upper()
-    ddb_t = report.get("duckdb_threads")
     ddb_pkg = report.get("duckdb_package")
-    ddb_parts: list[str] = []
-    if ddb_pkg:
-        ddb_parts.append(f"duckdb={ddb_pkg}")
-    if ddb_t is not None:
-        ddb_parts.append(f"duckdb_threads={ddb_t}")
-    thread_note = (", " + ", ".join(ddb_parts)) if ddb_parts else ""
+    reference_note = f", reference answers from DuckDB {ddb_pkg}" if ddb_pkg else ""
     frontend = report.get("frontend", "plans")
     frontend_note = f", frontend={frontend}" if frontend != "plans" else ""
     print(
         f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}{frontend_note}, "
-        f"threads={report['threads']}{thread_note}): "
+        f"threads={report['threads']}{reference_note}): "
         f"{s['passed']}/{s['total']} passed, {s['failed']} failed, {s['unimplemented']} unimplemented | "
         f"SIMD audit: {simd_label}"
     )
-    print(f"{'Query':<6} {'Status':<14} {'Rows':>6} {'Med ms':>9} {'CPU ms':>9} {'Peak MiB':>9} {'DuckDB':>9} {'Ratio':>7}  Detail")
+    print(f"{'Query':<6} {'Status':<14} {'Rows':>6} {'Med ms':>9} {'CPU ms':>9} {'Peak MiB':>9}  Detail")
     for r in report["queries"]:
         rows = "-" if r["rows"] is None else str(r["rows"])
         med = "-" if r["median_ms"] is None else f"{r['median_ms']:.2f}"
         cpu = "-" if r["cpu_ms"] is None else f"{r['cpu_ms']:.2f}"
-        ddb = "-" if r["duckdb_ms"] is None else f"{r['duckdb_ms']:.2f}"
-        rat = "-" if r["ratio_vs_duckdb"] is None else f"{r['ratio_vs_duckdb']:.2f}x"
         peak = "-" if r["peak_working_bytes"] is None else f"{r['peak_working_bytes'] / 1024**2:.2f}"
         detail = r["error"] or ""
         if r.get("total_spilled_bytes"):
             detail = f"spill {r['total_spilled_bytes']:,} bytes written, {r['peak_spilled_bytes']:,} peak"
-        print(f"{r['query']:<6} {r['status']:<14} {rows:>6} {med:>9} {cpu:>9} {peak:>9} {ddb:>9} {rat:>7}  {detail}")
+        print(f"{r['query']:<6} {r['status']:<14} {rows:>6} {med:>9} {cpu:>9} {peak:>9}  {detail}")
     simd = report["simd"]
     if simd and not simd["ok"]:
         print("\nSIMD audit issues:")

@@ -36,6 +36,18 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   The old history is retained locally at `refs/archive/pre-baseline-20261111`;
   squashing it does not requalify code or alter frozen research evidence.
 
+## Check documentation before committing
+
+Follow [Kit's OKF profile](https://github.com/kenn-io/kit/blob/main/docs/adopting-docs.md).
+Keep existing site metadata and navigation. Update `generated.by` and advance
+`generated.at` in UTC for meaningful edits. Leave the release bundle README
+source and the hashed numeric Parquet fixture unchanged.
+
+Stage new and edited pages, then run `scripts/check-frontmatter.sh` from the
+repository root with Bash and Go 1.27.5. It checks staged Markdown against
+HEAD without building the engine. To run it as a local pre-commit hook, call
+`scripts/check-frontmatter.sh || exit 1` from your existing shell hook.
+
 ## Working rules
 
 - Work inline. No delegation or stacked PRs unless requested.
@@ -206,6 +218,15 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   Never render one from placeholder or invented numbers, even to check a
   layout: a picture of made-up results was once passed on as a measurement.
   Use a real results directory, or assert on the SVG text in a test.
+- Take the time of another engine for a PR, commit, note or page only from
+  `suite.py`, or a script that takes its settings from `benchmarks/engines.py`,
+  and name those settings beside it.
+- Do not type benchmark numbers into `README.md` or `docs/user`. Run
+  `scripts/publish_benchmarks.py`, which checks the sweeps and writes the numbers
+  between markers. It cannot check two things. Before a sweep is published, have
+  another model argue what each engine's authors would suggest, try that, and keep
+  the review with the results. And look into a surprising number before you
+  publish it, above all when it favors Quixote.
 - Keep benchmark result files off `main` and off code branches. Commit a
   sweep's whole output directory to the orphan `benchmark-data` branch, and
   draw charts from a checkout of it at `build/benchmark-data`.

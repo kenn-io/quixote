@@ -111,6 +111,9 @@ struct RuntimeAccess {
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));
+  // Cancels the queries that run now and waits for them, but not longer than `wait`. Returns how many
+  // tasks are left, at least one for each query. The runtime stays open.
+  static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
