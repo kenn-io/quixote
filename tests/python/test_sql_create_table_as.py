@@ -45,6 +45,19 @@ def test_a_null_can_follow(session, create, query):
     assert rows(session, "SELECT * FROM made") == before + [(None, None, None)]
 
 
+def test_a_replaced_table_takes_null(session):
+    session.execute("CREATE TABLE made (x INTEGER NOT NULL)")
+    session.execute("CREATE OR REPLACE TABLE made AS SELECT k AS x FROM strict WHERE k = 1")
+    session.execute("INSERT INTO made VALUES (NULL)")
+    assert rows(session, "SELECT * FROM made") == [(1,), (None,)]
+
+
+def test_a_registered_table_keeps_its_schema(session):
+    schema = pa.schema([pa.field("x", pa.int64(), nullable=False)])
+    session.register("host", pa.table({"x": [1]}, schema=schema))
+    assert not session.sql("SELECT * FROM host").schema.fields[0].nullable
+
+
 def test_an_update_can_write_null(session):
     session.execute("CREATE TABLE made AS SELECT k, s FROM strict")
     session.execute("UPDATE made SET k = NULL WHERE k = 2")
