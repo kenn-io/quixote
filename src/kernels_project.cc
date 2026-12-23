@@ -282,10 +282,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       if (const auto row = FirstError(values, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       const auto at = [&](size_t i) -> uint64_t { return filtered ? (*selection)[i] : i; };
-      columns.push_back(expr.op == Op::EncodeKey ? EncodeKeys(budget, expr.left->type, values, rows, at) :
+      columns.push_back(expr.op == Op::EncodeKey ? EncodeKeys(budget, expr.left->type, values, rows, at, scratch.query) :
           DecodeKeys(budget, expr.type, rows, [&](size_t i) -> StringValue {
             return IsValid(values, at(i)) ? ReadString(values, at(i)) : std::nullopt;
-          }));
+          }, scratch.query));
       continue;
     }
     if (expr.type.is_nested() && expr.op != Op::Column) {

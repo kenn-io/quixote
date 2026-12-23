@@ -8,6 +8,7 @@
 
 #include "quixote/error.h"
 #include "kernels_visit.h"
+#include "runtime.h"
 
 namespace quixote::detail {
 namespace {
@@ -337,8 +338,27 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level) {
 }
 }  // namespace
 
+namespace {
+// A batch of long lists has gigabytes of keys.
+class StopCheck {
+ public:
+  explicit StopCheck(const QueryState* query) : query_(query) {}
+  // `bytes` is the size of all keys so far.
+  void operator()(uint64_t bytes) {
+    if (bytes < next_) return;
+    if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "making keys cancelled");
+    next_ = bytes + (8 << 20);
+  }
+
+ private:
+  const QueryState* query_;
+  uint64_t next_ = 0;
+};
+}  // namespace
+
 Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Vector& values, size_t rows,
-                  const std::function<uint64_t(size_t)>& at) {
+                  const std::function<uint64_t(size_t)>& at, const QueryState* query) {
+  StopCheck stop(query);
   BudgetResource resource(budget);
   Writer writer(&resource);
   std::optional<Level> column;
@@ -357,6 +377,7 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
     if (present && column) column->Value(writer, values.offset + row);
     else if (present) WriteCell(writer, type, CellAt(type, values, row));
     ends[i + 1] = static_cast<int64_t>(writer.bytes().size());
+    stop(writer.bytes().size());
   }
   Column out;
   out.offset_width = 8;
@@ -367,7 +388,9 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
 }
 
 Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
-                  const std::function<StringValue(size_t)>& get) {
+                  const std::function<StringValue(size_t)>& get, const QueryState* query) {
+  StopCheck stop(query);
+  uint64_t bytes = 0;
   BudgetResource resource(budget);
   Built level(type, &resource);
   for (size_t i = 0; i < rows; ++i) {
@@ -379,6 +402,7 @@ Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
     Reader reader(*key);
     reader.Value(level);
     reader.Finish();
+    stop(bytes += key->size());
   }
   return Finish(budget, level);
 }

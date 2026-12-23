@@ -12,6 +12,8 @@
 #include "memory.h"
 #include "nested_key.h"
 #include "quixote/error.h"
+#include "runtime.h"
+#include "runtime_factory.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -168,11 +170,45 @@ void DamagedKeys() {
     CHECK(failed);
   }
 }
+
+void StopWithTheirQuery() {
+  Fixture f;
+  Random random(1);
+  const auto type = Type::List(Type::Int32);
+  const auto column = Make(f, random, type, 20);
+  const auto vector = ColumnVector(type, column);
+  const auto same = [](size_t i) { return uint64_t{i}; };
+  const auto keys = EncodeKeys(f.budget, type, vector, 20, same);
+  const auto key = [&](size_t i) { return StringAt(keys, i); };
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  int stopped = 0;
+  auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
+    query.Cancel();
+    for (const bool encode : {true, false}) {
+      try {
+        if (encode) EncodeKeys(query.budget(), type, vector, 20, same, &query);
+        else DecodeKeys(query.budget(), type, 20, key, &query);
+      } catch (const EngineError& error) {
+        stopped += error.code() == ErrorCode::Cancelled;
+      }
+    }
+    return InvokeResult::Finished;
+  });
+  try {
+    run->Wait();
+  } catch (const EngineError& error) {
+    stopped += error.code() == ErrorCode::Cancelled;
+  }
+  CHECK(stopped == 3);
+}
 }  // namespace
 
 int main() {
   try {
     KeysOrderAndDecode();
+    StopWithTheirQuery();
     DamagedKeys();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

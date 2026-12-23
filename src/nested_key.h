@@ -13,10 +13,11 @@ namespace quixote::detail {
 //   number           big endian; the sign bit of a signed one is flipped, and all bits of a negative float
 //   text, binary     its bytes, where 00 and 01 become 01 01 and 01 02, then 00
 
-// A column of such keys for `rows` values, where at(i) is the row of the i-th one.
+// A column of such keys for `rows` values, where at(i) is the row of the i-th one. Both functions stop when
+// the query, if there is one, is cancelled.
 Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Vector& values, size_t rows,
-                  const std::function<uint64_t(size_t)>& at);
+                  const std::function<uint64_t(size_t)>& at, const QueryState* query = nullptr);
 // The values of `rows` such keys, where get(i) returns nothing for a null.
 Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
-                  const std::function<StringValue(size_t)>& get);
+                  const std::function<StringValue(size_t)>& get, const QueryState* query = nullptr);
 }  // namespace quixote::detail

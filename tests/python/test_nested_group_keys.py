@@ -139,6 +139,14 @@ def test_statements(session, duck, query):
     compare(session, duck, query)
 
 
+def test_zero_and_nan_have_one_form(session):
+    # A plain key and a list do the same, also for a value that is alone in its group.
+    session.register("zero", pa.table({"x": [-0.0, 1.0], "l": [[-0.0], [1.0]]}))
+    for query in ("SELECT DISTINCT x AS v FROM zero ORDER BY v", "SELECT l[1] AS v FROM (SELECT DISTINCT l FROM zero) ORDER BY v"):
+        values = pa.table(session.sql(query).collect())["v"].to_pylist()
+        assert [math.copysign(1, v) for v in values] == [1, 1] and values == [0.0, 1.0]
+
+
 def test_python_queries(session, duck):
     grouped = session.from_arrow(T).group_by("l", "g").agg(qe.count_rows().alias("c"))
     assert rows(pa.table(grouped.collect())) == rows(duck.sql("SELECT l, g, count(*) AS c FROM t GROUP BY l, g").to_arrow_table())

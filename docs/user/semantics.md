@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:22:20Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:50:18Z" }
 ---
 
 # Behavior and limits
@@ -92,6 +92,8 @@ rejects duplicate keys and null keys when constructing a map.
 A list, struct or map can be a key of a group, of `distinct` and of `UNION`,
 `INTERSECT` and `EXCEPT`. Equal keys are equal as above, two NaN are equal, and
 so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
+These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
+where a group has only one row. That holds for plain floating-point keys too.
 
 Nested types support up to 32 levels, including the entries struct in a map.
 Sort and join by a scalar key to carry nested data through a query.
