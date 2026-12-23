@@ -11,7 +11,6 @@
 #include <functional>
 #include <limits>
 #include <unordered_map>
-#include <unordered_set>
 #include "quixote/error.h"
 
 namespace quixote {
@@ -1771,29 +1770,94 @@ bool ReadsCollected(const Expr& expr) {
 }
 BoundPlan BindCollected(const BoundPlan&, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 
+bool IsComputed(const BoundExpr& e) { return e.op != Op::Column && e.op != Op::Literal && e.op != Op::TypedNull; }
+
+// The number that a literal stands for, also after a cast to another integer type.
+std::optional<Int128> LiteralInteger(const BoundExpr& e) {
+  if (e.op == Op::Cast && e.type.integer_bits()) return LiteralInteger(*e.left);
+  if (e.op != Op::Literal || (!e.type.integer_bits() && e.type.id() != TypeId::Decimal128)) return {};
+  return LiteralNumber(e);
+}
+// The least and the greatest value of an integer type.
+std::pair<Int128, Int128> IntegerRange(const Type& type) {
+  const auto half = Int128{1} << (type.integer_bits() - 1);
+  return type.is_unsigned_integer() ? std::pair{Int128{0}, 2 * half - 1} : std::pair{-half, half - 1};
+}
+// What an integer can be. It looks at the last operator alone, because the caller visits all of them.
+std::pair<Int128, Int128> PossibleRange(const BoundExpr& e) {
+  if (const auto value = LiteralInteger(e)) return {*value, *value};
+  if (e.op == Op::Modulo) if (const auto divisor = LiteralInteger(*e.right); divisor && *divisor) {
+    const auto most = (*divisor < 0 ? -*divisor : *divisor) - 1;
+    return {e.type.is_unsigned_integer() ? Int128{0} : -most, most};
+  }
+  return IntegerRange(e.type);
+}
+bool NeverZero(const BoundExpr& e) {
+  if (const auto value = LiteralInteger(e)) return *value != 0;
+  if (e.op == Op::Literal && e.type == Type::Float64) return std::bit_cast<double>(e.value) != 0;
+  if (e.op == Op::Cast && e.type.integer_bits() && e.left->type.integer_bits()) return NeverZero(*e.left);
+  // NULLIF(x, 0). The division by a null is a null.
+  return e.op == Op::NullIf && LiteralInteger(*e.right) == Int128{0};
+}
+// Whether every value of the decimal type `from` fits the decimal type `to`.
+bool FitsType(const Type& from, const Type& to) {
+  return from.id() == TypeId::Decimal128 && from.scale() <= to.scale() &&
+         from.precision() - from.scale() <= to.precision() - to.scale();
+}
+bool DecimalCanFail(const BoundExpr& e) {
+  const auto digits = e.type.precision();
+  switch (e.op) {
+    // The type of the result has a digit to spare, unless it would have more than 38.
+    case Op::Add: case Op::Subtract: {
+      const auto a = e.left->type, b = e.right->type;
+      return digits < std::max(a.precision() - a.scale(), b.precision() - b.scale()) + std::max(a.scale(), b.scale()) + 1;
+    }
+    case Op::Multiply: return digits < e.left->type.precision() + e.right->type.precision();
+    case Op::Modulo: return !NeverZero(*e.right);
+    case Op::Cast: return !FitsType(e.left->type, e.type);
+    case Op::IfElse: return !FitsType(e.right->type, e.type) || !FitsType(e.otherwise->type, e.type);
+    case Op::Coalesce: return !FitsType(e.left->type, e.type) || !FitsType(e.right->type, e.type);
+    case Op::NullIf: return !FitsType(e.left->type, e.type);
+    default: return true;
+  }
+}
 // Whether the operator can fail on a row although its operands did not, or could if its result
 // were stored: text can outgrow the offsets of a batch.
 bool CanFail(const BoundExpr& e) {
-  if (e.op == Op::Column || e.op == Op::Literal || e.op == Op::TypedNull) return false;
-  if (e.type.id() == TypeId::Decimal128 || e.type.has_byte_offsets() || e.type.is_nested()) return true;
+  if (!IsComputed(e)) return false;
+  if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
+  if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
   switch (e.op) {
     case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Negate: case Op::Divide:
     case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::IfElse: case Op::SimpleCase: case Op::NullIf: case Op::Coalesce: case Op::Greatest: case Op::Least:
     case Op::Between: case Op::InExprs: case Op::IsIn:
+    case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::Length: case Op::ByteLength:
+    case Op::Year: case Op::Month: case Op::Day: case Op::Hour: case Op::Minute: case Op::Second:
+    case Op::Quarter: case Op::Week: case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear:
     case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot: case Op::ShiftRight:
     case Op::MathFunction: case Op::Atan2: case Op::IsNan: case Op::IsInfinite: case Op::IsFinite:
       return false;
-    case Op::Modulo: return !e.type.is_floating();
+    case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: return !e.type.is_floating();
+    case Op::Modulo: return !e.type.is_floating() && !NeverZero(*e.right);
+    case Op::IntDivide: {
+      if (!NeverZero(*e.right)) return true;
+      if (!e.type.integer_bits() || e.type.is_unsigned_integer()) return false;
+      // The least value has no counterpart, so -1 cannot divide it.
+      const auto divisor = PossibleRange(*e.right);
+      return divisor.first <= -1 && divisor.second >= -1 && PossibleRange(*e.left).first == IntegerRange(e.type).first;
+    }
+    case Op::Abs:
+      return !e.type.is_floating() &&
+             !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
     case Op::Cast: {
       const auto from = e.left->type;
       if (!from.integer_bits()) return !(from == Type::Float32 && e.type == Type::Float64);
       if (e.type.is_floating()) return false;
-      // Every value fits if the type is wider and does not lose the sign.
-      const bool same = from.is_unsigned_integer() == e.type.is_unsigned_integer();
-      return !(same ? e.type.integer_bits() >= from.integer_bits()
-                    : from.is_unsigned_integer() && e.type.integer_bits() > from.integer_bits());
+      if (!e.type.integer_bits()) return true;
+      const auto value = PossibleRange(*e.left), fits = IntegerRange(e.type);
+      return value.first < fits.first || value.second > fits.second;
     }
     default: return true;
   }
@@ -1825,7 +1889,7 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   CheckStack();
   if (node.op == Op::Column) {
     const auto field = std::ranges::find(input.schema.fields, node.name, &Field::name);
-    return field != input.schema.fields.end() && input.values[field - input.schema.fields.begin()]->left;
+    return field != input.schema.fields.end() && IsComputed(*input.values[field - input.schema.fields.begin()]);
   }
   size_t uses = 0;
   for (const auto* part : {&node.left, &node.right, &node.otherwise}) if (*part) uses += ComputedUses(**part, input);
@@ -1843,51 +1907,55 @@ uint64_t MostRepeated(const BoundPlan& plan) {
   return most;
 }
 // From how many on computed columns get a stage of their own, and how many are too many where that
-// is not possible: the query would neither end nor notice that it is cancelled.
-constexpr uint64_t kRepeatedNodes = 256, kMostRepeated = uint64_t{1} << 24;
+// is not possible. A node takes up to 0.5 ms for a batch of 32,768 rows, so a batch then takes two
+// minutes, but a table of a few rows only 40 ms.
+constexpr uint64_t kRepeatedNodes = 256, kMostRepeated = uint64_t{1} << 18;
 
-// The same columns, but with the computed ones in a stage of their own, so that expressions read
-// their results. The stage computes every row, also those that a CASE or a filter above it would
-// skip. So a column that can fail stays an expression, now over the columns that the stage passes
-// on. Nothing if there is no other computed column.
+// The same columns, but with what they compute in a stage of its own, so that expressions read the
+// results. The stage computes every row, also those that a CASE or a filter above it would skip.
+// So what can fail on a row stays an expression, and only the parts of it that cannot fail go into
+// the stage. Nothing if there are none.
 std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
   ExprWalk walk;
-  const auto stays = [&](const BoundExpr& value) { return !value.left || walk.Of(value).can_fail; };
-  if (std::ranges::all_of(input.values, [&](const auto& value) { return stays(*value); })) return {};
   auto inner = input;
   inner.values.clear();
   inner.schema.fields.clear();
-  std::unordered_map<size_t, size_t> passed;  // from the columns that `input` reads
-  const auto emit = [&](std::shared_ptr<const BoundExpr> value, Field field) {
+  bool computes = false;
+  std::unordered_map<size_t, std::shared_ptr<const BoundExpr>> columns;
+  ExprCopies above;  // How the expressions above the stage read each part.
+  const auto emit = [&](const std::shared_ptr<const BoundExpr>& value) {
+    const auto slot = inner.values.size();
+    inner.values.push_back(value);
     // Nobody refers to these names. The columns above keep theirs.
-    field.name = std::to_string(inner.values.size());
-    inner.values.push_back(std::move(value));
-    inner.schema.fields.push_back(std::move(field));
-    return inner.values.size() - 1;
+    inner.schema.fields.push_back({std::to_string(slot), value->type, value->nullable});
+    return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, slot});
   };
-  std::unordered_set<const BoundExpr*> searched;
-  const auto find_columns = [&](auto& self, const std::shared_ptr<const BoundExpr>& e) -> void {
+  const auto read = [&](auto& self, const std::shared_ptr<const BoundExpr>& e) -> std::shared_ptr<const BoundExpr> {
     CheckStack();
-    if (!e || !searched.insert(e.get()).second) return;
-    if (e->op == Op::Column && !passed.contains(e->column))
-      passed.emplace(e->column, emit(e, {{}, e->type, e->nullable}));
-    self(self, e->left);
-    self(self, e->right);
-    self(self, e->otherwise);
-    for (const auto& field : e->fields) self(self, field);
+    if (!e || e->op == Op::Literal || e->op == Op::TypedNull) return e;
+    if (const auto known = above.find(e.get()); known != above.end()) return known->second;
+    std::shared_ptr<const BoundExpr> result;
+    if (e->op == Op::Column) {
+      auto& column = columns[e->column];
+      if (!column) column = emit(e);
+      result = column;
+    } else if (!walk.Of(*e).can_fail) {
+      result = emit(e);
+      computes = true;
+    } else {
+      auto copy = std::make_shared<BoundExpr>(*e);
+      copy->left = self(self, e->left);
+      copy->right = self(self, e->right);
+      copy->otherwise = self(self, e->otherwise);
+      for (auto& field : copy->fields) field = self(self, field);
+      result = std::move(copy);
+    }
+    above.emplace(e.get(), result);
+    return result;
   };
   std::vector<std::shared_ptr<const BoundExpr>> values;
-  ExprCopies copies;
-  for (size_t i = 0; i < input.values.size(); ++i) {
-    const auto& value = input.values[i];
-    if (!stays(*value)) {
-      const auto slot = emit(value, input.schema.fields[i]);
-      values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, slot}));
-      continue;
-    }
-    find_columns(find_columns, value);
-    values.push_back(RemapColumns(value, [&](size_t column) { return passed.at(column); }, copies));
-  }
+  for (const auto& value : input.values) values.push_back(read(read, value));
+  if (!computes) return {};
   auto outer = StageInput(inner);
   outer.schema = input.schema;
   outer.values = std::move(values);

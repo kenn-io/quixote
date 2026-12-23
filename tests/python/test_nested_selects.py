@@ -1,5 +1,6 @@
 """Nested selects that use a computed column several times. Each level multiplies an expression that is inserted into the next."""
 import functools
+import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -9,9 +10,19 @@ import quixote as qe
 LEVELS = 60  # Walked as a tree, 2^60 and 3^60 nodes.
 SUM = "k + k"
 CASE = "CASE WHEN k > 5 THEN k - 3 ELSE k + 4 END"
+# These operators can fail, but not with these operands.
+CHECKED = "abs((k + k) % 1000) // 3 + CAST(k % 100 AS TINYINT) + k % nullif(k % 7, 0)"
+
+
+def after(step):
+    """`k` after all levels, for k = 1, 2 and 3."""
+    return [functools.reduce(lambda k, _: k if k is None else step(k), range(LEVELS), k) for k in (1, 2, 3)]
+
+
 EXPECTED = {
     SUM: [2**60, 2 * 2**60, 3 * 2**60],
-    CASE: [functools.reduce(lambda k, _: k - 3 if k > 5 else k + 4, range(LEVELS), k) for k in (1, 2, 3)],
+    CASE: after(lambda k: k - 3 if k > 5 else k + 4),
+    CHECKED: after(lambda k: 2 * k % 1000 // 3 + k % 100 + k % (k % 7) if k % 7 else None),
 }
 
 
@@ -91,11 +102,45 @@ def test_the_error_is_the_same_as_without_a_stage(session, source):
         query.collect()
 
 
-@pytest.mark.parametrize("step", ["(k + k) % 1000003", "CAST(k AS DECIMAL(38, 0)) + CAST(k AS DECIMAL(38, 0))", "CASE WHEN x > 0 THEN 10 % x + k ELSE k END"])
+@pytest.mark.parametrize("step", ["(k + k) % (x + 1)", "CAST(k AS DECIMAL(38, 0)) + CAST(k AS DECIMAL(38, 0))",
+                                  "CASE WHEN x > 0 THEN 10 % x + k ELSE k END", "abs(k) + k"])
 def test_a_column_that_can_fail_is_refused_before_it_never_ends(session, source, step):
     query = ctes(f"SELECT {step} AS k, x FROM {{}}", source) + f"SELECT k FROM c{LEVELS}"
     with pytest.raises(qe.ResourceLimitError, match="repeat a computed column too often"):
         session.sql(query).collect()
+
+
+def test_a_record_of_its_own_fields_is_refused_as_well(session):
+    value = session.from_arrow(pa.table({"v": [{"a": 1}]}))
+    with pytest.raises(qe.ResourceLimitError, match="repeat a computed column too often"):
+        for _ in range(LEVELS):
+            value = value.select(qe.struct_(a=qe.col("v").struct_field("a"), b=qe.col("v").struct_field("a")).alias("v"))
+
+
+def test_a_long_expression_notices_a_cancel(session):
+    # One batch would take about a minute.
+    table = pa.table({"k": pa.array(range(32768), pa.int64()), "x": pa.array([3] * 32768, pa.int64())})
+    reading = threading.Event()
+
+    def batches():
+        reading.set()
+        yield from table.to_batches()
+
+    query = session.from_arrow(pa.RecordBatchReader.from_batches(table.schema, batches()))
+    for _ in range(15):
+        query = query.select(((qe.col("k") + qe.col("k")) % qe.col("x")).alias("k"), qe.col("x"))
+    errors = []
+
+    def run():
+        try: query.collect()
+        except Exception as error: errors.append(type(error))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    reading.wait()
+    session.cancel()
+    thread.join()
+    assert errors == [qe.CancelledError]
 
 
 def test_a_few_levels_stay_one_select(session, source):
