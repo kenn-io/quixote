@@ -1206,7 +1206,7 @@ Shaped ShapeOf(const BoundVal& value) {
   if (!value.is_untyped_null) return {value.type, value.untyped_parts};
   auto untyped = std::make_shared<Untyped>();
   CollectUntypedParams(value, untyped->params);
-  return {Type::Int32, std::move(untyped)};
+  return {untyped->params.empty() ? Type::Int32 : value.type, std::move(untyped)};
 }
 
 // The common type of values of which some are nested. Those without a type do not count.
@@ -1214,11 +1214,16 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
   detail::CheckStack();
   std::vector<const Shaped*> typed;
   auto none = std::make_shared<Untyped>();
+  Type stand_in = Type::Int32;  // of a parameter, the one that the planner tries just now
   for (const auto& value : values) {
-    if (!HasNoType(value.untyped)) typed.push_back(&value);
-    else for (const size_t param : value.untyped->params) AppendUniqueParam(none->params, param);
+    if (!HasNoType(value.untyped)) {
+      typed.push_back(&value);
+      continue;
+    }
+    if (!value.untyped->params.empty()) stand_in = value.type;
+    for (const size_t param : value.untyped->params) AppendUniqueParam(none->params, param);
   }
-  if (typed.empty()) return {Type::Int32, std::move(none)};
+  if (typed.empty()) return {stand_in, std::move(none)};
   const auto all = [&](auto is) { return std::ranges::all_of(typed, [&](const Shaped* v) { return is(v->type); }); };
   if (all([](const Type& t) { return t.is_list(); })) {
     std::vector<Shaped> items;
@@ -1255,7 +1260,11 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
 // The parameters among the parts without a type get the types that these have in `type`.
 void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>& untyped, const Type& type) {
   detail::CheckStack();
-  if (HasNoType(untyped)) return RecordParamTypeIndices(st, untyped->params, type);
+  if (HasNoType(untyped)) {
+    // INTEGER can also mean that nothing has decided yet.
+    for (const size_t param : untyped->params) RecordParamIndex(st, param, type, type == Type::Int32);
+    return;
+  }
   if (type.is_list()) {
     if (const auto item = PartOf(untyped, "")) RecordUntypedParams(st, item, type.value_field().type);
   } else if (type.id() == TypeId::kStruct) {

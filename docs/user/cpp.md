@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:19:05Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # C++
@@ -352,7 +352,8 @@ describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
 Pass a `Field` to either list constructor to preserve the item name, nullability
 and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
 on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
-constructs a non-null struct in the given order.
+constructs a non-null struct in the given order. `ListPack({Col("low"), Col("high")})`
+makes a list of these values in each row. They need a common type.
 
 Build a map with `Type::Map(key_type, item_type)`. The overload taking two
 fields preserves their names, nullability and metadata. The key field must

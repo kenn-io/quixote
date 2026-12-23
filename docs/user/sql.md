@@ -149,6 +149,17 @@ while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
 
+Write a list as `[1, 2]` or `ARRAY[1, 2]` and a struct as `{'name': 'a', 'size': 1}`, with
+any expressions in them. `list_value(...)` and `struct_pack(name := ...)` do the same.
+
+- The elements of a list get one common type, as the arms of a `CASE` do. Structs in a
+  list can have different fields, and a missing one is null.
+- `[]` and a `NULL` in a list or struct take the type of what they meet: another
+  value, a cast, or the column in `INSERT ... VALUES`. Otherwise they are `INTEGER`. A
+  subquery hands them on as `INTEGER`, so write `[]::DATE[]` in one.
+- Two structs that you compare need the same fields. DuckDB gives null to a field that
+  only one of them has.
+
 `INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
 `MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
 column in `CREATE TABLE`, and work in casts:

@@ -534,6 +534,30 @@ void CastsOfNestedValues() {
   CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
 }
 
+void ListsOfValues() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, true}}};
+  const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2, 3}, {10, {}, 30}})}));
+  const auto pair = ListPack({Col("x"), Col("y")});
+  const auto result = query.Select({pair.ListLength().Alias("n"), pair.ListElement(1).Alias("y"), pair.ListContains(Lit(int64_t{30})).Alias("has"),
+                                    ListPack({pair, ListPack({Col("x")})}).ListElement(-1).ListElement(0).Alias("x"),
+                                    IfElse(Col("x").Less(Lit(int64_t{3})), pair, ListPack({Col("x").Add(Lit(int64_t{5}))})).ListElement(-1).Alias("last")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{2, 2, 2}) && Values(result, 1) == (std::vector<Cell>{10, {}, 30}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{0, 0, 1}) && Values(result, 3) == (std::vector<Cell>{1, 2, 3}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{10, {}, 8}));
+  // An error of an element counts only in a row that is read.
+  const auto quotient = ListPack({Lit(int64_t{10}).IntDivide(Col("x").Subtract(Lit(int64_t{1})))}).ListElement(0);
+  CHECK(Values(query.Filter(Lit(int64_t{1}).Less(Col("x"))).Select({quotient}).Collect()) == (std::vector<Cell>{10, 5}));
+  bool threw = false;
+  try { (void)query.Select({quotient}).Collect(); } catch (const EngineError&) { threw = true; }
+  CHECK(threw);
+  // No values give a list of Int32, which a cast makes any other.
+  const auto none = query.Select({ListPack({}).Alias("a"), ListPack({}).Cast(Type::LargeList(Type::Utf8)).Alias("b")});
+  CHECK(none.schema().fields[0].type == Type::List(Type::Int32) && none.schema().fields[1].type == Type::LargeList(Type::Utf8));
+  CHECK(none.Collect().num_rows() == 3);
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -3386,6 +3410,7 @@ int main() {
     TryCastTests();
     CastsBetweenTextAndBytes();
     CastsOfNestedValues();
+    ListsOfValues();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
