@@ -379,16 +379,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       const bool wide = WideAggregate(expr);
-      // The bytes that a group stores are three loads away. Each step is fetched for a later row.
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
-      const auto& stored = groups.aggregate_storage.strings;
-      const auto ahead = [&](size_t row) { return &state[size_t(ids[std::min<size_t>(row, rows - 1)]) * aggregates + c]; };
       for (size_t r = 0; r < rows; ++r) {
-        if (prefetch) {
-          __builtin_prefetch(ahead(r + 24), 1, 1);
-          if (const auto* a = ahead(r + 16); a->count) __builtin_prefetch(&stored[a->sum], 1, 1);
-          if (const auto* a = ahead(r + 8); a->count) __builtin_prefetch(stored[a->sum].data(), 1, 1);
-        }
+        if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
                            wide ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage,

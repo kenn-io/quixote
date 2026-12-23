@@ -2937,6 +2937,37 @@ void PartitionedBitAggregates() {
       {"S:b", "S:b", "I:7", "I:7", "I:8070450532247928832"}, {"S:c", "S:c", "<NULL>", "<NULL>", "<NULL>"}}));
 }
 
+// A partition receives each group first as a context's finished state and then as single rows.
+// Both must count, in either order, and a row that a filter or a null leaves out must not.
+void PartitionedStoredRows() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"s", Type::Utf8, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const std::array<StringValue, 8> keys{"a", "b", "a", {}, "b", "c", "a", {}};
+  const std::array<StringValue, 8> texts{"twelve", "seven", "ten", "", {}, "none", "a value too long to be kept inline", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  const auto text = MakeStrings(budget, texts.size(), 4, [&](size_t i) { return texts[i]; });
+  const auto values = FixtureBatch({{schema.fields[2]}, {}}, {{12, 7, 10, -1, {}, {}, 9, 5}});
+  const auto batch = MakeBatch(budget, schema, keys.size(), std::array{key, text, Columns(values)[0]});
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto s = Col("s"), v = Col("v");
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, {batch, batch, batch})))
+      .GroupBy({Col("k")}, {s.StringAgg("+", {{"v"}}).Alias("joined"), s.ArgMin(v).Alias("least"),
+                            v.First({{"v", true, true}}).Alias("null_first"),
+                            v.Add(v).RegrSlope(v).Alias("slope"), CountRows().Alias("n")})
+      .Collect({.max_contexts = 2, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
+  const std::string far = "S:a value too long to be kept inline";
+  const std::string slope = "F:4611686018427387904", undefined = "F:9221120237041090560";  // 2 and NaN.
+  CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+      {"<NULL>", "S:++", "S:", "I:5", slope, "I:6"},
+      {"S:a", far + "+" + far.substr(2) + "+" + far.substr(2) + "+ten+ten+ten+twelve+twelve+twelve", far, "I:12", slope, "I:9"},
+      {"S:b", "S:seven+seven+seven", "S:seven", "<NULL>", undefined, "I:6"},
+      {"S:c", "S:none+none+none", "<NULL>", "<NULL>", "<NULL>", "I:3"}}));
+}
+
 // The same text keys reach a partition first as groups and then as rows.
 // The column, computed key and aggregate each have their own text in a row.
 void PartitionedTextKeysAcrossHandover() {
@@ -3610,6 +3641,7 @@ int main(int argc, char** argv) {
       PartitionedFilteredAndComputedInputs();
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
       PartitionedBitAggregates();
+      PartitionedStoredRows();
       PartitionedTextKeysAcrossHandover();
       TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();
