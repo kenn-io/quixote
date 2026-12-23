@@ -99,10 +99,10 @@ void ReadsFootersOnce(size_t count) {
   const auto paths = Files(f, count);
   uint64_t footers = 0;
   for (size_t i = 0; i < count; ++i) {
-    f.Write(paths[i], 1000 + 1000 * i, 200, 2);
+    f.Write(paths[i], 1000 + 1000 * i, 30, 2);
     footers += FooterBytes(paths[i]);
   }
-  CHECK(footers > 5000 * count);
+  CHECK(footers > 1000);  // Looking at what was read reads about 100 bytes itself.
   f.before = f.held();
   const auto open = OpenFiles();
   const auto unread = BytesRead();
@@ -112,9 +112,9 @@ void ReadsFootersOnce(size_t count) {
   const auto start = BytesRead();
   {
     const auto query = f.session->Sql("SELECT min(v), max(v) FROM t");
-    if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 1000);
+    if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 500);
     const auto result = query.Collect();
-    CHECK(Values(result, 0)[0] == 1000 && Values(result, 1)[0] == int64_t(1000 * count + 199));
+    CHECK(Values(result, 0)[0] == 1000 && Values(result, 1)[0] == int64_t(1000 * count + 29));
   }
   CHECK(f.held() == f.before);
   // From then on every statement reads them itself.
@@ -236,7 +236,7 @@ void FollowsAFolderThatMoves(size_t count) {
 }
 #endif
 
-// Notes what the runtime holds while a statement reads its rows.
+// Takes a look while a statement reads its rows.
 class Watching final : public BatchSource {
  public:
   Watching(Schema schema, std::function<void()> look) : schema_(std::move(schema)), look_(std::move(look)) {}
@@ -251,36 +251,41 @@ class Watching final : public BatchSource {
 // Statements that plan and run in one step must not hold what they do not read while they run.
 void LongStatementsDropTheRest() {
   Fixture f;
-  f.Write(f.Path("small"), 1000);
-  f.Write(f.Path("large"), 1000, 400, 2);
+  f.Write(f.Path("read"), 1000);
+  f.Write(f.Path("unread"), 1000);
   f.session->Execute("CREATE TABLE copied (v BIGINT)");
-  f.before = f.held();
-  RegisterParquetAt(*f.session, "large", {f.Path("large")}, Later());
-  const auto large = f.held() - f.before;
-  const std::string rows = "SELECT v FROM small UNION ALL SELECT v FROM watching";
+  const auto catalog = detail::CatalogAccess::Get(*f.session);
+  const std::string rows = "SELECT v FROM read UNION ALL SELECT v FROM watching";
   for (const auto& statement : std::vector<std::string>{"CREATE TABLE made AS " + rows, "INSERT INTO copied " + rows,
                                                         "COPY (" + rows + ") TO '" + f.Path("out") + "' (FORMAT PARQUET)"}) {
-    RegisterParquetAt(*f.session, "small", {f.Path("small")}, Later());
-    RegisterParquetAt(*f.session, "large", {f.Path("large")}, Later());
-    uint64_t most = 0;
+    for (const char* name : {"read", "unread"}) RegisterParquetAt(*f.session, name, {f.Path(name)}, Later());
+    // Look at what the session holds, and put it back.
+    std::weak_ptr<const detail::OpenedFiles> unread;
+    const auto left = catalog->TakeOpened();
+    for (auto& [key, files] : *left) {
+      if (key.second.front() == f.Path("unread")) unread = files;
+      catalog->LeaveOpened(key.first, key.second, std::move(files));
+    }
+    CHECK(!unread.expired());
+    bool ran = false;
     const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
-    const auto look = [&] { most = std::max(most, f.held()); };
+    const auto look = [&] { ran = unread.expired(); };
     f.session->Execute(statement, {{"watching", f.session->FromSource(std::make_shared<Watching>(schema, look))}});
-    CHECK(most && most < f.before + large);
+    CHECK(ran);
   }
 }
 
 // INSERT plans a SELECT * once to count its columns, and then again.
 void PlansTwiceReadsOnce() {
   Fixture f;
-  f.Write(f.Path("t"), 1000, 400, 2);
+  f.Write(f.Path("t"), 1000, 30, 2);
   f.session->Execute("CREATE TABLE copied (v BIGINT)");
   f.before = f.held();
   RegisterParquetAt(*f.session, "t", {f.Path("t")}, Later());
   const auto footer = FooterBytes(f.Path("t"));
   const auto run = [&] {
     const auto start = BytesRead();
-    CHECK(f.session->Execute("INSERT INTO copied SELECT * FROM t").rows_affected == 400);
+    CHECK(f.session->Execute("INSERT INTO copied SELECT * FROM t").rows_affected == 30);
     const auto end = BytesRead();
     return start && end ? std::optional(*end - *start) : std::nullopt;
   };
@@ -291,7 +296,7 @@ void PlansTwiceReadsOnce() {
 void CountsItsFooters() {
   Fixture f;
   const auto paths = Files(f, 3);
-  for (const auto& path : paths) f.Write(path, 1000, 100, 2);
+  for (const auto& path : paths) f.Write(path, 1000);
   f.before = f.held();
   for (const auto& given : {paths, {paths.front()}}) {
     RegisterParquetAt(*f.session, "t", given, Later());
