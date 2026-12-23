@@ -70,6 +70,7 @@ struct KeyDependency {
 
 struct KeyJoin;
 struct OuterJoin;
+struct JoinInputs;
 struct SourceRead;
 struct GroupedKeys;
 struct GroupFilter;
@@ -97,6 +98,9 @@ struct Relation {
   // over such a query. Keep the groups available for a later GROUP BY.
   std::shared_ptr<const GroupedKeys> grouped_keys;
   std::shared_ptr<const GroupFilter> group_filter;
+  // What an outer join, or the inner joins on one side of it, were planned from. Conditions that
+  // arrive later can still go below the join.
+  detail::TreePtr<const JoinInputs> inputs;
   // Subqueries in an expression add columns to these rows one after another. While `query` is
   // still `after`, `before` has the same rows without those columns, so that the next subquery
   // can read its outer columns there and not from all the joins before it.

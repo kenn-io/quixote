@@ -172,6 +172,9 @@ const std::vector<Accepted> kAccepted{
     {"SELECT @(x) FROM t WHERE id > 3", {-2, 0, 3}},
     {"SELECT a.id, @(b.x) FROM t a JOIN t b ON a.id < b.g", {{}, -2, 3}},
     {"SELECT * FROM (SELECT id, @(x) AS s FROM t) WHERE s > 2 AND id < 3", kEveryX},
+    // A condition above an outer join moves to its tables, but not below the calls in one.
+    {"SELECT a.s, b.id FROM (SELECT id, @(x) AS s FROM t) a LEFT JOIN t b ON a.id = b.id WHERE b.id > 2 AND a.s > 1", kEveryX},
+    {"SELECT a.s, b.id FROM (SELECT id, @(x) AS s FROM t) a FULL JOIN t b ON a.id = b.g AND a.s > 1 WHERE a.id > 1", kEveryX},
     {"SELECT @(x) FROM t UNION ALL SELECT @(x) FROM t WHERE id = 1", {{}, -5, -5, -2, 0, 3, 3}},
     {"SELECT @(CAST(2 AS BIGINT)) FROM t WHERE id < 3", {2, 2}},
     {"SELECT @(CAST(-7 AS BIGINT))", {-7}},
