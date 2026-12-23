@@ -12,6 +12,9 @@ std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<
 struct RowRange {
   size_t begin = 0, end = 0;
 };
+struct RowReach {
+  size_t before = 0, after = 0;
+};
 struct SortedInput {
   std::span<const Batch> batches;
   std::span<const size_t> starts;      // The first row of each batch.
@@ -33,6 +36,13 @@ class WindowFrames {
   WindowFrames(WindowFrames&&) noexcept;
   ~WindowFrames();
   static bool Handles(const WindowFunction& function);
+  // How many rows before and after a range of rows a function needs to evaluate the range by
+  // itself, in a window without partitions. Null if that takes more than `limit` rows on a side,
+  // or if it depends on the partition as a whole.
+  static std::optional<RowReach> Reach(const WindowFunction& function, Type input, size_t limit);
+  // The row to start from for results from `first` on that are the same to the last bit as if
+  // every row before had been evaluated too. That matters for floating-point folds alone.
+  static size_t StartFor(const WindowFunction& function, Type input, size_t first);
   // Adds the state that each context keeps, apart from what grows with a partition.
   static void AddWorking(WorkingBound& bound, const WindowPlan& window);
   // The results of one function for `count` rows from `first` on. Their partitions must be complete.
