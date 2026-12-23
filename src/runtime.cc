@@ -84,11 +84,13 @@ struct RuntimeState : MemoryObserver {
 #endif
   }
 
+  bool OnWorker() const noexcept { return (cpu && cpu->IsWorker()) || (io && io->IsWorker()); }
+
   void CheckExternal() const {
     if (IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
     }
-    if ((cpu && cpu->IsWorker()) || (io && io->IsWorker())) {
+    if (OnWorker()) {
       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
     }
   }
@@ -1067,7 +1069,15 @@ Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
 }
 Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::SessionState> state)
     : runtime_(std::move(runtime)), state_(std::move(state)) {}
-Session::~Session() { Close(); }
+Session::~Session() {
+  if (runtime_->state_->IsForkedChild() || !runtime_->state_->OnWorker()) {
+    Close();
+    return;
+  }
+  // The last owner was a source or a function of the host. A worker destroys it, and cannot wait.
+  state_->catalog->Close();
+  runtime_->state_->CancelSession(state_, true);
+}
 void Session::Cancel() noexcept {
   if (runtime_ && runtime_->state_->IsForkedChild()) return;
   runtime_->state_->CancelSession(state_, false);

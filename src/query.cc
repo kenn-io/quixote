@@ -44,7 +44,10 @@ struct StreamData {
       profiler.reset();
     }
   }
-  ~StreamData() { try { Close(); } catch (...) {} }
+  ~StreamData() {
+    try { Close(); }
+    catch (...) { if (!closed) query->Cancel(); }  // A worker cannot wait for the end.
+  }
   void Close() {
     if (closed || !query) return;
     if (query->IsForkedChild()) {

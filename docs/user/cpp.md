@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:27:15Z" }
 ---
 
 # C++
@@ -197,12 +197,13 @@ The program prints `lookup: eu.orders` and `total=55`.
   persistent view cannot use the catalog.
 - **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
   copy from it into tables of the session.
-- **Lifetime.** `UnregisterCatalog(name)`, a new registration of the name and
-  `Session::Close()` make the session drop the function. Queries that are already
-  planned keep working. These calls do not wait: a statement on another thread can
-  still call the function and holds it until the statement ends. So let the function
-  own what it uses, for example through a `std::shared_ptr`. The session is the
-  exception. Capture it by reference, or the two keep each other alive.
+- **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
+  session drop the function. Queries that are already planned keep working.
+  `Session::Close()` drops it too, and then no query of the session can start. None of
+  them waits for the function: a statement on another thread can still call it and
+  holds it until the statement ends. So let the function own what it uses, for example
+  through a `std::shared_ptr`. The session is the exception. Capture it by reference, or
+  the two keep each other alive.
 
 ## Call your own function
 
@@ -302,7 +303,8 @@ succeeds with a null array release callback.
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
 Call `Next()`, `WaitFor()` and `Close()` from your own threads, not inside a
-callback.
+callback. A stream that is destroyed inside a callback cancels its query and does
+not wait for the end.
 
 ## Window functions
 

@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:27:15Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -387,7 +387,8 @@ Blocking collection requires a caller outside that runtime's workers. Reject
 `Collect()` from an imported producer before submitting or consuming its child
 query. A worker also cannot take output from a collection started elsewhere, and
 the external consumer must still be able to finish it after that rejection.
-Creating a stream remains nonblocking.
+Creating a stream remains nonblocking. A worker that destroys a stream or the
+last reference to a session cancels their queries and does not wait for them.
 
 `cpu_threads=N` bounds simultaneously executing engine CPU tasks in one runtime,
 including decode, decompression, and operator work, excluding I/O workers and

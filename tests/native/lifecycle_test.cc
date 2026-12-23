@@ -116,6 +116,63 @@ void NestedCollectionRejectsBeforeWaiting() {
   CHECK(untouched == (std::vector<bool>{true, true}));
 }
 
+// Host code that a worker runs can start a stream and drop it. The query must end by itself.
+void WorkerDropsAStreamItStarted() {
+  const auto batch = FixtureBatch(Schema{{{"x", Type::Int64, false, {}}}, {}}, {{7}});
+  struct Endless final : BatchSource {
+    explicit Endless(Batch batch) : batch(std::move(batch)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override { return batch; }
+    void RequestCancel() noexcept override {}
+    Batch batch;
+  };
+  struct Parent final : BatchSource {
+    Parent(Query child, Batch batch) : child(std::move(child)), batch(std::move(batch)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (std::exchange(read, true)) return {};
+      auto stream = child.Stream();
+      return batch;
+    }
+    void RequestCancel() noexcept override {}
+    Query child;
+    Batch batch;
+    bool read = false;
+  };
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 1 << 20), all(runtime, 4 << 20);
+  const auto child = session.FromSource(std::make_shared<Endless>(batch));
+  CHECK(Values(session.FromSource(std::make_shared<Parent>(child, batch)).Collect()) == std::vector<Cell>{7});
+  // This query needs all the memory. It waits until the dropped one has given its part back.
+  const auto table = Table::FromBatches(batch.schema(), {batch});
+  CHECK(Values(all.FromTable(table).Sort({{"x"}}).Collect()) == std::vector<Cell>{7});
+}
+
+// A source can own its session. When the caller has dropped everything but the stream, the worker
+// that destroys the source destroys the session too.
+void WorkerDestroysTheSessionOfItsSource() {
+  const auto batch = FixtureBatch(Schema{{{"x", Type::Int64, false, {}}}, {}}, {{7}});
+  struct Owner final : BatchSource {
+    Owner(std::shared_ptr<Session> session, Batch batch) : session(std::move(session)), batch(std::move(batch)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override { return std::exchange(read, true) ? std::nullopt : std::optional(batch); }
+    void RequestCancel() noexcept override {}
+    std::shared_ptr<Session> session;
+    Batch batch;
+    bool read = false;
+  };
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  auto session = std::make_shared<Session>(runtime, 1 << 20);
+  const std::weak_ptr<Session> alive = session;
+  auto stream = session->FromSource(std::make_shared<Owner>(session, batch)).Stream();
+  session.reset();
+  runtime.reset();
+  const auto first = stream.Next();
+  CHECK(first && Values(Table::FromBatches(batch.schema(), {*first})) == std::vector<Cell>{7});
+  CHECK(!stream.Next());
+  CHECK(alive.expired());
+}
+
 class GatedSource : public BatchSource {
  public:
   explicit GatedSource(bool fail) : fail_(fail), batch_(FixtureBatch(
@@ -227,6 +284,8 @@ int main() {
   try {
     WorkerCannotConsumeAnExternalCollection();
     NestedCollectionRejectsBeforeWaiting();
+    WorkerDropsAStreamItStarted();
+    WorkerDestroysTheSessionOfItsSource();
     CancellationReadinessWaitsForSettlement(false);
     CancellationReadinessWaitsForSettlement(true);
     FailureWinsBeforeLaterCancellation();
