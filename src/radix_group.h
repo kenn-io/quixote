@@ -30,6 +30,8 @@ struct RadixGroupLayout {
     ExtendedScalar64,
     ExtendedDecimal128,
     ExtendedText,
+    // The bytes that a StoresBytes aggregate of a struct holds after this row alone.
+    RowState,
   };
   struct KeySlot {
     KeyKind kind;

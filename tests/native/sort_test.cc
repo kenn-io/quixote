@@ -1162,6 +1162,61 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A context that finishes a range takes the next one while an earlier range is still open. At
+// most one range for each context is unpublished, however long the first stays open and however
+// much input follows. All of them then leave in order.
+void WindowContextGoesOnBeforeEarlierRanges() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  // Sixty rows in twelve batches. A partition has four rows, so most cross into the next batch.
+  constexpr int64_t kRows = 60, kBatch = 5;
+  input->internal_sink = true;
+  input->max_buffered = kRows / kBatch;
+  std::vector<Cell> values, previous, numbers;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, v;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      k.push_back(i / 4);
+      v.push_back(i);
+      previous.push_back(i % 4 ? Cell{i - 1} : Cell{});
+      numbers.push_back(i % 4 + 1);
+    }
+    values.insert(values.end(), v.begin(), v.end());
+    input->PushBatch(FixtureBatch(schema, {k, v}));
+  }
+  input->finished = true;
+  input->Notify();
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Lag().Alias("prev"), RowNumber().Alias("n")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
+  std::vector<Batch> batches;
+  bool started = false;
+  size_t rounds = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!std::exchange(started, true)) {
+      CHECK(invoke(state, 0) == InvokeResult::Ready);
+      for (size_t context : {1, 2, 1, 2}) while (invoke(state, context) == InvokeResult::Ready) {}
+      CHECK(input->Count() == kRows / kBatch - 3 && !output->batch);
+    }
+    CHECK(++rounds < 100);
+    for (size_t context : {2, 1, 0}) invoke(state, context);
+    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return output->finished && !output->batch ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  {
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 1) == values);
+    CHECK(Values(result, 2) == previous);
+    CHECK(Values(result, 3) == numbers);
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // State for each context would exceed the budget. A few rows in one partition need none of it.
 void SmallWindowBudgetWithManyContexts() {
   using namespace quixote::detail;
@@ -3320,6 +3375,7 @@ int main() {
   PartitionedWindowsAcrossSortChunks();
   WindowRangesFinishOutOfOrder(false);
   WindowRangesFinishOutOfOrder(true);
+  WindowContextGoesOnBeforeEarlierRanges();
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();

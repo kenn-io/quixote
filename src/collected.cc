@@ -20,14 +20,45 @@ void AppendSized(std::pmr::string& out, std::string_view bytes) {
   out.append(bytes);
 }
 
-void AppendNumber(std::pmr::string& out, const Type& type, Int128 lane) {
+// Calls put with the number as the C++ value that it is stored as.
+template <class Put>
+void StoreNumber(const Type& type, Int128 lane, Put put) {
   VisitCollectedType(type, [&](auto kind) {
     using T = decltype(kind);
-    if constexpr (std::is_same_v<T, double>) AppendBytes(out, std::bit_cast<double>(static_cast<int64_t>(lane)));
-    else if constexpr (std::is_same_v<T, float>) AppendBytes(out, Float32Value(lane));
-    else AppendBytes(out, static_cast<T>(lane));
+    if constexpr (std::is_same_v<T, double>) put(std::bit_cast<double>(static_cast<int64_t>(lane)));
+    else if constexpr (std::is_same_v<T, float>) put(Float32Value(lane));
+    else put(static_cast<T>(lane));
   });
 }
+
+// Appends small values to a string a few at a time. Growing the string for each one costs more
+// than all else that storing a row does.
+class SmallWriter {
+ public:
+  explicit SmallWriter(std::pmr::string& out) : out_(out) {}
+  template <class T>
+  void Put(const T& value) {
+    static_assert(sizeof(T) <= sizeof(buffer_));
+    if (used_ + sizeof(T) > sizeof(buffer_)) Flush();
+    std::memcpy(buffer_ + used_, &value, sizeof(T));
+    used_ += sizeof(T);
+  }
+  void PutSized(std::string_view bytes) {
+    if (bytes.size() > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
+    Put(static_cast<uint32_t>(bytes.size()));
+    Flush();
+    out_.append(bytes);
+  }
+  void Flush() {
+    out_.append(buffer_, used_);
+    used_ = 0;
+  }
+
+ private:
+  std::pmr::string& out_;
+  size_t used_ = 0;
+  char buffer_[128];
+};
 
 template <class T>
 T Take(const char*& at) {
@@ -150,6 +181,11 @@ double NumberAt(const Type& type, const Vector& values, uint64_t row) {
   };
   return type.scale() ? narrow(lane) / narrow(DecimalPower(type.scale())) : narrow(lane);
 }
+PairMoments PairAt(const BoundExpr& aggregate, const Vector& values, uint64_t row) {
+  const auto fields = aggregate.left->type.fields();
+  const auto number = [&](size_t f) { return NumberAt(fields[f].type, values.packed_fields[f], row); };
+  return PairMoments::Of(number(1), number(2));
+}
 // Null for too few pairs. A division by zero gives NaN, as in DuckDB.
 std::optional<double> Statistic(Op op, const PairMoments& m) {
   const auto n = static_cast<double>(m.count);
@@ -243,24 +279,27 @@ void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr
   const auto before = out.size();
   try {
     if (type.has_byte_offsets()) return AppendSized(out, *ReadString(values, row));
-    if (!type.is_nested()) return AppendNumber(out, type, ReadLane(values, row));
-    AppendBytes(out, uint32_t{0});
-    std::pmr::string cell(out.get_allocator());
-    for (size_t f = 1; f < type.fields().size(); ++f) {
-      const auto& field = type.fields()[f].type;
-      const auto value = CellAt(field, values.packed_fields[f], row);
-      out.push_back(value.valid);
-      if (!value.valid) continue;
+    if (!type.is_nested()) return StoreNumber(type, ReadLane(values, row), [&](auto value) { AppendBytes(out, value); });
+    SmallWriter writer(out);
+    writer.Put(uint32_t{0});
+    const auto fields = type.fields();
+    for (size_t f = 1; f < fields.size(); ++f) {
+      const auto& field = fields[f].type;
+      const auto& column = values.packed_fields[f];
+      const bool valid = IsValid(column, row);
+      writer.Put(static_cast<uint8_t>(valid));
+      if (!valid) continue;
       if (field.is_nested()) {
-        cell.clear();
-        AppendCell(cell, field, value);
-        AppendSized(out, cell);
+        std::pmr::string cell(out.get_allocator());
+        AppendCell(cell, field, CellAt(field, column, row));
+        writer.PutSized(cell);
       } else if (field.has_byte_offsets()) {
-        AppendSized(out, value.text);
+        writer.PutSized(*ReadString(column, row));
       } else {
-        AppendNumber(out, field, value.number);
+        StoreNumber(field, ReadLane(column, row), [&](auto value) { writer.Put(value); });
       }
     }
+    writer.Flush();
     const auto size = out.size() - before - sizeof(uint32_t);
     if (size > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "value too long to collect");
     const auto stored = static_cast<uint32_t>(size);
@@ -271,13 +310,17 @@ void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr
   }
 }
 
+void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& out) {
+  if (aggregate.op != Op::CoMoments) return CollectValue(aggregate.left->type, values, row, out);
+  const auto pair = PairAt(aggregate, values, row);
+  out.append(reinterpret_cast<const char*>(&pair), sizeof(pair));
+}
+
 void AddToStored(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& state) {
   const auto& type = aggregate.left->type;
   if (aggregate.op == Op::Collect) return CollectValue(type, values, row, state);
   if (aggregate.op == Op::CoMoments) {
-    const auto fields = type.fields();
-    const auto number = [&](size_t f) { return NumberAt(fields[f].type, values.packed_fields[f], row); };
-    const auto pair = PairMoments::Of(number(1), number(2));
+    const auto pair = PairAt(aggregate, values, row);
     if (state.empty()) return StoreMoments(pair, state);
     auto moments = LoadMoments(state);
     moments.Merge(pair);
