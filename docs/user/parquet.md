@@ -43,6 +43,10 @@ mixes the two. To read the new file, build the query again. A name registered
 with a path does that for every statement. One registered with
 `scan_parquet(...)` keeps the files it was built with.
 
+Registering a path reads the footers as well. The session keeps them, up to
+64 MiB, until its next statement that reads files. That statement uses them if
+the files have not changed, and drops the rest.
+
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
@@ -110,10 +114,11 @@ files are unsupported.
   raised, so it still sorts after the value. If one row group has no such prefix,
   as with 300 bytes of `0xFF`, the column has no maximum in any row group.
 - Quixote writes a page offset index for each column and a column index with
-  per-page bounds and null counts. It omits the column index when a bound
-  exceeds 256 bytes or the column chunk contains a NaN. A selective filter
-  can use these indexes to skip pages in the filter and projected columns,
-  even when their page boundaries differ. Unfiltered scans skip the indexes.
+  per-page bounds and null counts. Long page bounds are cut in the same way. It
+  omits the column index when the column chunk contains a NaN, or when a page has
+  no such maximum. A selective filter can use these indexes to skip pages in the
+  filter and projected columns, even when their page boundaries differ. Unfiltered
+  scans skip the indexes.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.

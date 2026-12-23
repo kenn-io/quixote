@@ -67,6 +67,7 @@ class FooterColumns {
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
+  size_t footer_bytes() const { return footer_bytes_; }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
     const auto* kept = columns_[column].load(std::memory_order_acquire);

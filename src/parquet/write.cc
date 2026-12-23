@@ -677,12 +677,11 @@ class ColumnEncoder {
       const auto [lo, hi] = std::ranges::minmax_element(values);
       if (!low_bytes_ || *lo < *low_bytes_) low_bytes_ = *lo;
       if (!high_bytes_ || *hi > *high_bytes_) high_bytes_ = *hi;
-      // Cutting UTF-8 or an inclusive maximum could exclude a value from its page.
-      if (lo->size() > 256 || hi->size() > 256) column_index_usable = false;
-      else {
-        lower_.assign(*lo);
-        upper_.assign(*hi);
-      }
+      // The index has no way to leave out the upper bound of a single page.
+      const auto cut = AppendByteBounds(lower_, type, *lo, *hi);
+      column_index_usable &= cut.has_upper;
+      upper_.assign(cut.Upper(lower_));
+      lower_.resize(cut.lower_size);
     } else if (!values.empty()) {
       const auto [low, high] = PackIntegers(type, values, raw_);
       const size_t width = raw_.size() / values.size();

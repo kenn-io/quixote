@@ -2,11 +2,13 @@
 
 Usage:
   uv run --no-sync python benchmarks/tpch/suite.py \\
-    --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/sf100 \\
+    --condition warm-session --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/sf100 \\
     --engines quixote,duckdb-metadata-cache,acero,datafusion-pushdown --threads 64,32,16,8,4,2,1 --runs 3
 
-Each engine runs in a fresh process for each thread count and writes JSON
-results to `<engine>-<threads>t.json`. On Linux with
+`--condition` says what a time means, as docs/benchmarking.md defines it. In a warm
+session, each engine runs in one process for each thread count, and every query once
+untimed. For a first run, `benchmarks/first_run.py` starts a process for every query.
+Results go to `<engine>-<threads>t-<condition>.json`. On Linux with
 `numactl`, `--pin physical` (the default there) binds each run to the first N
 physical cores of `--numa-node` and to that node's memory, so N threads means N
 cores. `suite.json` records the commands and source revision and, for each
@@ -21,14 +23,14 @@ commands). The other engines run as uv scripts with pinned versions.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+import dataclasses
 import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
 import re
-import resource
 import shutil
 import signal
 import subprocess
@@ -41,14 +43,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks import bench_client, file_reads, prepare_vortex
+from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS, ran_as_configured
+from benchmarks.first_run import disk_bytes_read
 from benchmarks.tpch import harness
+from benchmarks.tpch.spec import TPCH_SPECS
 from benchmarks.tpch.cpus import (
     allowed_cpus,
     background_cpus,
+    busiest_stretch,
     busy_cpu_seconds,
     children_cpu_seconds,
-    monitored_cpus,
+    socket_cpus,
     physical_cores,
     shared_machine,
     stop_children_too,
@@ -68,6 +74,8 @@ QUIXOTE_ENGINES = {
     "quixote-sql-vortex": ["--frontend", "sql", "--format", "vortex"],
 }
 ALL_ENGINES = (*QUIXOTE_ENGINES, "polars", *CONFIGURATIONS, "acero")
+# Controls of our own development. Nobody asked for their first run.
+WARM_ONLY = ("acero", "quixote-sql-vortex")
 
 
 def _shown(path: Path) -> str:
@@ -76,17 +84,25 @@ def _shown(path: Path) -> str:
     return str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
 
 
+def first_run_command(cmd: list[str], args: argparse.Namespace, queries: Iterable[int], out: Path) -> list[str]:
+    """Start a runner once for every query and run (benchmarks/first_run.py)."""
+    return ["uv", "run", "--no-project", "benchmarks/first_run.py", "--data-dir", _shown(args.data_dir),
+            "--queries", ",".join(map(str, queries)), "--runs", str(args.runs), "--out", _shown(out), "--", *cmd]
+
+
 def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Path) -> tuple[list[str], dict]:
     data = _shown(args.data_dir)
-    common = ["--data-dir", data, "--threads", str(threads), "--runs", str(args.runs), "--out", _shown(out)]
+    first_run = args.condition == FIRST_RUN
+    repeats = [] if first_run else ["--runs", str(args.runs), "--out", _shown(out)]
+    common = ["--data-dir", data, "--threads", str(threads), *repeats]
     env: dict[str, str] = {}
     if engine in QUIXOTE_ENGINES:
         cmd = [
             "uv", "run", "--no-sync", "python", "benchmarks/tpch/eval.py",
-            "--data-dir", data, "--mode", "benchmark", "--require-all", "--one-runtime",
-            "--threads", str(threads), "--io-threads", str(args.io_threads), "--runs", str(args.runs),
+            "--data-dir", data, "--mode", "benchmark", "--require-all", *([] if first_run else ["--one-runtime"]),
+            "--threads", str(threads), "--io-threads", str(args.io_threads), *repeats,
             "--memory-limit", args.memory_limit, "--query-memory-limit", args.query_memory_limit,
-            "--build-dir", _shown(args.build_dir), "--json-out", _shown(out),
+            "--build-dir", _shown(args.build_dir),
         ]
         cmd.extend(QUIXOTE_ENGINES[engine])
     elif engine == "polars":
@@ -102,10 +118,23 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
         cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_acero.py", *common]
     else:
         raise ValueError(f"unknown engine {engine}")
-    return cmd, env
+    return first_run_command(cmd, args, sorted(TPCH_SPECS), out) if first_run else cmd, env
 
 
-def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None, *, engine: str = "quixote") -> None:
+def check_quixote(args: argparse.Namespace, engine: str) -> dict:
+    """What eval.py checks in every process, once for all processes of a first run: the files and the build."""
+    from benchmarks.tpch import eval as quixote_eval
+
+    quixote_eval.verify_manifest(args.data_dir)
+    audit = dataclasses.asdict(quixote_eval.audit_build_simd(REPO_ROOT, args.build_dir))
+    if not audit["ok"]:
+        found = "; ".join([*audit["errors"], *audit["symmetry_gaps"]])[:500]
+        raise subprocess.CalledProcessError(1, engine, stderr=f"the audit of the build's vector code failed: {found}")
+    return audit
+
+
+def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None, *, engine: str = "quixote",
+                      audit: dict | None = None) -> None:
     """Add the harness report fields to eval.py's output, keeping its own fields."""
     report = json.loads(out.read_text())
     import quixote
@@ -125,6 +154,9 @@ def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None, *, 
             "one_runtime": report.get("one_runtime"),
         },
     )
+    if audit:
+        report["simd"] = audit
+        report["summary"].update(simd_ok=audit["ok"], simd_status=audit["status"])
     out.write_text(json.dumps(report, indent=2) + "\n")
 
 
@@ -151,7 +183,13 @@ def source_revision() -> dict:
     return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
 
 
-def is_complete_report(path: Path, engine: str, threads: int) -> bool:
+def has_parts(report: dict) -> bool:
+    """True when a first run says, for every query and process, how long registering and the query took."""
+    return all(len(q.get(part) or []) == report.get("runs") == len(q.get("samples_ms") or [])
+               for q in report["queries"] for part in ("register_ms", "query_ms"))
+
+
+def is_complete_report(path: Path, engine: str, threads: int, condition: str) -> bool:
     """True when `path` holds a validated, normalized, 22/22 passing engine report."""
     try:
         report = json.loads(path.read_text())
@@ -165,6 +203,7 @@ def is_complete_report(path: Path, engine: str, threads: int) -> bool:
     if (
         report.get("engine") != engine
         or report.get("threads") != threads
+        or report.get("condition") != condition
         or summary.get("passed") != 22
         or summary.get("failed") != 0
         or not isinstance(report.get("total_median_ms"), (int, float))
@@ -177,14 +216,14 @@ def is_complete_report(path: Path, engine: str, threads: int) -> bool:
     ) != (
         "plans" if engine == "quixote" else "sql", "vortex" if engine.endswith("-vortex") else "parquet",
         "--open-scans" in QUIXOTE_ENGINES[engine], "--declare-primary-keys" in QUIXOTE_ENGINES[engine],
-        True,
+        condition == WARM_SESSION,
     ):
         return False
     if not ran_as_configured(engine, report):
         return False
     if engine in QUIXOTE_ENGINES and summary.get("simd_ok") is not True:
         return False
-    return True
+    return condition == WARM_SESSION or has_parts(report)
 
 
 def dataset_fingerprint(manifest: dict) -> str:
@@ -203,6 +242,7 @@ def validate_resume_manifest(existing: dict, expected: dict) -> None:
     if not existing.get("runs"):
         return
     checks = [
+        ("condition", existing.get("condition"), expected["condition"]),
         ("data_scale", existing.get("data_scale"), expected["data_scale"]),
         ("dataset_sha256", existing.get("dataset_sha256"), expected["dataset_sha256"]),
         ("vortex_sha256", existing.get("vortex_sha256"), expected.get("vortex_sha256")),
@@ -241,11 +281,25 @@ def file_system(path: Path, mounts: str | None = None) -> str | None:
     return next((found[p] for p in (path, *path.parents) if p in found), None)
 
 
+def clock_ranges(cpufreq: Path = Path("/sys/devices/system/cpu/cpufreq")) -> list[list[int]]:
+    """The lowest and highest clock in MHz that the system allows for each kind of core, or nothing where Linux does not say."""
+    found = set()
+    for policy in cpufreq.glob("policy*"):
+        try:
+            low, high = (int((policy / f"cpuinfo_{end}_freq").read_text()) for end in ("min", "max"))
+        except OSError:
+            continue
+        found.add((round(low / 1000), round(high / 1000)))
+    return [list(pair) for pair in sorted(found)]
+
+
 def host_environment() -> dict:
     """What changes benchmark results on this host: kernel settings, and where engines write temporary files."""
     files = {
         "cpu_governor": "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
         "cpu_boost": "/sys/devices/system/cpu/cpufreq/boost",
+        "cpu_clock_driver": "/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver",
+        "cpu_energy_preference": "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
         "smt": "/sys/devices/system/cpu/smt/control",
         "transparent_hugepages": "/sys/kernel/mm/transparent_hugepage/enabled",
     }
@@ -255,6 +309,8 @@ def host_environment() -> dict:
             found[name] = Path(path).read_text().strip()
         except OSError:
             continue
+    if ranges := clock_ranges():
+        found["cpu_clock_ranges_mhz"] = ranges
     temporary = Path(runner_environment()["TMPDIR"])
     found["temporary_directory"] = _shown(temporary).replace(str(Path.home()), "~", 1)
     found["temporary_file_system"] = file_system(temporary)
@@ -321,7 +377,7 @@ def forget_outdated(out_dir: Path, manifest: dict, measured: Callable[[str, int]
     line of a chart could otherwise join results of two setups.
     """
     kept = {r["result"] for r in manifest["runs"] if r.get("result") and measured(r["engine"], r["threads"])}
-    for path in sorted(out_dir.glob("*-*t.json")):
+    for path in sorted(p for p in out_dir.glob("*-*t*.json") if not p.stem.endswith((".failed", ".tmp"))):
         if path.name not in kept:
             set_aside(path)
             print(f"set aside {path.name} (incomplete, unrecorded or of another setup)", flush=True)
@@ -347,7 +403,7 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
     for engine in engines:
         if engine not in CONFIGURATIONS or CONFIGURATIONS[engine].engine not in bench_client.CLIENTS:
             continue
-        ours = args.out_dir / f"{engine}-{threads}t.json"
+        ours = args.out_dir / result_name(engine, threads, args.condition)
         if not ours.exists():
             print(f"{engine} has no result at {threads} threads, so its client has nothing to be compared with", flush=True)
             continue
@@ -364,7 +420,7 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
         if pinned:
             cmd = ["numactl", f"--physcpubind={','.join(map(str, pinned))}", f"--membind={args.numa_node}", *cmd]
         if not args.lock:
-            wait_until_quiet(monitored_cpus(pinned), args.max_background_cpus, args.settle_timeout)
+            wait_until_quiet(socket_cpus(pinned), args.max_background_cpus, args.settle_timeout)
         print(f"== {engine} {threads}t through its own client", flush=True)
         with shared_machine(args.lock, args.max_background_cpus, args.settle_timeout) as (turn_env, lock_fd):
             run_engine(cmd, {**runner_environment(), **turn_env}, None, lock_fd)
@@ -391,7 +447,7 @@ def count_reads(engines: list[str], threads: int, args: argparse.Namespace, pinn
     for engine in engines:
         if engine.startswith(UNTRACED_ENGINES):
             continue
-        timed = args.out_dir / f"{engine}-{threads}t.json"
+        timed = args.out_dir / result_name(engine, threads, args.condition)
         if not timed.exists():  # It failed or ran into the time limit, which strace has not.
             print(f"{engine} has no result at {threads} threads, so its reads are not counted", flush=True)
             continue
@@ -427,7 +483,7 @@ def count_reads(engines: list[str], threads: int, args: argparse.Namespace, pinn
 
 def is_recorded_report(path: Path, engine: str, threads: int, manifest: dict) -> bool:
     """True when `path` is a complete report that the manifest records exactly once, unchanged."""
-    if not is_complete_report(path, engine, threads):
+    if not is_complete_report(path, engine, threads, manifest["condition"]):
         return False
     records = [r for r in manifest.get("runs", []) if r.get("result") == path.name]
     return (
@@ -435,6 +491,14 @@ def is_recorded_report(path: Path, engine: str, threads: int, manifest: dict) ->
         and (records[0]["engine"], records[0]["threads"]) == (engine, threads)
         and records[0].get("sha256") == hashlib.sha256(path.read_bytes()).hexdigest()
     )
+
+
+def disturbance(report: dict, limit: float | None) -> str:
+    """What other programs did during this run, if it was more than `limit` CPUs over any 20 seconds."""
+    most = busiest_stretch(report)
+    if limit is None or most is None or most <= limit:
+        return ""
+    return f"other programs kept {most:.2f} of the socket's CPUs busy over 20 seconds (limit {limit:g}); measure this again"
 
 
 def exit_with(failed: list[str], slowed: list[str]) -> None:
@@ -446,6 +510,8 @@ def exit_with(failed: list[str], slowed: list[str]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--condition", choices=tuple(TITLES), required=True,
+                        help="What is timed: the first run of each query in a new process, or a warm session")
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--engines", default=",".join(ENGINES))
@@ -490,6 +556,11 @@ def main() -> None:
         args.build_dir = default_build_dir()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
+    if args.condition == FIRST_RUN:
+        if unsupported := [e for e in engines if e in WARM_ONLY]:
+            parser.error(f"no first run for {', '.join(unsupported)}")
+        if args.check_clients:
+            parser.error("--check-clients compares warm sessions")
     thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]
     cores = physical_cores(args.numa_node) if args.pin == "physical" else []
     if args.pin == "physical" and not cores:
@@ -501,6 +572,7 @@ def main() -> None:
     manifest_path = args.out_dir / "suite.json"
     manifest: dict = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"runs": []}
     expected = {
+        "condition": args.condition,
         "data_scale": data_manifest["scale"],
         "dataset_sha256": dataset_fingerprint(data_manifest),
         **harness.dataset_origin(args.data_dir),
@@ -525,7 +597,7 @@ def main() -> None:
         write_manifest(manifest_path, manifest)
 
     forget_outdated(args.out_dir, manifest, lambda engine, threads: is_recorded_report(
-        args.out_dir / f"{engine}-{threads}t.json", engine, threads, manifest))
+        args.out_dir / result_name(engine, threads, args.condition), engine, threads, manifest))
     save_manifest()
 
     # An engine that timed out is not tried again at that thread count or below.
@@ -537,7 +609,7 @@ def main() -> None:
                 at = "" if threads == timed_out[engine] else f" at {timed_out[engine]} threads"
                 print(f"skip {engine} {threads}t (timed out{at})", flush=True)
                 continue
-            out = args.out_dir / f"{engine}-{threads}t.json"
+            out = args.out_dir / result_name(engine, threads, args.condition)
             if out.exists():
                 print(f"skip {out.name} (verified)", flush=True)
                 continue
@@ -550,17 +622,18 @@ def main() -> None:
             if pinned:
                 cpus = ",".join(str(c) for c in pinned)
                 cmd = ["numactl", f"--physcpubind={cpus}", f"--membind={args.numa_node}", *cmd]
-            watched = monitored_cpus(pinned)
+            watched = socket_cpus(pinned)
             try:
                 # With a lock, the runner waits for a quiet machine at the start of each turn.
                 background = None if args.lock else wait_until_quiet(
                     watched, args.max_background_cpus, args.settle_timeout)
             except RuntimeError as exc:
                 parser.exit(1, f"{engine} {threads}t: {exc}\n")
-            print(f"== {engine} {threads}t: {' '.join(cmd)}", flush=True)
+            print(f"== {engine} {threads}t, {TITLES[args.condition].lower()}: {' '.join(cmd)}", flush=True)
             load_before = os.getloadavg()
             started = time.time()
-            busy_before, own_before = busy_cpu_seconds(watched), children_cpu_seconds()
+            busy_before, own_before, read_before = busy_cpu_seconds(watched), children_cpu_seconds(), disk_bytes_read()
+            audit = None
             record = {
                 "engine": engine,
                 "threads": threads,
@@ -569,6 +642,7 @@ def main() -> None:
                 "cpus": pinned,
                 # Other processes are measured on these CPUs, against this many CPUs of capacity.
                 "monitored_cpus": watched,
+                "watched": "socket",
                 "capacity_cpus": len(pinned) or len(allowed_cpus()) or len(watched),
                 # Settings can change between the runs of a resumed suite.
                 "environment": host_environment(),
@@ -577,6 +651,8 @@ def main() -> None:
             }
             try:
                 with shared_machine(args.lock, args.max_background_cpus, args.settle_timeout) as (turn_env, lock_fd):
+                    if engine in QUIXOTE_ENGINES and args.condition == FIRST_RUN:
+                        audit = check_quixote(args, engine)
                     completed = run_engine(cmd, {**runner_environment(), **extra_env, **turn_env}, args.run_timeout,
                                            lock_fd)
                 if not completed:
@@ -587,10 +663,17 @@ def main() -> None:
                     save_manifest()
                     continue
                 if engine in QUIXOTE_ENGINES:
-                    normalize_quixote(tmp_out, args, len(pinned) or None, engine=engine)
-                if not is_complete_report(tmp_out, engine, threads):
+                    normalize_quixote(tmp_out, args, len(pinned) or None, engine=engine, audit=audit)
+                if not is_complete_report(tmp_out, engine, threads, args.condition):
                     raise RuntimeError(f"{engine} {threads}t produced an incomplete report")
                 tmp_out.replace(out)
+                if reason := disturbance(json.loads(out.read_text()), args.max_background_cpus):
+                    set_aside(out)
+                    print(f"{engine} {threads}t set aside: {reason}", flush=True)
+                    failed.append(f"{engine} at {threads} threads")
+                    manifest["runs"].append({**record, "status": "disturbed", "error": reason})
+                    save_manifest()
+                    continue
             except subprocess.CalledProcessError as exc:
                 # One engine that cannot run a query says nothing about the others.
                 if tmp_out.exists():
@@ -609,6 +692,7 @@ def main() -> None:
                 result=out.name,
                 sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
                 wall_s=round(wall, 1),
+                disk_read_bytes=disk_bytes_read() - read_before,
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )

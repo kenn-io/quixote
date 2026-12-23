@@ -234,7 +234,42 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
         "--partitions", "2",
         "--threads", "2",
     ])
-    monkeypatch.setattr(benchdb_runner, "_import_staged_quixote", lambda _path: qe)
+    events: list[str] = []
+
+    class _CountingRuntime:
+        def __init__(self, **kwargs) -> None:
+            events.append("runtime_init")
+            self._inner = qe.Runtime(**kwargs)
+
+        def __enter__(self):
+            events.append("runtime_enter")
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            events.append("runtime_exit")
+            return self._inner.__exit__(*exc)
+
+    class _CountingSession:
+        def __init__(self, runtime, **kwargs) -> None:
+            events.append("session_init")
+            self._inner = qe.Session(runtime, **kwargs)
+
+        def __enter__(self):
+            self._session = self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def register(self, name, source):
+            events.append("session_register")
+            return self._session.register(name, source)
+
+        def sql(self, statement):
+            return self._session.sql(statement)
+
+    wrapped_qe = types.SimpleNamespace(Runtime=_CountingRuntime, Session=_CountingSession)
+    monkeypatch.setattr(benchdb_runner, "_import_staged_quixote", lambda _path: wrapped_qe)
     benchdb_runner.main([
         "run",
         "--build-out", str(tmp_path / "build"),
@@ -248,6 +283,7 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
         "--memory-limit", "2 GiB",
         "--query-memory-limit", "1 GiB",
     ])
+    assert events == ["runtime_init", "runtime_enter", "session_init", "session_register", "runtime_exit"]
 
     # Partial query runs omit clickbench-total so subset sums cannot masquerade as a full 43-query total.
     records = json.loads((results_dir / "clickbench.json").read_text(encoding="utf-8"))
@@ -263,6 +299,7 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
         assert all(isinstance(v, float) and v > 0 for v in rec["stats"]["data"])
 
     # Full 43-query runs emit clickbench-q00..q42 plus clickbench-total equal to their per-iteration sum.
+    events.clear()
     full_results_dir = tmp_path / "results-full"
     benchdb_runner.main([
         "run",
@@ -276,6 +313,7 @@ def test_run_phase_writes_benchdb_records_with_verified_synthetic_corpus(
         "--memory-limit", "2 GiB",
         "--query-memory-limit", "1 GiB",
     ])
+    assert events == ["runtime_init", "runtime_enter", "session_init", "session_register", "runtime_exit"]
     full_records = json.loads((full_results_dir / "clickbench.json").read_text(encoding="utf-8"))
     assert [r["tags"]["name"] for r in full_records] == [
         *[f"clickbench-q{qid:02d}" for qid in range(43)],

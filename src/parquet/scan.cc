@@ -79,6 +79,13 @@ class LocalFile final : public VectoredFile {
     return Describe(current) && current.changed == version_.changed;
   }
   static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
+  // A file that changed less than two seconds before `now` could change again without a new
+  // time, because some file systems count in steps. FAT has no time of change.
+  static bool Settled(const Version& version, std::chrono::system_clock::time_point now) {
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;  // Of a FILETIME, since 1601.
+    const auto ticks = std::chrono::duration_cast<Ticks>(now.time_since_epoch()).count() + 116'444'736'000'000'000;
+    return std::max(version.written, version.changed) <= ticks - 2 * 10'000'000;
+  }
   bool SameContent() const override {
     Version current;
     return Describe(current) && current.size == version_.size && current.written == version_.written;
@@ -152,6 +159,11 @@ class LocalFile final : public VectoredFile {
   bool Unchanged() const {
     struct stat stat;
     return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
+  }
+  // A file that changed less than two seconds before `now` could change again without a new
+  // time, because some file systems count in steps. Some have no time of change of their own.
+  static bool Settled(const Version& version, std::chrono::system_clock::time_point now) {
+    return std::max(version.written, version.changed).first < std::chrono::system_clock::to_time_t(now) - 2;
   }
   static Version VersionAt(const std::string& path) {
     struct stat stat;
@@ -516,15 +528,17 @@ class Plan final : public ScanPlan {
  public:
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
        const std::optional<std::vector<std::string>>& columns, const Share& share)
-      : file(std::move(input)), bound(std::make_shared<BoundMetadata>(*file, ledger, columns, share)),
-        metadata(bound->data) {
-    if (const auto given = file->path(); !given.empty())
-      path = PathText(std::filesystem::absolute(PathFromText(std::string(given))));
-  }
+      : Plan(input, std::make_shared<BoundMetadata>(*input, ledger, columns, share)) {}
   Plan(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
        std::optional<std::vector<std::string>> columns, const Share& share)
       : bound(std::make_shared<BoundMetadata>(paths, ledger, std::move(columns), share)),
         metadata(bound->data) {}
+  // Over metadata that was read before. A scan of several files has no file here.
+  Plan(std::shared_ptr<File> input, std::shared_ptr<const BoundMetadata> bound)
+      : file(std::move(input)), bound(std::move(bound)), metadata(this->bound->data) {
+    if (const auto given = file ? file->path() : std::string_view(); !given.empty())
+      path = PathText(std::filesystem::absolute(PathFromText(std::string(given))));
+  }
 
   const FileLayout& Layout(const RowGroup& group) const {
     return file ? static_cast<const FileLayout&>(metadata) : bound->parts[group.file_index]->layout;
@@ -2676,8 +2690,54 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<M
 namespace quixote {
 namespace {
 
-Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
-                          std::optional<std::vector<std::string>> columns) {
+using detail::parquet_scan::LocalFile;
+
+// The footers that registering a table has read.
+struct OpenedParquet final : detail::OpenedFiles {
+  std::shared_ptr<const detail::parquet_scan::BoundMetadata> bound;
+  std::optional<LocalFile::Version> version;  // Of a single file. Several have theirs in `bound`.
+  uint64_t footer_bytes = 0;
+  uint64_t bytes() const override { return footer_bytes; }
+};
+
+// The footers of a new scan, unless one of the files could change without a trace. `now` is
+// from before the files were opened.
+std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Plan& plan,
+                                                 std::chrono::system_clock::time_point now) {
+  auto kept = std::make_shared<OpenedParquet>();
+  kept->bound = plan.bound;
+  if (plan.file) {
+    kept->version = static_cast<const LocalFile&>(*plan.file).version();
+    kept->footer_bytes = plan.metadata.columns->footer_bytes();
+    return LocalFile::Settled(*kept->version, now) ? kept : nullptr;
+  }
+  for (const auto& part : plan.bound->parts) {
+    if (!LocalFile::Settled(part->version, now)) return nullptr;
+    kept->footer_bytes += part->layout.columns->footer_bytes();
+  }
+  return kept;
+}
+
+// A scan over footers that were read before, or null if a file is not the same any more. The
+// paths may be relative, and the working directory may have changed.
+std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept, const std::vector<std::string>& paths) {
+  using detail::parquet_scan::Plan;
+  if (kept.version) {
+    auto file = std::make_shared<LocalFile>(paths.front());
+    if (file->version() != *kept.version) return {};
+    return std::make_shared<Plan>(std::move(file), kept.bound);
+  }
+  for (size_t f = 0; f < paths.size(); ++f) {
+    // The scan opens the files by the paths in `parts`.
+    const auto& part = *kept.bound->parts[f];
+    if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path ||
+        LocalFile::VersionAt(part.path) != part.version) return {};
+  }
+  return std::make_shared<Plan>(nullptr, kept.bound);
+}
+
+std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& expanded,
+                                              std::optional<std::vector<std::string>> columns) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
@@ -2686,24 +2746,35 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
     share.run = [&](size_t helpers, const std::function<void()>& work) {
       detail::RuntimeAccess::Share(binding, helpers, work);
     };
-  if (expanded.size() == 1) {
-    auto scan = detail::parquet_scan::MakeScan(
+  if (expanded.size() == 1)
+    return detail::parquet_scan::MakeScan(
         detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns),
         detail::parquet_scan::kRangeRows, share);
-    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
-  }
-  auto scan = std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns), share);
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+  return std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns), share);
 }
 
-void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded) {
+Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
+                          std::optional<std::vector<std::string>> columns) {
+  return detail::QueryAccess::Make(
+      session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns))));
+}
+
+void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
+                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  auto schema = ScanExpandedParquet(session, expanded, std::nullopt).schema();
-  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), std::move(expanded), std::move(schema), false);
+  const auto scan = OpenParquet(session, expanded, std::nullopt);
+  const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), expanded, plan.schema(), false);
+  detail::CatalogAccess::Get(session)->LeaveOpened("parquet", std::move(expanded), KeepFooters(plan, now));
 }
 
 }  // namespace
+
+void detail::parquet_scan::RegisterParquetAt(Session& session, std::string name, std::vector<std::string> paths,
+                                             std::chrono::system_clock::time_point now) {
+  RegisterExpandedParquet(session, std::move(name), std::move(paths), now);
+}
 
 Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns) {
@@ -2725,7 +2796,11 @@ void EnableParquetSql(Session& session) {
   detail::FileFormatSqlHooks hooks;
   // Catalog entries and read_parquet(...) pass already-expanded file paths; do not
   // re-run glob expansion on them or a deleted literal like file[1].parquet could match file1.parquet.
-  hooks.scan = [](const Session& s, const std::vector<std::string>& paths) {
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths,
+                  const std::shared_ptr<const detail::OpenedFiles>& opened) {
+    if (opened)
+      if (auto scan = UseFooters(static_cast<const OpenedParquet&>(*opened), paths))
+        return detail::QueryAccess::Make(s, std::make_shared<detail::Input>(std::move(scan)));
     return ScanExpandedParquet(s, paths, std::nullopt);
   };
   hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {

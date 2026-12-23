@@ -14,15 +14,25 @@
 #include "sink.h"
 
 namespace quixote::detail {
+struct HostFunction;
 
 std::string FoldAscii(std::string_view text);
 // Display name of a lower-case format name: "parquet" -> "Parquet".
 std::string FileFormatLabel(std::string_view format);
 
+// What a file format learned about files when they were registered, for the first statement that
+// reads them. Only the format knows what is inside. It holds no file open.
+struct OpenedFiles {
+  virtual ~OpenedFiles() = default;
+  virtual uint64_t bytes() const = 0;
+};
+using OpenedFilesMap = std::map<std::pair<std::string, std::vector<std::string>>, std::shared_ptr<const OpenedFiles>>;
+
 // SQL access to one file format: read_<format>(...), COPY ... (FORMAT <format>)
 // and registered file tables. Optional components install them per session.
 struct FileFormatSqlHooks {
-  std::function<Query(const Session&, const std::vector<std::string>&)> scan;
+  // The last argument may be null. The format has to check that the files are still the same.
+  std::function<Query(const Session&, const std::vector<std::string>&, const std::shared_ptr<const OpenedFiles>&)> scan;
   std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
   std::function<SinkExecution(const Query&, const std::string&, std::string_view compression, bool overwrite,
                               ExecutionOptions, const std::function<bool()>& cancelled)>
@@ -150,13 +160,17 @@ using CatalogFunction = std::function<std::optional<Query>(std::string_view sche
 // By case-folded name. Null stands for none.
 using HostCatalogs = std::map<std::string, std::shared_ptr<const CatalogFunction>>;
 
-// One consistent view of a session's temporary and main schemas and its host
-// catalogs, taken once per statement so every table reference in it reads the same
+// By case-folded name. Null stands for none.
+using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
+
+// One consistent view of a session's temporary and main schemas, its host functions and
+// its host catalogs, taken once per statement so every table reference in it reads the same
 // versions.
 struct CatalogSnapshot {
   std::shared_ptr<const DatabaseCatalog> temp_catalog, main_catalog;
   DatabaseCatalog::Version temp, main;
   std::shared_ptr<const HostCatalogs> hosts;
+  std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const CatalogFunction> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
@@ -205,6 +219,8 @@ class SessionCatalog {
   bool Unregister(std::string_view name);
   void RegisterHost(std::string_view name, CatalogFunction resolve);
   bool UnregisterHost(std::string_view name);
+  void RegisterFunction(HostFunction function);
+  bool UnregisterFunction(std::string_view name);
   CatalogSnapshot Snapshot() const;
   void CheckOpen() const;
   void Close() noexcept;
@@ -213,13 +229,25 @@ class SessionCatalog {
   FileFormatSqlHooks GetFormatHooks(std::string_view format);
   void SetFormatHooks(std::string format, FileFormatSqlHooks hooks);
 
+  // Registering files reads their metadata, and the next statement needs it again. It takes
+  // everything that is here and drops what it does not read, so nothing stays for long. Until
+  // then a session holds at most kMostOpenedBytes. Files beyond that are read twice. Null
+  // files remove what an earlier registration of the same paths has left.
+  static constexpr uint64_t kMostOpenedBytes = 64 << 20;
+  void LeaveOpened(std::string format, std::vector<std::string> paths, std::shared_ptr<const OpenedFiles> files);
+  OpenedFilesMap TakeOpened() noexcept;
+
  private:
   bool owns_database_;
   mutable std::mutex admission_;
   bool closed_ = false;
   std::shared_ptr<const HostCatalogs> hosts_;
+  std::shared_ptr<const HostFunctions> functions_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
+  std::mutex opened_mutex_;
+  OpenedFilesMap opened_;
+  uint64_t opened_bytes_ = 0;
 };
 
 // Internal access for file-format hooks, ADBC shared catalogs, and SQL planner.
@@ -245,6 +273,8 @@ struct CatalogAccess {
 namespace quixote::sql {
 // Resolves the live schema of a catalog object against one snapshot (re-binding views
 // so metadata agrees with query output after base table replacement).
+// Fails unless a host can register a function by this name.
+void CheckFunctionName(const Session& session, const std::string& name);
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
                                   const detail::StoredCatalogObject& obj, bool is_temp);
 }  // namespace quixote::sql

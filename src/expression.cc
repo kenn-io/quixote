@@ -3,6 +3,7 @@
 #include "time_format.h"
 #include "regex_engine.h"
 #include "window_frame.h"
+#include "host_function.h"
 #include "collected.h"
 #include "kernels_ext.h"
 
@@ -263,6 +264,53 @@ Expr Expr::Log10() const { return detail::ExprAccess::Make({detail::Op::Log10, {
 Expr Expr::Log2() const { return detail::ExprAccess::Make({detail::Op::Log2, {}, 0, Type::Float64, node_}); }
 Expr Expr::Exp() const { return detail::ExprAccess::Make({detail::Op::Exp, {}, 0, Type::Float64, node_}); }
 Expr Expr::Sign() const { return detail::ExprAccess::Make({detail::Op::Sign, {}, 0, Type::Int8, node_}); }
+static Expr MathCall(detail::MathFunction function, std::shared_ptr<const detail::ExprNode> node) {
+  return detail::ExprAccess::Make({detail::Op::MathFunction, {}, static_cast<int64_t>(function), Type::Float64, std::move(node)});
+}
+Expr Expr::Sin() const { return MathCall(detail::MathFunction::Sin, node_); }
+Expr Expr::Cos() const { return MathCall(detail::MathFunction::Cos, node_); }
+Expr Expr::Tan() const { return MathCall(detail::MathFunction::Tan, node_); }
+Expr Expr::Cot() const { return MathCall(detail::MathFunction::Cot, node_); }
+Expr Expr::Asin() const { return MathCall(detail::MathFunction::Asin, node_); }
+Expr Expr::Acos() const { return MathCall(detail::MathFunction::Acos, node_); }
+Expr Expr::Atan() const { return MathCall(detail::MathFunction::Atan, node_); }
+Expr Expr::Sinh() const { return MathCall(detail::MathFunction::Sinh, node_); }
+Expr Expr::Cosh() const { return MathCall(detail::MathFunction::Cosh, node_); }
+Expr Expr::Tanh() const { return MathCall(detail::MathFunction::Tanh, node_); }
+Expr Expr::Asinh() const { return MathCall(detail::MathFunction::Asinh, node_); }
+Expr Expr::Acosh() const { return MathCall(detail::MathFunction::Acosh, node_); }
+Expr Expr::Atanh() const { return MathCall(detail::MathFunction::Atanh, node_); }
+Expr Expr::Cbrt() const { return MathCall(detail::MathFunction::Cbrt, node_); }
+Expr Expr::Degrees() const { return MathCall(detail::MathFunction::Degrees, node_); }
+Expr Expr::Radians() const { return MathCall(detail::MathFunction::Radians, node_); }
+Expr Expr::Atan2(Expr x) const {
+  return detail::ExprAccess::Make({detail::Op::Atan2, {}, 0, Type::Int64, node_, x.node_});
+}
+Expr Expr::IsNan() const { return detail::ExprAccess::Make({detail::Op::IsNan, {}, 0, Type::Int64, node_}); }
+Expr Expr::IsInfinite() const { return detail::ExprAccess::Make({detail::Op::IsInfinite, {}, 0, Type::Int64, node_}); }
+Expr Expr::IsFinite() const { return detail::ExprAccess::Make({detail::Op::IsFinite, {}, 0, Type::Int64, node_}); }
+Expr Expr::Gcd(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Gcd, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::Lcm(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Lcm, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::BitwiseAnd(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::BitwiseAnd, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::BitwiseOr(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::BitwiseOr, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::BitwiseXor(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::BitwiseXor, {}, 0, Type::Int64, node_, other.node_});
+}
+Expr Expr::BitwiseNot() const { return detail::ExprAccess::Make({detail::Op::BitwiseNot, {}, 0, Type::Int64, node_}); }
+Expr Expr::ShiftLeft(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::ShiftLeft, {}, 0, Type::Int64, node_, count.node_});
+}
+Expr Expr::ShiftRight(Expr count) const {
+  return detail::ExprAccess::Make({detail::Op::ShiftRight, {}, 0, Type::Int64, node_, count.node_});
+}
 Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int32, node_}); }
 Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
 Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
@@ -1181,6 +1229,27 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->type = node.op == Op::Sign ? Type::Int8 : Type::Float64;
         break;
       }
+      case Op::MathFunction: case Op::Atan2: {
+        constexpr const char* names[] = {"sin", "cos", "tan", "cot", "asin", "acos", "atan", "sinh", "cosh",
+                                         "tanh", "asinh", "acosh", "atanh", "cbrt", "degrees", "radians"};
+        name = node.op == Op::Atan2 ? "atan2" : names[node.value];
+        if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
+        result->type = Type::Float64;
+        break;
+      }
+      case Op::IsNan: case Op::IsInfinite: case Op::IsFinite:
+        name = node.op == Op::IsNan ? "is_nan" : node.op == Op::IsInfinite ? "is_infinite" : "is_finite";
+        if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
+        result->type = Type::Boolean;
+        break;
+      case Op::Gcd: case Op::Lcm: case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor:
+      case Op::BitwiseNot: case Op::ShiftLeft: case Op::ShiftRight:
+        name = node.op == Op::Gcd ? "gcd" : node.op == Op::Lcm ? "lcm" : node.op == Op::BitwiseAnd ? "bitwise_and" :
+               node.op == Op::BitwiseOr ? "bitwise_or" : node.op == Op::BitwiseXor ? "bitwise_xor" :
+               node.op == Op::BitwiseNot ? "bitwise_not" : node.op == Op::ShiftLeft ? "shift_left" : "shift_right";
+        if (!type.integer_bits()) throw EngineError(ErrorCode::Type, name + " requires integers");
+        result->type = type;  // a second operand can widen it below
+        break;
       case Op::Hour: case Op::Minute: case Op::Second:
         name = node.op == Op::Hour ? "hour" : node.op == Op::Minute ? "minute" : "second";
         if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, name + " requires Timestamp");
@@ -1366,8 +1435,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         throw EngineError(ErrorCode::Type, name + " requires integers");
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
-      if (node.op == Op::Power && !Numeric(rhs))
-        throw EngineError(ErrorCode::Type, "power requires numeric input");
+      if ((node.op == Op::Power || node.op == Op::Atan2) && !Numeric(rhs))
+        throw EngineError(ErrorCode::Type, name + " requires numeric input");
+      if (node.op >= Op::Gcd && node.op <= Op::ShiftRight) {
+        if (!rhs.integer_bits()) throw EngineError(ErrorCode::Type, name + " requires integers");
+        result->type = node.op <= Op::Lcm ? Type::Int64 : CommonInteger(type, rhs);
+      }
       if (node.op == Op::Concat && rhs.offset_width() == 8) result->type = rhs;
       if ((node.op == Op::Trim || node.op == Op::LTrim || node.op == Op::RTrim) && !rhs.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 characters to remove");
@@ -2080,6 +2153,28 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
   result.upstream = std::make_shared<BoundPlan>(std::move(projected));
   // Ordinary projections own output handoff, canonicalization and collection.
   return StageInput(result);
+}
+
+BoundPlan BindCall(const BoundPlan& input, std::shared_ptr<const HostFunction> function,
+                   const std::vector<Expr>& arguments, const std::string& name) {
+  const auto source = BindInput(input.schema);
+  auto call = std::make_shared<CallPlan>();
+  for (const auto& argument : arguments) {
+    const auto i = call->arguments.values.size();
+    auto value = Bind(ExprAccess::Get(argument), source, false);
+    if (arguments.size() != function->arguments.size() || value.field.type != function->arguments[i])
+      throw EngineError(ErrorCode::Internal, "a call's arguments differ from its declaration");
+    call->arguments.values.push_back(std::move(value.expr));
+    call->arguments.schema.fields.push_back({"arg" + std::to_string(i), function->arguments[i], true, {}});
+  }
+  auto plan = BindInput(input.schema);
+  for (size_t i = 0; i < plan.values.size(); ++i) call->pass_through.push_back(i);
+  plan.schema.fields.push_back({name, function->result, true, {}});
+  CheckNames(plan.schema);
+  call->function = std::move(function);
+  plan.call = std::move(call);
+  plan.upstream = std::make_shared<BoundPlan>(input);
+  return StageInput(plan);
 }
 
 namespace {

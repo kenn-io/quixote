@@ -200,12 +200,12 @@ and ADBC APIs, installed-artifact checks and the short user guide in
   workers. Arena capacity is an upper bound; measure actual enqueued-task
   concurrency. Do not change process-wide TBB controls to force a library's
   requested worker count.
-- Draw benchmark charts only from complete `benchmarks/tpch/suite.py` output.
+- Follow [How we benchmark](docs/benchmarking.md) for every comparison with
+  another engine, and say with each time whether it is a first run or a warm
+  session. Draw benchmark charts only from complete output of the suites.
   Never render one from placeholder or invented numbers, even to check a
-  layout: a picture of made-up results was once passed on as a measurement. Use
-  a real results directory, or assert on the SVG text in a test. Published
-  TPC-H sweeps run from a clean checkout with `--max-background-cpus`, so
-  `suite.json` shows the machine was quiet.
+  layout: a picture of made-up results was once passed on as a measurement.
+  Use a real results directory, or assert on the SVG text in a test.
 - Keep benchmark result files off `main` and off code branches. Commit a
   sweep's whole output directory to the orphan `benchmark-data` branch, and
   draw charts from a checkout of it at `build/benchmark-data`.
