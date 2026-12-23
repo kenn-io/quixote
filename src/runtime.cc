@@ -1081,6 +1081,7 @@ void QueryState::Fail(std::exception_ptr error) noexcept {
     std::lock_guard lock(runtime_->mutex);
     if (error) runtime_->FailLocked(*this, std::move(error));
   }
+  error = nullptr;  // In libc++ and on Windows, a move only copies it. See the end of RunCleanup.
   runtime_->PumpAfterStop();
 }
 
