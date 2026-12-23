@@ -3801,7 +3801,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
   for (size_t i = 0; i < rows.columns.size(); ++i)
     if (rows.columns[i].untyped_null) nulls.push_back(i);
   if (!nulls.empty() && !st.inferred_params) {
-    const auto types = TypesOfNulls(st, nulls.size(), [&](const std::vector<Type>& given) {
+    const auto plan = [&](const std::vector<Type>& given) {
       for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = given[i];
       std::vector<Type> found;
       (void)detail::QueryAccess::Iterate(seed(), [&](const Query& working) {
@@ -3811,7 +3811,27 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
         return working;
       }, false);
       return found;
-    });
+    };
+    std::optional<std::vector<Type>> types;
+    try {
+      types = TypesOfNulls(st, nulls.size(), plan);
+    } catch (const EngineError& error) {
+      // Every type gave this error. It can be about a NULL, such as a list function or a field of a struct, or
+      // about something else.
+      const std::string message = error.what(), folded = detail::FoldAscii(message);
+      const auto field = std::ranges::find_if(nulls, [&](size_t i) {
+        return folded.find("unknown column: " + detail::FoldAscii(names[i]) + ".") != std::string::npos;
+      });
+      if (field == nulls.end() && error.code() != ErrorCode::Type) throw;
+      std::string columns;
+      for (const auto i : nulls)
+        if (field == nulls.end() || i == *field) columns += (columns.empty() ? "'" : ", '") + names[i] + "'";
+      const bool one = field != nulls.end() || nulls.size() == 1;
+      throw EngineError(error.code(), message + (one ? ". Column " : ". Columns ") + columns + " of the recursive query '" + cte.name +
+                                          (one ? "' starts as a NULL without a type. If this is about it," :
+                                                 "' start as NULL without a type. If this is about one of them,") +
+                                          " write for example CAST(NULL AS TIMESTAMP)");
+    }
     if (!types)
       Fail(cte.pos, "column '" + names[nulls[0]] + "' of the recursive query '" + cte.name +
                         "' starts as a NULL without a type; write NULL::BIGINT, for example");
