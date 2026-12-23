@@ -183,10 +183,9 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
     return "invalid cast: a string cannot be converted to " + expr.type.ToString();
-  if (expr.op == Op::ParseBlob) return std::string(kInvalidBlobText);
-  if (expr.op == Op::DecodeUtf8)
-    return std::string("invalid cast: the bytes are not valid UTF-8") +
-           (expr.type.offset_width() < expr.left->type.offset_width() ? " or do not fit " + expr.type.ToString() : "");
+  if (expr.op == Op::ParseBlob || expr.op == Op::DecodeUtf8)
+    return (expr.op == Op::ParseBlob ? std::string(kInvalidBlobText) : "invalid cast: the bytes are not valid UTF-8") +
+           (expr.type.offset_width() < expr.left->type.offset_width() ? "; or a value is too long for " + expr.type.ToString() : "");
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
   if (expr.type.is_nested()) return "nested expression overflow";
