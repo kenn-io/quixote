@@ -1980,8 +1980,14 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     plan.schema.fields.push_back(std::move(binding.field));
   }
   CheckNames(plan.schema);
-  // Two uses can repeat something. One cannot, whatever the column contains.
-  if (std::ranges::any_of(expressions, [&](const Expr& e) { return ComputedUses(ExprAccess::Get(e), input) > 1; })) {
+  // Two uses can repeat something. One cannot, whatever the column contains. Most selects read a
+  // table or only name its columns, and need no search for each of them.
+  const auto repeats = [&](const Expr& e) {
+    const auto& node = ExprAccess::Get(e);
+    return node.op != Op::Column && ComputedUses(node, input) > 1;
+  };
+  if (std::ranges::any_of(input.values, [](const auto& value) { return IsComputed(*value); }) &&
+      std::ranges::any_of(expressions, repeats)) {
     if (const auto repeated = MostRepeated(plan); repeated > kRepeatedNodes) {
       if (const auto staged = StageComputed(input)) return BindSelect(*staged, expressions);
       if (repeated > kMostRepeated)
