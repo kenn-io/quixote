@@ -299,6 +299,11 @@ Type ParseSqlType(const ExprAst& cast_node) {
   if (name == "double" || name == "double precision" || name == "float8" || name == "float64") return Type::Float64;
   if (name == "bool" || name == "boolean") return Type::Boolean;
   if (name == "date" || name == "date32") return Type::Date32;
+  if (name == "timestamp_s") return Type::Timestamp(TimeUnit::Second);
+  if (name == "timestamp_ms") return Type::Timestamp(TimeUnit::Milli);
+  if (name == "timestamp_us") return Type::Timestamp(TimeUnit::Micro);
+  if (name == "timestamp_ns") return Type::Timestamp(TimeUnit::Nano);
+  if (name == "time_ns") return Type::Time(TimeUnit::Nano);
   if (name == "date64") return Type::Date64();
   if (name == "large_varchar" || name == "large_utf8") return Type::LargeUtf8();
 

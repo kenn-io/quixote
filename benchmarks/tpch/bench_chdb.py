@@ -23,6 +23,7 @@ denominator (`sum(volume)`) to `DOUBLE` because ClickHouse truncates
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import importlib.metadata
 from pathlib import Path
 import sys
@@ -33,10 +34,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import clickhouse
+from benchmarks import clickhouse, first_run
 from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.tpch import harness
-from benchmarks.tpch.spec import TPCH_TABLES
 
 
 def _sql_string(value: str) -> str:
@@ -52,6 +52,7 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--queries", help="Comma-separated query numbers, e.g. 1,6")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
@@ -61,13 +62,16 @@ def main() -> None:
 
     sess = chdb_session.Session()
     try:
-        for table in TPCH_TABLES:
-            path = _sql_string((data_dir / "tables" / f"{table}.parquet").as_posix())
-            sess.query(f"CREATE VIEW {table} AS SELECT * FROM file({path}, 'Parquet')")
+        def register(tables: Sequence[str]) -> None:
+            for table in tables:
+                path = _sql_string((data_dir / "tables" / f"{table}.parquet").as_posix())
+                sess.query(f"CREATE VIEW {table} AS SELECT * FROM file({path}, 'Parquet')")
 
         records = harness.time_queries(
             data_dir,
             lambda qid: sess.query(f"{queries[qid]} SETTINGS {settings}", "ArrowTable"),
+            register=register,
+            first_run=args.first_run,
             runs=args.runs,
             queries=harness.parse_queries(args.queries),
             normalize=harness.normalize_sql_result,
@@ -82,6 +86,7 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={
             "chdb_core": importlib.metadata.version("chdb-core"),
             "query_settings": settings,

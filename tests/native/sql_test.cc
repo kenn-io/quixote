@@ -699,6 +699,49 @@ void JoinsPushdownAndCteTests() {
   CHECK(IntValues(exc, 0) == (std::vector<std::optional<int64_t>>{3}));
 }
 
+// Threads divide a series into parts of 131,072 rows.
+void SeriesTests() {
+  Session s(MakeTestRuntime({4, 1, 64 << 20}), 48 << 20);
+  const auto rows = [&](const std::string& sql) { return s.Sql(sql).Collect().num_rows(); };
+  for (int n : {0, 1, 131071, 131072, 131073, 700000}) {
+    const auto series = "range(" + std::to_string(n) + ") r";
+    CHECK(rows("SELECT * FROM " + series) == n);
+    CHECK(rows("SELECT * FROM " + series + " WHERE r % 7 = 3") == (n + 3) / 7);
+    const auto sum = std::to_string(int64_t{n} * (n - 1) / 2);
+    CHECK(rows("SELECT 1 FROM (SELECT coalesce(sum(r), 0) AS a, count(*) AS c FROM " + series + ") q WHERE a = " + sum +
+               " AND c = " + std::to_string(n)) == 1);
+  }
+  CHECK(rows("SELECT * FROM range(1000000000000) LIMIT 5") == 5);
+  CHECK(rows("SELECT * FROM range(300000) a JOIN generate_series(299999, 0, -3) b ON a.a = b.b") == 100000);
+  // The next value after the last one would not fit the type.
+  const auto ends = [&](const std::string& arguments, const std::string& last) {
+    CHECK(rows("SELECT 1 FROM (SELECT count(*) AS c, min(n) AS a, max(n) AS b FROM generate_series(" + arguments +
+               ") n) q WHERE c = 300001 AND (a = " + last + " OR b = " + last + ")") == 1);
+  };
+  ends("9223372036854475807, 9223372036854775807", "9223372036854775807");
+  ends("-9223372036854475807 - 1, -9223372036854775807 - 1, -1", "-9223372036854775807 - 1");
+  ends("9223372036852675805, 9223372036854775807, 7", "9223372036854775805");
+
+  // 160 MB of numbers pass through 8 MiB, because no more than a batch per thread exists.
+  Session small(MakeTestRuntime({4, 1, 16 << 20}), 8 << 20);
+  CHECK(small.Sql("SELECT 1 FROM (SELECT count(*) AS c FROM range(20000000) r WHERE r % 2 = 0) q WHERE c = 10000000")
+            .Collect().num_rows() == 1);
+  // These would run for hours, so they can only end because they are cancelled.
+  for (const auto* sql : {"SELECT * FROM range(1000000000000)", "SELECT sum(r) FROM range(1000000000000) r"}) {
+    auto stream = small.Sql(sql).Stream();
+    const bool has_rows = std::string_view(sql).starts_with("SELECT *");
+    if (has_rows) CHECK(stream.Next()->num_rows() > 0);
+    detail::QueryAccess::CancelHandle(stream)();
+    bool cancelled = false;
+    try {
+      while (stream.Next()) {}
+    } catch (const EngineError& e) {
+      cancelled = e.code() == ErrorCode::Cancelled;
+    }
+    CHECK(cancelled);
+  }
+}
+
 void SharedCatalogAndDdlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   auto shared_db = std::make_shared<detail::DatabaseCatalog>();
@@ -3065,6 +3108,7 @@ int main() {
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();
   JoinsPushdownAndCteTests();
+  SeriesTests();
   SharedCatalogAndDdlTests();
   CatalogConsistencyTests();
   FailedRegistrationTests();

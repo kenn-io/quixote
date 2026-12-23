@@ -64,8 +64,8 @@ struct PageSummary {
   std::string_view Lower(std::string_view bounds) const { return bounds.substr(start, lower_size); }
   std::string_view Upper(std::string_view bounds) const { return bounds.substr(start + lower_size, upper_size); }
 };
-// The smallest and largest value of a column chunk as the footer stores them.
-// The bytes of both bounds follow each other in a buffer that all chunks share.
+// The smallest and largest value of a column chunk or a page as the file stores
+// them. The bytes of both bounds follow each other in a buffer that others share.
 struct ChunkBounds {
   size_t start = 0;
   uint16_t lower_size = 0, upper_size = 0;
@@ -90,7 +90,7 @@ void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int3
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,
     int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding, int32_t repetitions = 0, int32_t row_count = -1);
 int CompareBounds(Type, std::string_view, std::string_view);
-// Appends the footer bounds of a text or binary chunk to `out`. Long values are cut.
+// Appends the bounds of text or binary values to `out`. Long values are cut.
 ChunkBounds AppendByteBounds(std::pmr::string& out, Type, std::string_view low, std::string_view high);
 void AppendIndexes(ByteBuffer&, Type, std::span<const PageSummary>, std::string_view values, bool bounds, ColumnSummary&);
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,

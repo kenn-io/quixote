@@ -29,6 +29,8 @@ struct ScanWork {
 };
 struct ScanResult {
   ScanStatus status;
+  // Of a Ready slice without a `selection`: the projection's filters if it is filtering, and
+  // its outputs if not. The pipeline reads that many of them. With a `selection` it reads none.
   std::span<const Column> columns;
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
