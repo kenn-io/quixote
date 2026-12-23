@@ -7,10 +7,14 @@
 #include "test_platform.h"
 #include "utf8.h"
 #include "utf8_check.h"
+#include <algorithm>
+#include <array>
 #include <filesystem>
+#include <memory>
 #include <memory_resource>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace quixote;
 using namespace quixote::detail;
