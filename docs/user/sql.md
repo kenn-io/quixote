@@ -474,7 +474,9 @@ The SQL frontend runs seven main optimization passes:
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into
-  Parquet pruning and SIMD range selection.
+  Parquet pruning and SIMD range selection. A condition on the first table of a
+  `LEFT JOIN` filters that table before the join. If `WHERE` drops every row that
+  found no match, a `LEFT JOIN` is planned as a `JOIN`.
 - **Correlated subquery scoping and self-group rewrites.** Scopes correlated
   aggregate subqueries to matching outer keys when the outer side is smaller,
   and answers a subquery about a row's own group from the outer rows.

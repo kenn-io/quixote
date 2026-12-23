@@ -67,6 +67,7 @@ struct KeyDependency {
 
 struct KeyJoin;
 struct OuterJoin;
+struct JoinInputs;
 struct SourceRead;
 struct GroupedKeys;
 struct GroupFilter;
@@ -87,6 +88,9 @@ struct Relation {
   std::shared_ptr<const KeyJoin> key_join;
   // A left or right equijoin whose preserved input has a declared key.
   std::shared_ptr<const OuterJoin> outer_join;
+  // What an outer join, or the inner joins on one side of it, were planned from. Conditions that
+  // arrive later can still go below the join.
+  std::shared_ptr<const JoinInputs> inputs;
   // The table or registered query this relation reads, when it was built by
   // reading one. Use `ReadsWholeSource` to ask whether it is still only that.
   std::shared_ptr<const SourceRead> source;

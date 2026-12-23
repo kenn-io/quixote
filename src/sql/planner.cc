@@ -38,6 +38,19 @@ struct OuterJoin {
   Query joined;
 };
 
+// One join of two inputs as written, or the tables that inner joins connect. It describes a relation as
+// long as `joined` is still the query of that relation.
+struct JoinInputs {
+  // Null for inner joins with ON. Those can have any number of inputs, and `on` has all of their conditions.
+  std::optional<JoinType> type;
+  std::vector<Relation> inputs;
+  std::vector<ExprAst> on;
+  std::vector<std::string> using_columns;
+  Position pos{};
+  bool was_full = false;  // written as FULL JOIN; WHERE needs fewer of its rows
+  std::optional<Query> joined;
+};
+
 // ============================================================================
 // Synthetic Tables & Scope Helpers
 // ============================================================================
@@ -580,8 +593,8 @@ struct LeafEntry {
 };
 
 // True when `ref` is a single table or an inner/comma join. Its inner-join region is
-// planned together; outer-join subtrees inside it become leaves, so WHERE conjuncts can
-// still filter those leaves (above their outer joins) before the inner joins.
+// planned together; outer-join subtrees inside it become leaves until OpenOuterJoins
+// finds that WHERE makes one of them an inner join.
 bool IsContiguousInnerJoinTree(const TableRefAst& ref) {
   if (ref.kind != TableRefKind::Join) return true;
   return (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) && ref.using_cols.empty() &&
@@ -805,18 +818,23 @@ std::vector<ExprAst> ExtractCommonOrEqualities(const ExprAst& pred) {
   return common;
 }
 
+Relation FilterRelation(PlannerState& st, Relation rel, std::vector<ExprAst> preds);
+void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector<ExprAst>& preds);
+
+Expr BindCondition(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& columns) {
+  return CoerceTo(st, BindExpr(st, ast, columns, nullptr, nullptr, Type::Boolean), Type::Boolean, ast.pos).expr;
+}
+
 // Plan a contiguous inner/comma join region with single-table pushdown, OR factor
 // extraction, selective uncorrelated IN pushdown, and cost-based DPccp join ordering.
 Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
                          std::vector<ExprAst> preds, std::vector<ExprAst>& leftover_preds) {
   if (leaves.size() == 1) {
-    for (const auto& p : preds) {
-      if (ContainsSubquery(p)) { leftover_preds.push_back(p); continue; }
-      auto pb = CoerceTo(st, BindExpr(st, p, leaves[0].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
-      leaves[0].query = leaves[0].query.Filter(std::move(pb.expr));
-    }
-    return std::move(leaves[0]);
+    std::vector<ExprAst> own;
+    for (auto& p : preds) (ContainsSubquery(p) ? leftover_preds : own).push_back(std::move(p));
+    return FilterRelation(st, std::move(leaves[0]), std::move(own));
   }
+  OpenOuterJoins(st, leaves, preds);
 
   // Pass 1: push single-leaf predicates onto leaf scans; classify multi-leaf predicates.
   std::vector<MultiLeafPred> multi;
@@ -873,9 +891,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
         for (const auto& f : leaf_filters[i].filters) {
           auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
                              Type::Boolean, f.pos);
-          if (IsNonThrowingBound(leaves[i].columns, pb.expr)) {
-            leaves[i].query = leaves[i].query.Filter(std::move(pb.expr));
-          }
+          if (IsNonThrowingBound(leaves[i].columns, pb.expr)) leaves[i] = FilterRelation(st, std::move(leaves[i]), {f});
         }
       }
     }
@@ -948,14 +964,20 @@ std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation
   return names;
 }
 
-// Plan an explicit outer join (LEFT / RIGHT / FULL) or a USING or NATURAL join.
-Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
-  Relation left = PlanSingleTableRef(st, *ref.left);
-  Relation right = PlanSingleTableRef(st, *ref.right);
+// Join the two inputs of an outer join (LEFT / RIGHT / FULL) or of a USING or NATURAL join. When it is
+// planned `again`, its columns keep their physical names.
+Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnRef>* again = nullptr) {
+  Relation left = source.inputs[0], right = source.inputs[1];
+  const struct { JoinType join_type; Position pos; } ref{*source.type, source.pos};
+  const auto remember = [&](Relation out) {
+    source.joined = out.query;
+    out.inputs = std::make_shared<const JoinInputs>(std::move(source));
+    return out;
+  };
 
-  if (!ref.using_cols.empty() || ref.natural) {
+  if (!source.using_columns.empty()) {
     // USING (col1, col2, ...)
-    const auto using_cols = ref.natural ? NaturalJoinColumns(left, right, ref.pos) : ref.using_cols;
+    const auto& using_cols = source.using_columns;
     std::vector<std::string> lkeys, rkeys;
     std::vector<Expr> lproj, rproj;
     for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
@@ -1000,12 +1022,12 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       // Semi and anti joins output only the left input; there is no merged key.
       std::vector<Expr> left_only;
       for (const auto& c : left.columns) left_only.push_back(Col(c.physical));
-      return {joined.Select(std::move(left_only)), std::move(left.columns)};
+      return remember({joined.Select(std::move(left_only)), std::move(left.columns)});
     }
     if (ref.join_type == JoinType::RightSemi || ref.join_type == JoinType::RightAnti) {
       std::vector<Expr> right_only;
       for (const auto& c : right.columns) right_only.push_back(Col(c.physical));
-      return {joined.Select(std::move(right_only)), std::move(right.columns)};
+      return remember({joined.Select(std::move(right_only)), std::move(right.columns)});
     }
 
     // Output columns: coalesced USING columns first (unqualified, visible to SELECT *),
@@ -1015,7 +1037,7 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     for (const auto& up : pairs) {
       const auto& lc = left.columns[up.l_idx];
       const auto& rc = right.columns[up.r_idx];
-      std::string merged_p = st.FreshCol("__c");
+      std::string merged_p = again ? (*again)[out_cols.size()].physical : st.FreshCol("__c");
       Expr l_cast = lc.untyped_null ? LitNull(up.common) : SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
       Expr r_cast = rc.untyped_null ? LitNull(up.common) : SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
       const bool merged_untyped = lc.untyped_null && rc.untyped_null;
@@ -1049,7 +1071,7 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
       out_proj.push_back(Col(c.physical));
       out_cols.push_back(std::move(c));
     }
-    return {joined.Select(std::move(out_proj)), std::move(out_cols)};
+    return remember({joined.Select(std::move(out_proj)), std::move(out_cols)});
   }
 
   // Explicit ON predicate on outer join:
@@ -1057,34 +1079,30 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   // - Push LHS-only ON conjuncts to LHS for RIGHT JOIN
   // - Never push ON conjuncts on FULL JOIN
   std::vector<std::pair<ExprAst, ExprAst>> eqs;
-  std::vector<ExprAst> residuals;
-  if (ref.on) {
-    std::vector<const ExprAst*> cs;
-    SplitConjuncts(*ref.on, cs);
-    for (const ExprAst* c : cs) {
-      const bool touches_l = ReferencesInner(*c, left.columns);
-      const bool touches_r = ReferencesInner(*c, right.columns);
-      if (ref.join_type == JoinType::Left && touches_r && !touches_l) {
-        auto pb = CoerceTo(st, BindExpr(st, *c, right.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, c->pos);
-        right.query = right.query.Filter(std::move(pb.expr));
-        continue;
-      }
-      if (ref.join_type == JoinType::Right && touches_l && !touches_r) {
-        auto pb = CoerceTo(st, BindExpr(st, *c, left.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, c->pos);
-        left.query = left.query.Filter(std::move(pb.expr));
-        continue;
-      }
-      if (c->kind == ExprKind::Binary && c->text == "=" && c->args.size() == 2) {
-        const bool l0 = ReferencesInner(c->args[0], left.columns);
-        const bool r0 = ReferencesInner(c->args[0], right.columns);
-        const bool l1 = ReferencesInner(c->args[1], left.columns);
-        const bool r1 = ReferencesInner(c->args[1], right.columns);
-        if (l0 && !r0 && r1 && !l1) { eqs.emplace_back(c->args[0], c->args[1]); continue; }
-        if (r0 && !l0 && l1 && !r1) { eqs.emplace_back(c->args[1], c->args[0]); continue; }
-      }
-      residuals.push_back(*c);
+  std::vector<ExprAst> residuals, one_side;
+  for (const auto& c : source.on) {
+    const bool touches_l = ReferencesInner(c, left.columns);
+    const bool touches_r = ReferencesInner(c, right.columns);
+    const auto* side = ref.join_type == JoinType::Left && touches_r && !touches_l    ? &right
+                       : ref.join_type == JoinType::Right && touches_l && !touches_r ? &left
+                                                                                     : nullptr;
+    // FULL JOIN tests its conditions only on rows that meet the others. One that can fail stays there.
+    if (side && (!source.was_full || IsNonThrowingBound(side->columns, BindCondition(st, c, side->columns)))) {
+      one_side.push_back(c);
+      continue;
     }
+    if (c.kind == ExprKind::Binary && c.text == "=" && c.args.size() == 2) {
+      const bool l0 = ReferencesInner(c.args[0], left.columns);
+      const bool r0 = ReferencesInner(c.args[0], right.columns);
+      const bool l1 = ReferencesInner(c.args[1], left.columns);
+      const bool r1 = ReferencesInner(c.args[1], right.columns);
+      if (l0 && !r0 && r1 && !l1) { eqs.emplace_back(c.args[0], c.args[1]); continue; }
+      if (r0 && !l0 && l1 && !r1) { eqs.emplace_back(c.args[1], c.args[0]); continue; }
+    }
+    residuals.push_back(c);
   }
+  if (auto& side = ref.join_type == JoinType::Left ? right : left; !one_side.empty())
+    side = FilterRelation(st, std::move(side), std::move(one_side));
   std::vector<std::string> lkeys, rkeys;
   std::vector<Expr> lproj, rproj;
   for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
@@ -1119,6 +1137,7 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     res_expr = res_expr ? res_expr->And(std::move(rb.expr)) : std::move(rb.expr);
   }
   if (eqs.empty() && !res_expr) res_expr = Lit(true);
+  const auto type = eqs.empty() && ref.join_type == JoinType::Inner ? JoinType::Cross : ref.join_type;
 
   // Without keys, an outer join tests each pair once in either order, so an error in the condition
   // does not depend on it. The order matters more there: the input kept in memory cannot spill.
@@ -1128,8 +1147,8 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   const bool flip = !st.inferred_params && any_order &&
                     EstimateCardinality(left.query) < EstimateCardinality(right.query);
   Query joined = flip
-      ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(ref.join_type), res_expr)
-      : left.query.Join(right.query, lkeys, rkeys, ref.join_type, res_expr);
+      ? right.query.Join(left.query, rkeys, lkeys, FlipJoinType(type), res_expr)
+      : left.query.Join(right.query, lkeys, rkeys, type, res_expr);
   // Semi and anti joins output only the matching side's input.
   if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
     combined.resize(left.columns.size());
@@ -1151,7 +1170,242 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
           OuterJoin{std::move(left), std::move(right), std::move(lkeys), std::move(rkeys), out.query});
     }
   }
+  return remember(std::move(out));
+}
+
+// Plan an explicit outer join (LEFT / RIGHT / FULL) or a USING or NATURAL join.
+Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
+  JoinInputs source{.type = ref.join_type, .using_columns = ref.using_cols, .pos = ref.pos};
+  source.inputs.push_back(PlanSingleTableRef(st, *ref.left));
+  source.inputs.push_back(PlanSingleTableRef(st, *ref.right));
+  if (ref.natural) source.using_columns = NaturalJoinColumns(source.inputs[0], source.inputs[1], ref.pos);
+  if (ref.on) {
+    std::vector<const ExprAst*> on;
+    SplitConjuncts(*ref.on, on);
+    for (const auto* c : on) source.on.push_back(*c);
+  }
+  return PlanJoin(st, std::move(source));
+}
+
+// Plan inner joins on ON conditions without subqueries, and remember what they join.
+Relation PlanInnerJoins(PlannerState& st, std::vector<Relation> leaves, std::vector<ExprAst> on) {
+  JoinInputs source{.inputs = leaves, .on = on};
+  std::vector<ExprAst> leftover;
+  Relation out = PlanInnerRegion(st, std::move(leaves), std::move(on), leftover);
+  for (const auto& p : leftover) out.query = out.query.Filter(BindCondition(st, p, out.columns));
+  source.joined = out.query;
+  out.inputs = std::make_shared<const JoinInputs>(std::move(source));
   return out;
+}
+
+// The joins that `rel` still is the output of.
+const JoinInputs* InputsOf(const Relation& rel) {
+  return rel.inputs && SameQuery(rel.query, *rel.inputs->joined) ? rel.inputs.get() : nullptr;
+}
+
+void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) {
+  if (node.op == detail::Op::Column) names.insert(node.name);
+  if (node.left) CollectColumns(*node.left, names);
+  if (node.right) CollectColumns(*node.right, names);
+  if (node.otherwise) CollectColumns(*node.otherwise, names);
+  for (const auto& field : node.fields) CollectColumns(detail::ExprAccess::Get(field.second), names);
+}
+
+// What an expression can be in a row where the columns in `nulls` are null. For one that is not Boolean,
+// `yes` and `no` both stand for any value. Whatever is not known here can be anything.
+struct Outcomes {
+  bool yes = true, no = true, null = true;
+};
+Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string>& nulls) {
+  using detail::Op;
+  constexpr Outcomes kNull{false, false, true};
+  const auto of = [&](const auto& operand) { return operand ? OutcomesWithNulls(*operand, nulls) : Outcomes{}; };
+  const auto is_null = [](const Outcomes& o) { return !o.yes && !o.no; };
+  const auto left = of(e.left), right = of(e.right);
+  switch (e.op) {
+    case Op::Column: return nulls.contains(e.name) ? kNull : Outcomes{};
+    case Op::TypedNull: return kNull;
+    case Op::Literal: return e.type == Type::Boolean ? Outcomes{e.value != 0, e.value == 0, false} : Outcomes{true, true, false};
+    case Op::Alias: return left;
+    case Op::And: return {left.yes && right.yes, left.no || right.no, left.null || right.null};
+    case Op::Or: return {left.yes || right.yes, left.no && right.no, left.null || right.null};
+    case Op::Not: return {left.no, left.yes, left.null};
+    case Op::IsNull: return {left.null, left.yes || left.no, false};
+    case Op::IsNotNull: return {left.yes || left.no, left.null, false};
+    case Op::Between:  // `right` and `otherwise` are the bounds
+      if (is_null(left)) return kNull;
+      return {!is_null(right) && !is_null(of(e.otherwise)), true, true};
+    // Null if any operand is.
+    case Op::Less: case Op::LessEqual: case Op::Equal: case Op::NotEqual:
+    case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide: case Op::Modulo:
+    case Op::Negate: case Op::Abs: case Op::Cast: case Op::IsIn: case Op::InExprs:
+    case Op::Like: case Op::StartsWith: case Op::EndsWith: case Op::Contains:
+    case Op::Lower: case Op::Upper: case Op::Length: case Op::Substr: case Op::Trim:
+    case Op::Year: case Op::Month: case Op::Day: case Op::DateTrunc: case Op::DateAddDays: case Op::DateDiffDays:
+      return is_null(left) || is_null(right) ? kNull : Outcomes{};
+    default: return {};
+  }
+}
+
+// Where conditions on the output of a join go. The join itself may have to keep fewer rows with them.
+struct PlacedConditions {
+  JoinInputs source;
+  std::array<std::vector<ExprAst>, 2> below;
+  std::vector<ExprAst> above;
+};
+
+// A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
+// still have to hold further up, so they only tell which rows the join need not keep. An outer join
+// that keeps none becomes inner joins, which hold the conditions themselves.
+PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vector<ExprAst> preds,
+                                 const std::vector<Expr>& later) {
+  PlacedConditions out{.source = *rel.inputs};
+  auto& [source, below, above] = out;
+  std::array<std::set<std::string>, 2> columns;
+  for (size_t side = 0; side < 2; ++side)
+    for (const auto& c : source.inputs[side].columns) columns[side].insert(c.physical);
+  std::vector<Expr> bound;
+  for (auto& p : preds) {
+    bound.push_back(BindCondition(st, p, rel.columns));
+    SettleOnNames(st, p, {{rel.query, rel.columns}}, {0});
+  }
+
+  // Whether the join keeps a row of this side that has no match. The other side is all null there.
+  std::array keeps{source.type == JoinType::Left || source.type == JoinType::Full,
+                   source.type == JoinType::Right || source.type == JoinType::Full};
+  const bool outer = keeps[0] || keeps[1];
+  for (const auto* conditions : {&std::as_const(bound), &later})
+    for (const auto& p : *conditions)
+      for (size_t side = 0; side < 2; ++side)
+        keeps[side] = keeps[side] && OutcomesWithNulls(detail::ExprAccess::Get(p), columns[1 - side]).yes;
+  source.was_full = source.was_full || source.type == JoinType::Full;
+  if (outer) source.type = keeps[0] ? (keeps[1] ? JoinType::Full : JoinType::Left) : keeps[1] ? JoinType::Right : JoinType::Inner;
+  // Among other inner joins, a condition in ON that reads one table is tested on all rows of that table.
+  // One that can fail has to see only those that meet the rest of ON, so its join stays as it is.
+  const bool opens = outer && source.type == JoinType::Inner && source.using_columns.empty() &&
+                     std::ranges::all_of(source.on, [&](const ExprAst& c) {
+                       return IsNonThrowingBound(rel.columns, BindCondition(st, c, rel.columns));
+                     });
+
+  // A column that USING merged has the values of a side whose rows all have a match, or that is the only
+  // one with unmatched rows. Equal floating-point values can differ: 0.0 equals -0.0.
+  std::map<std::string, std::string> merged;
+  if (!keeps[0] || !keeps[1]) {
+    const auto& side = source.inputs[keeps[1] ? 1 : 0].columns;
+    for (size_t i = 0; i < source.using_columns.size() && !rel.columns[i].merged_from.empty(); ++i) {
+      const auto* c = ResolveColumn(side, "", source.using_columns[i], source.pos);
+      if (c->type == rel.columns[i].type && !c->untyped_null && !c->type.is_floating())
+        merged.emplace(rel.columns[i].physical, c->physical);
+    }
+  }
+
+  for (size_t i = 0; i < preds.size(); ++i) {
+    std::set<std::string> reads;
+    CollectColumns(detail::ExprAccess::Get(bound[i]), reads);
+    const bool safe = IsNonThrowingBound(rel.columns, bound[i]);
+    const auto fits = [&](size_t side) {
+      // Rows of this side that the join adds as nulls would stay.
+      if (keeps[1 - side]) return false;
+      // An error must come from a row that the condition would have seen above the join.
+      if (!safe && !(keeps[side] && above.empty())) return false;
+      return std::ranges::all_of(reads, [&](const std::string& name) {
+        const auto found = merged.find(name);
+        return columns[side].contains(found == merged.end() ? name : found->second);
+      });
+    };
+    const size_t side = fits(0) || (opens && safe) ? 0 : fits(1) ? 1 : 2;
+    if (side == 2) {
+      above.push_back(std::move(preds[i]));
+      continue;
+    }
+    ForEachColumn(preds[i], [&](ExprAst& c) {
+      if (const auto found = merged.find(c.physical); found != merged.end()) c.physical = found->second;
+    });
+    below[side].push_back(std::move(preds[i]));
+  }
+
+  if (opens) {
+    // The same as if the query had JOIN here, so the tables of both sides can be joined in any order.
+    JoinInputs inner;
+    for (auto& c : source.on) SettleOnNames(st, c, source.inputs, {0});
+    for (auto& input : source.inputs) {
+      if (const auto* joins = InputsOf(input); joins && !joins->type) {
+        inner.inputs.insert(inner.inputs.end(), joins->inputs.begin(), joins->inputs.end());
+        inner.on.insert(inner.on.end(), joins->on.begin(), joins->on.end());
+      } else {
+        inner.inputs.push_back(std::move(input));
+      }
+    }
+    for (auto* conditions : {&source.on, &below[0], &below[1]}) {
+      std::ranges::move(*conditions, std::back_inserter(inner.on));
+      conditions->clear();
+    }
+    source = std::move(inner);
+  }
+  return out;
+}
+
+Relation PlanPlaced(PlannerState& st, const Relation& rel, PlacedConditions placed) {
+  auto& [source, below, above] = placed;
+  for (size_t side = 0; side < 2; ++side)
+    if (!below[side].empty()) source.inputs[side] = FilterRelation(st, std::move(source.inputs[side]), std::move(below[side]));
+  Relation out = source.type ? PlanJoin(st, std::move(source), &rel.columns)
+                             : PlanInnerJoins(st, std::move(source.inputs), std::move(source.on));
+  for (const auto& p : above) out.query = out.query.Filter(BindCondition(st, p, out.columns));
+  return out;
+}
+
+// `rel` after `preds`, below the joins that it comes from where that is possible.
+Relation FilterRelation(PlannerState& st, Relation rel, std::vector<ExprAst> preds) {
+  const auto* joins = st.inferred_params || preds.empty() ? nullptr : InputsOf(rel);
+  if (joins && joins->type) return PlanPlaced(st, rel, PlaceConditions(st, rel, std::move(preds), {}));
+  if (joins) {
+    auto conditions = joins->on;
+    std::vector<ExprAst> above;
+    for (auto& p : preds)
+      (IsNonThrowingBound(rel.columns, BindCondition(st, p, rel.columns)) ? conditions : above).push_back(std::move(p));
+    if (above.size() < preds.size()) rel = PlanInnerJoins(st, joins->inputs, std::move(conditions));
+    preds = std::move(above);
+  }
+  for (const auto& p : preds) rel.query = rel.query.Filter(BindCondition(st, p, rel.columns));
+  return rel;
+}
+
+// The outer joins among tables that inner joins connect. Each gets the conditions on it alone. One that
+// turns out to be an inner join gives its tables and conditions to the others.
+void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector<ExprAst>& preds) {
+  if (st.inferred_params) return;
+  for (size_t i = 0; i < leaves.size();) {
+    if (const auto* joins = InputsOf(leaves[i]); !joins || !joins->type) {
+      ++i;
+      continue;
+    }
+    std::vector<ColumnRef> columns;
+    for (const auto& leaf : leaves) columns.insert(columns.end(), leaf.columns.begin(), leaf.columns.end());
+    std::vector<ExprAst> own, rest;
+    std::vector<Expr> later;
+    for (auto& p : preds) {
+      std::set<size_t> deps;
+      if (!ContainsSubquery(p)) CollectLeafDeps(p, leaves, deps);
+      const bool reads = deps.contains(i);
+      if (reads && deps.size() > 1) later.push_back(BindCondition(st, p, columns));
+      (reads && deps.size() == 1 ? own : rest).push_back(std::move(p));
+    }
+    preds = std::move(rest);
+    const bool filtered = !own.empty();
+    auto placed = PlaceConditions(st, leaves[i], std::move(own), later);
+    if (placed.source.type || !placed.above.empty()) {
+      if (filtered || placed.source.type != leaves[i].inputs->type) leaves[i] = PlanPlaced(st, leaves[i], std::move(placed));
+      ++i;
+      continue;
+    }
+    // Its own outer joins come next.
+    auto& inputs = placed.source.inputs;
+    auto& on = placed.source.on;
+    const auto at = leaves.erase(leaves.begin() + static_cast<std::ptrdiff_t>(i));
+    leaves.insert(at, std::make_move_iterator(inputs.begin()), std::make_move_iterator(inputs.end()));
+    preds.insert(preds.begin(), std::make_move_iterator(on.begin()), std::make_move_iterator(on.end()));
+  }
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
@@ -1203,6 +1457,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
         std::vector<Relation> leaves;
         std::vector<ExprAst> preds, leftover;
         CollectInnerRegion(st, ref, leaves, preds);
+        if (std::ranges::none_of(preds, ContainsSubquery)) return PlanInnerJoins(st, std::move(leaves), std::move(preds));
         Relation rel = PlanInnerRegion(st, std::move(leaves), std::move(preds), leftover);
         for (const auto& p : leftover) {
           ExprAst rw = DecorrelatePredicate(st, rel, p, true);
@@ -1246,7 +1501,10 @@ Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereCon
   if (IsLateralJoin(from)) return PlanLateralJoin(st, from, where);
   if (!IsContiguousInnerJoinTree(from)) {
     Relation r = PlanSingleTableRef(st, from);
-    ApplyConjuncts(st, r, where(r.columns));
+    std::vector<ExprAst> plain, subqueries;
+    for (auto& p : where(r.columns)) (ContainsSubquery(p) ? subqueries : plain).push_back(std::move(p));
+    r = FilterRelation(st, std::move(r), std::move(plain));
+    ApplyConjuncts(st, r, std::move(subqueries));
     return r;
   }
   std::vector<Relation> leaves;
@@ -1598,14 +1856,6 @@ Query GroupByKeys(const Query& input, std::vector<Expr> keys, std::vector<Expr> 
   const auto& fields = grouped.schema().fields;
   for (size_t i = key_count; i < fields.size(); ++i) output.push_back(Col(fields[i].name));
   return grouped.Select(std::move(output));
-}
-
-void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) {
-  if (node.op == detail::Op::Column) names.insert(node.name);
-  if (node.left) CollectColumns(*node.left, names);
-  if (node.right) CollectColumns(*node.right, names);
-  if (node.otherwise) CollectColumns(*node.otherwise, names);
-  for (const auto& field : node.fields) CollectColumns(detail::ExprAccess::Get(field.second), names);
 }
 
 // Only exact, order-independent reductions on a plain column. Expressions
@@ -2045,7 +2295,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent,
                          DomainRows* rows = nullptr) {
   PlannedSelect planned(st, sel);
-  // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
+  // 1. Plan FROM, with the WHERE conjuncts that have no subquery as far down in its joins as they can go.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {
       const ExprAst where = ResolveWhereAliases(sel, input);
