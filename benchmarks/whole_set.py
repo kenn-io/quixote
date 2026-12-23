@@ -118,12 +118,12 @@ def measured(checkouts: dict[str, Path], out: Path, cell: Cell) -> list[float]:
         path = checkouts[cell.part] / directory(out, cell, number) / "suite.json"
         runs = json.loads(path.read_text())["runs"] if path.exists() else []
         name = result_name(cell.engine, cell.threads, cell.condition)
-        if any(run.get("result") == name for run in runs):
+        if any(run.get("result") == name for run in runs) and (path.parent / name).exists():
             found.append(json.loads((path.parent / name).read_text())["total_median_ms"])
     return found
 
 
-def commands(todo: list[Cell], number: int, out: Path, lock: Path, background_cpus: float) -> list[tuple[str, list[str]]]:
+def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Machine) -> list[tuple[str, list[str]]]:
     """One round of these cells: for each suite the part that it belongs to, and its command."""
     by_threads: dict[tuple, list[Cell]] = {}
     for cell in todo:
@@ -132,7 +132,7 @@ def commands(todo: list[Cell], number: int, out: Path, lock: Path, background_cp
     groups: dict[tuple, list[Cell]] = {}
     for (*sweep, _), group in by_threads.items():
         groups.setdefault((*sweep, tuple(cell.engine for cell in group)), []).append(group[0])
-    top, found = max((cell.threads for cell in todo), default=0), []
+    found = []
     for (data, files, condition, part, engines), group in groups.items():
         suite, scale = ("clickbench", "") if data == "clickbench" else ("tpch", data.removeprefix("tpch-"))
         source = f"build/tpch-data/sf{scale}" if scale else "build/clickbench-data/partitioned"
@@ -140,8 +140,8 @@ def commands(todo: list[Cell], number: int, out: Path, lock: Path, background_cp
                    "--data-dir", source + ("-v2" if files == "v2" else ""), "--out-dir", str(directory(out, group[0], number)),
                    "--engines", ",".join(engines if number % 2 else reversed(engines)),
                    "--threads", ",".join(str(cell.threads) for cell in group), "--runs", "3",
-                   "--max-background-cpus", str(background_cpus), "--lock", str(lock)]
-        if (number, files, group[0].threads) == (1, "v1", top):
+                   "--max-background-cpus", str(machine.background_cpus), "--lock", str(lock)]
+        if (number, files, group[0].threads) == (1, "v1", machine.threads[0]):
             command += ["--check-clients"] * (condition == WARM_SESSION and part == OTHERS) + ["--count-reads"] * (platform.system() == "Linux")
         found.append((part, command))
     # Every other round goes backwards, so that a slow hour does not always meet the same engine.
@@ -165,6 +165,7 @@ def main() -> None:
     parser.add_argument("--lock", type=Path, required=True, help="Lock file that all benchmarks on this machine share")
     parser.add_argument("--condition", choices=(WARM_SESSION, FIRST_RUN), help="Measure only one of the two conditions now")
     parser.add_argument("--part", choices=PARTS, action="append", help="Measure only this part now (repeatable)")
+    parser.add_argument("--threads", type=int, action="append", help="Measure only this thread count now (repeatable)")
     parser.add_argument("--missing", action="store_true", help="Only list what the set still needs")
     args = parser.parse_args()
     out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: REPO_ROOT, RELEASE: args.release}
@@ -176,10 +177,11 @@ def main() -> None:
         parser.error(f"this machine is not in MACHINES: {host['cpu_model']!r}, {host['visible_cpus']} CPUs")
     if RELEASE in parts and not args.release:
         parser.error("the release needs --release with its checkout")
-    wanted = [cell for cell in cells(machine) if args.condition in (None, cell.condition) and cell.part in parts]
+    wanted = [cell for cell in cells(machine) if args.condition in (None, cell.condition) and cell.part in parts
+              and cell.threads in (args.threads or machine.threads)]
     for number in () if args.missing else range(1, MOST_ROUNDS + 1):
         todo = [cell for cell in wanted if number <= cell.rounds or number <= rounds_needed(cell, measured(checkouts, out, cell))]
-        for part, command in commands(todo, number, out, args.lock.resolve(), machine.background_cpus):
+        for part, command in commands(todo, number, out, args.lock.resolve(), machine):
             # A suite sets a result aside if the machine was busy. The second time it runs only what is missing.
             for _ in range(2):
                 print("== " + " ".join(command[4:]), flush=True)

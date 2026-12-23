@@ -146,7 +146,7 @@ uv run --no-sync python benchmarks/whole_set.py --out build/sweeps/2026-12 \
 This takes 11 to 29 hours, depending on the machine. Stop it when you like and start it again
 with the same command. `--missing` lists what the set still needs, and `--condition` measures
 one of the two conditions. `--part others --part release` measures what does not depend on
-`main`, so that part can start before we choose a commit. A machine has to be in `MACHINES`, with
+`main`, so that part can start before we choose a commit, and `--threads` picks thread counts. A machine has to be in `MACHINES`, with
 its thread counts, its data and the load of other programs that it may have.
 
 ## Publishing results

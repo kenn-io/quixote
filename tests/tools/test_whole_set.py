@@ -39,7 +39,7 @@ OUT = Path("build/set")
 
 def _suites(cells: list[Cell], number: int) -> list[tuple[str, dict[str, str], list[str]]]:
     found = []
-    for part, command in whole_set.commands(cells, number, OUT, Path("/lock"), 0.5):
+    for part, command in whole_set.commands(cells, number, OUT, Path("/lock"), SMALL):
         words = command[5:]
         flags = [w for w in words if w in ("--check-clients", "--count-reads")]
         words = [w for w in words if w not in flags]
@@ -66,6 +66,7 @@ def test_clients_are_compared_in_a_warm_session(monkeypatch):
     assert flags == {(condition, data, part): ["--check-clients", "--count-reads"] if (condition, part) == (WARM_SESSION, OTHERS) else ["--count-reads"]
                      for part in (OTHERS, MAIN, RELEASE) for condition in (WARM_SESSION, FIRST_RUN) for data in ("build/tpch-data/sf1", "build/clickbench-data/partitioned")}
     assert not any(f for *_, f in _suites(whole_set.cells(SMALL), 2))
+    assert not any(f for *_, f in _suites([c for c in whole_set.cells(SMALL) if c.threads == 2], 1))
 
 
 def _finish(checkout: Path, cell: Cell, number: int, total: float) -> None:
@@ -130,7 +131,7 @@ def test_the_command_repeats_what_failed_and_says_what_is_missing(tmp_path: Path
 
 
 def test_a_part_can_be_measured_alone(monkeypatch, capsys):
-    machine, ran = Machine("one", "One", (8,), ("clickbench",), 0.5), []
+    machine, ran = Machine("one", "One", (8, 4, 2), ("clickbench",), 0.5), []
     monkeypatch.setattr(whole_set, "MACHINES", {("cpu", 8): machine})
     monkeypatch.setattr(whole_set, "host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
     monkeypatch.setattr(whole_set.subprocess, "run", lambda command, cwd: ran.append(dict(zip(command, command[1:]))) or subprocess.CompletedProcess(command, 0))
@@ -139,6 +140,10 @@ def test_a_part_can_be_measured_alone(monkeypatch, capsys):
     whole_set.main()
     assert capsys.readouterr().out.endswith("This part of the set is complete.\n")
     assert ran and not any("quixote" in o["--engines"] or o["--condition"] != FIRST_RUN for o in ran)
+    ran.clear()
+    monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", "/lock", "--part", "others", "--threads", "8", "--threads", "2"])
+    whole_set.main()
+    assert {o["--threads"] for o in ran if o["--condition"] == WARM_SESSION} == {"8", "2"}
     monkeypatch.setattr(sys, "argv", ["whole_set.py", "--out", str(OUT), "--lock", "/lock"])
     with pytest.raises(SystemExit):
         whole_set.main()
