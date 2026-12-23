@@ -59,7 +59,6 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
 
   explicit LocalFile(const std::string& path) : path_(path) {
     // Overlapped reads take explicit offsets, so concurrent readers share no file position.
@@ -70,6 +69,7 @@ class LocalFile final : public VectoredFile {
     if (!Describe(version_)) {
       const auto error = GetLastError(); CloseHandle(file_); IOError(error);
     }
+    size_ = version_.size;
   }
   bool SameFile(const LocalFile& other) const {
     return version_.volume == other.version_.volume &&
@@ -79,13 +79,14 @@ class LocalFile final : public VectoredFile {
     Version current;
     return Describe(current) && current.changed == version_.changed;
   }
+  static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
   bool SameContent() const override {
     Version current;
     return Describe(current) && current.size == version_.size && current.written == version_.written;
   }
-  const std::string& path() const { return path_; }
   ~LocalFile() override { CloseHandle(file_); }
-  int64_t size() const override { return version_.size; }
+  int64_t size() const override { return size_; }
+  std::string_view path() const override { return path_; }
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
@@ -115,9 +116,10 @@ class LocalFile final : public VectoredFile {
                basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart};
     return true;
   }
-  const std::string path_;
   Version version_;
   HANDLE file_;
+  std::string path_;
+  int64_t size_;
 };
 #else
 [[noreturn]] void IOError() { throw EngineError(ErrorCode::IO, std::strerror(errno)); }
@@ -132,11 +134,6 @@ class LocalFile final : public VectoredFile {
     bool operator==(const Version&) const = default;
   };
   const Version& version() const { return version_; }
-  static Version VersionAt(const std::string& path) {
-    struct stat stat;
-    if (::stat(path.c_str(), &stat) < 0) IOError();
-    return Describe(stat);
-  }
 
   explicit LocalFile(const std::string& path) : path_(path) {
     fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -145,6 +142,7 @@ class LocalFile final : public VectoredFile {
     if (::fstat(fd_, &stat) < 0) {
       const auto error = errno; ::close(fd_); errno = error; IOError();
     }
+    size_ = stat.st_size;
     version_ = Describe(stat);
     regular_ = S_ISREG(stat.st_mode);
   }
@@ -156,15 +154,20 @@ class LocalFile final : public VectoredFile {
     struct stat stat;
     return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
   }
+  static Version VersionAt(const std::string& path) {
+    struct stat stat;
+    if (::stat(path.c_str(), &stat) < 0) IOError();
+    return Describe(stat);
+  }
   bool SameContent() const override {
     struct stat stat;
     if (::fstat(fd_, &stat) < 0) return false;
     const auto current = Describe(stat);
     return current.size == version_.size && current.written == version_.written;
   }
-  const std::string& path() const { return path_; }
   ~LocalFile() override { ::close(fd_); }
-  int64_t size() const override { return version_.size; }
+  int64_t size() const override { return size_; }
+  std::string_view path() const override { return path_; }
   bool CanReadAvailable() const noexcept override {
 #if defined(__linux__)
     return true;
@@ -227,10 +230,11 @@ class LocalFile final : public VectoredFile {
 #endif
     return {stat.st_dev, stat.st_ino, stat.st_size, {written.tv_sec, written.tv_nsec}, {changed.tv_sec, changed.tv_nsec}};
   }
-  const std::string path_;
   Version version_;
   bool regular_;
   int fd_;
+  std::string path_;
+  int64_t size_;
 };
 #endif
 
@@ -904,7 +908,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   // Of several, the contexts check those that they do not open.
   // Fetching positions continues a scan that has done this.
   if (!plan.positions) {
-    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get())) CheckPath(local->path(), local->version());
+    if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get())) CheckPath(std::string(local->path()), local->version());
     for (const auto& part : plan.bound->parts) if (part->empty) CheckPath(part->path, part->version);
     checked_.resize(plan.bound->parts.size());
   }
