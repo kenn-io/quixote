@@ -63,6 +63,20 @@ def test_many_levels_of_subqueries(session, source, step):
     assert session.sql(query).to_arrow().to_pydict() == {"k": EXPECTED[step]}
 
 
+def test_casts_of_structs_above_many_levels(session, source):
+    # Such a cast can fail, so it stays where it is, and only what it reads gets a stage of its own.
+    query = ctes("SELECT k % 1000 + k AS k FROM {}", source, 10) + """,
+        packed AS (SELECT struct_pack(a := k, b := struct_pack(c := k % 7)) AS p FROM c10),
+        casts AS (SELECT CAST(p AS STRUCT(b STRUCT(c VARCHAR), a SMALLINT)) AS s FROM packed)
+        SELECT s, s.b.c AS c, CAST(s AS STRUCT(a DOUBLE)) AS d FROM casts"""
+    expected = []
+    for k in (1, 2, 3):
+        for _ in range(10):
+            k += k % 1000
+        expected.append({"s": {"b": {"c": str(k % 7)}, "a": k}, "c": str(k % 7), "d": {"a": float(k)}})
+    assert session.sql(query).to_arrow().to_pylist() == expected
+
+
 def test_many_selects_in_a_loop(session, source):
     k = qe.col("k")
     double = branch = session.sql(f"SELECT k FROM {source}")
