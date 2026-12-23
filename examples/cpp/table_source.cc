@@ -123,9 +123,7 @@ int main() {
   Session session(runtime, 16 * 1024 * 1024);
   int64_t sent = 0;
   session.RegisterQuery("events", session.FromSource(events, [&sent, events](const ScanRequest& request) {
-    Schema schema{{}, events.metadata};
-    for (const auto column : request.columns) schema.fields.push_back(events.fields[column]);
-    return std::make_shared<EventSource>(std::move(schema), request, sent);
+    return std::make_shared<EventSource>(request.Project(events), request, sent);
   }));
 
   for (const auto* sql : {"SELECT count(*) AS events FROM events WHERE id >= 95",

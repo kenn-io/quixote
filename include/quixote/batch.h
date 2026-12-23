@@ -204,6 +204,8 @@ class QUIXOTE_EXPORT Batch {
   // Copying also handles rvalues: immutable handles always remain usable.
   Batch(const Batch&) = default;
   Batch& operator=(const Batch&) = default;
+  // Rows of which only the number matters, for a source that was asked for no columns.
+  static Batch WithoutColumns(uint64_t rows, Metadata metadata = {});
   uint64_t num_rows() const noexcept;
   const Schema& schema() const noexcept;
  private:

@@ -195,9 +195,20 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
 
 std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
                                              std::shared_ptr<const OpenSource> open) {
-  Schema narrowed{{}, schema.metadata};
-  narrowed.fields.reserve(request.columns.size());
-  for (const auto column : request.columns) narrowed.fields.push_back(schema.fields[column]);
+  auto narrowed = request.Project(schema);
   return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open));
 }
 }  // namespace quixote::detail
+
+namespace quixote {
+Schema ScanRequest::Project(const Schema& registered) const {
+  Schema out{{}, registered.metadata};
+  out.fields.reserve(columns.size());
+  for (const auto column : columns) {
+    if (column >= registered.fields.size())
+      throw EngineError(ErrorCode::Invalid, "the schema has no column at position " + std::to_string(column));
+    out.fields.push_back(registered.fields[column]);
+  }
+  return out;
+}
+}  // namespace quixote

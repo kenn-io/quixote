@@ -797,6 +797,32 @@ void ResultsMatchAnInMemoryTable() {
   CHECK(counted.Select({Col("n")}).Collect().schema().metadata == schema.metadata);
 }
 
+void RequestsWithoutColumnsNeedOnlyRowCounts() {
+  auto schema = kEvents;
+  schema.metadata = {{"origin", "test"}};
+  ScanRequest some;
+  some.columns = {2, 0};
+  CHECK(some.Project(schema) == (Schema{{schema.fields[2], schema.fields[0]}, schema.metadata}));
+  some.columns = {4};
+  try { (void)some.Project(schema); CHECK(false); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Invalid); }
+
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  auto log = std::make_shared<Log>();
+  session.RegisterQuery("events", session.FromSource(schema, [&](const ScanRequest& request) {
+    CHECK(request.columns.empty());
+    return std::make_shared<EventSource>(log, request.Project(schema), [&](int call) -> std::optional<Batch> {
+      if (call == 3) return {};
+      return Batch::WithoutColumns(std::vector<uint64_t>{40, 0, 100'000}[call], schema.metadata);
+    });
+  }));
+  const auto count = [&](const std::string& sql) { return Values(session.Sql(sql).Collect())[0]; };
+  CHECK(count("SELECT count(*) FROM events") == Cell{100'040});
+  CHECK(count("SELECT count(*) FROM (SELECT 1 FROM events OFFSET 40)") == Cell{100'000});
+  CHECK(count("SELECT sum(x) FROM (SELECT 2 AS x FROM events)") == Cell{200'080});
+}
+
 // "2:3..8" is a range of the third column, "2:3.." one without an upper end. "10:='x'" is a text
 // that a value must equal and "10:!'x'" one that it must not. "2:null" and "2:not null" stand
 // alone; beside every other condition a null cannot pass.
@@ -1144,6 +1170,7 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"needed columns", EachExecutionOpensOneScanOfTheNeededColumns},
       {"no columns", CountingRowsNeedsNoColumns},
+      {"row counts", RequestsWithoutColumnsNeedOnlyRowCounts},
       {"one open", OneExecutionReadsTheTableOnce},
       {"no open", PlanningAndUnreachedInputsOpenNothing},
       {"concurrent", ConcurrentExecutionsHaveTheirOwnSources},

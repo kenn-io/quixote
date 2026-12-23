@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:10:18Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:32:12Z" }
 ---
 
 # C++
@@ -91,8 +91,9 @@ in batches. Register the query under a name to use it in SQL as often as you lik
 The program prints `events=5, sent 5` and `latest=98, sent 33`. The first query asks
 for column `id` from 95 on, so the source sends five rows of its hundred. The second
 asks for the events of one site. A query that just counts rows asks for no columns:
-return batches with the right number of rows and no columns. If you already have an Arrow C Stream of
-the requested columns, return `ImportStream(&stream)` instead of writing a class.
+return `Batch::WithoutColumns(rows)`. `request.Project(schema)` gives the schema that your
+source must have. If you already have an Arrow C Stream of the requested columns, return
+`ImportStream(&stream)` instead of writing a class.
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so

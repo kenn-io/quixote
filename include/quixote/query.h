@@ -77,6 +77,9 @@ struct ScanRequest {
     std::vector<Value> none_of;    // The value is none of these. For text.
   };
   std::vector<Filter> filters;     // At most one for each column.
+
+  // The schema that the source must have: `columns` of the registered schema, with its metadata.
+  QUIXOTE_EXPORT Schema Project(const Schema& registered) const;
 };
 struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
