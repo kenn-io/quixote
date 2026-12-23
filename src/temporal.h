@@ -69,6 +69,20 @@ inline int64_t DaysFromCivil(int64_t y, int m, int d) {
   return era * 146097 + static_cast<int64_t>(doe) - 719468;
 }
 
+// Clamps to the last day of a shorter month, as adding an interval to a date does. The
+// result can be out of the range of its type.
+inline __int128 AddMonths(int64_t ticks, int64_t months, int64_t ticks_per_day) {
+  const auto days = FloorQuotient(ticks, ticks_per_day);
+  const auto [year, month, day] = GregorianDate(days);
+  const auto total = year * 12 + (month - 1) + months;
+  const auto new_year = FloorQuotient(total, 12);
+  const int new_month = static_cast<int>(total - new_year * 12) + 1;
+  const auto new_day = std::min<int64_t>(day, DaysInMonth(new_year, new_month));
+  // The first day of the type's range starts before the range does.
+  return __int128{DaysFromCivil(new_year, new_month, static_cast<int>(new_day))} * ticks_per_day +
+         (__int128{ticks} - __int128{days} * ticks_per_day);
+}
+
 inline size_t FormatTemporal(int64_t value, const Type& type, char* buf) {
   char* p = buf;
   const auto write2 = [&](uint64_t v) {

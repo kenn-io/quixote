@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-11T16:05:22Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
 ---
 
 # Behavior and limits
@@ -96,6 +96,9 @@ LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
 limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+Casts between text and binary types keep the bytes, as in Arrow. A cast to text
+raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
+A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
 
 Integer arithmetic uses the wider operand type when signedness matches. For mixed
 signedness it uses the smallest signed type that can hold both ranges. Combining
@@ -398,10 +401,19 @@ the values in its frame, so a NaN, an infinity or a much larger number leaves
 no trace after it. The order of the additions can differ from a frame that
 starts at the first row, and the last digits with it.
 
-Windows consume their input before emitting batches of up to 4,096 rows. The
-sort, retained input and window state must fit the query budget. Windows do not
-spill. A distinct aggregate and `ignore_nulls` also keep up to 40 bytes for
-each row of the largest partition, and exceeding the budget raises
+Partitions run on several threads. Without partitions these do as well:
+`row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
+without `DISTINCT` over a frame with a fixed number of rows, and running
+`count`, `min`, `max` and integer or decimal `sum` and `avg`. A running total of
+floating-point numbers stays on one thread, because its last digits would
+otherwise change with the number of threads. If an exact total will do, cast the
+numbers to a decimal type first. Other frames without partitions also use one
+thread, and so does the whole window if one of its functions needs it.
+
+The sort and the window state must fit the query budget, and windows do not
+spill. A window that runs on one thread without partitions keeps all of its
+input in memory. A distinct aggregate and `ignore_nulls` also keep up to 40
+bytes for each row of the largest partition, and exceeding the budget raises
 `ResourceLimitError`.
 
 ## Appending queries

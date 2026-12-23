@@ -738,13 +738,19 @@ class Plan final : public ScanPlan {
   }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
+  // One context reads a whole row group, and those that read later ones wait for it.
+  bool KeepsOrderWithin(uint64_t rows) const override {
+    return metadata.groups.size() < 2 ||
+        std::ranges::all_of(metadata.groups, [&](const auto& group) { return uint64_t(group.rows) <= rows; });
+  }
   std::optional<uint64_t> EstimatedRows() const override {
     uint64_t total = 0;
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
     return total;
   }
   std::optional<ScanFilterEstimate> EstimateScan(
-      std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+      std::span<const std::shared_ptr<const BoundExpr>> predicates,
+      const std::vector<bool>& wanted) const override {
     ScanFilterEstimate out;
     const size_t ncols = metadata.schema.fields.size();
     out.total_groups = metadata.groups.size();
@@ -807,6 +813,7 @@ class Plan final : public ScanPlan {
     };
     const bool any = std::ranges::find(survives, true) != survives.end();
     for (size_t c = 0; c < ncols; ++c) {
+      if (!wanted[c]) continue;
       if (supports_int_bounds(metadata.schema.fields[c].type, first.encodings[c])) keep(c);
       auto dst = out.columns[c];
       bool total = true, surviving = any;  // Until the bounds of a row group are not known.
@@ -1469,11 +1476,15 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
-  const auto result = ReadNext(query, index, max_rows, work);
+  const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
+  auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
   // result has been read, so it is good if the file still has its old content.
   // While it waits, an I/O thread owns the context.
-  if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) return result;
+  if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) {
+    result.first_in_group = new_range;
+    return result;
+  }
   auto& context = contexts_[index];
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
   if (result.status != ScanStatus::Finished) CheckUnopened(context);

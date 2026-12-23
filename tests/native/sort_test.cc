@@ -12,12 +12,13 @@
 #include "window.h"
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -429,33 +430,51 @@ void KeyOrderMatchesStableComparisonSort() {
 }
 
 // Four threads that do the same work at the same time, as often as asked. Starting threads for
-// each round of a sort would take most of a test's time under a sanitizer.
+// each round of a sort would take most of a test's time under a sanitizer. They wait for a
+// condition and not at a std::barrier: that of libc++ sleeps for a while between two looks, and
+// where short sleeps take milliseconds, thousands of rounds take longer than a test may.
 class Workers {
  public:
   Workers() {
     for (auto& thread : threads_)
       thread = std::thread([this] {
-        for (;;) {
-          start_.arrive_and_wait();
-          if (!work_) return;
-          (*work_)();
-          done_.arrive_and_wait();
+        for (size_t seen = 0;; ++seen) {
+          const std::function<void()>* work;
+          {
+            std::unique_lock lock(mutex_);
+            start_.wait(lock, [&] { return round_ > seen; });
+            work = work_;
+          }
+          if (!work) return;
+          (*work)();
+          std::lock_guard lock(mutex_);
+          if (!--running_) done_.notify_one();
         }
       });
   }
   ~Workers() {
-    work_ = nullptr;
-    start_.arrive_and_wait();
+    Start(nullptr);
     for (auto& thread : threads_) thread.join();
   }
   void Run(const std::function<void()>& work) {
-    work_ = &work;
-    start_.arrive_and_wait();
-    done_.arrive_and_wait();
+    Start(&work);
+    std::unique_lock lock(mutex_);
+    done_.wait(lock, [&] { return !running_; });
   }
  private:
-  std::barrier<> start_{5}, done_{5};
+  void Start(const std::function<void()>* work) {
+    {
+      std::lock_guard lock(mutex_);
+      work_ = work;
+      running_ = threads_.size();
+      ++round_;
+    }
+    start_.notify_all();
+  }
+  std::mutex mutex_;
+  std::condition_variable start_, done_;
   const std::function<void()>* work_ = nullptr;
+  size_t round_ = 0, running_ = 0;
   std::array<std::thread, 4> threads_;
 };
 
@@ -1330,6 +1349,59 @@ void WindowRowsLeaveBeforeTheInputEnds() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A running total needs what all earlier ranges add up to. While the first range is not added up,
+// one context can add up all others that may be open. When the first total is there, any
+// context can evaluate them.
+void WindowTotalsWaitWithoutAContext() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  constexpr int64_t kRows = 60, kBatch = 5;
+  input->max_buffered = output->max_buffered = kRows / kBatch;
+  std::vector<Cell> values, sums, ranks;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> v;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      v.push_back(i);
+      sums.push_back(i * (i + 1) / 2);
+      ranks.push_back(i + 1);
+    }
+    values.insert(values.end(), v.begin(), v.end());
+    input->PushBatch(FixtureBatch(schema, {v}));
+  }
+  input->finished = true;
+  auto plan = BindWindow(BindInput(schema), {}, {{"v"}}, {Col("v").Sum().Alias("s"), DenseRank().Alias("r")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
+  std::vector<Batch> batches;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    // A range is taken once the first row after it is there, which is in the next batch.
+    for (size_t batch : {0, 1}) CHECK((void(batch), invoke(state, 0)) == InvokeResult::Ready);
+    CHECK(input->Count() == 10);
+    while (invoke(state, 1) == InvokeResult::Ready) {}
+    CHECK(input->Count() == 8 && invoke(state, 2) != InvokeResult::Ready);
+    CHECK(invoke(state, 0) == InvokeResult::Ready);
+    while (invoke(state, 2) == InvokeResult::Ready) {}
+    CHECK(input->Count() == 8 && !output->Count());  // Two ranges are done, but not the first.
+    for (size_t round = 0; round < 100 && !output->finished; ++round)
+      for (const size_t context : {0, 1, 2}) (void)invoke(state, context);
+    CHECK(output->finished);
+    while (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return InvokeResult::Finished;
+  });
+  query->Wait();
+  {
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 0) == values);
+    CHECK(Values(result, 1) == sums);
+    CHECK(Values(result, 2) == ranks);
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // The results of a range normally leave together. While memory is short they leave one by one,
 // and the range is not evaluated further until they have.
 void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
@@ -1384,25 +1456,33 @@ void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
   }
 }
 
-// State for each context would exceed the budget. A few rows in one partition need none of it.
+// State for each context would exceed the budget. A few rows need none of it, with partitions or
+// without.
 void SmallWindowBudgetWithManyContexts() {
   using namespace quixote::detail;
-  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
-  Session session(runtime, 256 << 10);
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
-  input->batch = FixtureBatch(schema, {{1, 1, 2}, {3, 4, 5}});
-  input->finished = true;
-  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Sum().Alias("s")}).upstream;
-  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 1024);
-  std::vector<Batch> batches;
-  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
-    const auto result = invoke(state, index);
-    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
-    return output->finished ? InvokeResult::Finished : result;
-  });
-  query->Wait();
-  CHECK(Values(Table::FromBatches(plan->schema, std::move(batches)), 2) == (std::vector<Cell>{3, 7, 5}));
+  for (const bool partitioned : {true, false}) {
+    auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+    Session session(runtime, 256 << 10);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    input->batch = FixtureBatch(schema, {{1, 1, 2}, {3, 4, 5}});
+    input->finished = true;
+    std::vector<Expr> sums;
+    for (int f = 0; f < 20; ++f) sums.push_back(Col("v").Sum().Alias("s" + std::to_string(f)));
+    auto plan = BindWindow(BindInput(schema), partitioned ? std::vector<std::string>{"k"} : std::vector<std::string>{},
+                           {{"v"}}, sums).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 1024);
+    std::vector<Batch> batches;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      const auto result = invoke(state, index);
+      if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+      return output->finished ? InvokeResult::Finished : result;
+    });
+    query->Wait();
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    for (size_t f = 0; f < 20; ++f)
+      CHECK(Values(result, 2 + f) == (partitioned ? std::vector<Cell>{3, 7, 5} : std::vector<Cell>{3, 7, 12}));
+  }
 }
 
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
@@ -1445,7 +1525,7 @@ void ShortQueryRunsDuringWindowReduction(bool ordered) {
         return InvokeResult::Finished;
       });
     }
-    return result;
+    return output->finished ? InvokeResult::Finished : result;
   });
   query->Wait();
   CHECK(short_query);
@@ -3544,6 +3624,7 @@ int main() {
   WindowRangesFinishOutOfOrder(true);
   WindowContextGoesOnBeforeEarlierRanges();
   WindowRowsLeaveBeforeTheInputEnds();
+  WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();

@@ -381,8 +381,11 @@ bool IsAggregateName(std::string_view fn);
 WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
                             std::optional<Type> order_type);
 bool ContainsSubquery(const ExprAst& ast);
-// Whether an expression has a value of its own, without columns, subqueries or aggregates.
-bool IsStandaloneExpr(const ExprAst& ast);
+// Whether this is CURRENT_DATE or CURRENT_TIMESTAMP, unless a column in scope has that name.
+bool IsCurrentDateOrTimestamp(const ExprAst& ast);
+// Whether an expression has a value of its own, without columns, subqueries or aggregates. Where no
+// column can be in scope, `no_columns`, CURRENT_DATE and CURRENT_TIMESTAMP have one too.
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
 // With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
@@ -672,7 +675,7 @@ Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereCon
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
-BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos, bool try_cast = false);
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 
