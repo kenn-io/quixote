@@ -103,8 +103,13 @@ float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
 
 double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept {
   if (!scale) return static_cast<double>(coefficient);
-  const auto quotient = Divide(Pair(coefficient), decimal_power_pairs[scale]);
-  return quotient.sure ? quotient.value : ReadDigits(coefficient, scale, std::strtod);
+  // Data from outside can have more than 38 digits.
+  const auto limit = DecimalPower(38);
+  if (coefficient > -limit && coefficient < limit) {
+    const auto quotient = Divide(Pair(coefficient), decimal_power_pairs[scale]);
+    if (quotient.sure) return quotient.value;
+  }
+  return ReadDigits(coefficient, scale, std::strtod);
 }
 
 double DecimalSum::Average(uint64_t count, int scale) const noexcept {
