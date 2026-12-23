@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
@@ -126,25 +125,28 @@ def test_a_turn_starts_only_on_a_quiet_machine(tmp_path: Path, monkeypatch):
 
 
 def test_the_lock_covers_an_engine_from_start_to_end(tmp_path: Path):
+    pytest.importorskip("fcntl")
     lock = tmp_path / "machine.lock"
+    # Another program tries to take the lock, and says whether it could. An error is not an answer.
+    other = ("import fcntl, sys\n"
+             "try: fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB); print('free')\n"
+             "except BlockingIOError: print('taken')\n")
     script = (
         "import subprocess, sys\n"
         "from benchmarks.tpch.cpus import Turns\n"
-        f"held = lambda: subprocess.run(['flock', '-n', {str(lock)!r}, 'true']).returncode != 0\n"
+        f"look = lambda: subprocess.run([sys.executable, '-c', {other!r}, {str(lock)!r}], capture_output=True, text=True, check=True).stdout.strip()\n"
         "turns = Turns.from_environment()\n"
         "turns.min_s = turns.pause_s = 0.0\n"
-        "seen = [held()]\n"
+        "seen = [look()]\n"
         "for last in (False, True):\n"
         "    with turns.query(last=last): pass\n"
-        "    seen.append(held())\n"
-        "print(seen)\n"
+        "    seen.append(look())\n"
+        "print(*seen)\n"
     )
-    if not shutil.which("flock"):
-        pytest.skip("needs flock")
     with cpus.shared_machine(lock, None, 5.0) as (env, files):
         done = subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, env={**os.environ, **env}, pass_fds=files,
                               capture_output=True, text=True, check=True)
-        assert done.stdout.strip() == "[True, False, True]"
+        assert done.stdout.strip() == "taken free taken"
     assert not _held(lock)
 
 
