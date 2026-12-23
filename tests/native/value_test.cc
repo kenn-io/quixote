@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "check.h"
@@ -76,10 +77,29 @@ void EachTypeReadsAsItsOwnKind() {
       throw std::runtime_error(value.type().ToString() + " " + text + ": " + error.what());
     }
   }
-  // No signed type holds this one.
+  // No signed type holds the first of these, and no unsigned type the second.
   const auto large = ValueAccess::Make(Type::UInt64, -1);
-  CHECK(Fails([&] { return large.as_int64(); }) == ErrorCode::Invalid);
+  CHECK(Fails([&] { return large.as_int64(); }) == ErrorCode::Invalid && large.as_uint64() == UINT64_MAX);
+  CHECK(Fails([] { return Value(-1).as_uint64(); }) == ErrorCode::Invalid && Value(5).as_uint64() == 5);
+  for (const auto& other : {Value(0.5), Value("5"), Value(true), Value::Null(Type::UInt64), ValueAccess::Make(Type::Date32, 5)})
+    CHECK(Fails([&] { return other.as_uint64(); }) == ErrorCode::Type);
   CHECK(large.as_double() == 18446744073709551615.0 && large.ToString() == "18446744073709551615");
+}
+
+// Conversions that C++ would make on its own.
+void EachConstructorTakesOnlyItsKind() {
+  const char* text = "a";
+  char buffer[] = "a";
+  CHECK(Value("a").type() == Type::Utf8 && Value(text).type() == Type::Utf8 && Value(buffer).type() == Type::Utf8);
+  CHECK(Value(std::string("a")).type() == Type::Utf8 && Value(std::string_view("a")).type() == Type::Utf8);
+  CHECK(Value(1).type() == Type::Int64 && Value(1L).type() == Type::Int64 && Value(1LL).type() == Type::Int64);
+  CHECK(Value(1.0).type() == Type::Float64 && Value(1.0F).type() == Type::Float64);
+  CHECK(Value(true).type() == Type::Boolean && Value(1 == 1).type() == Type::Boolean);
+  static_assert(!std::is_constructible_v<Value, std::nullptr_t>);
+  static_assert(!std::is_constructible_v<Value, const void*>);
+  static_assert(!std::is_constructible_v<Value, const int*>);
+  static_assert(!std::is_constructible_v<Value, unsigned>);
+  static_assert(!std::is_constructible_v<Value, uint64_t>);
 }
 
 void EqualMeansTheSameTypeAndValue() {
@@ -100,6 +120,7 @@ void EqualMeansTheSameTypeAndValue() {
 int main() {
   try {
     EachTypeReadsAsItsOwnKind();
+    EachConstructorTakesOnlyItsKind();
     EqualMeansTheSameTypeAndValue();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

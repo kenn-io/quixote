@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -14,7 +15,8 @@ namespace detail { struct ValueAccess; }
 // One value of a column type, or NULL. Hints for a table source hold them.
 class QUIXOTE_EXPORT Value {
  public:
-  // An Int64, a Float64, a Boolean or a Utf8 value.
+  // An Int64, a Float64, a Boolean or a Utf8 value. Each constructor takes only its own kind: a
+  // string literal would turn into a bool otherwise, and 1 could be any number.
   template <std::signed_integral T>
   Value(T value) : Value(Type::Int64, value, {}) {}
   template <std::floating_point T>
@@ -23,6 +25,7 @@ class QUIXOTE_EXPORT Value {
   Value(T value) : Value(Type::Boolean, value, {}) {}
   template <std::convertible_to<std::string_view> T>
   Value(const T& text) : Value(Type::Utf8, 0, std::string(std::string_view(text))) {}
+  Value(std::nullptr_t) = delete;
   static Value Null(Type type);
 
   const Type& type() const noexcept { return type_; }
@@ -32,11 +35,13 @@ class QUIXOTE_EXPORT Value {
   // An integer type. Also the stored number of a date, time or timestamp in the unit of its type,
   // such as days for Date32. A UInt64 above INT64_MAX fails with ErrorCode::Invalid.
   int64_t as_int64() const;
+  uint64_t as_uint64() const;            // An integer type. A negative value fails with ErrorCode::Invalid.
   double as_double() const;              // A floating-point or integer type.
   bool as_bool() const;                  // Boolean.
   const std::string& as_string() const;  // A text or binary type.
 
-  // For messages: the text of a cast in SQL, "NULL", or hexadecimal digits for binary types.
+  // The text of a cast in SQL, with every digit of a decimal. "NULL" for NULL, and hexadecimal
+  // digits for binary types.
   std::string ToString() const;
 
   // The same type and exactly the same value. So NaN equals itself, and -0.0 differs from 0.0.

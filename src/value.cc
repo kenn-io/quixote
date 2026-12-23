@@ -26,6 +26,13 @@ int64_t Value::as_int64() const {
   return bits_;
 }
 
+uint64_t Value::as_uint64() const {
+  if (null_ || !type_.integer_bits()) Reject("an integer");
+  if (type_ != Type::UInt64 && bits_ < 0)
+    throw EngineError(ErrorCode::Invalid, ToString() + " does not fit an unsigned 64-bit integer");
+  return static_cast<uint64_t>(bits_);
+}
+
 double Value::as_double() const {
   if (null_ || !(type_.is_floating() || type_.integer_bits())) Reject("a number");
   if (type_ == Type::Float64) return std::bit_cast<double>(bits_);
