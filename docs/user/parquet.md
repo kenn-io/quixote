@@ -110,10 +110,11 @@ files are unsupported.
   raised, so it still sorts after the value. If one row group has no such prefix,
   as with 300 bytes of `0xFF`, the column has no maximum in any row group.
 - Quixote writes a page offset index for each column and a column index with
-  per-page bounds and null counts. It omits the column index when a bound
-  exceeds 256 bytes or the column chunk contains a NaN. A selective filter
-  can use these indexes to skip pages in the filter and projected columns,
-  even when their page boundaries differ. Unfiltered scans skip the indexes.
+  per-page bounds and null counts. Long page bounds are cut in the same way. It
+  omits the column index when the column chunk contains a NaN, or when a page has
+  no such maximum. A selective filter can use these indexes to skip pages in the
+  filter and projected columns, even when their page boundaries differ. Unfiltered
+  scans skip the indexes.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.

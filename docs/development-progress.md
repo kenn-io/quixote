@@ -3326,6 +3326,13 @@ rows without statistics:
   byte, DataFusion, PyArrow and our own scan lose rows. DuckDB and Polars return
   them, so an agreement with those two proves little about cut text.
 
+The page index uses the same cut. Before, one value over 256 bytes took the page
+bounds from its whole column chunk. In 6 of the 100 ClickBench files that was so
+for 79 of 4,830 chunks, all in `URL`, `Title`, `Referer` and `OriginalURL`. Now all
+of them have page bounds, and the file grows by 0.03%. In the same rows sorted by `URL`, a
+search for one URL of 457 bytes reads 0.27 instead of 2.08 MB and takes a tenth of
+the instructions. A `LIKE` filter on `URL` takes as many as before.
+
 A bound has at most 256 bytes, like those of the page index. On ClickBench a limit
 of 64 bytes would save a sixth of what the bounds add to the footer, and it would
 lose the difference between long URLs with one prefix.
