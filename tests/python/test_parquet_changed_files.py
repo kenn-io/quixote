@@ -121,10 +121,14 @@ def test_an_empty_file_that_got_rows_fails_the_query(tmp_path, session):
         session.sql(STATEMENTS["row_count"]).collect()
 
 
-def big_file(path, value):
-    # More than a stream reads ahead with one context.
-    table = pa.table({"a": pa.array([value] * 2_000_000, pa.int64())})
-    pq.write_table(table, path, row_group_size=50_000, compression="none", use_dictionary=False, write_statistics=False)
+GROUPS = 200
+
+
+def many_groups(path, value):
+    # A context holds a few batches ahead of the stream, and each row group is a batch of its
+    # own. After the first one nearly all of these small groups are still to be read.
+    table = pa.table({"a": pa.array([value] * GROUPS, pa.int64())})
+    pq.write_table(table, path, row_group_size=1, compression="none", use_dictionary=False, write_statistics=False)
 
 
 # Without a filter the stream delivers the new rows. With one it drops them, and with two files
@@ -133,8 +137,8 @@ def big_file(path, value):
 def test_a_file_rewritten_while_it_is_read_fails_the_query(tmp_path, session, count, where):
     paths, other = [tmp_path / name for name in "ab"[:count]], tmp_path / "other"
     for path in paths:
-        big_file(path, 1)
-    big_file(other, 2)
+        many_groups(path, 1)
+    many_groups(other, 2)
     session.register("t", paths)
     with session.sql(f"SELECT a FROM t{where}").stream(max_contexts=1) as stream:
         seen = set(pa.record_batch(next(stream)).to_pydict()["a"])
@@ -152,18 +156,19 @@ def test_a_file_rewritten_while_it_is_read_fails_the_query(tmp_path, session, co
 if sys.platform != "win32":
     def test_a_file_replaced_while_it_is_read_keeps_its_old_rows(tmp_path, session):
         path, other = tmp_path / "a", tmp_path / "b"
-        big_file(path, 1)
-        big_file(other, 2)
+        many_groups(path, 1)
+        many_groups(other, 2)
         rows = 0
         with session.sql(f"SELECT a FROM '{path}'").stream(max_contexts=1) as stream:
             rows += pa.record_batch(next(stream)).num_rows
+            assert rows < GROUPS // 2
             let_time_pass(path)
             other.replace(path)
             for batch in stream:
                 batch = pa.record_batch(batch)
                 rows += batch.num_rows
                 assert batch["a"].unique().to_pylist() == [1]
-        assert rows == 2_000_000
+        assert rows == GROUPS
 
 
 def test_a_relative_path_survives_a_change_of_folder(tmp_path, session, monkeypatch):
