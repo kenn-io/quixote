@@ -277,6 +277,16 @@ def test_a_chart_names_its_condition_and_refuses_unnamed_and_mixed_results(tmp_p
         charts.load_scaling(warm)
 
 
+def test_the_chart_script_draws_only_what_it_was_given(tmp_path: Path, monkeypatch):
+    # Results from before the two conditions were kept apart once made its default charts.
+    import render_benchmark_charts as charts
+
+    monkeypatch.setattr(sys, "argv", ["render_benchmark_charts.py", "--out-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as refused:
+        charts.main()
+    assert refused.value.code == 2 and not list(tmp_path.iterdir())
+
+
 def test_the_runners_load_where_python_has_no_posix_modules():
     # As on Windows, where the runners work and the suites do not. CI runs no tests of the tools there.
     code = ("import sys; sys.modules.update(resource=None, fcntl=None); "
