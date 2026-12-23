@@ -135,6 +135,9 @@ and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
 
+Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
+from a `NOT NULL` column.
+
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
 scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
 another statement modified it meanwhile.

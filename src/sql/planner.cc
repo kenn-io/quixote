@@ -4695,8 +4695,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
       PlannerState st{session, statement, tables, params};
       if (statement_time_us) st.statement_time_us = *statement_time_us;
       st.table_resolver = active_resolver;
-      Query planned = PlanToRun(st, *ct->query);
-      table = collect(planned, options);
+      // The rows can come from columns that hold no null. The columns of the new table can, as after
+      // CREATE TABLE with their types.
+      table = collect(detail::QueryAccess::Nullable(PlanToRun(st, *ct->query)), options);
     } else {
       Schema columns;
       std::unordered_set<std::string> seen;
