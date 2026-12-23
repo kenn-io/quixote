@@ -1196,7 +1196,7 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
   }
   std::optional<Type> result;
   for (const auto& [v, pos] : vals) {
-    if (v->is_untyped_null) continue;
+    if (v->is_untyped_null || IsQuotedStringLiteral(*v)) continue;
     Type t = v->type;
     if (any_float && t.id() == TypeId::Decimal128) {
       t = Type::Float64;
@@ -1205,6 +1205,8 @@ std::optional<Type> CommonResultType(std::span<const std::pair<const BoundVal*, 
     }
     result = result ? CommonSqlType(*result, t, pos) : t;
   }
+  for (const auto& [v, pos] : vals)
+    if (!v->is_untyped_null && IsQuotedStringLiteral(*v)) result = WithQuotedLiteral(result, *v, pos);
   return result;
 }
 // True when an untyped-null expression contains no conditions or operands that
@@ -1304,7 +1306,15 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   const bool literal = val.literal_ast && val.literal_ast->kind == ExprKind::String;
   if (!val.is_untyped_null && ((val.type.is_binary() && target.is_text()) || (val.type.is_text() && target.is_binary() && !literal)))
     Fail(pos, "incompatible SQL types: " + val.type.ToString() + " and " + target.ToString() + "; use CAST", ErrorCode::Type);
-  return CastTo(st, std::move(val), target, pos, false);
+  const auto* quoted = IsQuotedStringLiteral(val) && (target.integer_bits() || target.is_floating()) ? val.literal_ast : nullptr;
+  auto converted = CastTo(st, std::move(val), target, pos, false);
+  // As for a date, a quoted text that is no number is an error even if no row is read.
+  try {
+    if (quoted) converted.expr = *FoldConstant(st.session, std::move(converted.expr), target);
+  } catch (const EngineError&) {
+    Fail(quoted->pos, "'" + quoted->text + "' cannot be converted to " + target.ToString());
+  }
+  return converted;
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -1333,6 +1343,17 @@ void RecordParamTypeIndices(PlannerState& st, const std::vector<size_t>& indices
   for (size_t idx : indices) RecordParamIndex(st, idx, target, false);
 }
 
+bool IsQuotedStringLiteral(const BoundVal& v) {
+  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+}
+
+// The type of values of which `typed` is that of all but the quoted literals. A quoted literal beside a
+// number, a date or the like is one too: id = '5'. Beside text, or alone, it is text.
+Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos) {
+  if (!typed) return quoted.type;
+  return QuotedStringCoercesTo(*typed) || IsNumeric(*typed) ? *typed : CommonSqlType(*typed, quoted.type, pos);
+}
+
 bool QuotedStringCoercesTo(const Type& t) {
   return t.is_date() || t.id() == TypeId::Timestamp || t.is_time() || t.id() == TypeId::Decimal128 ||
          t == Type::Boolean || t.is_binary();
@@ -1347,12 +1368,10 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
   if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
   if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
   if (a.type == b.type) return {std::move(a), std::move(b)};
-  // SQL string literal compared/unified with Date, Timestamp, Decimal, or Boolean
-  if (a.literal_ast && a.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(b.type)) {
-    return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
-  }
-  if (b.literal_ast && b.literal_ast->kind == ExprKind::String && QuotedStringCoercesTo(a.type)) {
-    return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
+  if (IsQuotedStringLiteral(a) != IsQuotedStringLiteral(b)) {
+    auto& quoted = IsQuotedStringLiteral(a) ? a : b;
+    const auto type = WithQuotedLiteral((IsQuotedStringLiteral(a) ? b : a).type, quoted, pos);
+    return {CoerceTo(st, std::move(a), type, pos), CoerceTo(st, std::move(b), type, pos)};
   }
   // SQL integer literals meeting Decimal128 keep their own digit count (so COALESCE(d, 0)
   // and CASE ... ELSE 0 stay narrow instead of widening to 19 integer digits).
@@ -1679,11 +1698,6 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
   return false;
 }
 
-bool IsQuotedStringLiteral(const BoundVal& v) {
-  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
-}
-
-
 // Infers a comparison type across a probe and candidate list independently of candidate order,
 // so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
 // Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
@@ -1722,13 +1736,9 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
     }
     typed = typed.value_or(Type::Int32);
   }
-  // Quoted strings coerce only to DATE/TIMESTAMP/DECIMAL/BOOLEAN/text; mixing them with other
-  // non-text types (e.g. INT) still fails type checking via CommonSqlType.
   auto check_quoted = [&](const BoundVal& v) {
-    if (!IsQuotedStringLiteral(v)) return;
-    if (exact_decimals) return;  // parsed as Decimal128 below
-    if (typed->is_text() || QuotedStringCoercesTo(*typed)) return;
-    (void)CommonSqlType(*typed, v.type, pos);
+    // With exact decimals, it is parsed as one below.
+    if (IsQuotedStringLiteral(v) && !exact_decimals) (void)WithQuotedLiteral(typed, v, pos);
   };
   check_quoted(probe);
   for (const auto& it : items) check_quoted(it);
@@ -2483,6 +2493,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        // The rules below go by the types. So a quoted number gets the type of the other one first.
+        if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), r.type, ast.pos);
+        if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), l.type, ast.pos);
         // DATE - DATE is a number of days. DATE plus or minus an integer is the
         // date that many days away; an integer minus a date has no meaning.
         if ((op == "+" || op == "-") && (l.type.is_date() || r.type.is_date())) {
