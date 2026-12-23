@@ -19,6 +19,7 @@
 #endif
 #include <filesystem>
 #include <charconv>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #include <nanobind/stl/string.h>
@@ -537,6 +538,10 @@ void RegisterErrors(nb::module_& module) {
 }  // namespace
 
 void Bind(nb::module_& module) {
+  // A generator at module level refers to the module's variables. A query over it, or a batch from
+  // it, keeps it alive inside C++, where Python's garbage collector cannot see it, so Python does not
+  // release them at the end. That is normal, but nanobind would report it as our mistake.
+  nb::set_leak_warnings(std::getenv("QUIXOTE_TEST_LEAK_WARNINGS") != nullptr);
   RegisterErrors(module);
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux keeps memory so far.")
