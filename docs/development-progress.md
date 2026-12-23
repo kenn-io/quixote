@@ -1623,27 +1623,28 @@ measured on Apple Silicon.
   over the footer checks it and notes where the column chunks begin. An entry is
   decoded when planning or a scan asks for it. The columns that a scan estimate
   goes through stay decoded with the scan. Integers in the footer are loaded
-  eight bytes at a time.
-  Bounds of four or eight bytes are loaded directly, and a scan estimate decodes
-  each of them once for the whole table and for the row groups left.
+  eight bytes at a time. Bounds of four or eight bytes are loaded directly, and a
+  scan estimate decodes each of them once for the whole table and for the row
+  groups left.
 
   Planning plus clean-up at 32 threads, one socket of a quiet dual 64-core EPYC
-  7763 host, `8d82b4bf` without and with this change, sums of the medians per
+  7763 host, `de5af6dd` without and with this change, sums of the medians per
   statement, two blocks each. All 65 plans are unchanged:
 
   | Statements | Tables from | Before | After |
   | --- | --- | ---: | ---: |
-  | 22 TPC-H, SF 100 | paths | 1,415 / 1,424 ms | 870 / 869 ms |
-  | 22 TPC-H, SF 100 | opened scans | 227 / 227 ms | 73 / 72 ms |
+  | 22 TPC-H, SF 100 | paths | 1,427 / 1,426 ms | 874 / 871 ms |
+  | 22 TPC-H, SF 100 | opened scans | 228 / 229 ms | 74 / 74 ms |
   | 22 TPC-H, SF 10 | paths | 105 / 105 ms | 92 / 92 ms |
-  | 22 TPC-H, SF 10 | opened scans | 27 / 27 ms | 14 / 14 ms |
-  | 43 ClickBench, 100 files | paths | 591 / 587 ms | 383 / 381 ms |
-  | 43 ClickBench, 100 files | opened scans | 14 / 14 ms | 13 / 13 ms |
+  | 22 TPC-H, SF 10 | opened scans | 28 / 28 ms | 15 / 15 ms |
+  | 43 ClickBench, 100 files | paths | 580 / 584 ms | 385 / 383 ms |
+  | 43 ClickBench, 100 files | opened scans | 14 / 14 ms | 14 / 14 ms |
+  | 43 ClickBench, one file of 763 row groups | path | 1,125 / 1,126 ms | 456 / 455 ms |
 
-  - Whole queries at 32 threads, three alternating rounds: ClickBench from paths
-    10.19 to 10.33 s before, 9.89 to 10.14 s after. TPC-H SF 10 is level (1.73 s,
-    1.71 to 1.74 s). At SF 100 and 64 threads, Q6 from a path falls from 277 to
-    222 ms and Q3 from 549 to 500 ms.
+  The last file has one million rows, written by Quixote with bounds for all 105
+  columns. Its footer has the shape of one file with all rows.
+
+@@ROUNDS@@
   - `metadata_logical_bytes` now counts what a scan holds: the footer, the
     positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
     footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
