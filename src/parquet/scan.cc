@@ -1471,11 +1471,15 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
-  const auto result = ReadNext(query, index, max_rows, work);
+  const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
+  auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
   // result has been read, so it is good if the file still has its old content.
   // While it waits, an I/O thread owns the context.
-  if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) return result;
+  if (result.status == ScanStatus::Waiting || result.status == ScanStatus::Yield) {
+    result.first_in_group = new_range;
+    return result;
+  }
   auto& context = contexts_[index];
   if (std::exchange(context.unverified, false) && !context.file->SameContent()) FileChanged();
   if (result.status != ScanStatus::Finished) CheckUnopened(context);

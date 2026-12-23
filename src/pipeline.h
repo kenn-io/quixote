@@ -259,6 +259,13 @@ class OrderedBatches {
     }
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
+  bool ordered() const { return ordered_; }
+  uint64_t next() const { return next_; }
+  // The rows from next() on went out without a slot.
+  void Advance(uint64_t extent) {
+    next_ += extent;
+    if (ahead_) AdvanceSkipped();
+  }
   bool empty() const { return count_ == 0 && (!ahead_ || ahead_->empty_ranges.empty()); }
   bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
   std::optional<Batch>& DirectSlot(std::size_t context) { return slots_[context].batch; }

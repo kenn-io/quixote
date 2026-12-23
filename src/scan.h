@@ -35,6 +35,8 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  // The first can also be set while a context waits: it reads for its next row group then,
+  // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
 };
 struct ScanOutput {

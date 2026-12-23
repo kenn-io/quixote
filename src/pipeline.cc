@@ -723,6 +723,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       gathered_->reserve(contexts);
       for (std::size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
     }
+    if (scan_ahead_ && ordered_.ordered() && output_->internal_sink && !collect_ && !input_->scan->IsPositionFetch() &&
+        budget_->state()->limit / contexts >= (64u << 20) &&
+        std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
+      held_ = std::make_unique<std::pmr::vector<Held>>(resource_.get());
+      held_->reserve(contexts);
+      for (std::size_t i = 0; i < contexts; ++i) held_->emplace_back(resource_.get());
+    }
     // Too small a budget for the choice still has room to group and spill.
     const auto share = budget_->state()->limit / contexts;
     if (Page() && !Page()->complete && Page()->rows * GroupChoice::kGroupBytes <= share / 16 &&
@@ -831,6 +838,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::optional<std::span<const uint32_t>> source_rows;
     bool hydrated_compacted = false;
     uint64_t begin = 0, count = 0, slice_ordinal = 0, slice_extent = 0;
+    bool end_of_group = false;
     bool end_of_range = false;
     NumericPartitions* numeric = nullptr;
     bool wake_after_lock = false;
@@ -1062,8 +1070,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan_work.scratch = &local.scratch;
         scan_work.selection = &local.selection;
       }
+      auto* const held = held_ ? &(*held_)[index] : nullptr;
+      if (held && held->due) {
+        std::unique_lock lock(mutex_);
+        HandOn(query, slot, *held, SIZE_MAX, lock, true);
+        return InvokeResult::Ready;
+      }
       if (output_->scan_op) work_phase.emplace(output_->scan_op);
-      auto next = NextScanned(query, index, remaining, scan_work);
+      auto next = held && held->ended ? ScanResult{ScanStatus::Finished, {}, 0}
+                                      : NextScanned(query, index, remaining, scan_work);
       if (work_phase) {
         if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
         else work_phase.reset();
@@ -1074,6 +1089,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (next.status == ScanStatus::Skipped) {
         if (output_->filter_op) output_->filter_op->Input(next.rows);
+        if (held) {
+          remaining -= std::min(remaining, next.rows);
+          HoldBack(query, slot, *held, {}, next.ordinal, next.rows, false);
+          return InvokeResult::Ready;
+        }
         bool wake_all = false;
         {
           std::lock_guard lock(mutex_);
@@ -1095,6 +1115,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return InvokeResult::Ready;
       }
       if (next.status != ScanStatus::Ready) {
+        // Nothing more comes from the row group that these rows are from.
+        if (held && (next.status == ScanStatus::Finished || (next.status == ScanStatus::Waiting && next.first_in_group))) {
+          std::unique_lock lock(mutex_);
+          held->ended = next.status == ScanStatus::Finished;
+          const bool more = held->ended && !held->pieces.empty();
+          HandOn(query, slot, *held, SIZE_MAX, lock, more);
+          if (more) return InvokeResult::Ready;
+        }
         bool wake_all = false;
         {
           std::lock_guard lock(mutex_);
@@ -1128,6 +1156,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       count = filter_input = next.rows;
       slice_ordinal = next.ordinal;
       slice_extent = count;
+      end_of_group = next.last_in_group;
       columns = next.columns;
       remaining -= count;
       bool borrowed_output = false;
@@ -1307,6 +1336,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
+    }
+    if (held_) {
+      HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
+      return InvokeResult::Ready;
     }
     bool wake_all = false;
     {
@@ -1653,22 +1686,158 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool publishing = false, ended = false;
   };
 
+  // The rows of all these batches in one, or nothing if the budget has no room for a copy.
+  std::optional<Batch> Combine(std::span<const Batch> batches, uint64_t count) {
+    try {
+      std::pmr::vector<SortRow> rows(resource_.get());
+      rows.reserve(count);
+      for (size_t b = 0; b < batches.size(); ++b)
+        for (uint64_t row = 0; row < batches[b].num_rows(); ++row) rows.push_back({b, row});
+      return MaterializeRows(budget_, resource_.get(), plan_->schema, batches, rows, true);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return {};
+    }
+  }
+
+  // Rows of an ordered scan that a context has read one after the other and holds back, to hand
+  // them on as one batch. Every batch takes a turn at each join above, and most have a few rows.
+  // The pieces are under mutex_, so that any context can hand them on when their turn has come.
+  struct Held {
+    static constexpr uint64_t small_batch = 2048, max_rows = 4096, max_bytes = 1 << 20;
+    static constexpr size_t max_pieces = 64;
+    // `extent` source rows from `ordinal` on, and those that passed the filter, if any did.
+    struct Piece {
+      std::optional<Batch> batch;
+      uint64_t ordinal, extent, bytes;
+    };
+    explicit Held(std::pmr::memory_resource* resource) : pieces(resource) {}
+    std::pmr::vector<Piece> pieces;
+    uint64_t rows = 0, bytes = 0;
+    // Only their own context reads these. The pieces go out before it reads on; they go out one by
+    // one, because there was no room for a copy; it has no more to read.
+    bool due = false, apart = false, ended = false;
+  };
+
+  // Ends a step of a context that holds rows back. It has read `extent` source rows, of which `batch`
+  // passed the filter.
+  void HoldBack(QueryState& query, size_t slot, Held& held, std::optional<Batch> batch, uint64_t ordinal,
+                uint64_t extent, bool end_of_group) {
+    auto& pieces = held.pieces;
+    const uint64_t rows = batch ? batch->num_rows() : 0;
+    uint64_t bytes = 0;
+    // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
+    if (batch)
+      for (const auto& c : Columns(*batch)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
+    const bool last = rows >= Held::small_batch || bytes >= Held::max_bytes || end_of_group;
+    std::unique_lock lock(mutex_);
+    const bool follows = !pieces.empty() && pieces.back().ordinal + pieces.back().extent == ordinal;
+    // What is held goes out now, and the new piece stays, unless they fit together.
+    size_t count = 0;
+    if (!pieces.empty() && (!follows || (held.rows && (held.rows + rows > Held::max_rows ||
+                                                       held.bytes + bytes > Held::max_bytes || pieces.size() == Held::max_pieces))))
+      count = pieces.size();
+    if (follows && !count && (!batch || !pieces.back().batch)) {
+      pieces.back().extent += extent;
+      if (batch) {
+        pieces.back().batch = std::move(batch);
+        pieces.back().bytes = bytes;
+      }
+    } else {
+      pieces.push_back({std::move(batch), ordinal, extent, bytes});
+    }
+    held.rows += rows;
+    held.bytes += bytes;
+    if (count) held.due = last;
+    // A range without matches needs no slot for long, and others can go on after it.
+    else if (last || !held.rows) count = pieces.size();
+    HandOn(query, slot, held, count, lock, true);
+  }
+
+  // Publishes the first `count` pieces as one batch, once all rows before them are out.
+  void HandOn(QueryState& query, size_t slot, Held& held, size_t count, std::unique_lock<std::mutex>& lock, bool end_step) {
+    auto& pieces = held.pieces;
+    // Freed after the lock is released, because that can run host code or a cancel hook.
+    std::pmr::vector<typename Held::Piece> taken(resource_.get());
+    std::pmr::vector<Batch> batches(resource_.get());
+    std::optional<Batch> batch;
+    // Other contexts can have handed on some of them meanwhile.
+    count = std::min(count, pieces.size());
+    if (held.apart) count = std::min<size_t>(count, 1);
+    if (count) {
+      taken.assign(std::make_move_iterator(pieces.begin()), std::make_move_iterator(pieces.begin() + count));
+      pieces.erase(pieces.begin(), pieces.begin() + count);
+      const auto ordinal = taken.front().ordinal;
+      uint64_t extent = 0, rows = 0, bytes = 0;
+      for (const auto& piece : taken) {
+        extent += piece.extent;
+        bytes += piece.bytes;
+        if (piece.batch) {
+          rows += piece.batch->num_rows();
+          batches.push_back(*piece.batch);
+        }
+      }
+      held.rows -= rows;
+      held.bytes -= bytes;
+      if (batches.size() > 1) {
+        lock.unlock();
+        batch = Combine(batches, rows);
+        lock.lock();
+      } else if (!batches.empty()) {
+        batch = std::move(batches.front());
+      }
+      if (!batch && batches.size() > 1) {
+        held.rows += rows;
+        held.bytes += bytes;
+        pieces.insert(pieces.begin(), std::make_move_iterator(taken.begin()), std::make_move_iterator(taken.end()));
+        held.apart = held.due = true;
+      } else {
+        ordered_.Reserve(slot, ordinal, extent);
+        ordered_.Publish(slot, std::move(batch));
+      }
+    }
+    if (pieces.empty()) held.due = held.apart = false;
+    bool wake = DrainOrdered() && std::exchange(ordered_waiting_, false);
+    if (end_step) {
+      --active_;
+      // A step counts as a batch until it ends, so others can have waited for its room.
+      if ((eof_ && !active_) || std::exchange(ordered_waiting_, false)) wake = true;
+    }
+    lock.unlock();
+    if (wake) query.Wake();
+  }
+
+  // Hands on the next piece that is held back, if its turn has come and the consumer has room.
+  bool PushHeld() {
+    const auto turn = std::ranges::find_if(*held_, [&](const Held& held) {
+      return !held.pieces.empty() && held.pieces.front().ordinal == ordered_.next();
+    });
+    if (turn == held_->end()) return false;
+    auto& piece = turn->pieces.front();
+    if (piece.batch) {
+      std::lock_guard output_lock(output_->mutex);
+      if (output_->failed || output_->Full()) return false;
+      ProfileScope publish(output_->op);
+      turn->rows -= piece.batch->num_rows();
+      turn->bytes -= piece.bytes;
+      output_->CountOutput(piece.batch->num_rows());
+      output_->PushBatch(std::move(*piece.batch), piece.ordinal);
+      output_->Notify();
+    }
+    ordered_.Advance(piece.extent);
+    turn->pieces.erase(turn->pieces.begin());
+    return true;
+  }
+
   InvokeResult PublishGathered(Gathered& gathered) {
     ProfileScope publish(output_->op);
     if (!gathered.publishing) {
       gathered.publishing = true;
       if (gathered.batches.size() > 1) {
-        try {
-          std::pmr::vector<SortRow> rows(resource_.get());
-          rows.reserve(gathered.rows);
-          for (size_t b = 0; b < gathered.batches.size(); ++b)
-            for (uint64_t row = 0; row < gathered.batches[b].num_rows(); ++row) rows.push_back({b, row});
-          auto combined = MaterializeRows(budget_, resource_.get(), plan_->schema, gathered.batches, rows, true);
+        // Without room for the copy, hand the batches on as they are.
+        if (auto combined = Combine(gathered.batches, gathered.rows)) {
           gathered.batches.clear();
-          gathered.batches.push_back(std::move(combined));
-        } catch (const EngineError& error) {
-          // Without room for the copy, hand the batches on as they are.
-          if (error.code() != ErrorCode::ResourceLimit) throw;
+          gathered.batches.push_back(std::move(*combined));
         }
       }
     }
@@ -1888,6 +2057,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   bool DrainOrdered() {
+    bool drained = DrainReady();
+    while (held_ && PushHeld()) DrainReady(), drained = true;
+    return drained;
+  }
+
+  bool DrainReady() {
     bool drained = false;
     while (ordered_.front_ready()) {
       // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
@@ -3694,7 +3869,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
   }
   std::pmr::vector<Local> locals_;
-  std::unique_ptr<std::pmr::vector<Gathered>> gathered_;  // null unless the scan gathers small batches
+  // Null unless the scan combines small batches, the first in any order and the second in order.
+  std::unique_ptr<std::pmr::vector<Gathered>> gathered_;
+  std::unique_ptr<std::pmr::vector<Held>> held_;
   std::shared_ptr<GroupSpill> spill_;
   // Declared after distinct_plan_ and spill_, so that it is destroyed before them: its
   // sets allocate from the spill's memory and read the plan's operands.
