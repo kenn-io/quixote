@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "datafusion==55.0.0",
+#   "datafusion==56.0.0",
 #   "duckdb==2.0.1",
 #   "pyarrow==26.0.0",
 # ]
@@ -20,6 +20,7 @@ every result against the dataset's golden output. `--threads` sets
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import re
@@ -33,9 +34,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import first_run
 from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.tpch import harness
-from benchmarks.tpch.spec import TPCH_TABLES
 
 
 def _load_tpch_queries() -> dict[int, str]:
@@ -67,6 +68,7 @@ def main() -> None:
     parser.add_argument("--configuration", choices=configurations_of("datafusion"), default="datafusion",
                         help="Settings from benchmarks/engines.py")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
@@ -75,8 +77,11 @@ def main() -> None:
     options = CONFIGURATIONS[args.configuration].options
     for name, value in options.items():
         ctx.sql(f"SET {name} = {value}").collect()
-    for table in TPCH_TABLES:
-        ctx.register_parquet(table, str(data_dir / "tables" / f"{table}.parquet"))
+
+    def register(tables: Sequence[str]) -> None:
+        for table in tables:
+            ctx.register_parquet(table, str(data_dir / "tables" / f"{table}.parquet"))
+
     queries = {
         qid: [s.strip() for s in text.strip().split(";") if s.strip()]
         for qid, text in _load_tpch_queries().items()
@@ -85,6 +90,8 @@ def main() -> None:
     records = harness.time_queries(
         data_dir,
         lambda qid: _execute(ctx, queries[qid]),
+        register=register,
+        first_run=args.first_run,
         runs=args.runs,
         queries=harness.parse_queries(args.queries),
         normalize=harness.normalize_sql_result,
@@ -96,9 +103,10 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={
             "options": options,
-            # The package contains a later version of the engine than its own number says.
+            # The package can contain a later version of the engine than its own number says.
             "library": re.search(r"\d+(?:\.\d+)+", ctx.sql("SELECT version()").to_arrow_table()[0][0].as_py())[0],
             "tokio_worker_threads": os.environ.get("TOKIO_WORKER_THREADS"),
         },

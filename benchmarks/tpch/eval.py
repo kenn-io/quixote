@@ -7,13 +7,14 @@ Usage:
     --data-dir build/tpch-data/sf0.1 --mode benchmark --runs 5 --threads 4 --build-dir build/dev
 
 For larger datasets, set --memory-limit and --query-memory-limit to suit the host.
-Peak MiB shows the largest working-memory charge among the reported runs.
+Peak MiB shows the largest working-memory charge among the reported runs, or with
+--one-runtime that of the untimed first run.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -29,7 +30,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import quixote as qe
-from benchmarks import file_reads, prepare_vortex
+from benchmarks import file_reads, first_run as first_runs, prepare_vortex
+from benchmarks.conditions import FIRST_RUN, WARM_SESSION
 from benchmarks.tpch import harness
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.cpus import Turns
@@ -43,9 +45,10 @@ class QuerySample:
     wall_ms: float
     cpu_ms: float
     peak_working_bytes: int
-    peak_reserved_bytes: int | None  # A profile does not state it.
+    peak_reserved_bytes: int
     peak_spilled_bytes: int
     total_spilled_bytes: int
+    register_ms: float = 0.0  # Only a first run times it.
 
 
 @dataclass
@@ -55,6 +58,8 @@ class QueryEvalRecord:
     rows: int | None = None
     median_ms: float | None = None
     samples_ms: list[float] | None = None
+    register_ms: list[float] | None = None  # The two parts of a first run.
+    query_ms: list[float] | None = None
     min_ms: float | None = None
     cpu_ms: float | None = None
     peak_working_bytes: int | None = None
@@ -233,7 +238,7 @@ def _make_audited_context(
 
 
 @contextlib.contextmanager
-def _session(opened: tuple[qe.Runtime, qe.Session] | None, *, cpu_threads: int, io_threads: int, memory_limit: str,
+def _session(opened: tuple[qe.Runtime, qe.Session] | None, *, cpu_threads: int, io_threads: str | int, memory_limit: str,
              query_memory_limit: str, spill_dir: Path | None, max_spill_bytes: str | int):
     """The runtime and session that the caller keeps open for all queries, or new ones for a single run."""
     if opened:
@@ -242,12 +247,12 @@ def _session(opened: tuple[qe.Runtime, qe.Session] | None, *, cpu_threads: int, 
     with (
         qe.Runtime(
             cpu_threads=cpu_threads,
-            io_threads=io_threads,
-            memory_limit=memory_limit,
+            io_threads=harness.unless_default(io_threads),
+            memory_limit=harness.unless_default(memory_limit),
             spill_directory=spill_dir,
             max_spill_bytes=max_spill_bytes,
         ) as runtime,
-        qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
+        qe.Session(runtime, query_memory_limit=harness.unless_default(query_memory_limit)) as session,
     ):
         yield runtime, session
 
@@ -277,8 +282,7 @@ def _sample(wall_ms: float, cpu_ms: float, runtime: qe.Runtime, profile: qe.Quer
             f"working_live={stats['working_live_bytes']}"
         )
     if profile:
-        return QuerySample(wall_ms, cpu_ms, profile.peak_working_bytes, None, profile.peak_spilled_bytes,
-                           profile.total_spilled_bytes)
+        stats = profile.to_dict()
     return QuerySample(wall_ms, cpu_ms, stats["peak_working_bytes"], stats["peak_reserved_bytes"],
                        stats["peak_spilled_bytes"], stats["total_spilled_bytes"])
 
@@ -310,7 +314,7 @@ def _execute_query(
             table = pa.table(result)
             cpu_ms = (time.process_time() - c0) * 1000.0
             wall_ms = (time.perf_counter() - t0) * 1000.0
-        query_profile = result.profile if opened else None
+        query_profile = result.profile
         del result
         return table, _sample(wall_ms, cpu_ms, runtime, query_profile)
 
@@ -333,13 +337,22 @@ def _execute_sql_query(
     open_scans: bool = False,
     primary_keys: bool = False,
     opened: tuple[qe.Runtime, qe.Session] | None = None,
+    first_run: bool = False,
 ) -> tuple[pa.Table, QuerySample]:
     with _session(opened, cpu_threads=cpu_threads, io_threads=io_threads, memory_limit=memory_limit,
                   query_memory_limit=query_memory_limit, spill_dir=spill_dir, max_spill_bytes=max_spill_bytes) as (runtime, session):
-        if not opened:
+        def register() -> float:
+            start = time.perf_counter()
             _register(session, table_names, tables_dir, allowed_paths, file_format=file_format, open_scans=open_scans,
                       primary_keys=primary_keys)
+            return (time.perf_counter() - start) * 1000.0
+
+        register_ms = 0.0
+        if not opened:
+            register()
         with file_reads.marks(query_name):
+            if first_run:
+                register_ms = register()
             t0 = time.perf_counter()
             c0 = time.process_time()
             query = session.sql(sql_text)
@@ -347,12 +360,12 @@ def _execute_sql_query(
             table = pa.table(result)
             cpu_ms = (time.process_time() - c0) * 1000.0
             wall_ms = (time.perf_counter() - t0) * 1000.0
-        query_profile = result.profile if opened else None
+        query_profile = result.profile
         del result
         plan_text = query.explain()
         if "stream ->" in plan_text or "table ->" in plan_text:
             raise PermissionError(f"query plan contains non-file source: {plan_text!r}")
-        return table, _sample(wall_ms, cpu_ms, runtime, query_profile)
+        return table, replace(_sample(wall_ms, cpu_ms, runtime, query_profile), register_ms=register_ms)
 
 
 def run_eval(
@@ -374,6 +387,7 @@ def run_eval(
     open_scans: bool = False,
     primary_keys: bool = False,
     one_runtime: bool = False,
+    first_run: bool = False,
     build_dir: Path | None = None,
     source_root: Path | None = None,
     skip_hash_check: bool = False,
@@ -388,6 +402,11 @@ def run_eval(
         raise ValueError("declared primary keys need the SQL frontend")
     if one_runtime and (mode != "benchmark" or not warmup):
         raise ValueError("one runtime for all queries needs benchmark mode with its untimed first run")
+    if first_run and (mode != "benchmark" or one_runtime or not query_ids):
+        raise ValueError("a first run needs benchmark mode, one query and a runtime of its own")
+    if first_run:
+        first_runs.check(True, query_ids, runs)
+        warmup, skip_hash_check = False, True
     if mode == "benchmark" and runs < 1:
         raise ValueError(f"runs must be >= 1 in benchmark mode, got {runs}")
     data_dir = data_dir.resolve()
@@ -437,6 +456,7 @@ def run_eval(
                     open_scans=open_scans,
                     primary_keys=primary_keys,
                     opened=opened,
+                    first_run=first_run,
                 )
             return _execute_query(
                 builder,
@@ -504,7 +524,7 @@ def run_eval(
 
             if not one_runtime:
                 memory = samples
-            wall_samples = [s.wall_ms for s in samples]
+            wall_samples = [s.register_ms + s.wall_ms for s in samples]
             med_ms = round(statistics.median(wall_samples), 3)
             min_ms = round(min(wall_samples), 3)
             med_cpu = round(statistics.median(s.cpu_ms for s in samples), 3)
@@ -520,12 +540,14 @@ def run_eval(
                 rows=cmp_res.rows,
                 median_ms=med_ms,
                 samples_ms=[round(ms, 3) for ms in wall_samples],
+                register_ms=[round(s.register_ms, 3) for s in samples] if first_run else None,
+                query_ms=[round(s.wall_ms, 3) for s in samples] if first_run else None,
                 min_ms=min_ms,
                 cpu_ms=med_cpu,
                 peak_working_bytes=max(s.peak_working_bytes for s in memory),
                 peak_spilled_bytes=max(s.peak_spilled_bytes for s in memory),
                 total_spilled_bytes=max(s.total_spilled_bytes for s in memory),
-                peak_reserved_bytes=max((s.peak_reserved_bytes for s in memory if s.peak_reserved_bytes), default=None),
+                peak_reserved_bytes=max(s.peak_reserved_bytes for s in memory),
                 duckdb_ms=duckdb_ms,
                 duckdb_threads=duckdb_threads,
                 ratio_vs_duckdb=ratio,
@@ -548,13 +570,15 @@ def run_eval(
             )
 
     turns = Turns.from_environment()
+    used: dict[str, int] = {}
     with contextlib.ExitStack() as stack:
         opened = None
-        if one_runtime:
+        if one_runtime or first_run:
             opened = stack.enter_context(_session(None, cpu_threads=threads, io_threads=io_threads, memory_limit=memory_limit,
                                                   query_memory_limit=query_memory_limit, spill_dir=spill_dir,
                                                   max_spill_bytes=max_spill_bytes))
-            if frontend == "sql":
+            used = harness.limits(*opened)
+            if frontend == "sql" and not first_run:
                 _register(opened[1], required_tables, tables_dir, verified_paths(required_tables), file_format=file_format,
                           open_scans=open_scans, primary_keys=primary_keys)
         for qid in selected:
@@ -563,11 +587,13 @@ def run_eval(
             record.turn = turn or None
             records.append(record)
 
-    simd_report = asdict(audit_build_simd(source_root or REPO_ROOT, build_dir))
+    # suite.py checks the files and audits the build once for all processes of a first run.
+    simd_report = None if first_run else asdict(audit_build_simd(source_root or REPO_ROOT, build_dir))
     passed = sum(1 for r in records if r.status == "pass")
     failed = sum(1 for r in records if r.status == "fail")
     unimpl = sum(1 for r in records if r.status == "unimplemented")
     return {
+        "condition": FIRST_RUN if first_run else WARM_SESSION if one_runtime else None,
         "scale": manifest["scale"],
         "mode": mode,
         "frontend": frontend,
@@ -578,6 +604,7 @@ def run_eval(
         "profile": profile,
         "memory_limit": memory_limit,
         "query_memory_limit": query_memory_limit,
+        "limits": used,
         "spill_dir": str(spill_dir) if spill_dir is not None else None,
         "max_spill_bytes": max_spill_bytes,
         "threads": threads,
@@ -589,8 +616,8 @@ def run_eval(
             "failed": failed,
             "unimplemented": unimpl,
             "total": len(records),
-            "simd_ok": simd_report["ok"],
-            "simd_status": simd_report["status"],
+            "simd_ok": simd_report and simd_report["ok"],
+            "simd_status": simd_report["status"] if simd_report else "not audited",
         },
         "simd": simd_report,
         "queries": [asdict(r) for r in records],
@@ -629,7 +656,7 @@ def _print_report(report: dict) -> None:
             detail = f"spill {r['total_spilled_bytes']:,} bytes written, {r['peak_spilled_bytes']:,} peak"
         print(f"{r['query']:<6} {r['status']:<14} {rows:>6} {med:>9} {cpu:>9} {peak:>9} {ddb:>9} {rat:>7}  {detail}")
     simd = report["simd"]
-    if not simd["ok"]:
+    if simd and not simd["ok"]:
         print("\nSIMD audit issues:")
         for gap in simd["symmetry_gaps"]:
             print(f"  - symmetry: {gap}")
@@ -654,23 +681,24 @@ def main() -> None:
                              "(benchmark mode only)")
     parser.add_argument("--queries", type=str, default="", help="Comma-separated query numbers, e.g. 1,6")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--io-threads", type=int, default=2)
+    parser.add_argument("--io-threads", type=harness.io_threads, default=2, help="A number, or 'default'")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
         "--no-warmup",
         action="store_true",
         help="Count the initial correctness run as the first timed run in benchmark mode",
     )
-    parser.add_argument("--memory-limit", default="2 GiB", help="Quixote runtime memory limit")
-    parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query")
+    parser.add_argument("--memory-limit", default="2 GiB", help="Quixote runtime memory limit, or 'default'")
+    parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query, or 'default'")
     parser.add_argument("--spill-dir", type=Path, help="Directory for temporary files")
     parser.add_argument("--max-spill-bytes", help="Maximum live spill size, e.g. 16 GiB")
     parser.add_argument("--profile", action="store_true", help="Collect an operator profile during each query")
     parser.add_argument("--build-dir", type=Path, default=None)
     parser.add_argument("--source-root", type=Path, default=None, help="Source tree matching --build-dir for SIMD audit")
     parser.add_argument("--skip-hash-check", action="store_true")
-    parser.add_argument("--json-out", type=Path, default=None)
+    parser.add_argument("--json-out", "--out", type=Path, default=None)
     parser.add_argument("--require-all", action="store_true", help="Exit nonzero unless all selected queries pass")
+    first_runs.add_option(parser)
     args = parser.parse_args()
 
     qids = [int(x.strip()) for x in args.queries.split(",") if x.strip()] or None
@@ -693,6 +721,7 @@ def main() -> None:
         open_scans=args.open_scans,
         primary_keys=args.declare_primary_keys,
         one_runtime=args.one_runtime,
+        first_run=args.first_run,
         spill_dir=args.spill_dir,
         max_spill_bytes=int(spill_limit) if spill_limit.isdecimal() else spill_limit,
         skip_hash_check=args.skip_hash_check,
@@ -702,7 +731,13 @@ def main() -> None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n")
     s = report["summary"]
-    if s["failed"] > 0 or not s["simd_ok"]:
+    for q in report["queries"]:
+        if q["status"] != "pass":
+            print(f"{q['error']}\nQuery {q['query']} failed.", file=sys.stderr)
+    unsafe = s["simd_ok"] is False
+    if unsafe:
+        print(f"SIMD audit: {s['simd_status']}", file=sys.stderr)
+    if s["failed"] > 0 or unsafe:
         sys.exit(1)
     if args.require_all and s["passed"] != s["total"]:
         sys.exit(1)

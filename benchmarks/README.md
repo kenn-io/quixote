@@ -2,26 +2,64 @@
 
 ## Comparing engines
 
+[How we benchmark](../docs/benchmarking.md) has the rules: what we measure, with which
+settings, and what must be true before we publish a number. This page is about the tools.
+
 `tpch/suite.py` and `clickbench/suite.py` run every engine on the same files,
 threads and cores, check each answer, and write one result file per engine and
 thread count. `engines.py` lists the configurations of the other engines, with
 their settings, what each keeps in memory between queries and a link to its
-documentation. Unless `--engines` says otherwise, the suites run one of them per
-engine. A chart shows one configuration of an engine and names its settings. If a
-directory holds more, choose with `--exclude-engine`.
+documentation. A suite gives Quixote the memory limits and I/O threads of a program that
+sets none. Unless `--engines` says otherwise, the suites run one
+configuration per engine. A chart shows one configuration of an engine and names its
+settings. If a directory holds more, choose with `--exclude-engine`.
+
+`--condition` is required, because it says what a time means:
+
+- `warm-session`: each engine runs in one process, and every query once untimed before it
+  counts.
+- `first-run`: `first_run.py` starts a new process for every query. The clock starts when
+  the engine runs but knows no table. The report has the time to register the tables that
+  the query uses (`register_ms`), the time of the query (`query_ms`) and their sum. Before
+  each process the driver reads what the page cache lacks of the files.
+
+The condition is in the name of every result, such as `duckdb-64t-first-run.json`, and in
+every report. A directory holds one condition. The chart code refuses a report without one,
+and a chart that would mix the two. `suite.json` also records what each engine read from the
+disk.
+
+If an engine cannot run a query, `suite.json` records the query and the error, and
+the suite goes on with the next engine. It ends with an error, and running it again
+tries only what is missing. A result that the suite would measure differently today is
+set aside as `*.failed.json`, at every thread count. So is a result during which other
+programs kept more than `--max-background-cpus` of the socket busy over any 20 seconds.
+Only `--lock` makes a suite record that for every query.
 
 Our scripts call an engine from Python, and such a call can slow it down. With
 `--check-clients` a suite also runs each query through the engine's own client,
 at the highest thread count. It records both times in `suite.json` and fails if
 our script is more than 5% slower in total, or 30% for a query of 100 ms or
-more. DuckDB's client comes from PyPI. DataFusion's has to be built once. The Python
-package `datafusion` 55.0.0 contains DataFusion 55.2.0, and the suite refuses to compare
-different versions:
+more. DuckDB's client comes from PyPI. DataFusion's has to be built once. The suite
+refuses to compare different versions. The one that counts is inside the Python package:
+`datafusion` 55.0.0 contained DataFusion 55.2.0, and 56.0.0 contains 56.0.0.
 
 ```sh
-cargo install datafusion-cli --version 55.2.0 --locked --root build/clients
+# The project's own releases are built with these two options, and `cargo install` alone is not.
+CARGO_PROFILE_RELEASE_LTO=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  cargo install datafusion-cli --version 56.0.0 --locked --root build/clients
 ln -s bin/datafusion-cli build/clients/datafusion-cli
 ```
+
+If the check fails, find out whether our script is the cause. `bench_client.py --plain`
+runs the same queries through the engine's Python package with nothing of ours
+(`plain_datafusion.py`). If that takes as long as our script, the script is not the cause.
+The engine then gets an entry in `EXPLAINED` in `bench_client.py` with the numbers, the
+reason and a limit of its own. The entry ends with the version. The usual limit stays,
+because an alarm is a reason to look.
+
+A script that is more than 5% faster than the client raises a question in the output and
+in `suite.json`, unless an entry answers it. The client may run with other settings or
+contain other libraries, and then the check would not notice a slow script either.
 
 With `--count-reads` a suite also runs each engine once under `strace`, untimed,
 and records how often one query opens a file and reads its footer. That works for
@@ -29,31 +67,31 @@ DuckDB, DataFusion and Quixote. Polars and chDB map files into memory, and
 `clickhouse-local` runs all executions of a query in one process.
 
 Polars has no client of its own. For ClickHouse, `clickhouse-local` is the
-client. chDB puts the same engine into a Python library. Its 4.5.1 release has an
-earlier build, and the two differ more than we expected: 52 s and 31 s on TPC-H
-SF 100 at 64 threads. So we measure both. The suites expect the client at
-`build/clients/clickhouse`:
+client. chDB puts the same engine into a Python library, in a build of its own. The
+two differ more than we expected: with ClickHouse 26.11.1 in both, chDB 4.5.1 took 52 s
+and `clickhouse-local` 31 s on TPC-H SF 100 at 64 threads. So we measure both. The
+suites expect the client at `build/clients/clickhouse`:
 
 ```sh
 mkdir -p build/clients && cd build/clients
-release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.11.1.2942-stable
-curl -fLO $release/clickhouse-common-static-26.11.1.2942-amd64.tgz
-curl -fL $release/clickhouse-common-static-26.11.1.2942-amd64.tgz.sha512 | sha512sum -c
-tar xzf clickhouse-common-static-26.11.1.2942-amd64.tgz --strip-components=3 \
-  clickhouse-common-static-26.11.1.2942/usr/bin/clickhouse
+release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.2.9-stable
+curl -fLO $release/clickhouse-common-static-26.12.2.9-amd64.tgz
+curl -fL $release/clickhouse-common-static-26.12.2.9-amd64.tgz.sha512 | sha512sum -c
+tar xzf clickhouse-common-static-26.12.2.9-amd64.tgz --strip-components=3 \
+  clickhouse-common-static-26.12.2.9/usr/bin/clickhouse
 ```
 
 Temporary files of all engines go to `build/tmp`, because `/tmp` is in memory on many
 systems. Set `TMPDIR` for another place. `suite.json` records the directory and its
-file system. When you start a runner without a suite, set
-it too if a query may not fit in memory.
+file system. When you start a runner without a suite, set it too if a query may not fit
+in memory.
 
 A sweep from 64 threads down to one takes hours. To share the machine, pass the
 same lock file to every benchmark on it:
 
 ```sh
 uv run --no-sync python benchmarks/tpch/suite.py \
-  --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
+  --condition warm-session --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/duckdb \
   --engines duckdb,duckdb-metadata-cache --threads 64,32,16,8,4,2,1 \
   --max-background-cpus 0.5 --lock build/machine.lock
 ```
@@ -64,14 +102,35 @@ again for the next one. Only CPU use during the turns counts as noise.
 
 `quixote-sql` registers Parquet paths and reads their footers for every query.
 `quixote-sql-open` registers opened scans, which keep their footers in memory
-like DuckDB's metadata cache does. It also opens the files before the timer starts;
-the other engines open them for each query, which takes them very little time. `quixote-sql-open-keys` also declares the
+like DuckDB's metadata cache does. In a warm session it also opens the files before the
+timer starts; the other engines open them for each query, which takes them very little
+time. `quixote-sql-open-keys` also declares the
 primary keys of the TPC-H specification, which Quixote then trusts without
 checking them. Published rows declare none.
 
-A suite keeps one runtime and one session with its tables for all queries of Quixote,
+A warm session keeps one runtime and one session with its tables for all queries of Quixote,
 as our DuckDB script keeps one connection (`--one-runtime` in the runners). The peak
 memory of a query then comes from a profile of its first, untimed run.
+
+### Single statements
+
+`compare_sql.py` times the statements of a SQL file in Quixote and DuckDB, on one
+or more sets of the same files. Use it whenever a pull request or the notes give a
+time of DuckDB for a statement, so that such times mean the same everywhere. It
+alternates the engines in separate processes, checks that their answers agree, and
+prints a Markdown table with the settings, versions, files and cores below it.
+`--lock` takes a lock file once for each round and lets others in between, so keep a
+round to a few minutes.
+
+```sh
+uv run --no-sync python benchmarks/compare_sql.py statements.sql \
+  --files v1=build/tpch-data/sf10 --files v2=build/tpch-data/sf10-v2 \
+  --threads 32 --max-background-cpus 1 --lock build/machine.lock --out comparison.json
+```
+
+Use files from one writer. DuckDB writes one page for each column chunk and
+PyArrow writes many, and on long strings that alone can change a time by more
+than the encodings do.
 
 ## TPC-H and ClickBench files with Parquet V2 encodings
 

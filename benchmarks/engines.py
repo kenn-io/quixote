@@ -1,9 +1,10 @@
 """How we configure the engines that Quixote is compared with.
 
-This is the only place for their settings. Each engine runs with its defaults and
-with the best settings that its documentation offers for repeated queries on
-Parquet files. Results carry the names below. A comparison that we publish uses
-DuckDB with its metadata cache.
+This is the only place for their settings, and one rule holds for every engine,
+Quixote included. An engine runs with its default settings. We change a setting only
+if that makes the engine faster over a whole suite, TPC-H or ClickBench, and we
+publish both totals. No engine may reuse the result of a query, whole or in part.
+Results carry the names below.
 
 We also tried settings that an engine's authors might suggest. In one run of
 each, none was faster by more than 2%, and some took longer:
@@ -13,15 +14,18 @@ schema_inference_make_columns_nullable, max_parsing_threads and the
 min_count_to_compile settings for ClickHouse. If you know a better setting for
 one of these engines, please tell us.
 
-An engine may keep file metadata between queries: footers, schemas, row counts.
-It may keep nothing that it learned by running a query: no result, not which rows
-passed a filter, and not how large a join became. We run each query once before we
-time it, so such knowledge would change what we measure. The rule holds for every
-engine. Quixote keeps footers at most (`quixote-sql-open`), and only on request.
+What an engine keeps from one query to the next is listed with it, because we run
+each query once before we time it. Quixote keeps footers if a program registers an
+opened scan (`quixote-sql-open`), and nothing if it registers a path (`quixote-sql`).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+
+
+def describe(options: dict[str, str]) -> str:
+    """The options as a reader should see them."""
+    return ", ".join(f"{name.rsplit('.', 1)[-1]} = {value}" for name, value in options.items()) or "default settings"
 
 
 @dataclass(frozen=True)
@@ -34,9 +38,7 @@ class Configuration:
 
     @property
     def settings(self) -> str:
-        """The options as a reader should see them."""
-        return ", ".join(f"{name.rsplit('.', 1)[-1]} = {value}" for name, value in self.options.items()) \
-            or "default settings"
+        return describe(self.options)
 
 
 CONFIGURATIONS = {
@@ -49,8 +51,9 @@ CONFIGURATIONS = {
         link="https://duckdb.org/docs/2.0/configuration/overview.html",
     ),
     "datafusion": Configuration("datafusion", "DataFusion", keeps="up to 50 MB of footers, and statistics"),
-    # Two settings from its tuning guide. At 64 threads the larger cache helped TPC-H SF 100
-    # (42.5 s, from 47.6 s). Pushdown helped ClickBench (11.3 s, from 13.0 s) and not TPC-H.
+    # Two settings from its tuning guide, in 56.0.0 at 64 threads. A larger cache makes TPC-H
+    # SF 100 faster (36.6 s, from 43.5 s), and not ClickBench. With filter pushdown as well,
+    # both are faster: TPC-H takes 26.9 s, and ClickBench 10.8 s, from 12.5 s.
     "datafusion-metadata-cache": Configuration(
         "datafusion",
         "DataFusion (metadata cache)",
@@ -66,15 +69,26 @@ CONFIGURATIONS = {
         keeps="footers and statistics",
         link="https://datafusion.apache.org/user-guide/configs.html#tuning-guide",
     ),
-    # By default ClickHouse also keeps which row groups passed a filter, so that is off.
+    # ClickHouse can keep which row groups passed a filter. That is a part of a result, so it is off.
+    #
+    # It also remembers how large the hash tables of a join were, and orders the joins of
+    # the next run accordingly. Over TPC-H SF 100 at 64 threads that makes ClickHouse 26.12.2
+    # faster (30.1 s, from 31.5 s), and chDB 4.5.1 as well (53.1 s, from 56.0 s). So both keep it.
     "chdb": Configuration(
         "chdb",
         "chDB",
         {"use_query_condition_cache": "0"},
-        keeps="footers, schemas and row counts",
+        keeps="footers, schemas, row counts and the sizes of earlier joins",
         link="https://clickhouse.com/docs/concepts/features/performance/caches/query-condition-cache",
     ),
-    # See clickhouse-local-fresh-plans below. In chDB, Q9 took 7.2 s with remembered sizes and 4.8 s without.
+    "clickhouse-local": Configuration(
+        "clickhouse",
+        "ClickHouse local",
+        {"use_query_condition_cache": "0"},
+        keeps="footers, schemas, row counts and the sizes of earlier joins",
+        link="https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local",
+    ),
+    # To repeat the comparisons above with another version.
     "chdb-fresh-plans": Configuration(
         "chdb",
         "chDB (fresh plans)",
@@ -82,19 +96,6 @@ CONFIGURATIONS = {
         keeps="footers, schemas and row counts",
         link="https://clickhouse.com/docs/reference/settings/session-settings",
     ),
-    "clickhouse-local": Configuration(
-        "clickhouse",
-        "ClickHouse local",
-        {"use_query_condition_cache": "0"},
-        keeps="footers, schemas and row counts",
-        link="https://clickhouse.com/docs/concepts/features/tools-and-utilities/clickhouse-local",
-    ),
-    # By default ClickHouse remembers how large the hash tables of a join were and orders
-    # the joins of the next run accordingly. On TPC-H SF 100 that helps Q2 (0.3 s, from
-    # 0.7 s, at 64 threads) and Q17 (0.8 s, from 1.6 s), but not Q9 (6.6 s, from 4.1 s). On
-    # a laptop with 128 GB the new order for Q9 did not fit in the memory that ClickHouse
-    # allows for a join. It went to disk and took 88 s in place of 7 s. A query that runs
-    # once in a process is not affected.
     "clickhouse-local-fresh-plans": Configuration(
         "clickhouse",
         "ClickHouse local (fresh plans)",
