@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gil.h"
 
+#include <chrono>
 #include <new>
 #include <thread>
 
@@ -97,7 +98,24 @@ bool LeftBehind() noexcept {
 }
 void GiveUp() noexcept { gave_up.store(true, std::memory_order_seq_cst); }
 bool CanFinish() noexcept {
-  return !gave_up.load(std::memory_order_seq_cst) && (!ShuttingDown() || !ThreadsInside());
+  if (gave_up.load(std::memory_order_seq_cst)) return false;
+  if (!ShuttingDown() || !ThreadsInside()) return true;
+#if PY_VERSION_HEX < 0x030F0000
+  // No guard kept Python alive for a thread that found it running and has not reached it yet. This
+  // happens only if an exit handler that ran after ours has left a stream open. Python is still
+  // there now, so let the thread get in and turn back. Later it would crash.
+  if (IsAttached()) {
+    auto* const state = PyEval_SaveThread();
+    const auto patience = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (ThreadsInside() && std::chrono::steady_clock::now() < patience) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    PyEval_RestoreThread(state);
+    if (!ThreadsInside()) return true;
+  }
+#endif
+  GiveUp();
+  return false;
 }
 void CheckMayRun() {
   if (!CanFinish()) {

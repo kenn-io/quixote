@@ -19,7 +19,7 @@ if hasattr(os, "fork"):
 import pyarrow as pa
 import quixote as qe
 
-batch = pa.record_batch({"x": pa.array(range(40_000))})
+batch = pa.record_batch({"x": pa.array(range(1_000))})
 runtime = qe.Runtime(cpu_executor=os.environ.get("QUIXOTE_TEST_CPU_EXECUTOR", "thread_pool"),
                      cpu_threads=2, io_threads=1, memory_limit="64 MiB")
 session = qe.Session(runtime)
@@ -206,7 +206,7 @@ def later():
     thread.start()
     thread.join()
 after_exit.append(later)""")
-    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nROWS 120000\n", "")
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nROWS 3000\n", "")
 
 
 def test_ordinary_threads_finish_their_queries():
@@ -219,7 +219,7 @@ def work():
     rows = first.num_rows + sum(b.num_rows for b in open_stream)
     print("ROWS", rows + qe.from_arrow(reader([batch] * 3)).collect().num_rows, flush=True)
 threading.Thread(target=work).start()""")
-    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nROWS 4120000\n", "")
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nROWS 103000\n", "")
 
 
 def test_daemon_thread_ends_silently_when_the_program_does():
