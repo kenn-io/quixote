@@ -59,7 +59,6 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-
   explicit LocalFile(const std::string& path) : path_(path) {
     // Overlapped reads take explicit offsets, so concurrent readers share no file position.
     file_ = CreateFileW(win32::Widen(path).c_str(), GENERIC_READ,
