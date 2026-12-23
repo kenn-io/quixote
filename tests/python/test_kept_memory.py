@@ -24,7 +24,6 @@ def system_keeps_memory():
 KEEPS = system_keeps_memory()
 # Under the address sanitizer only an explicit limit keeps memory.
 SANITIZED = KEEPS and "libasan" in Path("/proc/self/maps").read_text()
-needs_kept_memory = pytest.mark.skipif(not KEEPS, reason="this system or process cannot keep memory")
 
 
 @pytest.fixture(scope="module")
@@ -37,13 +36,12 @@ def group(session, table, **options):
     return pa.table(session.sql("SELECT k, SUM(v) AS total FROM t GROUP BY k").collect(**options))
 
 
-@needs_kept_memory
 def test_memory_stays_with_the_runtime_until_it_closes(table):
     runtime = make_runtime(memory_limit="256 MiB", kept_memory_limit="64 MiB")
     with qe.Session(runtime) as session:
         first = group(session, table)
         kept = runtime.stats()["kept_bytes"]
-        assert 0 < kept <= 64 << 20
+        assert 0 < kept <= 64 << 20 if KEEPS else kept == 0
         assert group(session, table).num_rows == first.num_rows == ROWS
     runtime.close()
     assert runtime.stats()["kept_bytes"] == 0
@@ -68,7 +66,6 @@ def test_the_default_is_a_quarter_and_at_most_8_gib():
         assert runtime.kept_memory_limit == (64 << 20 if KEEPS else 0)
 
 
-@needs_kept_memory
 def test_a_query_gets_its_whole_limit_after_a_large_one(table):
     # Both runtimes lend the query nearly all they have. What the first query left must not be in its way.
     outcomes = []
@@ -76,7 +73,7 @@ def test_a_query_gets_its_whole_limit_after_a_large_one(table):
         with make_runtime(memory_limit="24 MiB", kept_memory_limit=kept) as runtime, \
                 qe.Session(runtime, query_memory_limit="23 MiB") as session:
             group(session, table)
-            assert (runtime.stats()["kept_bytes"] > 0) == (kept != 0)
+            assert (runtime.stats()["kept_bytes"] > 0) == (KEEPS and kept != 0)
             result = group(session, table)
             stats = runtime.stats()
             assert stats["kept_bytes"] + stats["held_bytes"] + stats["working_live_bytes"] <= 24 << 20
@@ -84,7 +81,6 @@ def test_a_query_gets_its_whole_limit_after_a_large_one(table):
     assert outcomes[0] == outcomes[1]
 
 
-@needs_kept_memory
 def test_a_query_never_shows_the_bytes_of_an_earlier_one(table, tmp_path):
     # Kept blocks still hold what the last query wrote. Whatever the next one leaves unwritten,
     # such as values behind nulls and the space between columns, must not carry that out.
@@ -121,7 +117,7 @@ def test_a_query_never_shows_the_bytes_of_an_earlier_one(table, tmp_path):
                 path = tmp_path / f"{part}.parquet"
                 session.execute(f"COPY ({new}) TO '{path}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)")
                 assert marker[:16] not in path.read_bytes()
-    assert reused  # Otherwise this test would prove nothing.
+    assert reused or not KEEPS  # Otherwise this test would prove nothing.
 
 
 def test_kept_memory_limit_rejects_what_is_no_size():
