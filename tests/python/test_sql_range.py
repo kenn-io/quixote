@@ -37,6 +37,8 @@ def rows(session, sql):
     "SELECT count(*) AS c, min(n) AS a, max(n) AS b FROM generate_series(9223372036854475807, 9223372036854775807) n",
     # Names: an alias names the column too, and the name of the function still finds it.
     "SELECT * FROM range(2) r", "SELECT r AS a, range AS b, r.r AS c, r.range AS d FROM range(2) r", "SELECT range.range FROM range(2)",
+    "SELECT r.* FROM range(2) r", "SELECT r.* FROM range(2) r WHERE r >= 0", "SELECT r.*, q.* FROM range(3) r JOIN range(2) q ON r.range = q.q",
+    "SELECT * FROM (SELECT r.* FROM range(2) r) t",
     "SELECT * FROM range(3) t(x) WHERE t.x > 0", "SELECT generate_series FROM generate_series(1, 2) AS g",
     # With the rest of a query.
     "SELECT * FROM range(5) ORDER BY range DESC LIMIT 2", "SELECT * FROM range(1000000000000) LIMIT 3",

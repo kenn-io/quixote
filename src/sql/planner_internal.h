@@ -47,6 +47,8 @@ struct ColumnRef {
   // For a column that JOIN ... USING merged: the physical names of the columns behind it,
   // which stay in the relation, hidden.
   std::vector<std::string> merged_from;
+  // A second name for a visible column. Queries can use it, but no star shows it.
+  bool second_name = false;
 };
 
 // What a subquery in ON sees of the query around it: the columns of the two sides of that join. It

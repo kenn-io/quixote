@@ -1326,7 +1326,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         });
       };
       for (const auto& c : cols) {
-        if (!fq.empty() && c.folded_qualifier != fq) continue;
+        if (c.second_name || (!fq.empty() && c.folded_qualifier != fq)) continue;
         if (!c.hidden || !fq.empty()) ++matched;
         if (exclude(c) || merged_from_excluded(c)) continue;
         // alias.* keeps that input's own columns, including USING keys that the

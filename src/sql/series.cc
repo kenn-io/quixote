@@ -62,7 +62,7 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
   }
   std::vector<ColumnRef> columns;
   query = RenameToFresh(st, query, ref.alias.empty() ? fn : ref.alias, columns, &names);
-  if (renamed) columns.back().hidden = true;
+  if (renamed) columns.back().hidden = columns.back().second_name = true;
   return Relation{std::move(query), std::move(columns)};
 }
 }  // namespace quixote::sql
