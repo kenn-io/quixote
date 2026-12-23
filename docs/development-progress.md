@@ -2736,21 +2736,35 @@ measured on Apple Silicon.
   store for that row alone, and the partition merges them as it merges the state
   of a context.
 
-  Milliseconds and peak working memory at SF 10, against `01abc004`, `-O2`, best
-  run of two processes for each build in alternation. 16 threads ran on one
-  socket of a quiet dual 64-core EPYC 7763 host, 32 threads on a 128-CPU
-  Threadripper 5995WX host over ten copies of SF 1:
+  Milliseconds and peak working memory at SF 10, against `01abc004`, `-O2`, one
+  socket of a quiet dual 64-core EPYC 7763 host, best run of two alternating
+  processes for each build:
 
-  | 15M orders by a computed key | 16 threads, EPYC | Peak, MiB | 32 threads | Peak, MiB |
+  | 15M orders by a computed key | 16 threads | Peak, MiB | 32 threads | Peak, MiB |
   | --- | ---: | ---: | ---: | ---: |
-  | `arg_max`, 100,000 groups | 204 → 188 | 359 → 331 | 134 → 102 | 623 → 365 |
-  | `arg_max`, 300,000 groups | 355 → 206 | 1,066 → 310 | 211 → 110 | 1,099 → 386 |
-  | `arg_max`, 1 million groups | 565 → 240 | 1,960 → 322 | 346 → 120 | 1,920 → 382 |
-  | `first` by two keys, 1 million groups | 597 → 246 | 1,962 → 316 | 344 → 123 | 1,861 → 385 |
-  | `corr`, 100,000 groups | 165 → 190 | 308 → 353 | 112 → 104 | 613 → 406 |
-  | `corr`, 1 million groups | 566 → 243 | 2,020 → 396 | 301 → 127 | 2,116 → 497 |
-  | `list`, 1 million groups | 515 → 266 | 2,170 → 712 | 311 → 166 | 2,305 → 949 |
-  | `string_agg`, 1 million groups | 584 → 314 | 2,740 → 1,012 | 358 → 173 | 2,635 → 1,083 |
+  | `arg_max`, 100,000 groups | 204 → 188 | 359 → 331 | 151 → 117 | 625 → 374 |
+  | `arg_max`, 300,000 groups | 355 → 206 | 1,066 → 310 | 237 → 125 | 1,169 → 386 |
+  | `arg_max`, 1 million groups | 565 → 240 | 1,960 → 322 | 381 → 141 | 1,975 → 396 |
+  | `first` by two keys, 1 million groups | 597 → 246 | 1,962 → 316 | 384 → 146 | 1,968 → 417 |
+  | `corr`, 100,000 groups | 165 → 190 | 308 → 353 | 121 → 120 | 613 → 427 |
+  | `corr`, 1 million groups | 566 → 243 | 2,020 → 396 | 344 → 148 | 2,200 → 483 |
+  | `list`, 1 million groups | 515 → 266 | 2,170 → 712 | 355 → 161 | 2,268 → 770 |
+  | `string_agg`, 1 million groups | 584 → 314 | 2,740 → 1,012 | 374 → 191 | 2,704 → 1,086 |
+
+  The statements of the note above beside DuckDB 2.0.1, with
+  `benchmarks/compare_sql.py` on the same host. 32 threads, no declared keys, no
+  spill directory, v1 files, median of three rounds in milliseconds. The v2 files
+  give the same picture:
+
+  | Statement | Before | After | DuckDB |
+  | --- | ---: | ---: | ---: |
+  | `first`, newest order by customer, 1 million groups | 430 | 143 | 120 |
+  | `arg_max(o_clerk, o_orderkey)` by customer | 445 | 165 | 122 |
+  | `list` of the orders by customer | 559 | 257 | 236 |
+  | `string_agg` of the clerks by customer | 782 | 382 | 466 |
+  | `corr` of price and quantity by part, 2 million groups of 30 | 1,548 | 501 | 498 |
+  | `first`, earliest line by supplier, 100,000 groups of 600 | 369 | 348 | 290 |
+  | `regr_slope` by supplier, 100,000 groups of 600 | 344 | 340 | 253 |
 
     - **`corr` over 100,000 groups is 15% slower at 16 threads.** Its state has a
       fixed size and adding a pair to it is cheap. With 150 rows for each group a
