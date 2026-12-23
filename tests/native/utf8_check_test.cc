@@ -73,6 +73,10 @@ int main() {
   // Every lead byte with bytes from both sides of each boundary, whole and cut
   // short, across the ends of vectors and blocks, before nothing and before text.
   const auto edges = {0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff};
+  // Every pair of bytes. After a character of three bytes the kernels look both up in
+  // tables. Without one they take a shorter way.
+  for (const std::string before : {"", "\xe2\x82\xac"})
+    for (int pair = 0; pair < 0x10000; ++pair) Valid(before + static_cast<char>(pair >> 8) + static_cast<char>(pair));
   size_t valid = 0, invalid = 0;
   for (size_t start : {0, 13, 14, 15, 29, 30, 31, 61, 62, 63, 125, 126, 127}) {
     if (sanitized && start != 0 && start != 15 && start != 63) continue;
