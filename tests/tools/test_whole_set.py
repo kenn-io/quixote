@@ -105,8 +105,9 @@ class Suites:
 
     def __init__(self, tmp_path: Path, monkeypatch, machine: Machine, fails=lambda number, command: False):
         self.main, self.release, self.machine, self.fails, self.calls = tmp_path / "main", tmp_path / "release", machine, fails, []
-        for name, value in (("MACHINES", {("cpu", 8): machine}), ("host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8}), ("REPO_ROOT", self.main)):
-            monkeypatch.setattr(whole_set, name, value)
+        monkeypatch.setattr(whole_set, "MACHINES", {("cpu", 8): machine})
+        monkeypatch.setattr(whole_set, "REPO_ROOT", self.main)
+        monkeypatch.setattr("benchmarks.tpch.harness.host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
         monkeypatch.setattr(whole_set.subprocess, "run", self.run)
         self.arguments = ["whole_set.py", "--out", str(OUT), "--release", str(self.release), "--lock", str(tmp_path / "lock")]
         self.monkeypatch = monkeypatch

@@ -37,7 +37,6 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name  # noqa: E402
 from benchmarks.first_run import read_missing  # noqa: E402
 from benchmarks.tpch.cpus import physical_cores, shared_machine  # noqa: E402
-from benchmarks.tpch.harness import host_info  # noqa: E402
 
 # If the rounds of an engine differ by more than this, it needs another one.
 ROUND_MARGIN = 0.05
@@ -240,6 +239,8 @@ def main() -> None:
     parser.add_argument("--threads", type=int, action="append", help="Measure only this thread count now (repeatable)")
     parser.add_argument("--missing", action="store_true", help="Only list what the set still needs")
     args = parser.parse_args()
+    from benchmarks.tpch.harness import host_info  # Not above: it needs PyArrow, and the documentation build reads this file without it.
+
     out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: REPO_ROOT, RELEASE: args.release and args.release.resolve()}
     parts = args.part or PARTS
     if out.is_absolute():

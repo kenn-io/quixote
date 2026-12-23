@@ -35,7 +35,6 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
-from benchmarks.bench_client import CLIENTS  # noqa: E402
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, configurations_of, ran_as_configured  # noqa: E402
 from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TPCH_ONLY, cells, rounds_needed  # noqa: E402
@@ -51,6 +50,8 @@ MARKER = re.compile(r"(<!-- benchmarks: (?P<call>[^>]+?) -->)(?P<body>(?:(?!<!--
 LABELS = {machine.name: machine.label for machine in MACHINES.values()}
 # What can change how fast Quixote is: everything but these.
 NOT_THE_ENGINE = (".github", "benchmarks", "docs", "examples", "scripts", "tests", "uv.lock", "*.md")
+# The engines of bench_client.py. It needs PyArrow, which the documentation build does not have.
+WITH_CLIENT = {"duckdb", "datafusion"}
 DATA = {"tpch-1": "TPC-H SF 1", "tpch-10": "TPC-H SF 10", "tpch-100": "TPC-H SF 100", "clickbench": "ClickBench"}
 MEANS = {FIRST_RUN: "Each query runs in a new process. The time includes registering its tables.",
          WARM_SESSION: "Each query has run once before we time it."}
@@ -155,7 +156,7 @@ def _missing(tables: dict, clients: dict, release: str) -> list[str]:
             rounds = engines.get(name, {}).get("threads", {}).get(str(cell.threads), {}).get("rounds_s", [])
             if (needed := rounds_needed(cell, rounds)) > len(rounds):
                 found.append(f"{machine.name}: {cell} has {len(rounds)} of {needed} rounds")
-            if cell.engine in CONFIGURATIONS and CONFIGURATIONS[cell.engine].engine in CLIENTS and cell.engine in SHOWN:
+            if cell.engine in CONFIGURATIONS and CONFIGURATIONS[cell.engine].engine in WITH_CLIENT and cell.engine in SHOWN:
                 version = engines.get(name, {}).get("version")
                 if version and version not in clients.get(cell.data, {}).get(cell.engine, {}):
                     found.append(f"nobody compared {cell.engine} {version} with its own client on {cell.data}")

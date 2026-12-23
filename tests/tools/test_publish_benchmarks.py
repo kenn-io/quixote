@@ -477,6 +477,15 @@ def test_single_results_are_checked_before_a_set_is_complete(data: Path, monkeyp
         run(data / "nothing")
 
 
+def test_the_documentation_build_checks_the_pages_without_pyarrow():
+    code = "import sys; sys.modules['pyarrow'] = None; sys.path.insert(0, 'scripts'); import publish_benchmarks as p; print(*sorted(p.WITH_CLIENT))"
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    from benchmarks import bench_client
+
+    assert done.stdout.split() == sorted(bench_client.CLIENTS)
+
+
 def test_check_fails_until_write_has_run(data: Path, tmp_path: Path, monkeypatch, capsys):
     describe(data, extra=CHARTS)
     page = tmp_path / "page.md"
