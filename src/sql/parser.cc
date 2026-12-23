@@ -1267,7 +1267,7 @@ class Parser {
     const bool lateral = AtKw("lateral") && AtSym("(", 1);
     if (lateral) Advance();
     if (MatchSym("(")) {
-      if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsQuery())) {
+      if (lateral || AtQueryStart() || (AtSym("(") && LookaheadIsParenthesizedQuery())) {
         auto sub = std::make_shared<QueryAst>(ParseQuery());
         ExpectSym(")");
         auto ref = std::make_shared<TableRefAst>();
@@ -1280,7 +1280,7 @@ class Parser {
         if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
         return ref;
       }
-      // Parenthesized join tree: FROM (a JOIN b ON ...)
+      // Parenthesized join tree: FROM (a JOIN b ON ...) or FROM ((SELECT ...) a JOIN b ON ...)
       auto inner = ParseFromClause();
       ExpectSym(")");
       return inner;
@@ -1371,7 +1371,7 @@ class Parser {
   // Called right after consuming '(' when AtSym("(") is true, to distinguish a
   // parenthesized query like ((SELECT 1) UNION (SELECT 2)) from a parenthesized
   // expression, tuple, or IN-list whose first element is a scalar subquery like
-  // ((SELECT 1), b) or ((SELECT 1) + 2).
+  // ((SELECT 1), b) or ((SELECT 1) + 2), and from a join like ((SELECT 1) t JOIN u ON ...).
   bool LookaheadIsParenthesizedQuery() const {
     size_t k = 0;
     while (AtSym("(", k)) ++k;
