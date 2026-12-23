@@ -358,10 +358,11 @@ class Pages:
             if own_client and condition == TITLES[WARM_SESSION] else ""
         return [f"**{condition}**, {data}, {machine}. {MEANS[place.split('/')[2]]}{note}", ""]
 
-    def _rows(self, place: str) -> list[tuple[str, str, dict]]:
+    def _rows(self, place: str, both: bool = False) -> list[tuple[str, str, dict]]:
         """(engine, files, result) for each engine on one machine, v1 before v2.
 
-        An engine that takes as long with the v2 files as with the v1 files, at every thread count, has one row.
+        An engine that takes as long with the v2 files as with the v1 files, at every thread count, has one row,
+        unless the caller asks for `both`.
         """
         tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
         rows = []
@@ -373,7 +374,7 @@ class Pages:
                 if not v1 or not v2:
                     raise ValueError(f"there is no result for {engine} in {place}")
                 same = all(_equal(cell, v2["threads"][n]) for n, cell in v1["threads"].items() if n in v2["threads"])
-                rows += [(engine, "v1", v1)] + ([] if same else [(engine, "v2", v2)])
+                rows += [(engine, "v1", v1)] + ([] if same and not both else [(engine, "v2", v2)])
         return rows
 
     def _without_v2(self, rows: list[tuple[str, str, dict]]) -> list[str]:
@@ -398,6 +399,8 @@ class Pages:
         rows = self._rows(place)
         columns = [(f"{_label(engine)} ({files})", cell) for engine, files, _ in rows
                    if "fails" not in (cell := self._cell(f"{place}/{files}", threads, engine))]
+        if not columns:
+            return "\n".join([*self._caption(place, (engine for engine, *_ in rows)), *self._failures(place, rows, [threads])])
         lines = [*self._caption(place, (engine for engine, *_ in rows)),
                  "| Query | " + " | ".join(name for name, _ in columns) + " |", "| --- |" + " ---: |" * len(columns)]
         for query in columns[0][1]["queries_ms"]:
@@ -419,13 +422,15 @@ class Pages:
     def disk(self, place: str, threads: str) -> str:
         """What each engine read from the disk, where the files and an engine's own memory do not fit side by side."""
         lines = [*self._caption(place, ()), "| Engine | Files | Total | Read from the disk in one round |", "| --- | --- | ---: | ---: |"]
-        for engine, files, result in self._rows(place):
+        # Equal times do not mean equal reads.
+        rows = self._rows(place, both=True)
+        for engine, files, result in rows:
             cell = self._cell(f"{place}/{files}", threads, engine)
             if not {"disk_bytes", "fails"} & set(cell):
                 raise ValueError(f"nobody recorded what {engine} read from the disk in {place}")
             read = "" if "fails" in cell else f"{cell['disk_bytes'] / 1e9:.0f} GB"
             lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | {_total(cell)} | {read} |")
-        return "\n".join([*lines, *self._failures(place, self._rows(place), [threads])])
+        return "\n".join([*lines, *self._failures(place, rows, [threads])])
 
     def settings(self, table: str, threads: str) -> str:
         """Every configuration that we measured, with its settings, what it keeps in memory and its time."""

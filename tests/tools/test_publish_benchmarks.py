@@ -373,6 +373,18 @@ def test_a_failure_names_the_thread_counts_of_each_file_set(data: Path):
     assert "with 64 threads (files v1):" in table and "with 8 threads (files v2):" in table and "64 and 8 threads" not in table
 
 
+def test_a_place_where_every_engine_fails_has_no_table_of_queries(data: Path, monkeypatch):
+    fail(data)
+    describe(data, extra=FAILURE)
+    summary = publish.collect(data)
+    monkeypatch.setattr(publish, "SHOWN", ["quixote-sql-open"])
+    for name, table in summary["tables"].items():
+        if name.startswith("clickbench"):
+            table["engines"]["quixote-sql-open"] = table["engines"][RELEASE]
+    text = publish.render("queries clickbench/epyc-7763/warm-session 64", summary)
+    assert "Quixote SQL 0.5.1 fails at Q32" in text and "| Query |" not in text
+
+
 def test_a_copied_failure_is_no_other_round(data: Path):
     fail(data)
     rounds = [round_of(data, FIRST_RUN, "clickbench-v1", n, "release") for n in (1, 2)]
@@ -421,11 +433,14 @@ def test_a_failure_with_limits_of_ours_says_nothing_about_quixote(data: Path):
 
 def test_a_table_shows_what_was_read_from_the_disk(data: Path):
     for path in (data / "set").rglob("suite.json"):
-        number = int(path.parent.name[-1])
-        change(path.parent, lambda suite: [run.update(disk_read_bytes=number * 10**9 if run["engine"] == "chdb" else 0) for run in suite["runs"]])
+        read = int(path.parent.name[-1]) * (10 if path.parent.parent.name.endswith("-v2") else 1) * 10**9
+        change(path.parent, lambda suite: [run.update(disk_read_bytes=read if run["engine"] == "clickhouse-local" else 0) for run in suite["runs"]])
     summary = publish.collect(data)
     table = publish.render(f"disk {FIRST} 64", summary)
-    assert "| chDB 1.0 | v1 | 5.33 s | 2 GB |" in table and "| Quixote SQL 0.5.1 | v1 | 4.89 s | 0 GB |" in table
+    assert "| Quixote SQL 0.5.1 | v1 | 4.89 s | 0 GB |" in table
+    # It takes as long with both file sets, and reads more from one of them.
+    assert "ClickHouse local" in publish.render(f"queries {FIRST} 64", summary).splitlines()[-1]
+    assert re.findall(r"\| ClickHouse local 1.0 \| (v.) \| [\d.]+ s \| (\d+ GB) \|", table) == [("v1", "2 GB"), ("v2", "20 GB")]
     # macOS does not say how much a program read.
     change(round_of(data, FIRST_RUN), lambda suite: [run.update(disk_read_bytes=None) for run in suite["runs"]])
     with pytest.raises(ValueError, match="nobody recorded what duckdb-metadata-cache read from the disk"):
