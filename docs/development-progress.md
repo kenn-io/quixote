@@ -97,6 +97,81 @@ partitioned grouping off, builds with and without this change alternated over
 samples with the change ran from 55 to 75 ms. Not measured on Linux or on the
 TPC-H queries.
 
+### Memory kept between queries
+
+ClickBench's large groupings spent much of their time on memory that the previous
+query had just returned. At 64 threads Q18, Q32, Q33 and Q34 took about 700,000
+page faults each, and the kernel cleared those pages again every time. A runtime
+now keeps freed memory until it has been idle for about two seconds, at most a
+quarter of its memory limit and 8 GiB. The rules are in
+[engine.md](design/engine.md#memory-kept-between-queries).
+
+One socket of a quiet dual 64-core EPYC 7763 host, compared with `8d82b4b`: the
+total over a suite's queries of each query's median time, with one runtime for all
+queries, a memory limit of 64 GiB and 16 GiB a query. At 32 and 64 threads, and for
+TPC-H at 8, both builds took turns query by query in one process. The other rows
+come from separate processes that took turns. Each total is the range over the
+rounds:
+
+| Suite | Threads | Rounds | Before | After | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ClickBench | 64 | 3 | 8.06–8.18 s | 6.98–7.01 s | −13 to −15% |
+| ClickBench | 32 | 2 | 10.39–10.52 s | 8.53–8.57 s | −18 to −19% |
+| ClickBench | 8 | 3 | 26.1–26.5 s | 24.2–24.3 s | −8% |
+| ClickBench, 12 queries | 1 | 3 | 113.1–114.7 s | 105.8–106.4 s | −7% |
+| ClickBench, V2 files | 64 | 1 | 10.42 s | 7.95 s | −24% |
+| ClickBench, V2 files | 32 | 1 | 12.94 s | 9.43 s | −27% |
+| TPC-H SF 10 | 64 | 7 | 1.60–1.67 s | 1.61–1.68 s | 0 to +2% |
+| TPC-H SF 10 | 32 | 2 | 1.85–1.88 s | 1.88 s | 0 to +1% |
+| TPC-H SF 10 | 8 | 2 | 5.59–5.60 s | 5.59–5.61 s | 0% |
+| TPC-H SF 10 | 1 | 3 | 40.8–40.9 s | 40.9–41.0 s | 0% |
+
+The large groupings gain most: at 64 threads Q18, Q33 and Q34 take 27 to 28%
+less time and Q32 39%. At 32 threads and more, one query was slower by over 2%
+in every round of the ordinary files: Q10 at 32 threads, with 89 instead of 84
+ms.
+
+On a 12-core AMD Ryzen AI 9 HX 370 mini-PC with 28 GiB of memory, 12 threads and the
+default limits, separate processes took turns for three rounds. ClickBench went
+from 36.7 to 35.4 s (−3%), with V2 files from 40.3 to 39.3 s (−2%). TPC-H at SF 100
+went from 45.5 to 43.8 s (−4%), with V2 files from 28.2 to 25.4 s (−10%). The SF 100
+files fill 22.6 GiB of the page cache there, and no run had to read them again.
+
+The price is memory while queries follow each other. After the ClickBench queries
+at 64 threads the process held 8.8 GiB instead of 1.9 GiB. Three seconds later
+it held 0.8 GiB instead of 1.8 GiB, because the C++ allocator had kept much of its
+memory without a limit in time.
+
+Two costs in TPC-H at 64 threads came to 3 to 5 ms and to 1 to 3% a query before
+they were found:
+
+- **glibc's own memory.** The heap hides the engine's large blocks from glibc,
+  which then returned what the planner had freed after each query, and one thread
+  mapped it again. The heap now frees one block of 4 MiB when it is made, from
+  which glibc learns to keep more. 1 MiB was too little for a footer of 915 row
+  groups, and 32 MiB left more memory behind for no gain in time.
+- **A second read of a shared counter.** After each allocation the check for room
+  read the bytes in use again. With 64 threads that moved the counter's cache line
+  once more for everyone. It now uses the value that the claim returned.
+
+What is left at 64 threads cannot be told from chance. In three rounds TPC-H took
+0.2 to 0.8% more time with this change, and −0.2 to 0.6% more with the old code
+when the new file was only linked in and never used.
+
+What did not work:
+
+- **Whole blocks by size.** Blocks of one query rarely fit the next. With 1 GiB
+  kept, ClickBench at 64 threads took 9.0 s against 7.8 s without, and with 8 GiB
+  7.5 s.
+- **Taking kept memory from any part of the heap.** The small buffers of a scan
+  went round between the threads. Each thread used 9 MiB in turn where 1.4 MiB
+  were in use, and Q6 took 12 to 22% more user cycles for the same instructions.
+- **Other ways to choose a block.** Parts by core instead of by thread, the block
+  freed last first, block starts spread over the page, and sharing between threads
+  only from 16 MiB on gained nothing.
+
+Nothing is kept on macOS and Windows, where it has not been measured.
+
 ## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept

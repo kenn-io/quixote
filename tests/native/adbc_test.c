@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 #include "quixote/adbc.h"
 
@@ -1111,7 +1114,26 @@ static void DatabaseOptionsAndHostDefaults(void) {
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.memory_limit", &mem, &ok_error));
   OK(driver.DatabaseGetOptionInt(&custom, "quixote.query_memory_limit", &qmem, &ok_error));
   CHECK(cpu == 2 && io == 2 && mem == 67108864 && qmem == 16777216);
+  /* A small database keeps no memory between queries, and zero turns that off for any. */
+  int64_t kept = -1;
+  OK(driver.DatabaseGetOptionInt(&custom, "quixote.kept_memory_limit", &kept, &ok_error));
+  CHECK(kept == 0);
   OK(driver.DatabaseRelease(&custom, &ok_error));
+  const char* limits[] = {"0", "1048576"};
+  for (int i = 0; i < 2; ++i) {
+    struct AdbcDatabase keeping = {0};
+    OK(driver.DatabaseNew(&keeping, &ok_error));
+    OK(driver.DatabaseSetOption(&keeping, "quixote.memory_limit", "67108864", &ok_error));
+    OK(driver.DatabaseSetOption(&keeping, "quixote.kept_memory_limit", limits[i], &ok_error));
+    OK(driver.DatabaseInit(&keeping, &ok_error));
+    OK(driver.DatabaseGetOptionInt(&keeping, "quixote.kept_memory_limit", &kept, &ok_error));
+#if defined(__linux__)
+    CHECK(kept == (sysconf(_SC_PAGESIZE) == 4096 ? strtoll(limits[i], NULL, 10) : 0));
+#else
+    CHECK(kept == 0);  /* Nothing is kept there, and the option says so. */
+#endif
+    OK(driver.DatabaseRelease(&keeping, &ok_error));
+  }
 
   struct AdbcDatabase wide = {0};
   OK(driver.DatabaseNew(&wide, &ok_error));

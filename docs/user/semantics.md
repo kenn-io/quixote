@@ -476,7 +476,10 @@ page, dictionary or group table can exhaust the budget even when streaming.
 `metadata_logical_bytes`. Logical imported/metadata totals are not RSS or unique
 physical bytes. The lifetime peaks for working, reserved and held memory are
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes`. These
-maxima can occur at different times.
+maxima can occur at different times. `kept_bytes` is freed memory that the
+runtime keeps for its next queries. It counts towards the runtime's
+`memory_limit` but not towards any query's budget, and goes back to the system
+first when used or held memory needs the room.
 
 ## Errors
 
