@@ -3421,7 +3421,8 @@ Silicon.
 
   Each context evaluates one range of complete partitions at a time.
   The last partition in a sorted batch travels with the next range.
-  Completed ranges wait their turn to publish, which costs some memory.
+  Completed ranges wait their turn to publish, which costs some memory. The
+  next note says how.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
   Unpartitioned windows, variable-width or nested columns and budgets below
@@ -3446,6 +3447,37 @@ Silicon.
   queries and the SIMD audit passed in four runs. Suite totals varied
   with load (3.93 to 3.78 s and 3.75 to 3.07 s). Quiet-host and Apple
   Silicon measurements remain open.
+
+- **Window ranges leave in order without holding up their threads.** A context
+  that finished its range used to wait until all earlier ranges were published,
+  and only then took another. So each range waited for one sleeping thread to
+  wake up. After the sort 4 to 6 threads were busy, with 16 threads or with 32.
+  Finished ranges now wait in a list, and their context goes on. Whoever finishes
+  the range that is due publishes it and every finished one after it.
+
+  Median of three alternating processes in milliseconds, each the mean of five
+  runs. 15M orders by customer on a 128-CPU Threadripper 5995WX host, `-O2`,
+  against `b216cbcc`:
+
+  | Window | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 5 PRECEDING` | 525 → 450 | 440 → 318 | 457 → 269 | 659 → 299 |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING` | 544 → 500 | 447 → 375 | 395 → 293 | 508 → 277 |
+  | `count(DISTINCT)` | 244 → 246 | 193 → 158 | 225 → 139 | 381 → 189 |
+
+  Voluntary context switches of the moving sum fell from 55,300 to 4,500 at 16
+  threads and from 209,000 to 28,700 at 32. Waking every context after each
+  batch was suspected first. On a dual 64-core EPYC 7763 host a trial without
+  those wake-ups removed three quarters of the switches at 16 threads, but the
+  moving sum took 8% longer.
+
+  At most one range for each context is unpublished, as before, so a slow first
+  range stops the others after a while. A query with 24 results for each of 3M
+  rows and a first range that takes longest ran on the first host with 16
+  threads. Its peak was 358 MiB before and at most 342 MiB after, under limits
+  of 1 to 4 GiB, and it went from 645 to 157 ms. Under smaller limits, and with
+  half of all rows in one partition, one thread evaluates the windows in both
+  versions, with the same peak.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
