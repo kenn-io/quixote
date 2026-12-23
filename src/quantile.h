@@ -26,23 +26,25 @@ std::optional<Type> InterpolatedType(const Type& input);
 // Calls visit with a value of the C++ type that a collected number of this type is stored as.
 template <class Visit>
 auto VisitCollectedType(const Type& type, Visit visit) {
-  if (type == Type::Float64) return visit(double{});
-  if (type == Type::Float32) return visit(float{});
-  if (type == Type::Boolean) return visit(uint8_t{});
-  if (type.id() == TypeId::Decimal128) return type.precision() > 18 ? visit(Int128{}) : visit(int64_t{});
-  if (type.is_unsigned_integer()) {
-    switch (type.integer_bits()) {
-      case 8: return visit(uint8_t{});
-      case 16: return visit(uint16_t{});
-      case 32: return visit(uint32_t{});
-      default: return visit(uint64_t{});
-    }
-  }
-  switch (ValueBitWidth(type)) {
-    case 8: return visit(int8_t{});
-    case 16: return visit(int16_t{});
-    case 32: return visit(int32_t{});
-    default: return visit(int64_t{});
+  switch (type.id()) {
+    case TypeId::Float64: return visit(double{});
+    case TypeId::Float32: return visit(float{});
+    case TypeId::Decimal128: return type.precision() > 18 ? visit(Int128{}) : visit(int64_t{});
+    case TypeId::Boolean:
+    case TypeId::UInt8: return visit(uint8_t{});
+    case TypeId::UInt16: return visit(uint16_t{});
+    case TypeId::UInt32: return visit(uint32_t{});
+    case TypeId::UInt64: return visit(uint64_t{});
+    case TypeId::Int8: return visit(int8_t{});
+    case TypeId::Int16: return visit(int16_t{});
+    case TypeId::Int32:
+    case TypeId::Date32:
+    case TypeId::kTime32: return visit(int32_t{});
+    case TypeId::Int64:
+    case TypeId::kDate64:
+    case TypeId::kTime64:
+    case TypeId::Timestamp: return visit(int64_t{});
+    default: throw EngineError(ErrorCode::Type, "unsupported column type");
   }
 }
 template <class T>
