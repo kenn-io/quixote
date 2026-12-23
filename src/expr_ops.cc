@@ -826,10 +826,13 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           break;
         case Op::ParseBlob: {
           const auto text = text_at(row);
-          char* dst = out.built.Allocate(text.size());
-          size_t size = 0;
-          failed = !ParseBlob(text, dst, size) || size > max_bytes;
-          if (!failed) out.strings[row] = {dst, size};
+          const auto size = ParsedBlobSize(text);
+          failed = !size || *size > max_bytes;
+          if (!failed) {
+            char* dst = out.built.Allocate(*size);
+            ParseBlob(text, dst);
+            out.strings[row] = {dst, *size};
+          }
           if (failed && (expr.value & 2)) failed = valid = false;
           break;
         }
