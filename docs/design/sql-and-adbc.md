@@ -2,7 +2,7 @@
 type: Explanation
 title: "SQL frontend and ADBC 1.1 API design"
 description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
-generated: { by: claude-code/claude-fable-5-2, at: "2026-12-07T13:18:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:34:00Z" }
 ---
 
 # SQL frontend and ADBC 1.1 API design
@@ -134,14 +134,36 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   unlocking. Every SQL statement plans against one snapshot of the temporary and
   main schemas taken under that lock, so all of its table and view references
   read the same versions. Registered `Query` objects are temporary entries.
-- **Host catalogs** (`Session::RegisterCatalog`): a session keeps functions by
+- **Host catalogs** (`Session::RegisterCatalog`): a session keeps `Catalog` objects by
   case-folded catalog name, in the snapshot that each statement takes. A name
-  `catalog.schema.table` whose catalog is not the session's own goes to the function,
+  `catalog.schema.table` whose catalog is not the session's own goes to `ResolveTable`,
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
   `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
   Looking up a name that the thread is already looking up is an error, as a cyclic
-  view is. `ListTables` plans views without host catalogs, so it never calls a function.
+  view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
+  catalogs, so it never asks one.
+- **Active statements** (`ActiveStatement`): the runtime lists each statement from
+  before it is parsed until it ends, so that a cancel finds it while it is planned and
+  has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a
+  Python program decide in one step what they cancel: they mark the statements and the
+  running queries under the lock of the list and that of the scheduler. They take both
+  before the first mark, so that whoever sees a cancelled token and starts something
+  waits until the decision is complete. After that, without a lock, they run the
+  callbacks that host code gave to its `CancelToken`. What starts meanwhile is not
+  affected, and a callback runs even if its statement has ended by then. The list has a
+  lock of its own because the scheduler's is the busiest one. Every call to the host
+  during planning goes through `ActiveStatement::AskHost`, which makes a cancelled
+  statement fail whatever the host answers. A statement that only reads decides at its
+  end whether it was cancelled, also if planning ends with an error. A query that has
+  failed keeps its own error, even if a cancel follows. Any other error counts as a
+  consequence of the cancel, such as a catalog that `Close()` has dropped. One that
+  writes decides under the lock of the catalog, right before it publishes, so that a
+  change in the catalog is never reported as cancelled. A script is in the list as a
+  whole too, for a cancel between two of its statements. These are part of it, as is a
+  statement that host code runs for its answer, also on another session: until they end,
+  their tokens count as cancelled as soon as the outer one is, and a query that they run
+  is cancelled with them. A closed session or runtime starts no statement.
 - **Host functions** (`Session::RegisterFunction`): kept by case-folded name in the same
   snapshot. `host_calls.cc` takes each call out of the SELECT list, after aliases in the
   list are resolved and before GROUP BY and later clauses read it, and adds a plan step
@@ -175,7 +197,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterTable(std::string name, Table table);`
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
-  - `void RegisterCatalog(std::string name, <function (schema, table) -> optional<Query>>);`
+  - `void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);`
+  - `void RegisterCatalog(std::string name, <function (BindContext, schema, table) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
   - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
   - `bool UnregisterFunction(std::string_view name);`

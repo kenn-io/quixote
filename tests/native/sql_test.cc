@@ -1212,6 +1212,22 @@ void ReviewRegressionTests() {
         });
       }, ErrorCode::Cancelled);
       CHECK(calls == 3 && blocking_copy->cancelled_);
+
+      // The same COPY, run by a lookup of another session, is cancelled with that session.
+      auto nested_copy = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, false, {}}}, {}});
+      copy_s.RegisterQuery("blocking_copy_src", copy_s.FromSource(nested_copy));
+      Session asking(rt, 4 << 20);
+      asking.RegisterCatalog("remote", [&](const BindContext&, std::string_view, std::string_view) -> std::optional<Query> {
+        copy_s.Execute("COPY (SELECT x FROM blocking_copy_src) TO 'unused.parquet' (FORMAT PARQUET)");
+        return std::nullopt;
+      });
+      std::thread canceller([&] {
+        nested_copy->WaitEntered();
+        asking.Cancel();
+      });
+      ExpectThrows([&] { (void)asking.Sql("SELECT * FROM remote.s.t"); }, ErrorCode::Cancelled);
+      canceller.join();
+      CHECK(nested_copy->cancelled_);
     }
 
     // Cancellation arriving after sink publication (MarkPublished) but before Write finishes

@@ -19,6 +19,15 @@ std::string Describe(const Schema& schema, std::size_t column) {
   return "'" + field.name + "' " + field.type.ToString() + (field.nullable ? "" : " not null");
 }
 
+struct Limits { int64_t low, high; };
+// The smallest and largest number of an integer or date type other than UInt64.
+Limits LimitsOf(Type type) {
+  const auto bits = type.is_date() ? ValueBitWidth(type) : type.integer_bits();
+  if (type.is_unsigned_integer()) return {0, (int64_t{1} << bits) - 1};
+  const int64_t high = INT64_MAX >> (64 - bits);
+  return {-high - 1, high};
+}
+
 void CheckSchema(const Schema& expected, const Schema& actual) {
   if (actual == expected) return;
   std::string message = "table source schema differs from the requested columns";
@@ -33,15 +42,19 @@ void CheckSchema(const Schema& expected, const Schema& actual) {
 
 class OpenedSource final : public BatchSource {
  public:
-  OpenedSource(Schema schema, ScanRequest request, std::shared_ptr<const OpenSource> open)
-      : schema_(std::move(schema)), request_(std::move(request)), open_(std::move(open)) {}
+  OpenedSource(Schema schema, ScanRequest request, std::shared_ptr<const OpenSource> open,
+               std::shared_ptr<const SourceBounds> bounds)
+      : schema_(std::move(schema)), request_(std::move(request)), bounds_(std::move(bounds)), open_(std::move(open)) {}
   const Schema& schema() const override { return schema_; }
 
   std::optional<Batch> Next() override {
     if (!open_) return {};
     std::optional<Batch> batch;
     try {
-      if (!source_) Open();
+      if (!source_ && !Open()) {
+        Drop();
+        return {};
+      }
       batch = source_->Next();
       if (batch) CheckSchema(schema_, batch->schema());
     } catch (...) {
@@ -70,12 +83,37 @@ class OpenedSource final : public BatchSource {
     if (cancelled_) throw EngineError(ErrorCode::Cancelled, "table source cancelled");
   }
 
-  void Open() {
+  // Puts what the joins know about their keys into the filters. Returns false if no row can match.
+  bool AddBounds(ScanRequest& request) const {
+    if (!bounds_) return true;
+    if (bounds_->no_rows) return false;
+    for (const auto& key : bounds_->keys) {
+      const auto column = request.columns[key.column];
+      auto filter = std::ranges::lower_bound(request.filters, column, {}, &ScanRequest::Filter::column);
+      if (filter == request.filters.end() || filter->column != column) filter = request.filters.insert(filter, {column});
+      const auto& type = schema_.fields[key.column].type;
+      // The keys can have a larger type than the column.
+      const auto limits = LimitsOf(type);
+      const auto low = std::max(key.low, filter->min ? filter->min->value.as_int64() : limits.low);
+      const auto high = std::min(key.high, filter->max ? filter->max->value.as_int64() : limits.high);
+      // A null matches no key.
+      if (low > high || filter->nulls == ScanRequest::Filter::Nulls::Only) return false;
+      filter->nulls = ScanRequest::Filter::Nulls::None;
+      if (low > limits.low) filter->min = {ValueAccess::Make(type, low)};
+      if (high < limits.high) filter->max = {ValueAccess::Make(type, high)};
+    }
+    return true;
+  }
+
+  // Returns false if the query needs no row of the table.
+  bool Open() {
     {
       std::lock_guard lock(mutex_);
       CheckCancelled();
     }
-    auto source = (*open_)(request_);
+    auto request = request_;
+    if (!AddBounds(request)) return false;
+    auto source = (*open_)(request);
     if (!source) throw EngineError(ErrorCode::Invalid, "table source returned no batch source");
     if (!Input::Claim(*source))
       throw EngineError(ErrorCode::Invalid, "table source returned a batch source that is already in use");
@@ -85,6 +123,7 @@ class OpenedSource final : public BatchSource {
     std::lock_guard lock(mutex_);
     CheckCancelled();
     source_ = std::move(source);
+    return true;
   }
 
   // Ends the read. The host's destructors run without the lock, the source's
@@ -99,6 +138,7 @@ class OpenedSource final : public BatchSource {
 
   const Schema schema_;
   const ScanRequest request_;
+  const std::shared_ptr<const SourceBounds> bounds_;
   // Next() alone changes these two. It reads them without the lock, since the
   // engine makes one call at a time.
   std::shared_ptr<const OpenSource> open_;
@@ -110,13 +150,6 @@ class OpenedSource final : public BatchSource {
 
 std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPlan& plan) {
   using Nulls = ScanRequest::Filter::Nulls;
-  struct Limits { int64_t low, high; };
-  const auto limits_of = [](Type type) {
-    const auto bits = type.is_date() ? ValueBitWidth(type) : type.integer_bits();
-    if (type.is_unsigned_integer()) return Limits{0, (int64_t{1} << bits) - 1};
-    const int64_t high = INT64_MAX >> (64 - bits);
-    return Limits{-high - 1, high};
-  };
   struct Conditions {
     std::optional<Limits> limits;
     bool null = false, not_null = false;
@@ -166,7 +199,7 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
     // Values of UInt64 need not fit the ends of a range.
     if ((!type.integer_bits() && !type.is_date()) || type == Type::UInt64) return;
     auto& limits = columns[column].limits;
-    if (!limits) limits = limits_of(type);
+    if (!limits) limits = LimitsOf(type);
     limits->low = std::max(limits->low, static_cast<int64_t>(bound->lower));
     limits->high = std::min(limits->high, static_cast<int64_t>(bound->lower + bound->extent));
   };
@@ -182,7 +215,7 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
     ScanRequest::Filter filter{column, Nulls::Any, {}, {}, std::move(conditions.one_of), std::move(conditions.none_of)};
     const auto& type = schema.fields[column].type;
     if (const auto& limits = conditions.limits; limits && limits->low <= limits->high) {
-      const auto all = limits_of(type);
+      const auto all = LimitsOf(type);
       if (limits->low > all.low) filter.min = {ValueAccess::Make(type, limits->low)};
       if (limits->high < all.high) filter.max = {ValueAccess::Make(type, limits->high)};
     }
@@ -196,9 +229,10 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
 }
 
 std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
-                                             std::shared_ptr<const OpenSource> open) {
+                                             std::shared_ptr<const OpenSource> open,
+                                             std::shared_ptr<const SourceBounds> bounds) {
   auto narrowed = request.Project(schema);
-  return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open));
+  return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open), std::move(bounds));
 }
 }  // namespace quixote::detail
 
