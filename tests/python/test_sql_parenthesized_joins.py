@@ -26,7 +26,7 @@ def engines():
     "(((SELECT k FROM b)) t JOIN c USING (k))", '((SELECT k FROM b) "t 1" JOIN c ON "t 1".k = c.k)',
     "((VALUES (1), (2)) v(k) JOIN a ON v.k = a.k)", "((FROM b) t JOIN c USING (k))",
     "((WITH w AS (SELECT k FROM b) SELECT * FROM w) t NATURAL JOIN c)", "a, ((SELECT k FROM b) t JOIN c USING (k))",
-    "((SELECT ')' AS p, k FROM b) t JOIN c USING (k))", "((SELECT k FROM b UNION SELECT k FROM a) t JOIN c USING (k))",
+    "((SELECT k, ')' AS p FROM b) t JOIN c USING (k))", "((SELECT k FROM b UNION SELECT k FROM a) t JOIN c USING (k))",
     "(((SELECT k FROM b) UNION (SELECT k FROM a)) t JOIN c USING (k))",
     # Queries.
     "((SELECT k FROM b)) t", "(((SELECT k FROM b))) t", "((SELECT k FROM b) UNION (SELECT k FROM c)) t",
