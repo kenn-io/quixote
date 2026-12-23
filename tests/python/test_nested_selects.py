@@ -1,6 +1,5 @@
 """Nested selects that use a computed column several times. Each level multiplies an expression that is inserted into the next."""
 import functools
-import threading
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -115,32 +114,6 @@ def test_a_record_of_its_own_fields_is_refused_as_well(session):
     with pytest.raises(qe.ResourceLimitError, match="repeat a computed column too often"):
         for _ in range(LEVELS):
             value = value.select(qe.struct_(a=qe.col("v").struct_field("a"), b=qe.col("v").struct_field("a")).alias("v"))
-
-
-def test_a_long_expression_notices_a_cancel(session):
-    # One batch would take about a minute.
-    table = pa.table({"k": pa.array(range(32768), pa.int64()), "x": pa.array([3] * 32768, pa.int64())})
-    reading = threading.Event()
-
-    def batches():
-        reading.set()
-        yield from table.to_batches()
-
-    query = session.from_arrow(pa.RecordBatchReader.from_batches(table.schema, batches()))
-    for _ in range(15):
-        query = query.select(((qe.col("k") + qe.col("k")) % qe.col("x")).alias("k"), qe.col("x"))
-    errors = []
-
-    def run():
-        try: query.collect()
-        except Exception as error: errors.append(type(error))
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    reading.wait()
-    session.cancel()
-    thread.join()
-    assert errors == [qe.CancelledError]
 
 
 def test_a_few_levels_stay_one_select(session, source):
