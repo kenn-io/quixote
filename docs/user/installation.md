@@ -2,7 +2,7 @@
 type: Guide
 title: "Installation"
 description: "Install the Quixote Python package, ADBC driver, or C++20 SDK."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Installation
@@ -13,7 +13,7 @@ unrelated web framework uses the same import name.
 
 ## Python wheel
 
-Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64
+Prebuilt wheels cover CPython 3.11 through 3.15 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
 The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
 pass PyArrow batches and tables.
