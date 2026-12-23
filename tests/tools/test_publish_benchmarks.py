@@ -259,6 +259,20 @@ def test_a_round_that_cannot_be_trusted_is_refused(data: Path, suite: dict, mess
         publish.collect(data)
 
 
+@pytest.mark.parametrize("host, others, quiet", [({}, 0.4, True), ({}, 0.6, False),
+                                                  ({"cpu_model": "arm", "visible_cpus": 18}, 2.4, True), ({"cpu_model": "arm", "visible_cpus": 18}, 2.6, False)])
+@pytest.mark.parametrize("clickbench", [False, True])
+def test_each_machine_has_its_own_limit_for_other_programs(tmp_path: Path, clickbench: bool, host: dict, others: float, quiet: bool):
+    write_suite(tmp_path, {(CACHED, 18): 100.0}, clickbench=clickbench, other_cpus=others, host={**HOST, **host})
+    change(tmp_path, lambda suite: suite["runs"][0].update(watched="socket"))
+    load = publish.charts._load_single_clickbench if clickbench else publish.charts._load_single_scaling
+    if quiet:
+        assert CACHED in load(tmp_path)["totals"]
+    else:
+        with pytest.raises(ValueError, match="CPUs of the socket"):
+            load(tmp_path)
+
+
 def test_v2_files_have_to_come_from_the_v1_files_beside_them(data: Path):
     for path in (data / "set").rglob("tpch-100-v2/*/suite.json"):
         change(path.parent, lambda suite: suite["rewrite"].update(source_manifest_sha256="2" * 64))

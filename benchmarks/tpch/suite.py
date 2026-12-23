@@ -548,8 +548,8 @@ def main() -> None:
     if args.lock and args.run_timeout:
         parser.error("--run-timeout would count the time spent waiting for --lock")
     if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
-        parser.error("--max-background-cpus needs /proc/stat to measure other processes, "
-                     "and this system has none; run without the limit")
+        parser.error("--max-background-cpus needs to measure other processes, and this system does not say what they use; "
+                     "run without the limit")
 
     args.data_dir = args.data_dir.resolve()
     if args.build_dir is None:
@@ -692,7 +692,7 @@ def main() -> None:
                 result=out.name,
                 sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
                 wall_s=round(wall, 1),
-                disk_read_bytes=disk_bytes_read() - read_before,
+                disk_read_bytes=disk_bytes_read(read_before),
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )

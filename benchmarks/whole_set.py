@@ -141,8 +141,9 @@ def commands(todo: list[Cell], number: int, out: Path, lock: Path, machine: Mach
                    "--engines", ",".join(engines if number % 2 else reversed(engines)),
                    "--threads", ",".join(str(cell.threads) for cell in group), "--runs", "3",
                    "--max-background-cpus", str(machine.background_cpus), "--lock", str(lock)]
-        if (number, files, group[0].threads) == (1, "v1", machine.threads[0]):
-            command += ["--check-clients"] * (condition == WARM_SESSION and part == OTHERS) + ["--count-reads"] * (platform.system() == "Linux")
+        if (number, files, group[0].threads) == (1, "v1", machine.threads[0]) and platform.system() == "Linux":
+            # The clients run on Linux only: one machine is enough to see whether a script is fair. So does strace.
+            command += ["--check-clients"] * (condition == WARM_SESSION and part == OTHERS) + ["--count-reads"]
         found.append((part, command))
     # Every other round goes backwards, so that a slow hour does not always meet the same engine.
     return found if number % 2 else found[::-1]

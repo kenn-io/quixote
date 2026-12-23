@@ -287,6 +287,12 @@ def test_the_chart_script_draws_only_what_it_was_given(tmp_path: Path, monkeypat
     assert refused.value.code == 2 and not list(tmp_path.iterdir())
 
 
+def test_disk_reads_are_unknown_where_the_system_counts_something_else(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    before = first_run.disk_bytes_read()
+    assert before is None and first_run.disk_bytes_read(before) is None
+
+
 def test_the_runners_load_where_python_has_no_posix_modules():
     # As on Windows, where the runners work and the suites do not. CI runs no tests of the tools there.
     code = ("import sys; sys.modules.update(resource=None, fcntl=None); "

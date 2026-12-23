@@ -67,6 +67,8 @@ def test_clients_are_compared_in_a_warm_session(monkeypatch):
                      for part in (OTHERS, MAIN, RELEASE) for condition in (WARM_SESSION, FIRST_RUN) for data in ("build/tpch-data/sf1", "build/clickbench-data/partitioned")}
     assert not any(f for *_, f in _suites(whole_set.cells(SMALL), 2))
     assert not any(f for *_, f in _suites([c for c in whole_set.cells(SMALL) if c.threads == 2], 1))
+    monkeypatch.setattr(whole_set.platform, "system", lambda: "Darwin")
+    assert not any(f for *_, f in _suites(whole_set.cells(SMALL), 1))
 
 
 def _finish(checkout: Path, cell: Cell, number: int, total: float) -> None:

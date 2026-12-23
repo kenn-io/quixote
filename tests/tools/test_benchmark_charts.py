@@ -241,7 +241,7 @@ def test_clickbench_macos_and_svg_rendering(tmp_path):
         platform="macOS-27.2.1-arm64",
         cpu_model="arm",
         pin="none",
-        other_busy=None,
+        other_busy=0.05,
         threads_list=(18,),
     )
     epyc_data = charts.load_clickbench(epyc, publication=True)
@@ -268,7 +268,7 @@ def test_clickbench_macos_and_svg_rendering(tmp_path):
         assert "43/43 verified" in scaling_svg
 
 
-def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, monkeypatch):
+def test_tpch_macos_supports_cpu_label(tmp_path, monkeypatch):
     suite_dir = tmp_path / "m5max-tpch"
     suite_dir.mkdir()
     runs = []
@@ -304,6 +304,8 @@ def test_tpch_macos_allows_missing_other_cpu_and_supports_cpu_label(tmp_path, mo
             "threads": 18,
             "cpus": [],
             "wall_s": 50.0,
+            "other_cpu_s": 100.0,  # Two CPUs, which a laptop may have.
+            "watched": "socket",
             "result": fname,
             "sha256": hashlib.sha256(raw).hexdigest(),
         })
