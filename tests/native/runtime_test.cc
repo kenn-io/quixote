@@ -643,6 +643,48 @@ void StreamReadLeavesItsContextFree() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// The read of one query has the only I/O thread. Another query ends while its own read still waits for that
+// thread: it does not wait along, and its read never begins.
+void QueryEndsBeforeItsStreamReadBegins() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  enum class End { Finished, Error, Cancel, OutputTaken };
+  for (const auto end : {End::Finished, End::Error, End::Cancel, End::OutputTaken}) {
+    ControlledCall busy;
+    std::atomic<bool> done{false};
+    auto other = RuntimeAccess::Start(session, [&, begun = false](QueryState& state, std::size_t) mutable {
+      if (!std::exchange(begun, true))
+        state.StartStreamRead([&] {
+          busy();
+          done = true;
+          state.Wake();
+        });
+      return done ? InvokeResult::Finished : InvokeResult::Waiting;
+    });
+    busy.entered.wait();
+    bool read = false;
+    auto held = std::make_shared<int>(0);
+    std::latch queued{1};
+    auto query = RuntimeAccess::Start(session, [&, held](QueryState& state, std::size_t) {
+      state.StartStreamRead([&, held] { read = true; });
+      queued.count_down();
+      if (end == End::Error) throw EngineError(ErrorCode::Type, "the query failed");
+      return end == End::Finished ? InvokeResult::Finished : InvokeResult::Waiting;
+    });
+    queued.wait();
+    if (end == End::Cancel) query->Cancel();
+    if (end == End::OutputTaken) query->FinishOutput();
+    if (end == End::Error) CHECK(Failed(query, ErrorCode::Type));
+    else if (end == End::Cancel) CHECK(Failed(query, ErrorCode::Cancelled));
+    else query->Wait();
+    query.reset();
+    CHECK(!done && held.use_count() == 1);
+    busy.release.count_down();
+    other->Wait();
+    CHECK(!read);
+  }
+}
+
 void PendingIOCancellationAndSessionClose() {
   auto runtime = MakeTestRuntime({1, 1, MiB});
   Session first(runtime, 4096), second(runtime, 4096);
@@ -1449,6 +1491,7 @@ int main() {
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
     StreamReadLeavesItsContextFree();
+    QueryEndsBeforeItsStreamReadBegins();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
