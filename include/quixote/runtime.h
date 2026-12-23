@@ -10,10 +10,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include <version>
-#ifdef __cpp_lib_jthread
-#include <stop_token>
-#endif
 
 #include "quixote/export.h"
 #include "quixote/memory.h"
@@ -23,6 +19,8 @@ class Table;
 class Query;
 class BatchSource;
 class FunctionEvaluator;
+class BindContext;
+class Catalog;
 class Type;
 struct ScanRequest;
 struct Schema;
@@ -108,25 +106,14 @@ class QUIXOTE_EXPORT Session {
   void DeclarePrimaryKey(std::string_view table, const std::vector<std::string>& columns);
   bool Unregister(std::string_view name);
   // Lets SQL read tables as `name.schema.table` without registering each of them.
-  // Planning a statement calls `resolve` once for each such table, on the thread
-  // that plans it and without a lock. It returns a query of this session, or nothing
-  // if there is no such table. Several threads can call it at once. Cancel() and Close()
-  // do not interrupt it. The statement fails with ErrorCode::Cancelled when it returns.
-  // Names that differ only in ASCII case are one name, and `resolve` gets
-  // one of the spellings. Registering a name again replaces its function. "quixote" is
-  // the session's own catalog. The session keeps the function, so it must not own the
-  // session.
-  void RegisterCatalog(std::string name, std::function<std::optional<Query>(std::string_view schema,
-                                                                            std::string_view table)> resolve);
-#ifdef __cpp_lib_jthread
-  // The same for a function that waits, for a server for example. Cancel() and Close() request a stop, so
-  // that it can give up. All lookups of a statement get one token. The next statement gets another.
-  // A std::stop_callback runs on the thread that cancels. It must not wait, use the session, or throw: an
-  // exception there ends the process. It must not take a lock that is held while the session is called.
+  // Planning a statement asks the catalog once for each such table. See Catalog in
+  // quixote/sql.h. Names that differ only in ASCII case are one name. Registering a name
+  // again replaces its catalog. "quixote" is the session's own catalog.
+  void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);
+  // The same with a function in the place of Catalog::ResolveTable.
   void RegisterCatalog(std::string name,
-                       std::function<std::optional<Query>(std::string_view schema, std::string_view table,
-                                                          std::stop_token stop)> resolve);
-#endif
+                       std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
+                                                          std::string_view table)> resolve);
   // Returns whether there was such a catalog. Queries already planned keep working, and
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);

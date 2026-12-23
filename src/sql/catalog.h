@@ -147,11 +147,8 @@ class DatabaseCatalog {
   Version entries_;
 };
 
-// Looks up a table for `statement` in a catalog that the host provides (Session::RegisterCatalog).
-using CatalogFunction = std::function<std::optional<Query>(std::string_view schema, std::string_view table,
-                                                           const ActiveStatement& statement)>;
-// By case-folded name. Null stands for none.
-using HostCatalogs = std::map<std::string, std::shared_ptr<const CatalogFunction>>;
+// The catalogs that the host provides (Session::RegisterCatalog), by case-folded name. Null stands for none.
+using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
 
 // By case-folded name. Null stands for none.
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
@@ -164,7 +161,7 @@ struct CatalogSnapshot {
   DatabaseCatalog::Version temp, main;
   std::shared_ptr<const HostCatalogs> hosts;
   std::shared_ptr<const HostFunctions> functions;
-  std::shared_ptr<const CatalogFunction> FindHost(std::string_view catalog) const;
+  std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
   std::vector<CatalogEntry> List() const;
@@ -207,10 +204,11 @@ class SessionCatalog {
                    const std::function<bool()>& cancelled = {});
   // Declares the primary key of a table: with no schema the temporary one if
   // present, otherwise the main one. Returns false when no such table exists.
-  bool DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns);
+  bool DeclarePrimaryKey(std::string_view schema, std::string_view name, const std::vector<std::string>& columns,
+                         const std::function<bool()>& cancelled = {});
   // Removes the visible object: the temporary one if present, otherwise the main one.
   bool Unregister(std::string_view name);
-  void RegisterHost(std::string_view name, CatalogFunction resolve);
+  void RegisterHost(std::string_view name, std::shared_ptr<Catalog> catalog);
   bool UnregisterHost(std::string_view name);
   void RegisterFunction(HostFunction function);
   bool UnregisterFunction(std::string_view name);
@@ -260,7 +258,8 @@ void CheckFunctionName(const Session& session, const std::string& name);
 Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement,
                                   const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
                                   bool is_temp);
-// As a statement of its own, for a snapshot without host catalogs.
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
-                                  const detail::StoredCatalogObject& obj, bool is_temp);
+// The same for a list of tables, which must not ask the host. A view that reads a host catalog does not plan
+// without it, so this throws, and the caller lists it with the columns from its creation.
+Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
+                           const detail::StoredCatalogObject& obj, bool is_temp);
 }  // namespace quixote::sql

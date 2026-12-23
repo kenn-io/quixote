@@ -1,62 +1,57 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <atomic>
 #include <mutex>
-#include <optional>
-#include <version>
-#ifdef __cpp_lib_jthread
-#include <stop_token>
-#endif
 
-namespace quixote {
-class Session;
-}
+#include "cancel_token.h"
+#include "quixote/bind_context.h"
+
 namespace quixote::detail {
 class ActiveStatement;
+struct SessionState;
 
-// The SQL statements of a session that are planned or executed now.
+// The SQL statements of a runtime that are planned or executed now.
 class ActiveStatements {
  public:
-  // Cancels the statements that are here when it is called, and tells the host. Callbacks of the host run
-  // on this thread and without a lock. If two threads cancel at once, one of them can return while the
-  // other still runs a callback, but every statement is cancelled by then.
-  void Cancel() noexcept;
+  // Cancels the statements of `session`, or all of them if it is null. `also` runs in the same step. It
+  // cancels the queries, and can close the session or the runtime, so that no statement starts any more.
+  // What starts later is not affected. The caller tells the host after it has released its locks.
+  template <class F>
+  void Cancel(const SessionState* session, CancelledTokens& to_tell, F also) noexcept {
+    std::lock_guard lock(mutex_);
+    CancelLocked(session, to_tell);
+    also();
+  }
 
  private:
   friend class ActiveStatement;
-  std::mutex mutex_;  // guards the list, and `told_` of its members
+  void CancelLocked(const SessionState* session, CancelledTokens& to_tell) noexcept;
+  std::mutex mutex_;
   ActiveStatement* first_ = nullptr;
 };
 
 // One SQL statement, on the stack of the thread that runs it. While it is planned, the host can be asked
 // for something, such as a table of its catalog, and can take long to answer. There is no query yet that
-// Cancel() could stop. It finds the statement instead.
+// Session::Cancel() could stop. It finds the statement instead.
 class ActiveStatement {
  public:
-  // Comes before the snapshot of the catalog that the statement reads. Session::Close() closes the catalog
-  // and then cancels, so a statement either is found here or has no host to ask.
+  // Comes before the snapshot of the catalog that the statement reads. Throws if the session or the runtime
+  // is closed.
   explicit ActiveStatement(const Session& session);
   ~ActiveStatement();
   ActiveStatement(const ActiveStatement&) = delete;
   ActiveStatement& operator=(const ActiveStatement&) = delete;
 
-  bool cancelled() const noexcept {
-    for (auto* s = this; s; s = s->outer_)
-      if (s->cancelled_) return true;
-    return false;
-  }
+  bool cancelled() const noexcept { return context_.cancel().cancelled(); }
   void Check() const;  // throws if cancelled
-  // Ends the statement, or throws if it was cancelled before.
-  void Finish();
 
-  // Runs a function of the host and returns its answer. If the statement is cancelled before or meanwhile,
-  // it throws that, whatever the host returned or threw.
+  // Runs `ask(context)`, a call to the host, and returns its answer. If the statement is cancelled before or
+  // meanwhile, it throws that, whatever the host returned or threw.
   template <class F>
   auto AskHost(F ask) const {
     Check();
     const Asking asking(*this);
     try {
-      auto answer = ask();
+      auto answer = ask(context_);
       Check();
       return answer;
     } catch (...) {
@@ -64,10 +59,21 @@ class ActiveStatement {
       throw;
     }
   }
-#ifdef __cpp_lib_jthread
-  // For the host, to hear about a cancel while it is asked.
-  std::stop_token stop_token() const noexcept { return stop_.get_token(); }
-#endif
+
+  // Runs all of a statement that only reads. Whether it was cancelled is decided at its end, also if that is
+  // an error. One that writes decides it when it publishes instead.
+  template <class F>
+  static auto Read(const Session& session, F run) {
+    ActiveStatement statement(session);
+    try {
+      auto result = run(statement);
+      statement.Finish();
+      return result;
+    } catch (...) {
+      statement.Finish();
+      throw;
+    }
+  }
 
  private:
   friend class ActiveStatements;
@@ -83,20 +89,14 @@ class ActiveStatement {
     const ActiveStatement* previous_;
   };
   void Leave() noexcept;
+  void Finish();  // ends the statement, or throws if it was cancelled before
 
   ActiveStatements& all_;
-  const ActiveStatement* const outer_;
+  const SessionState* const session_;
   ActiveStatement *previous_ = nullptr, *next_ = nullptr;
   bool listed_ = false;
-  std::atomic<bool> cancelled_{false};
-#ifdef __cpp_lib_jthread
-  bool told_ = false;
-  std::stop_source stop_;
-  struct Forward {
-    std::stop_source to;
-    void operator()() noexcept { to.request_stop(); }
-  };
-  std::optional<std::stop_callback<Forward>> from_outer_;
-#endif
+  CancelSource cancel_;
+  const BindContext context_;
+  CancelCallback with_outer_;
 };
 }  // namespace quixote::detail

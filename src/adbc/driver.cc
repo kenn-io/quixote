@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // ADBC 1.1 driver over Session::Sql/Execute. Every entry point is noexcept at
 // the C boundary and converts exceptions to ADBC status codes.
+#include "active_statement.h"
 #include "adbc/internal.h"
 
 #include <algorithm>
@@ -1433,8 +1434,8 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
-    auto cat = detail::CatalogAccess::Get(*conn->session);
-    const auto snapshot = cat->Snapshot();
+    const detail::ActiveStatement statement(*conn->session);
+    const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
     const auto folded_name = detail::FoldAscii(name);
     const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};
     const auto check_version = [&](const detail::DatabaseCatalog::Version& ver, bool is_temp) {
@@ -1450,7 +1451,7 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
       if (it == ver->end()) return false;
       const auto& obj = it->second;
       if (obj.kind() == CatalogObjectKind::View)
-        detail::interop::WriteSchema(sql::ResolveCatalogObjectSchema(*conn->session, snapshot, obj, is_temp), schema);
+        detail::interop::WriteSchema(sql::ResolveCatalogObjectSchema(*conn->session, statement, snapshot, obj, is_temp), schema);
       else
         detail::interop::WriteSchema(obj.table_schema(), schema);
       return true;

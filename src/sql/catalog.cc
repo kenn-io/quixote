@@ -265,7 +265,7 @@ CatalogSnapshot SessionCatalog::Snapshot() const {
   return {temp, database, temp->Current(), database->Current(), hosts_, functions_};
 }
 
-std::shared_ptr<const CatalogFunction> CatalogSnapshot::FindHost(std::string_view catalog) const {
+std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const {
   if (!hosts) return {};
   const auto found = hosts->find(FoldAscii(catalog));
   return found == hosts->end() ? nullptr : found->second;
@@ -357,10 +357,11 @@ bool SessionCatalog::Unregister(std::string_view name) {
 }
 
 bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
-                                       const std::vector<std::string>& columns) {
+                                       const std::vector<std::string>& columns, const std::function<bool()>& cancelled) {
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   const auto folded = FoldAscii(schema);
   if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
   if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
@@ -379,12 +380,12 @@ static std::shared_ptr<const Map> Publish(std::shared_ptr<const Map>& entries, s
   return std::exchange(entries, std::move(next));
 }
 
-void SessionCatalog::RegisterHost(std::string_view name, CatalogFunction resolve) {
-  const auto function = std::make_shared<const CatalogFunction>(std::move(resolve));
+void SessionCatalog::RegisterHost(std::string_view name, std::shared_ptr<Catalog> catalog) {
+  // `catalog` keeps its reference, so that a failure below does not destroy the host's object under the lock.
   std::shared_ptr<const HostCatalogs> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  previous = Publish(hosts_, FoldAscii(name), function);
+  previous = Publish(hosts_, FoldAscii(name), catalog);
 }
 
 bool SessionCatalog::UnregisterHost(std::string_view name) {

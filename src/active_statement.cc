@@ -9,31 +9,23 @@ namespace {
 thread_local const ActiveStatement* asking_host = nullptr;
 }
 
-void ActiveStatements::Cancel() noexcept {
-  std::unique_lock lock(mutex_);
-  // All of them first. One that starts while a callback runs is a later statement.
-  for (auto* s = first_; s; s = s->next_) s->cancelled_ = true;
-#ifdef __cpp_lib_jthread
-  for (auto* s = first_; s;) {
-    if (!s->cancelled_ || s->told_) {
-      s = s->next_;
-      continue;
-    }
-    s->told_ = true;
-    auto stop = s->stop_;  // the statement can end meanwhile
-    lock.unlock();
-    stop.request_stop();
-    lock.lock();
-    s = first_;
-  }
-#endif
+void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens& to_tell) noexcept {
+  for (auto* s = first_; s; s = s->next_)
+    if (!session || s->session_ == session) s->cancel_.Cancel(to_tell);
 }
 
-ActiveStatement::ActiveStatement(const Session& session) : all_(RuntimeAccess::Statements(session)), outer_(asking_host) {
-#ifdef __cpp_lib_jthread
-  if (outer_) from_outer_.emplace(outer_->stop_token(), Forward{stop_});
-#endif
+ActiveStatement::ActiveStatement(const Session& session)
+    : all_(RuntimeAccess::Statements(session)), session_(RuntimeAccess::State(session)),
+      context_(session, cancel_.token()) {
+  // The host asked for this statement to answer for another one, which can also be of another session.
+  if (asking_host)
+    with_outer_ = asking_host->context_.cancel().OnCancel([this] {
+      CancelledTokens to_tell;
+      cancel_.Cancel(to_tell);
+      to_tell.Tell();
+    });
   std::lock_guard lock(all_.mutex_);
+  RuntimeAccess::CheckOpen(session);
   next_ = all_.first_;
   if (next_) next_->previous_ = this;
   all_.first_ = this;

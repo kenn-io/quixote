@@ -405,6 +405,11 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const TableResolver& resolver = {},
                                     std::optional<int64_t> statement_time_us = std::nullopt);
 
+// Runs the statements one after the other, each of which commits on its own. Returns the result of the last.
+SqlExecutionResult ExecuteScript(Session& session, const std::vector<StatementAst>& statements,
+                                 const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                 const TableResolver& resolver = {});
+
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
 // table reporting it with the profile of its run.

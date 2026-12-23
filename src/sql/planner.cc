@@ -472,7 +472,7 @@ thread_local const ActiveLookup* active_lookup = nullptr;
 // Asks the host for `ref`, once per statement. An error of the host reaches the caller as it is, unless the
 // statement was cancelled.
 const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref,
-                                                   const detail::CatalogFunction& function) {
+                                                   Catalog& catalog) {
   const PlannerState::HostTables::key_type key{detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema),
                                                detail::FoldAscii(ref.name)};
   if (const auto found = st.host_tables->find(key); found != st.host_tables->end()) return found->second;
@@ -483,10 +483,10 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
     explicit Scope(const ActiveLookup& lookup) { active_lookup = &lookup; }
     ~Scope() { active_lookup = active_lookup->outer; }
   };
-  const auto query = st.statement.AskHost([&] {
+  const auto query = st.statement.AskHost([&](const BindContext& context) {
     const ActiveLookup lookup{&st.session, &key, active_lookup};
     const Scope scope(lookup);
-    return function(ref.schema, ref.name, st.statement);
+    return catalog.ResolveTable(context, ref.schema, ref.name);
   });
   if (!query) Fail(ref.pos, "unknown table or view: " + display);
   if (!detail::QueryAccess::BelongsTo(st.session, *query))
@@ -551,7 +551,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name + "; use CREATE TEMP VIEW");
     }
     if (!st.in_persistent_view && st.table_resolver && *st.table_resolver) {
-      if (auto resolved = (*st.table_resolver)(ref.name)) {
+      if (auto resolved = st.statement.AskHost([&](const BindContext&) { return (*st.table_resolver)(ref.name); })) {
         if (!detail::QueryAccess::BelongsTo(st.session, *resolved)) {
           Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
         }
@@ -3707,10 +3707,9 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::vector<BoundParam>& params,
                     const TableResolver& resolver,
                     std::optional<int64_t> statement_time_us) {
-  detail::ActiveStatement statement(session);
-  auto query = PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
-  statement.Finish();
-  return query;
+  return detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+    return PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
+  });
 }
 
 // Resolves a DDL target to (catalog, schema). Unknown catalogs and schemas fail
@@ -4244,10 +4243,9 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver) {
   const auto* ex = std::get_if<ExplainAst>(&stmt.body);
   if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
-  detail::ActiveStatement statement(session);
-  auto query = PlanExplainedAs(statement, session, *ex, tables, params, resolver);
-  statement.Finish();
-  return query;
+  return detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+    return PlanExplainedAs(statement, session, *ex, tables, params, resolver);
+  });
 }
 
 Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
@@ -4439,8 +4437,8 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
   }
 
   if (const auto* at = std::get_if<AlterTableAst>(&stmt.body)) {
-    check_cancelled();
-    if (!cat->DeclarePrimaryKey(VisibleSchema(*cat, at->catalog, at->schema, at->pos), at->name, at->primary_key))
+    if (!cat->DeclarePrimaryKey(VisibleSchema(*cat, at->catalog, at->schema, at->pos), at->name, at->primary_key,
+                                cancelled))
       Fail(at->pos, "table does not exist: " + at->name);
     return {std::nullopt, 0};
   }
@@ -4476,23 +4474,26 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::function<bool()>& cancelled,
                                     const TableResolver& resolver,
                                     std::optional<int64_t> statement_time_us) {
-  const detail::ActiveStatement statement(session);
-  const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
-  return ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us);
+  const auto execute = [&](const detail::ActiveStatement& statement) {
+    const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
+    return ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us);
+  };
+  const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
+                     std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
+  return reads ? detail::ActiveStatement::Read(session, execute) : execute(detail::ActiveStatement(session));
 }
 
-void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
-  if (!params.empty() || stmt.param_count == 0) {
-    (void)PlanForTypes(session, stmt, {}, params);
-    return;
+SqlExecutionResult ExecuteScript(Session& session, const std::vector<StatementAst>& statements,
+                                 const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                 const TableResolver& resolver) {
+  // Each statement is one of its own. This one stands for all, so that a cancel between two of them counts.
+  const detail::ActiveStatement script(session);
+  SqlExecutionResult last;
+  for (const auto& statement : statements) {
+    script.Check();
+    last = ExecuteStatement(session, statement, tables, options, {}, {}, resolver);
   }
-  auto inferred = PlanForTypes(session, stmt, {}, {});
-  std::vector<BoundParam> typed_nulls(stmt.param_count);
-  for (size_t i = 0; i < inferred.size(); ++i) {
-    typed_nulls[i].type = inferred[i].value_or(Type::Int32);
-    typed_nulls[i].is_null = true;
-  }
-  (void)PlanForTypes(session, stmt, {}, typed_nulls);
+  return last;
 }
 
 std::vector<std::optional<Type>> InferParameterTypes(
@@ -4741,6 +4742,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
         pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params);
         break;
       } catch (const EngineError&) {
+        statement.Check();
       }
     }
   }
@@ -4777,14 +4779,27 @@ std::vector<std::optional<Type>> PlanForTypes(
     const std::map<std::string, Query>& tables,
     const std::vector<BoundParam>& params,
     const std::vector<std::optional<BoundParam>>* known_params) {
-  detail::ActiveStatement statement(session);
-  auto types = PlanForTypesAs(statement, session, stmt, tables, params, known_params);
-  statement.Finish();
-  return types;
+  return detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+    return PlanForTypesAs(statement, session, stmt, tables, params, known_params);
+  });
 }
 
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
-                                  const detail::StoredCatalogObject& obj, bool is_temp) {
+void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
+  detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+    auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
+    if (!params.empty() || stmt.param_count == 0) return types;
+    std::vector<BoundParam> typed_nulls(stmt.param_count);
+    for (size_t i = 0; i < types.size(); ++i) {
+      typed_nulls[i].type = types[i].value_or(Type::Int32);
+      typed_nulls[i].is_null = true;
+    }
+    return PlanForTypesAs(statement, session, stmt, {}, typed_nulls, nullptr);
+  });
+}
+
+Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
+                           const detail::StoredCatalogObject& obj, bool is_temp) {
+  snapshot.hosts = nullptr;
   return ResolveCatalogObjectSchema(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
 }
 
@@ -4826,11 +4841,7 @@ SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog&
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables, ExecutionOptions options) {
   auto stmts = sql::ParseScript(sql_text);
   if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
-  SqlExecutionResult last;
-  for (const auto& stmt : stmts) {
-    last = sql::ExecuteStatement(*this, stmt, tables, options);
-  }
-  return last;
+  return sql::ExecuteScript(*this, stmts, tables, options);
 }
 
 }  // namespace quixote

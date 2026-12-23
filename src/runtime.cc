@@ -35,7 +35,6 @@ struct SessionState {
   bool closed = false;
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
-  ActiveStatements statements;
 };
 
 namespace {
@@ -668,14 +667,23 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
-    {
+  // Cancels what a session does, or all sessions without one, in one step for statements and queries. Execute()
+  // looks at its statement after it has started its query, so nothing slips through on the way from one to the
+  // other. `also` runs in that step.
+  template <class F>
+  void DecideCancel(const SessionState* session, CancelledTokens& to_tell, F also) noexcept {
+    statements.Cancel(session, to_tell, [&] {
       std::lock_guard lock(mutex);
-      if (close) session->closed = true;
-      for (const auto& query : queries) {
-        if (query->session_id_ == session->id) CancelLocked(*query);
-      }
-    }
+      also();
+      for (const auto& query : queries)
+        if (!session || query->session_id_ == session->id) CancelLocked(*query);
+    });
+  }
+
+  void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
+    CancelledTokens to_tell;
+    DecideCancel(session.get(), to_tell, [&] { if (close) session->closed = true; });
+    to_tell.Tell();
     Pump();
   }
 
@@ -686,6 +694,9 @@ struct RuntimeState : MemoryObserver {
     }
     CheckExternal();
     CancelSession(session, true);
+    // Only now, so that a statement that was cancelled does not miss the catalogs and say so. Queries that are
+    // registered with the session hold its state alive.
+    session->catalog->Close();
     std::unique_lock lock(mutex);
     changed.wait(lock, [&] {
       for (const auto& query : queries) if (query->session_id_ == session->id) return false;
@@ -696,10 +707,9 @@ struct RuntimeState : MemoryObserver {
   std::size_t CancelQueries(std::chrono::milliseconds wait) {
     if (IsForkedChild()) return 0;
     CheckExternal();
-    {
-      std::lock_guard lock(mutex);
-      for (const auto& query : queries) CancelLocked(*query);
-    }
+    CancelledTokens to_tell;
+    DecideCancel(nullptr, to_tell, [] {});
+    to_tell.Tell();
     Pump();
     std::unique_lock lock(mutex);
     changed.wait_for(lock, wait, [&] { return queries.empty(); });
@@ -719,11 +729,9 @@ struct RuntimeState : MemoryObserver {
       return;
     }
     CheckExternal();
-    {
-      std::lock_guard lock(mutex);
-      closed = true;
-      for (const auto& query : queries) CancelLocked(*query);
-    }
+    CancelledTokens to_tell;
+    DecideCancel(nullptr, to_tell, [&] { closed = true; });
+    to_tell.Tell();
     Pump();
     {
       std::unique_lock lock(mutex);
@@ -735,6 +743,8 @@ struct RuntimeState : MemoryObserver {
   }
 
   RuntimeOptions options;
+  // Its lock comes before `mutex`. `closed` here and in the sessions changes only under both.
+  ActiveStatements statements;
 #ifndef _WIN32
   pid_t owner_pid = getpid();
 #endif
@@ -1072,9 +1082,6 @@ Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::Sessi
 Session::~Session() { Close(); }
 void Session::Cancel() noexcept {
   if (runtime_ && runtime_->state_->IsForkedChild()) return;
-  // The statements first. Execute() looks for a cancel after it has started its query, so either that finds
-  // it or the next line finds the query.
-  state_->statements.Cancel();
   runtime_->state_->CancelSession(state_, false);
 }
 void Session::Close() {
@@ -1082,10 +1089,6 @@ void Session::Close() {
     if (state_) state_->closed = true;
     return;
   }
-  if (runtime_) runtime_->state_->CheckExternal();
-  // Release session-bound queries first: they hold this SessionState alive.
-  if (state_ && state_->catalog) state_->catalog->Close();
-  if (state_) state_->statements.Cancel();
   runtime_->state_->CloseSession(state_);
 }
 uint64_t Session::query_memory_limit() const noexcept { return state_->limit; }
@@ -1108,34 +1111,33 @@ void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::s
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
-static void RegisterHostCatalog(detail::SessionCatalog& catalog, const std::string& name, detail::CatalogFunction resolve) {
+void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "catalog name must be nonempty");
-  if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
-  if (detail::FoldAscii(name) == detail::FoldAscii(catalog.database->default_catalog()))
+  if (!catalog) throw EngineError(ErrorCode::Invalid, "missing catalog");
+  if (detail::FoldAscii(name) == detail::FoldAscii(state_->catalog->database->default_catalog()))
     throw EngineError(ErrorCode::Invalid, "catalog name is taken by the session's own tables: " + name);
-  catalog.RegisterHost(name, std::move(resolve));
+  state_->catalog->RegisterHost(name, std::move(catalog));
 }
 
-void Session::RegisterCatalog(std::string name, std::function<std::optional<Query>(std::string_view schema,
-                                                                                   std::string_view table)> resolve) {
-  detail::CatalogFunction ask;
-  if (resolve)
-    ask = [resolve = std::move(resolve)](auto schema, auto table, const auto&) { return resolve(schema, table); };
-  RegisterHostCatalog(*state_->catalog, name, std::move(ask));
-}
+std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
 
-#ifdef __cpp_lib_jthread
 void Session::RegisterCatalog(std::string name,
-                              std::function<std::optional<Query>(std::string_view schema, std::string_view table,
-                                                                 std::stop_token stop)> resolve) {
-  detail::CatalogFunction ask;
-  if (resolve)
-    ask = [resolve = std::move(resolve)](auto schema, auto table, const detail::ActiveStatement& statement) {
-      return resolve(schema, table, statement.stop_token());
-    };
-  RegisterHostCatalog(*state_->catalog, name, std::move(ask));
+                              std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
+                                                                 std::string_view table)> resolve) {
+  using Resolve = decltype(resolve);
+  class Function final : public Catalog {
+   public:
+    explicit Function(Resolve resolve) : resolve_(std::move(resolve)) {}
+    std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema, std::string_view table) override {
+      return resolve_(context, schema, table);
+    }
+
+   private:
+    const Resolve resolve_;
+  };
+  if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
+  RegisterCatalog(std::move(name), std::make_shared<Function>(std::move(resolve)));
 }
-#endif
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
 
@@ -1150,17 +1152,14 @@ void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Ty
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
 
 std::vector<CatalogEntry> Session::ListTables() const {
-  auto snapshot = state_->catalog->Snapshot();
-  // Listing must not call the host. A view that reads a host catalog does not plan
-  // without it, and is listed with the columns from its creation.
-  snapshot.hosts = nullptr;
+  const auto snapshot = state_->catalog->Snapshot();
   std::vector<CatalogEntry> out;
   auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
     for (const auto& [_, obj] : *version) {
       Schema schema = obj.table_schema();
       if (obj.kind() == CatalogObjectKind::View) {
         try {
-          schema = sql::ResolveCatalogObjectSchema(*this, snapshot, obj, is_temp);
+          schema = sql::ResolveListedSchema(*this, snapshot, obj, is_temp);
         } catch (const EngineError&) {
           // Keep the stored creation-time schema if a view's dependency was dropped or became cyclic.
         }
@@ -1175,18 +1174,22 @@ std::vector<CatalogEntry> Session::ListTables() const {
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {
-  detail::ActiveStatement statement(*this);
-  const auto snapshot = state_->catalog->Snapshot();
-  const auto temp = snapshot.FindTemp(name);
-  const auto object = temp ? temp : snapshot.FindMain("", name);
-  if (!object) throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
-  auto schema = sql::ResolveCatalogObjectSchema(*this, statement, snapshot, *object, temp.has_value());
-  statement.Finish();
-  return schema;
+  return detail::ActiveStatement::Read(*this, [&](const detail::ActiveStatement& statement) {
+    const auto snapshot = state_->catalog->Snapshot();
+    const auto temp = snapshot.FindTemp(name);
+    const auto object = temp ? temp : snapshot.FindMain("", name);
+    if (!object) throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
+    return sql::ResolveCatalogObjectSchema(*this, statement, snapshot, *object, temp.has_value());
+  });
 }
 
 namespace detail {
-ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.state_->statements; }
+ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
+const SessionState* RuntimeAccess::State(const Session& session) noexcept { return session.state_.get(); }
+void RuntimeAccess::CheckOpen(const Session& session) {
+  if (session.runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
+  if (session.state_->closed) throw EngineError(ErrorCode::Invalid, "session is closed");
+}
 std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
   return session.state_->catalog;
 }

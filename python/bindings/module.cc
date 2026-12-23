@@ -821,11 +821,7 @@ void Bind(nb::module_& module) {
         WithoutGil unlock;
         auto stmts = sql::ParseScript(script);
         if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
-        SqlExecutionResult last;
-        for (const auto& stmt : stmts) {
-          last = sql::ExecuteStatement(*self.value, stmt, extra, options, {}, {}, resolver);
-        }
-        return last;
+        return sql::ExecuteScript(*self.value, stmts, extra, options, resolver);
       }();
       if (!result.table) return nb::none();
       return nb::cast(std::move(*result.table));
