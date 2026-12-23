@@ -1169,12 +1169,13 @@ class GroupDecoder {
 // at bytes that look like the start of a row group. Finish accepts a piece only if the row
 // groups before it end exactly where it begins. What the decoder finds depends on nothing
 // but the position, so an accepted piece holds what a single pass would have read there.
-// Finish reads the rest again. A wrong guess costs time and nothing else.
+// Finish reads the rest again. A wrong guess costs time and nothing else, and not much of it:
+// no piece looks beyond the start of the next one, however far a wrong guess seems to go on.
 class SplitList {
  public:
   // `in` starts at the header of the list, in the footer that begins at `footer`.
   SplitList(CompactReader in, const uint8_t* footer, const LeafPlan& plan, const Share& share)
-      : footer_(footer), plan_(&plan), read_again_(share.read_again), count_(in.Sequence().count), end_(in.end()) {
+      : footer_(footer), plan_(&plan), counts_(share.counts), count_(in.Sequence().count), end_(in.end()) {
     const auto* begin = in.position();
     const std::string_view bytes(reinterpret_cast<const char*>(begin), in.remaining());
     pieces_.push_back({begin, end_, {}, {}});
@@ -1199,17 +1200,16 @@ class SplitList {
   // judges what cannot be read.
   void Read(size_t index) noexcept {
     auto& [begin, stop, groups, ends] = pieces_[index];
-    CompactReader in(begin, end_);
+    CompactReader in(begin, stop);
     try {
       while (in.position() < stop && ends.size() < count_) {
         GroupDecoder::Read(in, footer_, *plan_, groups);
         ends.push_back(static_cast<uint32_t>(in.position() - footer_));
       }
     } catch (...) {
-      // Where a piece begins wrongly, a few bytes can ask for the positions of many columns.
-      groups.positions.resize(ends.size() * plan_->slot_count);
-      groups.positions.shrink_to_fit();
+      in = {stop, stop};  // Nobody knows how far it got.
     }
+    if (counts_) counts_->looked_at.fetch_add(static_cast<size_t>(in.position() - begin), std::memory_order_relaxed);
   }
   size_t bytes() const { return static_cast<size_t>(end_ - pieces_.front().begin); }
 
@@ -1246,12 +1246,12 @@ class SplitList {
   void ReadAgain(CompactReader& in, const uint8_t* stop, uint32_t& left, GroupList& out) {
     for (; left && (!stop || in.position() < stop); --left) {
       GroupDecoder::Read(in, footer_, *plan_, out);
-      if (read_again_) read_again_->fetch_add(1, std::memory_order_relaxed);
+      if (counts_) counts_->read_again.fetch_add(1, std::memory_order_relaxed);
     }
   }
   const uint8_t* footer_;
   const LeafPlan* plan_;
-  std::atomic<size_t>* read_again_;
+  Share::Counts* counts_;
   uint32_t count_;
   const uint8_t* end_;
   std::vector<Piece> pieces_;
@@ -1576,6 +1576,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
   const bool require_all = !columns;
   std::vector<FileMetadata> files;
   files.reserve(footers.size());
+  auto most = footers.size();
   while (files.size() < footers.size()) {
     auto& footer = footers[files.size()];
     FooterSchema schema;
@@ -1586,10 +1587,12 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
       for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
     }
     // The files of a data set mostly have one schema. Read the row groups of all that follow
-    // with the same one together.
+    // with the same one together. If one turns out to have another, what was read of those
+    // after it is lost. Then take only a few next time.
     std::vector<SplitList> lists;
     std::vector<int64_t> rows;
-    for (size_t f = files.size(); f < footers.size(); ++f) {
+    const auto together = files.size();
+    for (size_t f = together; f < footers.size() && lists.size() < most; ++f) {
       auto list = schema.Match(footers[f], rows.emplace_back(), share);
       if (!list) break;
       lists.push_back(std::move(*list));
@@ -1606,6 +1609,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
       if (in.remaining() != schema.suffix) break;
       files.push_back(Assemble(std::move(next), std::move(groups), schema, rows[i], ledger));
     }
+    most = 2 * (files.size() - together) + 1;
   }
   return files;
 }

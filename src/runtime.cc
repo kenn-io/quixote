@@ -1138,7 +1138,7 @@ namespace {
 class HelperGate {
  public:
   explicit HelperGate(const std::function<void()>& work) : work_(&work) {}
-  void Help() {
+  void Help() noexcept {
     const std::function<void()>* work;
     {
       std::lock_guard lock(mutex_);

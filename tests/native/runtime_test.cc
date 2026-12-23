@@ -36,6 +36,18 @@ bool Failed(const std::shared_ptr<QueryState>& query, ErrorCode code) {
 // Work that a caller shares with the runtime is done by whoever is free, and by the caller
 // alone if nobody is.
 void SharedWork() {
+  {
+    // One thread has nobody to share with, and starts nothing.
+    auto single = MakeTestRuntime({1, 1, MiB});
+    Session session(single, MiB / 2);
+    const auto before = single->stats().metadata_logical_bytes;
+    int calls = 0;
+    RuntimeAccess::Share(RuntimeAccess::Bind(session), 8, [&] {
+      ++calls;
+      CHECK(single->stats().metadata_logical_bytes == before);
+    });
+    CHECK(calls == 1);
+  }
   auto runtime = MakeTestRuntime({2, 1, MiB});
   Session session(runtime, MiB / 2);
   const auto binding = RuntimeAccess::Bind(session);

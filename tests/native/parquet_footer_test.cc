@@ -266,6 +266,9 @@ std::vector<std::byte> WithFooter(const std::vector<std::byte>& file, const form
       case 4: list("row_groups", 4, footer.row_groups); break;
       case 5: list("key_value_metadata", 5, footer.key_value_metadata); break;
       case 7: list("column_orders", 7, footer.column_orders); break;
+      // Readers pass over a field of another type than they expect. But the number of the next
+      // field is written as the difference to this one.
+      case 40: out.writeFieldBegin("row_groups", T_I32, 4); out.writeI32(0); out.writeFieldEnd(); break;
       default: CHECK(false);
     }
   }
@@ -372,17 +375,84 @@ void StatisticsThatLookLikeRowGroups(const std::vector<std::byte>& file) {
   }
 }
 
+std::vector<FileMetadata> DecodeTogether(const std::vector<const std::vector<std::byte>*>& files, const Share& share,
+                                         const std::optional<std::vector<std::string>>& columns = {}) {
+  FooterReader reader(files.size());
+  std::vector<Footer> footers;
+  for (const auto* file : files) footers.push_back(reader.Read(MemoryFile(*file)));
+  return DecodeFooters(std::move(footers), columns, nullptr, share);
+}
+
 // Splitting a footer changes nothing but the time, so a mistake there can hide. Every piece of
 // an ordinary file must be of use. The first column's offset differs from group to group.
 void PiecesAreOfUse(const std::vector<std::byte>& file) {
   const auto ref = Reference(file);
   CHECK(ref && ref->row_groups.size() > 1);
-  std::atomic<size_t> again{0};
+  Share::Counts counts;
   size_t most = 0;
   const Share share{[&](size_t helpers, const std::function<void()>& work) { most = std::max(most, helpers); work(); },
-                    FooterLength(file) / 6, &again};
+                    FooterLength(file) / 6, &counts};
   CHECK(ReadMetadata(MemoryFile(file), {}, nullptr, share).groups.size() == ref->row_groups.size());
-  CHECK(most >= 1 && again == 0);
+  CHECK(most >= 1 && counts.read_again == 0);
+  // The files of a data set are read together, after the first. None is worth it if they are small.
+  const std::vector<const std::vector<std::byte>*> files(8, &file);
+  const auto calls = [&](size_t piece_bytes) {
+    size_t calls = 0;
+    DecodeTogether(files, {[&](size_t, const std::function<void()>& work) { ++calls; work(); }, piece_bytes, &counts});
+    return calls;
+  };
+  CHECK(calls(2 * FooterLength(file)) == 1 && calls(100 * FooterLength(file)) == 0 && counts.read_again == 0);
+}
+
+// A footer can be made so that every piece begins at a wrong guess that seems to go on to the
+// end. All of them together must not look at more than the footer.
+void WrongGuessesEndSoon(const std::vector<std::byte>& file) {
+  auto ref = Reference(file);
+  CHECK(ref && ref->schema.size() == 4);
+  // The start of a row group with three columns. The first has no offset yet, but a field that
+  // nobody knows: a list of bytes up to the end of these.
+  std::string bytes(60'000, '\0');
+  for (size_t at = 0; at + 200 < bytes.size(); at += 100) {
+    const auto rest = static_cast<uint32_t>(bytes.size() - at - 12);
+    const uint8_t start[]{0x19, 0x3c, 0x26, 0x00, 0x09, 0xc6, 0x01, 0xf3,
+                          uint8_t(rest | 0x80), uint8_t(rest >> 7 | 0x80), uint8_t(rest >> 14)};
+    std::memcpy(bytes.data() + at, start, sizeof(start));
+  }
+  for (const size_t groups : {16, 1}) {
+    ref->row_groups.resize(groups);
+    ref->num_rows = 0;
+    for (const auto& group : ref->row_groups) ref->num_rows += group.num_rows;
+    auto& stats = ref->row_groups.front().columns.front().meta_data;
+    stats.__isset.statistics = true;
+    stats.statistics.__set_min_value(bytes);
+    const auto changed = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7});
+    Share::Counts counts;
+    const Share share{[](size_t, const std::function<void()>& work) { work(); }, 100, &counts};
+    CHECK(ReadMetadata(MemoryFile(changed), {}, nullptr, share).groups.size() == groups);
+    CHECK(counts.looked_at <= FooterLength(changed));
+    Compare(ReadMetadata(MemoryFile(changed), {}, nullptr, share), *ref, AllLeaves(*ref));
+  }
+}
+
+// Every second file has a second schema, which shows only after its row groups. So the files
+// after it cannot use what was read of them together.
+void OddFilesCostLittle(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref);
+  const auto plain = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7});
+  const auto odd = WithFooter(file, *ref, {1, 2, 3, 4, 2, 40, 5, 7}, &ref->schema);
+  std::vector<const std::vector<std::byte>*> files;
+  size_t bytes = 0;
+  for (int i = 0; i < 200; ++i) bytes += FooterLength(*files.emplace_back(i % 2 ? &odd : &plain));
+  Share::Counts counts;
+  size_t calls = 0;
+  const Share share{[&](size_t, const std::function<void()>& work) { ++calls; work(); }, 200, &counts};
+  CHECK(DecodeTogether(files, share).size() == 200 && counts.looked_at <= 5 * bytes);
+  // After a single one, more and more files are read together again.
+  std::ranges::fill(files, &plain);
+  files[1] = &odd;
+  calls = 0;
+  CHECK(DecodeTogether(files, share).size() == 200 && calls < 30);
 }
 
 // Files of one data set, decoded together. Each one gives what it gives alone with the columns
@@ -412,6 +482,8 @@ void DataSets(const std::vector<std::byte>& file) {
   const auto a = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7}), b = WithFooter(file, fewer, {1, 2, 3, 4, 5, 7}),
       c = WithFooter(file, other, {1, 2, 3, 4, 5, 7}), late = WithFooter(file, *ref, {1, 2, 4, 3, 5, 7}),
       repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}, &unsigned_keys.schema),
+      // Before and after the row groups it has the same bytes as the first, and yet another schema.
+      hidden = WithFooter(file, *ref, {1, 2, 3, 4, 2, 40, 5, 7}, &unsigned_keys.schema),
       retyped = WithFooter(file, unsigned_keys, {1, 2, 3, 4, 5, 7}), other_order = WithFooter(file, turned, {1, 2, 3, 4, 5, 7}),
       bad = WithFooter(file, wrong, {1, 2, 3, 4, 5, 7}), two = WithFooter(file, narrow, {1, 2, 3, 4, 5, 7});
   auto damaged = a;
@@ -422,7 +494,7 @@ void DataSets(const std::vector<std::byte>& file) {
     work();
     for (auto& thread : threads) thread.join();
   }, 200};
-  const std::array<const std::vector<std::byte>*, 10> kinds{&a, &b, &c, &late, &repeated, &retyped, &other_order,
+  const std::array<const std::vector<std::byte>*, 11> kinds{&a, &b, &c, &late, &repeated, &hidden, &retyped, &other_order,
                                                             &bad, &damaged, &two};
   std::mt19937 random(5);
   int read = 0, failed = 0;
@@ -430,7 +502,7 @@ void DataSets(const std::vector<std::byte>& file) {
     std::vector<const std::vector<std::byte>*> files;
     // Mostly files with one schema, as in a real data set, and few that cannot be read.
     for (size_t i = 1 + random() % 12; i > 0; --i)
-      files.push_back(kinds[random() % 3 ? random() % 2 : random() % (round % 3 ? 7 : 10)]);
+      files.push_back(kinds[random() % 3 ? random() % 2 : random() % (round % 3 ? 8 : 11)]);
     // All columns, or some in an order of their own.
     std::optional<std::vector<std::string>> columns;
     if (round % 4 == 0) columns = {"w", "k"};
@@ -450,11 +522,8 @@ void DataSets(const std::vector<std::byte>& file) {
       }
     } catch (const EngineError& error) { message = error.what(); }
     for (const auto& how : {Share{}, share}) {
-      FooterReader reader(files.size());
-      std::vector<Footer> footers;
-      for (const auto* one : files) footers.push_back(reader.Read(MemoryFile(*one)));
       try {
-        const auto together = DecodeFooters(std::move(footers), columns, nullptr, how);
+        const auto together = DecodeTogether(files, how, columns);
         CHECK(message.empty() && together.size() == alone.size());
         for (size_t f = 0; f < alone.size(); ++f) {
           CHECK(together[f].schema == alone[f].schema && together[f].groups.size() == alone[f].groups.size());
@@ -489,6 +558,10 @@ void CountEndsTheList(const std::vector<std::byte>& file) {
   }
   at[2] = std::byte{16};
   CHECK(Read(bytes).groups.size() == 16);
+  auto none = *ref;
+  none.row_groups.clear();
+  none.num_rows = 0;
+  CHECK(Read(WithFooter(file, none, {1, 2, 3, 4, 5, 7})).groups.empty());
 }
 
 // The footer of a file with one column `v`, written by hand, so that anything can be wrong in it.
@@ -824,6 +897,8 @@ int main(int argc, char** argv) {
   CountEndsTheList(groups);
   DataSets(groups);
   PiecesAreOfUse(groups);
+  WrongGuessesEndSoon(groups);
+  OddFilesCostLittle(groups);
   FieldOrderDoesNotChangeTheResult(groups);
   ColumnCountMustFitTheSchema(groups);
   std::vector<std::vector<std::byte>> files{groups};

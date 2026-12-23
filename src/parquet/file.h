@@ -12,8 +12,10 @@ struct Share {
   // Runs `work` here and on up to `helpers` other threads. It takes tasks from a shared counter.
   std::function<void(size_t helpers, const std::function<void()>& work)> run;
   size_t piece_bytes = 64 << 10;  // About 0.1 ms of work.
-  // Counts the row groups that no piece held, so that the caller read them again alone.
-  std::atomic<size_t>* read_again = nullptr;
+  // For tests. Row groups that no piece held, so that the caller read them again alone, and how
+  // many bytes the pieces may have looked at.
+  struct Counts { std::atomic<size_t> read_again{0}, looked_at{0}; };
+  Counts* counts = nullptr;
 };
 
 // Private storage boundary; implementations perform exact positional reads.
