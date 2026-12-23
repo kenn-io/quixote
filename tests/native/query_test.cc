@@ -1893,8 +1893,9 @@ void ParallelSpillPublishRetryPreservesSource() {
 
 // Groups from disk leave in slices. When not even one row of a slice finds memory, the batches that
 // wait in the output still hold some, so the slice has to wait for them. Without any such batch
-// nothing gives memory back, and the query has to end with an error.
-void SpillOutputWaitsForMemory(bool comes_back) {
+// nothing gives memory back, and the query has to end with an error. With `alone` the other contexts
+// sleep meanwhile. Otherwise they could go on in the place of one that waits for nothing, and hide it.
+void SpillOutputWaitsForMemory(bool comes_back, bool alone) {
   using namespace quixote::detail;
   const auto path = MakeTestDirectory("quixote-spill-output-waits");
   constexpr size_t limit = 20 << 20, rows = 40'000, batch_rows = 10'000;
@@ -1951,7 +1952,9 @@ void SpillOutputWaitsForMemory(bool comes_back) {
       }
     }
   };
+  std::optional<size_t> awake;
   auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (awake && *awake != index) return InvokeResult::Waiting;
     const auto result = invoke(state, index);
     bool waiting, finished;
     {
@@ -1959,22 +1962,27 @@ void SpillOutputWaitsForMemory(bool comes_back) {
       waiting = output->Count();
       finished = output->finished;
     }
-    // From the first batch on nothing is free. All contexts get their turn while it is still there.
+    // From the first batch on nothing is free. The contexts get their turns while it is still there.
     if (waiting && !calls_with_ballast) {
       take_all_memory(state);
       if (!comes_back) {
         take_batches(state);
         take_all_memory(state);
       }
+      if (alone) awake = index;
     }
     if (!ballast.empty() || calls_with_ballast) ++calls_with_ballast;
     if (comes_back && calls_with_ballast && calls_with_ballast < 12) {
       state.Wake();
       return InvokeResult::Ready;
     }
-    if (comes_back) ballast.clear();
+    if (comes_back) {
+      ballast.clear();
+      awake.reset();
+    }
+    // From here on only the engine wakes its contexts, also when a blocked output gets room. If it
+    // left one waiting for nothing, the query would never end.
     take_batches(state);
-    if (!ballast.empty()) state.Wake();
     return finished ? InvokeResult::Finished : result;
   }, {}, {}, 4);
   bool refused = false;
@@ -3313,7 +3321,9 @@ int main() {
     CancelledAggregateStops();
     StringFlushWriters();
     ParallelSpillPublishRetryPreservesSource();
-    for (const bool comes_back : {true, false}) SpillOutputWaitsForMemory(comes_back);
+    SpillOutputWaitsForMemory(true, false);
+    SpillOutputWaitsForMemory(true, true);
+    SpillOutputWaitsForMemory(false, true);
     OrderedLimits();
     LimitDrainsAcceptedSourceIO(0);
     LimitDrainsAcceptedSourceIO(1);
