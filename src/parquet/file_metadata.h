@@ -75,6 +75,8 @@ class FooterColumns {
  private:
   struct Column {
     std::vector<ColumnRange> ranges;
+    // The bounds side by side. In the footer they are too far apart to go through quickly.
+    std::vector<char> bounds;
     std::optional<MetadataCharge> charge;
   };
   ColumnRange ReadRange(size_t column, size_t group) const;

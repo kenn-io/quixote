@@ -1475,8 +1475,21 @@ void FooterColumns::Keep(size_t c) const {
   if (columns_[c].load(std::memory_order_acquire)) return;
   auto column = std::make_unique<Column>();
   column->ranges.reserve(rows_.size());
-  for (size_t g = 0; g < rows_.size(); ++g) column->ranges.push_back(ReadRange(c, g));
-  if (ledger_) column->charge.emplace(ledger_, sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange));
+  size_t bytes = 0;
+  for (size_t g = 0; g < rows_.size(); ++g) {
+    const auto& range = column->ranges.emplace_back(ReadRange(c, g));
+    bytes += (range.lower ? range.lower->size() : 0) + (range.upper ? range.upper->size() : 0);
+  }
+  column->bounds.reserve(bytes);
+  for (auto& range : column->ranges)
+    for (auto* bound : {&range.lower, &range.upper}) {
+      if (!*bound) continue;
+      const auto* at = column->bounds.data() + column->bounds.size();
+      column->bounds.insert(column->bounds.end(), (*bound)->begin(), (*bound)->end());
+      *bound = std::string_view(at, (*bound)->size());
+    }
+  if (ledger_)
+    column->charge.emplace(ledger_, sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange) + bytes);
   // Another thread may have kept the column in the meantime. Then drop this copy.
   const Column* none = nullptr;
   if (columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed))
