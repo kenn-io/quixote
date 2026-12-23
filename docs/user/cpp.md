@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:55:39Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:17:24Z" }
 ---
 
 # C++
@@ -284,9 +284,10 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   depends on it, use `list(users ORDER BY ...)` with keys that no two rows share.
 - **Nulls.** `list()` keeps them. Without `GROUP BY`, a query of no rows gives one list that is
   null itself. The function here returns null if it finds no set, as `sum()` does.
-- **Memory.** All values of a group are in memory at once. Allow several times the size of
-  the largest group in the memory limit of the query. One group can have 2 GiB at most. If you
-  set `RuntimeOptions::spill_directory`, the values of other groups can go to disk.
+- **Memory.** All values of a group are in memory at once, and the query needs room to work
+  beside them. For its memory limit, allow ten times the size of the largest group and 100
+  bytes for each of its values. Set `RuntimeOptions::spill_directory`, so that the values
+  of other groups can go to disk. One group can have 2 GiB at most.
 
 ## Profile and memory stats
 
