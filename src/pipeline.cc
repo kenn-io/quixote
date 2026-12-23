@@ -4340,10 +4340,8 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
-// Whether a join reads its build side in the order of the scan below it, although nobody
-// needs that order for the result. The join then has fewer cache misses, and it indexes
-// one or two integer keys without a hash table if they arrive sorted. But the contexts
-// wait for each other where row groups are large, and at each join on the build side.
+}  // namespace
+
 bool KeepsBuildOrder(const JoinPlan& plan) {
   const auto max_group_rows = OrderedBuildGroupRows().load(std::memory_order_relaxed);
   const JoinChild* input = &plan.right;
@@ -4378,6 +4376,7 @@ bool KeepsBuildOrder(const JoinPlan& plan) {
   }
 }
 
+namespace {
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
