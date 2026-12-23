@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // quixote::Value: one value of a column type, as a host gets it.
-#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -44,7 +44,7 @@ void EachTypeReadsAsItsOwnKind() {
     return Expected{std::move(value), number, number < 0 ? std::nullopt : std::optional<uint64_t>(number), {}, {}, {}, {}, std::move(text)};
   };
   const auto temporal = [](Type type, int64_t number, std::string text) {
-    return Expected{Value::Integer(type, number), number, {}, {}, {}, {}, {}, std::move(text)};
+    return Expected{Value::Temporal(type, number), number, {}, {}, {}, {}, {}, std::move(text)};
   };
   const auto floating = [](Value value, double number, std::string text) {
     return Expected{std::move(value), {}, {}, number, {}, {}, {}, std::move(text)};
@@ -64,14 +64,15 @@ void EachTypeReadsAsItsOwnKind() {
       integer(Value::Integer(Type::UInt8, 255), 255, "255"),
       integer(Value::UInt64(7), 7, "7"),
       floating(Value::Float64(0.5), 0.5, "0.5"),
-      floating(ValueAccess::Make(Type::Float32, std::bit_cast<int32_t>(-0.1F)), -0.1F, "-0.1"),
+      floating(Value::Float32(-0.1F), -0.1F, "-0.1"),
       {Value::Boolean(true), {}, {}, {}, true, {}, {}, "true"},
       {Value::Boolean(false), {}, {}, {}, false, {}, {}, "false"},
       bytes(Value::Utf8("row_7"), "row_7", "row_7"),
       bytes(Value::Utf8(with_zero), with_zero, with_zero),
       bytes(Value::Utf8({}), "", ""),
       bytes(Value::Binary("\x01\xff"), "\x01\xff", "01FF"),
-      bytes(ValueAccess::Make(Type::LargeUtf8(), 0, "x"), "x", "x"),
+      bytes(Value::LargeUtf8("x"), "x", "x"),
+      bytes(Value::LargeBinary("\x01"), "\x01", "01"),
       temporal(Type::Date32, 31, "1970-02-01"),
       temporal(Type::Date64(), 86400000, "1970-01-02"),
       temporal(Type::TimestampUs(), -1, "1969-12-31 23:59:59.999999"),
@@ -114,16 +115,24 @@ void AValueFitsItsType() {
   for (const auto& [type, low, high] : {Limits{Type::Int8, -128, 127}, {Type::Int16, -32768, 32767}, {Type::UInt8, 0, 255},
                                         {Type::UInt32, 0, 4294967295}, {Type::Date32, INT32_MIN, INT32_MAX},
                                         {Type::Time(TimeUnit::Second), INT32_MIN, INT32_MAX}}) {
-    CHECK(Value::Integer(type, low).as_int64() == low && Value::Integer(type, high).as_int64() == high);
-    CHECK(Fails([&] { return Value::Integer(type, low - 1); }) == ErrorCode::Invalid);
-    CHECK(Fails([&] { return Value::Integer(type, high + 1); }) == ErrorCode::Invalid);
+    const auto make = type.integer_bits() ? &Value::Integer : &Value::Temporal;
+    CHECK(make(type, low).as_int64() == low && make(type, high).as_int64() == high);
+    CHECK(Fails([&] { return make(type, low - 1); }) == ErrorCode::Invalid);
+    CHECK(Fails([&] { return make(type, high + 1); }) == ErrorCode::Invalid);
   }
-  for (const auto& type : {Type(Type::Int64), Type::TimestampUs(), Type::Date64()})
-    CHECK(Value::Integer(type, INT64_MIN).as_int64() == INT64_MIN && Value::Integer(type, INT64_MAX).as_int64() == INT64_MAX);
+  for (const auto end : {INT64_MIN, INT64_MAX}) {
+    CHECK(Value::Integer(Type::Int64, end).as_int64() == end);
+    for (const auto& type : {Type::TimestampUs(), Type::Date64()}) CHECK(Value::Temporal(type, end).as_int64() == end);
+  }
   CHECK(Value::Integer(Type::UInt64, INT64_MAX) == Value::UInt64(INT64_MAX));
   CHECK(Fails([] { return Value::Integer(Type::UInt64, -1); }) == ErrorCode::Invalid);
-  for (const auto& type : {Type(Type::Boolean), Type(Type::Float64), Type(Type::Utf8), Type::Decimal128(10, 2)})
+  for (const auto& type : {Type(Type::Boolean), Type(Type::Float64), Type(Type::Utf8), Type::Decimal128(10, 2)}) {
     CHECK(Fails([&] { return Value::Integer(type, 1); }) == ErrorCode::Type);
+    CHECK(Fails([&] { return Value::Temporal(type, 1); }) == ErrorCode::Type);
+  }
+  // A number of days is not a number, and the other way round.
+  CHECK(Fails([] { return Value::Integer(Type::Date32, 1); }) == ErrorCode::Type);
+  CHECK(Fails([] { return Value::Temporal(Type::Int64, 1); }) == ErrorCode::Type);
 
   CHECK(Value::Decimal(Type::Decimal128(3, 1), 0, 999).ToString() == "99.9");
   CHECK(Fails([] { return Value::Decimal(Type::Decimal128(3, 1), 0, 1000); }) == ErrorCode::Invalid);
@@ -140,7 +149,10 @@ void EqualMeansTheSameTypeAndValue() {
   CHECK(Value::Null(Type::Int64) == Value::Null(Type::Int64) && Value::Null(Type::Int64) != Value::Null(Type::Utf8));
   CHECK(Value::Null(Type::Int64) != Value::Int64(0) && Value::Null(Type::Utf8) != Value::Utf8(""));
   const auto nan = std::numeric_limits<double>::quiet_NaN();
-  CHECK(Value::Float64(nan) == Value::Float64(nan) && Value::Float64(0.0) != Value::Float64(-0.0));
+  CHECK(Value::Float64(nan) == Value::Float64(-nan) && Value::Float64(nan) != Value::Float64(1));
+  CHECK(Value::Float32(std::nanf("1")) == Value::Float32(-std::nanf("2")) && Value::Float32(1) != Value::Float32(std::nanf("")));
+  CHECK(Value::Float64(nan) != Value::Null(Type::Float64) && Value::Float64(nan) != Value::Float32(std::nanf("")));
+  CHECK(Value::Float64(0.0) != Value::Float64(-0.0) && Value::Float32(0.0F) != Value::Float32(-0.0F));
   const auto wide = Type::Decimal128(38, 0);
   CHECK(Value::Decimal(wide, 0, 5) == Value::Decimal(wide, 0, 5) && Value::Decimal(wide, 0, 5) != Value::Decimal(wide, 1, 5));
   CHECK(ValueAccess::Decimal(Value::Decimal(wide, -1, static_cast<uint64_t>(-7))) == -7);
@@ -150,6 +162,9 @@ void EqualMeansTheSameTypeAndValue() {
 static_assert(!std::is_convertible_v<const char*, Value> && !std::is_constructible_v<Value, const char*>);
 static_assert(!std::is_constructible_v<Value, int> && !std::is_constructible_v<Value, bool>);
 static_assert(!std::is_constructible_v<Value, double> && !std::is_constructible_v<Value, std::string>);
+template <class T>
+concept MakesBoolean = requires(T value) { Value::Boolean(value); };
+static_assert(MakesBoolean<bool> && !MakesBoolean<const char*> && !MakesBoolean<int>);
 }  // namespace
 
 int main() {

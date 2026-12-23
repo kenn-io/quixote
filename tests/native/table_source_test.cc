@@ -807,6 +807,9 @@ void RequestsWithoutColumnsNeedOnlyRowCounts() {
   try { (void)some.Project(schema); CHECK(false); }
   catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Invalid); }
 
+  try { (void)Batch::WithoutColumns(schema, 1); CHECK(false); }
+  catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Invalid); }
+
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
   Session session(runtime, 16 << 20);
   auto log = std::make_shared<Log>();
@@ -814,7 +817,7 @@ void RequestsWithoutColumnsNeedOnlyRowCounts() {
     CHECK(request.columns.empty());
     return std::make_shared<EventSource>(log, request.Project(schema), [&](int call) -> std::optional<Batch> {
       if (call == 3) return {};
-      return Batch::WithoutColumns(std::vector<uint64_t>{40, 0, 100'000}[call], schema.metadata);
+      return Batch::WithoutColumns(Schema{{}, schema.metadata}, std::vector<uint64_t>{40, 0, 100'000}[call]);
     });
   }));
   const auto count = [&](const std::string& sql) { return Values(session.Sql(sql).Collect())[0]; };
@@ -835,6 +838,7 @@ std::string Show(const std::vector<ScanRequest::Filter>& filters) {
     for (const auto& value : f.one_of) conditions += "='" + std::string(value.as_string()) + "'";
     for (const auto& value : f.none_of) conditions += "!'" + std::string(value.as_string()) + "'";
     CHECK(f.nulls != Nulls::Any && (conditions.empty() || f.nulls == Nulls::None));
+    CHECK(f.one_of.empty() || f.none_of.empty());
     if (conditions.empty()) conditions = f.nulls == Nulls::Only ? "null" : "not null";
     out += (out.empty() ? "" : " ") + std::to_string(f.column) + ':' + conditions;
   }
@@ -914,7 +918,8 @@ void FiltersBecomeHints() {
       {"NOT (s = 'x')", "10:!'x'"},
       {"NOT (s <> 'x')", "10:='x'"},
       {"s <> 'x' AND s <> 'y' AND s <> 'x'", "10:!'x'!'y'"},
-      {"s = 'x' AND s <> 'y'", "10:='x'!'y'"},
+      {"s = 'x' AND s <> 'y'", "10:='x'"},
+      {"s <> 'x' AND s = 'x'", "10:='x'"},
       {"s = 'Ärger'", "10:='Ärger'"},
       {"ls = 'x'", "12:='x'"},
       {"i64 > 5 AND s = 'x' AND i8 = 1", "0:1..1 2:6.. 10:='x'"},

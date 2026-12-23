@@ -514,9 +514,9 @@ void ExportBatch(const Batch& batch) {
 namespace quixote {
 
 Batch::Batch(std::shared_ptr<const detail::BatchData> data) : data_(std::move(data)) {}
-Batch Batch::WithoutColumns(uint64_t rows, Metadata metadata) {
+Batch Batch::WithoutColumns(Schema schema, uint64_t rows) {
   const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), UINT64_MAX);
-  return detail::MakeBatch(budget, Schema{{}, std::move(metadata)}, rows, {});
+  return detail::MakeBatch(budget, schema, rows, {});
 }
 uint64_t Batch::num_rows() const noexcept { return data_->rows; }
 const Schema& Batch::schema() const noexcept { return data_->schema; }

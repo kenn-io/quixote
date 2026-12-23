@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <bit>
+#include <concepts>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -20,13 +21,18 @@ class QUIXOTE_EXPORT Value {
   static Value Int64(int64_t value) { return {Type::Int64, value, {}}; }
   static Value UInt64(uint64_t value) { return {Type::UInt64, static_cast<int64_t>(value), {}}; }
   static Value Float64(double value) { return {Type::Float64, std::bit_cast<int64_t>(value), {}}; }
-  static Value Boolean(bool value) { return {Type::Boolean, value, {}}; }
+  static Value Float32(float value) { return {Type::Float32, std::bit_cast<int32_t>(value), {}}; }
+  static Value Boolean(std::same_as<bool> auto value) { return {Type::Boolean, value, {}}; }
   static Value Utf8(std::string_view text) { return {Type::Utf8, 0, std::string(text)}; }
+  static Value LargeUtf8(std::string_view text) { return {Type::LargeUtf8(), 0, std::string(text)}; }
   static Value Binary(std::string_view bytes) { return {Type::Binary(), 0, std::string(bytes)}; }
-  // These two fail with ErrorCode::Invalid if the value does not fit the type.
-  // Any integer, date, time or timestamp type, with the number that a column of it stores, such as days
-  // for Date32.
-  static Value Integer(Type type, int64_t value);
+  static Value LargeBinary(std::string_view bytes) { return {Type::LargeBinary(), 0, std::string(bytes)}; }
+  // These three fail with ErrorCode::Type for another kind of type, and with ErrorCode::Invalid if the
+  // value does not fit the type.
+  static Value Integer(Type type, int64_t value);  // Any type of whole numbers.
+  // Any date, time or timestamp type, with the number that a column of it stores: days since 1970 for
+  // Date32, milliseconds for Date64, and else the unit of the type.
+  static Value Temporal(Type type, int64_t value);
   // The 128 bits of the number without its decimal point.
   static Value Decimal(Type type, int64_t high, uint64_t low);
 
@@ -37,17 +43,18 @@ class QUIXOTE_EXPORT Value {
   // An integer type, or the stored number of a date, time or timestamp in the unit of its type. A
   // UInt64 above INT64_MAX fails with ErrorCode::Invalid.
   int64_t as_int64() const;
-  uint64_t as_uint64() const;                       // An integer type. ErrorCode::Invalid if it is negative.
-  double as_double() const;                         // A floating-point type.
-  bool as_bool() const;                             // Boolean.
-  std::string_view as_string() const;               // A text or binary type. Valid as long as this Value.
+  uint64_t as_uint64() const;  // An integer type. ErrorCode::Invalid if it is negative.
+  double as_double() const;    // A floating-point type.
+  bool as_bool() const;        // Boolean.
+  // A text or binary type. The bytes can contain zeros. Valid as long as this Value.
+  std::string_view as_string() const;
   std::pair<int64_t, uint64_t> as_decimal() const;  // As for Decimal(): the high and the low half.
 
   // The text of a cast in SQL, with every digit of a decimal. "NULL" for NULL, and hexadecimal
   // digits for binary types.
   std::string ToString() const;
 
-  // The same type and exactly the same value. So NaN equals itself, and -0.0 differs from 0.0.
+  // The same type and the same value. Any NaN equals any other, and -0.0 differs from 0.0.
   bool operator==(const Value& other) const;
 
  private:

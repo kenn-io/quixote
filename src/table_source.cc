@@ -177,6 +177,8 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
   }
   std::vector<ScanRequest::Filter> filters;
   for (auto& [column, conditions] : columns) {
+    // One value that a text must have says more than those it must not, and cannot contradict them then.
+    if (!conditions.one_of.empty()) conditions.none_of.clear();
     ScanRequest::Filter filter{column, Nulls::Any, {}, {}, std::move(conditions.one_of), std::move(conditions.none_of)};
     const auto& type = schema.fields[column].type;
     if (const auto& limits = conditions.limits; limits && limits->low <= limits->high) {

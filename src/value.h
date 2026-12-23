@@ -6,7 +6,10 @@
 namespace quixote::detail {
 struct ValueAccess {
   // `bits` and `text` as a literal expression of this type holds them.
-  static Value Make(Type type, int64_t bits, std::string text = {}) { return {std::move(type), bits, std::move(text)}; }
+  static Value Make(Type type, int64_t bits, std::string text = {}) {
+    if (type == Type::Float32) bits = static_cast<int32_t>(bits);  // A literal can lack the sign extension.
+    return {std::move(type), bits, std::move(text)};
+  }
   static Value Decimal(Type type, Int128 value) {
     Value result(std::move(type), static_cast<int64_t>(value), {});
     result.high_ = static_cast<int64_t>(value >> 64);
