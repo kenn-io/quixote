@@ -434,18 +434,13 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
     return [engine for engine in engines if not checks.get(engine, {"ok": True})["ok"]]
 
 
-# These map files into memory, which a trace of reads does not show. ClickHouse's own client is
-# left out too: it runs all executions of a query in one process, which sets no marks.
-UNTRACED_ENGINES = ("polars", "chdb", "clickhouse-local", "quixote-vortex", "quixote-sql-vortex")
-
-
 def count_reads(engines: list[str], threads: int, args: argparse.Namespace, pinned: list[int], manifest: dict,
                 save: Callable[[], None], command: Callable[..., tuple[list[str], dict]]) -> None:
     """Run each engine once more under strace, and record how often it opens files and reads footers."""
     recorded = manifest.setdefault("file_reads", {})
     footers = file_reads.footer_starts((args.data_dir / "tables").rglob("*.parquet"))
     for engine in engines:
-        if engine.startswith(UNTRACED_ENGINES):
+        if engine.startswith(file_reads.UNTRACED_ENGINES):
             continue
         timed = args.out_dir / result_name(engine, threads, args.condition)
         if not timed.exists():  # It failed or ran into the time limit, which strace has not.
@@ -548,8 +543,8 @@ def main() -> None:
     if args.lock and args.run_timeout:
         parser.error("--run-timeout would count the time spent waiting for --lock")
     if args.max_background_cpus is not None and busy_cpu_seconds([]) is None:
-        parser.error("--max-background-cpus needs /proc/stat to measure other processes, "
-                     "and this system has none; run without the limit")
+        parser.error("--max-background-cpus needs to measure other processes, and this system does not say what they use; "
+                     "run without the limit")
 
     args.data_dir = args.data_dir.resolve()
     if args.build_dir is None:
@@ -692,7 +687,7 @@ def main() -> None:
                 result=out.name,
                 sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
                 wall_s=round(wall, 1),
-                disk_read_bytes=disk_bytes_read() - read_before,
+                disk_read_bytes=disk_bytes_read(read_before),
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )

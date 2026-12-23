@@ -17,6 +17,10 @@ import os
 from pathlib import Path
 import re
 
+# These map files into memory, which a trace of reads does not show. ClickHouse's own client is
+# left out too: it runs all executions of a query in one process, which sets no marks.
+UNTRACED_ENGINES = ("polars", "chdb", "clickhouse-local", "quixote-vortex", "quixote-sql-vortex")
+
 MARK = "/benchmark-timed-run/"
 STRACE = ["strace", "-f", "-qq", "--seccomp-bpf", "-e", "signal=none",
           "-e", "trace=openat,close,lseek,read,pread64,preadv,preadv2,access,faccessat,faccessat2,newfstatat,statx,stat"]

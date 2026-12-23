@@ -1304,6 +1304,12 @@ measured on Apple Silicon.
 - `Session::RegisterCatalog(name, resolve)` lets a C++ host answer for the tables of
   a catalog when SQL names them, once per statement. Not included: listing the
   host's tables, `ATTACH`, writes, two-part names, and Python.
+- `Session::RegisterFunction(name, arguments, result, open)` lets SQL call a function
+  that a C++ host computes. It is experimental. Each call in a SELECT list is a plan
+  step of its own on an I/O worker. Not included: calls in other clauses, overloads,
+  joining small batches after a selective filter, several calls of one step at a time,
+  a path for cheap functions on CPU workers, and Python. Scoring in a `WITH` query that
+  is read twice, or below `ROLLUP`, keeps the rows in memory and cannot spill.
 - A batch that failed its checks on entry to a query stayed visible to the other
   contexts until the query stopped, and one of them could read its rows. They now
   stop reading input at that point and publish nothing without the batch. Batches
@@ -1417,9 +1423,10 @@ measured on Apple Silicon.
   #363 and #364 on `1c91c98`, on one socket of a quiet dual 64-core EPYC 7763
   host with one thread per core. All 22 queries take 12.5 s through SQL and
   10.5 s by hand at 64 threads. Planning is 1.0 s of the difference.
-  - **Planning.** SQL decodes all 16 `lineitem` columns of the footer on one
-    thread, about 90 ms a query. The hand-written plans name four or five columns
-    and take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
+  - **Planning.** SQL decoded all 16 `lineitem` columns of the footer on one
+    thread, about 90 ms a query ("A footer is decoded only for the columns in use"
+    below changes that). The hand-written plans name four or five columns and
+    take 38 ms. Footers are 55% to 62% of the planning time of Q10, Q18, Q20
     and Q21, and estimating the same scans again is 22% to 30%.
   - **Locks.** Q05, Q07, Q08 and Q21 make 1.8 to 3.5 times as many voluntary
     context switches as by hand and keep 46 to 53 cores busy instead of 54 to 58.
@@ -1681,6 +1688,44 @@ measured on Apple Silicon.
     The whole run falls from 12.97 to 12.56 s at 64 threads (five rounds) and from
     52.9 to 52.5 s at 8 (three rounds). Q04 is 14% faster at 64 threads,
     planning included. Q21 holds 19 MB of file metadata instead of 53 MB.
+- **A footer is decoded only for the columns in use:** planning used to build
+  the position, size and bounds of every column of every row group. Now one pass
+  over the footer checks it and notes where the column chunks begin. An entry is
+  decoded when planning or a scan asks for it. The columns that a scan estimate
+  goes through stay decoded with the scan. Integers in the footer are loaded
+  eight bytes at a time. Bounds of four or eight bytes are loaded directly, and a
+  scan estimate decodes each of them once for the whole table and for the row
+  groups left.
+
+  Planning plus clean-up at 32 threads, one socket of a quiet dual 64-core EPYC
+  7763 host, `de5af6dd` without and with this change, sums of the medians per
+  statement, two blocks each. All 65 plans are unchanged:
+
+  | Statements | Tables from | Before | After |
+  | --- | --- | ---: | ---: |
+  | 22 TPC-H, SF 100 | paths | 1,427 / 1,426 ms | 874 / 871 ms |
+  | 22 TPC-H, SF 100 | opened scans | 228 / 229 ms | 74 / 74 ms |
+  | 22 TPC-H, SF 10 | paths | 105 / 105 ms | 92 / 92 ms |
+  | 22 TPC-H, SF 10 | opened scans | 28 / 28 ms | 15 / 15 ms |
+  | 43 ClickBench, 100 files | paths | 580 / 584 ms | 385 / 383 ms |
+  | 43 ClickBench, 100 files | opened scans | 14 / 14 ms | 14 / 14 ms |
+  | 43 ClickBench, one file of 763 row groups | path | 1,125 / 1,126 ms | 456 / 455 ms |
+
+  The last file has one million rows, written by Quixote with bounds for all 105
+  columns. Its footer has the shape of one file with all rows.
+
+  - Whole queries at 32 threads, tables from paths, all 65 answers verified:
+    ClickBench 9.24 s before and 8.76 s after in one round against `de5af6dd`,
+    10.19 to 10.33 s and 9.89 to 10.14 s in three rounds against `8d82b4bf`. TPC-H
+    SF 10 is level. At SF 100 and 64 threads, Q6 from a path falls from 280 to
+    230 ms and Q3 from 545 to 497 ms.
+  - `metadata_logical_bytes` now counts what a scan holds: the footer, the
+    positions and the kept columns. An opened SF 100 `lineitem` scan (16.8 MB
+    footer) holds 18 MB instead of 24 MB, of which 17 MB were reported. After a
+    join it holds 34 MB, because the estimate asks for the bounds of all 11
+    numeric columns and the scan keeps them.
+  - Those 11 columns are also most of what is left at SF 100 from paths. The
+    join estimate uses only the key and filter columns.
 - **A query notices that a Parquet file changed after planning.** A scan of one
   file never looked. After the file was rewritten in place, a filter for the new
   rows returned nothing, because the old statistics excluded every row group. A

@@ -132,6 +132,86 @@ Use files from one writer. DuckDB writes one page for each column chunk and
 PyArrow writes many, and on long strings that alone can change a time by more
 than the encodings do.
 
+## Measuring a whole set
+
+`whole_set.py` lists everything that the benchmark page needs from a machine, and measures
+it. It needs a second checkout: the last release of Quixote with the benchmark scripts of
+this one.
+
+```sh
+uv run --no-sync python benchmarks/whole_set.py --out build/sweeps/2026-12 \
+  --release ../quixote-release --lock build/machine.lock
+```
+
+It starts with a trial of a few minutes: every engine once on SF 1, so each checkout needs those
+files too. If a result is missing, or the script that writes the page would not accept it, the
+command stops there and says why. The whole set takes 8 to 29 hours, depending on the machine.
+Stop it when you like and start it again with the same command. `--missing` lists what the set
+still needs. `--condition` measures one of the two conditions, and `--threads` picks thread
+counts. A machine has to be in `MACHINES`, with its thread counts, its data and the load of
+other programs that it may have.
+
+`--part others --part release` measures what does not depend on `main`, so it can start before
+we choose a commit. A suite goes on only at the commit where it began. So leave this checkout
+where it is until the set is complete, and name a second one with `--main` for that commit.
+
+## Publishing results
+
+`scripts/publish_benchmarks.py` writes every time, ratio, version and setting on
+our pages. Commit the output directories of the suites to the `benchmark-data`
+branch, name them in its `published.toml`, and check the branch out at
+`build/benchmark-data`:
+
+```toml
+review = "reviews/engine-settings.md"
+release = "0.5.1"
+main = "<commit>"  # Quixote's results come from the release or from this commit.
+rounds = ["sets/2026-12/epyc-7763", "sets/2026-12/ryzen-ai-9-hx-370"]  # With everything below.
+older = "older-results.json"  # Optional.
+
+[[chart]]
+name = "tpch-sf100-totals"
+kind = "totals"
+title = "TPC-H SF 100, total of 22 queries"
+at = [["tpch-100/epyc-7763/warm-session", 64]]
+```
+
+A chart is one of the functions in `scripts/draw_benchmarks.py`: `totals` (bars at
+one thread count, for one or more machines), `scaling` (lines by thread count) or
+`queries` (columns for every query, for the `engines` that it names). Its title
+starts with the condition.
+
+```sh
+uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
+uv run --no-sync python scripts/publish_benchmarks.py write
+```
+
+`collect` writes `docs/user/assets/benchmarks.json` and stops if a reader could
+not trust the result. It needs:
+
+- every engine, thread count, set of files, condition and round that `whole_set.py` lists,
+  from every machine, and one more round where two are more than 5% apart
+- for each data set, a warm session in which our script was about as fast as the engine's own
+  client (`--check-clients`; DuckDB and DataFusion), or an entry in `EXPLAINED`
+- a run with the engine's defaults, so that nobody has to guess what our settings do
+- Quixote with its own limits for memory and I/O threads
+- the same files and cores for everything in one table, and V2 files that were made from
+  the V1 files beside them
+- three timed runs of each query in every round, no failed or disturbed run left in a suite, and
+  no copy of a result as another round
+- a clean checkout, and other processes on at most half a CPU of the measured socket
+- a review of the settings, kept on the branch and linked from the page
+
+`older` names a JSON file for results that say no condition themselves. Each entry in its
+`results` has the `file`, its `sha256`, the `condition`, and in `load` what we know about
+other programs during the run. An entry with `set_aside` gives the reason why a result does
+not count. The entry of a `suite.json` also says what went wrong in that suite. A result that is
+not on the list is refused.
+
+`write` fills in the markers and draws the charts, in light and dark. The
+documentation build runs `publish_benchmarks.py check`, which fails if a page or a
+chart differs from the summary.
+
 ## TPC-H and ClickBench files with Parquet V2 encodings
 
 `prepare_parquet.py` rewrites a prepared dataset into a new directory with

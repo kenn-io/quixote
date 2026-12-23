@@ -5,6 +5,7 @@
 #include "interchange/internal.h"
 #include "c_producer.h"
 #include "failing_new.h"
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
@@ -630,6 +631,61 @@ void SortReleasesForeignInputOutsidePublication() {
         CHECK(runtime->stats().working_live_bytes == 0);
         runtime->Close();
       }
+    }
+  }
+}
+
+void LimitReleasesForeignInputOutsidePublication() {
+  // Four batches of one row, and a stream that wants two of them. By the time the source has ended,
+  // the third waits behind the first two, so the limit drops it. Every release in turn cancels the
+  // session, or none does.
+  for (const auto workers : {1u, 2u}) {
+    for (const int cancel_at : {-1, 0, 1, 2, 3}) {
+      auto runtime = Runtime::Make({workers, 1, 4 << 20});
+      Session session(runtime, 1 << 20);
+      struct Producer {
+        Session* session;
+        int cancel_at, sent = 0;
+        std::atomic<int> releases{0};
+        std::latch ended{1};
+        const int64_t values[4]{0, 1, 2, 3};
+        const void* buffers[4][2]{{nullptr, values}, {nullptr, values + 1}, {nullptr, values + 2}, {nullptr, values + 3}};
+      } producer{&session, cancel_at};
+      ArrowArrayStream input{
+        [](ArrowArrayStream*, ArrowSchema* out) {
+          *out = {"l", "x", nullptr, 0, 0, nullptr, nullptr,
+            [](ArrowSchema* schema) { schema->release = nullptr; }, nullptr};
+          return 0;
+        },
+        [](ArrowArrayStream* stream, ArrowArray* out) {
+          auto& producer = *static_cast<Producer*>(stream->private_data);
+          *out = {};
+          if (producer.sent == 4) { producer.ended.count_down(); return 0; }
+          *out = {1, 0, 0, 2, 0, producer.buffers[producer.sent++], nullptr, nullptr,
+            [](ArrowArray* array) noexcept {
+              auto& producer = *static_cast<Producer*>(array->private_data);
+              array->release = nullptr;
+              if (producer.releases++ == producer.cancel_at) producer.session->Cancel();
+            }, &producer};
+          return 0;
+        }, nullptr,
+        [](ArrowArrayStream* stream) { stream->release = nullptr; }, &producer};
+      std::vector<Cell> rows;
+      bool cancelled = false;
+      {
+        auto stream = session.FromSource(ImportStream(&input)).Limit(2).Stream({.max_contexts = 4});
+        producer.ended.wait();
+        try {
+          while (auto batch = stream.Next())
+            rows.push_back(Values(Table::FromBatches(batch->schema(), {*batch})).front());
+        } catch (const EngineError& error) {
+          CHECK(error.code() == ErrorCode::Cancelled);
+          cancelled = true;
+        }
+      }
+      CHECK(cancelled ? cancel_at >= 0 : rows == (std::vector<Cell>{0, 1}));
+      CHECK(producer.releases == 4);
+      CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
     }
   }
 }
@@ -1283,6 +1339,6 @@ int main() {
   try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
-        SortReleasesForeignInputOutsidePublication(); }
+        SortReleasesForeignInputOutsidePublication(); LimitReleasesForeignInputOutsidePublication(); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
