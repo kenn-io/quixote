@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <set>
@@ -99,6 +100,34 @@ void FramesFromCpp() {
 // Contexts evaluate ranges of whole partitions at once, and each range starts its frames
 // afresh. Partial results are kept for four rows at a time, so the partition of 17 rows
 // needs several blocks. The expected values come from scanning every frame.
+// The expected values are the sums of weight times value over the sums of weights, by hand.
+void DecayedMeansFromCpp() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const std::vector<std::vector<Cell>> rows{{1, 2, 2, 5, {}}, {10, 20, {}, 40, 50}};
+  const auto check = [&](Expr mean, std::vector<std::optional<double>> expected) {
+    const auto cells = RunFrame(schema, rows, {{"k"}}, std::move(mean), {});
+    CHECK(cells.size() == expected.size());
+    for (size_t i = 0; i < cells.size(); ++i) {
+      CHECK(cells[i].has_value() == expected[i].has_value());
+      if (cells[i]) CHECK(std::abs(std::bit_cast<double>(*cells[i]) - *expected[i]) < 1e-12);
+    }
+  };
+  // Each row back halves the weight, also the row without a value.
+  check(Col("v").EwmMean(0.5), {10, 25 / 1.5, 25 / 1.5, 46.25 / 1.375, 73.125 / 1.6875});
+  check(Col("v").EwmMean(0.5, false), {10, 15, 15, (0.25 * 15 + 0.5 * 40) / 0.75, (95.0 / 3 + 50) / 2});
+  // Each step of k halves it. Rows with equal k have equal weights, and no k has no distance.
+  check(Col("v").EwmMeanByTime(1), {10, 25 / 1.5, 25 / 1.5, 43.125 / 1.1875, {}});
+  for (const double alpha : {0.0, 1.5, std::nan("")}) {
+    bool rejected = false;
+    try {
+      (void)Col("v").EwmMean(alpha);
+    } catch (const EngineError& error) {
+      rejected = error.code() == ErrorCode::Invalid;
+    }
+    CHECK(rejected);
+  }
+}
+
 void FramesAcrossPartitionRanges() {
   using namespace quixote::detail;
   Scoped steps(sort_step_rows, SortStepRows{.output = 5});
@@ -587,6 +616,7 @@ void CancelledFrameStops() {
 int main() {
   CancelledFrameStops();
   FramesFromCpp();
+  DecayedMeansFromCpp();
   FramesAcrossPartitionRanges();
   FramesAcrossRowRanges();
   RunningTotalsAcrossRowRanges();
