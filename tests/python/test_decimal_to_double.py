@@ -16,16 +16,22 @@ def session():
         yield opened
 
 
+def decimal(digits, scale):
+    # Reading text keeps all 38 digits. Decimal's methods, such as scaleb(), round to 28.
+    return Decimal(f"{digits}e-{scale}")
+
+
 def digits(source, precision, scale):
     """The digits of a decimal: any number, or one at or next to the middle between two DOUBLEs."""
     if source.random() < 0.5:
         return source.randrange(10**source.randint(1, precision)) * source.choice([1, -1])
+    # A unit beside the middle decides, however many digits come before it.
     middle = Fraction(2 * (source.getrandbits(53) | 1 << 52) + 1) * Fraction(2) ** source.randint(-min(scale, 30), 20) * 10**scale
-    return (int(middle) if middle.denominator == 1 else source.randrange(10**precision)) % 10**precision
+    return ((int(middle) if middle.denominator == 1 else source.randrange(10**precision)) + source.choice([0, 1, -1])) % 10**precision
 
 
 def table(source, precision, scale, rows, **columns):
-    with_scale = [Decimal(digits(source, precision, scale)).scaleb(-scale) for _ in range(rows)]
+    with_scale = [decimal(digits(source, precision, scale), scale) for _ in range(rows)]
     return with_scale, pa.table({"i": range(rows), "x": pa.array(with_scale, pa.decimal128(precision, scale)), **columns})
 
 
@@ -52,7 +58,7 @@ def test_casts_of_literals(session, text):
 def test_functions_and_operators_read_the_nearest_double(session):
     source = random.Random(7)
     values, rows = table(source, 18, 2, 3000)
-    others = [Decimal(source.randrange(1, 10**18)).scaleb(-2) for _ in values]
+    others = [decimal(source.randrange(1, 10**18), 2) for _ in values]
     session.register("t", rows.append_column("y", pa.array(others, pa.decimal128(18, 2))))
     got = pa.table(session.sql("SELECT x / y AS quotient, x * 2.5::DOUBLE AS product, sqrt(y) AS root, atan2(x, y) AS angle FROM t ORDER BY i").collect())
     pairs = [(float(x), float(y)) for x, y in zip(values, others)]
@@ -66,7 +72,7 @@ def test_functions_and_operators_read_the_nearest_double(session):
 @pytest.mark.parametrize(("precision", "scale"), [(9, 2), (15, 2), (18, 9), (30, 10), (38, 0)])
 def test_averages_are_the_nearest_double(session, precision, scale, size):
     source = random.Random(precision * 10 + size)
-    values = [Decimal(source.randrange(10**precision) * source.choice([1, 1, -1])).scaleb(-scale) for _ in range(300 * size)]
+    values = [decimal(source.randrange(10**precision) * source.choice([1, 1, -1]), scale) for _ in range(300 * size)]
     session.register("t", pa.table({"i": range(len(values)), "g": [i // size for i in range(len(values))], "x": pa.array(values, pa.decimal128(precision, scale))}))
     exact = [float(sum(map(Fraction, values[i:i + size])) / size) for i in range(0, len(values), size)]
     grouped = pa.table(session.sql("SELECT avg(x) AS a FROM t GROUP BY g ORDER BY g").collect())["a"].to_pylist()
