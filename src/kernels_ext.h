@@ -58,6 +58,10 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
+// Evaluates an operator on whole numbers, or returns false if it is not one that integer_ops.cc has.
+// `validity` and `errors` have a bit for each row; errors are only set.
+bool EvaluateIntegers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
+                      int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);
 template <class T>

@@ -328,6 +328,7 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
+  if (EvaluateIntegers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
   for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
     const auto i = selected ? (*selected)[j] : j;

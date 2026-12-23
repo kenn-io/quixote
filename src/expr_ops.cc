@@ -616,6 +616,13 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
+  const bool has_nulls = expr.nullable && (left.validity || right.validity);
+  if (bool failed = false; EvaluateIntegers(expr, left, right, count, selection, out.values.data(),
+                                            has_nulls ? out.validity.data() : nullptr, out.errors.data(), failed)) {
+    if (!has_nulls) result.validity = nullptr;
+    if (failed) result.errors = out.errors.data();
+    return result;
+  }
   std::optional<RegexMatcher> regex;
   if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
   const ShortStringSet short_set(expr);
