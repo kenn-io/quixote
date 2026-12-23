@@ -19,7 +19,7 @@ before. So we measure two conditions and never put them into the same table.
 
 | | First run | Warm session |
 | --- | --- | --- |
-| Process | A new one for every query | One for the whole suite |
+| Process | A new one for every query | One for the whole suite. `clickhouse-local` is the exception: it starts one for each query. |
 | Connection | A new one for every query | One for the whole suite |
 | Before the timer starts | The library is loaded and the engine has started. It knows no table yet. | Each query has run once, untimed. |
 | What we time | Registering the tables, and then the query. We record both and show the sum. | The query |
@@ -157,20 +157,19 @@ the failure and gives that engine no total.
 
 ## From a run to the page
 
-The tools check all of this, so that nobody has to remember it.
-
-1. `scripts/benchmark_set.py run` measures a whole set on one machine. It can stop and go on.
-2. Every result file names its condition, the versions, settings, files, commit, exact
-   command, cores, clock and the load of other programs.
+1. The suites in `benchmarks/` measure one condition on one machine. They can stop and go on.
+2. Every result names its condition, the versions, settings, files, commit, exact command,
+   cores, clock and the load of other programs.
 3. All result files go to the branch
    [`benchmark-data`](https://github.com/kenn-io/quixote/tree/benchmark-data), as they are.
    Nobody edits them.
-4. `scripts/publish_benchmarks.py` writes every table, ratio and chart of the page. No number
-   is typed by hand.
+4. A script writes every table, ratio and chart of the page from these files. Nobody types a
+   number.
 
-The page cannot be made if a result has no condition, if a table would mix the two
-conditions, or if an engine, a query, a round, a comparison with the engine's client or the
-check of an answer is missing.
+A set counts only if it is complete. If an engine, a query, a round, a comparison with an
+engine's client or the check of an answer is missing, there is no page. A result without a
+condition does not count, and no table shows both conditions. The tools refuse what breaks
+these rules, so that nobody has to remember them.
 
 ## When we publish a mistake
 

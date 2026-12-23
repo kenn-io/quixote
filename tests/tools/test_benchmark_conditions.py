@@ -212,3 +212,33 @@ def test_a_first_run_must_say_how_long_each_part_took(tmp_path: Path):
     assert complete() and not complete(WARM)
     report["queries"][7]["register_ms"] = [1.0] * 2
     assert not complete()
+
+
+def test_a_chart_names_its_condition_and_refuses_unnamed_and_mixed_results(tmp_path: Path):
+    sys.path[:0] = [str(REPO_ROOT / "scripts"), str(REPO_ROOT / "tests" / "tools")]
+    import render_benchmark_charts as charts
+    from test_tpch_suite import _rewrite, _scaling_dir
+
+    def sweep(name: str, engine: str, condition: str | None) -> Path:
+        """As the suite wrote it, or with another condition in the suite's record, in the report and in its name."""
+        directory = _scaling_dir(tmp_path, name, "a" * 40, "CPU", [(engine, 8, 30.0)])
+        if condition != WARM:
+            import hashlib
+            old, new = directory / f"{engine}-8t-{WARM}.json", directory / f"{engine}-8t{'-' + condition if condition else ''}.json"
+            old.rename(new)
+            _rewrite(new, lambda r: r.update(condition=condition))
+            _rewrite(directory / "suite.json", lambda s: s.update(condition=condition) or s["runs"][0].update(
+                result=new.name, sha256=hashlib.sha256(new.read_bytes()).hexdigest()))
+        return directory
+
+    warm, first = sweep("warm", "duckdb", WARM), sweep("first", "duckdb", FIRST)
+    assert "Warm session" in charts.render_scaling_svg(charts.load_scaling(warm), "light")
+    assert "First run" in charts.render_scaling_svg(charts.load_scaling(first), "light")
+    with pytest.raises(ValueError, match="does not say whether it is a first run or a warm session"):
+        charts.load_scaling(sweep("unnamed", "duckdb", None))
+    with pytest.raises(ValueError, match="condition"):
+        charts.load_scaling(sweep("quixote", "quixote", FIRST), baseline_dir=warm)
+    # A report of the other condition cannot hide under a right name.
+    _rewrite(warm / f"duckdb-8t-{WARM}.json", lambda r: r.update(condition=FIRST))
+    with pytest.raises(ValueError, match="cannot show both conditions"):
+        charts.load_scaling(warm)
