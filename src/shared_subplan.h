@@ -53,9 +53,26 @@ struct QueryData {
   // by evaluating it once in full, even under a LIMIT or in one arm of a UNION ALL, where another
   // reader could stop early or give its first rows sooner.
   bool read_whole = false;
+  // A recursion has its seed on the left, no right side and nothing to bind.
+  bool IsRecursion() const { return left && !right && !bind; }
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };
 
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
+                              size_t contexts, uint64_t limit);
+// A plan with its shared parts found and without the columns that nobody reads.
+struct QueryPlan {
+  JoinChild root;
+  std::vector<SharedProducer> producers;
+  bool spill_enabled;
+};
+QueryPlan PlanQuery(const QueryData&, size_t contexts);
+// What a recursion's step reads in one round: `rows` wherever the plan has `placeholder`.
+struct WorkingTable {
+  std::shared_ptr<Input> placeholder;
+  Table rows;
+};
+// One run of a plan that runs many times, collected inside the query that a recursion belongs to.
+PreparedPipeline PrepareRound(const QueryPlan&, std::span<const WorkingTable> working, std::shared_ptr<OutputState>,
                               size_t contexts, uint64_t limit);
 }  // namespace quixote::detail

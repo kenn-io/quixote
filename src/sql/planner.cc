@@ -428,11 +428,11 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const StatementAst>(ParseStatement(v.sql));
-  if (!std::holds_alternative<QueryAst>(parsed->body)) {
+  if (!parsed) parsed = std::make_shared<const ParsedView>(v.sql);
+  if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
-  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->body));
+  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->statement.body));
   // Apply view's own column aliases first, then table-ref aliases if provided.
   const auto* eff_aliases = (col_aliases && !col_aliases->empty())
                                 ? col_aliases

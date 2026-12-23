@@ -745,6 +745,25 @@ void SharedCatalogAndDdlTests() {
   s2.Execute("CREATE OR REPLACE VIEW v1 AS SELECT id FROM v2");
   ExpectThrows([&] { (void)s2.Sql("SELECT * FROM v1"); }, ErrorCode::Invalid, "cyclic view");
 
+  // An expression without an alias is named by its text, also when a view is read again.
+  s2.Execute("CREATE VIEW unnamed AS SELECT id, abs(v) + 1234567 FROM base; CREATE VIEW short AS SELECT 1+2;"
+             "CREATE VIEW nested AS SELECT u.id, u.id * 1000000 + 7 FROM unnamed u JOIN unnamed w ON u.id = w.id");
+  const auto names = [](const Schema& schema) {
+    std::vector<std::string> out;
+    for (const auto& field : schema.fields) out.push_back(field.name);
+    return out;
+  };
+  using Names = std::vector<std::string>;
+  const std::string twice = "SELECT * FROM unnamed a JOIN unnamed b ON a.id = b.id";
+  const Names expected{"id", "abs(v) + 1234567", "id_1", "abs(v) + 1234567_1"};
+  CHECK(names(s2.Sql(twice).schema()) == expected);
+  CHECK((names(s2.Sql("SELECT * FROM short a, short b").schema()) == Names{"1+2", "1+2_1"}));
+  CHECK((names(s2.Sql("SELECT * FROM nested a JOIN nested b ON a.id = b.id").schema()) ==
+         Names{"id", "u.id * 1000000 + 7", "id_1", "u.id * 1000000 + 7_1"}));
+  s2.Execute("CREATE TABLE copied AS " + twice);
+  CHECK(names(s2.GetTableSchema("copied")) == expected);
+  s2.Execute("DROP TABLE copied; DROP VIEW nested; DROP VIEW short; DROP VIEW unnamed");
+
   // SHOW TABLES, DESCRIBE, EXPLAIN, EXPLAIN ANALYZE, DROP VIEW/TABLE
   auto shown = s2.Sql("SHOW TABLES").Collect();
   CHECK(shown.num_rows() >= 3);

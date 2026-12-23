@@ -99,7 +99,8 @@ class RowOrder {
 //
 // Every pass is stable, so rows equal on every key keep their source order.
 // The sort uses two index entries per row and, for the parallel first word,
-// a histogram per slice. When the entire key and source position fit in
+// a histogram per slice. Slices also find the least and greatest value of the
+// keys that may share a word. When the entire key and source position fit in
 // 64 bits, both parallel buffers move a single word per row. Later runs
 // of wider keys reuse the indexes one run at a time.
 // Each step or slice visits at most `quantum` rows or batches.
@@ -159,6 +160,10 @@ class KeyOrder {
   static uint64_t IntegerWord(const KeyState& state, const Column& column, uint64_t row);
   static void Measure(KeyState& state, const Column& column, uint64_t begin, uint64_t end);
   void Pack();
+  // Calls visit(batch, row, count) for the rows of a slice, in source order.
+  template <class Visit>
+  void VisitSlice(std::size_t slice, Visit visit) const;
+  void MeasureSlice(std::size_t slice);
 
   uint64_t Word(const Entry& entry, uint32_t key, uint32_t part) const;
   uint64_t SharedWord(const Entry& entry, uint32_t key) const;
@@ -174,7 +179,7 @@ class KeyOrder {
     bool ordered, suffix_ordered;
   };
   Status AdvanceSlices();
-  void AllocateIndex(bool parallel);
+  void AllocateIndex();
   template <class T>
   void RunSlice(std::size_t slice, T* entries, T* scratch);
   // The position occupies the low bits and never participates in ordering.
@@ -203,6 +208,13 @@ class KeyOrder {
   // The batches in source order, when they did not arrive in it.
   Entry* batch_order_ = nullptr;
   Entry* batch_scratch_ = nullptr;
+  // For slices: the batches that have rows, in source order, each with the number
+  // of rows before it. And for each slice and key, the least and greatest word
+  // that MeasureSlice found.
+  struct Start { uint64_t row; uint32_t batch; };
+  bool split_ = false;
+  std::pmr::vector<Start> starts_;
+  std::pmr::vector<std::pair<uint64_t, uint64_t>> ranges_;
   Phase phase_ = Phase::Inspect;
   Range range_{};
   std::size_t position_ = 0, run_begin_ = 0, build_batch_ = 0, measure_key_ = 0;

@@ -194,6 +194,16 @@ struct OuterContext {
 
 struct PlannedSelect;
 
+// The SQL of a view with its syntax tree, which points into this text. A short string holds its
+// characters itself, so this must stay where it is.
+struct ParsedView {
+  explicit ParsedView(std::string text) : sql(std::move(text)), statement(ParseStatement(sql)) {}
+  ParsedView(const ParsedView&) = delete;
+  ParsedView& operator=(const ParsedView&) = delete;
+  const std::string sql;
+  const StatementAst statement;
+};
+
 struct PlannerState {
   const Session& session;
   const std::map<std::string, Query>& per_call_tables;
@@ -241,7 +251,7 @@ struct PlannerState {
   }
   // The views that this statement has parsed: temporary or not, catalog, schema and name. A view that
   // is read again gives the same syntax tree, which `subquery_facts` goes by.
-  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const StatementAst>> parsed_views;
+  std::map<std::tuple<bool, std::string, std::string, std::string>, std::shared_ptr<const ParsedView>> parsed_views;
   std::set<std::string> active_views;
   size_t expansion_depth = 0;
   bool in_persistent_view = false;

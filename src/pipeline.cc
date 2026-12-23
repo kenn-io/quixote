@@ -28,6 +28,7 @@
 #include <ranges>
 #include <variant>
 #include "batch.h"
+#include "iterate.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
@@ -1504,7 +1505,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Finished;
     }
     std::optional<ProfileScope> work_phase;
-    if (!plan_->predicates.empty() || !runtime_filters_.empty() || output_->cutoff) {
+    if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
       scan_work.runtime_filters = runtime_filters_;
       scan_work.fused_reduction = false;
       scan_work.filter_plan = plan_.get();
@@ -3834,9 +3835,12 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     auto bound = std::make_shared<BoundPlan>(*plan);
     SplitScanConjunctions(*bound);
     auto* cutoff = output->cutoff.get();
-    lazy->projection = PruneInput(*bound, cutoff ? std::optional(cutoff->column) : std::nullopt);
+    // The scan reads an integer key for the rows it can drop. A text key only
+    // decides which row groups it reads, and in which order.
+    const bool selects_rows = cutoff && !cutoff->is_text();
+    lazy->projection = PruneInput(*bound, selects_rows ? std::optional(cutoff->column) : std::nullopt);
     lazy->projection.cutoff = cutoff;
-    lazy->projection.filtering |= cutoff != nullptr;
+    lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
@@ -3948,6 +3952,8 @@ void Connect(ProfileSlot* child, ProfileSlot* parent) {
 PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {}) {
+  if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
+    throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -4000,6 +4006,44 @@ struct Stage {
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
 };
+// Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
+void StopStages(std::span<Stage> stages) {
+  for (auto& previous : stages) {
+    previous.output->stopped = true;
+    std::optional<Batch> discard;
+    std::vector<std::optional<Batch>> discard_extra;
+    bool finished;
+    {
+      std::lock_guard lock(previous.output->mutex);
+      finished = previous.output->finished;
+      previous.output->producer_blocked = false;
+      previous.output->buffered_rows = 0;
+      previous.output->extra_head = 0;
+      previous.output->extra_count = 0;
+      discard.swap(previous.output->batch);
+      discard_extra.swap(previous.output->extra);
+      previous.output->has_batch.store(false, std::memory_order_release);
+    }
+    if (auto source = previous.source_input) {
+      const auto replay = source->source_replay;
+      if (replay) {
+        replay->StopReader(*source->source);
+      } else if (previous.output->source_claimed && !finished) {
+        source->source->RequestCancel();
+      }
+    }
+  }
+}
+// A shared part runs in front of the stages that read it, so a limit above them does not stop it. Stops
+// those whose readers have all stopped. One of them can read another one before it.
+void StopUnreadParts(std::vector<Stage>& stages) {
+  for (size_t i = stages.size(); i-- > 0;) {
+    const auto& part = stages[i];
+    if (!part.producer || part.output->finished || part.output->stopped) continue;
+    if (std::ranges::all_of(part.producer->read_by, [](const auto& reader) { return reader->stopped.load(); }))
+      StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
+  }
+}
 std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   auto channel = std::make_shared<OutputState>();
   channel->profiler = profiler;
@@ -4055,10 +4099,14 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   return true;
 }
 
+// One output row for each input row, in the same order.
+bool IsProjection(const BoundPlan& plan) {
+  return !plan.upstream && !plan.aggregate && plan.predicates.empty() && plan.order.empty() &&
+         !plan.row_limit && !plan.single_row && !plan.window;
+}
+
 bool IsColumnProjection(const BoundPlan& plan) {
-  if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
-      plan.row_limit || plan.single_row || plan.window) return false;
-  return std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
+  return IsProjection(plan) && std::ranges::all_of(plan.values, [](const auto& expr) { return expr->op == Op::Column; });
 }
 
 // Flatten adjacent unions before creating channels. Unary plans between two
@@ -4765,6 +4813,25 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     input = std::make_shared<Input>(schema, channel);
+  } else if (const auto iterate = input->iterate) {
+    // No round has to run for rows that a LIMIT right above does not need.
+    std::optional<uint64_t> quota;
+    if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && IsProjection(*plans.back())) {
+      const auto& page = *plans[plans.size() - 2];
+      if (page.row_offset <= UINT64_MAX - *page.row_limit) quota = *page.row_limit + page.row_offset;
+    }
+    auto seed = Channel(output->profiler), channel = Channel(output->profiler);
+    AppendStages(stages, iterate->seed.input, iterate->seed.plan, seed, false, contexts, limit, {}, spill_enabled);
+    if (output->profiler) {
+      channel->op = output->profiler->Operator("RecursiveUnion", iterate->distinct ? "distinct" : "all");
+      Connect(seed->op, channel->op);
+    }
+    seed->consumer = stages.size();
+    auto iteration = std::make_shared<Iteration>(iterate, std::move(seed), channel, input->schema, contexts, limit, quota);
+    stages.push_back({Timed(channel->op, [iteration = std::move(iteration)](QueryState& query, size_t index) {
+                        return iteration->Invoke(query, index);
+                      }), channel, begin});
+    input = std::make_shared<Input>(input->schema, channel);
   } else if (auto join = input->join) {
     // Internal identity projections can forward the join's own private batch.
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
@@ -4883,7 +4950,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
-    if (input->shared) ++input->shared->readers;
+    if (input->shared) {
+      ++input->shared->readers;
+      input->shared->read_by.push_back(destination);
+    }
     // One execution-local cursor for each logical use of a one-shot source.
     if (input->source) input = std::make_shared<Input>(*input);
     GroupOutput groups{prefix, {}};
@@ -4903,8 +4973,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers, bool spill_enabled) {
-  if (producers.empty() && !plan->upstream && !input->join && !input->set_op) {
+    std::span<const SharedProducer> producers, bool spill_enabled, bool round) {
+  // A single stage sizes the memory reservation of its query. A round has none of its own.
+  if (!round && producers.empty() && !plan->upstream && !input->join && !input->set_op && !input->iterate) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();
@@ -4983,32 +5054,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       flush_deferred();
       if (stage.producer) result = stage.producer->Publish(query, result);
       if (stage.output->limit_reached.exchange(false)) {
-        for (auto j = stage.begin; j < i; ++j) {
-          auto& previous = (*stages)[j];
-          previous.output->stopped = true;
-          std::optional<Batch> discard;
-          std::vector<std::optional<Batch>> discard_extra;
-          bool finished;
-          {
-            std::lock_guard lock(previous.output->mutex);
-            finished = previous.output->finished;
-            previous.output->producer_blocked = false;
-            previous.output->buffered_rows = 0;
-            previous.output->extra_head = 0;
-            previous.output->extra_count = 0;
-            discard.swap(previous.output->batch);
-            discard_extra.swap(previous.output->extra);
-            previous.output->has_batch.store(false, std::memory_order_release);
-          }
-          if (auto source = previous.source_input) {
-            const auto replay = source->source_replay;
-            if (replay) {
-              replay->StopReader(*source->source);
-            } else if (previous.output->source_claimed && !finished) {
-              source->source->RequestCancel();
-            }
-          }
-        }
+        StopStages(std::span(*stages).subspan(stage.begin, i - stage.begin));
+        StopUnreadParts(*stages);
         query.Wake();
       }
       const bool published = !last && stage.output->sink_wake.exchange(false);

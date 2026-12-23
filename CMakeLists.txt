@@ -86,9 +86,9 @@ add_library(quixote_core STATIC src/error.cc src/stack_guard.cc src/memory.cc sr
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
-  src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
+  src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc
-  src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
+  src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
@@ -342,6 +342,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_rejected_pages_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_rejected_pages COMMAND parquet_rejected_pages_test)
     set_tests_properties(parquet_rejected_pages PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(iterate_parquet_test tests/native/iterate_parquet_test.cc)
+    target_include_directories(iterate_parquet_test PRIVATE src tests/support)
+    target_link_libraries(iterate_parquet_test PRIVATE Quixote::parquet)
+    add_test(NAME iterate_parquet COMMAND iterate_parquet_test)
+    set_tests_properties(iterate_parquet PROPERTIES LABELS parquet TIMEOUT 60 PROCESSORS 4)
     foreach(backend plain tbb)
       if(backend STREQUAL "tbb" AND NOT QUIXOTE_BUILD_TBB)
         continue()
@@ -618,6 +623,12 @@ if(BUILD_TESTING)
   add_test(NAME masked_projection_portable COMMAND masked_projection_portable_test)
   set_tests_properties(masked_projection_portable PROPERTIES LABELS kernels TIMEOUT 20)
 
+  add_executable(topk_cutoff_test tests/native/topk_cutoff_test.cc)
+  target_include_directories(topk_cutoff_test PRIVATE src tests/support)
+  target_link_libraries(topk_cutoff_test PRIVATE Quixote::core)
+  add_test(NAME topk_cutoff COMMAND topk_cutoff_test)
+  set_tests_properties(topk_cutoff PROPERTIES LABELS kernels TIMEOUT 20)
+
   add_executable(utf8_check_test tests/native/utf8_check_test.cc)
   target_include_directories(utf8_check_test PRIVATE src tests/support)
   target_link_libraries(utf8_check_test PRIVATE Quixote::core)
@@ -765,6 +776,11 @@ if(BUILD_TESTING)
   target_link_libraries(table_source_test PRIVATE Quixote::interchange)
   add_test(NAME table_source COMMAND table_source_test)
   set_tests_properties(table_source PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(iterate_test tests/native/iterate_test.cc)
+  target_include_directories(iterate_test PRIVATE src tests/support)
+  target_link_libraries(iterate_test PRIVATE Quixote::core)
+  add_test(NAME iterate COMMAND iterate_test)
+  set_tests_properties(iterate PROPERTIES LABELS core TIMEOUT 60)
   add_executable(catalog_function_test tests/native/catalog_function_test.cc tests/support/failing_new.cc)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
@@ -849,6 +865,11 @@ if(BUILD_TESTING)
   target_link_libraries(memory_test PRIVATE Quixote::core Threads::Threads)
   add_test(NAME memory COMMAND memory_test)
   set_tests_properties(memory PROPERTIES LABELS core TIMEOUT 15 PROCESSORS 4)
+  add_executable(page_heap_test tests/native/page_heap_test.cc)
+  target_include_directories(page_heap_test PRIVATE src tests/support)
+  target_link_libraries(page_heap_test PRIVATE Quixote::core Threads::Threads)
+  add_test(NAME page_heap COMMAND page_heap_test)
+  set_tests_properties(page_heap PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
   add_executable(error_test tests/native/error_test.cc)
   target_include_directories(error_test PRIVATE tests/support)
   target_link_libraries(error_test PRIVATE Quixote::core)

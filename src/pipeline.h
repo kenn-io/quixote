@@ -17,11 +17,14 @@
 namespace quixote::detail {
 struct JoinPlan;
 struct SetPlan;
+struct IteratePlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
 size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
+  // The rows that a round of a recursion reads, before there are any.
+  explicit Input(Schema value) : schema(std::move(value)) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
@@ -35,6 +38,8 @@ struct Input {
       : schema(std::move(value)), shared(std::move(replay)) {}
   Input(Schema value, std::shared_ptr<const SetPlan> plan)
       : schema(std::move(value)), set_op(std::move(plan)) {}
+  Input(Schema value, std::shared_ptr<const IteratePlan> plan)
+      : schema(std::move(value)), iterate(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
   TreePtr<const JoinPlan> join;
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
@@ -44,6 +49,7 @@ struct Input {
   std::shared_ptr<BatchSource> source;
   // A host's table. PruneColumns gives each execution a `source` in its place.
   std::shared_ptr<const OpenSource> open;
+  std::shared_ptr<const IteratePlan> iterate;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
   TreePtr<const SetPlan> set_op;
@@ -146,6 +152,8 @@ struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
   size_t readers = 0;
+  // The outputs of the stages that read it. When a limit has stopped all of them, it stops as well.
+  std::vector<std::shared_ptr<OutputState>> read_by;
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;
@@ -319,7 +327,7 @@ struct PreparedPipeline {
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers = {}, bool spill_enabled = false);
+    std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1);
 }  // namespace quixote::detail
