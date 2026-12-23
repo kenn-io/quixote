@@ -625,7 +625,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
            // A quarter of the limit stays free for the rest of the query.
            Case{.size = 40, .keys = k, .spills = true, .batch = 1},
            // Short keys take less room than the arrays beside them, which need more when they double.
-           Case{.size = 14, .keys = k, .spills = true, .more = numbers, .batch = 1, .length = 100},
+           Case{.size = 5, .keys = k, .spills = true, .more = numbers, .batch = 1, .length = 30},
            // The keys of one group are long together, even if each alone is not.
            Case{.size = 23, .keys = {copies[0], copies[1]}, .spills = true, .batch = 1, .length = 12'000},
            Case{90, {}, k, true},
