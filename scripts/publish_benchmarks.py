@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
-from benchmarks.engines import CONFIGURATIONS, configurations_of, ran_as_configured  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, ran_as_configured  # noqa: E402
 from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
 from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
@@ -51,8 +51,6 @@ MARKER = re.compile(r"(<!-- benchmarks: (?P<call>[^>]+?) -->)(?P<body>(?:(?!<!--
 LABELS = {machine.name: machine.label for machine in MACHINES.values()}
 # What can change how fast Quixote is: everything but these.
 NOT_THE_ENGINE = (".github", "benchmarks", "docs", "examples", "scripts", "tests", "uv.lock", "*.md")
-# The engines of bench_client.py. It needs PyArrow, which the documentation build does not have.
-WITH_CLIENT = {"duckdb", "datafusion"}
 DATA = {"tpch-1": "TPC-H SF 1", "tpch-10": "TPC-H SF 10", "tpch-100": "TPC-H SF 100", "clickbench": "ClickBench"}
 MEANS = {FIRST_RUN: "Each query runs in a new process. The time includes registering its tables.",
          WARM_SESSION: "Each query has run once before we time it."}
@@ -222,6 +220,8 @@ def collect(data: Path) -> dict:
         for engine, check in recorded("client_checks"):
             if not check["ok"]:
                 raise ValueError(f"{name}: our script made {engine} slower than its own client did")
+            if "question" in check:
+                raise ValueError(f"{name}: our script is much faster than {engine}'s own client, and nobody has explained it: {check['question']}")
             clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
                 {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
         for engine, count in recorded("file_reads"):

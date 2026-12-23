@@ -434,18 +434,13 @@ def check_clients(benchmark: str, engines: list[str], threads: int, args: argpar
     return [engine for engine in engines if not checks.get(engine, {"ok": True})["ok"]]
 
 
-# These map files into memory, which a trace of reads does not show. ClickHouse's own client is
-# left out too: it runs all executions of a query in one process, which sets no marks.
-UNTRACED_ENGINES = ("polars", "chdb", "clickhouse-local", "quixote-vortex", "quixote-sql-vortex")
-
-
 def count_reads(engines: list[str], threads: int, args: argparse.Namespace, pinned: list[int], manifest: dict,
                 save: Callable[[], None], command: Callable[..., tuple[list[str], dict]]) -> None:
     """Run each engine once more under strace, and record how often it opens files and reads footers."""
     recorded = manifest.setdefault("file_reads", {})
     footers = file_reads.footer_starts((args.data_dir / "tables").rglob("*.parquet"))
     for engine in engines:
-        if engine.startswith(UNTRACED_ENGINES):
+        if engine.startswith(file_reads.UNTRACED_ENGINES):
             continue
         timed = args.out_dir / result_name(engine, threads, args.condition)
         if not timed.exists():  # It failed or ran into the time limit, which strace has not.

@@ -252,6 +252,7 @@ def test_a_missing_query_or_a_wrong_answer_is_refused(data: Path, edit, message:
     ({"temporary": "tmpfs"}, "temporary files went into memory"),
     ({"first_core": 64}, "other cores at 64 threads"),
     ({"clients": {CACHED: {"ok": False, "version": "1.0", "threads": 64}}}, "slower than its own client"),
+    ({"clients": {CACHED: {"ok": True, "version": "1.0", "threads": 64, "question": "why is the client so much slower?"}}}, "nobody has explained it"),
     ({"runs": {("chdb-fresh-plans", 64): 100.0}, "data_scale": "100", "dirty": True}, None),
 ])
 def test_a_round_that_cannot_be_trusted_is_refused(data: Path, suite: dict, message: str | None):

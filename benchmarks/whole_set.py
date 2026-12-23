@@ -37,8 +37,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION, result_name  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT  # noqa: E402
+from benchmarks.file_reads import UNTRACED_ENGINES  # noqa: E402
 from benchmarks.first_run import read_missing  # noqa: E402
-from benchmarks.tpch.cpus import physical_cores, shared_machine  # noqa: E402
+from benchmarks.tpch.cpus import physical_cores, shared_machine, stop_children_too  # noqa: E402
 
 # If the rounds of an engine differ by more than this, it needs another one.
 ROUND_MARGIN = 0.05
@@ -217,6 +219,36 @@ def missing(checkouts: dict[str, Path], out: Path, wanted: list[Cell]) -> list[s
     return found
 
 
+def unchecked(checkouts: dict[str, Path], out: Path, wanted: list[Cell], machine: Machine, runs: int = TIMED_RUNS) -> list[str]:
+    """Which checks beside the results of the first round are missing or bad. One run on small data says little about 5%, so there they only have to be made."""
+    found = []
+    for cell in wanted if platform.system() == "Linux" else ():
+        if (cell.files, cell.threads) != ("v1", machine.threads[0]):
+            continue
+        path = checkouts[cell.part] / directory(out, cell, 1) / "suite.json"
+        suite = json.loads(path.read_text()) if path.exists() else {}
+        if not cell.engine.startswith(UNTRACED_ENGINES) and cell.engine not in suite.get("file_reads", {}):
+            found.append(f"{cell}: nobody counted its reads")
+        if cell.condition == WARM_SESSION and cell.engine in CONFIGURATIONS and CONFIGURATIONS[cell.engine].engine in WITH_CLIENT:
+            check = suite.get("client_checks", {}).get(cell.engine)
+            if check is None:
+                found.append(f"{cell}: nobody compared our script with its own client")
+            elif runs >= TIMED_RUNS and (not check["ok"] or "question" in check):
+                found.append(f"{cell}: our script and its own client differ by {check['slower']:+.1%}; find out why")
+    return found
+
+
+def run_suite(command: list[str], checkout: Path) -> bool:
+    """Whether a suite ended well. If this command has to stop, the suite stops first, and with it the engine."""
+    suite = subprocess.Popen(command, cwd=checkout)
+    try:
+        return not suite.wait()
+    finally:
+        if suite.returncode is None:
+            suite.terminate()
+            suite.wait()
+
+
 def measure(wanted: list[Cell], checkouts: dict[str, Path], out: Path, lock: Path, machine: Machine, runs: int = TIMED_RUNS) -> list[str]:
     """Run the suites until these cells are complete. Returns what is still missing."""
     memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
@@ -231,9 +263,9 @@ def measure(wanted: list[Cell], checkouts: dict[str, Path], out: Path, lock: Pat
             # A suite sets a result aside if the machine was busy. The second time it runs only what is missing.
             for _ in range(2):
                 print("== " + " ".join(command[4:]), flush=True)
-                if not subprocess.run(command, cwd=checkouts[part]).returncode:
+                if run_suite(command, checkouts[part]):
                     break
-    return missing(checkouts, out, wanted)
+    return missing(checkouts, out, wanted) + unchecked(checkouts, out, wanted, machine, runs)
 
 
 def main() -> None:
@@ -247,6 +279,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, action="append", help="Measure only this thread count now (repeatable)")
     parser.add_argument("--missing", action="store_true", help="Only list what the set still needs")
     args = parser.parse_args()
+    stop_children_too()
     from benchmarks.tpch.harness import host_info  # Not above: it needs PyArrow, and the documentation build reads this file without it.
 
     out, host, checkouts = args.out, host_info(), {OTHERS: REPO_ROOT, MAIN: args.main.resolve(), RELEASE: args.release and args.release.resolve()}
@@ -263,7 +296,7 @@ def main() -> None:
     if not wanted:
         parser.error("no part of the set on this machine fits these options")
     if args.missing:
-        print("\n".join(missing(checkouts, out, wanted) or ["nothing"]))
+        print("\n".join(missing(checkouts, out, wanted) + unchecked(checkouts, out, wanted, machine) or ["nothing"]))
         return
     small = trial(wanted)
     for part, data in dict.fromkeys((cell.part, data_directory(cell.data, cell.files)) for cell in (*small, *wanted)):
@@ -274,11 +307,10 @@ def main() -> None:
     lacking = measure(small, checkouts, aside, args.lock, machine, runs=1)
     results = [str(path) for part in dict.fromkeys(cell.part for cell in small) if (path := checkouts[part] / aside).exists()]
     check = ["uv", "run", "--no-sync", "python", "scripts/publish_benchmarks.py", "accept", *dict.fromkeys(results)]
-    if lacking or subprocess.run(check, cwd=REPO_ROOT).returncode:
+    if lacking or not run_suite(check, REPO_ROOT):
         sys.exit("\n".join([*lacking, "The trial failed, so nothing else was measured."]))
     print("== The trial is complete, and the page script accepts it.", flush=True)
-    measure(wanted, checkouts, out, args.lock, machine)
-    if lacking := missing(checkouts, out, wanted):
+    if lacking := measure(wanted, checkouts, out, args.lock, machine):
         sys.exit("\n".join([*lacking, "This is not complete."]))
     print("The set is complete." if wanted == cells(machine) else "This part of the set is complete.")
 

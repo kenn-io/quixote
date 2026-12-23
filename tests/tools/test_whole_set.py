@@ -1,10 +1,12 @@
 """A set of measurements is complete, or there is no page."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -109,8 +111,11 @@ class Suites:
         monkeypatch.setattr(whole_set, "MACHINES", {("cpu", 8): machine})
         monkeypatch.setattr(whole_set, "REPO_ROOT", self.main)
         monkeypatch.setattr("benchmarks.tpch.harness.host_info", lambda: {"cpu_model": "cpu", "visible_cpus": 8})
-        monkeypatch.setattr(whole_set.subprocess, "run", self.run)
-        monkeypatch.setattr(whole_set, "physical_cores", lambda node: [])  # Asking the system before every suite takes a while.
+        monkeypatch.setattr(whole_set, "run_suite", self.run)
+        monkeypatch.setattr(whole_set, "stop_children_too", lambda: None)
+        monkeypatch.setattr(whole_set.platform, "system", lambda: "Linux")
+        monkeypatch.setattr(whole_set, "beside_the_benchmark", contextlib.nullcontext)
+        self.checks = {"ok": True, "slower": 0.01}  # What a suite says about our script and an engine's own client.
         self.arguments = ["whole_set.py", "--out", str(OUT), "--release", str(self.release), "--lock", str(tmp_path / "lock")]
         self.monkeypatch = monkeypatch
         for checkout in (self.main, self.release):
@@ -127,20 +132,25 @@ class Suites:
         """The options of every suite that was started."""
         return [option for _, _, option in self.calls if "--engines" in option]
 
-    def run(self, command: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    def run(self, command: list[str], cwd: Path) -> bool:
         option = dict(zip(command, command[1:]))
         self.calls.append((cwd, command, option))
         if self.fails(len(self.calls), command):
-            return subprocess.CompletedProcess(command, 1)
+            return False
         for engine in option.get("--engines", "").split(",") if "--engines" in option else ():
             for threads in option["--threads"].split(","):
                 target = cwd / option["--out-dir"]
                 target.mkdir(parents=True, exist_ok=True)
                 name, path = result_name(engine, int(threads), option["--condition"]), target / "suite.json"
                 (target / name).write_text(json.dumps({"total_median_ms": 100.0}))
-                runs = json.loads(path.read_text())["runs"] if path.exists() else []
-                path.write_text(json.dumps({"runs": [*runs, {"engine": engine, "result": name}]}))
-        return subprocess.CompletedProcess(command, 0)
+                suite = json.loads(path.read_text()) if path.exists() else {"runs": [], "client_checks": {}, "file_reads": {}}
+                suite["runs"].append({"engine": engine, "result": name})
+                if "--check-clients" in command and engine.startswith(("duckdb", "datafusion")) and self.checks:
+                    suite["client_checks"][engine] = self.checks
+                if "--count-reads" in command and engine.startswith(("duckdb", "datafusion", "quixote")):
+                    suite["file_reads"][engine] = {}
+                path.write_text(json.dumps(suite))
+        return True
 
 
 CLICKBENCH = Machine("one", "One", (8, 4, 2), ("clickbench",), 0.5)
@@ -211,6 +221,51 @@ def test_main_can_come_from_another_checkout(tmp_path: Path, monkeypatch):
             for cwd in (suites.main, chosen, suites.release)}
     assert "quixote-sql-open-keys" in ours[chosen] and all("quixote" in engine for engine in ours[chosen] | ours[suites.release])
     assert "duckdb" in ours[suites.main] and not any("quixote" in engine for engine in ours[suites.main])
+
+
+@pytest.mark.parametrize("checks, stops, message", [
+    (None, "trial", "duckdb at 8 threads: nobody compared our script with its own client"),
+    ({"ok": False, "slower": 0.08}, "set", r"duckdb at 8 threads: our script and its own client differ by \+8.0%; find out why"),
+    ({"ok": True, "slower": -0.12, "question": "why?"}, "set", r"differ by -12.0%; find out why"),
+    ({"ok": True, "slower": -0.12, "explained": "Another allocator."}, None, ""),
+])
+def test_our_scripts_are_compared_with_the_clients_of_the_engines(tmp_path: Path, monkeypatch, checks: dict | None, stops: str | None, message: str):
+    suites = Suites(tmp_path, monkeypatch, SMALL)
+    suites.checks = checks
+    if stops:
+        with pytest.raises(SystemExit, match=message) as stopped:
+            suites.start()
+        assert str(stopped.value).endswith("The trial failed, so nothing else was measured." if stops == "trial" else "This is not complete.")
+    else:
+        suites.start()
+    # With one run on small data, only the comparison itself is needed.
+    assert any(o["--runs"] == "3" for o in suites.ran()) == (stops != "trial")
+
+
+def test_a_trial_needs_the_counts_of_reads(tmp_path: Path, monkeypatch):
+    suites = Suites(tmp_path, monkeypatch, SMALL)
+    monkeypatch.setattr(whole_set, "run_suite", lambda command, cwd: suites.run([word for word in command if word != "--count-reads"], cwd))
+    with pytest.raises(SystemExit, match="quixote-sql-open .main. at 8 threads: nobody counted its reads"):
+        suites.start()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX signals")
+@pytest.mark.parametrize("request_to_stop", ["SIGTERM", "SIGHUP"])
+def test_a_suite_ends_before_the_command_that_started_it(tmp_path: Path, request_to_stop: str):
+    started, ended = tmp_path / "started", tmp_path / "ended"
+    os.mkfifo(started)
+    # Like a suite: when it has to stop, it first cleans up behind its engine.
+    suite = ("import os, pathlib, signal; from benchmarks.tpch.cpus import stop_children_too; stop_children_too()\n"
+             f"try:\n    f = open({str(started)!r}, 'w'); print(os.getpid(), file=f); f.close(); signal.pause()\n"
+             f"finally:\n    pathlib.Path({str(ended)!r}).touch()\n")
+    code = ("import sys; from pathlib import Path; from benchmarks import whole_set; from benchmarks.tpch.cpus import stop_children_too\n"
+            f"stop_children_too(); whole_set.run_suite([sys.executable, '-c', {suite!r}], Path({str(ROOT)!r}))")
+    command = subprocess.Popen([sys.executable, "-c", code], cwd=ROOT)
+    pid = int(started.read_text())
+    command.send_signal(getattr(signal, request_to_stop))
+    assert command.wait() != 0 and ended.exists()
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 def test_missing_files_stop_the_command_before_it_measures(tmp_path: Path, monkeypatch, capsys):
