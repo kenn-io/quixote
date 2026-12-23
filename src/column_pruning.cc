@@ -238,7 +238,7 @@ struct SharedRemap {
 // What the readers of a host's table need from the one source they share.
 struct TableDemand {
   ColMask columns;
-  size_t readers = 0;
+  size_t readers = 0;  // At least as many as there are. Below a UNION ALL, one can count twice.
   // The stage of each reader that filters the table's rows, once each. Readers can share one.
   std::set<const BoundPlan*> filters;
 };
