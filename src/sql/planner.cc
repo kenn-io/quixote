@@ -3690,7 +3690,7 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
   if (ctes.empty()) return;
   st.cte_stack.push_back({});
   pushed_ = true;
-  try {
+  detail::WithCleanup([&] {
     for (const auto& cte : ctes) {
       const std::string folded = detail::FoldAscii(cte.name);
       for (const auto& existing : st.cte_stack.back()) {
@@ -3711,10 +3711,7 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
       st.cte_stack.back().push_back(
           {folded, std::move(r.query), std::move(names), std::move(untyped), std::move(untyped_param_lists)});
     }
-  } catch (...) {
-    st.cte_stack.pop_back();
-    throw;
-  }
+  }, [&] { st.cte_stack.pop_back(); });
 }
 
 CteScope::~CteScope() {
@@ -4654,17 +4651,16 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
   bool query_runs = false;
-  try {
+  return detail::WithCleanup([&] {
     auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_runs);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
     return result;
-  } catch (...) {
+  }, [&] {
     // A query says itself whether it was cancelled before it failed. Any other error can have come from the
     // cancel, for example because Close() has dropped a catalog.
     if (!query_runs) statement.Check();
-    throw;
-  }
+  });
 }
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,

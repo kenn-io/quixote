@@ -573,29 +573,10 @@ void CancelReachesACall() {
   FAILS_WITH("unknown table or view: never", f.session.Sql("SELECT * FROM never"));
 }
 
-// Shows how much stack is left when a nested call begins and when an error leaves it.
-struct Trace {
-  Trace(const char* name, int64_t level) : name(name), level(level) {
-    deepest = level;
-    if (level % 50 == 0) Show("in");
-  }
-  ~Trace() {
-    if (level > deepest - 40 || level % 50 == 0) Show("out");
-  }
-  void Show(const char* way) const {
-    std::cerr << name << ' ' << way << ' ' << level << ": " << quixote::detail::StackLeft() / 1024 << " KB left" << std::endl;
-  }
-  const char* name;
-  int64_t level;
-  static inline int64_t deepest = 0;
-};
-
 void CyclesAreReported() {
   Fixture f;
   const auto calls = [&](const std::string& name, std::function<std::string(int64_t)> sql) {
-    f.session.RegisterTableFunction(name, {{{"n", Type::Int64}}, [&f, sql = std::move(sql), up = name == "acme_up"](const BindContext&, const Call& call) {
-      std::optional<Trace> trace;
-      if (up) trace.emplace("up", call["n"].as_int64());
+    f.session.RegisterTableFunction(name, {{{"n", Type::Int64}}, [&f, sql = std::move(sql)](const BindContext&, const Call& call) {
       return f.session.Sql(sql(call["n"].as_int64()));
     }});
   };
@@ -610,10 +591,8 @@ void CyclesAreReported() {
     return context.session().Sql("SELECT n + 1 AS n FROM acme_first()");
   }});
   CHECK(f.Run("SELECT n FROM acme_first()") == Cells{8} && f.Run("SELECT n FROM acme_first()") == Cells{7});
-  int64_t level = 0;
   std::function<TableFunction()> renewed = [&] {
     return TableFunction{{}, [&](const BindContext& context, const Call&) {
-      const Trace trace("renewed", level++);
       f.session.RegisterTableFunction("acme_renewed", renewed());
       return context.session().Sql("SELECT * FROM acme_renewed()");
     }};
@@ -627,11 +606,17 @@ void CyclesAreReported() {
     return n == 0 ? std::string("SELECT 0::BIGINT AS n") : "SELECT n + 1 AS n FROM acme_down(" + std::to_string(n - 1) + ")";
   });
   CHECK(f.Run("SELECT n FROM acme_down(20)") == Cells{20});
-  // One that does not end reports that, and does not overflow the stack.
+  // One that does not end reports that, and does not overflow the stack, neither on its way in nor when the error
+  // passes through all the levels.
   calls("acme_up", [](int64_t n) { return "SELECT * FROM acme_up(" + std::to_string(n + 1) + ")"; });
-  bool ended = false;
-  try { (void)f.session.Sql("SELECT * FROM acme_up(0)"); } catch (const EngineError&) { ended = true; }
-  CHECK(ended);
+  calls("acme_with", [](int64_t n) { return "WITH q AS (SELECT * FROM acme_with(" + std::to_string(n + 1) + ")) SELECT * FROM q"; });
+  f.session.RegisterTableFunction("acme_run", {{{"n", Type::Int64}}, [&](const BindContext&, const Call& call) {
+    (void)f.session.Execute("SELECT * FROM acme_run(" + std::to_string(call["n"].as_int64() + 1) + ")");
+    return f.session.Sql("SELECT 1::BIGINT AS n");
+  }});
+  // The parser or the planner notices it, and both speak of nesting.
+  for (const std::string name : {"acme_up", "acme_with", "acme_run"})
+    FAILS_WITH("nest", f.session.Sql("SELECT * FROM " + name + "(0)"));
   CHECK(f.Run("SELECT count(*) FROM acme_sequence(3)") == Cells{3});
 }
 

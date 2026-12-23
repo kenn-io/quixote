@@ -4,6 +4,7 @@
 
 #include "cancel_token.h"
 #include "quixote/bind_context.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 class ActiveStatement;
@@ -49,14 +50,11 @@ class ActiveStatement {
   auto AskHost(F ask) const {
     Check();
     const Asking asking(*this);
-    try {
+    return WithCleanup([&] {
       auto answer = ask(context_);
       Check();
       return answer;
-    } catch (...) {
-      Check();
-      throw;
-    }
+    }, [&] { Check(); });
   }
 
   // Plans something as one statement. Whether it was cancelled is decided at its end, also if that is an error,
@@ -64,14 +62,11 @@ class ActiveStatement {
   template <class F>
   static auto Plan(const Session& session, F plan) {
     ActiveStatement statement(session);
-    try {
+    return WithCleanup([&] {
       auto result = plan(statement);
       statement.Finish();
       return result;
-    } catch (...) {
-      statement.Finish();
-      throw;
-    }
+    }, [&] { statement.Finish(); });
   }
 
  private:

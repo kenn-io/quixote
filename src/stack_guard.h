@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <new>
 #include <utility>
@@ -12,6 +13,8 @@
 //   CheckStack. Smaller ones rely on DepthLimit, which bounds a syntax tree when it is built.
 // - Trees behind shared pointers link their nodes with TreePtr, which destroys them in a
 //   loop, because a destructor cannot throw.
+// - A handler on such a path keeps the error and ends before the error is thrown on; see
+//   WithCleanup.
 // A main thread has 8 MiB on Linux and macOS and 1 MiB on Windows. A thread that a macOS
 // program starts has 512 KiB.
 namespace quixote::detail {
@@ -43,6 +46,22 @@ size_t StackLeft() noexcept;
 // Throws when the stack is nearly used up. `levels` is the depth of the tree that remains.
 inline void CheckStack(size_t levels = 0) {
   if (StackLeft() < kStackReserve + levels * kStackPerLevel) ThrowStackDepth();
+}
+
+// Returns run(). If that fails, calls failed(), which can throw another error, and then throws the first one
+// on. For functions that call themselves through others, such as a statement whose table function plans the next
+// one. On Windows a handler runs on top of the function that threw, and frees that stack only when it ends. A
+// throw inside the handler would add to the stack at every level on the way out.
+template <class Run, class Failed>
+auto WithCleanup(const Run& run, const Failed& failed) {
+  std::exception_ptr error;
+  try {
+    return run();
+  } catch (...) {
+    error = std::current_exception();
+  }
+  failed();
+  std::rethrow_exception(std::move(error));
 }
 
 // The depth a syntax tree may have on this thread, at most `most`. It leaves room to plan it.
