@@ -69,3 +69,21 @@ def test_a_declared_column_still_refuses_null(session):
     with pytest.raises(ValueError, match="non-nullable field contains nulls"):
         session.execute("INSERT INTO strict VALUES (NULL, 'd', 1)")
     assert [f.nullable for f in session.sql("SELECT * FROM strict").schema.fields] == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("query", "rows", "expected"),
+    [
+        ("SELECT struct_pack(x := 1) AS v", "SELECT struct_pack(x := NULL)", [{"x": 1}, {"x": None}]),
+        ("SELECT struct_pack(p := struct_pack(x := 1)) AS v", "SELECT struct_pack(p := struct_pack(x := NULL))",
+         [{"p": {"x": 1}}, {"p": {"x": None}}]),
+        ("SELECT list(1) AS v", "SELECT list(CAST(NULL AS BIGINT))", [[1], [None]]),
+    ],
+)  # fmt: skip
+def test_parts_of_a_value_can_be_null(session, query, rows, expected):
+    session.execute(f"CREATE OR REPLACE TABLE parts AS {query}")
+    session.execute(f"INSERT INTO parts {rows}")
+    result = pa.table(session.sql("SELECT v FROM parts").collect())
+    assert result["v"].to_pylist() == expected
+    kind = result.schema.field("v").type
+    assert (kind.field(0) if pa.types.is_struct(kind) else kind.value_field).nullable
