@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:09:05Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:29:30Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -418,14 +418,16 @@ global limit can reduce actual concurrency. Qualification records detected
 default concurrency and the active global limit, and measures actual
 enqueued-task concurrency before interpreting worker-count comparisons.
 
-Blocking storage work uses a separately bounded I/O facility. Decompression,
-decoding and operators share the CPU capacity. If a scan has too few independent
-row groups, bounded column fan-out is a later experiment, charged to that same
-capacity. Worker-local TBB spawning is a separate experiment against the same
-plain pool and all-enqueue controls. Host-supplied runtime configuration must not
-alter process-global TBB settings. An arena limit is not a hard process-wide thread
-or CPU limit; oneTBB
-documents arena and global controls separately.
+Blocking storage work uses a separately bounded I/O facility. A read of a file
+ends, so the execution context that starts it waits for it. A read of a stream
+can take forever and belongs to no context: a context can hold rows that are
+ready, and no other one can hand them on. Decompression, decoding and operators
+share the CPU capacity. If a scan has too few independent row groups, bounded
+column fan-out is a later experiment, charged to that same capacity.
+Worker-local TBB spawning is a separate experiment against the same plain pool
+and all-enqueue controls. Host-supplied runtime configuration must not alter
+process-global TBB settings. An arena limit is not a hard process-wide thread or
+CPU limit; oneTBB documents arena and global controls separately.
 ([Arena](https://uxlfoundation.github.io/oneTBB/main/specification/source/task_scheduler/task_arena/task_arena_cls.html),
 [global control](https://uxlfoundation.github.io/oneTBB/main/reference/source/task_scheduler/scheduling_controls/global_control_cls.html).)
 
