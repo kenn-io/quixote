@@ -1136,8 +1136,7 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
         clickbench_queries="0,32",
     )
     assert builds == ["base", "head"]
-    # ClickBench differs after its two rounds, so it gets five more. TPC-H does not.
-    assert [name for name, _ in cb_calls] == ["base", "head", "head", "base"] * 3 + ["base", "head"]
+    assert [name for name, _ in cb_calls] == ["base", "head", "head", "base"]
     assert all(no_warmup for _, no_warmup in cb_calls)
     assert res.status == "slower"
     assert res.clickbench is not None
@@ -1147,7 +1146,7 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
     md = pr_smoke.render_comment(res)
     assert "### PR smoke (TPC-H SF 100 + ClickBench, 16t): slower (TPC-H total no change, ClickBench total 22.7% slower)" in md
     assert "#### TPC-H (SF 100, 2 interleaved rounds)" in md
-    assert "#### ClickBench (partitioned-100, 7 interleaved rounds)" in md
+    assert "#### ClickBench (partitioned-100, 2 interleaved rounds)" in md
     assert "2 MiB spill" in md
     assert "<details><summary>All 2 ClickBench queries</summary>" in md
 
@@ -1229,8 +1228,8 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
         clickbench_rounds=2,
         clickbench_queries="0-2,1-3,Q01",
     )
-    # The spike moves the mean of two rounds by 5%, so five more follow and show it for what it is.
-    assert overlap_specs == ["0,1,2,3"] * 14
+    # The spike moves the mean of two rounds by 5%, so three more pairs of builds follow and show it for what it is.
+    assert overlap_specs == ["0,1,2,3"] * (4 + 3 * 4)
     assert res_overlap.status == "no_regression"
     assert res_overlap.clickbench is not None
     assert res_overlap.clickbench.status == "no_regression"
@@ -1303,20 +1302,22 @@ class _Bench:
     def compare(self, **options: Any) -> pr_smoke.SmokeResult:
         return pr_smoke.run_paired_comparison(
             self.work.parent, self.work, self.dirs["tpch"], base_sha="b" * 40, head_sha="a" * 40,
-            pin="none", rounds=3, expected_queries=None, **options,
+            pin="none", expected_queries=None, **{"rounds": 3, **options},
         )
 
 
 ALL_BUILDS = [(side, shift) for shift in (0, *pr_smoke.BUILD_SHIFTS) for side in ("base", "head")]
 
 
-def test_a_total_that_moved_is_judged_by_the_mean_over_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_total_that_moved_is_judged_by_the_mean_over_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     # The first build of the base is lucky by 4%, the others are not.
     lucky = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 960.0 if (side, shift) == ("base", 0) else 1000.0, "Q02": 50.0})
     result = lucky.compare()
     assert lucky.builds == ALL_BUILDS and result.builds == 4
-    # Eight rounds with the first builds, then three with each other pair, of the whole suite.
-    assert [run[2] for run in lucky.runs] == [0] * 16 + [shift for shift in pr_smoke.BUILD_SHIFTS for _ in range(6)]
+    # Three rounds with the first builds, then two with each other pair, of the whole suite.
+    assert [run[2] for run in lucky.runs] == [0] * 6 + [shift for shift in pr_smoke.BUILD_SHIFTS for _ in range(4)]
     assert {run[3] for run in lucky.runs} == {None}
     assert result.status == "no_regression" and result.total_status is None
     assert (result.base_total_ms, result.head_total_ms, result.total_delta_pct) == (1040.0, 1050.0, 0.96)
@@ -1326,6 +1327,8 @@ def test_a_total_that_moved_is_judged_by_the_mean_over_builds(tmp_path: Path, mo
     assert "- **Total, mean of 4 builds each:** 1.04 s -> 1.05 s (**10 ms / 1.0% slower**)" in comment
     assert "- **Build totals:** base `[1.01 s, 1.05 s, 1.05 s, 1.05 s]` vs head `[1.05 s, 1.05 s, 1.05 s, 1.05 s]`" in comment
     assert "base and head were each built 4 times with their code at other addresses" in comment
+    # The log says what all others wait for.
+    assert "aaaaaaaa: TPC-H (total 4.0% slower) moved; pair of builds 2 of 4\n" in capsys.readouterr().out
 
 
 def test_a_total_that_is_slower_in_every_build_stays_slower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1345,7 +1348,7 @@ def test_a_total_past_the_limit_is_settled_even_if_its_rounds_scatter(tmp_path: 
 
     bench = _Bench(tmp_path, monkeypatch, ms)
     alone = bench.compare(confirm_rounds=0)
-    assert (alone.status, alone.total_status, alone.total_delta_pct) == ("no_regression", None, 4.0)
+    assert (alone.status, alone.total_status, alone.total_delta_pct) == ("no_regression", None, 3.96)
     calls.update(base=0, head=0)
     result = bench.compare()
     assert (result.status, result.builds, result.total_delta_pct) == ("no_regression", 4, 1.0)
@@ -1363,7 +1366,7 @@ def test_only_the_queries_that_moved_run_again(tmp_path: Path, monkeypatch: pyte
     bench = _Bench(tmp_path, monkeypatch, ms)
     result = bench.compare(clickbench_data_dir=bench.dirs["clickbench"], clickbench_queries="16,17,18,32")
     # TPC-H did not move, so it does not run again.
-    assert bench.builds == ALL_BUILDS and [run[0] for run in bench.runs] == ["tpch"] * 6 + ["clickbench"] * 24
+    assert bench.builds == ALL_BUILDS and [run[0] for run in bench.runs] == ["tpch"] * 6 + ["clickbench"] * (6 + 3 * 4)
     assert {run[3] for run in bench.runs if run[2]} == {"16,17,18"}
     cb = result.clickbench
     assert cb is not None and (result.builds, cb.builds) == (1, 4)
@@ -1458,48 +1461,18 @@ def test_comment_gives_the_change_that_the_verdict_is_about() -> None:
     assert "- **Total, mean of the rounds:** 3.00 s -> 3.60 s (**600 ms / 20.0% slower**)" in md
 
 
-def test_more_rounds_decide_when_the_first_ones_differ(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
-    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
-    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
-    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
-
-    def compare(base: list[float], head: list[float]) -> tuple[pr_smoke.SmokeResult, list[str]]:
-        left, order = {"base": list(base), "head": list(head)}, []
-
-        def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-            order.append(wt.name)
-            report = _eval_report({"Q01": left[wt.name].pop(0)})
-            return {**report, "machine_other_cpus": 20.0 if wt.name == "base" else 5.0}, 0.02
-
-        monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
-        return pr_smoke.run_paired_comparison(
-            tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
-            pin="none", rounds=3, confirm_rounds=0, expected_queries=None,
-        ), order
-
-    # Close after three rounds: no more, whatever would come.
-    close, order = compare([1000, 1010, 990], [1020, 1010, 1030])
-    assert close.status == "no_regression" and len(order) == 6
-
-    # 5% apart after three rounds, as in a comment on an unrelated change. Five more alternating rounds
-    # do not bear it out, and the comment says how far the rounds of one and the same build lie apart.
-    spread = [1000, 1020, 990, 1040, 1030, 1050, 1010, 1040]
-    chance, order = compare(spread, [1050, 1060, 1045, 1000, 1010, 1030, 1020, 1000])
-    assert order == ["base", "head", "head", "base"] * 4
-    assert chance.status == "no_regression" and chance.total_status is None and chance.rounds == 8
-    md = pr_smoke.render_comment(chance)
-    assert "8 interleaved rounds" in md
+def test_comment_says_how_far_the_rounds_of_one_build_lie_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    left = {"base": [1000.0, 1020.0, 990.0, 1050.0], "head": [1010.0] * 4}
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": left[side].pop(0)})
+    once = pr_smoke._run_eval_once
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda wt, *a, **kw: (
+        {**once(wt, *a, **kw)[0], "machine_other_cpus": 20.0 if wt.name == "base" else 5.0}, 0.02))
+    comment = pr_smoke.render_comment(bench.compare(rounds=4))
+    assert "4 interleaved rounds" in comment
     assert (
         "- **Noise:** rounds of the base lie up to 6.1% (TPC-H) apart; "
         "other work kept 12.5 CPUs of the whole machine busy\n"
-    ) in md
-
-    # The same difference in every round.
-    real, _ = compare(spread, [x * 1.08 for x in spread])
-    assert real.status == "slower" and real.total_status == "slower"
+    ) in comment
 
 
 def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> None:

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
@@ -70,9 +69,8 @@ DEFAULT_MOVER_PCT = 5.0
 DEFAULT_MOVER_MS = 50.0
 DEFAULT_MAX_OTHER_CPUS = 0.5
 DEFAULT_PREHEAT_RUNS = 3
-# More rounds for a suite whose totals differ, before a verdict on them.
-DEFAULT_EXTRA_ROUNDS = 5
-DEFAULT_CONFIRM_ROUNDS = 3
+# Rounds with each further pair of builds. The builds differ by more than the rounds do, so more of them help less.
+DEFAULT_CONFIRM_ROUNDS = 2
 # Two builds of one and the same source differ by up to 3% in time, only because their code lies at other addresses.
 # So one pair of builds cannot tell a loss of that size from chance. These many bytes, in front of the code of every
 # file linked after this one, make further builds of the same source.
@@ -904,19 +902,6 @@ def _total_verdict(base_totals: list[float], head_totals: list[float], total_reg
     if abs(statistics.mean(head_totals) - statistics.mean(base_totals)) <= _T_CRITICAL.get(2 * rounds - 2, 2.845) * error:
         return None
     return "slower" if change_pct > 0 else "faster"
-
-
-def _round_numbers(
-    rounds: int, extra_rounds: int, base_reports: list[dict[str, Any]], head_reports: list[dict[str, Any]], total_regression_pct: float
-) -> Iterator[int]:
-    """Count the rounds of a suite, and `extra_rounds` more if the totals of the first ones differ.
-
-    The reports are those that the caller has collected so far.
-    """
-    yield from range(rounds)
-    totals = ([_round_total_ms(r) for r in reports] for reports in (base_reports, head_reports))
-    if abs(_total_change_pct(*totals)) >= total_regression_pct:
-        yield from range(rounds, rounds + extra_rounds)
 
 
 def compare_round_reports(
@@ -2120,6 +2105,7 @@ def default_host_label() -> str:
 class _Suite:
     """What the first pair of builds showed in one suite, and how to run it again."""
 
+    name: str
     result: SmokeResult
     run_once: Any  # (side, name of the report, queries as CSV or None) -> (report, CPUs that others kept busy)
     expected_queries: int | None
@@ -2168,7 +2154,10 @@ def _judge_by_more_builds(
         )
         return [*results[:i], failure]
 
-    for shift in BUILD_SHIFTS if moved else ():
+    for number, shift in enumerate(BUILD_SHIFTS if moved else (), start=2):
+        # This can take half an hour, and all other pull requests wait for it.
+        what = " and ".join(f"{suites[i].name} (total {_fmt_change(suites[i].result.total_delta_pct or 0.0)})" for i in moved)
+        print(f"{suites[0].result.head_sha[:8]}: {what} moved; pair of builds {number} of {1 + len(BUILD_SHIFTS)}", flush=True)
         for side in ("base", "head"):
             try:
                 build(side, shift)
@@ -2327,7 +2316,6 @@ def run_paired_comparison(
     preheat_queries: str | None = None,
     preheat_runs: int = DEFAULT_PREHEAT_RUNS,
     per_round_warmup: bool = False,
-    extra_rounds: int = DEFAULT_EXTRA_ROUNDS,
     confirm_rounds: int = DEFAULT_CONFIRM_ROUNDS,
     clickbench_data_dir: Path | None = None,
     clickbench_rounds: int | None = None,
@@ -2487,7 +2475,7 @@ def run_paired_comparison(
                         detail=str(exc),
                     )
                 )
-        for idx in _round_numbers(rounds, extra_rounds, base_reports, head_reports, total_regression_pct):
+        for idx in range(rounds):
             # Interleave AB, BA, ... to balance ordering and cancel linear drift.
             pair = (("base", wt_base, bld_base), ("head", wt_head, bld_head))
             if idx % 2 == 1:
@@ -2637,7 +2625,7 @@ def run_paired_comparison(
                 no_warmup=not per_round_warmup,
             )
 
-    tpch_suite = _Suite(tpch_result, run_tpch_again, expected_queries, check_simd=True, allow_spill=False)
+    tpch_suite = _Suite("TPC-H", tpch_result, run_tpch_again, expected_queries, check_simd=True, allow_spill=False)
     if tpch_result.status in ("failed", "busy", "inconclusive"):
         return _tag(tpch_result)
     if clickbench_data_dir is None:
@@ -2652,7 +2640,7 @@ def run_paired_comparison(
     cb_other_samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-") as cb_tmp:
         cb_tmp_path = Path(cb_tmp)
-        for idx in _round_numbers(cb_rounds, extra_rounds, cb_base_reports, cb_head_reports, total_regression_pct):
+        for idx in range(cb_rounds):
             pair = (("base", wt_base), ("head", wt_head))
             if idx % 2 == 1:
                 pair = (pair[1], pair[0])
@@ -2789,7 +2777,7 @@ def run_paired_comparison(
                 no_warmup=not per_round_warmup,
             )
 
-    tpch_result, *rest = judge([tpch_suite, _Suite(cb_result, run_clickbench_again, cb_expected, check_simd=False, allow_spill=True)])
+    tpch_result, *rest = judge([tpch_suite, _Suite("ClickBench", cb_result, run_clickbench_again, cb_expected, check_simd=False, allow_spill=True)])
     if not rest:  # The TPC-H runs of a further build failed or were noisy.
         return _tag(tpch_result)
     return _tag(_combine_suite_results(tpch_result, rest[0]))
@@ -3060,6 +3048,7 @@ def poll_once(
             rec.last_conflict_sha = None
             rec.last_conflict_base_ref = None
             rec.last_conflict_base_sha = None
+            print(f"PR #{pr.number} ({pr.head_sha[:8]}): benchmarking against {pr.base_ref} ({base_sha[:8]})", flush=True)
             result = compare_fn(
                 repo_dir,
                 work_dir,
