@@ -1470,9 +1470,10 @@ measured on Apple Silicon.
     spill has read its build side before it writes, so the two no longer overlap.
     That costs up to 7%.
   - **Near the memory limit.** Of 7,680 runs of semi joins that a bitmap may settle,
-    at limits around what they need, 20 worked only before and 22 only after the
-    change. No answer differed. Other random joins came out even too, but few of them
-    take this path. A first version failed here: with 1.2 to 1.5 MiB for the whole
+    at limits around what they need, 34 worked only before and 22 only after the
+    change. Repeated ten times, those that had failed after it work as often with it
+    as without. No answer differed. Other random joins came out even too, but few of
+    them take this path. A first version failed here: with 1.2 to 1.5 MiB for the whole
     query, a sort or window after the join no longer had enough beside the scan that
     goes on. So a join waits only if there are at least 4 MiB for each thread.
   - **What is left.** With a directory, Q21 is still 27% slower than without
