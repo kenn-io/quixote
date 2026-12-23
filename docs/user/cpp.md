@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:17:24Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:19:05Z" }
 ---
 
 # C++
@@ -288,6 +288,8 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
   beside them. For its memory limit, allow ten times the size of the largest group and 100
   bytes for each of its values. Set `RuntimeOptions::spill_directory`, so that the values
   of other groups can go to disk. One group can have 2 GiB at most.
+- **Speed.** A query calls your function on one I/O thread, one batch after the other. The
+  other cores do not help with the merge.
 
 ## Profile and memory stats
 
