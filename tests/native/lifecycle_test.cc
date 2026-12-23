@@ -208,13 +208,13 @@ void WorkerDestroysTheRuntime() {
 // Lets a test wait between the end of a CPU task and the end of what the task holds.
 class SlowToForget final : public detail::Executor {
  public:
-  static inline ControlledCall* gate = nullptr;  // for the next task
+  static inline std::atomic<ControlledCall*> gate{nullptr};  // A task sets this for itself.
   static std::unique_ptr<Executor> Make(std::size_t workers) { return std::make_unique<SlowToForget>(workers); }
   explicit SlowToForget(std::size_t workers) : pool_(MakeTestExecutor(workers)) {}
   bool Submit(std::function<void()> body) override {
-    return pool_->Submit([body = std::move(body), gate = std::exchange(gate, nullptr)]() mutable {
+    return pool_->Submit([body = std::move(body)]() mutable {
       body();
-      if (gate) (*gate)();
+      if (auto* const own = gate.exchange(nullptr)) (*own)();
       body = {};
     });
   }
@@ -260,10 +260,15 @@ void WorkerDropsTheStreamOfAnException() {
   CHECK(runtime->stats().held_bytes > 0);
   const std::weak_ptr<Owner> alive = owner;
   call.entered.wait();
-  SlowToForget::gate = &forget;
+  // The start must be over when the task ends. Otherwise the cleanup is left to the only CPU worker, which
+  // this test holds.
+  std::latch started{1};
   auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState&, std::size_t) -> detail::InvokeResult {
+    started.wait();
+    SlowToForget::gate = &forget;
     throw HostError(std::move(owner));
   });
+  started.count_down();
   bool failed = false;
   try { query->Wait(); }
   catch (const HostError&) { failed = true; }
@@ -274,6 +279,42 @@ void WorkerDropsTheStreamOfAnException() {
   forget.release.count_down();
   call.release.wait();  // Hangs if nobody delivers the cancel, or if the worker does it under the lock.
   CHECK(alive.expired());
+}
+
+// A query has failed already when a second read of it throws. Nobody gets that exception, so the worker
+// destroys it, and with it a stream.
+void WorkerDropsTheStreamOfASecondException() {
+  auto runtime = MakeTestRuntime({1, 3, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, reading{1}, failed{1}, released{1};
+  struct HostError : std::runtime_error {
+    explicit HostError(ResultStream stream)
+        : runtime_error("second"), stream(std::make_shared<ResultStream>(std::move(stream))) {}
+    std::shared_ptr<ResultStream> stream;
+  };
+  std::optional<ResultStream> stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  bool started[2]{};
+  auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+    if (std::exchange(started[context], true)) return detail::InvokeResult::Waiting;
+    state.StartStreamRead([&, context] {
+      if (context == 0) {
+        reading.wait();
+        throw std::runtime_error("first");
+      }
+      reading.count_down();
+      failed.wait();
+      throw HostError(*std::exchange(stream, std::nullopt));
+    });
+    return detail::InvokeResult::Waiting;
+  }, {}, [&] { failed.count_down(); }, 2);
+  released.wait();  // Hangs if the stream goes while the runtime is locked.
+  std::string error;
+  try { query->Wait(); }
+  catch (const std::exception& e) { error = e.what(); }
+  CHECK(error == "first");
 }
 
 // The session has the result of a query, and frees it. That wakes the runtime while the host still
@@ -304,6 +345,32 @@ void DroppedSessionFreesItsTablesUnderALock() {
   try { (void)stream.Next(); }
   catch (const EngineError& error) { code = error.code(); }
   CHECK(code == ErrorCode::Cancelled);
+}
+
+// The session destroys its functions. What they own can take long, here until the cancel of a query comes.
+void DroppedSessionCancelsBeforeItFreesItsFunctions() {
+  auto runtime = MakeTestRuntime({1, 3, 8 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, released{1};
+  struct Slow {
+    std::latch& released;
+    ~Slow() { released.wait(); }
+  };
+  auto dropped = std::make_shared<Session>(runtime, 1 << 20);
+  dropped->RegisterFunction("acme_slow", {Type::Int64}, Type::Int64,
+                            [slow = std::shared_ptr<Slow>(new Slow{released})] {
+                              return std::shared_ptr<FunctionEvaluator>();
+                            });
+  auto stream = dropped->FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  const auto host = std::make_shared<Scripted>([&, read = false]() mutable -> std::optional<Batch> {
+    if (std::exchange(read, true)) return {};
+    dropped.reset();
+    return FixtureBatch(kX, {{7}});
+  });
+  CHECK(Values(session.FromSource(host).Collect()) == std::vector<Cell>{7});
 }
 
 // One thread drops the session of a query while another drops its stream. Each of them passes over the
@@ -442,6 +509,103 @@ void CancelOfADroppedStreamDoesNotWaitForADestructor() {
   query = session.FromTable(Table::FromBatches(kX, {}));  // The stream is the last to hold the source.
   CHECK(rows.Next() && !rows.Next());
   CHECK(!stream);
+}
+
+// The only CPU worker calls a cancel hook that waits for the cancel of the stream. So that one must not queue
+// up behind it.
+void CancelOfADroppedStreamDoesNotQueueBehindAHook() {
+  auto runtime = MakeTestRuntime({1, 3, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::latch connected{1}, reading{1}, hooking{1}, released{1};
+  std::optional<ResultStream> stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  auto parent = session.FromSource(std::make_shared<Scripted>([&]() -> std::optional<Batch> {
+    reading.count_down();
+    hooking.wait();
+    stream.reset();
+    return {};
+  })).Stream();
+  reading.wait();
+  auto query = detail::RuntimeAccess::Start(session, [](detail::QueryState&, std::size_t) {
+    return detail::InvokeResult::Cancelled;
+  }, {}, [&] {
+    hooking.count_down();
+    released.wait();
+  });
+  released.wait();
+  CHECK(!parent.Next());
+  std::optional<ErrorCode> code;
+  try { query->Wait(); }
+  catch (const EngineError& error) { code = error.code(); }
+  CHECK(code == ErrorCode::Cancelled);
+}
+
+// A caller can be the last to hold a failed query while it cleans it up. The error of the query can own a
+// stream, whose cancel needs a lock that the host holds while it drops the stream.
+void CallerDropsTheStreamOfAnException() {
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 4 << 20), small(runtime, 1 << 20);
+  std::mutex mutex;
+  ControlledCall call;
+  struct HostError : std::runtime_error {
+    HostError(std::mutex& mutex, ResultStream stream)
+        : runtime_error("host"), owned(std::make_shared<Owned>(mutex, std::move(stream))) {}
+    struct Owned {
+      std::mutex& mutex;
+      std::optional<ResultStream> stream;
+      ~Owned() {
+        std::lock_guard lock(mutex);
+        stream.reset();
+      }
+    };
+    std::shared_ptr<Owned> owned;
+  };
+  auto stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { call(); return {}; },
+      [&] {
+        std::lock_guard lock(mutex);
+        call.release.count_down();
+      })).Stream();
+  call.entered.wait();
+  // The stream has all the memory, so this one has no task, and the call that ends it also cleans it up.
+  auto query = detail::RuntimeAccess::Start(small, [](detail::QueryState&, std::size_t) {
+    return detail::InvokeResult::Finished;
+  });
+  std::exception_ptr error;
+  try { throw HostError(mutex, std::move(stream)); }
+  catch (...) { error = std::current_exception(); }
+  auto& last = *query;
+  query.reset();
+  last.Fail(std::exchange(error, nullptr));  // In libc++ and on Windows, a move only copies it.
+  call.release.wait();  // Hangs if this thread called the hook under the lock.
+}
+
+// A write that has published its file drops a cancel that came too late. That error can own a stream too.
+void PublishingDropsTheStreamOfACancel() {
+  auto runtime = MakeTestRuntime({1, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  struct HostCancel : EngineError {
+    explicit HostCancel(ResultStream stream)
+        : EngineError(ErrorCode::Cancelled, "host"), stream(std::make_shared<ResultStream>(std::move(stream))) {}
+    std::shared_ptr<ResultStream> stream;
+  };
+  std::latch connected{1}, released{1};
+  auto stream = session.FromSource(std::make_shared<Scripted>(
+      [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
+      [&] { released.count_down(); })).Stream();
+  connected.wait();
+  auto query = detail::RuntimeAccess::Start(session, [](detail::QueryState&, std::size_t) {
+    return detail::InvokeResult::Waiting;
+  });
+  std::exception_ptr error;
+  try { throw HostCancel(std::move(stream)); }
+  catch (...) { error = std::current_exception(); }
+  query->Fail(std::exchange(error, nullptr));
+  query->MarkPublished();  // Hangs if the stream goes while the runtime is locked.
+  released.wait();
+  query->Wait();
 }
 
 // Such a call would wait for itself. It fails on every thread, not only on a worker.
@@ -584,12 +748,17 @@ int main() {
     WorkerDestroysTheSessionOfItsSource();
     WorkerDestroysTheRuntime();
     WorkerDropsTheStreamOfAnException();
+    WorkerDropsTheStreamOfASecondException();
     DroppedSessionFreesItsTablesUnderALock();
+    DroppedSessionCancelsBeforeItFreesItsFunctions();
     TwoThreadsDropTheSameQuery();
     CallerDestroysTheSessionOfAQuery();
     RequestCancelDropsItsOwnStream();
     CancelOfADroppedStreamDoesNotWaitForTheHost();
     CancelOfADroppedStreamDoesNotWaitForADestructor();
+    CancelOfADroppedStreamDoesNotQueueBehindAHook();
+    CallerDropsTheStreamOfAnException();
+    PublishingDropsTheStreamOfACancel();
     RequestCancelMayNotWait();
     CancellationReadinessWaitsForSettlement(false);
     CancellationReadinessWaitsForSettlement(true);
