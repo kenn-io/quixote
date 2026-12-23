@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:27:15Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:54:07Z" }
 ---
 
 # C++
@@ -199,11 +199,11 @@ The program prints `lookup: eu.orders` and `total=55`.
   copy from it into tables of the session.
 - **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
   session drop the function. Queries that are already planned keep working.
-  `Session::Close()` drops it too, and then no query of the session can start. None of
-  them waits for the function: a statement on another thread can still call it and
-  holds it until the statement ends. So let the function own what it uses, for example
-  through a `std::shared_ptr`. The session is the exception. Capture it by reference, or
-  the two keep each other alive.
+  `Session::Close()` drops it too. It also cancels the queries of the session and waits
+  for them, and no other can start. None of these calls waits for the function: a
+  statement on another thread can still call it and holds it until the statement ends.
+  So let the function own what it uses, for example through a `std::shared_ptr`. The
+  session is the exception. Capture it by reference, or the two keep each other alive.
 
 ## Call your own function
 
@@ -303,8 +303,13 @@ succeeds with a null array release callback.
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
 Call `Next()`, `WaitFor()` and `Close()` from your own threads, not inside a
-callback. A stream that is destroyed inside a callback cancels its query and does
-not wait for the end.
+callback.
+
+Code that Quixote calls, such as a source, can own a stream, a session or a runtime,
+and can be the last to give it up. The destructor then cancels the queries and does not
+wait for them. Their memory and sources stay until they have ended. The threads of a
+runtime end in the background in that case. If your program must know that all is over
+before it exits, keep the runtime in your own code and close it there.
 
 ## Window functions
 

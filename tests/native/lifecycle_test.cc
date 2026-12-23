@@ -116,61 +116,128 @@ void NestedCollectionRejectsBeforeWaiting() {
   CHECK(untouched == (std::vector<bool>{true, true}));
 }
 
+const Schema kX{{{"x", Type::Int64, false, {}}}, {}};
+
+// A source that a test writes in place.
+struct Scripted final : BatchSource {
+  explicit Scripted(std::function<std::optional<Batch>()> next, std::function<void()> cancel = {})
+      : next(std::move(next)), cancel(std::move(cancel)) {}
+  const Schema& schema() const override { return kX; }
+  std::optional<Batch> Next() override { return next(); }
+  void RequestCancel() noexcept override { if (cancel) cancel(); }
+  std::function<std::optional<Batch>()> next;
+  std::function<void()> cancel;
+  // What the source owns. The engine destroys it with the source.
+  std::shared_ptr<Session> session;
+  std::optional<ResultStream> stream;
+};
+std::shared_ptr<Scripted> OneRow() {
+  return std::make_shared<Scripted>([read = false]() mutable {
+    return std::exchange(read, true) ? std::nullopt : std::optional(FixtureBatch(kX, {{7}}));
+  });
+}
+
 // Host code that a worker runs can start a stream and drop it. The query must end by itself.
 void WorkerDropsAStreamItStarted() {
-  const auto batch = FixtureBatch(Schema{{{"x", Type::Int64, false, {}}}, {}}, {{7}});
-  struct Endless final : BatchSource {
-    explicit Endless(Batch batch) : batch(std::move(batch)) {}
-    const Schema& schema() const override { return batch.schema(); }
-    std::optional<Batch> Next() override { return batch; }
-    void RequestCancel() noexcept override {}
-    Batch batch;
-  };
-  struct Parent final : BatchSource {
-    Parent(Query child, Batch batch) : child(std::move(child)), batch(std::move(batch)) {}
-    const Schema& schema() const override { return batch.schema(); }
-    std::optional<Batch> Next() override {
-      if (std::exchange(read, true)) return {};
-      auto stream = child.Stream();
-      return batch;
-    }
-    void RequestCancel() noexcept override {}
-    Query child;
-    Batch batch;
-    bool read = false;
-  };
   auto runtime = MakeTestRuntime({1, 2, 4 << 20});
   Session session(runtime, 1 << 20), all(runtime, 4 << 20);
-  const auto child = session.FromSource(std::make_shared<Endless>(batch));
-  CHECK(Values(session.FromSource(std::make_shared<Parent>(child, batch)).Collect()) == std::vector<Cell>{7});
+  // The host holds a lock while it drops the stream, and takes it when it hears of the cancel.
+  std::mutex mutex;
+  std::latch reading{1};
+  const auto endless = session.FromSource(std::make_shared<Scripted>(
+      [&, read = false]() mutable {
+        if (!std::exchange(read, true)) reading.count_down();
+        return FixtureBatch(kX, {{7}});
+      },
+      [&] { std::lock_guard lock(mutex); }));
+  const auto parent = std::make_shared<Scripted>([&, read = false]() mutable -> std::optional<Batch> {
+    if (std::exchange(read, true)) return {};
+    std::optional<ResultStream> stream = endless.Stream();
+    reading.wait();
+    std::lock_guard lock(mutex);
+    stream.reset();
+    return FixtureBatch(kX, {{7}});
+  });
+  CHECK(Values(session.FromSource(parent).Collect()) == std::vector<Cell>{7});
   // This query needs all the memory. It waits until the dropped one has given its part back.
-  const auto table = Table::FromBatches(batch.schema(), {batch});
+  const auto table = Table::FromBatches(kX, {FixtureBatch(kX, {{7}})});
   CHECK(Values(all.FromTable(table).Sort({{"x"}}).Collect()) == std::vector<Cell>{7});
 }
 
 // A source can own its session. When the caller has dropped everything but the stream, the worker
 // that destroys the source destroys the session too.
 void WorkerDestroysTheSessionOfItsSource() {
-  const auto batch = FixtureBatch(Schema{{{"x", Type::Int64, false, {}}}, {}}, {{7}});
-  struct Owner final : BatchSource {
-    Owner(std::shared_ptr<Session> session, Batch batch) : session(std::move(session)), batch(std::move(batch)) {}
-    const Schema& schema() const override { return batch.schema(); }
-    std::optional<Batch> Next() override { return std::exchange(read, true) ? std::nullopt : std::optional(batch); }
-    void RequestCancel() noexcept override {}
-    std::shared_ptr<Session> session;
-    Batch batch;
-    bool read = false;
-  };
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
-  auto session = std::make_shared<Session>(runtime, 1 << 20);
-  const std::weak_ptr<Session> alive = session;
-  auto stream = session->FromSource(std::make_shared<Owner>(session, batch)).Stream();
-  session.reset();
+  auto source = OneRow();
+  source->session = std::make_shared<Session>(runtime, 1 << 20);
+  const std::weak_ptr<Session> session = source->session;
+  auto stream = source->session->FromSource(source).Stream();
+  source.reset();
   runtime.reset();
   const auto first = stream.Next();
-  CHECK(first && Values(Table::FromBatches(batch.schema(), {*first})) == std::vector<Cell>{7});
+  CHECK(first && Values(Table::FromBatches(kX, {*first})) == std::vector<Cell>{7});
   CHECK(!stream.Next());
-  CHECK(alive.expired());
+  CHECK(session.expired());
+}
+
+// The same without a stream of the caller. Then the worker destroys the runtime as well, whose end
+// it cannot wait for: it is one of its threads.
+void WorkerDestroysTheRuntime() {
+  std::weak_ptr<detail::MemoryLedger> ledger;  // The last thing that a runtime gives up.
+  ControlledCall call;
+  {
+    auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+    auto source = std::make_shared<Scripted>([] { return std::nullopt; });
+    source->session = std::make_shared<Session>(runtime, 1 << 20);
+    ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(*source->session));
+    source->next = [&call, source = source.get()]() -> std::optional<Batch> {
+      call();
+      source->stream.reset();
+      return {};
+    };
+    auto stream = source->session->FromSource(source).Stream();
+    call.entered.wait();
+    source->stream.emplace(std::move(stream));
+  }
+  CHECK(!ledger.expired());
+  call.release.count_down();
+  while (!ledger.expired()) std::this_thread::yield();
+}
+
+// A query that waits for memory has no worker. The thread that closes its stream cleans it up.
+void CallerDestroysTheSessionOfAQuery() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session all(runtime, 4 << 20);
+  ControlledCall call;
+  auto running = all.FromSource(std::make_shared<Scripted>([&]() -> std::optional<Batch> { call(); return {}; })).Stream();
+  call.entered.wait();
+  auto source = OneRow();
+  source->session = std::make_shared<Session>(runtime, 1 << 20);
+  const std::weak_ptr<Session> session = source->session;
+  auto waiting = source->session->FromSource(source).Stream();
+  source.reset();
+  CHECK(!session.expired());
+  waiting.Close();
+  CHECK(session.expired());
+  call.release.count_down();
+  CHECK(!running.Next());
+}
+
+// The query of the stream ends only after the call that drops it.
+void RequestCancelDropsItsOwnStream() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  ControlledCall call;
+  auto source = std::make_shared<Scripted>([&]() -> std::optional<Batch> { call(); return {}; });
+  source->cancel = [&call, source = source.get()] {
+    source->stream.reset();
+    call.release.count_down();
+  };
+  auto stream = session.FromSource(source).Stream();
+  call.entered.wait();
+  source->stream.emplace(std::move(stream));
+  session.Cancel();
+  CHECK(!source->stream);
 }
 
 class GatedSource : public BatchSource {
@@ -286,6 +353,9 @@ int main() {
     NestedCollectionRejectsBeforeWaiting();
     WorkerDropsAStreamItStarted();
     WorkerDestroysTheSessionOfItsSource();
+    WorkerDestroysTheRuntime();
+    CallerDestroysTheSessionOfAQuery();
+    RequestCancelDropsItsOwnStream();
     CancellationReadinessWaitsForSettlement(false);
     CancellationReadinessWaitsForSettlement(true);
     FailureWinsBeforeLaterCancellation();

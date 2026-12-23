@@ -45,8 +45,12 @@ struct StreamData {
     }
   }
   ~StreamData() {
-    try { Close(); }
-    catch (...) { if (!closed) query->Cancel(); }  // A worker cannot wait for the end.
+    if (!query || closed || eof) return;
+    if (query->MayWait()) {
+      try { Close(); } catch (...) {}
+    } else {
+      query->Drop();
+    }
   }
   void Close() {
     if (closed || !query) return;

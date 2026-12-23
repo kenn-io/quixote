@@ -11,7 +11,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <list>
+#include <new>
 #include <string>
+#include <thread>
 #include <utility>
 #ifndef _WIN32
 #include <unistd.h>
@@ -85,6 +87,34 @@ struct RuntimeState : MemoryObserver {
   }
 
   bool OnWorker() const noexcept { return (cpu && cpu->IsWorker()) || (io && io->IsWorker()); }
+
+  // This thread runs the body of a task, a cancel hook or the cleanup of a query. The runtime pumps when
+  // that is over. Code of the host can run in there, on a worker or on a thread that called the runtime.
+  // A TBB worker can run one task inside another.
+  class Frame {
+   public:
+    explicit Frame(const RuntimeState& runtime) noexcept : runtime_(&runtime), outer_(std::exchange(current_, this)) {}
+    ~Frame() { current_ = outer_; }
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+    static bool Active(const RuntimeState& runtime) noexcept {
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime) return true;
+      return false;
+    }
+
+   private:
+    static thread_local const Frame* current_;
+    const RuntimeState* runtime_;
+    const Frame* outer_;
+  };
+
+  // Whether the destructor of a stream, session or runtime may wait for its queries. In a frame, or on a
+  // worker, they can wait for this very thread.
+  bool MayWait() const noexcept { return IsForkedChild() || (!OnWorker() && !Frame::Active(*this)); }
+  // After such a destructor has marked its queries. The end of a frame calls their cancel hooks. A hook in
+  // here could need a lock that the host holds around the destructor.
+  void PumpAfterDrop() noexcept { if (!Frame::Active(*this)) Pump(); }
 
   void CheckExternal() const {
     if (IsForkedChild()) {
@@ -282,6 +312,7 @@ struct RuntimeState : MemoryObserver {
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_ready);)
         Completion completion{query, index, true, 0};
         try {
+          const Frame frame(*this);
           if (!query->IsTerminal()) {
             QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
             auto& context = (*query->contexts_)[index];
@@ -360,6 +391,7 @@ struct RuntimeState : MemoryObserver {
           QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, index << 1);)
           Completion completion{query, index, false, 0};
           try {
+            const Frame frame(*query->runtime_);
             std::function<void()> io_body;
             {
               std::lock_guard lock(query->runtime_->mutex);
@@ -611,6 +643,7 @@ struct RuntimeState : MemoryObserver {
   }
 
   void RunCleanup(std::shared_ptr<QueryState> cleanup, bool call_hook) noexcept {
+    const Frame frame(*this);
     if (call_hook) {
       try { if (cleanup->cancel_hook_) cleanup->cancel_hook_(); }
       catch (...) {
@@ -668,14 +701,16 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
-  void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
-    {
-      std::lock_guard lock(mutex);
-      if (close) session->closed = true;
-      for (const auto& query : queries) {
-        if (query->session_id_ == session->id) CancelLocked(*query);
-      }
+  void MarkSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
+    std::lock_guard lock(mutex);
+    if (close) session->closed = true;
+    for (const auto& query : queries) {
+      if (query->session_id_ == session->id) CancelLocked(*query);
     }
+  }
+
+  void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
+    MarkSession(session, close);
     Pump();
   }
 
@@ -708,6 +743,24 @@ struct RuntimeState : MemoryObserver {
     return tasks;
   }
 
+  void MarkClosed() noexcept {
+    std::lock_guard lock(mutex);
+    closed = true;
+    for (const auto& query : queries) CancelLocked(*query);
+  }
+
+  // For the last owner in a thread that must not wait. A worker cannot wait for its own end.
+  static void CloseElsewhere(std::shared_ptr<RuntimeState> state) noexcept {
+    state->MarkClosed();
+    state->PumpAfterDrop();
+    try {
+      std::thread([state] { state->Close(); }).detach();
+    } catch (...) {
+      // Without a thread for that, the workers stay, and so must what they use.
+      (void)new (std::nothrow) std::shared_ptr<RuntimeState>(std::move(state));
+    }
+  }
+
   void Close() {
     if (IsForkedChild()) {
       closed = true;
@@ -719,11 +772,7 @@ struct RuntimeState : MemoryObserver {
       return;
     }
     CheckExternal();
-    {
-      std::lock_guard lock(mutex);
-      closed = true;
-      for (const auto& query : queries) CancelLocked(*query);
-    }
+    MarkClosed();
     Pump();
     {
       std::unique_lock lock(mutex);
@@ -754,6 +803,7 @@ struct RuntimeState : MemoryObserver {
   std::atomic<uint64_t> next_session_id{1};
   bool closed = false, external_cpu_submitting = false;
 };
+thread_local const RuntimeState::Frame* RuntimeState::Frame::current_ = nullptr;
 
 QueryState::QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
     uint64_t limit, uint64_t reservation, Invocation invoke,
@@ -866,6 +916,16 @@ void QueryState::Cancel() noexcept {
     runtime_->CancelLocked(*this);
   }
   runtime_->Pump();
+}
+
+bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }
+
+void QueryState::Drop() noexcept {
+  {
+    std::lock_guard lock(runtime_->mutex);
+    runtime_->CancelLocked(*this);
+  }
+  runtime_->PumpAfterDrop();
 }
 
 void QueryState::Fail(std::exception_ptr error) noexcept {
@@ -1018,7 +1078,10 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
 
 namespace quixote {
 Runtime::Runtime(std::shared_ptr<detail::RuntimeState> state) : state_(std::move(state)) {}
-Runtime::~Runtime() { Close(); }
+Runtime::~Runtime() {
+  if (state_->MayWait()) Close();
+  else detail::RuntimeState::CloseElsewhere(state_);
+}
 std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
     std::unique_ptr<Executor> (*make_cpu)(std::size_t)) {
   if (options.cpu_threads == 0 || options.io_threads == 0 || options.memory_limit == 0) {
@@ -1070,13 +1133,15 @@ Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
 Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::SessionState> state)
     : runtime_(std::move(runtime)), state_(std::move(state)) {}
 Session::~Session() {
-  if (runtime_->state_->IsForkedChild() || !runtime_->state_->OnWorker()) {
+  auto& runtime = *runtime_->state_;
+  if (runtime.MayWait()) {
     Close();
     return;
   }
-  // The last owner was a source or a function of the host. A worker destroys it, and cannot wait.
+  // The last owner was a source or a function of the host.
+  runtime.MarkSession(state_, true);
   state_->catalog->Close();
-  runtime_->state_->CancelSession(state_, true);
+  runtime.PumpAfterDrop();
 }
 void Session::Cancel() noexcept {
   if (runtime_ && runtime_->state_->IsForkedChild()) return;
