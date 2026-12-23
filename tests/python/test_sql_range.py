@@ -77,7 +77,8 @@ def test_same_rows_and_names_as_duckdb(engines, sql):
     # No rows.
     "DATE '2024-01-03', DATE '2024-01-01', INTERVAL 1 DAY", "DATE '2024-01-03', DATE '2024-01-01', INTERVAL 1 MONTH",
     "DATE '2024-01-01', DATE '2024-02-01', INTERVAL '-1 month'", "DATE '2024-01-01', NULL, INTERVAL 1 DAY", "NULL, DATE '2024-01-01', INTERVAL 1 DAY",
-    "NULL, DATE '2024-01-01', '1 day'", "DATE '2024-01-01', DATE '2024-01-01', NULL", "DATE '2024-01-01', NULL, INTERVAL 0 DAY",
+    "NULL, DATE '2024-01-01', '1 day'", "DATE '2024-01-01', DATE '2024-01-01', NULL",
+    "DATE '2024-01-01', DATE '2024-01-01', coalesce(NULL, NULL)", "DATE '2024-01-01', NULL, INTERVAL 0 DAY",
     # Years before 1 and the last day that a timestamp can hold.
     "DATE '0001-03-01', DATE '0002-01-01 (BC)', INTERVAL '-1 month'", "TIMESTAMP '294246-12-10', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 MONTH",
     "TIMESTAMP '294247-01-09', TIMESTAMP '294247-01-10 04:00:54.775806', INTERVAL 1 DAY",
@@ -171,6 +172,13 @@ def test_parameters():
         assert cursor.adbc_prepare(dates).types == [pa.timestamp("us")] * 2
         cursor.execute(dates, (datetime.datetime(2024, 2, 28), datetime.datetime(2024, 3, 1)))
         assert cursor.fetchall() == [(datetime.date(2024, 2, 28),), (datetime.date(2024, 2, 29),), (datetime.date(2024, 3, 1),)]
+        by_text = "SELECT count(*) FROM generate_series(DATE '2024-01-31', DATE '2024-04-30', ?)"
+        assert cursor.adbc_prepare(by_text).types == [pa.string()]
+        for step, count in (("1 month", 4), ("30 days", 4), ("-1 day", 0), (None, 0)):
+            cursor.execute(by_text, (step,))
+            assert cursor.fetchall() == [(count,)], step
+        with pytest.raises(dbapi.Error, match="requires a step other than zero"):
+            cursor.execute(by_text, ("0 days",))
         # The types are known before the values, so nothing can be wrong with the values yet.
         assert cursor.adbc_prepare("SELECT * FROM range(-9223372036854775808, ?)").types == [pa.int64()]
         assert cursor.adbc_prepare("SELECT * FROM range(1, ?, 0)").types == [pa.int64()]

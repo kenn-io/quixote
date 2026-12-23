@@ -46,17 +46,34 @@ uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t 
   return static_cast<uint64_t>(rows);
 }
 
+// The step of a series of dates, or nullopt for NULL: an interval, or text with one, which a
+// parameter can hold. `bound` is absent for INTERVAL ..., which has no value of its own.
+std::optional<IntervalValue> IntervalStep(PlannerState& st, const std::string& fn, const ExprAst& arg,
+                                          std::optional<BoundVal> bound) {
+  if (!bound || (!bound->is_untyped_null && !bound->type.is_text())) return ReadInterval(arg, fn);
+  auto v = CoerceTo(st, std::move(*bound), Type::Utf8, arg.pos);
+  if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
+  const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Utf8);
+  if (!constant) return std::nullopt;
+  ExprAst text;
+  text.kind = ExprKind::String;
+  text.pos = arg.pos;
+  text.text = detail::ExprAccess::Get(*constant).name;
+  return ReadInterval(text, fn);
+}
+
 // A series of timestamps, in UTC if an end has a time zone.
 std::shared_ptr<detail::ScanPlan> CalendarSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
-                                                 std::vector<BoundVal> ends, bool with_stop) {
+                                                 std::vector<BoundVal> bound, bool with_stop) {
   if (args.size() != 3) Fail(args[0].pos, fn + " of dates requires a start, a stop and a step such as INTERVAL 1 DAY");
   const auto zoned = [](const BoundVal& v) { return v.type.id() == TypeId::Timestamp && !v.type.timezone().empty(); };
-  const Type type = zoned(ends[0]) || zoned(ends[1]) ? Type::TimestampUtc() : Type::TimestampUs();
-  const auto start = Constant(st, fn, std::move(ends[0]), type, args[0].pos);
-  const auto stop = Constant(st, fn, std::move(ends[1]), type, args[1].pos);
-  if (!start || !stop || args[2].kind == ExprKind::Null) return detail::MakeSeries(fn, type, 0, 1, 0);
+  const Type type = zoned(bound[0]) || zoned(bound[1]) ? Type::TimestampUtc() : Type::TimestampUs();
+  const auto start = Constant(st, fn, std::move(bound[0]), type, args[0].pos);
+  const auto stop = Constant(st, fn, std::move(bound[1]), type, args[1].pos);
+  const auto interval = IntervalStep(st, fn, args[2], bound.size() > 2 ? std::optional(std::move(bound[2])) : std::nullopt);
+  if (!start || !stop || !interval) return detail::MakeSeries(fn, type, 0, 1, 0);
 
-  const auto step = ReadInterval(args[2], fn);
+  const auto& step = *interval;
   const auto micros = step.days * 86'400'000'000 + step.micros;
   const bool up = step.months > 0 || step.days > 0 || step.micros > 0;
   if (up && (step.months < 0 || step.days < 0 || step.micros < 0))
