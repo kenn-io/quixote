@@ -47,7 +47,7 @@ class SeriesIndex {
   };
 
   SeriesIndex(std::shared_ptr<BudgetResource> resource, const Schema& schema, SeriesColumns columns,
-              size_t task_rows = 65536);
+              size_t task_rows = 65536, size_t lookup_rows = Lookup::rows);
 
   // Takes the next rows of the table. Not thread-safe.
   void Append(const std::shared_ptr<QueryBudget>& budget, Batch batch);
@@ -126,7 +126,7 @@ class SeriesIndex {
   std::shared_ptr<BudgetResource> resource_;
   const Schema& schema_;
   const SeriesColumns columns_;
-  const size_t task_rows_;
+  const size_t task_rows_, lookup_rows_;  // Rows of one task, and keys that are looked up together.
   Phase phase_ = Phase::Append;
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<uint32_t> starts_;  // The number of rows before each batch.

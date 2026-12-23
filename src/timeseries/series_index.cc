@@ -149,9 +149,9 @@ void ReadTimes(Type type, const Column& column, uint64_t begin, std::span<int64_
 }
 
 SeriesIndex::SeriesIndex(std::shared_ptr<BudgetResource> resource, const Schema& schema, SeriesColumns columns,
-                         size_t task_rows)
+                         size_t task_rows, size_t lookup_rows)
     : resource_(std::move(resource)), schema_(schema), columns_(std::move(columns)), task_rows_(task_rows),
-      batches_(resource_.get()), starts_(resource_.get()), views_(resource_.get()), chunks_(resource_.get()),
+      lookup_rows_(lookup_rows), batches_(resource_.get()), starts_(resource_.get()), views_(resource_.get()), chunks_(resource_.get()),
       groups_(resource_.get()), tasks_(resource_.get()), times_(resource_.get()), rows_(resource_.get()),
       ranges_(resource_.get()) {}
 
@@ -302,7 +302,7 @@ bool SeriesIndex::NumberStretches(const std::function<bool()>& stopped) {
       if (!ranges_.empty()) ranges_.back().end = position;
       ranges_.push_back({position, size_});
       rows[count++] = At(position);
-      if (count == rows.size() && !flush()) return ranges_.clear(), false;
+      if (count == lookup_rows_ && !flush()) return ranges_.clear(), false;
     }
   }
   if (count && !flush()) return ranges_.clear(), false;
@@ -429,8 +429,8 @@ void SeriesIndex::Compare(int count, const uint16_t* selection, const uint32_t* 
 }
 
 void SeriesIndex::Number(Dictionary& dictionary, std::span<const Row> rows, uint32_t* numbers, Lookup& lookup) const {
-  for (size_t begin = 0; begin < rows.size(); begin += Lookup::rows) {
-    const auto count = std::min(Lookup::rows, rows.size() - begin);
+  for (size_t begin = 0; begin < rows.size(); begin += lookup_rows_) {
+    const auto count = std::min(lookup_rows_, rows.size() - begin);
     KeyRows input{*this, dictionary, columns_.keys, {}, nullptr, rows.data() + begin, &dictionary.keys};
     Match(input, count, lookup);
     uint32_t absent = 0;
@@ -451,8 +451,8 @@ void SeriesIndex::Find(std::span<const size_t> keys, std::span<const Column> col
     std::ranges::fill(series, none);
     return;
   }
-  for (size_t begin = 0; begin < rows.size(); begin += Lookup::rows) {
-    const auto count = std::min(Lookup::rows, rows.size() - begin);
+  for (size_t begin = 0; begin < rows.size(); begin += lookup_rows_) {
+    const auto count = std::min(lookup_rows_, rows.size() - begin);
     Match({*this, *dictionary_, keys, columns, rows.data() + begin}, count, lookup);
     for (size_t i = 0; i < count; ++i)
       series[begin + i] = lookup.valid[i] && swiss_util::GetBit(lookup.matches.data(), i) ? lookup.ids[i] : none;

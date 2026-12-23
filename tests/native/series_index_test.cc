@@ -17,7 +17,9 @@ struct Built {
   std::shared_ptr<QueryBudget> budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
   std::shared_ptr<BudgetResource> resource = std::make_shared<BudgetResource>(budget);
   SeriesIndex index;
-  Built(const std::vector<Rows>& batches, size_t task_rows, size_t threads) : index(resource, kSchema, {{0}, 1}, task_rows) {
+  Built(const std::vector<Rows>& batches, size_t task_rows, size_t threads,
+        size_t lookup_rows = SeriesIndex::Lookup::rows)
+      : index(resource, kSchema, {{0}, 1}, task_rows, lookup_rows) {
     for (const auto& batch : batches) index.Append(budget, FixtureBatch(kSchema, batch, 1));
     const auto stopped = [] { return false; };
     while (const auto tasks = index.NextPhase(stopped)) {
@@ -77,20 +79,20 @@ void DistributesOtherRows(size_t threads) {
   CHECK(nulls.index.series() == 1 && nulls.Series(1) == (std::vector<Cell>{10, 13}));
 }
 
-void ManySeriesInAnyOrder(size_t threads) {
-  // More than the 1,024 keys of one group of lookups, once in order and once backward with a second round.
+void NumbersKeysAcrossLookups(size_t threads) {
+  // Four keys are looked up together. Ten series, once in order and once backward with a second round of five.
   Rows forward(3), backward(3);
-  for (int64_t i = 0; i < 2500; ++i) {
+  for (int64_t i = 0; i < 10; ++i) {
     forward[0].push_back(i * 7), forward[1].push_back(i), forward[2].push_back(i);
-    backward[0].push_back((2499 - i) % 1250), backward[1].push_back(-i), backward[2].push_back(i);
+    backward[0].push_back((9 - i) % 5), backward[1].push_back(-i), backward[2].push_back(i);
   }
-  Built in_order({forward}, 300, threads);
-  CHECK(!in_order.index.distributed() && in_order.index.series() == 2500);
-  for (const int64_t i : {0, 1023, 1024, 2499}) CHECK(in_order.Series(i * 7) == (std::vector<Cell>{i}));
+  Built in_order({forward}, 3, threads, 4);
+  CHECK(!in_order.index.distributed() && in_order.index.series() == 10);
+  for (int64_t i = 0; i < 10; ++i) CHECK(in_order.Series(i * 7) == (std::vector<Cell>{i}));
   CHECK(in_order.Series(1).empty());
-  Built mixed({backward}, 300, threads);
-  CHECK(mixed.index.distributed() && mixed.index.series() == 1250);
-  for (const int64_t sym : {0, 1, 1249}) CHECK(mixed.Series(sym) == (std::vector<Cell>{2499 - sym, 1249 - sym}));
+  Built mixed({backward}, 3, threads, 4);
+  CHECK(mixed.index.distributed() && mixed.index.series() == 5);
+  for (int64_t sym = 0; sym < 5; ++sym) CHECK(mixed.Series(sym) == (std::vector<Cell>{9 - sym, 4 - sym}));
 }
 
 void HandlesNoRows(size_t threads) {
@@ -129,7 +131,7 @@ int main() {
   for (const size_t threads : {1, 4}) {
     KeepsRowsThatAreInOrder(threads);
     DistributesOtherRows(threads);
-    ManySeriesInAnyOrder(threads);
+    NumbersKeysAcrossLookups(threads);
     HandlesNoRows(threads);
   }
   ReadsUnsignedTimes();
