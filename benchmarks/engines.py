@@ -106,6 +106,10 @@ CONFIGURATIONS = {
 }
 
 
+# The engines of bench_client.py, which can time our script beside their own client.
+WITH_CLIENT = {"duckdb", "datafusion"}
+
+
 def configurations_of(engine: str) -> list[str]:
     """The names that bench_<engine>.py accepts, its default first."""
     return [name for name, configuration in CONFIGURATIONS.items() if configuration.engine == engine]
