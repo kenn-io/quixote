@@ -384,7 +384,7 @@ void GetObjects(const Session& session, const ObjectFilter& filter, ArrowArraySt
         std::optional<Schema> resolved;
         if (filter.depth == ADBC_OBJECT_DEPTH_ALL && entry.kind() == CatalogObjectKind::View) {
           try {
-            resolved = sql::ResolveCatalogObjectSchema(session, snapshot, entry, is_temp);
+            resolved = sql::ResolveListedSchema(session, snapshot, entry, is_temp);
           } catch (const EngineError&) {
             // Like Session::ListTables, retain the stored schema for a broken view.
           }

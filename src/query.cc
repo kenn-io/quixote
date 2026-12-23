@@ -67,6 +67,11 @@ struct StreamData {
     try { query->Wait(); } catch (...) {}
     FinishProfile();
   }
+  std::function<void()> Canceller() const {
+    return [query = std::weak_ptr(query)] {
+      if (const auto live = query.lock()) live->Cancel();
+    };
+  }
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
@@ -511,6 +516,7 @@ SinkExecution::SinkExecution(std::unique_ptr<StreamData> data) : data_(std::move
 SinkExecution::~SinkExecution() = default;
 SinkExecution::SinkExecution(SinkExecution&&) noexcept = default;
 SinkExecution& SinkExecution::operator=(SinkExecution&&) noexcept = default;
+std::function<void()> SinkExecution::Canceller() const { return data_->Canceller(); }
 void SinkExecution::Cancel() {
   if (data_ && !data_->closed && !data_->eof && data_->query) data_->query->Cancel();
 }
@@ -531,6 +537,7 @@ Collection::Collection(std::unique_ptr<StreamData> data) : data_(std::move(data)
 Collection::~Collection() = default;
 Collection::Collection(Collection&&) noexcept = default;
 Collection& Collection::operator=(Collection&&) noexcept = default;
+std::function<void()> Collection::Canceller() const { return data_->Canceller(); }
 void Collection::Cancel() {
   if (data_ && !data_->closed && !data_->eof) data_->cancel->Cancel();
 }
