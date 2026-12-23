@@ -772,6 +772,22 @@ class Parser {
     return left;
   }
 
+  // SELECT * FROM `from`, which has `depth`.
+  QueryAst SelectAll(std::shared_ptr<TableRefAst> from, uint32_t depth, Position pos) {
+    SelectAst sel;
+    sel.pos = pos;
+    SelectItemAst star;
+    star.expr.kind = ExprKind::Star;
+    star.expr.pos = pos;
+    sel.items.push_back(std::move(star));
+    sel.from = std::move(from);
+    QueryAst query;
+    query.pos = pos;
+    query.body = std::move(sel);
+    FinalizeQuery(query, depth, 0);
+    return query;
+  }
+
   QueryAst ParseQueryTerm() {
     if (MatchSym("(")) {
       const Position p = Peek().pos;
@@ -788,18 +804,7 @@ class Parser {
       from->parenthesized = true;
       from->subquery = std::make_shared<QueryAst>(std::move(inner));
       SetNesting(*from);
-      SelectAst sel;
-      sel.pos = p;
-      SelectItemAst star;
-      star.expr.kind = ExprKind::Star;
-      star.expr.pos = p;
-      sel.items.push_back(std::move(star));
-      sel.from = std::move(from);
-      QueryAst wrapped;
-      wrapped.pos = p;
-      wrapped.body = std::move(sel);
-      FinalizeQuery(wrapped, inner_depth, 0);
-      return wrapped;
+      return SelectAll(std::move(from), inner_depth, p);
     }
     if (AtKw("values")) return ParseValues();
     if (AtKw("table")) return ParseTableStatement();
@@ -1289,7 +1294,19 @@ class Parser {
       // Parenthesized join tree: FROM (a JOIN b ON ...) or FROM ((SELECT ...) a JOIN b ON ...)
       auto inner = ParseFromClause();
       ExpectSym(")");
-      return inner;
+      if (inner->kind != TableRefKind::Join || inner->comma_join) return inner;
+      auto alias = ParseOptionalTableAlias();
+      if (alias.empty()) return inner;
+      // With an alias the join is one table: (a JOIN b ON ...) AS q is (SELECT * FROM a JOIN b ON ...) AS q.
+      const auto depth = inner->ast_depth;
+      auto ref = std::make_shared<TableRefAst>();
+      ref->kind = TableRefKind::Subquery;
+      ref->pos = p;
+      ref->subquery = std::make_shared<QueryAst>(SelectAll(std::move(inner), depth, p));
+      SetNesting(*ref);
+      ref->alias = std::move(alias);
+      if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+      return ref;
     }
     // DuckDB-style Parquet file, directory, or glob literal: FROM 'data/*.parquet' [AS alias]
     if (Peek().kind == TokKind::String) {

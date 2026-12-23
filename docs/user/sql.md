@@ -532,6 +532,9 @@ is refused too.
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
   in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
   `WHERE` if no outer join is around it.
+- An alias after a join in parentheses makes one table of it:
+  `SELECT q.day FROM (sales JOIN shops USING (shop)) AS q`. The names `sales` and
+  `shops` do not reach outside. If both have a column `id`, the second is `q.id_1`.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
