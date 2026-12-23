@@ -1,0 +1,90 @@
+"""How many sorts window functions of one statement need, with results compared against DuckDB 2.0.1."""
+import duckdb
+import pyarrow as pa
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+ROWS = pa.table({
+    "id": list(range(12)),
+    "p": ["a", "a", "b", "a", None, "b", "c", "a", "b", None, "a", "b"],
+    "v": pa.array([5, 3, None, 3, 8, 1, 7, None, 2, 2, 9, 1], pa.int64()),
+    "d": [0.5, 0.25, 0.75, 1.25, 1.5, 2.5, 3.5, 4.25, 0.5, 5.0, 0.125, 1.0],
+})
+W = "PARTITION BY p ORDER BY v, id"
+
+
+@pytest.mark.parametrize("columns, sorts", [
+    # The same partitions and order, with any frames and however they are written.
+    (f"sum(v) OVER ({W}) AS a, rank() OVER ({W}) AS b, lag(v) OVER ({W}) AS c", 1),
+    (f"sum(v) OVER ({W}) AS a, max(v) OVER ({W} ROWS 1 PRECEDING) AS b, count(*) OVER ({W} ROWS 1 PRECEDING) AS c, "
+     f"first_value(id) OVER ({W} GROUPS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS d", 1),
+    ("sum(v) OVER (PARTITION BY t.p ORDER BY V, id) AS a, rank() OVER w AS b", 1),
+    ("sum(v) OVER (PARTITION BY id % 3 ORDER BY abs(v), id) AS a, count(v) OVER (PARTITION BY id % 3 ORDER BY abs(v), id) AS b", 1),
+    # Another order, direction, place of the nulls or partition.
+    (f"sum(v) OVER ({W}) AS a, sum(v) OVER (PARTITION BY p ORDER BY v DESC, id) AS b", 2),
+    (f"sum(v) OVER ({W}) AS a, sum(v) OVER (PARTITION BY p ORDER BY v NULLS FIRST, id) AS b", 2),
+    (f"sum(v) OVER ({W}) AS a, sum(v) OVER (ORDER BY v, id) AS b", 2),
+    # Exact totals of a partition do not depend on its order. Sums of floating-point numbers do, in their last digits.
+    (f"sum(v) OVER (PARTITION BY p) AS a, rank() OVER ({W}) AS b, count(*) OVER (PARTITION BY p) AS c, "
+     "count(DISTINCT v) OVER (PARTITION BY p) AS d, min(v) OVER (PARTITION BY p) AS e", 1),
+    (f"percent_rank() OVER ({W}) AS a, cume_dist() OVER ({W}) AS b, ntile(2) OVER ({W}) AS c", 1),
+    # A frame of its own keeps a function out of the order of others, wherever it stands.
+    (f"count(*) OVER (PARTITION BY p) AS a, sum(v) OVER (PARTITION BY p RANGE BETWEEN UNBOUNDED PRECEDING AND "
+     f"UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS b, rank() OVER ({W}) AS c", 2),
+    (f"percent_rank() OVER ({W}) AS a, sum(v) OVER (PARTITION BY p ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS b, "
+     "max(v) OVER (PARTITION BY p) AS c", 2),
+    (f"sum(d) OVER (PARTITION BY p) AS a, rank() OVER ({W}) AS b", 2),
+    # Without partitions a function that needs one thread does not take the others along.
+    ("sum(v) OVER (ORDER BY id) AS a, rank() OVER (ORDER BY id) AS b, lag(v) OVER (ORDER BY id) AS c", 1),
+    ("sum(v) OVER (ORDER BY id) AS a, sum(d) OVER (ORDER BY id) AS b, avg(d) OVER (ORDER BY id) AS c", 2),
+])
+@pytest.mark.parametrize("threads", [1, 4])
+def test_window_functions_share_a_sort(columns, sorts, threads):
+    query = f"SELECT id, {columns} FROM t WINDOW w AS ({W})"
+    with qe.Session(make_runtime(cpu_threads=threads)) as session, duckdb.connect() as duck:
+        duck.register("t", ROWS)
+        result = session.sql(query, tables={"t": ROWS}).collect(profile=True)
+        table = result.to_arrow().sort_by("id")
+        assert table.to_pylist() == duck.execute(query).to_arrow_table().sort_by("id").to_pylist()
+        assert [operator["name"] for operator in result.profile.operators].count("Sort") == sorts
+
+
+def test_sharing_a_sort_does_not_hide_an_invalid_frame():
+    query = f"""SELECT count(*) OVER (PARTITION BY p), rank() OVER ({W}),
+                sum(v) OVER (PARTITION BY p RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"""
+    with qe.Session(make_runtime()) as session, pytest.raises(ValueError, match="requires exactly one order key"):
+        session.sql(query, tables={"t": ROWS}).collect()
+
+
+@pytest.mark.parametrize("other", ["sum(d)", "first_value(l)"])
+def test_exact_sums_run_on_all_threads_beside_lists(other):
+    # The other function needs one thread, so the exact sum has a window, and a sort, of its own.
+    # A list that only passes by does not change that.
+    t = ROWS.append_column("l", pa.array([[1]] * 12))
+    query = f"SELECT id, sum(v) OVER (ORDER BY id) AS a, {other} OVER (ORDER BY id) AS b FROM t"
+    with qe.Session(make_runtime(cpu_threads=4)) as session:
+        profile = session.sql(query, tables={"t": t}).collect(profile=True).profile
+        assert [operator["name"] for operator in profile.operators].count("Sort") == 2
+
+
+def test_functions_over_one_window_see_tied_rows_in_one_order():
+    # The window over j sorts the rows by j. That must not reach the ties of the second function over k.
+    t = pa.table({"id": list(range(8)), "k": [1, 1, 1, 1, 2, 2, 2, 2], "j": [2, 1, 2, 1, 2, 1, 2, 1]})
+    with qe.Session(make_runtime()) as session:
+        rows = session.sql("SELECT id, row_number() OVER (ORDER BY k) AS a, rank() OVER (ORDER BY j) AS b, "
+                           "lag(id) OVER (ORDER BY k) AS c FROM t ORDER BY id", tables={"t": t}).collect().to_arrow()
+        assert rows["a"].to_pylist() == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert rows["c"].to_pylist() == [None, 0, 1, 2, 3, 4, 5, 6]
+
+
+def test_functions_over_one_window_keep_their_order_of_columns():
+    query = f"""SELECT rank() OVER ({W}) AS z, sum(v) OVER ({W} ROWS 1 PRECEDING) AS y, sum(v) OVER ({W}) AS x, id,
+                sum(v) OVER ({W} ROWS 1 PRECEDING) + count(*) OVER (PARTITION BY p) AS w
+                FROM t QUALIFY row_number() OVER ({W}) < 3 ORDER BY id"""
+    with qe.Session(make_runtime()) as session, duckdb.connect() as duck:
+        duck.register("t", ROWS)
+        result = session.sql(query, tables={"t": ROWS}).collect().to_arrow()
+        assert result.column_names == ["z", "y", "x", "id", "w"]
+        assert result.to_pylist() == duck.execute(query).to_arrow_table().to_pylist()

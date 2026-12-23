@@ -142,6 +142,42 @@ void EarlyCompletion() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+// A query is cancelled while a caller that woke it still hands over a task. That caller finds the
+// query without tasks and with a hook that is due, but the wake can come under a lock that the hook needs.
+void HandoverLeavesTheHookToOthers() {
+  Control control;
+  current = &control;
+  control.mode = Mode::AfterAccept;
+  auto runtime = RuntimeAccess::Make({1, 1, 1 << 20}, MakeCpu);
+  Session session(runtime, 4096);
+  const auto idle = [](QueryState&, std::size_t) { return InvokeResult::Waiting; };
+  std::latch busy(1), free(1);
+  std::atomic<std::thread::id> ran{};
+  auto first = RuntimeAccess::Start(session, idle, {}, [&] { busy.count_down(); free.wait(); });
+  auto query = RuntimeAccess::Start(session, idle, {}, [&] { ran = std::this_thread::get_id(); });
+  control.delegate->Drain();
+  control.armed = true;
+  std::thread wake([&] { query->Wake(); });
+  control.entered.wait();
+  control.delegate->Drain();
+  std::thread cancel([&] { session.Cancel(); });
+  busy.wait();
+  control.release.count_down();
+  const auto waker = wake.get_id();
+  wake.join();
+  free.count_down();
+  cancel.join();
+  for (auto& state : {first, query}) {
+    bool cancelled = false;
+    try { state->Wait(); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+    CHECK(cancelled);
+  }
+  runtime->Close();
+  CHECK(ran.load() != std::thread::id() && ran.load() != waker);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
 void IndependentStartDuringSubmit() {
   Control control;
   current = &control;
@@ -318,6 +354,7 @@ int main() {
   try {
     for (auto mode : {Mode::BeforeAccept, Mode::Reject, Mode::Throw, Mode::ForeignThrow}) Cancellation(mode);
     EarlyCompletion();
+    HandoverLeavesTheHookToOthers();
     IndependentStartDuringSubmit();
     ReadyWorkerProgressDuringExternalSubmit();
     FinishOutputDoesNotDispatchDuringDrain();

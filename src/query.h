@@ -26,6 +26,7 @@ class Collection {
   explicit Collection(std::unique_ptr<StreamData> data);
   std::unique_ptr<StreamData> data_;
 };
+struct FramedExpressions;
 // The stream and its transferred Arrow cursor share the completed snapshot.
 class ProfileCompletion {
  public:
@@ -49,6 +50,9 @@ struct QueryAccess {
   // there already is not added again.
   static Query Iterate(const Query& seed, const std::function<Query(const Query& working)>& step, bool distinct);
   static Query SingleRow(const Query& query);
+  // Window functions with frames of their own over the same partitions and order, and so one sort.
+  static Query Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
+                      std::vector<FramedExpressions> calls);
   // Adds the column `name` with the results of a host function, in a plan step of its own.
   static Query Call(const Query& query, std::shared_ptr<const HostFunction> function,
                     std::vector<Expr> arguments, std::string name);

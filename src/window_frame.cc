@@ -101,7 +101,7 @@ FrameEdge BindEdge(const FrameBound& bound, WindowFrame::Unit unit, std::span<co
   if (key.is_floating()) {
     const double real = literal.type.is_floating() ? FloatValue(literal.value, literal.type)
         : literal.type.id() == TypeId::Decimal128
-            ? static_cast<double>(literal.decimal) / static_cast<double>(DecimalPower(literal.type.scale()))
+            ? DecimalToFloat64(literal.decimal, literal.type.scale())
             : static_cast<double>(IntegerOffset(literal));
     return {.kind = FrameEdge::Offset, .real = real};
   }
