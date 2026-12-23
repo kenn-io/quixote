@@ -10,12 +10,16 @@
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include "window.h"
+#include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <numeric>
+#include <random>
 #include <thread>
 #include <utility>
 
@@ -218,24 +222,31 @@ struct ScopedSortSteps {
 };
 
 void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_steps = 4,
-                                       bool between_slices = false) {
+                                       bool between_slices = false, bool long_ties = false) {
   using namespace quixote::detail;
   // Four radix slices, but a single output batch. Only ordering can give
-  // context one work before the independent query cancels the sort.
+  // context one work before the independent query cancels the sort. Long ties
+  // are two runs of texts that differ after 700 bytes. One slice takes a whole
+  // run, in hundreds of steps.
   ScopedSortSteps steps({.order = 20});
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session large(runtime, 32 << 20), small(runtime, 1 << 20);
-  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const Schema schema{{{"x", long_ties ? Type::Utf8 : Type::Int64, false, {}}}, {}};
   std::vector<Cell> values;
   for (int i = 10; i > 0; --i) values.push_back(257 * i);
-  const auto batch = FixtureBatch(schema, {values});
+  std::vector<std::string> texts;
+  for (int i = 10; i > 0; --i) texts.push_back(std::string(1, "ab"[i % 2]) + std::string(700, 'x') + char('0' + i % 7));
+  const auto text_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const std::array text_columns{MakeStrings(text_budget, texts.size(), 4, [&](std::size_t i) { return StringValue{texts[i]}; })};
+  const auto batch = long_ties ? MakeBatch(text_budget, schema, texts.size(), text_columns) : FixtureBatch(schema, {values});
   auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
   auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
   auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false,
-                                 between_slices ? 2 : 1);
+                                 between_slices || long_ties ? 2 : 1);
   std::shared_ptr<QueryState> independent;
   std::size_t supplied = 0, sorting_steps = 0;
   uint64_t delivered = 0;
+  std::string last_text;
   bool saw_output = false, ran_before_output = false;
   auto query = RuntimeAccess::Start(large, [&](QueryState& state, std::size_t index) {
     if (supplied < 8) {
@@ -248,6 +259,11 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
     if (output->batch) {
       saw_output = true;
       delivered += output->batch->num_rows();
+      for (uint64_t row = 0; long_ties && row < output->batch->num_rows(); ++row) {
+        const std::string text(*StringAt(Columns(*output->batch)[0], row));
+        CHECK(last_text <= text);
+        last_text = text;
+      }
       output->batch.reset();
     }
     // Admit a separate query after EOF. One CPU worker must rotate queries.
@@ -332,7 +348,8 @@ std::size_t FinishKeyOrder(quixote::detail::KeyOrder& order, std::pmr::vector<qu
     if (status == Status::Parallel) {
       if (rounds) ++*rounds;
       CHECK(order.slices() > 1);
-      for (std::size_t i = order.slices(); i-- > 0;) order.RunSlice(i);
+      for (std::size_t i = order.slices(); i-- > 0;)
+        while (!order.RunSlice(i)) CHECK(++steps < 100 * count);
       ran_slices = true;
     }
   }
@@ -409,6 +426,194 @@ void KeyOrderMatchesStableComparisonSort() {
     }
   }
   CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// Four threads that do the same work at the same time, as often as asked. Starting threads for
+// each round of a sort would take most of a test's time under a sanitizer.
+class Workers {
+ public:
+  Workers() {
+    for (auto& thread : threads_)
+      thread = std::thread([this] {
+        for (;;) {
+          start_.arrive_and_wait();
+          if (!work_) return;
+          (*work_)();
+          done_.arrive_and_wait();
+        }
+      });
+  }
+  ~Workers() {
+    work_ = nullptr;
+    start_.arrive_and_wait();
+    for (auto& thread : threads_) thread.join();
+  }
+  void Run(const std::function<void()>& work) {
+    work_ = &work;
+    start_.arrive_and_wait();
+    done_.arrive_and_wait();
+  }
+ private:
+  std::barrier<> start_{5}, done_{5};
+  const std::function<void()>* work_ = nullptr;
+  std::array<std::thread, 4> threads_;
+};
+
+// Rows that tie on a word need another one. All runs that are longer than two
+// slices go through the next rounds together, shorter ones are left to the slice
+// they begin in. Slices run on several threads, as in a query, and none may touch a run of
+// another one. The result is that of a stable comparison sort.
+void TiedRunsAcrossSlices() {
+  using namespace quixote::detail;
+  // Column x is too wide to share a word. The narrow columns a and b share one, and so do c and d.
+  const Schema schema{{{"t", Type::Utf8}, {"x", Type::Int64}, {"a", Type::Int64}, {"b", Type::Int64},
+                       {"c", Type::Int64}, {"d", Type::Int64}}};
+  std::mt19937_64 random(9);
+  size_t repeated = 0, longest = 0, most_rounds = 0, paused = 0;
+  Workers workers;
+  for (int round = 0; round < 60; ++round) {
+    // From more slices than a step visits to fewer than two quanta of rows.
+    const size_t count = 2000 + random() % 1500, quantum = std::array{13, 31, 64, 100, 257, 1000, 1900}[random() % 7];
+    // How many different strings there are, and what they have in common.
+    const size_t kinds = std::array<size_t, 6>{1, 3, 12, 40, count / 2, 4 * count}[random() % 6];
+    const std::string shared(std::array{0, 6, 7, 14, 15, 70}[random() % 6], 'p');
+    const bool nulls = random() % 3 == 0, one_long_run = random() % 4 == 0;
+    std::vector<StringValue> texts;
+    std::vector<std::string> storage(count);
+    std::array<std::vector<int64_t>, 5> numbers;
+    for (auto& column : numbers) column.resize(count);
+    const bool rising = random() % 2;
+    for (size_t i = 0; i < count; ++i) {
+      const auto kind = one_long_run && i % 8 ? 0 : random() % kinds;
+      storage[i] = shared + std::string(kind % 3, '\0') + std::to_string(kind) + std::string(kind % 5 * 4, 'z');
+      if (kind == 1) storage[i] = shared.substr(0, shared.size() / 7 * 7);
+      texts.push_back(nulls && random() % 6 == 0 ? StringValue{} : StringValue{storage[i]});
+      // Often already in order.
+      numbers[0][i] = round % 2 ? int64_t(random()) : int64_t(i / 3) << 40;
+      numbers[1][i] = int64_t(random() % 5) - 2;
+      // Even, so that the lowest bits alone always look ordered.
+      numbers[2][i] = 2 * (rising ? i / 9 : random() % 350);
+      numbers[3][i] = random() % 8 == 0;
+      numbers[4][i] = random() % 8 == 0;
+    }
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
+    BudgetResource resource(budget);
+    // Batches of different sizes that did not arrive in source order.
+    std::vector<Batch> batches;
+    std::vector<uint64_t> starts;
+    for (size_t begin = 0; begin < count;) {
+      const auto rows = std::min<size_t>(count - begin, 1 + random() % 900);
+      std::vector<Column> columns{MakeStrings(budget, rows, 4, [&](size_t i) { return texts[begin + i]; })};
+      for (const auto& column : numbers) {
+        auto values = MutableBuffer::Allocate(budget, rows * 8);
+        std::memcpy(values.data(), column.data() + begin, rows * 8);
+        columns.emplace_back(std::move(values).Freeze());
+      }
+      batches.push_back(MakeBatch(budget, schema, rows, columns));
+      starts.push_back(begin);
+      begin += rows;
+    }
+    for (size_t i = batches.size(); i > 1; --i) {
+      const auto other = random() % i;
+      std::swap(batches[i - 1], batches[other]);
+      std::swap(starts[i - 1], starts[other]);
+    }
+    const bool text_first = random() % 2, text_down = random() % 2, number_down = random() % 2, nulls_first = random() % 2;
+    std::vector<KeyOrder::Key> keys{{0, Type::Utf8, text_down, nulls_first}};
+    switch (random() % 5) {
+      case 0: break;
+      case 1: case 2: keys.insert(text_first ? keys.end() : keys.begin(), {1, Type::Int64, number_down, false}); break;
+      default:
+        keys.insert(keys.end(), {{2, Type::Int64, number_down, false}, {3, Type::Int64, false, false}});
+        if (text_first) break;
+        keys.insert(keys.begin(), {{4, Type::Int64, number_down, false}, {5, Type::Int64, false, false}});
+    }
+    std::vector<size_t> expected(count);
+    std::iota(expected.begin(), expected.end(), size_t{0});
+    std::stable_sort(expected.begin(), expected.end(), [&](size_t a, size_t b) {
+      for (const auto& key : keys) {
+        if (key.column) {
+          const auto x = numbers[key.column - 1][a], y = numbers[key.column - 1][b];
+          if (x != y) return key.descending ? x > y : x < y;
+        } else if (texts[a].has_value() != texts[b].has_value()) {
+          return nulls_first == !texts[a].has_value();
+        } else if (texts[a] && *texts[a] != *texts[b]) {
+          return text_down ? *texts[a] > *texts[b] : *texts[a] < *texts[b];
+        }
+      }
+      return false;
+    });
+    std::pmr::vector<SortRow> rows(&resource);
+    const auto live = ledger->stats().working_live_bytes;
+    {
+      KeyOrder order(&resource, keys, batches, starts, quantum);
+      size_t rounds = 0;
+      for (KeyOrder::Status status; (status = order.Step(rows, true)) != KeyOrder::Status::Sorted;) {
+        if (status == KeyOrder::Status::Working) {
+          paused += rounds > 0;
+          continue;
+        }
+        CHECK(status == KeyOrder::Status::Parallel);
+        CHECK(order.slices() > 1);
+        ++rounds;
+        std::atomic<size_t> next = 0, most = 0;
+        workers.Run([&] {
+          for (size_t slice; (slice = next++) < order.slices();) {
+            size_t calls = 1;
+            while (!order.RunSlice(slice)) ++calls;
+            for (auto before = most.load(); before < calls && !most.compare_exchange_weak(before, calls);) {}
+          }
+        });
+        repeated += most > 1;
+        longest = std::max(longest, most.load());
+      }
+      CHECK(order.size() == count);
+      for (size_t i = 0; i < count; ++i) CHECK(starts[order[i].batch] + order[i].row == expected[i]);
+      // Each word takes up to 20 rounds: fill, two for each of eight digits, copy,
+      // find and order the runs. How many runs there are makes no difference.
+      const auto words = 5 + (shared.size() + 40) / 7;
+      CHECK(rounds <= 20 * words);
+      most_rounds = std::max(most_rounds, rounds);
+    }
+    CHECK(ledger->stats().working_live_bytes == live);
+  }
+  // Some slices need several calls. None orders much more than its own rows.
+  CHECK(repeated > 15 && longest < 100 && most_rounds > 30 && paused > 150);
+}
+
+// A slice meets a long run of equal rows and has to go on: the rows after it tie as well, and
+// only their last word orders them.
+void EqualRowsBeforeOtherTies() {
+  using namespace quixote::detail;
+  const Schema schema{{{"t", Type::Utf8}}};
+  std::vector<std::string> texts;
+  for (char letter = 'a'; letter < 'm'; ++letter) {
+    const std::string begin(7, letter);
+    for (int i = 0; i < 100; ++i) texts.push_back(begin + "1111111x");
+    for (int i = 0; i < 30; ++i) texts.push_back(begin + "2222222" + char('z' - i % 10));
+  }
+  std::vector<size_t> expected(texts.size());
+  std::iota(expected.begin(), expected.end(), size_t{0});
+  std::ranges::stable_sort(expected, [&](size_t a, size_t b) { return texts[a] < texts[b]; });
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  BudgetResource resource(budget);
+  const std::vector<Column> columns{
+      MakeStrings(budget, texts.size(), 4, [&](size_t i) { return StringValue{texts[i]}; })};
+  const std::vector<Batch> batches{MakeBatch(budget, schema, texts.size(), columns)};
+  const std::vector<uint64_t> starts{0};
+  const std::vector<KeyOrder::Key> keys{{0, Type::Utf8, false, false}};
+  for (const size_t quantum : {150, 400, 4000}) {
+    for (const bool parallel : {false, true}) {
+      std::pmr::vector<SortRow> rows(&resource);
+      KeyOrder order(&resource, keys, batches, starts, quantum);
+      for (KeyOrder::Status status; (status = order.Step(rows, parallel)) != KeyOrder::Status::Sorted;)
+        for (std::size_t i = status == KeyOrder::Status::Parallel ? order.slices() : 0; i-- > 0;)
+          while (!order.RunSlice(i)) {}
+      CHECK(order.size() == texts.size());
+      for (size_t i = 0; i < texts.size(); ++i) CHECK(order[i].row == expected[i]);
+    }
+  }
 }
 
 // Crossing zero changes the high bytes of every signed word. These values
@@ -655,7 +860,25 @@ void ParallelSortNeedsNoMoreThanTheSerialOne() {
       for (const bool nulls : {false, true})
         for (const bool reverse : {false, true})
           for (const std::size_t quantum : {1, 31}) {
-            const KeyBatches input(sizes, columns, nulls, reverse, [&](std::size_t row, std::size_t c) { return int64_t(c ? row % 5 : row / 7); });
+            // Two columns this wide do not share a word, so rows that tie on the first go on to the second.
+            const KeyBatches input(sizes, columns, nulls, reverse, [&](std::size_t row, std::size_t c) {
+              return c ? int64_t(row * 37 % 101 - 50) << 56 >> (row % 2) : int64_t(row * 5 % 11 - 5) << 60;
+            });
+            std::vector<SortRow> expected;
+            for (std::size_t b = 0; b < sizes.size(); ++b)
+              for (uint64_t r = 0; r < sizes[b]; ++r) expected.push_back({b, r});
+            const auto source = [&](const SortRow& e) { return input.first[e.batch] + e.row; };
+            const auto word = [&](const SortRow& e, std::size_t c) {
+              const auto& column = Columns(input.batches[e.batch])[c];
+              int64_t value;
+              std::memcpy(&value, column.values.data() + (column.offset + e.row) * 8, 8);
+              return value;
+            };
+            std::sort(expected.begin(), expected.end(), [&](const SortRow& a, const SortRow& b) {
+              for (std::size_t c = 0; c < columns; ++c)
+                if (word(a, c) != word(b, c)) return word(a, c) < word(b, c);
+              return source(a) < source(b);
+            });
             std::vector<KeyOrder::Key> keys;
             for (std::size_t c = 0; c < columns; ++c) keys.push_back({c, Type::Int64, false, false});
             const auto sort = [&](std::size_t bytes, bool parallel) {
@@ -668,8 +891,11 @@ void ParallelSortNeedsNoMoreThanTheSerialOne() {
                 std::pmr::vector<SortRow> rows(&resource);
                 for (KeyOrder::Status status; (status = order.Step(rows, parallel)) != KeyOrder::Status::Sorted;)
                   if (status == KeyOrder::Status::Parallel)
-                    for (std::size_t i = order.slices(); i-- > 0;) order.RunSlice(i);
+                    for (std::size_t i = order.slices(); i-- > 0;)
+                      while (!order.RunSlice(i)) {}
                 CHECK(order.size() == input.rows);
+                for (std::size_t i = 0; i < input.rows; ++i)
+                  CHECK(order[i].batch == expected[i].batch && order[i].row == expected[i].row);
               } catch (const EngineError& error) {
                 CHECK(error.code() == ErrorCode::ResourceLimit);
                 sorted = false;
@@ -683,7 +909,8 @@ void ParallelSortNeedsNoMoreThanTheSerialOne() {
               const auto middle = (low + high) / 2;
               (sort(middle, false) ? high : low) = middle;
             }
-            CHECK(sort(high, true));
+            // Whatever part of the tables fits, the sort works.
+            for (const std::size_t more : {0, 200, 800, 3000, 9000, 20000, 60000}) CHECK(sort(high + more, true));
           }
 }
 
@@ -1205,6 +1432,99 @@ void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
     query->Wait();
     CHECK(values == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}));
     CHECK(previous == (std::vector<Cell>{{}, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+    invoke = {};
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+// A window on one thread fills its output in one call. The thread that made the call goes on with
+// the first batch, and the others can only be woken for more if there are more.
+void SerialWindowFillsItsOutput() {
+  using namespace quixote::detail;
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  // Each function takes a step of its own for every batch.
+  for (const auto& [functions, room] : std::vector<std::pair<size_t, size_t>>{{1, 1}, {1, 3}, {1, 100}, {3, 1}, {3, 3}, {3, 100}}) {
+    auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+    Session session(runtime, 8 << 20);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    output->max_buffered = room;
+    input->max_buffered = 5;
+    // Each input batch gives an output batch.
+    for (int64_t b = 0; b < 5; ++b) input->PushBatch(FixtureBatch(schema, {{2 * b, 2 * b + 1}}));
+    input->finished = true;
+    std::vector<Expr> sums_of_all;
+    for (size_t f = 0; f < functions; ++f) sums_of_all.push_back(Col("v").Sum().Alias("s" + std::to_string(f)));
+    auto plan = BindWindow(BindInput(schema), {}, {}, sums_of_all).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
+    std::vector<Cell> values, sums;
+    auto query = RuntimeAccess::Start(session, [&, functions = functions, room = room](QueryState& state, size_t) {
+      while (!output->Count()) CHECK(invoke(state, 0) != InvokeResult::OutputBlocked);
+      CHECK(output->Count() == std::min<size_t>(room, 5));
+      CHECK(output->finished == (room == 100));
+      while (true) {
+        while (auto batch = output->TakeBatch()) {
+          const auto table = Table::FromBatches(plan->schema, {*batch});
+          std::ranges::copy(Values(table, 0), std::back_inserter(values));
+          for (size_t f = 0; f < functions; ++f) std::ranges::copy(Values(table, 1 + f), std::back_inserter(sums));
+        }
+        if (output->finished) return InvokeResult::Finished;
+        (void)invoke(state, 0);
+      }
+    });
+    query->Wait();
+    CHECK(values == (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    CHECK(sums == std::vector<Cell>(10 * functions, 45));
+    invoke = {};
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
+// A result can repeat one long string in every row. Batches of such results may not take the memory
+// that a later one needs, however much room for batches the output has. The texts grow a lot from
+// one group of equal keys to the next, and each group is a batch.
+void SerialWindowLeavesMemoryForItsOutput(bool partitioned) {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
+  constexpr size_t kRows = 3;
+  struct Case {
+    std::vector<size_t> lengths;
+    uint64_t limit;
+    size_t first;  // How many batches one call makes at first.
+  };
+  for (const auto& [lengths, limit, first] : {Case{{20, 21, 22, 23, 24}, 10 << 20, 5}, Case{std::vector<size_t>(5, 1 << 20), 10 << 20, 1},
+                                              Case{{1 << 10, 16 << 10, 256 << 10, 2400 << 10, 2401 << 10}, 14 << 20, 1}}) {
+    auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    auto runtime = MakeTestRuntime({1, 1, 24 << 20});
+    Session session(runtime, limit);
+    auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+    input->max_buffered = lengths.size();
+    output->max_buffered = 100;
+    for (size_t b = 0; b < lengths.size(); ++b) {
+      auto keys = MutableBuffer::Allocate(storage, kRows * sizeof(int64_t));
+      const auto key = static_cast<int64_t>(b);
+      for (size_t r = 0; r < kRows; ++r) std::memcpy(keys.data() + r * sizeof(key), &key, sizeof(key));
+      const std::string text(lengths[b], 'w');  // Longer texts of one letter are greater.
+      const std::vector<Column> columns{Column(std::move(keys).Freeze()),
+          MakeStrings(storage, kRows, 4, [&](size_t r) { return StringValue(r ? std::string_view("w") : std::string_view(text)); })};
+      input->PushBatch(MakeBatch(storage, schema, kRows, columns));
+    }
+    input->finished = true;
+    const std::vector<std::string> partitions(partitioned, "k");
+    const std::vector<SortKey> order(!partitioned, SortKey{"k"});
+    auto plan = BindWindow(BindInput(schema), partitions, order, {Col("t").Max().Alias("m")}).upstream;
+    auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
+    size_t rows = 0;
+    auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+      while (!output->Count() && !output->finished) (void)invoke(state, 0);
+      if (!rows && !partitioned) CHECK(output->Count() == first);
+      while (auto batch = output->TakeBatch()) {
+        for (size_t r = 0; r < batch->num_rows(); ++r, ++rows)
+          CHECK(StringAt(Columns(*batch)[2], r)->size() == lengths[rows / kRows]);
+      }
+      return output->finished ? InvokeResult::Finished : InvokeResult::Ready;
+    });
+    query->Wait();
+    CHECK(rows == kRows * lengths.size());
     invoke = {};
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
@@ -2336,7 +2656,7 @@ void WindowStreamingPartitionsBoundedMemory() {
     bool done = false;
     {
       std::lock_guard lock(output->mutex);
-      done = output->finished && !output->batch && output->extra.empty();
+      done = output->finished && !output->Count();
     }
     if (done) return InvokeResult::Finished;
     return InvokeResult::Ready;
@@ -3380,6 +3700,9 @@ int main() {
   WindowRowsLeaveBeforeTheInputEnds();
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
+  SerialWindowFillsItsOutput();
+  SerialWindowLeavesMemoryForItsOutput(false);
+  SerialWindowLeavesMemoryForItsOutput(true);
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();
@@ -3397,6 +3720,9 @@ int main() {
   // Cancel again after the sort has advanced into the radix passes.
   IndependentQueryRunsDuringSorting(true, 24);
   IndependentQueryRunsDuringSorting(true, 0, true);
+  // In the middle of a slice that takes many steps.
+  IndependentQueryRunsDuringSorting(false, 150, false, true);
+  IndependentQueryRunsDuringSorting(true, 150, false, true);
   SortStepsBoundComparisonsAndPreserveRows();
   KeyOrderMatchesStableComparisonSort();
   SignedKeysAcrossSlices();
@@ -3404,6 +3730,8 @@ int main() {
   RadixSlicesResumeAcrossBatchBoundaries();
   DenseKeyRangesAcrossSteps();
   OrderedRadixSuffix();
+  TiedRunsAcrossSlices();
+  EqualRowsBeforeOtherTies();
   SortIndexAtWordBoundary();
   ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();

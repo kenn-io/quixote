@@ -366,26 +366,12 @@ class FrameBounds {
     const auto step = [&](Int128 from, Int128 distance) {
       return SaturatingAdd(from, direction < 0 ? SaturatingMultiply(distance, -1) : distance);
     };
-    const auto target = edge.months ? AddMonths(static_cast<int64_t>(key), direction * edge.months)
+    const auto target = edge.months ? AddMonths(static_cast<int64_t>(key), direction * edge.months, TicksPerDay(type_))
                                     : step(step(key, edge.distance), edge.beyond);
     return walk([&](size_t at) {
       const auto value = keys.Get<Int128>(at);
       return (value > target) - (value < target);
     });
-  }
-
-  // Clamps to the last day of a shorter month, as adding an interval to a date does.
-  Int128 AddMonths(int64_t ticks, int64_t months) const {
-    const auto per_day = TicksPerDay(type_);
-    const auto days = FloorQuotient(ticks, per_day);
-    const auto [year, month, day] = GregorianDate(days);
-    const auto total = year * 12 + (month - 1) + months;
-    const auto new_year = FloorQuotient(total, 12);
-    const int new_month = static_cast<int>(total - new_year * 12) + 1;
-    const auto new_day = std::min<int64_t>(day, DaysInMonth(new_year, new_month));
-    // The first day of the type's range starts before the range does.
-    return Int128(DaysFromCivil(new_year, new_month, static_cast<int>(new_day))) * per_day +
-           (Int128(ticks) - Int128(days) * per_day);
   }
 
   std::shared_ptr<const BoundFrame> source_;

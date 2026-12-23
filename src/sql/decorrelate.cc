@@ -471,6 +471,8 @@ bool IsStrictNullRejectingConjunct(const ExprAst& conjunct, const ExprAst* sq_pt
 
 }  // namespace
 
+bool IsCurrentDateOrTimestamp(const ExprAst& ast) { return IsNiladicCurrentDate(ast) || IsNiladicCurrentTimestamp(ast); }
+
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   const auto fq = detail::FoldAscii(ast.qualifier);
   const auto fn = detail::FoldAscii(ast.text);
@@ -794,7 +796,7 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
       const auto columns = named(e, level);
       if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
       // Without parentheses these look like a column, and a later step could take them for one.
-      if (IsNiladicCurrentDate(e) || IsNiladicCurrentTimestamp(e)) {
+      if (IsCurrentDateOrTimestamp(e)) {
         e.text = IsNiladicCurrentDate(e) ? "current_date" : "now";
         e.kind = ExprKind::Call;
         return;

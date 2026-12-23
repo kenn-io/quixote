@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "sql/catalog.h"
+#include "sql/types.h"
 
 namespace quixote::sql {
 namespace {
@@ -194,5 +195,34 @@ std::optional<std::string> TryNormalizeIntervalUnit(std::string_view raw) {
 }
 
 std::vector<ExprAst> ParseIntervalText(std::string_view text, Position pos) { return Reader(text, pos).Read(); }
+
+IntervalValue ReadInterval(const ExprAst& ast, const std::string& what) {
+  if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args[0].kind == ExprKind::Interval) {
+    const auto value = ReadInterval(ast.args[0], what);
+    return {-value.months, -value.days, -value.micros};
+  }
+  std::vector<ExprAst> parts;
+  if (ast.kind == ExprKind::String) parts = ParseIntervalText(ast.text, ast.pos);
+  else if (ast.kind != ExprKind::Interval) Fail(ast.pos, what + " requires a constant INTERVAL", ErrorCode::NotImplemented);
+  else if (ast.args.empty()) parts = {ast};
+  else for (const auto& part : ast.args) parts.push_back(part);
+
+  IntervalValue value;
+  for (const auto& part : parts) {
+    const auto unit = TryNormalizeIntervalUnit(part.text);
+    if (!unit) Fail(part.pos, "unsupported interval unit: " + part.text);
+    const Int128 count = ParseSqlInt64(part.extra, part.pos);
+    if (*unit == "year") value.months += count * 12;
+    else if (*unit == "quarter") value.months += count * 3;
+    else if (*unit == "month") value.months += count;
+    else if (*unit == "week") value.days += count * 7;
+    else if (*unit == "day") value.days += count;
+    else if (*unit == "hour") value.micros += count * 3600 * kSecond;
+    else if (*unit == "minute") value.micros += count * 60 * kSecond;
+    else if (*unit == "second") value.micros += count * kSecond;
+    else value.micros += count * (*unit == "millisecond" ? 1000 : 1);
+  }
+  return value;
+}
 
 }  // namespace quixote::sql

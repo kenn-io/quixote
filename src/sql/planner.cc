@@ -1919,7 +1919,7 @@ bool PreferSingleStageDistinctCount(const Query& input, const GroupEnv& group) {
 
   // A global DISTINCT can use one bit per value for dense integers. Keep
   // that plan when the column's range is smaller than the input row count.
-  const auto stats = EstimateQueryStats(input);
+  const auto stats = EstimateQueryStats(input, std::span(&value->name, 1));
   const size_t column = value - fields.begin();
   return column >= stats.col_ndv.size() || !stats.col_ndv[column] || *stats.col_ndv[column] >= stats.base_rows;
 }
@@ -4541,7 +4541,8 @@ std::vector<std::optional<Type>> InferParameterTypes(
   return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
-bool IsStandaloneExpr(const ExprAst& ast) {
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns) {
+  if (no_columns && IsCurrentDateOrTimestamp(ast)) return true;
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
       ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
@@ -4549,9 +4550,9 @@ bool IsStandaloneExpr(const ExprAst& ast) {
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast))) return false;
   for (const auto& a : ast.args) {
-    if (!IsStandaloneExpr(a)) return false;
+    if (!IsStandaloneExpr(a, no_columns)) return false;
   }
-  if (ast.filter && !IsStandaloneExpr(*ast.filter)) return false;
+  if (ast.filter && !IsStandaloneExpr(*ast.filter, no_columns)) return false;
   return true;
 }
 
@@ -4620,7 +4621,7 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
       } else {
-        for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg, Type::Int64);
+        (void)PlanSeries(st, ref);  // Needs no other table, and gives its parameters their types.
       }
       break;
     }
