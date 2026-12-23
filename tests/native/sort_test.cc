@@ -706,6 +706,121 @@ void ConstantKeyFitsOneIndex() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+// Batches of the given sizes in this source order, or in the reverse one, with
+// one 64-bit column for each key. Without nulls a column has no validity bitmap.
+struct KeyBatches {
+  KeyBatches(std::span<const std::size_t> sizes, std::size_t columns, bool nulls, bool reverse, auto value) {
+    using namespace quixote::detail;
+    schema.fields.assign(columns, {"k", Type::Int64});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+    for (std::size_t b = 0; b < sizes.size(); ++b) {
+      std::vector<std::vector<Cell>> cells(columns);
+      for (std::size_t r = 0; r < sizes[b]; ++r, ++rows)
+        for (std::size_t c = 0; c < columns; ++c) cells[c].push_back(value(rows, c));
+      const auto batch = FixtureBatch(schema, cells);
+      std::vector<Column> plain(Columns(batch).begin(), Columns(batch).end());
+      if (!nulls)
+        for (auto& column : plain) column.validity = {};
+      batches.push_back(MakeBatch(budget, schema, sizes[b], plain));
+      first.push_back(rows - sizes[b]);
+      numbers.push_back(b / 2);  // Neighbors share a number. Then their position decides.
+    }
+    if (reverse) {
+      for (auto& number : numbers) number = sizes.size() - number;
+      std::vector<uint64_t> starts;
+      rows = 0;
+      for (std::size_t b = sizes.size(); b > 0;) {
+        const auto pair = (b - 1) / 2 * 2;
+        for (auto i = pair; i < b; ++i) first[i] = rows, rows += sizes[i];
+        b = pair;
+      }
+    }
+  }
+  quixote::Schema schema;
+  std::vector<quixote::Batch> batches;
+  std::vector<uint64_t> numbers, first;  // Of each batch, its number and its first row in source order.
+  std::size_t rows = 0;
+};
+
+// Slices need tables of their own. If those do not fit, the sort has to finish
+// on one thread in the memory that a serial sort needs, wherever it fails.
+void ParallelSortNeedsNoMoreThanTheSerialOne() {
+  using namespace quixote::detail;
+  const std::vector<std::size_t> ones(256, 1), many(1500, 1), few{100, 0, 300};
+  for (const auto& sizes : {ones, many, few})
+    for (const std::size_t columns : {1, 2})
+      for (const bool nulls : {false, true})
+        for (const bool reverse : {false, true})
+          for (const std::size_t quantum : {1, 31}) {
+            const KeyBatches input(sizes, columns, nulls, reverse, [&](std::size_t row, std::size_t c) { return int64_t(c ? row % 5 : row / 7); });
+            std::vector<KeyOrder::Key> keys;
+            for (std::size_t c = 0; c < columns; ++c) keys.push_back({c, Type::Int64, false, false});
+            const auto sort = [&](std::size_t bytes, bool parallel) {
+              auto ledger = std::make_shared<MemoryLedger>();
+              auto budget = std::make_shared<QueryBudget>(ledger, bytes);
+              BudgetResource resource(budget);
+              bool sorted = true;
+              try {
+                KeyOrder order(&resource, keys, input.batches, input.numbers, quantum);
+                std::pmr::vector<SortRow> rows(&resource);
+                for (KeyOrder::Status status; (status = order.Step(rows, parallel)) != KeyOrder::Status::Sorted;)
+                  if (status == KeyOrder::Status::Parallel)
+                    for (std::size_t i = order.slices(); i-- > 0;)
+                      while (!order.RunSlice(i)) {}
+                CHECK(order.size() == input.rows);
+              } catch (const EngineError& error) {
+                CHECK(error.code() == ErrorCode::ResourceLimit);
+                sorted = false;
+              }
+              CHECK(ledger->stats().working_live_bytes == 0);
+              return sorted;
+            };
+            std::size_t low = 0, high = 1 << 20;
+            CHECK(sort(high, false));
+            while (high - low > 8) {
+              const auto middle = (low + high) / 2;
+              (sort(middle, false) ? high : low) = middle;
+            }
+            // Whatever part of the tables fits, the sort works.
+            for (const std::size_t more : {0, 200, 800, 3000, 9000, 20000, 60000}) CHECK(sort(high + more, true));
+          }
+}
+
+// Empty batches lie before, between and after the others, some share a batch
+// number, and the extremes of the keys lie in different batches. The keys fit
+// in one word only if every slice finds them.
+void SlicesMeasureAcrossUnevenBatches() {
+  using namespace quixote::detail;
+  const std::vector<std::size_t> sizes{0, 0, 3, 0, 0, 0, 211, 1, 0, 40, 0, 0};
+  for (const bool nulls : {false, true})
+    for (const bool reverse : {false, true})
+      for (const std::size_t low_row : {0, 100, 254})
+        for (const std::size_t quantum : {7, 64, 100}) {
+          const auto value = [&](std::size_t row, std::size_t c) {
+            const int64_t extreme = int64_t{1} << (c ? 14 : 24);
+            return row == low_row ? -extreme : row == 254 - low_row ? extreme : int64_t(row * 7 % (c ? 11 : 5));
+          };
+          const KeyBatches input(sizes, 2, nulls, reverse, value);
+          struct Row { int64_t a, b; std::size_t source; };
+          std::vector<Row> expected;
+          std::vector<std::size_t> order_of(input.rows);
+          const std::array keys{KeyOrder::Key{0, Type::Int64, false, false}, KeyOrder::Key{1, Type::Int64, true, false}};
+          std::size_t made = 0;
+          for (std::size_t b = 0; b < sizes.size(); ++b)
+            for (std::size_t r = 0; r < sizes[b]; ++r, ++made) expected.push_back({value(made, 0), value(made, 1), input.first[b] + r});
+          std::ranges::sort(expected, [](const Row& x, const Row& y) {
+            return std::tuple(x.a, -x.b, x.source) < std::tuple(y.a, -y.b, y.source);
+          });
+          auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+          BudgetResource resource(budget);
+          KeyOrder order(&resource, keys, input.batches, input.numbers, quantum);
+          std::pmr::vector<SortRow> rows(&resource);
+          FinishKeyOrder(order, rows, input.rows, true);
+          CHECK(order.compact());
+          for (std::size_t i = 0; i < input.rows; ++i) CHECK(input.first[order[i].batch] + order[i].row == expected[i].source);
+        }
+}
+
 // Half a million tied pairs once queued one range each, which took a third
 // more memory than the index and its scratch copy. The sort has to fit a
 // budget with room for those two and little else.
@@ -3141,6 +3256,8 @@ int main() {
   ConstantKeyFitsOneIndex();
   KeyOrderOrdersTiedRunsWithinTheIndexMemory();
   KeyOrderSpreadsBatchWorkOverSteps();
+  ParallelSortNeedsNoMoreThanTheSerialOne();
+  SlicesMeasureAcrossUnevenBatches();
   SortedRowsCopyWithoutRoomForTheBatchTable();
   MergeWorkspaceUsesQueryBudget();
 }

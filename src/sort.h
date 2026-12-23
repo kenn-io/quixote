@@ -179,13 +179,14 @@ class KeyOrder {
     std::size_t next = 0, count = 0;
     void Set(uint64_t differing, uint8_t skip_bits = 0);
   };
-  // Orders the runs of a range on its own, depth first. What waits is one
-  // range for each key word and not one for each run.
+  // Orders the runs of a range on its own, depth first. While a run is ordered
+  // by further words, the rest of its range waits. That rest begins where the run
+  // ends, and its place in the scratch index is free, so it keeps the rest's end,
+  // key and part. No list of waiting ranges has to grow.
   struct Walk {
     enum class Phase : uint8_t { Next, Small, Fill, Count, Scatter, Copy, Runs, Done };
-    explicit Walk(std::pmr::memory_resource* resource) : waiting(resource) {}
-    std::pmr::vector<Range> waiting;  // The rest of ranges in order by their word, whose runs are still to be found.
     Phase phase = Phase::Done;
+    std::size_t end = 0;  // Where the last range ends.
     Range range{};
     std::size_t position = 0, run_begin = 0;
     uint64_t first_word = 0, last_word = 0, differing = 0;
@@ -194,13 +195,13 @@ class KeyOrder {
     std::array<std::size_t, 256> offsets{};
   };
   void Begin(Walk& walk, const Range& range) const;
+  Entry* Scratch(Entry*& scratch) const;
   // Whether the walk is done. Otherwise the budget is used up.
   bool Continue(Walk& walk, Entry* entries, Entry*& scratch, std::size_t& budget) const;
   void FinishPasses(Walk& walk) const;
   void SortSmall(const Range& range, Entry* entries) const;
 
   struct Slice {
-    explicit Slice(std::pmr::memory_resource* resource) : walk(resource) {}
     Walk walk;  // Its offsets serve the shared passes as well.
     uint64_t differing = 0, low = 0, high = 0;
     bool ordered = false, suffix_ordered = false;
@@ -245,10 +246,12 @@ class KeyOrder {
   // The batches in source order, when they did not arrive in it.
   Entry* batch_order_ = nullptr;
   Entry* batch_scratch_ = nullptr;
-  // For slices: the first row of each batch in source order and, for each slice
-  // and key, the least and greatest word that MeasureSlice found.
+  // For slices: the batches that have rows, in source order, each with the number
+  // of rows before it. And for each slice and key, the least and greatest word
+  // that MeasureSlice found.
+  struct Start { uint64_t row; uint32_t batch; };
   bool split_ = false;
-  std::pmr::vector<uint64_t> starts_;
+  std::pmr::vector<Start> starts_;
   std::pmr::vector<std::pair<uint64_t, uint64_t>> ranges_;
   Phase phase_ = Phase::Inspect;
   Range range_{};  // What the slices order together.

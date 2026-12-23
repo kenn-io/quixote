@@ -3257,6 +3257,44 @@ Silicon.
 
 ## Sort and window throughput
 
+- **The workers prepare a parallel sort as well (#197).** In a sort of 15M orders
+  by customer and key on 16 threads, the ordering phase took about 140 ms, and
+  76 of them ran on one thread at a time. 60 ms went to finding the least and
+  greatest value of each key, which decides whether the keys share a word.
+  Another 12 ms went to writing one entry per batch into the new index. These
+  entries lie closer together than the 2 MiB pages of the index, so the first
+  write to each page made the kernel zero all 240 MB on that thread.
+
+  Slices now measure the keys. They find their rows through a table of where each
+  batch starts, so the workers touch the index first, when they fill it.
+
+  Best of six runs in milliseconds, two alternating blocks for each build, on one
+  socket of a quiet dual 64-core EPYC 7763 host against `8d82b4bf` (`-O2`, SF 10
+  Parquet, SQL collection). The cores ran at nearly the same clock rate for both
+  builds, 3.07 and 3.08 GHz on 16 threads and 2.9 and 3.0 GHz on 64.
+
+  | Orders by | Threads | Before | After | On one thread at a time |
+  | --- | ---: | ---: | ---: | ---: |
+  | Customer, order key | 16 | 213, 216 | 145, 147 | 76 to 2–3 |
+  | | 64 | 264, 266 | 189, 196 | 84–89 to 6–11 |
+  | Date, order key | 16 | 139, 139 | 104, 106 | 41–42 to 2 |
+  | | 64 | 208, 209 | 166, 169 | 46 to 4–6 |
+  | Customer | 16 | 139, 140 | 132, 133 | 14–15 to 2 |
+  | | 64 | 196, 198 | 184, 185 | 18–19 to 5–11 |
+
+  All 65 ClickBench and TPC-H SF 10 answers verify in three rounds on 32 threads.
+  ClickBench took 10.07–11.02 s before and 10.32–10.82 s after, TPC-H 1.80–1.84 s
+  and 1.76–1.84 s. Q18 looked 9% slower there. Over 48 more runs of each build its
+  medians differ by 0.9%.
+
+  If the tables for slices do not fit the query's memory, the sort goes on
+  with one thread, in the memory that a serial sort needs. Limitations:
+    - Only the first word of a sort key is ordered in parallel. Rows that tie on
+      it go to one thread. `ORDER BY o_clerk, o_orderkey` spends 4.4 of 4.6 s
+      there, because all of these strings begin alike.
+    - A sort that spills to disk still orders each run on one thread.
+    - Apple Silicon is unmeasured.
+
 - **Fit the parallel sort index in one word per row (#197).** Sorting
   15M order keys by date and key took 12–17% less time and 13% less
   CPU. Peak working memory fell from 632 to 404 MiB. The sorter already
