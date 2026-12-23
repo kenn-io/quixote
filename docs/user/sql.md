@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:24:58Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:42:33Z" }
 ---
 
 # SQL
@@ -148,6 +148,19 @@ one digit. `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_US`, `TIMESTAMP_NS` and
 while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.
+
+`INTEGER[]` is a list, `STRUCT(name VARCHAR, size INTEGER)` a struct and
+`MAP(VARCHAR, INTEGER)` a map. They can contain each other, name the type of a
+column in `CREATE TABLE`, and work in casts:
+
+- A cast converts every element, key, value or field, so
+  `prices::DECIMAL(9,2)[]` works on a list of text.
+- The fields of a struct go by name. A field that the value does not have becomes
+  null, and one that the type does not have is left out.
+- `TRY_CAST` makes only the element or field null that it cannot convert. A map
+  becomes null if one of its keys cannot be converted.
+- There is no cast between nested types and text, and no array of a fixed size.
+  `x::INTEGER[2]` is an error; `(x::INTEGER[])[2]` reads the second element.
 
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
@@ -369,6 +382,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
   `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
   `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- A list of column names after an alias can be shorter than the columns. In
+  `FROM sales AS s(day)` the other columns keep their names. The same holds for
+  `WITH s(day) AS (...)` and `CREATE VIEW s(day) AS ...`.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
@@ -529,6 +545,9 @@ is refused too.
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
   in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
   `WHERE` if no outer join is around it.
+- An alias after a join in parentheses makes one table of it:
+  `SELECT q.day FROM (sales JOIN shops USING (shop)) AS q`. The names `sales` and
+  `shops` do not reach outside. If both have a column `id`, the second is `q.id_1`.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
@@ -592,6 +611,10 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
+- **Large constants.** An argument of `range` or `generate_series` and the
+  default of `lag` or `lead` are computed while SQL plans the statement. That can
+  take up to 16 MiB for each of them, enough for a text of about 3 million
+  characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
   limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
   under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and

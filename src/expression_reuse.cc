@@ -43,6 +43,7 @@ class Numbering {
     if (const auto known = numbers.find(&e); known != numbers.end()) return known->second;
     const auto operand = [&](const auto& part) { return part ? Of(*part) : RepeatedParts::kNone; };
     Kind kind{&e, {operand(e.left), operand(e.right), operand(e.otherwise)}, {}, Work(e), RepeatedParts::kNone};
+    // Not the casts of the parts of a nested value: they read another value in each cast.
     for (const auto& field : e.fields) kind.fields.push_back(Of(*field));
     size_t hash = std::hash<std::string>{}(e.text);
     const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 0x9e3779b97f4a7c15ULL; hash ^= hash >> 29; };

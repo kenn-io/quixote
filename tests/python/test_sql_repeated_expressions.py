@@ -44,6 +44,15 @@ def test_an_error_in_a_repeated_part_counts_only_where_it_is_used(table):
         rows(f"SELECT max(CASE WHEN x > 17 THEN r END) AS a, min(r) AS b FROM {part}", table)
 
 
+def test_casts_of_two_lists_do_not_share_their_elements():
+    # Both casts turn the elements into text in the same way. With one element for each row, the
+    # elements of a batch are also as many as its rows.
+    table = pa.table({"a": pa.array([[i] for i in range(100)]), "b": pa.array([[i * 1000] for i in range(100)])})
+    expected = [([str(i)], [str(i * 1000)], [str(i)], [str(i * 1000)]) for i in range(100)]
+    assert rows("SELECT CAST(a AS VARCHAR[]) AS a, CAST(b AS VARCHAR[]) AS b, CAST(a AS VARCHAR[]) AS c, "
+                "CAST(b AS VARCHAR[]) AS d FROM t", table) == expected
+
+
 # Without kept results these need 520 KiB, or 670 with groups, and 2.6 or 2.8 MiB for text.
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("part,functions,limit", [

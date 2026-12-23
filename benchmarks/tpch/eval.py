@@ -700,9 +700,10 @@ def main() -> None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n")
     s = report["summary"]
-    for q in report["queries"]:
-        if q["status"] != "pass":
-            print(f"{q['error']}\nQuery {q['query']} failed.", file=sys.stderr)
+    failed = [q for q in report["queries"] if q["status"] != "pass"]
+    if failed:
+        # A suite records only the end of this, so all names are in the last line.
+        print(*(q["error"] for q in failed), " ".join(f"Query {q['query']} failed." for q in failed), sep="\n", file=sys.stderr)
     unsafe = s["simd_ok"] is False
     if unsafe:
         print(f"SIMD audit: {s['simd_status']}", file=sys.stderr)

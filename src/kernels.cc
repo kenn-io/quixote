@@ -181,6 +181,12 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
   if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
   if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
+  if (!expr.part_casts.empty()) {
+    const auto converts = [](const auto& cast) { return cast->op != Op::CastPart && cast->op != Op::TypedNull; };
+    if (std::ranges::count_if(expr.part_casts, converts) == 1)
+      return FailureMessage(**std::ranges::find_if(expr.part_casts, converts));
+    return "invalid cast: a value cannot be converted to " + expr.type.ToString();
+  }
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -256,6 +262,8 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     return {.scalar = expr.value, .string_literal = expr.text};
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
+  // This depends on the cast around it and not only on the rows, so it is never kept.
+  if (expr.op == Op::CastPart) return scratch.parts[expr.column];
   const auto compute = [&] { return Compute(scratch, expr, batch, begin, count, selection, narrow_decimals); };
   if (scratch.reuse) {
     const auto id = scratch.reuse->Repeats(expr, {begin, count, selection, narrow_decimals});
