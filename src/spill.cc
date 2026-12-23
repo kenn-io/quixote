@@ -38,9 +38,10 @@ HANDLE Native(SpillHandle file) { return reinterpret_cast<HANDLE>(file); }
 [[noreturn]] void LinkError(const std::filesystem::path& link, const std::filesystem::path& directory) {
   auto message = "spill open directory: " + PathText(link) + " is a link";
   std::error_code error;
-  if (std::filesystem::exists(link, error)) {
+  if (std::filesystem::is_directory(link, error)) {
     const auto resolved = std::filesystem::weakly_canonical(directory, error);
-    if (!error) message += ", pass the resolved path " + PathText(resolved);
+    // Windows treats some folders as links that resolve to themselves.
+    if (!error && resolved != directory) message += ", pass the resolved path " + PathText(resolved);
   }
   throw EngineError(ErrorCode::IO, message);
 }

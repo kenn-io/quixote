@@ -328,10 +328,12 @@ def test_runtime_spill_directory_access(tmp_path):
         assert str(error.value).endswith(str(resolved.resolve()))
     assert not (directory / "below").exists()
     qe.Runtime(spill_directory=(link / "below").resolve()).close()
-    broken = tmp_path / "broken"
-    broken.symlink_to(tmp_path / "nowhere", target_is_directory=True)
-    with pytest.raises(OSError, match="broken is a link$"):
-        qe.Runtime(spill_directory=broken)
+    # No path to suggest: these links do not lead to a directory.
+    (tmp_path / "file").write_text("")
+    for name, target in (("broken", "nowhere"), ("to_file", "file")):
+        (tmp_path / name).symlink_to(tmp_path / target)
+        with pytest.raises(OSError, match=f"{name} is a link$"):
+            qe.Runtime(spill_directory=tmp_path / name)
     (directory / "below").rmdir()
     directory.chmod(0o500)
     try:
