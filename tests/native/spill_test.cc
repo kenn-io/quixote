@@ -576,10 +576,11 @@ void CheckPrepareMergeHeadroomSpill(const std::filesystem::path& directory) {
 // by strings goes to disk. Every query must finish within its limit.
 //
 // The engine works with shares of the limit, so the sizes below are 64ths of it
-// and a small limit tests the same rules with less data. Two bounds are fixed: a
-// key is long from 16 KiB on, and each expression reserves room for 32,768 rows,
-// about 4 MiB. So with a much smaller limit most cases would spill for lack of
-// room and no longer test their own rule.
+// and a small limit tests the same rules with less data. Two bounds do not shrink
+// with it: a key over 16 KiB is always long, and an operation in an expression
+// reserves room for 32,768 rows, about 4 MiB. So with a much smaller limit most
+// cases would spill for lack of room and no longer test their own rule. The cases
+// that stay in memory leave too little room for a text column counted twice.
 void CheckLargeTable(const std::filesystem::path& directory) {
   constexpr size_t mib = 1 << 20;
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 30);
@@ -588,7 +589,7 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     key.resize(bytes, 'x');
     return key;
   };
-  // A longer key that comes after `after` 64ths of the others. Its length is `size` 64ths and `bytes`.
+  // A longer key, after other keys of `after` 64ths of the limit. Its length is `size` 64ths and `bytes`.
   struct Extra { size_t after, size; int64_t bytes = 0; };
   struct Case {
     size_t size;
@@ -609,12 +610,12 @@ void CheckLargeTable(const std::filesystem::path& directory) {
   std::vector<Expr> copies;
   for (int i = 0; i < 5; ++i) copies.push_back(Col("k").Alias("k" + std::to_string(i)));
   for (const auto& test : {
-           Case{24, {}, k, false},
+           Case{.size = 30, .keys = k, .spills = false, .batch = 10},
            // The room for expressions fits beside small batches of text, but not beside large ones.
            Case{.size = 24, .keys = computed, .spills = false, .batch = 1},
            Case{.size = 24, .keys = computed, .spills = true, .batch = 20},
-           Case{.size = 24, .keys = k, .spills = false, .more = {Col("v").Sum().Alias("s"), Col("k").Length().Max().Alias("l")}, .batch = 1},
-           Case{.size = 20, .keys = k, .spills = false, .filter = Col("k").Length().NotEqual(Lit(int64_t{0})), .batch = 1, .limit = 24 * mib},
+           Case{.size = 24, .keys = k, .spills = false, .more = {Col("v").Sum().Alias("s"), Col("k").Length().Max().Alias("l")}},
+           Case{.size = 20, .keys = k, .spills = false, .filter = Col("k").Length().NotEqual(Lit(int64_t{0})), .batch = 4, .limit = 24 * mib},
            // A quarter of the limit stays free for the rest of the query.
            Case{44, {}, k, true},
            Case{90, {}, k, true},
