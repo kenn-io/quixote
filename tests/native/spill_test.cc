@@ -607,8 +607,12 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     size_t limit = 16 * mib;
   };
   const std::vector<Expr> k{Col("k")}, computed{Col("k"), Col("v").Multiply(Lit(int64_t{0})).Alias("z")};
-  std::vector<Expr> copies;
+  std::vector<Expr> copies, numbers;
   for (int i = 0; i < 5; ++i) copies.push_back(Col("k").Alias("k" + std::to_string(i)));
+  for (int i = 0; i < 4; ++i) {
+    const auto n = std::to_string(i);
+    for (const auto& e : {Col("v").Sum().Alias("s" + n), Col("v").Min().Alias("i" + n), Col("v").Max().Alias("a" + n)}) numbers.push_back(e);
+  }
   for (const auto& test : {
            Case{.size = 30, .keys = k, .spills = false, .batch = 10},
            // The room for expressions fits beside small batches of text, but not beside large ones.
@@ -616,8 +620,14 @@ void CheckLargeTable(const std::filesystem::path& directory) {
            Case{.size = 24, .keys = computed, .spills = true, .batch = 20},
            Case{.size = 24, .keys = k, .spills = false, .more = {Col("v").Sum().Alias("s"), Col("k").Length().Max().Alias("l")}},
            Case{.size = 20, .keys = k, .spills = false, .filter = Col("k").Length().NotEqual(Lit(int64_t{0})), .batch = 4, .limit = 24 * mib},
+           // Below a quarter of the limit no table goes to disk, also if it may not grow large.
+           Case{11, {}, {Col("k").Lower()}, false},
            // A quarter of the limit stays free for the rest of the query.
-           Case{44, {}, k, true},
+           Case{.size = 40, .keys = k, .spills = true, .batch = 1},
+           // Short keys take less room than the arrays beside them, which need more when they double.
+           Case{.size = 14, .keys = k, .spills = true, .more = numbers, .batch = 1, .length = 100},
+           // The keys of one group are long together, even if each alone is not.
+           Case{.size = 23, .keys = {copies[0], copies[1]}, .spills = true, .batch = 1, .length = 12'000},
            Case{90, {}, k, true},
            // A flush takes copies of its longest key. They must fit beside the table.
            Case{22, {{0, 28}}, k, true},
@@ -653,8 +663,9 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     }
     for (size_t i = 0; i < 5; ++i) for (size_t n = i; n < 5; ++n) keys.push_back(name(i, length));
     std::vector<Batch> batches;
-    for (size_t first = 0; first < keys.size(); first += 16) {
-      const auto rows = std::min<size_t>(16, keys.size() - first);
+    const size_t step = std::max<size_t>(16, part / length / 2);
+    for (size_t first = 0; first < keys.size(); first += step) {
+      const auto rows = std::min(step, keys.size() - first);
       const auto text = MakeStrings(budget, rows, test.offset_width, [&](size_t i) -> StringValue { return keys[first + i]; });
       const auto word = MakeStrings(budget, rows, 4, [&](size_t) -> StringValue { return "word"; });
       std::vector<Cell> values;
@@ -670,7 +681,12 @@ void CheckLargeTable(const std::filesystem::path& directory) {
       if (test.filter) input = input.Filter(*test.filter);
       std::vector<Expr> values{CountRows().Alias("n")};
       values.insert(values.end(), test.more.begin(), test.more.end());
-      const auto result = input.GroupBy(test.keys, values).Sort(test.order).Limit(test.rows).Collect({.max_contexts = 1});
+      const auto result = input.GroupBy(test.keys, values).Sort(test.order).Limit(test.rows)
+          .Collect({.max_contexts = 1, .profile = true});
+      // The sort of many groups can spill too, and would hide a table that did not.
+      const auto profile = result.profile();
+      const auto group = std::ranges::find(profile->operators, "GroupBy", &OperatorProfile::name);
+      CHECK(group != profile->operators.end() && (group->spill_bytes_written > 0) == test.spills);
       auto counts = Values(result, test.keys.size());
       CHECK(counts.size() == test.rows);
       counts.resize(5);
@@ -681,7 +697,6 @@ void CheckLargeTable(const std::filesystem::path& directory) {
     }
     LargestTextBatch().store(previous);
     const auto stats = runtime->stats();
-    CHECK((stats.total_spilled_bytes > 0) == test.spills);
     CHECK(stats.peak_working_bytes <= limit && stats.working_live_bytes == 0 && stats.spilled_bytes == 0);
   }
   CHECK(std::filesystem::is_empty(directory));
