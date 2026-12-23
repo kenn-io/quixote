@@ -774,6 +774,22 @@ class Parser {
     return left;
   }
 
+  // SELECT * FROM `from`, which has `depth`.
+  QueryAst SelectAll(std::shared_ptr<TableRefAst> from, uint32_t depth, Position pos) {
+    SelectAst sel;
+    sel.pos = pos;
+    SelectItemAst star;
+    star.expr.kind = ExprKind::Star;
+    star.expr.pos = pos;
+    sel.items.push_back(std::move(star));
+    sel.from = std::move(from);
+    QueryAst query;
+    query.pos = pos;
+    query.body = std::move(sel);
+    FinalizeQuery(query, depth, 0);
+    return query;
+  }
+
   QueryAst ParseQueryTerm() {
     if (MatchSym("(")) {
       const Position p = Peek().pos;
@@ -790,18 +806,7 @@ class Parser {
       from->parenthesized = true;
       from->subquery = std::make_shared<QueryAst>(std::move(inner));
       SetNesting(*from);
-      SelectAst sel;
-      sel.pos = p;
-      SelectItemAst star;
-      star.expr.kind = ExprKind::Star;
-      star.expr.pos = p;
-      sel.items.push_back(std::move(star));
-      sel.from = std::move(from);
-      QueryAst wrapped;
-      wrapped.pos = p;
-      wrapped.body = std::move(sel);
-      FinalizeQuery(wrapped, inner_depth, 0);
-      return wrapped;
+      return SelectAll(std::move(from), inner_depth, p);
     }
     if (AtKw("values")) return ParseValues();
     if (AtKw("table")) return ParseTableStatement();
@@ -1291,7 +1296,19 @@ class Parser {
       // Parenthesized join tree: FROM (a JOIN b ON ...) or FROM ((SELECT ...) a JOIN b ON ...)
       auto inner = ParseFromClause();
       ExpectSym(")");
-      return inner;
+      if (inner->kind != TableRefKind::Join || inner->comma_join) return inner;
+      auto alias = ParseOptionalTableAlias();
+      if (alias.empty()) return inner;
+      // With an alias the join is one table: (a JOIN b ON ...) AS q is (SELECT * FROM a JOIN b ON ...) AS q.
+      const auto depth = inner->ast_depth;
+      auto ref = std::make_shared<TableRefAst>();
+      ref->kind = TableRefKind::Subquery;
+      ref->pos = p;
+      ref->subquery = std::make_shared<QueryAst>(SelectAll(std::move(inner), depth, p));
+      SetNesting(*ref);
+      ref->alias = std::move(alias);
+      if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+      return ref;
     }
     // DuckDB-style Parquet file, directory, or glob literal: FROM 'data/*.parquet' [AS alias]
     if (Peek().kind == TokKind::String) {
@@ -1831,13 +1848,19 @@ class Parser {
     return ParsePostfix();
   }
 
-  ExprAst ParseTypeRef(Position p, ExprAst value) {
+  // CAST(value AS type), after AS or the two colons.
+  QUIXOTE_OWN_FRAME ExprAst ParseTypeRef(Position p, ExprAst value) {
+    DepthGuard g(depth_, p);
     ExprAst cast;
     cast.kind = ExprKind::Cast;
     cast.pos = p;
     cast.args.push_back(std::move(value));
+    const auto pos = Peek().pos;
     std::string type_name = detail::FoldAscii(ParseIdent());
-    if (type_name == "double" && MatchKw("precision")) type_name = "double precision";
+    std::optional<Type> nested;
+    if ((type_name == "struct" || type_name == "row" || type_name == "map") && MatchSym("(")) {
+      nested = ParseNestedType(type_name == "map", pos);
+    } else if (type_name == "double" && MatchKw("precision")) type_name = "double precision";
     else if (type_name == "character" && MatchKw("varying")) type_name = "character varying";
     else if (type_name == "timestamp" && MatchKw("with")) {
       ExpectKw("time");
@@ -1861,8 +1884,52 @@ class Parser {
       }
     }
     cast.text = std::move(type_name);
+    // x::T[1] is not the first element of x::T, neither in DuckDB nor in PostgreSQL.
+    while (AtSym("[")) {
+      if (!nested) nested = ParseSqlType(cast);
+      Advance();
+      if (!MatchSym("]"))
+        Fail(Peek().pos, "a type takes only empty brackets, as in INTEGER[]; to read an element, write (x::type)[1]");
+      nested = NestedType(pos, [&] { return Type::List(*nested); });
+    }
+    if (nested) {
+      cast.args.resize(1);
+      cast.text = nested->ToString();
+      cast.resolved_type = std::make_shared<const Type>(std::move(*nested));
+    }
     FinalizeExpr(cast);
     return cast;
+  }
+
+  template <class Make>
+  static Type NestedType(Position pos, const Make& make) {
+    try {
+      return make();
+    } catch (const EngineError& error) {
+      Fail(pos, error.what());
+    }
+  }
+
+  // The type of a column, a field or the like, without a value.
+  QUIXOTE_OWN_FRAME Type ParseType() {
+    ExprAst none;
+    none.pos = Peek().pos;
+    return ParseSqlType(ParseTypeRef(Peek().pos, std::move(none)));
+  }
+
+  // STRUCT(name type, ...) or MAP(key, value), after the bracket.
+  QUIXOTE_OWN_FRAME Type ParseNestedType(bool map, Position pos) {
+    std::vector<Field> fields;
+    do {
+      const auto place = Peek().pos;
+      std::string name = map ? (fields.size() ? "value" : "key") : ParseIdent();
+      if (!map && std::ranges::any_of(fields, [&](const Field& f) { return detail::FoldAscii(f.name) == detail::FoldAscii(name); }))
+        Fail(place, "two fields of the struct have the name '" + name + "'");
+      fields.push_back({std::move(name), ParseType(), !map || !fields.empty(), {}});
+    } while (MatchSym(","));
+    ExpectSym(")");
+    if (map && fields.size() != 2) Fail(pos, "MAP takes the types of its keys and values, as in MAP(VARCHAR, INTEGER)");
+    return NestedType(pos, [&] { return map ? Type::Map(std::move(fields[0]), std::move(fields[1])) : Type::Struct(std::move(fields)); });
   }
 
   ExprAst ParsePostfix() {

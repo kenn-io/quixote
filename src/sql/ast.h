@@ -398,6 +398,10 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver = {},
                     std::optional<int64_t> statement_time_us = std::nullopt);
 
+// The same for the text of a statement. Parsing is part of the statement, for a cancel.
+Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
+               const TableResolver& resolver = {});
+
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
                                     ExecutionOptions options,
@@ -405,6 +409,10 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::function<bool()>& cancelled = {},
                                     const TableResolver& resolver = {},
                                     std::optional<int64_t> statement_time_us = std::nullopt);
+
+// Runs the statements one after the other, each of which commits on its own. Returns the result of the last.
+SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
+                                 ExecutionOptions options, const TableResolver& resolver = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"

@@ -126,7 +126,8 @@ class OneBatch final : public BatchSource {
 
 void JoinReleasesBuildRowsOutsidePublication() {
   // A join with nothing left to compute after it hands its rows straight to the sink. At its end it
-  // drops the build rows, and here their release cancels the session.
+  // drops the build rows, and here their release cancels the session. The hook runs after the task,
+  // so a lock held at the release would not show. This checks that the write ends as cancelled.
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   for (const std::size_t workers : {1, 2}) {
     auto runtime = MakeTestRuntime({workers, 1, 4 << 20});

@@ -292,6 +292,19 @@ thread.start()
 held.wait()
 ends(os.fork())
 thread.join()""",
+    # One of them can hold the lock that a statement needs first, and the child does not have that thread.
+    "other threads cancel": """
+def cancel():
+    while True: session.cancel()
+for _ in range(3): in_daemon(cancel)
+for _ in range(20):
+    child = os.fork()
+    if child == 0:
+        signal.alarm(20)
+        try: session.sql("SELECT 1")
+        except ValueError as error: os._exit(0 if "after fork" in str(error) else 2)
+        os._exit(3)
+    assert os.waitpid(child, 0)[1] == 0""",
     "source forks": """
 class Forking(Blocked):
     def __next__(self):

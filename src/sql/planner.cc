@@ -9,8 +9,10 @@
 #include "runtime.h"
 #include "scan_predicate.h"
 #include "shared_subplan.h"
+#include "window.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <exception>
@@ -110,15 +112,27 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
   return Table::FromBatches(std::move(schema), {std::move(batch)});
 }
 
+std::string TooManyNames(size_t names, size_t columns) {
+  return "column alias list has " + std::to_string(names) + " names, but there " + (columns == 1 ? "is" : "are") + " only " +
+         std::to_string(columns) + (columns == 1 ? " column" : " columns");
+}
+
+namespace {
+// The columns of a view or a WITH query that has `names`, where `list` follows the alias of a reference to it.
+std::vector<std::string> NamesOfReference(std::vector<std::string> names, const std::vector<std::string>* list) {
+  if (!list) return names;
+  if (names.size() < list->size()) names.resize(list->size());
+  std::ranges::copy(*list, names.begin());
+  return names;
+}
+}  // namespace
+
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
                     const std::vector<std::string>* override_names) {
   const auto& sc = q.schema();
-  if (override_names && !override_names->empty() && override_names->size() != sc.fields.size()) {
-    throw EngineError(ErrorCode::Invalid,
-                      "column alias list has " + std::to_string(override_names->size()) +
-                          " names, expected " + std::to_string(sc.fields.size()));
-  }
+  const size_t named = override_names ? override_names->size() : 0;
+  if (named > sc.fields.size()) throw EngineError(ErrorCode::Invalid, TooManyNames(named, sc.fields.size()));
   std::vector<Expr> proj;
   proj.reserve(sc.fields.size());
   out_cols.clear();
@@ -126,7 +140,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   const std::string fq = detail::FoldAscii(qualifier);
   for (size_t i = 0; i < sc.fields.size(); ++i) {
     const auto& f = sc.fields[i];
-    std::string disp = (override_names && !override_names->empty()) ? (*override_names)[i] : f.name;
+    std::string disp = i < named ? (*override_names)[i] : f.name;
     std::string phys = st.FreshCol("__c");
     proj.push_back(Col(f.name).Alias(phys));
     out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, f.type, f.nullable, false});
@@ -222,7 +236,11 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
                 const std::vector<std::string>& paths) {
   auto& opened = st.file_scans[{format, paths}];
   if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
-  Query q = hooks.scan(st.session, paths);
+  if (!st.left_open) st.left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
+  std::shared_ptr<const detail::OpenedFiles> left;
+  if (st.left_open)
+    if (const auto it = st.left_open->find({format, paths}); it != st.left_open->end()) left = it->second;
+  Query q = hooks.scan(st.session, paths, left);
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }
@@ -338,12 +356,10 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
   std::vector<ColumnRef> out_cols;
   out_cols.reserve(ncols);
   const std::string fq = detail::FoldAscii(qualifier);
+  const size_t named = col_aliases ? col_aliases->size() : 0;
+  if (named > ncols) Fail(pos, TooManyNames(named, ncols));
   for (size_t c = 0; c < ncols; ++c) {
-    std::string disp = (col_aliases && !col_aliases->empty())
-                           ? (col_aliases->size() == ncols
-                                  ? (*col_aliases)[c]
-                                  : (Fail(pos, "column alias count mismatch in VALUES"), std::string{}))
-                           : ("col" + std::to_string(c + 1));
+    std::string disp = c < named ? (*col_aliases)[c] : "col" + std::to_string(c + 1);
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
     std::vector<size_t> col_untyped_params;
@@ -458,12 +474,9 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
   Relation inner = PlanQuery(st, std::get<QueryAst>(parsed->statement.body));
-  // Apply view's own column aliases first, then table-ref aliases if provided.
-  const auto* eff_aliases = (col_aliases && !col_aliases->empty())
-                                ? col_aliases
-                                : (!v.column_aliases.empty() ? &v.column_aliases : nullptr);
+  const auto names = NamesOfReference(v.column_aliases, col_aliases);
   std::vector<ColumnRef> cols;
-  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, eff_aliases);
+  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, &names);
   for (size_t i = 0; i < cols.size() && i < inner.columns.size(); ++i) cols[i].untyped_null = inner.columns[i].untyped_null;
   return {std::move(q), std::move(cols)};
 }
@@ -478,9 +491,10 @@ struct ActiveLookup {
 };
 thread_local const ActiveLookup* active_lookup = nullptr;
 
-// Asks the host for `ref`, once per statement. An error of the host reaches the caller as it is.
+// Asks the host for `ref`, once per statement. An error of the host reaches the caller as it is, unless the
+// statement was cancelled.
 const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref,
-                                                   const detail::CatalogFunction& function) {
+                                                   Catalog& catalog) {
   const PlannerState::HostTables::key_type key{detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema),
                                                detail::FoldAscii(ref.name)};
   if (const auto found = st.host_tables->find(key); found != st.host_tables->end()) return found->second;
@@ -491,12 +505,11 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
     explicit Scope(const ActiveLookup& lookup) { active_lookup = &lookup; }
     ~Scope() { active_lookup = active_lookup->outer; }
   };
-  std::optional<Query> query;
-  {
+  const auto query = st.statement.AskHost([&](const BindContext& context) {
     const ActiveLookup lookup{&st.session, &key, active_lookup};
     const Scope scope(lookup);
-    query = function(ref.schema, ref.name);
-  }
+    return catalog.ResolveTable(context, ref.schema, ref.name);
+  });
   if (!query) Fail(ref.pos, "unknown table or view: " + display);
   if (!detail::QueryAccess::BelongsTo(st.session, *query))
     Fail(ref.pos, "table '" + display + "' does not belong to this session");
@@ -518,8 +531,8 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       for (const auto& cte : *it) {
         if (cte.folded_name == folded_name) {
           std::vector<ColumnRef> cols;
-          const auto* eff = aliases ? aliases : (cte.output_names.empty() ? nullptr : &cte.output_names);
-          Query q = RenameToFresh(st, cte.query, disp_qual, cols, eff);
+          const auto names = NamesOfReference(cte.output_names, aliases);
+          Query q = RenameToFresh(st, cte.query, disp_qual, cols, &names);
           for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) {
             cols[i].untyped_null = cte.untyped_nulls[i];
             if (i < cte.untyped_param_lists.size()) cols[i].untyped_params = cte.untyped_param_lists[i];
@@ -560,7 +573,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name + "; use CREATE TEMP VIEW");
     }
     if (!st.in_persistent_view && st.table_resolver && *st.table_resolver) {
-      if (auto resolved = (*st.table_resolver)(ref.name)) {
+      if (auto resolved = st.statement.AskHost([&](const BindContext&) { return (*st.table_resolver)(ref.name); })) {
         if (!detail::QueryAccess::BelongsTo(st.session, *resolved)) {
           Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
         }
@@ -1707,19 +1720,50 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
   return names;
 }
 
-// Apply Window stages to `rel` for collected WindowBindings starting at `start`.
+// Adds the windows from `start` on to `rel`. Functions over the same partitions and order share a
+// sort, whatever their frames are. So do totals of whole partitions with functions that order them.
 void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
-  if (start >= windows.size()) return;
-  // Execute each window binding (or group bindings sharing identical spec).
+  struct Function {
+    const WindowBinding* binding;
+    bool whole = false;  // Has no order of its own, and takes the whole partition in that of others.
+  };
+  using Functions = std::vector<Function>;
+  std::vector<Functions> stages;
   for (size_t i = start; i < windows.size(); ++i) {
-    const auto& wb = windows[i];
+    const auto same = std::ranges::find_if(stages, [&](const auto& stage) {
+      return SameWindowKeys(*stage.front().binding->spec, *windows[i].spec, &rel.columns);
+    });
+    if (same == stages.end()) stages.push_back({{&windows[i]}});
+    else same->push_back({&windows[i]});
+  }
+  for (auto& totals : stages) {
+    const auto& spec = *totals.front().binding->spec;
+    if (spec.partition_by.empty() || !spec.order_by.empty()) continue;
+    const auto ordered = std::ranges::find_if(stages, [&](const auto& stage) {
+      return !stage.empty() && !stage.front().binding->spec->order_by.empty() &&
+             std::ranges::equal(stage.front().binding->spec->partition_by, spec.partition_by, [&](const auto& a, const auto& b) {
+               return AstStructurallyEqual(a, b, &rel.columns);
+             });
+    });
+    if (ordered == stages.end()) continue;
+    std::erase_if(totals, [&](const Function& function) {
+      if (function.binding->spec->frame) return false;
+      const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, {}, {}, {function.binding->win_expr}).upstream;
+      if (!detail::IgnoresOrder(plan->upstream->schema, plan->window->functions[0])) return false;
+      ordered->push_back({function.binding, true});
+      return true;
+    });
+  }
+  std::erase_if(stages, [](const auto& stage) { return stage.empty(); });
+  for (const auto& stage : stages) {
+    const auto& keys = *stage.front().binding->spec;
     std::vector<std::string> part_names;
     std::vector<SortKey> order_keys;
     std::vector<Expr> pre_proj;
     for (const auto& c : rel.columns) pre_proj.push_back(Col(c.physical));
     bool added_temp = false;
 
-    for (const auto& pe : wb.spec->partition_by) {
+    for (const auto& pe : keys.partition_by) {
       auto bv = BindExpr(st, pe, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
@@ -1732,7 +1776,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       }
     }
     std::optional<Type> order_type;
-    for (const auto& oe : wb.spec->order_by) {
+    for (const auto& oe : keys.order_by) {
       auto bv = BindExpr(st, oe.expr, rel.columns);
       if (bv.is_untyped_null) bv = DefaultUntypedNull(st, std::move(bv), Type::Int32);
       if (!order_type) order_type = bv.type;
@@ -1746,10 +1790,45 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
       }
       order_keys.push_back({std::move(col_name), oe.descending, oe.nulls_first});
     }
-    auto frame = BindWindowFrame(st, *wb.spec, rel.columns, order_type);
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
-    rel.query = rel.query.Window(std::move(part_names), std::move(order_keys), {wb.win_expr}, std::move(frame));
-    rel.columns.push_back({"", "", wb.physical, detail::FoldAscii(wb.physical), wb.physical, wb.result_type, true, true});
+
+    // Without partitions one function that needs a single thread would keep the others there too.
+    // Those of each kind get a window, which costs one more sort.
+    std::array<Functions, 2> parts;
+    for (const auto& function : stage) {
+      bool ranges = false;
+      if (part_names.empty() && stage.size() > 1) {
+        const auto& binding = *function.binding;
+        const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
+                                             {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
+        ranges = detail::RunsOnRanges(plan->upstream->schema, *plan->window);
+      }
+      parts[ranges ? 0 : 1].push_back(function);
+    }
+    for (const auto& part : parts) {
+      if (part.empty()) continue;
+      std::vector<Functions> frames;
+      for (const auto& function : part) {
+        const auto same = std::ranges::find_if(frames, [&](const auto& frame) {
+          return frame.front().whole == function.whole &&
+                 SameWindowFrame(*frame.front().binding->spec, *function.binding->spec, &rel.columns);
+        });
+        if (same == frames.end()) frames.push_back({function});
+        else same->push_back(function);
+      }
+      std::vector<detail::FramedExpressions> calls;
+      for (const auto& frame : frames) {
+        auto& call = calls.emplace_back();
+        call.frame = frame.front().whole ? WindowFrame{WindowFrame::Unit::Range, std::nullopt, std::nullopt}
+                                         : BindWindowFrame(st, *frame.front().binding->spec, rel.columns, order_type);
+        for (const auto& function : frame) call.expressions.push_back(function.binding->win_expr);
+      }
+      rel.query = detail::QueryAccess::Window(rel.query, part_names, order_keys, std::move(calls));
+      for (const auto& frame : frames)
+        for (const auto& [binding, whole] : frame)
+          rel.columns.push_back({"", "", binding->physical, detail::FoldAscii(binding->physical), binding->physical,
+                                 binding->result_type, true, true});
+    }
     if (added_temp) {
       std::vector<Expr> clean;
       for (const auto& c : rel.columns) clean.push_back(Col(c.physical));
@@ -3567,14 +3646,12 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
 }
 
 std::vector<std::string> CteColumnNames(const CteAst& cte, const Relation& rel) {
-  if (cte.column_aliases.empty()) {
-    std::vector<std::string> names;
-    for (const auto& c : rel.columns) names.push_back(c.name);
-    return names;
-  }
-  if (cte.column_aliases.size() != rel.columns.size())
-    Fail(cte.pos, "CTE '" + cte.name + "' column alias count mismatch");
-  return cte.column_aliases;
+  std::vector<std::string> names;
+  for (const auto& c : rel.columns) names.push_back(c.name);
+  if (cte.column_aliases.size() > names.size())
+    Fail(cte.pos, "CTE '" + cte.name + "': " + TooManyNames(cte.column_aliases.size(), names.size()));
+  std::ranges::copy(cte.column_aliases, names.begin());  // the other columns keep their names
+  return names;
 }
 
 CteEntry MakeCteEntry(const CteAst& cte, const Relation& rel) {
@@ -3917,13 +3994,12 @@ TableResolver CachedResolver(const TableResolver& resolver) {
 
 }  // namespace
 
-Query PlanStatement(const Session& session, const StatementAst& stmt,
-                    const std::map<std::string, Query>& tables,
-                    const std::vector<BoundParam>& params,
-                    const TableResolver& resolver,
-                    std::optional<int64_t> statement_time_us) {
+namespace {
+Query PlanAs(const detail::ActiveStatement& statement, const Session& session, const StatementAst& stmt,
+             const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
+             const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
   const auto cached = CachedResolver(resolver);
-  PlannerState st{session, tables, params};
+  PlannerState st{session, statement, tables, params};
   if (statement_time_us) st.statement_time_us = *statement_time_us;
   st.table_resolver = cached ? &cached : nullptr;
   if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
@@ -3956,6 +4032,24 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
     }
   }
   throw EngineError(ErrorCode::Invalid, "DDL/COPY statements must be run through Session::Execute()");
+}
+}  // namespace
+
+Query PlanStatement(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params,
+                    const TableResolver& resolver,
+                    std::optional<int64_t> statement_time_us) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
+  });
+}
+
+Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
+               const TableResolver& resolver) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return PlanAs(statement, session, ParseStatement(text), tables, {}, resolver, std::nullopt);
+  });
 }
 
 // Resolves a DDL target to (catalog, schema). Unknown catalogs and schemas fail
@@ -4321,6 +4415,14 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const Statemen
   return out;
 }
 
+// Plans a query that runs while the planner's state is still there. What registering files has
+// left for other tables is dropped first.
+Query PlanToRun(PlannerState& st, const QueryAst& ast) {
+  Query query = PlanQuery(st, ast).query;
+  st.left_open.reset();
+  return query;
+}
+
 struct PreparedInsert {
   DdlTarget target;
   Schema schema;  // the table's, which inserted rows take
@@ -4364,7 +4466,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     produced = select->items.size();
   } else {
     std::vector<std::vector<Type>>* inferred = std::exchange(st.inferred_params, nullptr);
-    PlannerState probe{st.session, st.per_call_tables, st.params, st.catalog};
+    PlannerState probe{st.session, st.statement, st.per_call_tables, st.params, st.catalog};
     probe.table_resolver = st.table_resolver;
     probe.host_tables = st.host_tables;
     std::vector<std::vector<Type>> discard(inferred ? inferred->size() : 0);
@@ -4385,6 +4487,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       throw;
     }
     st.inferred_params = inferred;
+    st.left_open = std::move(probe.left_open);
   }
   if (produced != source_count)
     Fail(ins.pos, "INSERT has " + std::to_string(source_count) + " target columns but its query returns " +
@@ -4440,7 +4543,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     }
     return {std::move(target), std::move(schema), std::move(src.query)};
   }
-  Query query = PlanQuery(st, rows).query;
+  Query query = PlanToRun(st, rows);
   st.insert_values = nullptr;
   return {std::move(target), std::move(schema), std::move(query)};
 }
@@ -4474,51 +4577,63 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
   return cat.DropVisible(VisibleSchema(cat, catalog, schema, pos), name, kind, cancelled);
 }
 
+static Query PlanExplainedAs(const detail::ActiveStatement& statement, const Session& session, const ExplainAst& explain,
+                             const std::map<std::string, Query>& tables, const std::vector<BoundParam>& params,
+                             const TableResolver& resolver) {
+  const auto cached = CachedResolver(resolver);
+  PlannerState st{session, statement, tables, params};
+  st.table_resolver = cached ? &cached : nullptr;
+  return PlanQuery(st, *explain.query).query;
+}
+
 Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params,
                     const TableResolver& resolver) {
   const auto* ex = std::get_if<ExplainAst>(&stmt.body);
   if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
-  const auto cached = CachedResolver(resolver);
-  PlannerState st{session, tables, params};
-  st.table_resolver = cached ? &cached : nullptr;
-  return PlanQuery(st, *ex->query).query;
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return PlanExplainedAs(statement, session, *ex, tables, params, resolver);
+  });
 }
 
 Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
   return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
 }
 
-SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
-                                    const std::map<std::string, Query>& tables,
-                                    ExecutionOptions options,
-                                    const std::vector<BoundParam>& params,
-                                    const std::function<bool()>& cancelled,
-                                    const TableResolver& resolver,
-                                    std::optional<int64_t> statement_time_us) {
+// `cancelled` also covers the statement itself, so a cancel between planning, running and publishing counts.
+static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Session& session, const StatementAst& stmt,
+                                    const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                    const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
+                                    const TableResolver& resolver, std::optional<int64_t> statement_time_us,
+                                    bool& query_runs) {
   auto check_cancelled = [&] {
-    if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+    if (cancelled()) detail::ThrowCancelled();
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
     auto running = detail::QueryAccess::StartCollect(q, opts);
-    if (cancelled && cancelled()) {
+    query_runs = true;
+    // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
+    const auto on_cancel = statement.token().OnCancel(running.Canceller());
+    if (cancelled()) {
       running.Cancel();
       (void)running.Finish();
-      throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      detail::ThrowCancelled();
     }
-    return running.Finish();
+    Table table = running.Finish();
+    query_runs = false;
+    return table;
   };
   check_cancelled();
   if (std::holds_alternative<QueryAst>(stmt.body) ||
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
       std::holds_alternative<DescribeAst>(stmt.body)) {
-    Query q = PlanStatement(session, stmt, tables, params, resolver, statement_time_us);
+    Query q = PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
     return {collect(q, options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    Query planned = PlanExplained(session, stmt, tables, params, resolver);
+    Query planned = PlanExplainedAs(statement, session, *ex, tables, params, resolver);
     if (!ex->analyze) {
       check_cancelled();
       return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
@@ -4547,17 +4662,14 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     }
     // Validate view query against catalog (without per-call tables shadowing persistent views).
     std::map<std::string, Query> empty_tables;
-    PlannerState st{session, empty_tables, params};
+    PlannerState st{session, statement, empty_tables, params};
     st.in_persistent_view = true;
     st.allow_temp_in_view = target.temporary;
     Relation rel = PlanQuery(st, *cv->query);
     Schema view_schema = rel.query.schema();
-    if (!cv->columns.empty()) {
-      if (cv->columns.size() != view_schema.fields.size()) {
-        Fail(cv->pos, "view column alias count does not match query output count");
-      }
-      for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
-    }
+    if (cv->columns.size() > view_schema.fields.size())
+      Fail(cv->pos, "view '" + cv->name + "': " + TooManyNames(cv->columns.size(), view_schema.fields.size()));
+    for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
     (void)cat->PutObject(target.temporary, cv->name,
                          detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
                          PutMode(cv->or_replace, cv->if_not_exists), cancelled);
@@ -4580,10 +4692,10 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     }
     std::optional<Table> table;
     if (ct->query) {
-      PlannerState st{session, tables, params};
+      PlannerState st{session, statement, tables, params};
       if (statement_time_us) st.statement_time_us = *statement_time_us;
       st.table_resolver = active_resolver;
-      Query planned = PlanQuery(st, *ct->query).query;
+      Query planned = PlanToRun(st, *ct->query);
       table = collect(planned, options);
     } else {
       Schema columns;
@@ -4611,15 +4723,15 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     PreparedRewrite prepared = PrepareRewrite(*cat, stmt);
     const Table& read = prepared.stored.table;
     // Number the version read once; the selection and the new rows both read these numbers.
-    PlannerState number_state{session, tables, params};
+    PlannerState number_state{session, statement, tables, params};
     number_state.rewrite_source = session.FromTable(read);
     const Query numbered = session.FromTable(collect(PlanQuery(number_state, prepared.numbered).query, options));
     int64_t affected = static_cast<int64_t>(read.num_rows());  // UPDATE without WHERE changes every row
-    PlannerState st{session, tables, params};
+    PlannerState st{session, statement, tables, params};
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     st.rewrite_source = numbered;
-    Query planned = PlanQuery(st, prepared.rows).query;
+    Query planned = PlanToRun(st, prepared.rows);
     std::optional<Table> rows;
     try {
       const Table collected = collect(planned, options);
@@ -4638,7 +4750,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     switch (cat->Rewrite(*prepared.stored.target.db, prepared.stored.target.schema, table_name, prepared.stored.version,
                          std::move(*rows), cancelled)) {
       case Status::Ok: break;
-      case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      case Status::Cancelled: detail::ThrowCancelled();
       case Status::Changed:
         Fail(pos, "table " + table_name + " changed while it was being rewritten; run the statement again");
     }
@@ -4646,7 +4758,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   }
 
   if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
-    PlannerState st{session, tables, params};
+    PlannerState st{session, statement, tables, params};
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     PreparedInsert prepared = PrepareInsert(*cat, st, *ins);
@@ -4662,7 +4774,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     switch (cat->Ingest(*prepared.target.db, prepared.target.schema, ins->name, std::move(*rows),
                         detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
       case Status::Ok: break;
-      case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      case Status::Cancelled: detail::ThrowCancelled();
       case Status::NotFound: Fail(ins->pos, "table does not exist: " + ins->name);
       case Status::AlreadyExists:
       case Status::SchemaMismatch: Fail(ins->pos, "table " + ins->name + " changed while rows were inserted");
@@ -4677,8 +4789,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   }
 
   if (const auto* at = std::get_if<AlterTableAst>(&stmt.body)) {
-    check_cancelled();
-    if (!cat->DeclarePrimaryKey(VisibleSchema(*cat, at->catalog, at->schema, at->pos), at->name, at->primary_key))
+    if (!cat->DeclarePrimaryKey(VisibleSchema(*cat, at->catalog, at->schema, at->pos), at->name, at->primary_key,
+                                cancelled))
       Fail(at->pos, "table does not exist: " + at->name);
     return {std::nullopt, 0};
   }
@@ -4693,13 +4805,15 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       const auto label = detail::FileFormatLabel(format);
       Fail(cp->pos, label + " SQL support is not enabled; call Enable" + label + "Sql(session)", ErrorCode::NotImplemented);
     }
-    PlannerState st{session, tables, params};
+    PlannerState st{session, statement, tables, params};
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
-    Query planned = PlanQuery(st, *cp->query).query;
+    Query planned = PlanToRun(st, *cp->query);
     check_cancelled();
     auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
-    if (cancelled && cancelled()) running.Cancel();
+    query_runs = true;
+    const auto on_cancel = statement.token().OnCancel(running.Canceller());
+    if (cancelled()) running.Cancel();
     (void)running.Finish();
     return {std::nullopt, -1};
   }
@@ -4707,18 +4821,49 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   throw EngineError(ErrorCode::Internal, "unhandled SQL statement kind");
 }
 
-void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
-  if (!params.empty() || stmt.param_count == 0) {
-    (void)PlanForTypes(session, stmt, {}, params);
-    return;
+static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Session& session, const StatementAst& stmt,
+                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
+                                     const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
+  detail::ActiveStatement statement(session, script);
+  const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
+  const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
+                     std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
+  bool query_runs = false;
+  try {
+    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_runs);
+    // One that writes has decided when it published.
+    if (reads) statement.Finish();
+    return result;
+  } catch (...) {
+    // A query says itself whether it was cancelled before it failed. Any other error can have come from the
+    // cancel, for example because Close() has dropped a catalog.
+    if (!query_runs) statement.Check();
+    throw;
   }
-  auto inferred = PlanForTypes(session, stmt, {}, {});
-  std::vector<BoundParam> typed_nulls(stmt.param_count);
-  for (size_t i = 0; i < inferred.size(); ++i) {
-    typed_nulls[i].type = inferred[i].value_or(Type::Int32);
-    typed_nulls[i].is_null = true;
-  }
-  (void)PlanForTypes(session, stmt, {}, typed_nulls);
+}
+
+SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
+                                    const std::map<std::string, Query>& tables,
+                                    ExecutionOptions options,
+                                    const std::vector<BoundParam>& params,
+                                    const std::function<bool()>& cancelled,
+                                    const TableResolver& resolver,
+                                    std::optional<int64_t> statement_time_us) {
+  return ExecuteOne(nullptr, session, stmt, tables, options, params, cancelled, resolver, statement_time_us);
+}
+
+SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
+                                 ExecutionOptions options, const TableResolver& resolver) {
+  // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
+  // one or between two of them counts.
+  const detail::ActiveStatement script(session);
+  const auto statements = ParseScript(text);
+  if (statements.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
+  SqlExecutionResult last;
+  for (const auto& statement : statements)
+    last = ExecuteOne(&script, session, statement, tables, options, {}, {}, resolver, std::nullopt);
+  return last;
 }
 
 std::vector<std::optional<Type>> InferParameterTypes(
@@ -4890,14 +5035,14 @@ struct InferencePassResult {
   std::vector<std::optional<Type>> defaults;
 };
 
-InferencePassResult RunInferencePass(const Session& session, const StatementAst& stmt,
+InferencePassResult RunInferencePass(const detail::ActiveStatement& statement, const Session& session, const StatementAst& stmt,
                                      const std::map<std::string, Query>& tables,
                                      const std::vector<BoundParam>& params,
                                      Type placeholder_type,
                                      const std::vector<std::optional<BoundParam>>* known_params = nullptr) {
   InferencePassResult out;
   out.candidates.resize(stmt.param_count);
-  PlannerState st{session, tables, params};
+  PlannerState st{session, statement, tables, params};
   if (params.empty()) {
     st.inferred_params = &out.candidates;
     st.placeholder_type = placeholder_type;
@@ -4915,7 +5060,7 @@ InferencePassResult RunInferencePass(const Session& session, const StatementAst&
     } else if (std::holds_alternative<DeleteAst>(stmt.body) || std::holds_alternative<UpdateAst>(stmt.body)) {
       const auto prepared = PrepareRewrite(*detail::CatalogAccess::Get(session), stmt);
       std::vector<std::vector<Type>> discard(stmt.param_count);
-      PlannerState number_state{session, tables, params};
+      PlannerState number_state{session, statement, tables, params};
       if (params.empty()) {
         number_state.inferred_params = &discard;
         number_state.placeholder_type = placeholder_type;
@@ -4937,20 +5082,18 @@ InferencePassResult RunInferencePass(const Session& session, const StatementAst&
   return out;
 }
 
-}  // namespace
-
-std::vector<std::optional<Type>> PlanForTypes(
-    const Session& session, const StatementAst& stmt,
+std::vector<std::optional<Type>> PlanForTypesAs(
+    const detail::ActiveStatement& statement, const Session& session, const StatementAst& stmt,
     const std::map<std::string, Query>& tables,
     const std::vector<BoundParam>& params,
     const std::vector<std::optional<BoundParam>>* known_params) {
   // With bound values, validate with them; otherwise infer parameter types from their uses.
   if (!params.empty()) {
-    (void)RunInferencePass(session, stmt, tables, params, Type::Int32, known_params);
+    (void)RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params);
     return std::vector<std::optional<Type>>(stmt.param_count);
   }
 
-  auto pass1 = RunInferencePass(session, stmt, tables, params, Type::Int32, known_params);
+  auto pass1 = RunInferencePass(statement, session, stmt, tables, params, Type::Int32, known_params);
 
   // If any parameter received Int32 (pass 1's placeholder type) as its leading candidate,
   // re-plan with a different placeholder type. Candidates that vary with the placeholder
@@ -4967,9 +5110,10 @@ std::vector<std::optional<Type>> PlanForTypes(
   if (needs_probe) {
     for (Type probe : {Type::Utf8, Type::Date32, Type::Int64}) {
       try {
-        pass2 = RunInferencePass(session, stmt, tables, params, probe, known_params);
+        pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params);
         break;
       } catch (const EngineError&) {
+        statement.Check();
       }
     }
   }
@@ -4999,13 +5143,44 @@ std::vector<std::optional<Type>> PlanForTypes(
   }
   return inferred;
 }
+}  // namespace
 
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
-                                  const detail::StoredCatalogObject& obj, bool is_temp) {
+std::vector<std::optional<Type>> PlanForTypes(
+    const Session& session, const StatementAst& stmt,
+    const std::map<std::string, Query>& tables,
+    const std::vector<BoundParam>& params,
+    const std::vector<std::optional<BoundParam>>* known_params) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return PlanForTypesAs(statement, session, stmt, tables, params, known_params);
+  });
+}
+
+void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
+  detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
+    if (!params.empty() || stmt.param_count == 0) return types;
+    std::vector<BoundParam> typed_nulls(stmt.param_count);
+    for (size_t i = 0; i < types.size(); ++i) {
+      typed_nulls[i].type = types[i].value_or(Type::Int32);
+      typed_nulls[i].is_null = true;
+    }
+    return PlanForTypesAs(statement, session, stmt, {}, typed_nulls, nullptr);
+  });
+}
+
+Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
+                           const detail::StoredCatalogObject& obj, bool is_temp) {
+  snapshot.hosts = nullptr;
+  return ResolveCatalogObjectSchema(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
+}
+
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement,
+                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
+                                  bool is_temp) {
   if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
   const std::map<std::string, Query> empty_tables;
   const std::vector<BoundParam> empty_params;
-  PlannerState st{session, empty_tables, empty_params, snapshot};
+  PlannerState st{session, statement, empty_tables, empty_params, snapshot};
   Relation rel = ExpandStoredObject(st, obj, is_temp, obj.name, nullptr, Position{1, 1});
   const auto& fields = rel.query.schema().fields;
   Schema out;
@@ -5026,8 +5201,7 @@ Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogS
 namespace quixote {
 
 Query Session::Sql(std::string_view sql_text, const SqlCatalog& tables) const {
-  auto stmt = sql::ParseStatement(sql_text);
-  return sql::PlanStatement(*this, stmt, tables);
+  return sql::PlanText(*this, sql_text, tables);
 }
 
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables) {
@@ -5035,13 +5209,7 @@ SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog&
 }
 
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables, ExecutionOptions options) {
-  auto stmts = sql::ParseScript(sql_text);
-  if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
-  SqlExecutionResult last;
-  for (const auto& stmt : stmts) {
-    last = sql::ExecuteStatement(*this, stmt, tables, options);
-  }
-  return last;
+  return sql::ExecuteScript(*this, sql_text, tables, options);
 }
 
 }  // namespace quixote

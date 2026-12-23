@@ -15,6 +15,7 @@
 namespace quixote {
 class Batch;
 namespace detail {
+class ActiveStatements;
 enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
@@ -56,6 +57,10 @@ class QueryState {
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
   void Cancel() noexcept;
+  // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
+  // running a cancel hook in the code of the host that destroys the stream.
+  bool MayWait() const noexcept;
+  void Drop() noexcept;
   void Fail(std::exception_ptr error) noexcept;
   // A sink has durably published its output; later cancellations must not fail it.
   void MarkPublished() noexcept;
@@ -117,6 +122,11 @@ struct SessionBinding {
   std::shared_ptr<SessionState> session;
 };
 struct RuntimeAccess {
+  static ActiveStatements& Statements(const Session& session);
+  static const SessionState* State(const Session& session) noexcept;
+  // Throws if the session or its runtime is closed. The lock of the statements is held.
+  static void CheckOpen(const Session& session);
+  static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));

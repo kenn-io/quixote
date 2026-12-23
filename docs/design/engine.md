@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:51Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:29:30Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -383,11 +383,28 @@ admission. Keep this contract free of TBB types and worker indices. Implement a
 plain fixed thread pool and a TBB backend as measured alternatives. The plain pool is the initial default. TBB selection stays explicit until it
 earns a default change.
 
+The cancel hook of a query and its final cleanup can need the query's locks, and
+they can call the host. So they run only where the thread holds no lock of the engine or
+of the host: after a task, or when a thread of the host cancels or closes something
+(`Pump`). A wake, an I/O start, a new query and a free can come under a lock. They only
+admit queries and start tasks (`PumpTasks`). The same goes for a call or a destructor that
+stops a query on a worker, or in a cancel hook or a cleanup, which can also run on a thread
+of the host. If a hook or a cleanup is due then, the body of a CPU task leaves it to its
+end, which comes after the current turn. Any other thread gives it to a free worker, because
+the code of the host around it can go on for long and even wait for what the cancel ends. If
+no worker is free, the next CPU task that ends a turn makes room, or the next I/O task that
+ends. A worker counts as busy while it runs a hook or a cleanup.
+
 Blocking collection requires a caller outside that runtime's workers. Reject
 `Collect()` from an imported producer before submitting or consuming its child
 query. A worker also cannot take output from a collection started elsewhere, and
 the external consumer must still be able to finish it after that rejection.
 Creating a stream remains nonblocking.
+
+A destructor of a stream, a session or a runtime cancels its queries. It waits for
+them only if its thread may: not on a worker, and not in a cancel hook or a cleanup. A
+runtime cannot join the thread that destroys it, so another thread closes it then. An
+explicit wait in such a place is an error.
 
 `cpu_threads=N` bounds simultaneously executing engine CPU tasks in one runtime,
 including decode, decompression, and operator work, excluding I/O workers and

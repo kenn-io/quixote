@@ -87,7 +87,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc
+  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/active_statement.cc src/cancel_token.cc
   src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
@@ -338,6 +338,11 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_footer COMMAND parquet_footer_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(parquet_footer PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_first_statement_test tests/native/parquet_first_statement_test.cc tests/support/failing_new.cc)
+    target_include_directories(parquet_first_statement_test PRIVATE src tests/support)
+    target_link_libraries(parquet_first_statement_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_first_statement COMMAND parquet_first_statement_test)
+    set_tests_properties(parquet_first_statement PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(parquet_write_bounds_test tests/native/parquet_write_bounds_test.cc)
     target_include_directories(parquet_write_bounds_test PRIVATE src tests/support)
     target_link_libraries(parquet_write_bounds_test PRIVATE Quixote::parquet)
@@ -809,6 +814,11 @@ if(BUILD_TESTING)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
   add_test(NAME catalog_function COMMAND catalog_function_test)
   set_tests_properties(catalog_function PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(cancel_token_test tests/native/cancel_token_test.cc tests/support/failing_new.cc)
+  target_include_directories(cancel_token_test PRIVATE src tests/support)
+  target_link_libraries(cancel_token_test PRIVATE Quixote::core)
+  add_test(NAME cancel_token COMMAND cancel_token_test)
+  set_tests_properties(cancel_token PROPERTIES LABELS core TIMEOUT 20)
   add_executable(scalar_function_test tests/native/scalar_function_test.cc)
   target_include_directories(scalar_function_test PRIVATE src tests/support)
   target_link_libraries(scalar_function_test PRIVATE Quixote::interchange)
@@ -887,6 +897,11 @@ if(BUILD_TESTING)
       endif()
     endif()
   endforeach()
+  add_executable(failed_merge_test tests/native/failed_merge_test.cc)
+  target_include_directories(failed_merge_test PRIVATE src tests/support)
+  target_link_libraries(failed_merge_test PRIVATE Quixote::core)
+  add_test(NAME failed_merge COMMAND failed_merge_test)
+  set_tests_properties(failed_merge PROPERTIES LABELS core TIMEOUT 60)
   add_executable(spill_test tests/native/spill_test.cc)
   target_include_directories(spill_test PRIVATE src tests/support)
   target_link_libraries(spill_test PRIVATE Quixote::core)

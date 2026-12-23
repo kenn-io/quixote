@@ -1725,11 +1725,11 @@ void DistinctState::DrainPartitionLoop(size_t d, size_t p) {
 void DistinctState::DrainPartitionTry(size_t d, size_t p) {
   auto& part = operands_[d].partitions[p];
   if (part.draining.exchange(true, std::memory_order_acquire)) return;
-  struct Guard {
-    std::atomic<bool>& flag;
-    ~Guard() { flag.store(false, std::memory_order_release); }
-  } guard{part.draining};
+  // A drain that throws can stop while the lookup table grows, or between a
+  // tuple and its entry there. The claim is not released then: no context may
+  // use this table again, and the query fails with the error the drain raised.
   DrainPartitionLoop(d, p);
+  part.draining.store(false, std::memory_order_release);
 }
 
 bool DistinctState::FinishWorkerFlush(size_t worker) {
