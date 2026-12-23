@@ -183,7 +183,7 @@ exported = pa.RecordBatchReader.from_stream(stream([batch] * 100))
 dropped = stream([batch] * 100)
 def later():
     global dropped
-    for wait in (lambda: next(open_stream), exported.read_next_batch, lambda: session.sql("SELECT 1 AS a").collect(),
+    for wait in (lambda: next(open_stream), lambda: next(open_stream), exported.read_next_batch, lambda: session.sql("SELECT 1 AS a").collect(),
                  lambda: session.execute("SELECT 1 AS a"), lambda: next(session.sql("SELECT 1 AS a").stream())):
         try: wait()
         except (qe.CancelledError, OSError) as error: print(type(error).__name__, flush=True)
@@ -194,7 +194,7 @@ def later():
     runtime.close()
     print("CLOSED", flush=True)
 after_exit.append(later)""")
-    errors = ["CancelledError", "OSError", "CancelledError", "CancelledError", "CancelledError"]
+    errors = ["CancelledError", "CancelledError", "OSError", "CancelledError", "CancelledError", "CancelledError"]
     assert (child.returncode, child.stdout.split()) == (0, ["END", *errors, "CLOSED"]), child.stderr
 
 

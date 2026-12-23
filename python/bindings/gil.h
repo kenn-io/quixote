@@ -18,7 +18,7 @@
 // becomes a crash or a wait without end.
 //
 // - Before the shutdown FinishQueries() cancels the queries and waits for them, and the threads
-//   that Python leaves behind can start no new ones: see CheckMayRun().
+//   that Python leaves behind can start no new ones: see Starting.
 // - During the shutdown WithGil refuses every other thread, and WithoutGil keeps the last one
 //   attached, which could not come back through WithGil.
 // - A worker that is inside a Python source when the shutdown begins never returns. Nobody may
@@ -97,7 +97,7 @@ std::size_t ThreadsInside() noexcept;
 void BeginExit() noexcept;
 // Whether the calling thread is one that Python stops soon because the program ends: a daemon
 // thread. Python waits for ordinary threads. Requires the GIL.
-bool LeftBehind();
+bool LeftBehind() noexcept;
 // A Python source has not returned at the exit. From now on nobody may wait for the engine.
 void GiveUp() noexcept;
 // False after GiveUp(), and if Python is shutting down while a worker is inside a Python source,
@@ -105,6 +105,16 @@ void GiveUp() noexcept;
 bool CanFinish() noexcept;
 // Throws Cancelled if the calling thread may start no query and wait for none. Requires the GIL.
 void CheckMayRun();
+// A thread that starts queries, from CheckMayRun() until their runtime knows them. The exit waits
+// for it for a moment. Make it with the GIL.
+class Starting {
+ public:
+  Starting();
+  ~Starting();
+  Starting(const Starting&) = delete;
+  Starting& operator=(const Starting&) = delete;
+};
+std::size_t ThreadsStarting() noexcept;
 
 // Keeps an object until the process ends.
 void Abandon(std::shared_ptr<void> object);

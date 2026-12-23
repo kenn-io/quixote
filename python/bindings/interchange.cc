@@ -8,7 +8,12 @@
 namespace quixote::python {
 namespace {
 using detail::interop::Owned;
-using detail::interop::Release;
+// A release callback can take the GIL, so it can be where Python ends the thread.
+template <class T> void Release(T* value) noexcept {
+  if (!value->release) return;
+  try { value->release(value); } catch (...) { if (!std::current_exception()) StopThread(); }
+  value->release = nullptr;
+}
 // A destructor can run while its thread has a Python exception pending: the
 // interpreter drops objects as it unwinds, for example after Ctrl-C. A foreign
 // release callback must neither see that exception nor clear it. If Python is shutting
@@ -30,7 +35,7 @@ template <class T> struct ForeignOwner {
   T original{};
   std::shared_ptr<PythonOwner> producer;
   ~ForeignOwner() {
-    if (ReleaseScope scope; scope) StopIfEnded([this] { Release(&original); producer.reset(); });
+    if (ReleaseScope scope; scope) { Release(&original); producer.reset(); }
   }
   static void Free(T* value) noexcept {
     if (!value->release) return;
@@ -118,25 +123,26 @@ struct PythonStream {
   std::shared_ptr<PythonOwner> producer;
   std::shared_ptr<CallbackError> error;
   ~PythonStream() {
-    if (ReleaseScope scope; scope) StopIfEnded([this] {
+    if (ReleaseScope scope; scope) {
       if (owns) Release(&original);
       producer.reset();
-    });
+    }
   }
   template <class T> int Call(T* out) noexcept {
     *out = {};
     WithGil lock;
     if (!lock) return ECANCELED;
     try {
-      const int code = StopIfEnded([&] {
+      const int code = [&] {
         if constexpr (std::is_same_v<T, ArrowSchema>) return original.get_schema(&original, out);
         else return original.get_next(&original, out);
-      });
+      }();
       if (PyErr_Occurred()) throw nb::python_error();
       if (code) { Release(out); return code; }
       WrapForeign(out, producer);
       return 0;
     } catch (...) {
+      if (!std::current_exception()) StopThread();
       error->Capture();
       Release(out);
       return EIO;
@@ -151,7 +157,11 @@ struct PythonStream {
     WithGil lock;
     if (!lock) return "Python is shutting down";
     try { return state.original.get_last_error ? state.original.get_last_error(&state.original) : nullptr; }
-    catch (...) { state.error->Capture(); return "Python Arrow producer failed"; }
+    catch (...) {
+      if (!std::current_exception()) StopThread();
+      state.error->Capture();
+      return "Python Arrow producer failed";
+    }
   }
   static void Free(ArrowArrayStream* stream) noexcept {
     stream->release = nullptr;

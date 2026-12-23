@@ -690,28 +690,19 @@ struct RuntimeState : MemoryObserver {
     });
   }
 
-  bool FinishQueries(const std::function<std::size_t()>& foreign) {
-    if (IsForkedChild()) return true;
+  std::size_t CancelQueries(std::chrono::milliseconds wait) {
+    if (IsForkedChild()) return 0;
     CheckExternal();
-    // Most sources return soon, and then everything can be released in order.
-    const auto patience = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-    for (;;) {
-      std::size_t busy = 0;
-      {
-        std::lock_guard lock(mutex);
-        // Every time: another thread may have been about to start one.
-        for (const auto& query : queries) {
-          CancelLocked(*query);
-          busy += std::max<std::size_t>(1, query->pending_ + query->hook_running_);
-        }
-      }
-      if (!busy) return true;
-      if (std::chrono::steady_clock::now() >= patience && busy <= foreign()) return false;
-      Pump();
-      std::unique_lock lock(mutex);
-      // The other threads do not tell when they enter a source.
-      changed.wait_for(lock, std::chrono::milliseconds(10), [&] { return queries.empty(); });
+    {
+      std::lock_guard lock(mutex);
+      for (const auto& query : queries) CancelLocked(*query);
     }
+    Pump();
+    std::unique_lock lock(mutex);
+    changed.wait_for(lock, wait, [&] { return queries.empty(); });
+    std::size_t tasks = 0;
+    for (const auto& query : queries) tasks += std::max<std::size_t>(1, query->pending_ + query->hook_running_);
+    return tasks;
   }
 
   void Close() {
@@ -982,8 +973,8 @@ std::shared_ptr<MemoryLedger> RuntimeAccess::Ledger(const SessionBinding& bindin
   return binding.runtime->state_->ledger;
 }
 
-bool RuntimeAccess::FinishQueries(Runtime& runtime, const std::function<std::size_t()>& foreign) {
-  return runtime.state_->FinishQueries(foreign);
+std::size_t RuntimeAccess::CancelQueries(Runtime& runtime, std::chrono::milliseconds wait) {
+  return runtime.state_->CancelQueries(wait);
 }
 SessionBinding RuntimeAccess::Bind(const Session& session) {
   return {session.runtime_, session.state_};

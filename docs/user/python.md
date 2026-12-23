@@ -140,9 +140,9 @@ sessions or streams for that. A query in a daemon thread ends that thread with
 that you gave to `atexit` before you imported Quixote run later than this and
 can still use it.
 
-A Python source that does not return, such as a reader that waits for the
-network, does not hold up the end of the program. Its cleanup then does not run,
-and queries in later `atexit` functions raise `CancelledError`.
+The end of the program waits up to a second for a Python source that has not
+returned, such as a reader that waits for the network. After that its cleanup
+does not run, and queries in later `atexit` functions raise `CancelledError`.
 
 ## Memory between queries
 

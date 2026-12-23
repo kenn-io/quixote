@@ -17,10 +17,12 @@
 #include "sql/catalog.h"
 #include "vortex/write.h"
 #endif
+#include <chrono>
 #include <filesystem>
 #include <charconv>
 #include <limits>
 #include <string_view>
+#include <thread>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/string_view.h>
 #include <nanobind/stl/optional.h>
@@ -287,15 +289,26 @@ auto Wait(Operation& operation, Finish finish) {
     // Keep the original Python exception (including SIGINT) through the drain.
     auto first = std::current_exception();
     if (!first) StopThread();
-    if (!CanFinish()) Abandon(std::make_shared<Operation>(std::move(operation)));
-    else { WithoutGil unlock; try { operation.Close(); } catch (...) {} }
+    if (CanFinish()) { WithoutGil unlock; try { operation.Close(); } catch (...) {} }
     std::rethrow_exception(first);
   }
 }
-Table Materialize(const Query& query) {
+// Starts an operation, waits for it and returns its result.
+template <class Start> auto Run(Start start) {
   CheckSignals();
-  auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(query); }();
-  return Wait(collection, [&] { return collection.Finish(); });
+  struct Operation {
+    ~Operation() { Drop(value); }
+    std::optional<decltype(start())> value;
+  } operation;
+  {
+    Starting starting;
+    WithoutGil unlock;
+    operation.value.emplace(start());
+  }
+  return Wait(*operation.value, [&] { return operation.value->Finish(); });
+}
+Table Materialize(const Query& query) {
+  return Run([&] { return detail::QueryAccess::StartCollect(query); });
 }
 Query SqlSource(PySession& session, nb::handle source) {
   if (nb::isinstance<PyQuery>(source)) {
@@ -462,12 +475,19 @@ bool FinishQueries() {
   std::vector<std::shared_ptr<Runtime>> open;
   for (const auto& each : Runtimes()) if (auto runtime = each.lock()) open.push_back(std::move(runtime));
   WithoutGil unlock;
-  bool finished = true;
-  for (auto& runtime : open) finished &= detail::RuntimeAccess::FinishQueries(*runtime, ThreadsInside);
-  if (!finished) GiveUp();
+  // Most sources return soon, and then everything can be released in order.
+  const auto patience = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  for (;;) {
+    std::size_t tasks = 0;
+    for (auto& runtime : open) tasks += detail::RuntimeAccess::CancelQueries(*runtime, std::chrono::milliseconds(10));
+    if (!tasks && !ThreadsStarting()) break;
+    // Every task that is left is inside a Python source, and nothing can interrupt it.
+    if (std::chrono::steady_clock::now() >= patience && tasks <= ThreadsInside()) { GiveUp(); break; }
+    if (!tasks) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   // Another thread may have dropped the last other reference meanwhile.
   for (auto& runtime : open) Drop(runtime);
-  return finished;
+  return CanFinish();
 }
 template <class T> void CloseNow(T& runtime_or_session) {
   if (!CanFinish()) return;
@@ -794,6 +814,7 @@ void Bind(nb::module_& module) {
         }
       }
       auto result = [&] {
+        Starting starting;
         WithoutGil unlock;
         auto stmts = sql::ParseScript(script);
         if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
@@ -1239,12 +1260,10 @@ void Bind(nb::module_& module) {
       else if (compression == "gzip") options.compression = ParquetCompression::Gzip;
       else if (compression == "lz4") options.compression = ParquetCompression::Lz4Raw;
       else if (compression != "zstd") throw nb::value_error("compression must be zstd, snappy, lz4, gzip or uncompressed");
-      auto operation = [&] {
-        WithoutGil unlock;
+      return Run([&] {
         using namespace detail::parquet_write;
         return StartWrite(*self.value, OpenWriteFile(native_path, overwrite), options, execution);
-      }();
-      return Wait(operation, [&] { return operation.Finish(); });
+      });
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
@@ -1256,11 +1275,9 @@ void Bind(nb::module_& module) {
 #ifdef QUIXOTE_WITH_VORTEX
       const auto native_path = FilePath(path);
       CheckSignals(); const auto execution = Options(memory, contexts, profile);
-      auto operation = [&] {
-        WithoutGil unlock;
+      return Run([&] {
         return detail::vortex::StartWrite(*self.value, native_path, {.overwrite = overwrite}, execution);
-      }();
-      return Wait(operation, [&] { return operation.Finish(); });
+      });
 #else
       (void)self; (void)path; (void)overwrite; (void)memory; (void)contexts; (void)profile;
       NoVortex();
@@ -1271,15 +1288,13 @@ void Bind(nb::module_& module) {
        "The file appears only after a complete write; failure leaves no output.")
     .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       CheckSignals(); const auto options = Options(memory, contexts, profile);
-      auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
-      return Wait(collection, [&] { return collection.Finish(); });
+      return Run([&] { return detail::QueryAccess::StartCollect(*self.value, options); });
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute and retain a Result. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
     .def("to_arrow", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       auto pyarrow = ImportOptional("pyarrow", "to_arrow");
       CheckSignals(); const auto options = Options(memory, contexts, profile);
-      auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
-      auto table = Wait(collection, [&] { return collection.Finish(); });
+      auto table = Run([&] { return detail::QueryAccess::StartCollect(*self.value, options); });
       return pyarrow.attr("table")(nb::cast(std::move(table)));
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute and return a PyArrow Table (zero-copy via Arrow C Stream). Requires pyarrow.\n"
@@ -1288,8 +1303,7 @@ void Bind(nb::module_& module) {
     .def("to_polars", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       auto polars = ImportOptional("polars", "to_polars");
       CheckSignals(); const auto options = Options(memory, contexts, profile);
-      auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
-      auto table = Wait(collection, [&] { return collection.Finish(); });
+      auto table = Run([&] { return detail::QueryAccess::StartCollect(*self.value, options); });
       return polars.attr("DataFrame")(nb::cast(std::move(table)));
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute and return a Polars DataFrame (zero-copy via Arrow C Stream). Requires polars.\n"
@@ -1300,6 +1314,7 @@ void Bind(nb::module_& module) {
     })
     .def("stream", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
       CheckSignals(); const auto options = Options(memory, contexts, profile);
+      Starting starting;
       WithoutGil unlock;
       return std::make_unique<PyStream>(self.value->Stream(options), self.session);
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,

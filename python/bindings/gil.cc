@@ -11,21 +11,18 @@ namespace nb = nanobind;
 namespace {
 // Threads that have got in through a WithGil or are about to. During the shutdown nobody gets out.
 std::atomic<std::size_t> threads_inside{0};
-// How often this thread is one of them: a source can run queries of its own.
-thread_local int times_inside = 0;
+std::atomic<std::size_t> threads_starting{0};
+// How often this thread is one of them. It counts once: a source can run queries of its own.
+thread_local int times_inside = 0, times_starting = 0;
+void CountIn(std::atomic<std::size_t>& threads, int& times) noexcept {
+  if (!times++) threads.fetch_add(1, std::memory_order_seq_cst);
+}
+void CountOut(std::atomic<std::size_t>& threads, int& times) noexcept {
+  if (!--times) threads.fetch_sub(1, std::memory_order_seq_cst);
+}
 // The thread that runs the exit handlers.
 std::atomic<std::thread::id> ending_thread{};
 std::atomic<bool> gave_up{false};
-
-void CountIn() noexcept {
-  if (times_inside++) return;
-  // Before anything else: whoever sees nobody inside during the shutdown knows that nobody gets in.
-  threads_inside.fetch_add(1, std::memory_order_seq_cst);
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-}
-void CountOut() noexcept {
-  if (!--times_inside) threads_inside.fetch_sub(1, std::memory_order_seq_cst);
-}
 
 #if PY_VERSION_HEX >= 0x030F0000
 // Python does not begin to shut down while a guard is open. A thread needs one while it gets in and
@@ -80,7 +77,7 @@ void StopThread() noexcept {
 
 std::size_t ThreadsInside() noexcept { return threads_inside.load(std::memory_order_seq_cst); }
 void BeginExit() noexcept { ending_thread.store(std::this_thread::get_id(), std::memory_order_release); }
-bool LeftBehind() {
+bool LeftBehind() noexcept {
   const auto ending = ending_thread.load(std::memory_order_acquire);
   if (ending == std::thread::id{} || ending == std::this_thread::get_id()) return false;
   // Not through nanobind: this can be where Python ends the thread. See StopIfEnded().
@@ -94,8 +91,9 @@ bool LeftBehind() {
     Py_XDECREF(threading);
     return result;
   });
-  if (daemon < 0) throw nb::python_error();
-  return daemon;
+  // Without an answer, end the thread without a message.
+  if (daemon < 0) PyErr_Clear();
+  return daemon != 0;
 }
 void GiveUp() noexcept { gave_up.store(true, std::memory_order_seq_cst); }
 bool CanFinish() noexcept {
@@ -107,6 +105,13 @@ void CheckMayRun() {
   }
   if (LeftBehind()) throw EngineError(ErrorCode::Cancelled, "the program is ending");
 }
+std::size_t ThreadsStarting() noexcept { return threads_starting.load(std::memory_order_seq_cst); }
+Starting::Starting() {
+  // The GIL keeps BeginExit() from coming in between.
+  CheckMayRun();
+  CountIn(threads_starting, times_starting);
+}
+Starting::~Starting() { CountOut(threads_starting, times_starting); }
 
 void Abandon(std::shared_ptr<void> object) {
   struct Node { std::shared_ptr<void> object; Node* next; };
@@ -117,7 +122,12 @@ void Abandon(std::shared_ptr<void> object) {
 
 WithGil::WithGil() noexcept {
   const bool attached = IsAttached();
-  if (!attached) { CountIn(); counted_ = true; }
+  if (!attached) {
+    // Before anything else: whoever sees nobody inside during the shutdown knows that nobody gets in.
+    CountIn(threads_inside, times_inside);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    counted_ = true;
+  }
 #if PY_VERSION_HEX >= 0x030F0000
   if (attached) { inside_ = true; return; }
   if (const auto guard = ShareGuard()) token_ = PyThreadState_Ensure(guard.get());
@@ -128,11 +138,11 @@ WithGil::WithGil() noexcept {
     // A thread that comes in for the first time gets in even during the shutdown, and Python is
     // taken apart around it. With the GIL the answer is certain, and the way out still open.
     if (attached || !ShuttingDown()) { inside_ = true; return; }
-    PyGILState_Release(state_);
+    StopIfEnded([this] { PyGILState_Release(state_); });
   }
 #endif
   counted_ = false;
-  CountOut();
+  CountOut(threads_inside, times_inside);
 }
 
 WithGil::~WithGil() {
@@ -144,9 +154,9 @@ WithGil::~WithGil() {
     PyThreadState_Release(token_);
   }
 #else
-  PyGILState_Release(state_);
+  StopIfEnded([this] { PyGILState_Release(state_); });
 #endif
-  if (counted_) CountOut();
+  if (counted_) CountOut(threads_inside, times_inside);
 }
 
 void PrepareWithGil() {
@@ -167,15 +177,18 @@ void PrepareWithGil() {
 
 void AfterForkInChild() {
   threads_inside.store(times_inside > 0, std::memory_order_seq_cst);
+  threads_starting.store(times_starting > 0, std::memory_order_seq_cst);
   gave_up.store(false, std::memory_order_seq_cst);
   if (ending_thread.load(std::memory_order_acquire) != std::this_thread::get_id()) ending_thread.store({});
 #if PY_VERSION_HEX >= 0x030F0000
   // Threads that are gone may have shares, so the old count never becomes zero.
-  if (auto& main = Main(); main.guard) {
-    auto* const guard = main.guard.get();
-    Abandon(std::make_shared<Guard>(std::move(main.guard)));
-    main.guard = Guard(guard, PyInterpreterGuard_Close);
-    main.shared = main.guard;
+  auto& main = Main();
+  if (auto old = main.shared.lock()) {
+    Guard guard(old.get(), PyInterpreterGuard_Close);
+    main.shared = guard;
+    // Otherwise the exit handlers have closed it, and only a dead thread had a share: close it here.
+    if (main.guard) main.guard = std::move(guard);
+    Abandon(std::make_shared<Guard>(std::move(old)));
   }
 #endif
 }
