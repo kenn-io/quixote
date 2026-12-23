@@ -1088,9 +1088,28 @@ void JoinBoundsOfOtherTypesAndLargeSides() {
   CHECK(spills("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(80000) r(v)) k ON b = v"));
   // A null matches no key, whatever they are.
   CHECK(Show(last) == "2:not null");
-  // Another join in the same chain still tells its own range.
-  CHECK(spills("SELECT count(*) FROM t JOIN (SELECT v * 5 AS v FROM range(80000) r(v)) k ON b = v "
-               "JOIN (VALUES (5), (6)) s(w) ON i = w"));
+  // Another join in the same chain still tells its own range. Its rows must come before the large one has taken
+  // half of the memory, or it would spill as well.
+  const Schema key{{{"v", Type::Int64, false, {}}}, {}};
+  std::latch few_read{1};
+  const auto keys = [&](std::function<std::optional<Batch>(int)> read, uint64_t rows) {
+    return small.FromSource(key, [&key, read = std::move(read)](const ScanRequest&) {
+      return std::make_shared<EventSource>(std::make_shared<Log>(), key, read);
+    }, {.estimated_rows = rows});
+  };
+  small.RegisterQuery("few", keys([&](int call) -> std::optional<Batch> {
+    if (!call) return FixtureBatch(key, {{5, 6}});
+    few_read.count_down();
+    return {};
+  }, 2));
+  small.RegisterQuery("many", keys([&](int call) -> std::optional<Batch> {
+    few_read.wait();
+    if (call == 20) return {};
+    std::vector<Cell> values;
+    for (int64_t i = 0; i < 4000; ++i) values.push_back((call * 4000 + i) * 5);
+    return FixtureBatch(key, {values});
+  }, 80'000));
+  CHECK(spills("SELECT count(*) FROM t JOIN many ON b = many.v JOIN few ON i = few.v"));
   CHECK(Show(last) == "0:5..6 2:not null");
 }
 
