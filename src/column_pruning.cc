@@ -686,7 +686,7 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
     auto map = BuildSlots(table.columns);
     ScanRequest request{map.cols, {}};
     // A row that one reader drops may be one that another needs.
-    if (table.filters.size() == 1) request.ranges = FilterHints(input->schema, **table.filters.begin());
+    if (table.filters.size() == 1) request.filters = FilterHints(input->schema, **table.filters.begin());
     auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open));
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }

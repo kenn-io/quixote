@@ -1,4 +1,4 @@
-"""Time single SQL statements in Quixote and DuckDB, on the same files and cores.
+"""Time single SQL statements in Quixote and DuckDB, on the same files and cores, in a warm session.
 
 Usage:
   uv run --no-sync python benchmarks/compare_sql.py statements.sql \\
@@ -15,7 +15,10 @@ files below <table>/, directly in the folder or in its tables/ folder. Let a sta
 no lists or structs, so that it times the engine and not the client.
 
 Every engine, folder and round gets a process of its own, and the engines swap
-places from round to round. In it, one connection or Runtime runs all statements.
+places from round to round. In it, one connection or Runtime runs all statements,
+each of them once before its timed runs. So this is a warm session: the files are in
+the page cache, and an engine can use what it keeps between queries. The first run
+of a statement in a new process takes longer, and this script does not report it.
 Both engines keep Parquet footers between runs, and neither is told about keys.
 All else is as in a program that sets nothing, so DuckDB can write temporary
 files and Quixote cannot. DuckDB's go to build/tmp, or to TMPDIR where that is
@@ -196,8 +199,8 @@ def markdown(record: dict) -> str:
     stated = f", stated to be {record['quixote_revision']}" if record["quixote_revision"] else ""
     lines += [
         "",
-        f"Median over {count} rounds, with the lowest and highest round. A round is the median of {record['runs']} runs "
-        "after one warm-up run. \"Equal\" means that the ranges overlap.",
+        f"Warm session. Median over {count} rounds, with the lowest and highest round. A round is the median of "
+        f"{record['runs']} runs after one warm-up run. \"Equal\" means that the ranges overlap.",
         "",
         f"- {ran['Quixote']}{stated}, with open scans that keep footers, no declared keys and no spill directory",
         f"- {ran['DuckDB']}, with {DUCKDB.settings}",
