@@ -14,8 +14,10 @@ namespace {
 // and calls the host on an I/O worker, which it holds for the length of the call and no longer.
 class CallStep {
  public:
-  CallStep(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output)
-      : input_(std::move(input)), plan_(std::move(plan)), output_(std::move(output)), max_rows_(host_call_rows) {
+  CallStep(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
+           std::size_t contexts)
+      : input_(std::move(input)), plan_(std::move(plan)), output_(std::move(output)), max_rows_(host_call_rows),
+        while_calling_(contexts == 1 ? InvokeResult::OutputBlocked : InvokeResult::Waiting) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "a call step requires an upstream channel");
   }
 
@@ -54,7 +56,7 @@ class CallStep {
       self->DropIfStopped();
       query.Wake();
     });
-    return InvokeResult::Waiting;
+    return while_calling_;
   }
 
   void RequestCancel() noexcept {
@@ -81,7 +83,7 @@ class CallStep {
   // `wake` says whether others can go on.
   std::optional<InvokeResult> Prepare(bool& wake, Dropped& dropped) {
     std::lock_guard lock(mutex_);
-    if (calling_) return InvokeResult::Waiting;
+    if (calling_) return while_calling_;
     {
       std::lock_guard out(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
@@ -206,6 +208,10 @@ class CallStep {
   const std::shared_ptr<const BoundPlan> plan_;
   const std::shared_ptr<OutputState> output_;
   const uint64_t max_rows_;
+  // What a context does while a call runs. A single one skips the stages in front, as with a full
+  // output. A read of a source that waits for new rows could take the only I/O thread otherwise,
+  // and the next call needs it. One of several reads ahead, as it does without calls.
+  const InvokeResult while_calling_;
   std::mutex mutex_;
   bool calling_ = false, ended_ = false;
   std::optional<Batch> rows_, ready_;
@@ -218,9 +224,9 @@ class CallStep {
 }  // namespace
 
 PreparedPipeline MakeCallPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-                                  std::shared_ptr<OutputState> output, uint64_t limit) {
+                                  std::shared_ptr<OutputState> output, std::size_t contexts, uint64_t limit) {
   auto* op = output->op;
-  auto step = std::make_shared<CallStep>(std::move(input), std::move(plan), std::move(output));
+  auto step = std::make_shared<CallStep>(std::move(input), std::move(plan), std::move(output), contexts);
   return {[op, step](QueryState& query, size_t) {
             ProfileScope scope(op);
             return step->Invoke(query, step);

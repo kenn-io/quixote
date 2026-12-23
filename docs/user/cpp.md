@@ -132,8 +132,9 @@ you already have an Arrow C Stream of the requested columns, return
   `LIMIT` without an order can pick other rows. But if a large table claims to be small, a
   join keeps it in memory. The query is then slower, or fails at its memory limit.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
-  not stop computation. It does keep that thread from reading Parquet files.
-  Raise `RuntimeOptions::io_threads` if sources wait often.
+  not stop computation. It does keep that thread from reading Parquet files and from
+  calling [your functions](#call-your-own-function). Raise `RuntimeOptions::io_threads`
+  if sources wait often.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
   of a pool. The waiting call holds an I/O thread, and the other source may need that

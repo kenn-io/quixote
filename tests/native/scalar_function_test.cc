@@ -48,6 +48,7 @@ const Schema kInput{{{"id", Type::Int64, false, {}}, {"x", Type::Int64, true, {}
 const Schema kResult{{{"result", Type::Int64, true, {}}}, {}};
 // What the host gets when it sees column x of every row of the table t, sorted.
 const Cells kEveryX{{}, -5, -2, 0, 3, 3};
+const Schema kStepInput{{{"x", Type::Int64, true, {}}}, {}};
 
 // The host's side: what it was asked, over all executions.
 struct Host {
@@ -543,38 +544,102 @@ void ACancelEndsTheCall() {
 }
 
 void ACancelDuringOpenPreventsTheCall() {
-  // The cancel marks all queries first and then tells them one by one. So the open can end between
-  // the two. Here another query keeps the thread that cancels busy until then.
-  for (const bool told_late : {false, true}) {
-    Fixture f;
-    std::latch opening{1}, release{1}, telling{1}, ended{1};
-    std::atomic<int> calls{0};
-    f.session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
-      opening.count_down();
-      release.wait();
-      return std::make_shared<Scripted>([&](const Batch& arguments) {
-        ++calls;
-        return arguments;
-      });
+  Fixture f;
+  std::latch opening{1}, release{1};
+  std::atomic<int> calls{0};
+  f.session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
+    opening.count_down();
+    release.wait();
+    return std::make_shared<Scripted>([&](const Batch& arguments) {
+      ++calls;
+      return arguments;
     });
-    std::shared_ptr<detail::QueryState> other;
-    if (told_late) {
-      other = detail::RuntimeAccess::Start(f.session, [](detail::QueryState&, std::size_t) { return detail::InvokeResult::Waiting; },
-                                           {}, [&] { telling.count_down(); ended.wait(); }, 1);
-    }
-    auto query = f.session.Sql("SELECT acme_slow(x) FROM t");
-    std::optional<ErrorCode> code;
-    std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
-    opening.wait();
-    std::thread canceller([&] { f.session.Cancel(); });
-    if (told_late) telling.wait();
-    else canceller.join();
-    release.count_down();
-    reader.join();
-    ended.count_down();
-    if (told_late) canceller.join();
-    CHECK(code == ErrorCode::Cancelled && calls == 0);
+  });
+  auto query = f.session.Sql("SELECT acme_slow(x) FROM t");
+  std::optional<ErrorCode> code;
+  std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
+  opening.wait();
+  f.session.Cancel();
+  release.count_down();
+  reader.join();
+  CHECK(code == ErrorCode::Cancelled && calls == 0);
+}
+
+// Gives one batch. What happens then and at a cancel is up to the test.
+class OneBatchSource : public BatchSource {
+ public:
+  OneBatchSource(Batch batch, std::function<void()> at_end, std::function<void()> on_cancel)
+      : schema_(batch.schema()), batch_(std::move(batch)), at_end_(std::move(at_end)), on_cancel_(std::move(on_cancel)) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (!batch_) at_end_();
+    return std::exchange(batch_, std::nullopt);
   }
+  void RequestCancel() noexcept override { on_cancel_(); }
+
+ private:
+  Schema schema_;
+  std::optional<Batch> batch_;
+  std::function<void()> at_end_, on_cancel_;
+};
+
+void ALateCancelPreventsTheCall() {
+  // A cancel marks the query and then tells its sources and calls, one after the other. Here the
+  // source holds it up until the open has ended.
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20), other(runtime, 16 << 20);
+  const Batch row = FixtureBatch(kStepInput, {{1}});
+  std::latch opening{1}, release{1}, telling{1}, ended{1};
+  std::atomic<int> calls{0};
+  session.RegisterQuery("t", session.FromSource(std::make_shared<OneBatchSource>(
+      row, [] {}, [&] { telling.count_down(); ended.wait(); })));
+  session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
+    opening.count_down();
+    release.wait();
+    return std::make_shared<Scripted>([&](const Batch& arguments) {
+      ++calls;
+      return arguments;
+    });
+  });
+  other.RegisterTable("t", Table::FromBatches(kStepInput, {row}));
+  other.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [] {
+    return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
+  });
+  auto query = session.Sql("SELECT acme_slow(x) FROM t");
+  std::optional<ErrorCode> code;
+  std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
+  opening.wait();
+  std::thread canceller([&] { session.Cancel(); });
+  telling.wait();
+  release.count_down();
+  // The only I/O thread makes this call when it is done with the first query.
+  CHECK(other.Sql("SELECT acme_same(x) FROM t").Collect().num_rows() == 1);
+  ended.count_down();
+  canceller.join();
+  reader.join();
+  CHECK(code == ErrorCode::Cancelled && calls == 0);
+}
+
+void AWaitingSourceLeavesTheThreadToTheCalls() {
+  // One thread makes the calls and reads the source, which waits after its first row. That row is
+  // enough, so the source must not be read again before both calls are made.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  const auto open = [](const ScanRequest&) {
+    const auto cancelled = std::make_shared<std::latch>(1);
+    return std::make_unique<OneBatchSource>(FixtureBatch(kStepInput, {{1}}), [cancelled] { cancelled->wait(); },
+                                            [cancelled] { cancelled->count_down(); });
+  };
+  session.RegisterQuery("t", session.FromSource(kStepInput, open));
+  session.RegisterQuery("u", session.FromSource(kStepInput, open));
+  for (const char* name : {"acme_first", "acme_second"}) {
+    session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] {
+      return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
+    });
+  }
+  for (const char* sql : {"SELECT y FROM (SELECT acme_second(acme_first(x)) AS y FROM t) WHERE y > 0 LIMIT 1",
+                          "SELECT acme_second(acme_first(x)) FROM t UNION ALL SELECT x FROM u LIMIT 1"})
+    CHECK(session.Sql(sql).Collect().num_rows() == 1);
 }
 
 // A cancel hook that waits for the next CPU task to end: another thread cancels two queries, and the hook of
@@ -637,7 +702,6 @@ class HookInLine {
   std::vector<std::shared_ptr<detail::QueryState>> queries_;
 };
 
-const Schema kStepInput{{{"x", Type::Int64, true, {}}}, {}};
 // A step of its own, with a channel in front of it.
 struct LoneStep {
   explicit LoneStep(std::function<Batch(const Batch&)> evaluate) {
@@ -646,7 +710,7 @@ struct LoneStep {
         "acme_same", {Type::Int64}, Type::Int64,
         [evaluate = std::move(evaluate)] { return std::make_shared<Scripted>(evaluate); }});
     const auto bound = detail::BindCall(detail::BindInput(kStepInput), function, {Col("x")}, "y");
-    step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 8 << 20);
+    step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 2, 8 << 20);
   }
   std::shared_ptr<detail::OutputState> channel = std::make_shared<detail::OutputState>(),
                                        output = std::make_shared<detail::OutputState>();
@@ -1195,6 +1259,7 @@ int main() {
       {"lists", ListsOfAGroupReachTheHost},
       {"batches", BatchesStaySmall},                     {"errors", ErrorsFromTheHostReachTheCaller},
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
+      {"late cancel", ALateCancelPreventsTheCall},       {"waiting source", AWaitingSourceLeavesTheThreadToTheCalls},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
