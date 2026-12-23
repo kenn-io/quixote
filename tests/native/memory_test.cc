@@ -491,7 +491,7 @@ void LargeResourceHandoff() {
   CHECK(child >= 0);
   if (!child) {
     resource.deallocate(data, bytes, 64);
-    _exit(ledger->counters.held_bytes == bytes ? 0 : 1);
+    _exit(ledger->held == bytes ? 0 : 1);
   }
   int status;
   CHECK(waitpid(child, &status, 0) == child);

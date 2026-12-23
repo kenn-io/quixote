@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Quixote: independent C++ query engine design"
+description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+---
+
 # Quixote: independent C++ query engine design
 
 Decision, 2026-10-16: Quixote is an independent, embeddable query
@@ -29,7 +36,7 @@ array-filter materialization for non-scalar masks (`filter_node.cc:100–110`),
 and operator-specific state behind `ExecBatch` interfaces. The inspected node
 contracts do not supply the proposed unified, exclusively owned, migratable
 pipeline context. Acero does have async sources and `PauseProducing`/
-`ResumeProducing` backpressure (`exec_plan.h:271–310`); nodes can also call
+`ResumeProducing` backpressure (`exec_plan.h:271–310`). Nodes can also call
 downstream nodes directly (`map_node.cc:70–79`). These are costs of changing the
 current interfaces, not proof that Acero cannot implement the same improvements.
 
@@ -48,20 +55,21 @@ means diagnose and improve the independent engine; upstream contributions remain
 optional independent outcomes.
 
 Internal representations are replaceable, including Quixote's current buffer,
-column and batch classes. Preserve Arrow C Data/C Stream interchange and the
-query-facing semantics; do not preserve Arrow's internal classes, ownership
-patterns or C++ source compatibility. Choose internal layouts and lifetimes for
+column, and batch classes. Preserve Arrow C Data and C Stream interchange and
+the query-facing semantics. Do not preserve Arrow's internal classes, ownership
+patterns, or C++ source compatibility. Choose internal layouts and lifetimes for
 efficient execution and simple implementation. Adapt them at the interchange
-boundary, and verify lifetime, resource and performance effects when changing them.
+boundary, and verify lifetime, resource, and performance effects when changing
+them.
 
-Private C++ interfaces need not follow Arrow's conventions. Use mutable references,
-in-place operations and concrete value types when they simplify access to owned
-state. Prefer contiguous layouts and direct calls where they reduce allocation,
-pointer chasing or barriers to inlining. Immutability applies to published or
-shared batch storage; exclusively owned working state may be mutated. References
-do not themselves eliminate indirection or establish non-aliasing, so choose hot
-interfaces using generated code and measurements rather than a blanket pointer
-or reference rule. Keep ownership, synchronization and exported lifetimes explicit.
+Private C++ interfaces need not follow Arrow's conventions. Use mutable
+references, in-place operations, and concrete value types when they simplify
+access to owned state. Prefer contiguous layouts and direct calls where they
+reduce allocation, pointer chasing, or barriers to inlining. Immutability applies to published or shared batch storage. Exclusively owned
+working state may be mutated. References do not themselves eliminate indirection or
+establish non-aliasing, so choose hot interfaces using generated code and
+measurements rather than a blanket pointer or reference rule. Keep ownership,
+synchronization, and exported lifetimes explicit.
 
 Treat Apple Silicon as a primary performance target alongside x86-64. Optimize
 the supported numeric and Parquet paths using native profiles, generated-code
@@ -178,12 +186,12 @@ diagnostic. Use these mappings at the Python and C Stream boundaries:
 | NotImplemented | `NotImplementedError` | `ENOSYS` |
 | Internal | `RuntimeError` | `EIO` |
 
-C Stream maps `std::bad_alloc` to `ENOMEM`; Python preserves it as plain
+C Stream maps `std::bad_alloc` to `ENOMEM`. Python preserves it as plain
 `MemoryError`, distinct from the budget-specific `ResourceLimitError` subclass.
-Unknown native failures map to Internal. Register one nanobind translator for
-the engine codes; preserve Python-origin exceptions, including `KeyboardInterrupt`,
-through their GIL-aware adapter. Error reporting must have a nonallocating fallback if owned
-message construction fails. [Nanobind supports custom exception translation](https://nanobind.readthedocs.io/en/latest/exceptions.html).
+Unknown native failures map to Internal. Register one nanobind translator for the engine codes. Preserve Python-origin
+exceptions, including `KeyboardInterrupt`, through their GIL-aware adapter. Error reporting must have
+a nonallocating fallback if owned message construction fails.
+[Nanobind supports custom exception translation](https://nanobind.readthedocs.io/en/latest/exceptions.html).
 
 Every CPU/I/O task body and completion callback catches all exceptions at its
 outer boundary, stores the first failure as `std::exception_ptr` in query state,
@@ -201,21 +209,21 @@ reports Cancelled unless a prior failure or Python interrupt takes precedence.
 
 All engine C ABI entry points and callback implementations are `noexcept` and
 contain all failures.
-`get_schema`/`get_next` catch everything, leave no live output on failure, and
-return an errno with stored text. `get_last_error` returns that text (valid until
-the next stream callback), with a literal fallback; it does not return an errno.
-C Data/C Stream `release` callbacks return void and cannot report errors: cleanup
-must be nonthrowing, and a defensive catch must contain any unexpected exception.
-Do not perform fallible query work during release. Follow the
-[actual C Stream signatures](https://arrow.apache.org/docs/format/CStreamInterface.html).
+`get_schema` and `get_next` catch everything, leave no live output on failure,
+and return an errno with stored text. `get_last_error` returns that text, valid
+until the next stream callback, with a literal fallback. It does not return an
+errno. C Data and C Stream `release` callbacks return void and cannot report
+errors, so cleanup must be nonthrowing and a defensive catch must contain any
+unexpected exception. Do not perform fallible query work during release. Follow
+the [actual C Stream signatures](https://arrow.apache.org/docs/format/CStreamInterface.html).
 
-Give the engine exception class default visibility, including in hidden-visibility
-builds of the Python extension and shared-library consumers of the static archives.
-Keep its virtual methods inline: separate static copies loaded into one process
-must remain catch-compatible. Apple ARM64 emits non-unique RTTI for this keyless
-class and compares type names; exporting strong RTTI from each copy is insufficient.
-Any future exception subclasses need the same treatment; private utility symbols
-remain hidden. Qualify typed catches across both linked and dynamically loaded
+Give the engine exception class default visibility, including in
+hidden-visibility builds of the Python extension and shared-library consumers of
+the static archives. Keep its virtual methods inline so separate static copies
+loaded into one process remain catch-compatible. Apple ARM64 emits non-unique
+RTTI for this keyless class and compares type names, so exporting strong RTTI
+from each copy is insufficient. Any future exception subclasses need the same treatment. Private utility
+symbols remain hidden. Qualify typed catches across both linked and dynamically loaded
 module boundaries on Linux and macOS rather than infer them from flags.
 [GCC documents this requirement for exceptions crossing DSOs](https://gcc.gnu.org/onlinedocs/gcc/Code-Gen-Options.html).
 [LLVM describes the Apple ARM64 non-unique RTTI ABI](https://reviews.llvm.org/D47092).
@@ -238,10 +246,9 @@ contexts retain their state without occupying a CPU worker. Completion makes
 them eligible to resume exactly once unless they are failed or cancelled.
 
 A pipeline with shared lazy initialization may start only context zero. Its
-peers begin waiting; the initializer publishes shared state and wakes them
-through the normal scheduler. They hold no CPU slots while waiting. The finite
-in-memory filtered collector uses this policy; initialization failure follows
-the ordinary cancellation and drain path.
+peers begin waiting until the initializer publishes shared state and wakes them
+through the normal scheduler. They hold no CPU slots while waiting. The finite in-memory filtered collector uses this policy. Initialization
+failure follows the ordinary cancellation and drain path.
 
 ### Ordered stage composition
 
@@ -252,14 +259,19 @@ within a row stage continue to fuse. Further aggregation may start another
 stage. Limit will freeze the preceding stage so filters cannot move across it.
 Binding validates every stage before source pulls or scheduling.
 
-Compile a stage chain into pipelines joined by single-slot, nonblocking channels.
-Channel batches are sealed, immutable, and remain working storage in the same Q;
-only the final public handoff transfers bytes to held results. Internal narrow
-decimal storage may cross private channels, but public output stays canonical.
-There is no intermediate Table, recursive Collect/FromTable, new runtime or
-second query admission. All live stage scratch, aggregate state and data share Q;
-multiple aggregate tables may coexist and must fit it without spilling. Bound
-plan/graph metadata retains its existing scope outside the working budget.
+Compile a stage chain into pipelines joined by single-slot, nonblocking
+channels. Channel batches are sealed and immutable, and they remain working
+storage in the same Q. Only the final public handoff transfers bytes to held
+results. Internal narrow decimal storage may cross private channels, while
+public output stays canonical. There is no intermediate Table, recursive
+Collect/FromTable, new runtime, or second query admission. All live stage
+scratch, aggregate state, and data share Q. Multiple aggregate tables may
+coexist and must fit in Q without spilling. Bound plan and graph metadata retain
+their existing scope outside the working budget.
+A filtered scan combines the small batches of a context before it publishes them,
+within a fixed number of rows and bytes, if its consumer says that it takes rows
+in any order (`accepts_gathered`). Join probes and groupings do. The default is
+off, so that a new consumer never gets rows out of order by accident.
 
 Use the query's existing context count for the whole chain, independent of
 worker identity. Each invocation tries downstream stages first and stops after
@@ -312,43 +324,44 @@ report cancellation and short-query latency on those cases too.
 
 `Sort(std::vector<SortKey>)` / Python `sort(*by, descending=False,
 nulls_first=False)` freezes the preceding stage and orders its output by named
-columns. Keys compare lexicographically in their declared direction; null
-placement is independent of direction. Equal keys preserve incoming row order.
-An earlier grouping still has unspecified tie order. Python accepts a bool for
-all directions or a sequence of bools matching the key count. Binding rejects
-empty/unknown keys and invalid direction arguments before pulling input.
+columns. Keys compare lexicographically in their declared direction. Null
+placement is independent of direction. Equal keys preserve incoming row order,
+while an earlier grouping still has unspecified tie order. Python accepts a bool
+for all directions or a sequence of bools matching the key count. Binding
+rejects empty or unknown keys and invalid direction arguments before pulling
+input.
 
-The first implementation covers the existing int64, boolean, Date32 and
-decimal128 types. A single context retains sealed input batches and budgeted
-row indexes. Each sorting invocation orders one run of at most 2048 rows or
-merges at most 32K rows, then returns Ready so the runtime can rotate queries.
-Merge cursors survive between invocations. The second index reserves capacity
-without initializing all rows in one invocation. Canonical output arrives in
-batches of at most 32K rows. Both indexes, descriptors and engine-owned buffers
-share Q with the
-upstream and downstream stages; foreign buffers keep their usual borrowed-input
-accounting. Sorting needs all input before output and raises ResourceLimit on
-working-budget exhaustion. With an immediately following positive limit k, a
-heap retains the best k row references and their backing batches. For k above
-2048 the sort buffers up to 2k indexed rows. If the entire input fits, it sorts
-that input and emits at most k rows. Otherwise it replays the buffered batches
-into the heap in arrival order. Input ordinals break ties. Each invocation
-removes at most 2048 rows from the final heap. A zero limit validates the plan
-and skips the input. Output uses the
-ordinary channel, handoff, first-error and drain contracts. The output mutex
-protects publication. Materialization and retained-input cleanup happen outside
-it: foreign array release callbacks and exported-buffer accounting can re-enter
-cancellation synchronously. Publication rechecks failure after cleanup, and the
-EOF wake also runs unlocked. Sort comparisons check cancellation every 4096 comparisons,
-and each invocation checks cancellation before doing more work. Parallel/external sorting requires
-separate workload evidence; no sort performance target is claimed here.
+The first implementation covers the existing int64, boolean, Date32, and
+decimal128 types. A single context retains sealed input batches and budgeted row
+indexes. Each sorting invocation orders one run of at most 2048 rows or merges
+at most 32K rows, then returns Ready so the runtime can rotate queries. Merge
+cursors survive between invocations. The second index reserves capacity without
+initializing all rows in one invocation. Canonical output arrives in batches of
+at most 32K rows. Both indexes, descriptors, and engine-owned buffers share Q
+with the upstream and downstream stages. Foreign buffers keep their usual
+borrowed-input accounting. Sorting needs all input before output and raises
+ResourceLimit on working-budget exhaustion. With an immediately following
+positive limit k, a heap retains the best k row references and their backing
+batches. For k above 2048 the sort buffers up to 2k indexed rows. If the entire
+input fits, it sorts that input and emits at most k rows. Otherwise it replays
+the buffered batches into the heap in arrival order. Input ordinals break ties.
+Each invocation removes at most 2048 rows from the final heap. A zero limit
+validates the plan and skips the input. Output uses the ordinary channel,
+handoff, first-error, and drain contracts. The output mutex protects
+publication. Materialization and retained-input cleanup happen outside the
+output mutex, because foreign array release callbacks and exported-buffer
+accounting can re-enter cancellation synchronously. The same holds for rows that
+a limit drops and for the build side of a finished join. Publication rechecks failure
+after cleanup, and the EOF wake also runs unlocked. Sort comparisons check
+cancellation every 4096 comparisons, and each invocation checks cancellation
+before doing more work. Parallel and external sorting require separate workload evidence. No sort
+performance target is claimed here.
 
-An explicit `Runtime` owns CPU/I/O capacity, memory admission and query rotation.
-Sessions share a caller-supplied runtime; creating a session does not create a
-pool or arena. Closing a session cancels and drains its queries without closing
-other sessions. Closing the runtime drains all of them. Separate explicitly
-created runtimes have independent limits and no cross-runtime fairness guarantee;
-their configured capacities can add. The C++ core has no hidden process-wide
+An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
+rotation. Sessions share a caller-supplied runtime. Creating a session does not
+create a pool or arena. Closing a session cancels and drains its queries without
+closing other sessions. Closing the runtime drains all of them. Separate explicitly created runtimes have independent limits and no
+cross-runtime fairness guarantee. Their configured capacities can add. The C++ core has no hidden process-wide
 singleton and keeps explicit `RuntimeOptions{}` defaults (`1` CPU thread, `1`
 I/O thread, `512 MiB` memory), with `RuntimeOptions::HostDefaults()`,
 `DefaultIoThreads()` and `DefaultQueryMemoryLimit()` available as opt-in
@@ -360,31 +373,31 @@ cleaned up on interpreter exit and reset in forked children. Calling
 shared default runtime rather than spawning another thread pool.
 
 Between admission and execution, define only nonblocking task submission,
-capacity reporting and external-thread drain. A submission is either rejected
-without running or accepted and settled exactly once; cancellation cannot drop
-an accepted task without settling its completion. Tasks do not wait for children.
-The engine owns futures/readiness, cancellation, fairness and byte admission.
-Keep this contract free of TBB types and worker indices. Implement a plain fixed
-thread pool and a TBB backend as measured alternatives. The plain pool is the
-initial default; TBB selection is explicit until it earns a default change.
+capacity reporting, and external-thread drain. A submission is either rejected
+without running or accepted and settled exactly once. Cancellation cannot drop
+an accepted task without settling its completion. Tasks do not wait for
+children. The engine owns futures, readiness, cancellation, fairness, and byte
+admission. Keep this contract free of TBB types and worker indices. Implement a
+plain fixed thread pool and a TBB backend as measured alternatives. The plain pool is the initial default. TBB selection stays explicit until it
+earns a default change.
 
 Blocking collection requires a caller outside that runtime's workers. Reject
 `Collect()` from an imported producer before submitting or consuming its child
-query. A worker also cannot take output from a collection started elsewhere;
+query. A worker also cannot take output from a collection started elsewhere, and
 the external consumer must still be able to finish it after that rejection.
 Creating a stream remains nonblocking.
 
 `cpu_threads=N` bounds simultaneously executing engine CPU tasks in one runtime,
-including decode, decompression and operator work; it excludes I/O workers and
+including decode, decompression, and operator work, excluding I/O workers and
 the caller. No caller executes CPU work while waiting. The TBB backend uses
 `task_arena(N, 0)`, preserving the research adapter's zero reserved external
 slots (`experiments/tbb_executor.h:28–33`), and no external caller enters it.
 It must preserve this bound for child work too. A plain pool has N workers.
 Neither configuration caps the host's other work or TBB's process-wide threads.
-The arena does not promise N physical TBB workers: the loaded runtime's global
-limit can reduce actual concurrency. Qualification records detected default
-concurrency and the active global limit, and measures actual enqueued-task
-concurrency before interpreting worker-count comparisons.
+The arena does not promise N physical TBB workers, because the loaded runtime's
+global limit can reduce actual concurrency. Qualification records detected
+default concurrency and the active global limit, and measures actual
+enqueued-task concurrency before interpreting worker-count comparisons.
 
 Blocking storage work uses a separately bounded I/O facility. Decompression,
 decoding and operators share the CPU capacity. If a scan has too few independent
@@ -447,36 +460,37 @@ held-result failure checks still use the caller's Q. Unknown or overflowing boun
 retain Q. A smaller reservation
 does not change Q, permit waiting allocations or establish a peak-memory saving.
 An allocation exceeding a prepared bound while fitting Q is an Internal engine
-error; exceeding Q remains ResourceLimit. The allocator enforces both limits.
-Include capacity growth, overlapping input leases, scratch, retained output and
-finalization in the bound. Uncompressed Parquet column ranges may certify scalar
-reductions; compressed length alone cannot certify decoded pages. Grouping and
-escaping projection output need their own complete bounds.
+error. Exceeding Q remains ResourceLimit. The allocator enforces both limits.
+Include capacity growth, overlapping input leases, scratch, retained output, and
+finalization in the bound. Uncompressed Parquet column ranges may certify scalar reductions. Compressed
+length alone cannot certify decoded pages. Grouping
+and escaping projection output need their own complete bounds.
 
-On a successful stream pull, atomically transfer the delivered allocation's charge
-from that query's working bytes to H. Its active reservation, Q or a certified
-prepared bound, stays in A for continued work. Transfer only independently owned
-export-ready storage; count full retained
-allocations once across aliases/slices and materialize if output shares mutable
-working storage. The query can reuse its freed working capacity immediately,
-without waiting for the caller to release earlier batches. Consumer backpressure
-is waiting for the next pull from a bounded queue, never for exported-buffer release.
+On a successful stream pull, atomically transfer the delivered allocation's
+charge from that query's working bytes to H. Its active reservation, Q or a
+certified prepared bound, stays in A for continued work. Transfer only
+independently owned, export-ready storage. Count full retained allocations once
+across aliases and slices, and materialize if output shares mutable working
+storage. The query can reuse its freed working capacity immediately, without
+waiting for the caller to release earlier batches. Consumer backpressure is
+waiting for the next pull from a bounded queue, never for exported-buffer
+release.
 
 **H + A may exceed R after streaming handoffs, and H itself may exceed R.**
 `Runtime.memory_limit` governs admission and active working reservations, not a
 hard cap on caller-retained output or total process memory. Already admitted
-queries retain their working budgets; rising H blocks new admission, not their
+queries retain their working budgets. Rising H blocks new admission, not their
 progress. Decrement H only when the last allocation owner releases it. Thus
-`list(q.stream())` or `read_all()` can retain output larger than Q or R, provided
-the working set fits Q and physical memory is available.
+`list(q.stream())` or `read_all()` can retain output larger than Q or R,
+provided the working set fits Q and physical memory is available.
 
-Thus `r1 = q1.collect(); r2 = q2.collect()` cannot wait for `r1` to go out of scope.
-For R=512 MiB, H=256 MiB and Q=384 MiB, the second call fails immediately, with
-both `r1` and the runtime still usable. The caller can release results or lower
-the next query's budget and retry. In a multithreaded host another thread may
-release results just after this error; the caller may retry after coordinating
-that release, using its own deadline/backoff. There is no implicit retry or
-opt-in wait policy in the first version.
+Thus `r1 = q1.collect(); r2 = q2.collect()` cannot wait for `r1` to go out of
+scope. For R=512 MiB, H=256 MiB, and Q=384 MiB, the second call fails
+immediately, with both `r1` and the runtime still usable. The caller can release
+results or lower the next query's budget and retry. In a multithreaded host,
+another thread may release results just after this error. The caller may retry
+after coordinating that release, using its own deadline and backoff. There is no
+implicit retry or opt-in wait policy in the first version.
 
 An admitted query reserves input, scratch and output within its own budget.
 If irreversible state growth (for example a hash table or `collect()` output)
@@ -497,15 +511,13 @@ Track engine-owned allocations separately from externally owned imported
 buffers and result buffers retained by the caller. A result's owner and accounting
 must survive query teardown; completed-query budgets must not leave exported
 arrays pointing into a freed arena. Budgeted engine bytes do not imply a bound
-on allocator retention, external producers or total RSS. `collect()` materializes
-within Q and transfers its output to H when returning, releasing its reservation
-in the same update; it must not evade Q by internally exporting batches early.
-Streaming bounds working memory while transferring delivered output to H. At EOF,
-failure or close, drain and release the stream's reservation and undelivered
-buffers; previously delivered batches remain valid. Report imported bytes
-and third-party metadata allocations separately; the initial Thrift parser's
-ordinary allocations are outside the aligned-buffer budget and retain explicit
-parsing size limits.
+on allocator retention, external producers or total RSS. `collect()` materializes within Q and transfers its output to H when returning,
+releasing its reservation in the same update. It must not evade Q by internally
+exporting batches early. Streaming bounds working memory while transferring
+delivered output to H. At EOF, failure, or close, drain and release the stream's reservation and
+undelivered buffers. Previously delivered batches remain valid. Report imported bytes and third-party metadata allocations separately.
+The initial Thrift parser's ordinary allocations sit outside the aligned-buffer
+budget and retain explicit parsing size limits.
 
 Cancellation stops new admission and allows outstanding operations to settle.
 Do not free context state before callbacks and tasks are drained. Catch failures
@@ -513,6 +525,64 @@ at task and foreign-interface boundaries and preserve the first useful error.
 Blocking callbacks supplied by external stream producers are not inherently
 interruptible; closing an import cannot promise to preempt such a callback.
 Slow sinks must suspend production without accumulating an unbounded backlog.
+
+### Memory kept between queries
+
+A runtime keeps freed memory K for its next requests, so that the kernel need not
+clear and map the same pages again (`src/page_heap.h`). K is outside the rules
+above. A, G and Q never contain it, so no query fails, waits or spills because
+memory is kept. Instead K yields: before a thread uses the memory that it takes,
+enough of K goes back to the system that used, held and kept memory fit into R
+together. Used and held memory can exceed R on their own while a result streams,
+and then nothing stays kept.
+K is also at most a quarter of R and at most 8 GiB by default. It is off where R
+is below 8 GiB, because keeping less than 2 GiB cost more than it saved.
+
+A thread that takes memory adds it to the used bytes, and compares the sum that
+this addition returned with R before it goes on. It does so also if the memory
+came from K. So of many threads the last one to add sees what all others have
+added, and once each has gone on the three fit. For a moment the counters can show
+more: another thread has added its bytes but has not gone on, or a block that is
+being freed counts twice. A thread that frees a block adds it to K before it takes
+it off the used or held bytes, and compares the sum afterwards. Pages count as
+kept until the system has them. Who needs room waits for pages that others are
+giving back.
+
+Requests from 64 KiB come from one reserved range of addresses. Freed space joins
+its neighbours and serves requests of any size, the best fit first. Keeping whole
+blocks by size does not work: blocks of one query rarely fit the next.
+
+The range is divided into parts, each with a lock: twice as many as the runtime
+has CPU threads, rounded up to a power of two, and at most 128. A thread always
+asks the same part. Requests below 1 MiB get kept
+memory from there or fresh pages, and never memory from another part. An earlier
+version looked in all parts. The buffers of a scan then went round between the
+threads: each used 9 MiB in turn where 1.4 MiB were in use, and TPC-H Q6 at 64
+threads took 12 to 22% more user cycles for the same instructions. Larger
+requests, such as the tables of a grouping, take kept memory wherever it is,
+because the threads that need them change from query to query.
+
+The heap also changes what the C library does with everything else. glibc returns
+the free end of its own memory beyond a limit that starts at 128 KiB, and raises
+the limit when a large block is freed. The engine's blocks used to do that by the
+way. With the heap glibc never sees them, so it returned what the planner had
+freed, and the next query mapped it again on one thread: 4.5 MiB and 3 to 5 ms for
+the footer of a Parquet file with 915 row groups. The heap therefore allocates and
+frees one block of 4 MiB when it is made. It sets no option of the C library, and a
+limit that the program has set stays as it is.
+
+All of K goes back when the runtime closes, and after two to two and a half
+seconds without a request. A thread that watches for this runs only while
+something is kept, and has ended when `Close()` returns. After a fork the
+child's copy takes no lock, gives nothing back and leaves its lists alone, since
+another thread may have been changing them.
+
+Under the address sanitizer nothing is kept by default, so that the C++ allocator
+can hold freed blocks back and find a use after free. The heap's own tests switch
+it on there. Kept pages, and a page behind each block, are then forbidden to
+touch. Only Linux with 4 KiB pages keeps memory so far. Other systems use the C++
+allocator as before. So do processes with a limit on their address space, and
+systems that count reserved addresses as used memory (`vm.overcommit_memory=2`).
 
 ## Arrow interoperability
 
@@ -576,12 +646,13 @@ an explicitly enabled, pinned-runtime experiment. The ordinary optional backend
 must also build against the stable API without that macro; fast leave is not a
 required core capability or a portable ABI promise.
 
-Slice 1 ships the plain pool with no TBB link dependency. Slice 2 adds the backend
-and a development package locating an external shared runtime; bundling is later
-distribution work. Check the supported runtime/interface version range using
-`TBB_runtime_version()` and `TBB_runtime_interface_version()`, which report the
-loaded runtime (`oneTBB/include/oneapi/tbb/version.h:102–117`). Accept compatible
-builds regardless of binary hash; reject unsupported versions with a diagnostic.
+Slice 1 ships the plain pool with no TBB link dependency. Slice 2 adds the
+backend and a development package locating an external shared runtime. Bundling
+is later distribution work. Check the supported runtime and interface version
+range using `TBB_runtime_version()` and `TBB_runtime_interface_version()`, which
+report the loaded runtime (`oneTBB/include/oneapi/tbb/version.h:102–117`).
+Accept compatible builds regardless of binary hash. Reject unsupported versions
+with a diagnostic.
 Record hashes for benchmark reproducibility only. In slice 2, test installed
 execution, teardown and coexistence with a host's compatible TBB runtime. Preview
 fast-leave experiments remain tied to their documented version requirements.
@@ -615,8 +686,9 @@ For metadata, **vendor the pin's generated `parquet_types.h/.cpp/.tcc` and the
 minimal Thrift C++ compact-protocol/memory-transport sources**. The three generated files total 15,523 source
 lines. Retain their generated provenance, move private symbols into the engine's
 namespace and replace the small platform header dependency. The generated files
-name compiler 0.23.0; Arrow's dependency recipe pins runtime 0.24.0. Pin both
-inputs explicitly and test that combination; do not regenerate opportunistically.
+name compiler 0.23.0. Arrow's dependency recipe pins runtime 0.24.0. Pin
+both inputs explicitly and test that combination. Do not regenerate
+opportunistically.
 Compile the required runtime sources into the private Parquet archive under a
 private namespace. Do not require an external Thrift library at link or runtime.
 Replace the Arrow-dependent `thrift_internal.h` wrapper with a narrow adapter
@@ -697,41 +769,38 @@ with qe.Runtime(cpu_threads=8, io_threads=2,
         result = query.collect(memory_limit="64 MiB")
 ```
 
-`Runtime()` defaults omitted capacities from `RuntimeOptions::HostDefaults()`
-(available process/cgroup CPUs, `clamp(cpu_threads, 1, 8)` I/O threads, and 80%
-of host or cgroup memory). `Session(runtime=None, *, query_memory_limit=None)`
-holds a shared reference to the supplied runtime (or the lazily created default
-runtime when omitted) and declares a default query budget of
-`runtime.memory_limit // 4` when omitted, matching the 4:1 ratio that keeps a
-nested `collect()` admissible alongside an open `stream()`.
+`Runtime()` defaults omitted capacities from `RuntimeOptions::HostDefaults()`:
+available process and cgroup CPUs, `clamp(cpu_threads, 1, 8)` I/O threads, and
+80% of host or cgroup memory. `Session(runtime=None, *, query_memory_limit=None)`
+holds a shared reference to the supplied runtime, or to the lazily created
+default runtime when omitted. When `query_memory_limit` is omitted, it defaults
+to `runtime.memory_limit // 4`, matching the 4:1 ratio that keeps a nested
+`collect()` admissible alongside an open `stream()`.
 `collect(memory_limit=...)` and `stream(memory_limit=...)` override it per
-execution. Multiple sessions can share one runtime.
-For streams, these limits bound working capacity and admission; caller-retained
-batches may exceed them. `collect()` must fit its whole output within its budget.
-Expressions build a logical plan; the native binder checks types and produces the
-executable plan once. Python does not drive each morsel.
-Release the GIL during native execution. Initially support explicit columns,
-literals, comparison, arithmetic, filtering, projection, sum/count and `explain()`.
-`explain()` reports the bound plan, selected columns and physical pipeline without
-executing data work. Grouped aggregation and Parquet output follow as separate
-complete query paths.
+execution. Multiple sessions can share one runtime. For streams, these limits bound working capacity and admission. Caller-retained
+batches may exceed them. `collect()` must fit its whole output within its
+budget. Expressions build a logical plan. The native binder checks types and
+produces the executable plan once. Python does not drive each morsel. Release the GIL during native
+execution. Initially support explicit columns, literals, comparison, arithmetic,
+filtering, projection, sum and count, and `explain()`. `explain()` reports the
+bound plan, selected columns, and physical pipeline without executing data work.
+Grouped aggregation and Parquet output follow as separate complete query paths.
 
 Provide `session.from_arrow(obj)`, `query.stream()`, `query.collect()`, and
 top-level convenience functions (`qe.sql`, `qe.execute`, `qe.register`,
 `qe.unregister`, `qe.tables`, `qe.from_arrow`, `qe.scan_parquet`,
-`qe.scan_vortex`) backed by the lazy default session.
-An imported stream is consumed once; reusable in-memory inputs retain their
+`qe.scan_vortex`) backed by the lazy default session. An imported stream is consumed once. Reusable in-memory inputs retain their
 owners. Streaming output is iterable and supports explicit close and context
 management, with one consuming cursor. Streams and collected results expose
-`__arrow_c_stream__`; individual batches can expose `__arrow_c_array__`.
-Collected results own their buffers. This uses the documented
+`__arrow_c_stream__`. Individual batches can expose `__arrow_c_array__`. Collected results own their
+buffers. This uses the documented
 [Arrow PyCapsule protocol](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
 so PyArrow and Polars need not be core runtime dependencies. `Result.to_arrow()`,
-`Result.to_polars()`, `Batch.to_arrow()`, `Query.to_arrow()` and
-`Query.to_polars()` import the target library on demand (checking the import
-before executing on `Query` and delegating through `collect()` so signal
-handling and `ResourceLimitError` semantics stay intact). Verify actual PyArrow
-and Polars interchange in the selected supported versions before advertising it.
+`Result.to_polars()`, `Batch.to_arrow()`, `Query.to_arrow()`, and
+`Query.to_polars()` import the target library on demand. On `Query`, they check
+the import before executing and delegate through `collect()` so signal handling
+and `ResourceLimitError` semantics stay intact. Verify actual PyArrow and Polars
+interchange in the selected supported versions before advertising it.
 
 Keep Python-facing producer calls and lifetime release in an adapter with an
 explicit GIL policy; arbitrary imported callbacks must not be treated as native,
@@ -825,8 +894,6 @@ enough to claim general reader or query-engine superiority.
 The slice 1 acceptance requirements
 include retaining `read_all()` output larger than the stream budget and testing
 real exception propagation across task, C and shared-library boundaries.
-The [slice 1 implementation plan](slice1.md)
-pins the repository, dependencies, target layout, interfaces and test sequence.
 
 ## Design references
 

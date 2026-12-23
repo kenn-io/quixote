@@ -1,11 +1,11 @@
-"""Generate light and dark SVG TPC-H benchmark charts from measured JSON results.
+"""Generate light and dark SVG benchmark charts from the output of the benchmark suites.
 
 Result files are kept on the `benchmark-data` branch, not with the code. Check
 it out once, then draw the charts:
 
   git fetch origin benchmark-data
   git worktree add build/benchmark-data benchmark-data
-  uv run --no-sync python scripts/render_benchmark_charts.py
+  uv run --no-sync python scripts/render_benchmark_charts.py --scaling-dir build/benchmark-data/tpch/...
 """
 from __future__ import annotations
 
@@ -16,9 +16,16 @@ import json
 import math
 import re
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT / "build" / "benchmark-data"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks.conditions import TITLES, condition_of, read_report, shared_condition  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, describe  # noqa: E402
+from benchmarks.whole_set import MACHINES  # noqa: E402
+
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
 
 PALETTES = {
@@ -70,185 +77,6 @@ FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Hel
 FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 
 
-def _load_suite(quixote_file: Path, datafusion_file: Path) -> dict:
-    qj = json.loads(quixote_file.read_text())
-    dj = json.loads(datafusion_file.read_text())
-    qq = {r["query"]: r for r in qj["queries"]}
-    dq = {r["query"]: r for r in dj["queries"]}
-    queries = []
-    for i in range(1, 23):
-        key = f"Q{i:02d}"
-        queries.append(
-            {
-                "query": key,
-                "quixote_ms": qq[key]["median_ms"],
-                "duckdb_ms": qq[key]["duckdb_ms"],
-                "datafusion_ms": dq[key]["median_ms"],
-                "peak_mib": qq[key]["peak_working_bytes"] / (1024 * 1024),
-            }
-        )
-    return {
-        "quixote_s": sum(q["quixote_ms"] for q in queries) / 1000.0,
-        "duckdb_s": sum(q["duckdb_ms"] for q in queries) / 1000.0,
-        "datafusion_s": sum(q["datafusion_ms"] for q in queries) / 1000.0,
-        "queries": queries,
-    }
-
-
-def render_summary_svg(linux: dict, m4: dict, mode: str) -> str:
-    p = PALETTES[mode]
-    w, h = 760, 316
-    bar_x = 156
-    bar_max_w = 456
-    max_val = 160.0  # seconds
-
-    def bx(sec: float) -> float:
-        return (sec / max_val) * bar_max_w
-
-    lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="TPC-H SF 100 total execution time: Quixote (hand-written plans) vs DuckDB 2.0.1 (SQL) vs DataFusion 55.0 (SQL)">',
-        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total (22 queries, 8 threads)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">23 GiB Zstd Parquet · warm cache · lower is better · not an apples-to-apples SQL benchmark</text>',
-    ]
-
-    # Legend top-right
-    legend = [
-        ("Quixote (plans)", p["quixote"], 430),
-        ("DuckDB (SQL)", p["duckdb"], 538),
-        ("DataFusion (SQL)", p["datafusion"], 638),
-    ]
-    for label, color, lx in legend:
-        lines.append(f'  <rect x="{lx}" y="22" width="10" height="10" rx="2.5" fill="{color}"/>')
-        lines.append(
-            f'  <text x="{lx + 15}" y="31" font-family="{FONT_SANS}" font-size="11.5" font-weight="500" fill="{p["muted"]}">{label}</text>'
-        )
-
-    # Vertical grid lines
-    grid_top = 74
-    grid_bottom = 270
-    for sec in (0, 40, 80, 120, 160):
-        gx = bar_x + bx(sec)
-        lines.append(
-            f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="{p["grid"]}" stroke-width="1" stroke-dasharray="{"" if sec == 0 else "3,3"}"/>'
-        )
-        lines.append(
-            f'  <text x="{gx:.1f}" y="{grid_bottom + 17}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{sec}s</text>'
-        )
-
-    groups = [
-        ("Linux x86-64", "AVX2 · 8 CPU / 8 I/O", linux, 88),
-        ("Apple Silicon M4", "NEON · 8 CPU / 8 I/O", m4, 184),
-    ]
-
-    for title, sub, data, gy in groups:
-        lines.append(
-            f'  <text x="24" y="{gy + 22}" font-family="{FONT_SANS}" font-size="13" font-weight="650" fill="{p["text"]}">{title}</text>'
-        )
-        lines.append(
-            f'  <text x="24" y="{gy + 39}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{sub}</text>'
-        )
-
-        rows = [
-            ("Quixote", data["quixote_s"], p["quixote"], True),
-            ("DuckDB", data["duckdb_s"], p["duckdb"], False),
-            ("DataFusion", data["datafusion_s"], p["datafusion"], False),
-        ]
-        for idx, (_name, val, color, is_primary) in enumerate(rows):
-            ry = gy + idx * 24
-            bw = max(4.0, bx(val))
-            bh = 16 if is_primary else 14
-            y_off = 0 if is_primary else 1
-            lines.append(
-                f'  <rect x="{bar_x}" y="{ry + y_off}" width="{bw:.1f}" height="{bh}" rx="4" fill="{color}"/>'
-            )
-            label_x = bar_x + bw + 8
-            val_text = f"{val:.1f}s"
-            weight = "700" if is_primary else "500"
-            tcolor = p["quixote_text"] if is_primary else p["muted"]
-            lines.append(
-                f'  <text x="{label_x:.1f}" y="{ry + 12}" font-family="{FONT_MONO}" font-size="11.5" font-weight="{weight}" fill="{tcolor}">{val_text}</text>'
-            )
-
-    lines.append(
-        f'  <text x="24" y="{h - 11}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Quixote 8c70ca9 hand-written plans (-O2 -g0 -DNDEBUG) · DuckDB 2.0.1 SQL · DataFusion 55.0.0 SQL · 22/22 verified</text>'
-    )
-    lines.append("</svg>")
-    return "\n".join(lines) + "\n"
-
-
-def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
-    p = PALETTES[mode]
-    w = 760
-    row_h = 26
-    top_y = 78
-    h = top_y + 22 * row_h + 44
-    max_s = 34.0  # Q18 Linux DataFusion is 32.67s
-
-    panels = [
-        ("Linux x86-64 (AVX2)", linux["queries"], 58, 300),
-        ("Apple Silicon M4 (NEON)", m4["queries"], 426, 300),
-    ]
-
-    lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="Per-query TPC-H SF 100 latency for Q01 through Q22 across Linux x86-64 and Apple Silicon M4">',
-        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="22" y="32" font-family="{FONT_SANS}" font-size="14.5" font-weight="650" fill="{p["text"]}">TPC-H SF 100 per-query latency (Q01-Q22)</text>',
-    ]
-
-    # Legend top-right
-    legend = [
-        ("Quixote (plans)", p["quixote"], 430),
-        ("DuckDB (SQL)", p["duckdb"], 538),
-        ("DataFusion (SQL)", p["datafusion"], 638),
-    ]
-    for label, color, lx in legend:
-        lines.append(f'  <rect x="{lx}" y="21" width="10" height="10" rx="2.5" fill="{color}"/>')
-        lines.append(
-            f'  <text x="{lx + 14}" y="30" font-family="{FONT_SANS}" font-size="11" font-weight="500" fill="{p["muted"]}">{label}</text>'
-        )
-
-    for title, queries, px, pw in panels:
-        lines.append(
-            f'  <text x="{px}" y="62" font-family="{FONT_SANS}" font-size="12" font-weight="650" fill="{p["text"]}">{title}</text>'
-        )
-        bottom_y = top_y + 22 * row_h
-        for sec in (0, 10, 20, 30):
-            gx = px + (sec / max_s) * pw
-            lines.append(
-                f'  <line x1="{gx:.1f}" y1="{top_y - 4}" x2="{gx:.1f}" y2="{bottom_y}" stroke="{p["grid"]}" stroke-width="1" stroke-dasharray="{"" if sec == 0 else "2,3"}"/>'
-            )
-            lines.append(
-                f'  <text x="{gx:.1f}" y="{bottom_y + 15}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10" fill="{p["subtle"]}">{sec}s</text>'
-            )
-
-        for idx, q in enumerate(queries):
-            ry = top_y + idx * row_h
-            if idx % 2 == 1:
-                lines.append(
-                    f'  <rect x="{px - 36}" y="{ry - 1}" width="{pw + 42}" height="{row_h}" fill="{p["border"]}" opacity="0.22"/>'
-                )
-            lines.append(
-                f'  <text x="{px - 8}" y="{ry + 16}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" font-weight="600" fill="{p["muted"]}">{q["query"]}</text>'
-            )
-            vals = [
-                (q["quixote_ms"] / 1000.0, p["quixote"], 6),
-                (q["duckdb_ms"] / 1000.0, p["duckdb"], 5),
-                (q["datafusion_ms"] / 1000.0, p["datafusion"], 5),
-            ]
-            by = ry + 3
-            for val, color, bh in vals:
-                bw = max(2.0, (val / max_s) * pw)
-                lines.append(f'  <rect x="{px}" y="{by}" width="{bw:.1f}" height="{bh}" rx="1.5" fill="{color}"/>')
-                by += bh + 1.5
-
-    lines.append(
-        f'  <text x="22" y="{h - 10}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Median of 3 runs · 8 threads · Quixote hand-written plans vs DuckDB 2.0.1 &amp; DataFusion 55 SQL · lower is better</text>'
-    )
-    lines.append("</svg>")
-    return "\n".join(lines) + "\n"
-
-
 SCALING_ENGINES = (
     # key, label, dash pattern, marker
     ("quixote", "Quixote plans", "", "circle"),
@@ -263,6 +91,8 @@ SCALING_ENGINES = (
 
 # Other processes may use at most this share of the benchmark's cores during a published run.
 MAX_OTHER_CPU_SHARE = 0.02
+# A suite that watched the whole socket has this limit instead. More than it would cost about 1%.
+MAX_OTHER_CPUS_ON_SOCKET = 0.5
 QUERY_NAMES = {f"Q{n:02d}" for n in range(1, 23)}
 CLICKBENCH_QUERY_NAMES = {f"Q{n:02d}" for n in range(43)}
 CLICKBENCH_ENGINES = (
@@ -292,14 +122,32 @@ def other_cpu_share(record: dict) -> float:
     return record["other_cpu_s"] / (record["wall_s"] * capacity)
 
 
-def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
+def _refuse_noise(path: Path, suite: dict, record: dict, others: float, share: float) -> None:
+    """Refuse a run beside which other processes used too many of the watched CPUs, `share` of the run's own."""
+    if record.get("watched") == "socket":
+        host = suite.get("host") or {}
+        machine = MACHINES.get((host.get("cpu_model"), host.get("visible_cpus")))
+        if others > (machine.background_cpus if machine else MAX_OTHER_CPUS_ON_SOCKET):
+            raise ValueError(f"{path}: other processes used {others:.1f} CPUs of the socket during this run")
+    elif share > MAX_OTHER_CPU_SHARE:
+        raise ValueError(f"{path}: other processes used {share:.1%} of the benchmark's cores during this run")
+
+
+def _result_files(directory: Path, suite: dict, older: dict[str, dict]) -> dict[str, dict]:
+    """The reports in a directory by file name, without those that the list of older results sets aside."""
+    named = "condition" in json.loads((directory / "suite.json").read_text())
+    pattern = f"*-*t-{suite['condition']}.json" if named else "*-*t.json"
+    return {path.name: read_report(path, older) for path in sorted(directory.glob(pattern))}
+
+
+def _verified_total(path: Path, report: dict, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Check one engine report against its suite record and return (report, record, total seconds).
 
     A chart may only show what the suite measured: the report must be the file the
     suite recorded, with all 22 answers verified and a total that its own per-query
     medians add up to.
     """
-    report = json.loads(path.read_text())
+    shared_condition([("suite.json", suite), (path, report)])
     records = [r for r in suite.get("runs", []) if r.get("result") == path.name]
     if len(records) != 1 or (records[0]["engine"], records[0]["threads"]) != (report.get("engine"), report.get("threads")):
         raise ValueError(f"{path}: suite.json does not record this run")
@@ -327,21 +175,19 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
         raise ValueError(f"{path}: engine version missing")
     if publication:
         if "other_cpu_s" not in record:
-            if not _is_macos_suite(suite):
-                raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        elif other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
-            raise ValueError(
-                f"{path}: other processes used {other_cpu_share(record):.1%} of the benchmark's cores during this run"
-            )
+            raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
+        else:
+            _refuse_noise(path, suite, record, record["other_cpu_s"] / record["wall_s"], other_cpu_share(record))
     return report, record, report["total_median_ms"] / 1000.0
 
 
 def _load_single_scaling(directory: Path, publication: bool = True,
                          exclude_engines: set[str] | None = None,
-                         *, allow_all_excluded: bool = False) -> dict:
-    """Validate and load one suite.py output directory."""
+                         *, allow_all_excluded: bool = False, older: dict[str, dict] | None = None) -> dict:
+    """Validate and load one suite.py output directory. `older` lists results that name no condition themselves."""
     excluded = exclude_engines or set()
-    suite = json.loads((directory / "suite.json").read_text())
+    suite = read_report(directory / "suite.json", older or {})
+    condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -352,16 +198,14 @@ def _load_single_scaling(directory: Path, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob("*-*t.json")):
-        if path.stem.endswith((".tmp", ".failed")):
+    set_aside = set()
+    for name, report in _result_files(directory, suite, older or {}).items():
+        path, engine, threads = directory / name, report.get("engine"), report.get("threads")
+        if report["set_aside"]:
+            set_aside.add(name)
+        if engine in excluded or report["set_aside"]:
             continue
-        engine_hint = path.stem.rsplit("-", 1)[0]
-        if engine_hint in excluded:
-            continue
-        report, record, seconds = _verified_total(path, suite, publication)
-        engine, threads = report["engine"], report["threads"]
-        if engine in excluded:
-            continue
+        report, record, seconds = _verified_total(path, report, suite, publication)
         if versions.setdefault(engine, report["version"]) != report["version"]:
             raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
         if placements.setdefault(threads, record.get("cpus") or []) != (record.get("cpus") or []):
@@ -370,7 +214,7 @@ def _load_single_scaling(directory: Path, publication: bool = True,
         reports.setdefault(engine, {})[threads] = report
         records.append(record)
     # A missing report would leave a gap that the line draws straight across.
-    present = {r["result"] for r in records}
+    present = {r["result"] for r in records} | set_aside
     missing = sorted(
         r["result"]
         for r in suite.get("runs", [])
@@ -393,12 +237,69 @@ def _load_single_scaling(directory: Path, publication: bool = True,
             "commits": dict.fromkeys(totals, built), "records": records, "placements": placements}
 
 
+def _refuse_failed(suite: dict, excluded: set[str]) -> None:
+    """Without a point that failed or was set aside, a line would end early or go straight across, and nobody would know."""
+    for run in suite.get("runs", []):
+        if run.get("status") in ("failed", "disturbed") and run["engine"] not in excluded:
+            raise ValueError(f"{run['engine']} {'failed' if run['status'] == 'failed' else 'was disturbed'} at {run['threads']} threads ({run.get('error')}); measure it again, "
+                             "or leave it out with --exclude-engine")
+
+
+# The setups of Quixote's SQL, which share one line, and what a caption says about them.
+QUIXOTE_SQL = {"quixote-sql": "", "quixote-sql-open": "opened scans", "quixote-sql-open-keys": "opened scans, declared primary keys"}
+
+
+def _recorded_settings(name: str, reports: dict[int, dict]) -> str:
+    """The settings that the runs used, which are not always those that engines.py has today."""
+    used = [(report.get("settings") or {}).get("options") for report in reports.values()]
+    if any(options != used[0] for options in used):
+        raise ValueError(f"{name} ran with other settings at some thread counts, so one line cannot join them")
+    return "settings not recorded" if used[0] is None else describe(used[0])
+
+
+def _name_engines(data: dict) -> dict:
+    """Give each engine's results the engine's own name, and keep the settings for the caption.
+
+    A chart shows one configuration of an engine. It never chooses one: with two in
+    the input, one line could hide the other.
+    """
+    parts = {part: dict(data[part]) for part in ("totals", "reports", "versions", "commits")}
+    settings: dict[str, str] = {}
+    lines = {**{name: c.engine for name, c in CONFIGURATIONS.items()}, **dict.fromkeys(QUIXOTE_SQL, "quixote-sql")}
+    for engine in dict.fromkeys(lines.values()):
+        measured = [name for name, line in lines.items() if line == engine and name in parts["totals"]]
+        if len(measured) > 1:
+            raise ValueError(f"the input has {' and '.join(measured)}; leave out all but one with --exclude-engine")
+        for name in measured:
+            settings[engine] = QUIXOTE_SQL[name] if name in QUIXOTE_SQL else _recorded_settings(name, parts["reports"][name])
+            for values in parts.values():
+                values[engine] = values.pop(name)
+    drawn = {key for key, *_ in (*SCALING_ENGINES, *CLICKBENCH_ENGINES)}
+    if unknown := sorted(set(parts["totals"]) - drawn):
+        raise ValueError(f"the charts have no line for {', '.join(unknown)}; leave it out with --exclude-engine")
+    return {**data, **parts, "settings": settings}
+
+
+def _files_label(suite: dict) -> str:
+    """The condition, and which files were read: the published ones, or their copy with Parquet V2 encodings."""
+    rewrite = suite.get("rewrite")
+    files = f"Parquet {rewrite['parquet_version']} files by {rewrite['writer']}" if rewrite else "published Parquet files"
+    return f"{TITLES[suite['condition']]} · {files}"
+
+
+def _built_label(data: dict, engine: str, label: str) -> str:
+    """An engine's version and settings for a chart's caption."""
+    settings = data.get("settings", {}).get(engine)
+    return f'{label} {data["versions"].get(engine, "?")}' + (f" ({html.escape(settings)})" if settings else "")
+
+
 def _check_compatible_baseline(primary_suite: dict, baseline_suite: dict,
                                primary_dir: Path, baseline_dir: Path) -> None:
     """Ensure a competitor baseline sweep matches the primary sweep's host, dataset, and settings."""
     p_host = primary_suite.get("host") or {}
     b_host = baseline_suite.get("host") or {}
     checks = [
+        ("condition", primary_suite.get("condition"), baseline_suite.get("condition")),
         ("data_scale", primary_suite.get("data_scale"), baseline_suite.get("data_scale")),
         ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
         ("host.cpu_model", p_host.get("cpu_model"), b_host.get("cpu_model")),
@@ -441,12 +342,13 @@ def load_scaling(directory: Path, publication: bool = True,
     """
     excluded = set(exclude_engines or ())
     primary = _load_single_scaling(directory, publication=publication, exclude_engines=excluded)
+    _refuse_failed(primary["suite"], excluded)
     if baseline_dir is None:
-        return {k: v for k, v in primary.items() if k != "placements"}
+        return _name_engines({k: v for k, v in primary.items() if k != "placements"})
 
     baseline_dirs = [baseline_dir] if isinstance(baseline_dir, Path) else list(baseline_dir)
     if not baseline_dirs:
-        return {k: v for k, v in primary.items() if k != "placements"}
+        return _name_engines({k: v for k, v in primary.items() if k != "placements"})
 
     placements = dict(primary["placements"])
     totals = {engine: dict(series) for engine, series in primary["totals"].items()}
@@ -460,6 +362,7 @@ def load_scaling(directory: Path, publication: bool = True,
             bdir, publication=publication, exclude_engines=set(totals) | excluded, allow_all_excluded=True
         )
         _check_compatible_baseline(primary["suite"], baseline["suite"], directory, bdir)
+        _refuse_failed(baseline["suite"], set(totals) | excluded)
         for engine, series in baseline["totals"].items():
             for threads in series:
                 b_cpus = baseline["placements"][threads]
@@ -472,8 +375,8 @@ def load_scaling(directory: Path, publication: bool = True,
             versions[engine] = baseline["versions"][engine]
             commits[engine] = baseline["commits"][engine]
             records.extend(r for r in baseline["records"] if r["engine"] == engine)
-    return {"suite": primary["suite"], "totals": totals, "reports": reports, "versions": versions,
-            "commits": commits, "records": records}
+    return _name_engines({"suite": primary["suite"], "totals": totals, "reports": reports, "versions": versions,
+                         "commits": commits, "records": records})
 
 
 def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
@@ -619,27 +522,13 @@ def render_scaling_svg(data: dict, mode: str, *, cpu_label: str | None = None) -
         out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
         out.append(f'  <text x="{right + 114}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
 
-    versions = data["versions"]
-    commits = data.get("commits", {})
-
-    def _fmt_rev(raw: str) -> str:
-        return raw[:7] + (" with uncommitted changes" if raw.endswith("+uncommitted") else "")
-
-    q_rev = commits.get("quixote") if "quixote" in totals else None
-    sql_rev = commits.get("quixote-sql") if "quixote-sql" in totals else None
-    if q_rev and sql_rev and q_rev != sql_rev:
-        quixote_built = f"Quixote {_fmt_rev(q_rev)} · Quixote SQL {_fmt_rev(sql_rev)}"
-    elif q_rev:
-        quixote_built = f"Quixote {_fmt_rev(q_rev)}"
-    elif sql_rev:
-        quixote_built = f"Quixote SQL {_fmt_rev(sql_rev)}"
-    else:
-        quixote_built = f"Quixote {_fmt_rev(data['suite']['source']['commit'])}"
+    quixote_built = _quixote_rev_label(data)
 
     suite = data["suite"]
     measured = [f'Measured by benchmarks/tpch/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
     if suite.get("pin") == "physical":
         measured.append("one thread per pinned physical core")
+    measured.append(_files_label(suite))
     records = data.get("records", [])
     if records and all("other_cpu_s" in r for r in records):
         checked = [f"other processes used at most {max(map(other_cpu_share, records)):.1%} of those cores"]
@@ -658,7 +547,7 @@ def render_scaling_svg(data: dict, mode: str, *, cpu_label: str | None = None) -
         ("datafusion", "DataFusion"),
     ):
         if eng in totals:
-            built_parts.append(f'{label} {versions.get(eng, "?")}')
+            built_parts.append(_built_label(data, eng, label))
     built = " · ".join(built_parts)
     # Three short lines: one long line ran past the right edge of the image.
     for offset, text in ((44, " · ".join(measured)), (28, " · ".join(checked)), (12, built)):
@@ -681,17 +570,19 @@ def _quixote_rev_label(data: dict) -> str:
     commits = data.get("commits", {})
     totals = data.get("totals", {})
 
+    setup = data.get("settings", {}).get("quixote-sql")
+
     def _fmt(raw: str) -> str:
         return raw[:7] + (" with uncommitted changes" if raw.endswith("+uncommitted") else "")
 
     q_rev = commits.get("quixote") if "quixote" in totals else None
     sql_rev = commits.get("quixote-sql") if "quixote-sql" in totals else None
     if q_rev and sql_rev and q_rev != sql_rev:
-        return f"Quixote {_fmt(q_rev)} · Quixote SQL {_fmt(sql_rev)}"
+        return f"Quixote {_fmt(q_rev)} · Quixote SQL {_fmt(sql_rev)}" + (f" ({setup})" if setup else "")
     if q_rev:
-        return f"Quixote {_fmt(q_rev)}"
+        return f"Quixote {_fmt(q_rev)}" + (f" (SQL: {setup})" if setup else "")
     if sql_rev:
-        return f"Quixote SQL {_fmt(sql_rev)}"
+        return f"Quixote SQL {_fmt(sql_rev)}" + (f" ({setup})" if setup else "")
     return f"Quixote {_fmt(data['suite']['source']['commit'])}"
 
 
@@ -715,6 +606,8 @@ def _query_memory_budget_label(data: dict, threads: int) -> str:
     if not present or any(limit is None for _, limit in present):
         return ""
     limits = [limit for _, limit in present]
+    if set(limits) == {"default"}:
+        return " (default query budget)"
     if len(set(limits)) == 1:
         return f" ({limits[0]}/query budget)"
     detail = ", ".join(f"{label} {limit}" for label, limit in present)
@@ -847,12 +740,13 @@ def render_headline_bar_svg(data: dict, mode: str, *, threads: int | None = None
     line1_parts = ["Measured by benchmarks/tpch/suite.py"]
     if suite.get("pin") == "physical":
         line1_parts.append("one thread per pinned physical core")
+    line1_parts.append(_files_label(suite))
     line1_parts.extend([quiet_part, "22/22 verified"])
     line1 = " · ".join(line1_parts)
     built_parts = [f"{_quixote_rev_label(data)}{_query_memory_budget_label(data, t)}"]
     for eng, label in (("polars", "Polars"), ("duckdb", "DuckDB"), ("chdb", "chDB"), ("acero", "Arrow Acero"), ("datafusion", "DataFusion")):
         if eng in totals and t in totals[eng]:
-            built_parts.append(f'{label} {versions.get(eng, "?")}')
+            built_parts.append(_built_label(data, eng, label))
     line2 = " · ".join(built_parts)
     out.append(f'  <text x="24" y="{h - 28}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line1}</text>')
     out.append(f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line2}</text>')
@@ -976,12 +870,12 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
     else:
         quiet_part = "other processes not measured"
     prov_line = (
-        f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
-        f"DuckDB {dk_ver or '?'} · {quiet_part} · 22/22 verified"
+        f"Measured by benchmarks/tpch/suite.py · {TITLES[data['suite']['condition']]} · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
+        f"{_built_label(data, 'duckdb', 'DuckDB')} · {quiet_part} · 22/22 verified"
     )
     out.append(f'  <text x="24" y="{h - 40}" font-family="{FONT_SANS}" font-size="10.5" font-weight="550" fill="{p["muted"]}">{summary_line}</text>')
     out.append(f'  <text x="24" y="{h - 24}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{prov_line}</text>')
-    out.append(f'  <text x="24" y="{h - 10}" font-family="{FONT_SANS}" font-size="10" fill="{p["subtle"]}">Quixote plans run fixed physical plans; Quixote SQL and DuckDB plan unmodified SQL from scratch</text>')
+    out.append(f'  <text x="24" y="{h - 10}" font-family="{FONT_SANS}" font-size="10" fill="{p["subtle"]}">Quixote plans run fixed physical plans; Quixote SQL and DuckDB plan unmodified SQL from scratch · {_files_label(suite)}</text>')
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
@@ -991,9 +885,9 @@ def clickbench_other_cpu_share(record: dict) -> float:
     return float(record["other_busy_cpus"]) / float(record["threads"])
 
 
-def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
+def _verified_clickbench_total(path: Path, report: dict, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Validate one ClickBench engine report against its suite.json record."""
-    report = json.loads(path.read_text())
+    shared_condition([("suite.json", suite), (path, report)])
     records = [
         r for r in suite.get("runs", [])
         if r.get("result") == path.name and r.get("status") == "ok"
@@ -1023,23 +917,21 @@ def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tu
     if publication:
         other = record.get("other_busy_cpus")
         if other is None:
-            if not _is_macos_suite(suite):
-                raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        elif clickbench_other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
-            raise ValueError(
-                f"{path}: other processes used {clickbench_other_cpu_share(record):.1%} of the benchmark's cores during this run"
-            )
+            raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
+        else:
+            _refuse_noise(path, suite, record, other, clickbench_other_cpu_share(record))
     return report, record, report["total_median_ms"] / 1000.0
 
 
 def _load_single_clickbench(directory: Path, *, publication: bool = True,
                             exclude_engines: set[str] | None = None,
-                            allow_all_excluded: bool = False) -> dict:
-    """Validate and load one ClickBench suite.py output directory."""
+                            allow_all_excluded: bool = False, older: dict[str, dict] | None = None) -> dict:
+    """Validate and load one ClickBench suite.py output directory, as _load_single_scaling does."""
     excluded = exclude_engines or set()
-    suite = json.loads((directory / "suite.json").read_text())
+    suite = read_report(directory / "suite.json", older or {})
     if suite.get("benchmark") != "clickbench":
         raise ValueError(f"{directory}: not a ClickBench suite directory")
+    condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -1050,16 +942,14 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob("*-*t.json")):
-        if path.stem.endswith((".tmp", ".failed")):
+    set_aside = set()
+    for name, report in _result_files(directory, suite, older or {}).items():
+        path, engine, threads = directory / name, report.get("engine"), report.get("threads")
+        if report["set_aside"]:
+            set_aside.add(name)
+        if engine in excluded or report["set_aside"]:
             continue
-        engine_hint = path.stem.rsplit("-", 1)[0]
-        if engine_hint in excluded:
-            continue
-        report, record, seconds = _verified_clickbench_total(path, suite, publication)
-        engine, threads = report["engine"], report["threads"]
-        if engine in excluded:
-            continue
+        report, record, seconds = _verified_clickbench_total(path, report, suite, publication)
         if versions.setdefault(engine, report["version"]) != report["version"]:
             raise ValueError(f"{path}: {engine} {report['version']} differs from {versions[engine]} at other thread counts")
         cpus = list(record.get("pinned_cpus") or [])
@@ -1068,7 +958,7 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
         totals.setdefault(engine, {})[threads] = seconds
         reports.setdefault(engine, {})[threads] = report
         records.append(record)
-    present = {r["result"] for r in records}
+    present = {r["result"] for r in records} | set_aside
     missing = sorted(
         r["result"]
         for r in suite.get("runs", [])
@@ -1106,6 +996,7 @@ def _check_compatible_clickbench_baseline(primary_suite: dict, baseline_suite: d
     b_host = baseline_suite.get("host") or {}
     checks = [
         ("benchmark", primary_suite.get("benchmark"), baseline_suite.get("benchmark")),
+        ("condition", primary_suite.get("condition"), baseline_suite.get("condition")),
         ("rows", primary_suite.get("rows"), baseline_suite.get("rows")),
         ("partitions", primary_suite.get("partitions"), baseline_suite.get("partitions")),
         ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
@@ -1137,12 +1028,13 @@ def load_clickbench(directory: Path, *, publication: bool = True,
     competitor engines from one or more verified same-host baseline sweeps."""
     excluded = set(exclude_engines or ())
     primary = _load_single_clickbench(directory, publication=publication, exclude_engines=excluded)
+    _refuse_failed(primary["suite"], excluded)
     if baseline_dir is None:
-        return {k: v for k, v in primary.items() if k != "placements"}
+        return _name_engines({k: v for k, v in primary.items() if k != "placements"})
 
     baseline_dirs = [baseline_dir] if isinstance(baseline_dir, Path) else list(baseline_dir)
     if not baseline_dirs:
-        return {k: v for k, v in primary.items() if k != "placements"}
+        return _name_engines({k: v for k, v in primary.items() if k != "placements"})
 
     placements = dict(primary["placements"])
     totals = {engine: dict(series) for engine, series in primary["totals"].items()}
@@ -1156,6 +1048,7 @@ def load_clickbench(directory: Path, *, publication: bool = True,
             bdir, publication=publication, exclude_engines=set(totals) | excluded, allow_all_excluded=True
         )
         _check_compatible_clickbench_baseline(primary["suite"], baseline["suite"], directory, bdir)
+        _refuse_failed(baseline["suite"], set(totals) | excluded)
         for engine, series in baseline["totals"].items():
             for threads in series:
                 b_cpus = baseline["placements"][threads]
@@ -1168,14 +1061,14 @@ def load_clickbench(directory: Path, *, publication: bool = True,
             versions[engine] = baseline["versions"][engine]
             commits[engine] = baseline["commits"][engine]
             records.extend(r for r in baseline["records"] if r["engine"] == engine)
-    return {
+    return _name_engines({
         "suite": primary["suite"],
         "totals": totals,
         "reports": reports,
         "versions": versions,
         "commits": commits,
         "records": records,
-    }
+    })
 
 
 def render_clickbench_summary_svg(
@@ -1239,16 +1132,20 @@ def render_clickbench_summary_svg(
     h = grid_bottom + 66
 
     first_suite = panels[0][2]["suite"]
-    first_versions = panels[0][2]["versions"]
     first_q_label = _quixote_rev_label(panels[0][2])
     for title, _sub, data, _threads in panels[1:]:
         s = data["suite"]
-        if (s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
-            first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
+        if (s["condition"], s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
+            first_suite["condition"], first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
         ):
             raise ValueError(
                 f"ClickBench summary panel {title!r} has incompatible dataset or run count "
                 f"(rows={s.get('rows')}, partitions={s.get('partitions')}, timed_runs={s.get('timed_runs')})"
+            )
+        if not s.get("files_sha256") or s["files_sha256"] != first_suite.get("files_sha256"):
+            raise ValueError(
+                f"ClickBench summary panel {title!r} did not read the files of the first panel, "
+                "or a suite.json does not say which files it read"
             )
         q_label = _quixote_rev_label(data)
         if q_label != first_q_label:
@@ -1256,11 +1153,17 @@ def render_clickbench_summary_svg(
                 f"ClickBench summary panel {title!r} uses {q_label}, "
                 f"which differs from {first_q_label} in the first panel"
             )
-        for eng, ver in data["versions"].items():
-            if eng in first_versions and first_versions[eng] != ver:
+    # An engine can be missing from some panels, so each is compared with the first panel that has it.
+    built_labels = {}
+    for title, _sub, data, _threads in panels:
+        for key, label, _, _ in active_engines:
+            if key not in data["totals"]:
+                continue
+            used = _built_label(data, key, label)
+            if (first := built_labels.setdefault(key, used)) != used:
                 raise ValueError(
-                    f"ClickBench summary panel {title!r} uses {eng} {ver}, "
-                    f"which differs from {first_versions[eng]} in the first panel"
+                    f"ClickBench summary panel {title!r} uses {used}, "
+                    f"which differs from {first} in an earlier panel"
                 )
     rows_count = int(first_suite.get("rows") or 0)
     rows_label = f"~{round(rows_count / 1_000_000)}M rows" if rows_count >= 1_000_000 else f"{rows_count:,} rows"
@@ -1327,7 +1230,6 @@ def render_clickbench_summary_svg(
                     f'  <text x="{meta_x:.1f}" y="{ry + 11.5:.1f}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{meta}</text>'
                 )
 
-    versions = panels[0][2]["versions"]
     linux_records = [
         r for _, _, data, _ in panels
         for r in data.get("records", [])
@@ -1338,12 +1240,11 @@ def render_clickbench_summary_svg(
         if linux_records
         else "43/43 verified"
     )
-    line1 = f"Measured by benchmarks/clickbench/suite.py · {quiet_note} · 43/43 verified against DuckDB"
-    built_parts = [first_q_label]
-    for eng, label in (("duckdb", "DuckDB"), ("datafusion", "DataFusion"), ("chdb", "chDB")):
-        if eng in versions:
-            built_parts.append(f"{label} {versions[eng]}")
-    line2 = " · ".join(built_parts)
+    line1 = (
+        f"Measured by benchmarks/clickbench/suite.py · {quiet_note} · 43/43 verified against DuckDB · "
+        f"{_files_label(first_suite)}"
+    )
+    line2 = " · ".join([first_q_label, *(built_labels[key] for key, *_ in active_engines if key != "quixote-sql")])
     out.append(f'  <text x="24" y="{h - 28}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line1}</text>')
     out.append(f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{line2}</text>')
     out.append("</svg>")
@@ -1446,6 +1347,7 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
     measured = [f'Measured by benchmarks/clickbench/suite.py · median of {suite.get("timed_runs", "?")} timed runs per query']
     if suite.get("pin") == "physical":
         measured.append("one thread per pinned physical core")
+    measured.append(_files_label(suite))
     if records and all(r.get("other_busy_cpus") is not None for r in records):
         checked = [f"other processes used at most {max(map(clickbench_other_cpu_share, records)):.1%} of those cores"]
     elif _is_macos_suite(suite):
@@ -1461,7 +1363,7 @@ def render_clickbench_scaling_svg(data: dict, mode: str, *, cpu_label: str | Non
     built_parts = [_quixote_rev_label(data)]
     for eng, label in (("duckdb", "DuckDB"), ("datafusion", "DataFusion"), ("chdb", "chDB")):
         if eng in totals:
-            built_parts.append(f'{label} {versions.get(eng, "?")}')
+            built_parts.append(_built_label(data, eng, label))
     for offset, text in ((44, " · ".join(measured)), (28, " · ".join(checked)), (12, " · ".join(built_parts))):
         out.append(
             f'  <text x="24" y="{h - offset}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{text}</text>'
@@ -1639,29 +1541,15 @@ def render_format_scaling_svg(tpch: dict, clickbench: dict, mode: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def render_logo_svg() -> str:
-    """Minimal geometric Q + columnar bars mark for navbar and favicon."""
-    return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
-  <rect x="2" y="2" width="28" height="28" rx="7" fill="#0f766e"/>
-  <rect x="8" y="15" width="3.5" height="9" rx="1.2" fill="#ccfbf1"/>
-  <rect x="13.5" y="11" width="3.5" height="13" rx="1.2" fill="#ffffff"/>
-  <rect x="19" y="8" width="3.5" height="16" rx="1.2" fill="#5eead4"/>
-  <path d="M21.5 21.5L26 26" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
-</svg>
-"""
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", type=Path, default=DATA_DIR,
-                        help="Checkout of the benchmark-data branch (default: build/benchmark-data)")
     parser.add_argument("--scaling-dir", type=Path, default=None,
                         help="Suite output directory to render scaling SVGs from")
     parser.add_argument("--baseline-dir", type=Path, action="append", default=None,
                         help="Verified same-host suite directory providing static competitor engine baselines "
                              "(repeatable; used with --scaling-dir or --clickbench-scaling-dir)")
     parser.add_argument("--exclude-engine", action="append", default=None,
-                        help="Engine key to omit from rendered scaling/summary charts (repeatable; used with --scaling-dir or --clickbench-scaling-dir)")
+                        help="Engine or configuration to leave out of every chart and summary panel (repeatable)")
     parser.add_argument("--prefix", default=None,
                         help="Filename prefix override for --scaling-dir outputs (default: tpch-sf<scale>)")
     parser.add_argument("--cpu-label", default=None,
@@ -1681,8 +1569,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.baseline_dir is not None and args.scaling_dir is None and args.clickbench_scaling_dir is None:
         parser.error("--baseline-dir requires --scaling-dir or --clickbench-scaling-dir")
-    if args.exclude_engine is not None and args.scaling_dir is None and args.clickbench_scaling_dir is None:
-        parser.error("--exclude-engine requires --scaling-dir or --clickbench-scaling-dir")
+    if args.exclude_engine is not None and not (args.scaling_dir or args.clickbench_scaling_dir or args.clickbench_summary):
+        parser.error("--exclude-engine requires --scaling-dir, --clickbench-scaling-dir or --clickbench-summary")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.format_comparison:
         tpch = _load_single_scaling(args.format_comparison[0])
@@ -1722,6 +1610,7 @@ def main() -> None:
                     Path(raw_path),
                     publication=not args.allow_local,
                     baseline_dir=panel_baselines,
+                    exclude_engines=set(args.exclude_engine or ()),
                 )
                 panels.append((title, subtitle, cb_data, int(raw_threads)))
             for mode in ("light", "dark"):
@@ -1756,24 +1645,7 @@ def main() -> None:
         print(f"Wrote scaling SVG assets to {args.out_dir}")
         return
 
-    runs = args.data_dir / "tpch" / "sf100-8t"
-    if not runs.is_dir():
-        parser.exit(1, f"{runs} not found. Check out the benchmark-data branch first:\n"
-                       "  git fetch origin benchmark-data\n"
-                       "  git worktree add build/benchmark-data benchmark-data\n")
-    linux = _load_suite(runs / "linux-quixote-duckdb.json", runs / "linux-datafusion.json")
-    m4 = _load_suite(runs / "m4-quixote-duckdb.json", runs / "m4-datafusion.json")
-
-    for mode in ("light", "dark"):
-        (args.out_dir / f"tpch-sf100-summary-{mode}.svg").write_text(
-            render_summary_svg(linux, m4, mode)
-        )
-        (args.out_dir / f"tpch-sf100-queries-{mode}.svg").write_text(
-            render_queries_svg(linux, m4, mode)
-        )
-
-    (args.out_dir / "logo.svg").write_text(render_logo_svg())
-    print(f"Wrote SVG assets to {args.out_dir}")
+    parser.error("choose what to draw: --scaling-dir, --clickbench-scaling-dir, --clickbench-summary or --format-comparison")
 
 
 if __name__ == "__main__":

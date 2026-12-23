@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include "quixote/error.h"
 #include "quixote/query.h"
+#include "stack_guard.h"
 
 namespace quixote::sql {
 
@@ -22,12 +24,33 @@ struct Position {
 
 [[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
 
+// The tallest expression tree the recursive binder accepts: 1000 chained operators,
+// DuckDB's default max_expression_depth, have height 1001.
+inline constexpr uint32_t kMaxAstDepth = 1001;
+// The most levels in a whole statement, whatever they are: expressions, joins, set operations
+// and subqueries.
+inline constexpr uint32_t kMaxNesting = 2000;
+struct ExprAst;
+struct TableRefAst;
+struct QueryAst;
+// Joins the terms of a long AND or OR, both associative, into a tree of little depth.
+ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms);
+// Sets `nesting` from the parts of a node, which have theirs. Fails when the statement would
+// be too deep for the stack that is left, so that walking or copying it is safe. Destroying it
+// takes little stack at any depth: TreePtr and ExprList do that in a loop.
+void SetNesting(ExprAst& expr);
+void SetNesting(TableRefAst& table);
+void SetNesting(QueryAst& query);
+
 struct ExprAst;
 struct QueryAst;
 struct WindowAst;
+struct Relation;
+struct OnScope;
 
 enum class ExprKind : uint8_t {
   Column,
+  Outer,  // set only by the planner: a column of the outer query, by `physical`, constant within the subquery
   Star,
   Number,
   String,
@@ -56,39 +79,81 @@ enum class ExprKind : uint8_t {
   Tuple,
 };
 
+// The arguments of an expression. Deep ones are destroyed in a loop.
+struct ExprList : std::vector<ExprAst> {
+  ExprList() noexcept;
+  ExprList(std::vector<ExprAst> list) noexcept;
+  ExprList(std::initializer_list<ExprAst> list);
+  ExprList(const ExprList&);
+  ExprList(ExprList&&) noexcept;
+  ExprList& operator=(const ExprList&);
+  ExprList& operator=(ExprList&&) noexcept;
+  ~ExprList();
+};
+
 struct ExprAst {
   ExprKind kind = ExprKind::Null;
   Position pos{};
   std::string text;           // identifier / op / literal / function / type name / interval unit
   std::string qualifier;      // table qualifier for Column / Star
-  std::string extra;          // ESCAPE char for LIKE, or param name
+  std::string extra;          // ESCAPE char for LIKE, or the count of an Interval
   std::string_view spelling;  // original source slice for default output labels
   bool flag = false;          // negated (IsNull/Between/Like/In/Exists), distinct (Call), non-integer (Number), try (Cast), bool val
-  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number)
+  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number), IGNORE NULLS (Call)
   int64_t param_index = 0;    // 1-based parameter index for Param
-  std::vector<ExprAst> args;
-  std::shared_ptr<ExprAst> filter;  // aggregate FILTER (WHERE ...)
-  std::shared_ptr<WindowAst> window;
-  std::shared_ptr<QueryAst> subquery;
+  ExprList args;
+  // For an aggregate with an ORDER BY of its own, one digit for each ordering expression at
+  // the end of args: 1 for DESC plus 2 for NULLS FIRST.
+  std::string order_flags;
+  // struct_pack(name := value, ...): one entry for each of args, empty for an unnamed one.
+  // Kept here because a planner step may replace any argument with another expression.
+  std::vector<std::string> arg_names;
+  detail::TreePtr<ExprAst> filter;  // aggregate FILTER (WHERE ...)
+  detail::TreePtr<WindowAst> window;
+  detail::TreePtr<QueryAst> subquery;
   // Internal physical column binding set during star expansion or decorrelation.
   std::string physical;
   // A Cast node built by the planner with its target type already resolved.
   std::shared_ptr<const Type> resolved_type;
   // Subtree height tracked during parsing to bound recursive traversals and destruction.
   uint32_t ast_depth = 1;
+  uint32_t nesting = 1;  // the same, through subqueries and every other part
 };
 
+inline ExprList::ExprList() noexcept = default;
+inline ExprList::ExprList(std::vector<ExprAst> list) noexcept : std::vector<ExprAst>(std::move(list)) {}
+inline ExprList::ExprList(std::initializer_list<ExprAst> list) : std::vector<ExprAst>(list) {}
+inline ExprList::ExprList(const ExprList&) = default;
+inline ExprList::ExprList(ExprList&&) noexcept = default;
+inline ExprList& ExprList::operator=(const ExprList&) = default;
+inline ExprList& ExprList::operator=(ExprList&&) noexcept = default;
+
 struct OrderAst {
-  ExprAst expr;
+  ExprAst expr;  // a Star is ORDER BY ALL, always the only entry
   bool descending = false;
   bool nulls_first = false;  // Default NULLS LAST for both ASC and DESC (DuckDB/Quixote).
+};
+
+struct FrameBoundAst {
+  enum Kind : uint8_t { UnboundedPreceding, Preceding, CurrentRow, Following, UnboundedFollowing };
+  Position pos{};
+  Kind kind = CurrentRow;
+  std::optional<ExprAst> offset;  // for Preceding and Following
+};
+
+struct FrameAst {
+  WindowFrame::Unit unit = WindowFrame::Unit::Range;
+  FrameBoundAst start, end;
+  WindowFrame::Exclude exclude = WindowFrame::Exclude::None;
 };
 
 struct WindowAst {
   Position pos{};
   std::string ref_name;  // optional named window reference (OVER w or OVER (w ...))
+  bool extends_ref = false;  // OVER (w ...) starts a new definition; OVER w uses the named one as it is
   std::vector<ExprAst> partition_by;
   std::vector<OrderAst> order_by;
+  std::optional<FrameAst> frame;
 };
 
 struct NamedWindowAst {
@@ -100,6 +165,10 @@ struct NamedWindowAst {
 struct SelectItemAst {
   ExprAst expr;
   std::string alias;
+  // For a star: * EXCLUDE (column, ...) REPLACE (expression AS name, ...). The
+  // expressions are the star's args, where every walk over the tree finds them.
+  std::vector<ExprAst> exclude;
+  std::vector<std::string> replace;
 };
 
 enum class TableRefKind : uint8_t { Table, Subquery, Values, TableFunc, Join };
@@ -112,25 +181,31 @@ struct TableRefAst {
   std::string name;
   std::string alias;
   std::vector<std::string> column_aliases;
-  std::shared_ptr<QueryAst> subquery;
+  detail::TreePtr<QueryAst> subquery;
+  bool lateral = false;  // the subquery can read the tables to its left
+  bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
   // For Join:
-  std::shared_ptr<TableRefAst> left;
-  std::shared_ptr<TableRefAst> right;
+  detail::TreePtr<TableRefAst> left;
+  detail::TreePtr<TableRefAst> right;
   JoinType join_type = JoinType::Inner;
   bool comma_join = false;
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
+  bool natural = false;  // USING every column name both inputs have, known once they are planned
   uint32_t ast_depth = 1;
+  uint32_t nesting = 1;
   // Set only by the planner: reads PlannerState::rewrite_source, never a catalog name.
   bool rewrite_source = false;
+  // Set only by the planner: rows that are planned already.
+  std::shared_ptr<const Relation> planned;
 };
 
 struct CteAst {
   std::string name;
   std::vector<std::string> column_aliases;
-  std::shared_ptr<QueryAst> query;
+  detail::TreePtr<QueryAst> query;
   Position pos{};
 };
 
@@ -141,7 +216,7 @@ struct SelectAst {
   bool distinct = false;
   std::vector<ExprAst> distinct_on;
   std::vector<SelectItemAst> items;
-  std::shared_ptr<TableRefAst> from;  // nullptr for SELECT without FROM
+  detail::TreePtr<TableRefAst> from;  // nullptr for SELECT without FROM
   std::optional<ExprAst> where;
   std::vector<ExprAst> group_by;
   bool group_by_all = false;
@@ -155,9 +230,10 @@ struct SelectAst {
 
 struct SetOpAst {
   SetOpKind kind = SetOpKind::UnionAll;
-  std::shared_ptr<QueryAst> left;
-  std::shared_ptr<QueryAst> right;
+  detail::TreePtr<QueryAst> left;
+  detail::TreePtr<QueryAst> right;
   Position pos{};
+  bool by_name = false;  // UNION [ALL] BY NAME: columns pair by name, not by position
 };
 
 struct ValuesAst {
@@ -173,6 +249,8 @@ struct QueryAst {
   std::optional<uint64_t> limit;
   uint64_t offset = 0;
   uint32_t ast_depth = 1;
+  uint32_t nesting = 1;
+  std::shared_ptr<const OnScope> on_scope;  // set only by the planner, for a subquery in ON
 };
 
 struct ExplainAst {

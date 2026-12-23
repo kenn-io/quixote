@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "docs/user/**"
+      - "README.md"
       - "examples/**"
       - "zensical.toml"
       - ".github/workflows/docs.yml"
@@ -45,6 +46,7 @@ jobs:
           uv python install --no-bin 3.14.4
           uv sync --frozen --only-group docs --no-install-project
           uv run --no-sync python scripts/workspace.py check
+          uv run --no-sync python scripts/publish_benchmarks.py check
           uv run --no-sync zensical build --strict
       - uses: actions/upload-artifact@v7.0.2
         with:

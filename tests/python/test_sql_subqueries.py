@@ -153,9 +153,6 @@ def test_subquery_marks_in_expressions_match_duckdb():
             s.sql("SELECT id FROM sales WHERE row_number() OVER (ORDER BY id) IN (SELECT 1)").collect()
         with pytest.raises(ValueError, match="window function"):
             s.sql("SELECT count(*) FROM sales GROUP BY row_number() OVER (ORDER BY id) IN (SELECT 1)").collect()
-        # Scalar subqueries inside OR/NOT/CASE remain rejected.
-        with pytest.raises(NotImplementedError, match="scalar subquery inside OR/NOT/CASE"):
-            s.sql("SELECT id FROM sales WHERE qty > 15 OR (SELECT count(*) FROM reps) > 0").collect()
         # DELETE accepts OR/IN subqueries in WHERE and keeps rows where the predicate is FALSE or NULL.
         s.execute("CREATE TABLE sales_mut AS SELECT * FROM sales")
         s.execute("DELETE FROM sales_mut WHERE qty > 15 OR rep IN (SELECT rep FROM reps WHERE team = 'a')")

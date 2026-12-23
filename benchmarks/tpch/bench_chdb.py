@@ -2,6 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "chdb==4.5.1",
+#   "chdb-core==26.11.1",
 #   "duckdb==2.0.1",
 #   "pyarrow==26.0.0",
 # ]
@@ -22,81 +23,55 @@ denominator (`sum(volume)`) to `DOUBLE` because ClickHouse truncates
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 import importlib.metadata
 from pathlib import Path
 import sys
 
-import chdb
 from chdb import session as chdb_session
-import duckdb
-import pyarrow as pa
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import clickhouse, first_run
+from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.tpch import harness
-from benchmarks.tpch.spec import TPCH_TABLES
 
 
 def _sql_string(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _load_tpch_queries() -> dict[int, list[str]]:
-    with duckdb.connect(":memory:") as con:
-        con.install_extension("tpch")
-        con.load_extension("tpch")
-        raw = dict(con.execute("SELECT query_nr, query FROM tpch_queries()").fetchall())
-    # Q08 divides Decimal(38, 4) by Decimal(38, 4) over the two final output
-    # rows; ClickHouse preserves scale 4 (0.0344 vs. 0.034435...), which
-    # exceeds the 1e-5 relative tolerance. Casting the outer denominator to
-    # DOUBLE keeps full precision without changing the query plan.
-    q08 = raw[8].replace("/ sum(volume) AS mkt_share", "/ CAST(sum(volume) AS DOUBLE) AS mkt_share")
-    if q08 == raw[8]:
-        raise RuntimeError("failed to apply Q08 DOUBLE denominator cast to DuckDB tpch_queries() text")
-    raw[8] = q08
-    return {
-        qid: [stmt.strip() for stmt in text.strip().split(";") if stmt.strip()]
-        for qid, text in raw.items()
-    }
-
-
-def _execute(sess: chdb_session.Session, stmts: list[str], settings: str) -> pa.Table:
-    result: pa.Table | None = None
-    for stmt in stmts:
-        upper = stmt.upper()
-        if upper.startswith("CREATE VIEW") or upper.startswith("DROP VIEW"):
-            sess.query(stmt)
-        else:
-            result = sess.query(f"{stmt} SETTINGS {settings}", "ArrowTable")
-    if result is None:
-        raise RuntimeError("query produced no result")
-    return result
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--configuration", choices=configurations_of("chdb"), default="chdb",
+                        help="Settings from benchmarks/engines.py")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--queries", help="Comma-separated query numbers, e.g. 1,6")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
-    queries = _load_tpch_queries()
-    settings = f"max_threads={args.threads}, join_use_nulls=1"
+    queries = clickhouse.tpch_queries()
+    options = {"max_threads": args.threads, "join_use_nulls": "1", **CONFIGURATIONS[args.configuration].options}
+    settings = ", ".join(f"{k} = {v}" for k, v in options.items())
 
     sess = chdb_session.Session()
     try:
-        for table in TPCH_TABLES:
-            path = _sql_string((data_dir / "tables" / f"{table}.parquet").as_posix())
-            sess.query(f"CREATE VIEW {table} AS SELECT * FROM file({path}, 'Parquet')")
+        def register(tables: Sequence[str]) -> None:
+            for table in tables:
+                path = _sql_string((data_dir / "tables" / f"{table}.parquet").as_posix())
+                sess.query(f"CREATE VIEW {table} AS SELECT * FROM file({path}, 'Parquet')")
 
         records = harness.time_queries(
             data_dir,
-            lambda qid: _execute(sess, queries[qid], settings),
+            lambda qid: sess.query(f"{queries[qid]} SETTINGS {settings}", "ArrowTable"),
+            register=register,
+            first_run=args.first_run,
             runs=args.runs,
             queries=harness.parse_queries(args.queries),
             normalize=harness.normalize_sql_result,
@@ -105,16 +80,17 @@ def main() -> None:
         sess.close()
 
     report = harness.build_report(
-        engine="chdb",
+        engine=args.configuration,
         version=importlib.metadata.version("chdb"),
         data_dir=data_dir,
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={
-            "chdb_core": chdb.__version__,
-            "max_threads": args.threads,
-            "join_use_nulls": 1,
+            "chdb_core": importlib.metadata.version("chdb-core"),
+            "query_settings": settings,
+            "options": CONFIGURATIONS[args.configuration].options,
             "q08_double_denominator": True,
         },
     )

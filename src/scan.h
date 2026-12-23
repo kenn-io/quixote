@@ -29,6 +29,8 @@ struct ScanWork {
 };
 struct ScanResult {
   ScanStatus status;
+  // Of a Ready slice without a `selection`: the projection's filters if it is filtering, and
+  // its outputs if not. The pipeline reads that many of them. With a `selection` it reads none.
   std::span<const Column> columns;
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
@@ -125,6 +127,9 @@ class ScanPlan {
   // to every delivered row for this binding. An exact bitmap can settle a
   // single-key semi join when the scan enforces it.
   virtual bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const { return false; }
+  // The bounds of an integer column without nulls, if a caller may start to
+  // filter it through ScanWork::runtime_filters between two calls of Next.
+  virtual std::optional<std::pair<int64_t, int64_t>> LateFilterBounds(size_t) const { return {}; }
   // Bound all producer contexts, ordered output slots and pages leased by a
   // contiguous sink window. Logical output sizes also cover later groups.
   virtual std::optional<SinkProducerBound> SinkBound(const ScanProjection&, size_t, uint64_t retained_rows,
@@ -136,6 +141,8 @@ class ScanPlan {
                                          uint64_t cap) const { return cap; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
+  // Whether the scan can test rows against a top-K whose first sort key is this column.
+  virtual bool CanUseCutoff(size_t /*column*/) const { return false; }
   // A scan that can supply lengths directly may replace exclusive uses of
   // ByteLength(column) with an Int64 output slot after input pruning.
   virtual void ProjectByteLengths(BoundPlan&, ScanProjection&) const {}
@@ -143,6 +150,9 @@ class ScanPlan {
   virtual bool IsPositionFetch() const { return false; }
   // Total row count from metadata when known without reading data.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
+  // The most that one context holds of its input while it reads these columns,
+  // other than the text it decodes. Nothing if the scan cannot tell.
+  virtual std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t /*cap*/) const { return {}; }
   // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
   // Predicate column indices must be in scan schema coordinates.
   virtual std::optional<ScanFilterEstimate> EstimateScan(

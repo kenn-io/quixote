@@ -1,4 +1,5 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
+import importlib.metadata
 import os
 
 import pyarrow as pa
@@ -114,6 +115,9 @@ def test_installed_manifest_loads_by_name_and_uri(tmp_path, monkeypatch):
     manifest = tomllib.loads(path.read_text())
     assert manifest["Driver"]["shared"] == str(qadbc.driver_path())
     assert manifest["Driver"]["entrypoint"] == "AdbcDriverInit"
+    # Tools show these to people, so they must agree with the installed package.
+    package = importlib.metadata.metadata("quixote-engine")
+    assert (manifest["license"], manifest["version"]) == (package["License-Expression"], package["Version"])
     # ADBC driver managers (and tools such as databow) find quixote.toml by name.
     monkeypatch.setenv("ADBC_DRIVER_PATH", str(tmp_path))
     for kwargs in [dict(driver="quixote"), dict(uri="quixote://")]:
@@ -520,7 +524,7 @@ def test_parameter_inference_with_folded_constants_and_case_unions(conn):
 
         # Parameter-dependent LOWER($1) must not fold to a typed NULL during inference.
         bad_stmt = cur.adbc_statement
-        bad_stmt.set_sql_query("SELECT CAST(LOWER($1) AS BOOLEAN)")
+        bad_stmt.set_sql_query("SELECT CAST(LOWER($1) AS BLOB)")
         with pytest.raises(adbc_dbapi.ProgrammingError):
             bad_stmt.execute_schema()
 

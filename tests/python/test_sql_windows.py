@@ -116,7 +116,7 @@ def test_window_over_aggregate_matches_duckdb():
             ("SELECT region FROM sales GROUP BY region HAVING rank() OVER (ORDER BY sum(amount)) = 1",
              ValueError, "window function is not allowed in this clause"),
             ("SELECT id, (SELECT rank() OVER (ORDER BY sum(i.amount * o.amount)) FROM sales i WHERE i.region = o.region) FROM sales o",
-             NotImplementedError, "cannot use outer columns"),
+             NotImplementedError, "window function is not supported"),
         ]
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
@@ -241,7 +241,7 @@ def test_qualify_matches_duckdb():
             ("SELECT id FROM sales QUALIFY id > 3",
              ValueError, "at least one window function"),
             ("SELECT id AS x, amount AS x, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY x = 1",
-             ValueError, "ambiguous QUALIFY alias"),
+             ValueError, "ambiguous alias"),
             ("SELECT id, row_number() OVER (ORDER BY id) AS rn FROM sales QUALIFY sum(rn) OVER () > 0",
              ValueError, "window function is not allowed"),
             ("SELECT region, sum(amount) AS s FROM sales GROUP BY region "
@@ -382,8 +382,6 @@ def test_named_window_matches_duckdb():
              ValueError, "cannot override ORDER BY"),
             ("SELECT id, (SELECT sum(amount) OVER w FROM sales LIMIT 1) FROM sales WINDOW w AS (ORDER BY id)",
              ValueError, "does not exist"),
-            ("SELECT id, sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)",
-             NotImplementedError, "custom window frame"),
             ("SELECT id, sum(amount) OVER FROM sales",
              ValueError, "expected window name"),
             ("SELECT sum(amount) OVER w FROM sales WINDOW w AS (ORDER BY rank() OVER w)",
@@ -408,9 +406,6 @@ def test_named_window_matches_duckdb():
              NotImplementedError, "WINDOW"),
             ("SELECT id, (SELECT row_number() OVER w FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY i.id)) FROM sales o",
              NotImplementedError, "WINDOW"),
-            ("SELECT id FROM sales o WHERE id IN ("
-             "SELECT i.id FROM sales i WHERE i.region = o.region WINDOW w AS (ORDER BY i.id))",
-             NotImplementedError, "WINDOW"),
             ("SELECT o.id FROM sales o WHERE o.id > ALL ("
              "SELECT 10 FROM sales i WHERE i.id = o.id WINDOW w AS (ORDER BY count(*)) ORDER BY row_number() OVER w)",
              NotImplementedError, "WINDOW"),
@@ -430,6 +425,25 @@ def test_named_window_matches_duckdb():
         for bad_sql, exc_type, pattern in error_cases:
             with pytest.raises(exc_type, match=pattern):
                 session.sql(bad_sql).collect()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_windows_that_read_no_column(threads):
+    # Every column of the table is pruned, so the window's input has rows but no columns.
+    t = pa.table({"v": [5, 5, 7]})
+    with qe.Session(make_runtime(cpu_threads=threads)) as session:
+        session.register("t", t)
+        for calls, rows in [
+            ("rank() OVER ()", [(1,), (1,), (1,)]),
+            ("dense_rank() OVER ()", [(1,), (1,), (1,)]),
+            ("row_number() OVER ()", [(1,), (2,), (3,)]),
+            ("count(*) OVER ()", [(3,), (3,), (3,)]),
+            ("rank() OVER (), row_number() OVER ()", [(1, 1), (1, 2), (1, 3)]),
+            ("row_number() OVER (), dense_rank() OVER ()", [(1, 1), (2, 1), (3, 1)]),
+        ]:
+            for source, expected in (("t", rows), ("t WHERE false", [])):
+                got = session.sql(f"SELECT {calls} FROM {source}").collect().to_arrow()
+                assert sorted(zip(*(c.to_pylist() for c in got.columns))) == expected, (calls, source)
 
 
 def test_percent_rank_cume_dist_ntile_matches_duckdb():

@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "SQL frontend and ADBC 1.1 API design"
+description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
+generated: { by: claude-code/claude-fable-5-2, at: "2026-12-07T13:18:00Z" }
+---
+
 # SQL frontend and ADBC 1.1 API design
 
 Decision target: add a self-contained C++20 analytical SQL frontend and an
@@ -117,13 +124,31 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
     reference cycle.
   - Registering a one-shot `BatchSource` query exposes a one-shot relation (first
     execution claims it; subsequent execution fails with `Invalid`). Materialize
-    into a `Table` (as ADBC bulk ingest does) for reusable catalog tables.
+    into a `Table` (as ADBC bulk ingest does), or register
+    `FromSource(schema, open)`, for reusable catalog tables. An execution opens
+    the latter at most once, because rewrites that read a registered query twice
+    expect the same rows.
 - **Versions and snapshots**: each catalog stores immutable versions of its
   entries; a writer publishes a modified copy. Session-local writes hold one
   admission lock, fail after `Close()`, and release replaced versions after
   unlocking. Every SQL statement plans against one snapshot of the temporary and
   main schemas taken under that lock, so all of its table and view references
   read the same versions. Registered `Query` objects are temporary entries.
+- **Host catalogs** (`Session::RegisterCatalog`): a session keeps functions by
+  case-folded catalog name, in the snapshot that each statement takes. A name
+  `catalog.schema.table` whose catalog is not the session's own goes to the function,
+  which returns a `Query` of the session or nothing. The planner keeps the answer for
+  the statement as a registered query with its own version, so all references read one
+  `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
+  Looking up a name that the thread is already looking up is an error, as a cyclic
+  view is. `ListTables` plans views without host catalogs, so it never calls a function.
+- **Host functions** (`Session::RegisterFunction`): kept by case-folded name in the same
+  snapshot. `host_calls.cc` takes each call out of the SELECT list, after aliases in the
+  list are resolved and before GROUP BY and later clauses read it, and adds a plan step
+  (`BoundPlan::call`) on top of FROM and WHERE. The item then reads the step's column, so
+  the call is never folded, pushed down, copied or pruned as an expression. Every other
+  place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
+  can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -150,6 +175,10 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterTable(std::string name, Table table);`
   - `void RegisterQuery(std::string name, Query query);`
   - `bool Unregister(std::string_view name);`
+  - `void RegisterCatalog(std::string name, <function (schema, table) -> optional<Query>>);`
+  - `bool UnregisterCatalog(std::string_view name);`
+  - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
+  - `bool UnregisterFunction(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`
   - `Schema GetTableSchema(std::string_view name) const;`
   - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
@@ -227,9 +256,7 @@ Parquet helpers in `include/quixote/parquet.h`:
   - Window functions support `PARTITION BY` and `ORDER BY` with Quixote's
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
-  - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
-    with zero equi-join keys), and subqueries inside `OR`/`NOT`/`CASE` reject at
-    bind time with `ErrorCode::NotImplemented`.
+  - `WITH RECURSIVE` rejects at bind time with `ErrorCode::NotImplemented`.
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 
@@ -238,8 +265,32 @@ Parquet helpers in `include/quixote/parquet.h`:
 - Reorder ONLY contiguous inner-join / comma-join regions using greedy connected
   table selection over extracted equi-join predicates (including common equality
   conjuncts extracted across all arms of a top-level `OR`, as in TPC-H Q19).
+  `SettleOnNames` looks up the names of each `ON` as soon as the two sides of its
+  join are collected, because the region also holds tables that are joined later. A
+  subquery in `ON` is planned after the region is joined, so it keeps the columns of
+  its own join (`OnScope`). The tables before the join would need a second scope, so
+  it cannot name them.
 - Outer-join pushdown boundaries:
-  - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
+  - A `WHERE` conjunct goes below an outer join when it reads one side only and the
+    join adds no null rows for that side: the left side of `LEFT`, the right side
+    of `RIGHT`. A column that `USING` merged counts as a column of that side, if
+    both have one type that is not floating point. A semi or anti join only takes
+    conditions on the side that it returns.
+  - A conjunct that cannot be true where one side is all null removes the rows that
+    the join adds there. `FULL` then becomes `LEFT` or `RIGHT`, and those become an
+    inner join, whose tables join the inner region around it. `OutcomesWithNulls`
+    decides this from a list of operators that are null for a null operand.
+    Anything else, such as `coalesce` or `CASE`, counts as possibly true.
+  - A conjunct that can fail only goes below the join when it would have seen each
+    row of that side above it: the join keeps them all, and no earlier conjunct
+    stays above. In the same way, the `ON` of a join that `WHERE` changed to another
+    kind only gives up conditions that cannot fail. Conjuncts with a subquery stay
+    above.
+  - A relation remembers what its joins were planned from (`JoinInputs`), because
+    the names in `WHERE` are only known once both sides are planned. With new
+    conditions `PlanJoin` runs again on those inputs. `PlaceConditions` decides
+    where the conditions go before anything is planned again, so each join is
+    planned a fixed number of times.
   - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`
     before the join (exact semantics; accelerates Q13). All other `ON` terms
     stay in join `residual_filter`.
@@ -247,6 +298,14 @@ Parquet helpers in `include/quixote/parquet.h`:
   - `A FULL OUTER JOIN B ON ...`: no `ON` conjunct pushes past the join.
   - `USING (k1, ...)`: coalesces keys on `FULL JOIN` (`COALESCE(lhs.k, rhs.k)`),
     places `USING` keys first in `*` expansion.
+  - `NATURAL` is `USING` on the visible names both inputs have, in the order of the
+    left input. The planner finds them once it has planned both inputs.
+- A join with no equality between its inputs is a nested loop: the hash join with no
+  keys, whose filter tests each probe row against every retained build row. Each
+  step tests a bounded number of pairs, so the join streams its output and responds
+  to cancellation, and a range of probe rows covers about a million pairs, so a few
+  probe rows still use every worker. The build input stays in memory and fails the
+  query over its budget. It does not spill.
 
 ### 3.3 Exact subquery decorrelation (`src/sql/decorrelate.cc`)
 
@@ -256,10 +315,18 @@ otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
 
-All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
-positions (scalar subqueries also in `SELECT` expressions and comparison arms);
-subqueries inside `OR`, `NOT`, or `CASE` (other than `NOT EXISTS` / `NOT IN` as
-a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
+The forms 1 to 9 apply to a top-level `WHERE` / `HAVING` conjunct. Anywhere else
+(under `OR`, `NOT` or `CASE`, or in a `SELECT` item), `EXISTS`, `IN` and
+`ANY` / `ALL` add a Boolean column to the outer rows, and a scalar subquery adds
+its value.
+
+The subquery runs before the expression around it, and so does the check for a
+second row. It therefore also fails for a row whose `CASE` branch or `OR` side
+does not need the value, as DuckDB does. An attempt to check only the rows that
+need it was dropped: it had to repeat the conditions of the expression outside
+it, where window functions, `QUALIFY` and the common type of a `CASE` are not
+known yet. Conjuncts without a subquery run first (`ApplyConjuncts`), so a
+correlated subquery is not checked for the rows they remove.
 
 1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
    `Cross` join -> `count > 0` (or `count == 0`).
@@ -321,6 +388,72 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
    - Group restricted inner by correlation keys computing `cnt = count(*)` and
      `val = any_value(expr)`, assert `cnt <= 1` via `Op::Assert`, then `Left`
      join with outer on correlation keys.
+
+10. **Any other comparison, and `LATERAL`** (`src/sql/unnest.cc`). `JoinsByEquality`
+    decides whether forms 4 to 9 can answer a subquery: it has an equality between
+    an inner and an outer expression, no `GROUP BY`, `LIMIT` or common table
+    expression, and no aggregate that reads an outer column. Otherwise:
+    - The *domain* is the distinct combinations of the outer columns that the
+      subquery reads. A row number stands in for them when one cannot be a key: a
+      list, a struct, or a nullable type without a value to stand for NULL, such as
+      `BLOB`.
+    - The domain joins the subquery's `FROM` as one more table. `PlanSelectQuery`
+      adds the domain's keys (`DomainRows`) to `GROUP BY` and `DISTINCT`. `LIMIT`
+      and `OFFSET` become a filter on `row_number()` for each domain row.
+    - An aggregate without `GROUP BY` is grouped by the domain, then joined to the
+      domain again, so a combination without input still has its row and `COUNT` is
+      0 there. `HAVING` and the `SELECT` list come after that join.
+    - The result joins back on the domain's keys. A nullable key becomes two, its
+      value with a placeholder for NULL and whether it is NULL, because NULL must
+      equal NULL here. The subquery is then of form 4, 6 or 9 with those keys, or
+      a plain left join when it has at most one row.
+
+    Two rules keep outer names apart from the subquery's own:
+    - `FindOuterReads` settles each name once, against the subquery's planned
+      tables. As in DuckDB, a name is the subquery's own column, then an alias of
+      its `SELECT` list, then an outer column. An aggregate in `HAVING` looks for
+      the outer column before the alias.
+    - After that an outer column has only a physical name. Outside `WHERE` it is an
+      `ExprKind::Outer`, a constant and not a column, so `GROUP BY ALL`, stars,
+      `USING` and the check for ungrouped columns do not see it.
+
+    DuckDB also puts the outer column first in `QUALIFY`, in the windows it uses,
+    and in the text of an alias that `HAVING` or `QUALIFY` names. The last one gives
+    a condition on another value than the output of that name. `RefuseHiddenAliases`
+    refuses such a name in every `SELECT` inside a subquery, because the alias would
+    be a silent difference. The outer name can also be an alias of the outer `SELECT`
+    or a column that its `GROUP BY` removed, so a scope keeps that `SELECT`
+    (`PlannedSelect`). A derived table without `LATERAL` has no scope for the tables
+    beside it, although DuckDB reads those: two joined subqueries that each keep
+    `rn = 1` must filter on their own `rn`.
+
+    A read from any other part of the subquery fails to bind. `RefuseOuterRead`
+    then finds the name in a query further out and says which part is at fault.
+
+    For `LATERAL` the outer rows are the tables to the left. In
+    `t, LATERAL (...) l LEFT JOIN x`, the comma binds last: `l` is planned for `t`,
+    joins `x`, and the result joins `t`. A condition that only reads the left tables
+    applies before the subquery is planned for them. The names of both sides are
+    known only afterwards, so `PlanLateralJoin` then checks it, and plans again
+    without it if it meant something else.
+
+    `PlannerState::subquery_facts` keeps that answer, and the column names of the
+    `FROM` of every subquery, for the rest of the statement. The names decide how a
+    subquery is planned, and finding them means planning its `FROM`. Doing that each
+    time would double the work with each level of nesting. The facts go by syntax
+    tree, so a view is parsed once for each statement.
+
+    The rewrite reads the outer rows twice. Several subqueries in one expression
+    list all take their domains from the rows as they were before the first of them
+    (`Relation::added`), and the outer rows are marked as read whole
+    (`QueryData::read_whole`), so the engine evaluates them once even where a
+    `LIMIT` stops it from sharing other inputs. The work grows by the same amount
+    with each subquery. `explain()` prints a shared input once for each reader, so
+    its text can grow much faster in a chain of them.
+
+    Every step is an ordinary join, grouping, window or sort, so the memory limit,
+    spilling and cancellation of those operators apply. With no equality between
+    the domain and the subquery's tables, their join is a nested loop.
 
 ### 3.4 TPC-H Q01–Q22 verification contract
 

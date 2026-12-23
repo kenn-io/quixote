@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Parquet reads and writes"
+description: "Describe the optional Parquet reader and writer and their query interfaces."
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T18:10:00Z" }
+---
+
 # Parquet reads and writes
 
 The optional component turns a local Parquet file into the normal query API:
@@ -27,11 +34,37 @@ planning. Referenced columns must be included in the scan's column list.
 
 Supported selected types: flat required/optional signed int32/int64, float64, UTF-8, Date32 and decimal128, PLAIN/dictionary encoding
 including transitions, integer DELTA_BINARY_PACKED, data pages V1/V2,
-uncompressed and ZSTD pages. Delta encoding is supported for INT32/INT64 storage,
+uncompressed and compressed pages (Zstd, Snappy, LZ4_RAW, Gzip and Brotli; the
+writer offers all but Brotli). Delta encoding is supported for INT32/INT64 storage,
 including Date32 and integer-backed decimals. It uses bounded page views and can
-skip unselected values without materializing a decoded page. Block geometry,
-used widths, varints, padded body lengths and value/null counts are validated.
+skip unselected values without materializing a decoded page. Values unpack
+eight at a time, with AVX2 or NEON where the CPU has it, and a second pass over the
+output adds the deltas. A selective read decodes blocks of 1,024 values and
+takes the selected ones, because a value depends on every delta before it.
+Block geometry, used widths, varints, padded body lengths and value/null counts
+are validated.
 Signed differences and reconstruction follow the format's modular arithmetic.
+The format limits INT32 deltas to 32 bits. DuckDB 2.0 subtracts them in 64 bits
+and can write a 33rd bit, so the reader accepts one and reconstructs modulo 2^32.
+
+A DELTA_LENGTH_BYTE_ARRAY page stores all its string lengths and then all the
+bytes. Loading the page finds where the bytes start from the miniblock headers.
+Each batch then decodes its own lengths and copies its bytes once, because they
+are adjacent. String filters run on the page and copy only the survivors, as for
+PLAIN pages. A batch does not borrow its bytes: DuckDB writes one page for each
+row group, and a few rows would keep tens of megabytes in memory. DELTA_BYTE_ARRAY
+values share prefixes, so that encoding still rebuilds the whole page first.
+
+Text must be valid UTF-8, checked with AVX2 or NEON where the CPU has it, by the
+algorithm of Keiser and Lemire that the simdutf library also uses. A
+string dictionary is checked once, when its page is decoded. An invalid entry is an
+error even if no row uses it, as in DuckDB. From pages of any other encoding,
+`ColumnReader::CheckText` checks the strings that leave the reader: those of a
+plain read, of a selection, and the survivors of a string filter. That covers
+results, keys, expressions, late reads and nested leaves, because all of them take
+their text from there. String filters and `octet_length` that work on the page
+itself do not check it. A new path that returns text has to call `CheckText`.
+
 Nested
 schemas remain unsupported. Other flat types may be omitted, including strings
 and booleans; requesting them fails. External column files, encryption,
@@ -74,7 +107,10 @@ The next read copies any unconsumed prefix into a new allocation before filling
 its remainder on the I/O pool. Every allocation is charged before reading; a
 single large page can still exceed Q. CPU work parses each header once, validates
 column bounds, and decompresses the body. It uses pinned generated Thrift types,
-with unused statistics strings skipped without allocating their contents.
+with unused statistics strings skipped without allocating their contents. Page
+headers are capped at 16 MiB. Rejected page-window experiments (smaller
+lookahead, aggregate wake suppression, next-page prefetch, and a 256 KiB minimum
+window) did not improve mixed-workload throughput and were not retained.
 
 Required uncompressed PLAIN values become immutable buffer views. Slices stop
 at the earliest current page boundary across all selected columns. Page sizes
@@ -113,7 +149,21 @@ PLAIN payload values use direct addressing; optional fields decode definition
 levels to map logical rows to packed values. Dictionary fields decode and validate
 indices, fetching dictionary values only for survivors. Empty selections advance
 all cursors and validate consumed bytes/indices without copying payload values.
-Page decompression still occurs even if no row survives.
+Page decompression still occurs even if no row survives, except in one case. When
+a dictionary is loaded, the filters on its column alone are tested on the entries
+until one passes. If none does, the data pages that use the dictionary are skipped
+after their headers, and the other filter columns skip the same rows. PLAIN and
+delta pages of the chunk are still filtered by row. A filter that accepts null or
+fails for an entry skips nothing, nor does one that follows a filter that can fail.
+Comparisons with literals are always tested. Other expressions and IN lists with
+more than eight values are tested only if there is at most one entry for 16 rows.
+Damage inside a skipped page is not reported.
+
+If a query reads a string column only for its byte length, the scan returns the
+lengths as Int64 values and copies no text. PLAIN pages store each length before
+its value, DELTA_LENGTH_BYTE_ARRAY pages store the lengths together, and a
+dictionary keeps one length for each entry. A filter on the same column still
+reads the text. DELTA_BYTE_ARRAY pages rebuild their strings first.
 
 If all output-only columns can borrow the current required-PLAIN slice, output
 retains those views and the kernels use the selection directly. Otherwise output
@@ -145,8 +195,15 @@ once per batch. The unpacker uses fixed-width word blocks and, on x86-64, SSE2
 widening for byte-aligned indices. Apple qualification remains separate.
 
 Zstandard 1.5.7 is linked statically. The reader's temporary codec
-workspace remains outside the budget ledger; page outputs stay budgeted. The
-minimal Thrift compact-protocol and memory-transport sources are compiled into
+workspace remains outside the budget ledger; page outputs stay budgeted.
+
+Brotli 1.2.1 is linked statically for reading. Its window, prefix-code tables
+and decoder state all come from the query's budget and are freed at the end of
+each page. A page must decode to exactly the size in its header and use all of its
+compressed bytes. The scan checks for cancellation about every 128 KiB of input or
+output, although the decoder can first fill a window of up to 16 MiB.
+
+The minimal Thrift compact-protocol and memory-transport sources are compiled into
 Quixote's Parquet archive, with private namespaces and no external Thrift or
 Boost dependency. Tests and reference benchmarks still use the official SDK.
 See [build instructions](development.md) for the static codec package and
@@ -171,8 +228,10 @@ output uses INT32 at precision 1–9, INT64 at 10–18, and 16-byte big-endian
 FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
 and preserves precision/scale. Arrow
 field/schema metadata is omitted. Empty input produces
-a schema/footer with zero row groups. Statistics, nested types,
-encryption and remote output are outside this writer's scope.
+a schema/footer with zero row groups. Encryption and remote output are outside
+this writer's scope. The footer has a null count for every column chunk and, if
+the chunk holds a value other than NaN, bounds in `min_value` and `max_value`.
+The [user guide](user/parquet.md) says which bounds are cut or left out.
 
 Preparation contexts encode separate columns of one row group in parallel,
 one page per invocation. Each owns its reusable page buffers and compression
@@ -185,7 +244,12 @@ the next group can start while its write runs. Page buffers, chunk storage,
 row-group summaries and compression contexts share the query budget. Increasing
 preparation concurrency can require a larger budget. Footer summaries grow with the number
 of row groups; exhausting Q raises ResourceLimitError. The sink consumes batches
-without moving their bytes into caller-held results.
+without moving their bytes into caller-held results. The writer's Zstd
+compression context uses custom PMR allocation callbacks that catch exceptions
+and rethrow at the batch boundary, without codec worker threads or Zstd
+dictionary training. Never call `QueryState::Wake` while holding the output or
+coordinator mutexes. A rejected 32K-row multi-page preparation variant did not
+improve compressed throughput and worsened scheduled short-query latency.
 
 Output uses an exclusive sibling temporary file. Successful close precedes atomic
 publication. The default refuses to replace an existing destination; overwrite=True

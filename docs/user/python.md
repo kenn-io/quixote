@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Python"
+description: "Run queries over PyArrow data using the Python API."
+generated: { by: human:wesm, at: "2026-12-14T15:30:12Z" }
+---
+
 # Python
 
 With Quixote and PyArrow installed, run `examples/getting_started.py`
@@ -66,10 +73,13 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   `qe.Type.timestamp("us", tz="UTC")`.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
+  Format a date with `.strftime("%Y-%m")` and parse text with
+  `.strptime("%d/%m/%Y")`.
   Extract calendar parts with `.month()` and `.day()`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
-  Use `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
+  Use `.trim("-")` to remove other characters, `.slice(2, -2)` to cut by
+  position, `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
   to take the last field of a path. To extract the digits from a label such as
   `"item-42"`, use `qe.col("label").regexp_extract(r"item-(\d+)", 1)`.
   See [Behavior and limits](semantics.md) for whitespace and length rules.
@@ -121,6 +131,31 @@ Read `runtime.stats()` after collection to see how much memory the query used.
 maximum working, reserved and caller-held bytes over the runtime's lifetime.
 Use a fresh runtime to measure one query.
 
+## Memory between queries
+
+On Linux a runtime keeps some memory that its queries have freed, so that the
+next query need not ask the system for it. Queries that follow each other
+closely then run faster, above all with many threads. By default the runtime
+keeps up to a quarter of its `memory_limit` and at most 8 GiB. With a
+`memory_limit` below 8 GiB it keeps none.
+
+The memory goes back to the system when a query or its result needs the room,
+after about two seconds without use, and when the runtime closes. The runtime
+only keeps what still fits within `memory_limit` beside the memory that queries
+use and results hold, and no query fails or spills to disk because of it.
+`runtime.stats()["kept_bytes"]` shows how much is kept now. Pass
+`kept_memory_limit` to change the limit, or zero to keep nothing:
+
+```python
+runtime = qe.Runtime(kept_memory_limit=0)
+```
+
+The runtime reserves addresses for this memory, far more than it can ever use:
+16 TiB with 64 threads and a `memory_limit` of 64 GiB, and never more than 32 TiB.
+No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
+column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
+instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.
@@ -131,11 +166,14 @@ The two sales tied for first place both include the full tie in their total.
 ```
 
 Use `qe.col("amount").lag(default=0)` to read the preceding sale in the
-same region. Chain another `window()` to change the partition or ordering.
+same region. Pass `frame=qe.rows_between(-2, 0)` to total each sale with the two
+before it, or `frame=qe.range_between(-timedelta(days=7), 0)` to total the last
+week of a date key. See [window functions](semantics.md#window-functions) for
+all frames. Chain another `window()` to change the partition, ordering or frame.
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 

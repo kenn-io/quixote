@@ -30,18 +30,20 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.tpch.cpus import core_count, default_thread_counts  # noqa: E402
+from benchmarks.conditions import WARM_SESSION  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS  # noqa: E402
+from benchmarks.tpch.cpus import core_count, default_thread_counts, stop_children_too  # noqa: E402
 
-ENGINES = ("quixote", "polars", "duckdb", "acero", "datafusion")
-SUMMARY_ENGINES = ("quixote", "quixote-sql", "polars", "duckdb", "chdb", "acero", "datafusion")
+ENGINES = ("quixote", "polars", "duckdb-metadata-cache", "acero", "datafusion-pushdown")
+SUMMARY_ENGINES = ("quixote", "quixote-sql", "quixote-sql-open", "quixote-sql-open-keys", "polars", *CONFIGURATIONS, "acero")
 NAMES = {
     "quixote": "Quixote",
     "quixote-sql": "Quixote (SQL)",
+    "quixote-sql-open": "Quixote (SQL, opened scans)",
+    "quixote-sql-open-keys": "Quixote (SQL, opened scans, declared keys)",
     "polars": "Polars",
-    "duckdb": "DuckDB",
-    "chdb": "chDB",
+    **{name: config.label for name, config in CONFIGURATIONS.items()},
     "acero": "Acero",
-    "datafusion": "DataFusion",
 }
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
@@ -55,7 +57,15 @@ def run(cmd: list[str]) -> None:
     environment, so drop it and let each command find the project's .venv."""
     print("$ " + " ".join(cmd), flush=True)
     env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
-    subprocess.run(cmd, cwd=REPO_ROOT, check=True, env=env)
+    process = subprocess.Popen(cmd, cwd=REPO_ROOT, env=env)
+    try:
+        code = process.wait()
+    except BaseException:
+        process.terminate()
+        process.wait()
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
 
 
 def _version(tool: str) -> tuple[int, ...] | None:
@@ -79,7 +89,7 @@ def check_tools() -> list[str]:
 
 
 def summarize(out_dir: Path) -> str:
-    reports = [json.loads(p.read_text()) for p in sorted(out_dir.glob("*-*t.json"))]
+    reports = [json.loads(p.read_text()) for p in sorted(out_dir.glob(f"*-*t-{WARM_SESSION}.json"))]
     totals: dict[str, dict[int, float]] = {}
     for r in reports:
         totals.setdefault(r["engine"], {})[r["threads"]] = r["total_median_ms"] / 1000.0
@@ -89,7 +99,7 @@ def summarize(out_dir: Path) -> str:
     lines = [
         f"# TPC-H SF {suite['data_scale']} on {suite['host']['cpu_model']}",
         "",
-        f"Total of the median seconds for 22 queries ({suite['timed_runs']} timed "
+        f"Warm session: total of the median seconds for 22 queries ({suite['timed_runs']} timed "
         f"run{'s' if suite['timed_runs'] != 1 else ''} per query). "
         f"Source {suite['source']['commit'][:10]}{' (uncommitted changes)' if suite['source']['dirty'] else ''}, "
         f"core pinning: {suite['pin']}.",
@@ -115,6 +125,12 @@ def main() -> None:
     parser.add_argument("--skip-build", action="store_true", help="Use the Quixote already installed in .venv")
     parser.add_argument("--pin", choices=("physical", "none"), help="Core binding (default: physical with numactl)")
     args = parser.parse_args()
+    stop_children_too()
+    engines = [e.strip() for e in args.engines.split(",")]
+    configured = [e for e in engines if e in CONFIGURATIONS]
+    if len({CONFIGURATIONS[e].engine for e in configured}) < len(configured):
+        parser.error(f"choose one of {', '.join(configured)}: the chart shows one configuration of an engine "
+                     "(benchmarks/tpch/suite.py measures several)")
 
     data_dir = (args.data_dir or REPO_ROOT / "build" / "tpch-data" / f"sf{args.scale}").resolve()
     out_dir = (args.out_dir or REPO_ROOT / "build" / "tpch-results" / f"sf{args.scale}").resolve()
@@ -146,10 +162,10 @@ def main() -> None:
     else:
         step(f"Generating TPC-H SF {args.scale} in {data_dir}")
         run(["uv", "run", "--no-project", "benchmarks/tpch/generate.py", str(data_dir),
-             "--scale", args.scale, "--threads", str(cores), "--timing-runs", "1"])
+             "--scale", args.scale, "--threads", str(cores)])
 
     step("Running the engines")
-    cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--data-dir", str(data_dir),
+    cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--condition", WARM_SESSION, "--data-dir", str(data_dir),
            "--out-dir", str(out_dir), "--engines", args.engines, "--threads", threads, "--runs", str(args.runs)]
     if build_dir is not None:
         cmd += ["--build-dir", str(build_dir)]
@@ -167,7 +183,8 @@ def main() -> None:
 
         # A local chart states how busy the machine was and whether the checkout had
         # uncommitted changes. Only a published chart refuses such runs.
-        data = charts.load_scaling(out_dir, publication=False)
+        # The directory may hold another configuration from an earlier run.
+        data = charts.load_scaling(out_dir, publication=False, exclude_engines=set(CONFIGURATIONS) - set(engines))
         for mode in ("light", "dark"):
             (out_dir / f"scaling-{mode}.svg").write_text(charts.render_scaling_svg(data, mode))
     print(f"Results, summary.md and charts are in {out_dir}")

@@ -7,7 +7,9 @@ JSON shape so `suite.py` and the chart renderer can read every engine alike.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,8 +20,11 @@ import time
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from benchmarks import file_reads, first_run as first_runs
+from benchmarks.conditions import FIRST_RUN, WARM_SESSION
 from benchmarks.tpch.compare import compare_tables
-from benchmarks.tpch.spec import TPCH_SPECS
+from benchmarks.tpch.cpus import Turns
+from benchmarks.tpch.spec import TPCH_SPECS, TPCH_TABLES
 
 Normalizer = Callable[[pa.Table, pa.Table], pa.Table]
 
@@ -69,6 +74,24 @@ def load_manifest(data_dir: Path) -> dict:
     return json.loads((data_dir / "manifest.json").read_text())
 
 
+def dataset_origin(data_dir: Path) -> dict:
+    """Which table files a dataset has, and which dataset prepare_parquet.py made them from.
+
+    Two machines can hold the same table files with other reference answers, because
+    an answer written twice is not the same file. So this hash covers the tables only.
+    """
+    raw = (data_dir / "manifest.json").read_bytes()
+    manifest = json.loads(raw)
+    rewrite, tables = manifest.get("rewrite"), manifest.get("tables") or {}
+    files = tables["hits"]["files"] if "hits" in tables else tables.values()
+    names = sorted((f["file"], f["sha256"]) for f in files)
+    return {
+        "files_sha256": hashlib.sha256(json.dumps(names).encode()).hexdigest(),
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "rewrite": {k: rewrite[k] for k in ("source_manifest_sha256", "writer", "parquet_version")} if rewrite else None,
+    }
+
+
 def cpu_model() -> str:
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
@@ -95,46 +118,102 @@ def host_info() -> dict:
     }
 
 
+def time_runs(execute: Callable[[], pa.Table], runs: int, query: str = "") -> list[float]:
+    """Milliseconds until each result is complete. Freeing the result is not timed."""
+    samples_ms: list[float] = []
+    for _ in range(runs):
+        with file_reads.marks(query):
+            t0 = time.perf_counter()
+            result = execute()
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        del result
+    return samples_ms
+
+
+def warm_times(samples_ms: list[float]) -> dict:
+    """What a runner reports for the timed runs of one query in a warm session."""
+    return {"median_ms": round(statistics.median(samples_ms), 3), "min_ms": round(min(samples_ms), 3),
+            "samples_ms": [round(s, 3) for s in samples_ms]}
+
+
+def unless_default(value: str | int) -> str | int | None:
+    """A setting of a Quixote runtime. "default" is what a program gets that does not name it."""
+    return None if value == "default" else value
+
+
+def io_threads(text: str) -> str | int:
+    """The --io-threads option: a number, or "default"."""
+    return text if text == "default" else int(text)
+
+
+def limits(runtime, session) -> dict[str, int]:
+    """What the settings of a Quixote runtime came to on this host."""
+    return {"io_threads": runtime.io_threads, "memory_limit_bytes": runtime.memory_limit,
+            "query_memory_limit_bytes": session.query_memory_limit}
+
+
+@contextlib.contextmanager
+def naming_failure(query: str):
+    """Add the query to an engine's error. The suites record the end of what a failed runner says."""
+    try:
+        yield
+    except Exception as exc:
+        exc.add_note(f"Query {query} failed.")
+        raise
+
+
 def time_queries(
     data_dir: Path,
-    execute: Callable[[int], pa.Table],
+    execute: Callable[[int], pa.Table] | None = None,
     *,
     runs: int,
+    register: Callable[[Sequence[str]], None] | None = None,
+    first_run: bool = False,
+    measure: Callable[[int, int], tuple[pa.Table, list[float]]] | None = None,
+    measure_first: Callable[[int], tuple[pa.Table, dict]] | None = None,
     queries: list[int] | None = None,
     normalize: Normalizer | None = None,
     rel_tol: float = 1e-5,
     abs_tol: float = 1e-5,
 ) -> list[dict]:
-    """Verify then time each query; raise on the first wrong answer."""
+    """Verify then time each query; raise on the first wrong answer.
+
+    `register(tables)` makes tables known to the engine. In a warm session that is all of
+    them, before any timer starts. A `first_run` is one query: the clock covers registering
+    its tables and running it, and the answer is checked afterwards.
+
+    Clients that time themselves pass `measure(query, runs)` in place of `execute`. It
+    returns the first answer and the milliseconds of the runs after it. For a first run
+    `measure_first(query)` returns the answer and `first_run.times`.
+    """
     if runs < 1:
         raise ValueError("runs must be at least 1")
     records: list[dict] = []
-    for qid in queries or sorted(TPCH_SPECS):
+    turns = Turns.from_environment()
+    selected = queries or sorted(TPCH_SPECS)
+    first_runs.check(first_run, selected, runs)
+    register = register or (lambda tables: None)
+    if not first_run:
+        register(TPCH_TABLES)
+    for qid in selected:
         qname = f"Q{qid:02d}"
-        warm = execute(qid)
         golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
-        actual = normalize(warm, golden) if normalize else warm
-        cmp = compare_tables(actual, golden, TPCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
-        if not cmp.ok:
-            raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
-
-        samples_ms: list[float] = []
-        for _ in range(runs):
-            t0 = time.perf_counter()
-            execute(qid)
-            samples_ms.append((time.perf_counter() - t0) * 1000.0)
-        med = round(statistics.median(samples_ms), 3)
-        records.append(
-            {
-                "query": qname,
-                "status": "pass",
-                "rows": warm.num_rows,
-                "median_ms": med,
-                "min_ms": round(min(samples_ms), 3),
-                "samples_ms": [round(s, 3) for s in samples_ms],
-            }
-        )
-        print(f"{qname}: median={med:9.1f} ms  rows={warm.num_rows}", flush=True)
+        with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
+            if not first_run:
+                answer, samples_ms = measure(qid, runs) if measure else (execute(qid), [])
+            elif measure_first:
+                answer, times = measure_first(qid)
+            else:
+                answer, times = first_runs.measure(qname, lambda: register(TPCH_SPECS[qid].tables), lambda: execute(qid))
+            actual = normalize(answer, golden) if normalize else answer
+            cmp = compare_tables(actual, golden, TPCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
+            if not cmp.ok:
+                raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
+            if not first_run:
+                samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
+                times = warm_times(samples_ms)
+        records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times, **({"turn": turn} if turn else {})})
+        print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
     return records
 
 
@@ -147,9 +226,11 @@ def build_report(
     runs: int,
     records: list[dict],
     settings: dict | None = None,
+    first_run: bool = False,
 ) -> dict:
     manifest = load_manifest(data_dir)
     return {
+        "condition": FIRST_RUN if first_run else WARM_SESSION,
         "engine": engine,
         "version": version,
         "scale": manifest["scale"],

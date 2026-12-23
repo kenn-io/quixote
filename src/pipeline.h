@@ -11,19 +11,25 @@
 #include "kernels.h"
 #include "runtime.h"
 #include "scan.h"
+#include "table_source.h"
 #include "quixote/query.h"
 
 namespace quixote::detail {
 struct JoinPlan;
 struct SetPlan;
+struct IteratePlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
 size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
+  // The rows that a round of a recursion reads, before there are any.
+  explicit Input(Schema value) : schema(std::move(value)) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
+  Input(Schema value, std::shared_ptr<const OpenSource> factory)
+      : schema(std::move(value)), open(std::move(factory)) {}
   Input(Schema value, std::shared_ptr<OutputState> previous)
       : schema(std::move(value)), channel(std::move(previous)) {}
   Input(Schema value, std::shared_ptr<const JoinPlan> plan)
@@ -32,15 +38,21 @@ struct Input {
       : schema(std::move(value)), shared(std::move(replay)) {}
   Input(Schema value, std::shared_ptr<const SetPlan> plan)
       : schema(std::move(value)), set_op(std::move(plan)) {}
+  Input(Schema value, std::shared_ptr<const IteratePlan> plan)
+      : schema(std::move(value)), iterate(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
-  std::shared_ptr<const JoinPlan> join;
-  bool ClaimSource() { return !source->used_.exchange(true); }
+  TreePtr<const JoinPlan> join;
+  static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
+  bool ClaimSource() { return Claim(*source); }
   Schema schema;
   std::optional<Table> table;
   std::shared_ptr<BatchSource> source;
+  // A host's table. PruneColumns gives each execution a `source` in its place.
+  std::shared_ptr<const OpenSource> open;
+  std::shared_ptr<const IteratePlan> iterate;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<const SetPlan> set_op;
+  TreePtr<const SetPlan> set_op;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };
@@ -110,6 +122,13 @@ struct OutputState {
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
+  // Set before the first batch if the rows are complete groups already, by the
+  // keys of the next stage. It then passes them on.
+  std::atomic<bool> keys_once{false};
+  // The consumer takes rows in any order and does not read ordinals, so a scan
+  // may combine batches. Off unless the consumer says so: a sort places batches
+  // by their ordinals and would return combined ones in the wrong order.
+  bool accepts_gathered = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
@@ -119,18 +138,21 @@ struct OutputState {
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
   std::optional<SinkProducerBound> producer_bound;
+  // Set during planning on a channel from a scan to a top-K.
+  std::shared_ptr<TopKCutoff> cutoff;
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
 
-// Per execution. The output mutex guards publication and the number of
-// readers that have yet to acquire their own reference to the sealed table.
+// Per execution. The output mutex guards publication and the readers.
 struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
-  size_t readers = 0;
+  // An entry for each reader that has yet to take the rows: the output of its stage, or null if a stage
+  // around it has an entry for as long. When a limit has stopped all of these stages, this one stops too.
+  std::vector<std::shared_ptr<OutputState>> readers;
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;
@@ -140,6 +162,20 @@ struct SharedResult {
   std::shared_ptr<BudgetResource> resource;
   std::optional<std::pmr::vector<Batch>> packed;
   size_t next = 0, active = 0;
+};
+// One reader of a shared part, until it takes the rows or is no longer there. The last one frees them.
+class SharedReader {
+ public:
+  SharedReader(std::shared_ptr<SharedResult> part, std::shared_ptr<OutputState> output);
+  SharedReader(SharedReader&&) noexcept = default;
+  SharedReader& operator=(SharedReader&&) = delete;
+  ~SharedReader() { Release(); }
+  void Release() noexcept;
+  const SharedResult& part() const { return *part_; }
+
+ private:
+  std::shared_ptr<SharedResult> part_;
+  std::shared_ptr<OutputState> output_;
 };
 Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>&, BudgetResource*, Batch, bool copy_all = false);
 struct SharedProducer {
@@ -304,7 +340,7 @@ struct PreparedPipeline {
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    std::span<const SharedProducer> producers = {}, bool spill_enabled = false);
+    std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts = 1);
 }  // namespace quixote::detail

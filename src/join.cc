@@ -93,6 +93,7 @@ std::size_t KeyIndex(const Schema& schema, const std::string& name) {
 // arbitrarily many invocations without increasing the per-context workspace.
 constexpr uint32_t kLookup = 1024;
 constexpr uint32_t kPairs = 4096;
+constexpr uint64_t kRangePairs = 1 << 20;
 constexpr size_t kPrefetchRows = 1u << 20;
 constexpr uint32_t missing = UINT32_MAX;
 template <class F>
@@ -1229,7 +1230,7 @@ class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
       : integer_(plan, r), plan_(plan), batches_(r), views_(r), widths_(r), key_columns_(r),
-        rows_(r), next_(r), chains_(r), index_(r),
+        rows_(r), next_(r), chains_(r), index_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
@@ -1241,7 +1242,7 @@ class BuildStore {
             return Columns(batch)[k].validity.size();
           })) valid_rows += batch.num_rows();
     }
-    if (!integer_.enabled && !integer_.membership() && plan_.type != JoinType::Cross) next_.reserve(rows);
+    if (!integer_.enabled && !integer_.membership() && !keyless_) next_.reserve(rows);
     if (integer_.enabled) {
       if (rows == valid_rows && integer_.UseStagedSequence(staged, plan_.right_keys.front(), rows, query))
         return;
@@ -1300,7 +1301,7 @@ class BuildStore {
       }
     }
     rows_.Append(static_cast<uint32_t>(batch.num_rows()));
-    if (integer_.enabled || plan_.type == JoinType::Cross) return;
+    if (integer_.enabled || keyless_) return;
     if (!keys_only) next_.resize(rows_.size(), missing);
     for (uint64_t offset = 0; offset < batch.num_rows(); offset += kLookup) {
       const auto start = static_cast<uint32_t>(offset);
@@ -1333,7 +1334,7 @@ class BuildStore {
   }
 
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
-    if (plan_.type == JoinType::Cross) {
+    if (keyless_) {
       std::fill_n(scratch.groups.begin(), count, rows_.size() == 0 ? missing : 0u);
       return;
     }
@@ -1348,20 +1349,40 @@ class BuildStore {
           ? chains_[scratch.groups[i]].first : missing;
   }
 
-  // Let large builds use an exact bitmap when its cost is proportional to
-  // the number of keys. Keep all scan filters for this join within 1/64 of
-  // the working budget, including the rounding to power-of-two word counts.
-  static uint64_t FilterCapacity(size_t rows, QueryState& query) {
-    return std::min(query.budget()->state()->limit / 64,
-                    std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16)));
+  // All scan filters of a join together stay within a share of the working
+  // budget. An exact bitmap rejects every row without a match, so it may take
+  // more than a filter that lets some of them through.
+  static uint64_t FilterShare(uint64_t limit) { return limit / 64; }
+  static uint64_t ExactFilterShare(uint64_t limit) { return limit / 32; }
+
+  static uint64_t ExactWords(KeyRange range) { return RuntimeFilter::ExactWords(range.low, range.high); }
+  static bool ExactFits(KeyRange range, uint64_t max_bytes) { return ExactWords(range) <= max_bytes / 8; }
+
+  // The bytes for one of a join's `filters` scan filters. Let large builds use
+  // an exact bitmap when its cost is proportional to the number of keys.
+  static uint64_t FilterCapacity(size_t rows, KeyRange range, bool prefer_exact, size_t filters, QueryState& query) {
+    const auto limit = query.budget()->state()->limit;
+    const auto useful = std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16));
+    const auto exact = std::min(ExactFilterShare(limit), useful) / filters;
+    if ((prefer_exact || RuntimeFilter::WorthExact(ExactWords(range), rows)) && ExactFits(range, exact)) return exact;
+    return std::min(FilterShare(limit), useful) / filters;
   }
 
   // A sparse build can still reject many rows on a large scan. Prefer a
   // bit per key when the domain fits in one bit per estimated probe row.
   // The normal filter capacity still limits the allocation.
   static bool PreferExact(const ScanPlan& scan, KeyRange range) {
-    const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
-    return std::bit_ceil(words) <= scan.EstimatedRows().value_or(0) / 64;
+    return ExactWords(range) <= scan.EstimatedRows().value_or(0) / 64;
+  }
+
+  // Whether an exact bitmap of the build keys can settle the join in the probe
+  // scan, with no index and nothing of the build side in the output.
+  bool MaySettleInScan(const JoinFilters* filters) const {
+    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
+        !integer_.enabled || plan_.right_keys.size() != 1) return false;
+    if (plan_.type == JoinType::LeftSemi) return true;
+    return plan_.type == JoinType::Inner && (plan_.schema.fields.empty() || (!plan_.output_columns.empty() &&
+        plan_.output_columns.back() < plan_.left.plan->schema.fields.size()));
   }
 
   // A single exact membership test settles a semi join, or a projected inner
@@ -1371,14 +1392,7 @@ class BuildStore {
   std::shared_ptr<RuntimeFilter> MakeMembershipBitmap(const JoinFilters* filters,
       const std::shared_ptr<BudgetResource>& resource, QueryState& query, bool defer_zero,
       bool from_batches = false) const {
-    if (!filters || filters->probe_gate || !plan_.left.input->scan || plan_.filter ||
-        !integer_.enabled || plan_.right_keys.size() != 1) return {};
-    const bool inner = plan_.type == JoinType::Inner;
-    if (inner) {
-      if (!plan_.schema.fields.empty() &&
-          (plan_.output_columns.empty() || plan_.output_columns.back() >= plan_.left.plan->schema.fields.size()))
-        return {};
-    } else if (from_batches || plan_.type != JoinType::LeftSemi) return {};
+    if (!MaySettleInScan(filters) || (from_batches && plan_.type != JoinType::Inner)) return {};
     auto range = integer_.range();
     const auto count = from_batches ? rows_.size() : integer_.Values(0).size();
     if (!count) return {};
@@ -1398,15 +1412,21 @@ class BuildStore {
       }
       if (Int128(range.high) - range.low + 1 < count) return {};
     }
-    const auto cap = FilterCapacity(count, query);
-    const auto words = (uint64_t(range.high) - uint64_t(range.low)) / 64 + 1;
-    if (words > std::bit_floor(cap / 8)) return {};
+    return AllocateMembershipBitmap(*filters, resource, query, range, count, defer_zero);
+  }
+
+  std::shared_ptr<RuntimeFilter> AllocateMembershipBitmap(const JoinFilters& filters,
+      const std::shared_ptr<BudgetResource>& resource, QueryState& query, KeyRange range, size_t count,
+      bool defer_zero) const {
+    const bool prefer_exact = (plan_.type == JoinType::Inner && ExactWords(range) <= (1 << 19)) ||
+        PreferExact(*filters.scan, range);
+    const auto cap = FilterCapacity(count, range, prefer_exact, 1, query);
+    if (!ExactFits(range, cap)) return {};
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
       // The exact bitmap can replace both the lookup index and the gather.
       bitmap = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, cap, resource.get(),
-          (inner && words <= (1 << 19)) || PreferExact(*filters->scan, range), defer_zero);
+          range.low, range.high, count, cap, resource.get(), prefer_exact, defer_zero);
     } catch (const EngineError& error) {
       if (error.code() == ErrorCode::ResourceLimit) return {};
       throw;
@@ -1420,13 +1440,51 @@ class BuildStore {
   // or a scan that the filter would not reduce.
   bool PublishMembership(JoinFilters& filters, std::shared_ptr<RuntimeFilter> bitmap) const {
     const auto values = integer_.Values(0);
-    const auto count = values.empty() ? rows_.size() : values.size();
+    return PublishMembership(filters, std::move(bitmap), values.empty() ? rows_.size() : values.size(), values);
+  }
+
+  bool PublishMembership(JoinFilters& filters, std::shared_ptr<RuntimeFilter> bitmap, size_t count,
+                         std::span<const int64_t> values) const {
     if (plan_.type == JoinType::Inner && bitmap->distinct_keys() != count) return false;
     auto& binding = filters.keys.front();
     bitmap->SetPruningKeys(values);
     if (!filters.scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
     return true;
+  }
+
+  // Calls consume with the keys of one build batch that are not null.
+  template<class Consume>
+  void VisitKeys(const Batch& batch, Consume consume) const {
+    const auto key = plan_.right_keys.front();
+    const auto type = plan_.right.plan->schema.fields[key].type;
+    const auto& col = Columns(batch)[key];
+    std::array<int64_t, kLookup> keys;
+    for (uint64_t start = 0; start < batch.num_rows(); start += kLookup) {
+      auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+      LoadKey(col, type, static_cast<uint32_t>(start), n, keys.data());
+      if (col.validity.size()) {
+        uint32_t valid = 0;
+        for (uint32_t i = 0; i < n; ++i)
+          if (Valid(col, start + i)) keys[valid++] = keys[i];
+        n = valid;
+      }
+      for (const auto value : std::span(keys).first(n)) consume(value);
+    }
+  }
+
+  // Settles the join from rows that the store does not have. The bitmap is all
+  // that this allocates.
+  bool SettleInScan(const std::pmr::deque<Batch>& build, KeyRange range, size_t count, JoinFilters& filters,
+                    const std::shared_ptr<BudgetResource>& resource, QueryState& query) const {
+    if (!count) return false;
+    auto bitmap = AllocateMembershipBitmap(filters, resource, query, range, count, false);
+    if (!bitmap) return false;
+    for (const auto& batch : build) {
+      if (query.IsTerminal()) return false;
+      VisitKeys(batch, [&](int64_t value) { bitmap->Insert(value); });
+    }
+    return PublishMembership(filters, std::move(bitmap), count, {});
   }
 
   bool TryScanMembership(JoinFilters* filters, const std::shared_ptr<BudgetResource>& resource,
@@ -1509,13 +1567,13 @@ class BuildStore {
       else visit([&](int64_t v) { range.Include(v); });
       if (query.IsTerminal()) return;
       const auto count = integer_.enabled ? integer_.KeyCount() : chains_.size();
-      const auto cap = FilterCapacity(count, query) / filters.keys.size();
       // Bounds still prune outlying groups when the sampled keys all match.
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
+      const bool prefer_exact = integer_.ordered() || (!range_only && PreferExact(*filters.scan, range));
+      const auto cap = range_only ? 0 : FilterCapacity(count, range, prefer_exact, filters.keys.size(), query);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, range_only ? 0 : cap, resource.get(),
-          integer_.ordered() || (!range_only && PreferExact(*filters.scan, range)));
+          range.low, range.high, count, cap, resource.get(), prefer_exact);
       if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
       if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
@@ -1554,12 +1612,12 @@ class BuildStore {
       }
       if (query.IsTerminal()) return {0, 0};
       const auto count = integer_.KeyCount();
-      const auto cap = FilterCapacity(count, query) / filters.keys.size();
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
+      const bool prefer_exact = integer_.ordered() || (!range_only && PreferExact(*filters.scan, range));
+      const auto cap = range_only ? 0 : FilterCapacity(count, range, prefer_exact, filters.keys.size(), query);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-          range.low, range.high, count, range_only ? 0 : cap, resource.get(),
-          integer_.ordered() || (!range_only && PreferExact(*filters.scan, range)), true);
+          range.low, range.high, count, cap, resource.get(), prefer_exact, true);
       const size_t pf_idx = parallel_filters_.size();
       parallel_filters_.push_back(ParallelFilter{b, key, filter, range_only});
       AddFilterTasks(pf_idx, *filter, values.size(), contexts);
@@ -1716,7 +1774,7 @@ class BuildStore {
   }
 
   uint32_t Next(uint32_t row) const {
-    if (plan_.type == JoinType::Cross) return row + 1 < rows_.size() ? row + 1 : missing;
+    if (keyless_) return row + 1 < rows_.size() ? row + 1 : missing;
     if (!next_.empty()) return next_[row];
     return integer_.AdjacentDuplicates() ? integer_.OrderedNext(row) : missing;
   }
@@ -1982,6 +2040,7 @@ class BuildStore {
   RawArray<uint32_t> next_;
   std::pmr::vector<Chain> chains_;
   SwissTable index_;
+  const bool keyless_;  // every build row is a candidate for every probe row
   KeyRange attempted_range_;
   std::pmr::vector<ParallelFilter> parallel_filters_;
   std::pmr::vector<FilterZeroTask> filter_zero_tasks_;
@@ -1999,6 +2058,7 @@ struct ProbeContext {
   std::optional<Batch> left, pending;
   uint64_t ordinal = 0;
   uint32_t begin = 0, count = 0, lane = 0, probed = 0, next = missing;
+  uint64_t pairs = 0;
   bool matched = false;
   // After the probe a context takes a range of build rows instead of a range
   // of `left`, and emits the rows of it that the join keeps.
@@ -2012,10 +2072,20 @@ struct ProbeContext {
 class GraceJoin {
   static constexpr size_t kPartitions = 16;
   struct SpillRow { uint32_t frame, row; };
+  // The rows of one frame, grouped by bucket and in input order within each.
+  struct FrameRows {
+    explicit FrameRows(BudgetResource* r) : rows(r) {}
+    std::span<const uint32_t> bucket(size_t i) const {
+      return std::span(rows).subspan(begin[i], begin[i + 1] - begin[i]);
+    }
+    std::pmr::vector<uint32_t> rows;
+    std::array<uint32_t, kPartitions + 2> begin{};
+  };
   struct SpillBuffer {
-    explicit SpillBuffer(BudgetResource* r) : frames(r), buckets(r) {}
+    explicit SpillBuffer(BudgetResource* r) : frames(r), rows(r) {}
     std::pmr::vector<Batch> frames;
-    std::pmr::vector<std::pmr::vector<SpillRow>> buckets;
+    std::pmr::vector<FrameRows> rows;
+    bool build = false;
   };
   struct Partition {
     std::optional<SpillFile> build, probe;
@@ -2027,10 +2097,12 @@ class GraceJoin {
  public:
   GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
       : plan_(plan), budget_(budget), r_(r),
-        contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1), staged_(r),
-        buffer_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
+        contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
+        roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
+        buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
 
   bool spilled() const { return spilled_; }
+  bool settled() const { return settled_; }
   void StartScanFilter(const JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource) {
     // A covering-range observer can open its own gate while the build runs.
     if (filters.probe_gate) return;
@@ -2052,16 +2124,32 @@ class GraceJoin {
   // Return no result once the ordinary build finalization can open the gate.
   template<class Local>
   std::optional<InvokeResult> BuildInput(QueryState& q, size_t index, OutputState& right,
-                                         BuildStore& store, Local local) {
+                                         BuildStore& store, Local local, JoinFilters* filters,
+                                         const std::shared_ptr<BudgetResource>& resource,
+                                         std::unique_lock<std::mutex>& lock) {
+    if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (build_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
-    if (flush_due_) return Flush(q, index, true);
+    if (flush_due_) return Flush(q, index);
+    if (build_eof_ && may_settle_) {
+      may_settle_ = false;
+      settled_ = store.SettleInScan(staged_, range_, keys_, *filters, resource, q);
+      if (q.IsTerminal()) return InvokeResult::Cancelled;
+      if (settled_) {
+        staged_.clear();
+        return {};
+      }
+      spilled_ = true;
+      AddPartitions(0);
+      q.Wake();
+      return InvokeResult::Ready;
+    }
     if (!staged_.empty() && (spilled_ || build_eof_)) {
-      if (spilled_) return WriteInput(q, index, true);
+      if (spilled_) return WriteInput(q, index, true, lock);
       store.Append(staged_.front(), local(0).lookup, q);
       staged_.pop_front();
       return InvokeResult::Ready;
     }
-    if (build_eof_ && !buffer_.frames.empty()) return Flush(q, index, true);
+    if (build_eof_ && !buffer_.frames.empty()) return Flush(q, index);
     if (build_eof_) return {};
     std::optional<Batch> batch;
     {
@@ -2082,12 +2170,20 @@ class GraceJoin {
             index_bytes_ += StringOffset(col, col.offset + batch->num_rows()) -
                             StringOffset(col, col.offset) + col.offset_width * batch->num_rows();
         }
-        spilled_ = Pressure(index_bytes_);
-        if (spilled_) AddPartitions(0);
+        for (size_t c = 0; c < Columns(*batch).size(); ++c) {
+          const auto& col = Columns(*batch)[c];
+          owned_ &= col.ChargedTo(*budget_);
+          staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
+        }
+        if (may_settle_ || Pressure(index_bytes_)) {
+          may_settle_ = MaySettleLater(store, filters);
+          spilled_ = !may_settle_;
+          if (spilled_) AddPartitions(0);
+        }
       }
     } else if (!batch) {
       build_eof_ = true;
-      if (!spilled_) store.ReserveStaged(staged_, q);
+      if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
     q.Wake();
     return InvokeResult::Ready;
@@ -2114,8 +2210,9 @@ class GraceJoin {
       return InvokeResult::Ready;
     }
     if (probing_) return ProbeRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
+    if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
-    if (flush_due_) return Flush(q, index, false);
+    if (flush_due_) return Flush(q, index);
     auto& p = local(0);
     if (p.pending) {
       {
@@ -2130,7 +2227,7 @@ class GraceJoin {
     }
     if (!probe_eof_) {
       ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
-      if (!staged_.empty()) return WriteInput(q, index, false);
+      if (!staged_.empty()) return WriteInput(q, index, false, lock);
       std::optional<Batch> batch;
       {
         std::lock_guard lock(left.mutex);
@@ -2145,9 +2242,9 @@ class GraceJoin {
     }
     if (split_) {
       ProfileScope split(out.op, "HashJoin.Repartition");
-      return SplitStep(q, index);
+      return SplitStep(q, index, lock);
     }
-    if (!buffer_.frames.empty()) return Flush(q, index, false);
+    if (!buffer_.frames.empty()) return Flush(q, index);
     if (parts_.empty()) {
       {
         std::lock_guard lock(out.mutex);
@@ -2221,6 +2318,22 @@ class GraceJoin {
   }
 
  private:
+  // A bitmap in the probe scan can settle some joins without an index. The last
+  // row shows whether it does. Until then keep a build that is small beside the
+  // limit, because other operators need memory too. Rows borrowed from Arrow
+  // may keep far more memory alive than they show. Keys that are already too
+  // far apart for any bitmap decide at once. With little memory for each
+  // context, the scan that such a join leaves running takes what a sort needs.
+  bool MaySettleLater(const BuildStore& store, const JoinFilters* filters) {
+    const auto limit = budget_->state()->limit;
+    if (!roomy_ || !owned_ || staged_bytes_ > limit / 8 || Pressure(0) || !store.MaySettleInScan(filters)) return false;
+    for (; ranged_ < staged_.size(); ++ranged_) {
+      store.VisitKeys(staged_[ranged_], [&](int64_t value) { range_.Include(value); ++keys_; });
+      if (keys_ && !BuildStore::ExactFits(range_, BuildStore::ExactFilterShare(limit))) return false;
+    }
+    return true;
+  }
+
   void AddPartitions(uint8_t depth) {
     partition_base_ = parts_.size();
     parts_.resize(partition_base_ + kPartitions + 1);
@@ -2259,10 +2372,10 @@ class GraceJoin {
 
   // Split only partitions with distinct hashes. Equal hashes, including a
   // dominant key isolated by an earlier split, go straight to chunked probing.
-  InvokeResult SplitStep(QueryState& q, size_t index) {
-    if (!staged_.empty()) return WriteInput(q, index, splitting_build_);
+  InvokeResult SplitStep(QueryState& q, size_t index, std::unique_lock<std::mutex>& lock) {
+    if (!staged_.empty()) return WriteInput(q, index, splitting_build_, lock);
     if (!buffer_.frames.empty() && !(splitting_build_ ? split_->build : split_->probe))
-      return Flush(q, index, splitting_build_);
+      return Flush(q, index);
     if (!split_->build && !split_->probe) {
       split_.reset();
       return InvokeResult::Ready;
@@ -2299,7 +2412,9 @@ class GraceJoin {
     return budget_->state()->limit >= (64 << 20) && !Pressure(buffered_bytes_);
   }
 
-  InvokeResult WriteInput(QueryState& q, size_t index, bool build) {
+  // Take the next slice of the input under the lock and assign its rows to
+  // partitions outside it. A flush waits for every slice taken before it.
+  InvokeResult WriteInput(QueryState& q, size_t index, bool build, std::unique_lock<std::mutex>& lock) {
     const Batch batch = staged_.front();
     const auto& keys = build ? plan_.right_keys : plan_.left_keys;
     // Include varlen payload bytes when bounding the input to a gather.
@@ -2330,29 +2445,39 @@ class GraceJoin {
       staged_.pop_front();
       input_offset_ = 0;
     }
-    if (buffer_.buckets.empty()) buffer_.buckets.resize(kPartitions + 1);
-    if (build && !split_ && filter_) {
-      const auto& col = Columns(slice)[filter_key_];
-      const auto type = slice.schema().fields[filter_key_].type;
-      for (uint32_t i = 0; i < n; ++i)
-        if (Valid(col, i)) filter_->Insert(type == Type::Int64 ? Read<int64_t>(col, i) : Read<int32_t>(col, i));
-    }
-    const auto frame = static_cast<uint32_t>(buffer_.frames.size());
+    const auto frame = buffer_.frames.size();
     buffer_.frames.push_back(slice);
+    buffer_.rows.emplace_back(r_);
+    buffer_.build = build;
+    buffered_bytes_ += bytes;
+    // Limit both the gathers and the lifetime of large backing allocations
+    // held by short slices. Flush all buckets together to release every input.
+    const auto target = std::min<uint64_t>(8 << 20, budget_->state()->limit / 64);
+    if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 || Pressure(buffered_bytes_)) flush_due_ = true;
     const auto depth = parts_.back().depth;
-    const auto add = [&](uint32_t i, uint64_t hash, bool valid) {
+    auto* filter = build && !split_ ? filter_.get() : nullptr;
+    ++assigning_;
+    if (contexts_ > 1) {
+      if (!flush_due_ && (!staged_.empty() || !(build ? build_eof_ : probe_eof_))) q.Wake();
+      lock.unlock();
+    }
+
+    const bool keep_nulls = build ? (KeepUnmatchedRight(plan_.type) || plan_.type == JoinType::RightAnti) :
+        (KeepUnmatchedLeft(plan_.type) || plan_.type == JoinType::LeftAnti);
+    // One bucket for each partition, one for null keys, and one for dropped rows.
+    std::array<uint32_t, kPartitions + 2> counts{};
+    std::array<uint64_t, kPartitions> first_hash{};
+    std::array<bool, kPartitions> different{};
+    std::pmr::vector<uint8_t> buckets(n, r_);
+    const auto assign = [&](uint32_t i, uint64_t hash, bool valid) {
+      size_t bucket = keep_nulls ? kPartitions : kPartitions + 1;
       if (valid) {
-        const auto bucket = (depth ? Mix(hash + depth) : hash) % kPartitions;
-        buffer_.buckets[bucket].push_back({frame, i});
-        if (build) {
-          auto& part = parts_[partition_base_ + kPartitions - bucket];
-          if (!part.first_hash) part.first_hash = hash;
-          else if (*part.first_hash != hash) part.different_hashes = true;
-        }
-      } else if (build ? (KeepUnmatchedRight(plan_.type) || plan_.type == JoinType::RightAnti) :
-                 (KeepUnmatchedLeft(plan_.type) || plan_.type == JoinType::LeftAnti)) {
-        buffer_.buckets.back().push_back({frame, i});
+        bucket = (depth ? Mix(hash + depth) : hash) % kPartitions;
+        if (!counts[bucket]) first_hash[bucket] = hash;
+        else different[bucket] |= first_hash[bucket] != hash;
       }
+      buckets[i] = static_cast<uint8_t>(bucket);
+      ++counts[bucket];
     };
     const auto& schema = slice.schema();
     const auto& type = schema.fields[keys.front()].type;
@@ -2363,8 +2488,8 @@ class GraceJoin {
         const auto* valid = key.validity.size() ? reinterpret_cast<const uint8_t*>(key.validity.data()) : nullptr;
         for (uint32_t i = 0; i < n; ++i) {
           const auto value = swiss_util::SafeLoadAs<T>(values + i * sizeof(T));
-          add(i, Mix(UINT64_C(0x9e3779b97f4a7c15) + uint64_t(value)),
-              !valid || bits::GetBit(valid, key.offset + i));
+          assign(i, Mix(UINT64_C(0x9e3779b97f4a7c15) + uint64_t(value)),
+                 !valid || bits::GetBit(valid, key.offset + i));
         }
       };
       if (type == Type::Int32) hash.template operator()<int32_t>();
@@ -2373,16 +2498,41 @@ class GraceJoin {
       for (uint32_t i = 0; i < n; ++i) {
         uint8_t valid;
         const auto hash = JoinHash(columns, schema, keys, i, valid);
-        add(i, hash, valid);
+        assign(i, hash, valid);
       }
     }
-    buffered_bytes_ += bytes;
-    // Limit both the gathers and the lifetime of large backing allocations
-    // held by short slices. Flush all buckets together to release every input.
-    const auto target = std::min<uint64_t>(8 << 20, budget_->state()->limit / 64);
-    if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 || Pressure(buffered_bytes_))
-      return Flush(q, index, build);
-    return InvokeResult::Ready;
+    FrameRows rows(r_);
+    for (size_t i = 0; i <= kPartitions; ++i) rows.begin[i + 1] = rows.begin[i] + counts[i];
+    rows.rows.resize(rows.begin.back());
+    auto next = rows.begin;
+    for (uint32_t i = 0; i < n; ++i)
+      if (buckets[i] <= kPartitions) rows.rows[next[buckets[i]]++] = i;
+    uint64_t distinct = 0;
+    if (filter) {
+      const auto& col = columns[filter_key_];
+      const bool wide = schema.fields[filter_key_].type == Type::Int64;
+      std::array<int64_t, 256> values;
+      size_t count = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (Valid(col, i)) values[count++] = wide ? Read<int64_t>(col, i) : Read<int32_t>(col, i);
+        if (count == values.size() || (count && i + 1 == n)) {
+          distinct += filter->InsertRangeAtomic(std::span(values).first(count));
+          count = 0;
+        }
+      }
+    }
+
+    if (contexts_ > 1) lock.lock();
+    buffer_.rows[frame] = std::move(rows);
+    if (filter) filter->AddDistinct(distinct);
+    if (build) for (size_t i = 0; i < kPartitions; ++i) {
+      if (!counts[i]) continue;
+      auto& part = parts_[partition_base_ + kPartitions - i];
+      if (!part.first_hash) part.first_hash = first_hash[i];
+      part.different_hashes |= different[i] || *part.first_hash != first_hash[i];
+    }
+    --assigning_;
+    return flush_due_ && !assigning_ ? Flush(q, index) : InvokeResult::Ready;
   }
 
   Column GatherSpillColumn(std::span<const Batch> frames, size_t c, std::span<const SpillRow> rows) const {
@@ -2456,27 +2606,58 @@ class GraceJoin {
     return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, width};
   }
 
-  InvokeResult Flush(QueryState& q, size_t index, bool build) {
-    if (writing_) {
+  InvokeResult Flush(QueryState& q, size_t index) {
+    // The end of the write, or the context that assigns the last slice, goes on
+    // with the flush.
+    if (writing_ || assigning_) {
       flush_due_ = true;
       return InvokeResult::Waiting;
     }
     flush_due_ = false;
     buffered_bytes_ = 0;
     writing_ = true;
-    SpillBuffer flush(r_);
-    flush.frames.swap(buffer_.frames);
-    flush.buckets.swap(buffer_.buckets);
-    q.StartIO(index, [this, build, &q, flush = std::move(flush)] {
-      const auto& frames = flush.frames;
-      const auto& schema = frames.front().schema();
-      std::pmr::vector<Column> gathered(r_);
-      for (size_t i = 0; i < flush.buckets.size(); ++i) {
-        const auto& rows = flush.buckets[i];
-        if (q.IsTerminal()) return;
-        if (rows.empty()) continue;
+    flush_.frames.swap(buffer_.frames);
+    flush_.rows.swap(buffer_.rows);
+    flush_.build = buffer_.build;
+    // Leave a context to go on partitioning and an I/O thread for the scans. A
+    // tight budget has no room for several gathers at once.
+    flush_helpers_ = 0;
+    if (budget_->state()->limit >= (64 << 20) && q.io_threads() > 2 && contexts_ > 2)
+      flush_helpers_ = std::min<size_t>({contexts_ - 2, q.io_threads() - 2, 3});
+    unwritten_ = kPartitions + 1;
+    next_bucket_ = 0;
+    q.StartIO(index, [this, &q] { WriteBuckets(q); });
+    if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.Wake();
+    return InvokeResult::Ready;
+  }
+
+  // Each bucket has its own file, so several contexts can write one flush.
+  // Only one flush is live, which keeps the rows of every file in input order.
+  bool JoinFlush(QueryState& q, size_t index) {
+    if (!writing_ || !flush_helpers_ || next_bucket_ >= kPartitions + 1) return false;
+    --flush_helpers_;
+    q.StartIO(index, [this, &q] { WriteBuckets(q); });
+    return true;
+  }
+
+  void WriteBuckets(QueryState& q) {
+    std::pmr::vector<Column> gathered(r_);
+    std::pmr::vector<SpillRow> rows(r_);
+    // Claiming a bucket acquires the flush it belongs to. A task that starts
+    // late may serve the next flush instead.
+    for (size_t i; (i = next_bucket_.fetch_add(1)) < kPartitions + 1;) {
+      if (q.IsTerminal()) return;
+      const auto& frames = flush_.frames;
+      size_t count = 0;
+      for (const auto& frame : flush_.rows) count += frame.bucket(i).size();
+      if (count) {
+        rows.clear();
+        rows.reserve(count);
+        for (uint32_t frame = 0; frame < frames.size(); ++frame)
+          for (auto row : flush_.rows[frame].bucket(i)) rows.push_back({frame, row});
+        const auto& schema = frames.front().schema();
         auto& part = parts_[partition_base_ + kPartitions - i];
-        auto& file = build ? part.build : part.probe;
+        auto& file = flush_.build ? part.build : part.probe;
         if (!file) file.emplace(r_->ledger());
         if (frames.size() == 1 && rows.size() == frames.front().num_rows())
           SpillWriter::Write(*file, frames.front(), budget_);
@@ -2485,13 +2666,17 @@ class GraceJoin {
           for (size_t c = 0; c < schema.fields.size(); ++c)
             gathered.push_back(GatherSpillColumn(frames, c, rows));
           SpillWriter::Write(*file, MakeSinkBatch(budget_, schema, rows.size(), gathered), budget_);
+          gathered.clear();
         }
-        if (build) part.build_rows += rows.size();
+        if (flush_.build) part.build_rows += rows.size();
       }
-      writing_ = false;
-      q.Wake();
-    });
-    return InvokeResult::Ready;
+      if (unwritten_.fetch_sub(1) == 1) {
+        flush_.frames.clear();
+        flush_.rows.clear();
+        writing_ = false;
+        q.Wake();
+      }
+    }
   }
 
   static uint64_t MaxRowBytes(const Batch& batch) {
@@ -2543,7 +2728,7 @@ class GraceJoin {
     if (TrackMatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
     if (part.build_rows && TrackMatchedLeft(plan_.type))
       next_hits_.emplace(r_->ledger());
-    chunk_rows_ = 0;
+    chunk_rows_ = probed_rows_ = probed_pairs_ = 0;
     chunk_ready_ = true;
     return InvokeResult::Ready;
   }
@@ -2559,6 +2744,16 @@ class GraceJoin {
     });
   }
 
+  // Ranges publish in order, one batch at a time, so a range that expands to
+  // several batches holds up the ranges after it. A range much smaller than a
+  // batch costs a handoff for few rows. Aim for one batch per range, going by
+  // the matches of the ranges already published from this build chunk.
+  uint32_t ProbeRows() const {
+    if (!probed_rows_) return kLookup;
+    const auto rows = max_pairs_ * probed_rows_ / std::max(probed_pairs_, probed_rows_);
+    return std::max<uint64_t>(rows / kLookup, 1) * kLookup;
+  }
+
   InvokeResult ProbeRange(QueryState& q, ProbeContext& p, OutputState& out,
                           std::unique_lock<std::mutex>& lock) {
     if (p.left && (p.pending || p.lane == p.count)) {
@@ -2572,6 +2767,8 @@ class GraceJoin {
       }
       if (p.lane == p.count) {
         published_ += p.count;
+        probed_rows_ += p.count;
+        probed_pairs_ += p.pairs;
         p.left.reset();
         if (published_ == probe_frame_->num_rows()) probing_ = false;
       }
@@ -2583,21 +2780,25 @@ class GraceJoin {
       if (position_ == probe_frame_->num_rows()) return InvokeResult::Waiting;
       p.left = probe_frame_;
       p.begin = position_;
-      p.count = std::min<uint64_t>(kLookup, probe_frame_->num_rows() - position_);
+      p.count = std::min<uint64_t>(ProbeRows(), probe_frame_->num_rows() - position_);
       position_ += p.count;
-      p.lane = 0;
+      p.lane = p.probed = 0;
+      p.pairs = 0;
+      p.next = missing;
     }
     // Each range owns its lookup scratch and left-hit bytes through publication.
     // With one scratch context, any executor context may drive it under the lock.
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
-    if (fresh) {
-      if (out.op) probe.rows = p.count;
-      chunk_->Probe(*p.left, p.begin, p.count, p.lookup);
-      p.next = p.lookup.groups[0];
-    }
+    if (fresh && out.op) probe.rows = p.count;
     p.candidates.clear();
     while (p.lane < p.count && p.candidates.size() < max_pairs_) {
+      if (p.lane == p.probed) {
+        const auto n = std::min(kLookup, p.count - p.lane);
+        chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
+        p.probed += n;
+        p.next = p.lookup.groups[0];
+      }
       auto row = p.begin + p.lane;
       if (p.next != missing && LeftOnly(plan_.type) && (!plan_.filter || left_hits_[row] != std::byte{})) {
         left_hits_[row] = std::byte{1};
@@ -2607,8 +2808,9 @@ class GraceJoin {
         p.candidates.push_back({row, p.next});
         p.next = chunk_->Next(p.next);
       }
-      if (p.next == missing && ++p.lane < p.count) p.next = p.lookup.groups[p.lane];
+      if (p.next == missing && ++p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
+    p.pairs += p.candidates.size();
     if (p.candidates.empty()) return InvokeResult::Ready;
     std::span<const Pair> pairs = p.candidates;
     if (plan_.filter) {
@@ -2633,12 +2835,19 @@ class GraceJoin {
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource* r_;
   const size_t contexts_;
+  const bool roomy_;
   size_t building_ = 0, next_build_ = 0, built_ = 0;
   bool probing_ = false;
   uint32_t position_ = 0, published_ = 0, unmatched_ = 0;
+  uint64_t probed_rows_ = 0, probed_pairs_ = 0;
   std::optional<Batch> probe_frame_, read_frame_;
   std::pmr::deque<Batch> staged_;
-  SpillBuffer buffer_;
+  // buffer_ collects slices under the lock. flush_ is read-only while writing_.
+  SpillBuffer buffer_, flush_;
+  // Slices whose rows a context is assigning outside the lock.
+  size_t assigning_ = 0;
+  size_t flush_helpers_ = 0;
+  std::atomic<size_t> next_bucket_{0}, unwritten_{0};
   bool flush_due_ = false;
   std::atomic<bool> writing_{false};
   uint64_t buffered_bytes_ = 0;
@@ -2647,6 +2856,10 @@ class GraceJoin {
   static constexpr size_t index_row_bytes_ = 56;
   uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, hit_offset_ = 0;
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
+  bool owned_ = true, may_settle_ = false, settled_ = false;
+  uint64_t staged_bytes_ = 0;
+  KeyRange range_;  // of the first ranged_ staged batches, which have keys_ keys
+  size_t ranged_ = 0, keys_ = 0;
   uint64_t build_width_ = 0, max_pairs_ = kPairs;
   bool chunk_ready_ = false, probe_done_ = false;
   std::atomic<bool> io_{false};
@@ -2727,9 +2940,7 @@ class JoinState {
       auto finish_index = [&]() -> InvokeResult {
         if (query.IsTerminal()) return InvokeResult::Cancelled;
         if (filter_only_) {
-          store_.reset();
-          locals_.clear();
-          built = true;
+          SettleInScan(built);
         } else {
           const auto count = store_->Prepare(locals_.size(), filters, query);
           if (count) {
@@ -3103,10 +3314,14 @@ class JoinState {
       } else {
         local.left = current_;
         local.begin = position_;
+        uint64_t quantum = plan_.filter ? kLookup : kPairs;
+        // Without keys, each probe row meets every build row. Bound the pairs in a
+        // range, so that a few probe rows still spread over the contexts.
+        if (plan_.filter && plan_.right_keys.empty())
+          quantum = std::clamp<uint64_t>(kRangePairs / std::max<size_t>(1, store_->row_count()), 1, kLookup);
         // A semi/anti probe keeps at most one copy of each input row.
         // Keep a shared replay batch together through the membership test
         // when the channel has room and no ordered window has to retain it.
-        auto quantum = plan_.filter ? kLookup : kPairs;
         if (!plan_.filter && LeftOnly(plan_.type) && !ordered && left.max_buffered > 1 &&
             plan_.left.input->shared && plan_.left.input->shared->coalesce)
           quantum = SharedResult::kReplayRows;
@@ -3143,14 +3358,23 @@ class JoinState {
 
  private:
   friend class SpillableJoinState;
+  // The probe scan drops every row without a match, so no row needs an index.
+  void SettleInScan(std::atomic<bool>& built) {
+    filter_only_ = true;
+    store_.reset();
+    locals_.clear();
+    built = true;
+  }
   // Called with mutex_ held once every probe range and every range of build
   // rows has published its own buffers. Downstream joins can reuse the index
   // and scratch.
   InvokeResult FinishProbe(OutputState& output) {
-    std::lock_guard lock(output.mutex);
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
+    // Not before: freeing build rows can run host code or the cancel hook of a query, and the
+    // hook of this one takes the lock.
+    std::lock_guard lock(output.mutex);
     output.finished = true;
     output.Notify();
     return InvokeResult::Finished;
@@ -3433,7 +3657,7 @@ class SpillableJoinState final : public JoinState {
     if (built) return grace_.Replay(query, index, left, output, local, lock);
     ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
     const bool spilling = grace_.spilled();
-    if (auto step = grace_.BuildInput(query, index, right, *store_, local)) {
+    if (auto step = grace_.BuildInput(query, index, right, *store_, local, filters, resource_, lock)) {
       if (!spilling && grace_.spilled() && filters) grace_.StartScanFilter(*filters, resource_);
       return *step;
     }
@@ -3449,6 +3673,7 @@ class SpillableJoinState final : public JoinState {
       built = true;
       if (filters && filters->probe_gate) *filters->probe_gate = true;
     } else {
+      if (grace_.settled()) SettleInScan(built);
       received_build_batch_ = true;
       in_memory_ = true;
     }
@@ -3466,8 +3691,11 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
     JoinType type, const std::optional<Expr>& filter, const std::string& suffix) {
   if (type > JoinType::RightAnti || left_keys.size() != right_keys.size() ||
-      left_keys.empty() != (type == JoinType::Cross))
+      (type == JoinType::Cross && !left_keys.empty()))
     throw EngineError(ErrorCode::Invalid, "join type and key counts are incompatible");
+  // Leaving out the keys by mistake must not give every pair.
+  if (left_keys.empty() && type != JoinType::Cross && !filter)
+    throw EngineError(ErrorCode::Invalid, "a join without keys needs a filter; a cross join gives every pair");
   auto plan = std::make_shared<JoinPlan>(std::move(left), std::move(right), type);
   const auto& a = plan->left.plan->schema;
   const auto& b = plan->right.plan->schema;

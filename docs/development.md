@@ -1,3 +1,10 @@
+---
+type: Guide
+title: "Development"
+description: "Set up development builds, dependencies and benchmarks."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:29:54Z" }
+---
+
 # Development
 
 Research builds and benchmarks use the [experiment runner](experiments.md),
@@ -67,6 +74,11 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
 ```
 
+After a change to how the SQL planner looks up names, also run
+`uv run --no-sync python scripts/compare_name_lookup.py`. It compares about 260,000
+statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that
+DuckDB does not give. The normal tests run one in a hundred of them.
+
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
 the venv's Python and installed nanobind; it never downloads dependencies.
@@ -119,8 +131,8 @@ The `cancellation` and `cancellation_parallel` tests check queued admission,
 retained output and accepted source I/O with one and four CPU workers. TBB builds
 register the corresponding `cancellation_tbb` cases. They reject early drain,
 check exact retained values and verify that the session still accepts queries.
-These diagnostic targets omit linked debug sections so each executable does not
-copy the dependencies' large debug data.
+These diagnostic targets omit linked debug sections, except in Debug builds, so
+each executable does not copy the dependencies' large debug data.
 
 For native cancellation diagnostics, `build/dev/cancellation_test 128 4 2`
 emits JSON samples. Arguments are repetitions, CPU workers and the source's
@@ -130,7 +142,12 @@ Parquet I/O or busy CPU cancellation. Use native builds and keep compilation,
 transfers and profiling idle while measuring.
 
 The current sanitizer preset uses GCC's ASan/UBSan: the installed Clang lacks
-compiler-rt. The local uv Python includes the headers absent from system Python.
+compiler-rt. It builds with `-O1 -g1`, because at `-O0` some suites exceed their
+CTest time limits. `_GLIBCXX_ASSERTIONS` adds the bounds checks of the C++ library,
+for an index past the end of a `std::span` that ASan cannot see when the memory
+there is valid. Reports keep file and line numbers. The optimizer can remove a
+bad access or an overflow whose result nothing uses. To inspect C++ variables in
+a debugger, configure with `-DCMAKE_CXX_FLAGS_DEBUG="-O1 -g"`. The local uv Python includes the headers absent from system Python.
 
 Build a local wheel using the locked environment and installed CMake/Ninja:
 
@@ -221,8 +238,8 @@ Platform differences the build handles:
   members of `std::optional` and similar types where clang's aligned loads fault.
 - Core links compiler-rt's builtins library for 128-bit division and
   conversions; the SDK installs a copy as `quixote_builtins.lib`.
-- Test executables reserve an 8 MiB stack, as Linux gives its main thread. At
-  its nesting limits the SQL front end needs about 1.5 MiB.
+- Test executables reserve an 8 MiB stack, as Linux gives its main thread. With
+  the 1 MiB that Windows gives otherwise, SQL reaches its nesting limits sooner.
 - Run the ADBC validation suite with `PYTHONUTF8=1`: it reads its query files
   with the locale encoding otherwise.
 
@@ -546,6 +563,15 @@ The [CI workflow](../.github/workflows/ci.yml) runs on every pull request and
 every push to `main`: it builds the Linux Parquet preset with `ccache` and
 `mold`, runs CTest, audits SIMD emission, runs Python and tool tests, and runs
 the ADBC validation suite.
+
+The [sanitizer workflow](../.github/workflows/sanitizers.yml) runs native tests
+under GCC's ASan and UBSan through the recipe runner. A pull request that
+changes engine code runs `tests/qualification/sanitize-inputs.toml`, the suites
+that read outside data. Pushes to `main`, manual runs and pull requests labeled
+`run-sanitizers` run `tests/qualification/standalone.toml`, which must list every
+registered native test. Add a new test executable to that file, and to the first
+one if it reads bytes Quixote did not write. The label does nothing on a pull
+request that changes no engine code. Start the workflow by hand there.
 
 The [wheel candidate workflow](../.github/workflows/wheels.yml) builds one sdist,
 then four repaired/tested cells on each of Linux, macOS, and Windows plus Linux

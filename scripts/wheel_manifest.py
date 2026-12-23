@@ -85,6 +85,7 @@ VORTEX_SKIPS = {
         "test_round_trip_pyarrow_table",
         "test_columns_and_filter",
         "test_string_view_predicates",
+        "test_aggregates_of_lengths_beside_the_text",
         "test_dense_filtered_batches_outlive_scan",
         "test_partial_pushdown_preserves_nulls_and_counts",
         "test_sql_read_vortex_and_copy",
@@ -292,7 +293,8 @@ def write_manifest(source, artifacts, output):
             required.update("quixote/licenses/" + name for name in [
                 "adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
-                "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt"])
+                "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt",
+                "brotli-LICENSE.txt"])
             required.update((Path(info).parent / "licenses" / name).as_posix() for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")
         cells.append(dict(abi=abi, platform=platform, wheel=wheel.name,

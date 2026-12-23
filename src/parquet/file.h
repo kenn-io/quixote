@@ -9,10 +9,15 @@ class File {
  public:
   virtual ~File() = default;
   virtual int64_t size() const = 0;
+  // For errors. Empty if the bytes do not come from a path.
+  virtual std::string_view path() const { return {}; }
   virtual bool CanReadAvailable() const noexcept = 0;
   // Return an immediately available prefix; zero leaves the suffix for I/O.
   virtual std::size_t ReadAvailable(int64_t offset, std::span<std::byte>) const = 0;
   virtual void Read(int64_t offset, std::span<std::byte>) const = 0;
+  // Whether nothing was written since the file was opened. Renaming or deleting an
+  // open file does not change what a reader finds in it.
+  virtual bool SameContent() const { return true; }
 };
 std::shared_ptr<File> OpenFile(const std::string& path);
 inline constexpr uint32_t kRangeRows = 65536;

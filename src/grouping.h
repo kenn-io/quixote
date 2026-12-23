@@ -123,6 +123,9 @@ struct PrepareMergeTestHooks {
   std::atomic<size_t> parallel_headroom_spills{0};
 };
 PrepareMergeTestHooks& PrepareMergeHooks();
+// The decoded text a scan can hold of a column with 32-bit offsets. A test
+// sets less, to let a small budget keep a large table.
+std::atomic<uint64_t>& LargestTextBatch();
 
 struct Vector;
 struct SumFilter;
@@ -146,6 +149,9 @@ struct GroupTopK {
 
 // Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.
+// The key of the distinct tuples that a count must find valid, or SIZE_MAX.
+size_t CountedKey(const BoundPlan& count);
+
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
@@ -177,6 +183,22 @@ class GroupState {
       slot = (slot + 1) & (slots_.size() - 1);
     }
     return Insert(key, valid, hash, slot);
+  }
+  void PrefetchSlot(uint64_t hash) const {
+    if (!slots_.empty()) __builtin_prefetch(slots_.data() + (hash & (slots_.size() - 1)), 0, 1);
+  }
+  // The group in the first slot for `hash`, which PrefetchSlot has loaded.
+  void PrefetchGroup(uint64_t hash) const {
+    if (slots_.empty()) return;
+    const size_t slot = slots_[hash & (slots_.size() - 1)];
+    if (!slot) return;
+    // A single key is compared without its hash.
+    if (key_count_ > 1) __builtin_prefetch(hashes_.data() + slot - 1, 0, 1);
+    __builtin_prefetch(keys_.data() + (slot - 1) * key_count_, 0, 1);
+    __builtin_prefetch(valid_.data() + (slot - 1) * key_count_, 0, 1);
+    // The batch is short enough that this is still in a cache when its rows are
+    // added up.
+    if (aggregate_count_) __builtin_prefetch(accumulators_.data() + (slot - 1) * aggregate_count_, 1, 1);
   }
   // Appending. Interning a string key costs several cache misses once the
   // pool is large, and it only pays when the string is often there. Where
@@ -239,13 +261,18 @@ class GroupState {
          distinct_bits_.size() >= other.distinct_bits_.size()));
   }
   bool BufferDistinct(std::span<const Column>, uint64_t begin, uint64_t count, Selection, size_t row_limit);
+  // Each context interns the texts of packed tuples and so does the merge.
+  // That costs more than a sort saves where most tuples bring a new text.
+  bool RepeatsTexts() const { return strings.size() <= 1024 + packed_rows_.size() / 4; }
   void AppendPacked(std::span<const uint64_t> words) {
     packed_rows_.insert(packed_rows_.end(), words.begin(), words.end());
   }
   bool PackDistinct(const GroupState& source, std::span<const uint32_t> rows,
                     std::pmr::vector<uint64_t>& tuples);
   void CountPackedPrefixes(std::span<uint64_t> tuples, size_t tuple_width);
-  void CountPrefixes(const GroupState& distinct, size_t begin);
+  void CountPrefixes(const GroupState& distinct, size_t begin, size_t end);
+  // After CountPrefixes of some tuples: how many prefixes all of them may have.
+  uint64_t EstimatePrefixes() const;
   bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count, bool filtered);
   void ExpandOrderedSums();
   void PruneOrderedRange(size_t begin, const SumFilter&);
@@ -276,9 +303,28 @@ class GroupState {
   bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
 #endif
   using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
-  void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0) const;
+  uint32_t PartitionHash(std::span<const int64_t> keys, std::span<const uint8_t> valid) const;
+  // Rows whose first `prefix` keys agree go to one bucket, unless the hash of
+  // those keys is in `heavy`: then all of their keys decide.
+  void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0,
+                 std::span<const uint32_t> heavy = {}) const;
+  // Adds the hashes of the first `prefix` keys of every `step`th row.
+  void SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uint32_t>& hashes) const;
+  size_t PackedRows() const {
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    return 0;
+#else
+    return packed_rows_.size();
+#endif
+  }
   static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The most that `rows` more groups can allocate at once, beside the text of
+  // their keys and beside what their aggregates store elsewhere. Nothing if
+  // the groups are not held one entry each.
+  std::optional<size_t> GrowthBytes(size_t rows) const;
+#endif
   Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,

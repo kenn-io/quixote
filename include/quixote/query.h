@@ -2,16 +2,19 @@
 #pragma once
 #include <atomic>
 #include <chrono>
+#include <concepts>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
-namespace detail { struct Input; }
+namespace detail { struct Input; struct CallPlan; }
 class QUIXOTE_EXPORT BatchSource {
  public:
   BatchSource() = default;
@@ -23,16 +26,81 @@ class QUIXOTE_EXPORT BatchSource {
   friend struct detail::Input;
   std::atomic<bool> used_{false};
 };
+// EXPERIMENTAL: this class and Session::RegisterFunction can still change.
+// Computes a function that the host registered with Session::RegisterFunction, for one
+// execution of a query. Quixote makes one call at a time, not always on the same thread.
+class QUIXOTE_EXPORT FunctionEvaluator {
+ public:
+  FunctionEvaluator() = default;
+  virtual ~FunctionEvaluator() = default;
+  // `arguments` has one column for each argument, any of which can hold nulls, and between
+  // 1 and 32768 rows. Return one column of the registered result type with the same number
+  // of rows in the same order. Its name does not matter. Release what you exported from
+  // `arguments` before returning, and keep no pointer into it: the memory can hold the data of
+  // another query right after. An exception ends the query and reaches its caller unchanged.
+  // This runs on an I/O thread and may wait, but see the guide for what it must not wait for.
+  virtual Batch Evaluate(const Batch& arguments) = 0;
+  // The query needs no more rows or was cancelled. Called at most once, on any thread, also
+  // while Evaluate runs or just before it. Must not wait. Make Evaluate return soon, with any
+  // batch or by throwing an EngineError of ErrorCode::Cancelled. Another exception fails the
+  // query even if it has all the rows it needs. The query ends after Evaluate returns.
+  virtual void RequestCancel() noexcept = 0;
+ private:
+  friend struct detail::CallPlan;
+  std::atomic<bool> used_{false};
+};
+// What one execution needs from a table registered with
+// Session::FromSource(schema, open).
+struct ScanRequest {
+  // Positions in the registered schema, without repeats. The source's schema and
+  // its batches must hold exactly these columns in this order. Empty when only
+  // the number of rows matters.
+  std::vector<std::size_t> columns;
+
+  // Bounds on the values that can pass the query's filter, at most one range for
+  // each integer or date column, never for UInt64. Both ends are inclusive and fit
+  // the column's type, and min <= max. An absent end is open. Dates use their
+  // stored numbers: days for Date32, milliseconds for Date64.
+  struct Range {
+    std::size_t column;  // Position in the registered schema.
+    std::optional<int64_t> min, max;
+  };
+  // A source may skip rows outside any of these ranges or with a null in such a
+  // column, and no others. It may also ignore them: the query filters every row.
+  std::vector<Range> ranges;
+};
 struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
   bool profile = false;
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full, RightSemi, RightAnti };
-struct SortKey {
-  std::string name;
-  bool descending = false;
-  bool nulls_first = false;
+// One end of a window frame, counted from the current row: a negative offset lies
+// before it and a positive one after it. Without an offset the frame reaches the
+// end of the partition on that side.
+struct FrameBound {
+  FrameBound() = default;
+  FrameBound(std::nullopt_t) {}
+  template <std::integral T>
+  FrameBound(T rows)
+      : offset(std::is_unsigned_v<T> ? LitUInt64(static_cast<uint64_t>(rows)) : Lit(static_cast<int64_t>(rows))) {}
+  // A distance in the order key: an integer or decimal literal, or a floating-point one for a floating-point key.
+  FrameBound(Expr literal) : offset(std::move(literal)) {}
+  // A distance between dates, timestamps or times, such as {-1, "month"}.
+  FrameBound(int64_t count, std::string interval) : offset(Lit(count)), unit(std::move(interval)) {}
+  std::optional<Expr> offset;
+  std::string unit;
+};
+// The rows of its partition that an aggregate or value function reads for each row.
+// Rows counts rows, Groups counts groups of rows with equal order keys, and Range
+// measures distance in the only order key. The default frame ends at the last peer
+// of the current row.
+struct WindowFrame {
+  enum class Unit : uint8_t { Range, Rows, Groups };
+  enum class Exclude : uint8_t { None, CurrentRow, Group, Ties };
+  Unit unit = Unit::Range;
+  FrameBound start, end = 0;
+  Exclude exclude = Exclude::None;
 };
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
@@ -68,7 +136,7 @@ class QUIXOTE_EXPORT Query {
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
-               std::vector<Expr> expressions) const;
+               std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;
   Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;

@@ -50,6 +50,7 @@ class QueryState {
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
+  std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
   void Cancel() noexcept;
   void Fail(std::exception_ptr error) noexcept;

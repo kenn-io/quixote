@@ -2,6 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "chdb==4.5.1",
+#   "chdb-core==26.11.1",
 #   "pyarrow==26.0.0",
 # ]
 # ///
@@ -25,7 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import first_run
 from benchmarks.clickbench import harness
+from benchmarks.engines import CONFIGURATIONS, configurations_of
 from benchmarks.clickbench.spec import query_sql
 
 
@@ -58,24 +61,27 @@ def chdb_query_sql(qid: int) -> str:
 
 
 def main() -> None:
-    import chdb
     from chdb import session as chdb_session
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--configuration", choices=configurations_of("chdb"), default="chdb",
+                        help="Settings from benchmarks/engines.py")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--queries", help="Comma-separated query numbers or ranges, e.g. 0-10,20,28")
     parser.add_argument("--allow-failures", action="store_true")
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     args = parser.parse_args()
 
     data_dir = args.data_dir.resolve()
     hits_glob = harness.hits_parquet_glob(data_dir).replace("'", "''")
-    settings = f"max_threads={args.threads}"
+    settings = ", ".join(f"{k} = {v}" for k, v in {"max_threads": args.threads, **CONFIGURATIONS[args.configuration].options}.items())
 
     sess = chdb_session.Session()
     try:
-        sess.query(f"CREATE VIEW hits AS SELECT * FROM file('{hits_glob}', 'Parquet')")
+        def register() -> None:
+            sess.query(f"CREATE VIEW hits AS SELECT * FROM file('{hits_glob}', 'Parquet')")
 
         def execute(qid: int) -> pa.Table:
             return sess.query(f"{chdb_query_sql(qid)} SETTINGS {settings}", "ArrowTable")
@@ -83,6 +89,8 @@ def main() -> None:
         records = harness.time_queries(
             data_dir,
             execute,
+            register=register,
+            first_run=args.first_run,
             runs=args.runs,
             queries=harness.parse_queries(args.queries),
             normalize=harness.normalize_sql_result,
@@ -92,13 +100,15 @@ def main() -> None:
         sess.close()
 
     report = harness.build_report(
-        engine="chdb",
+        engine=args.configuration,
         version=importlib.metadata.version("chdb"),
         data_dir=data_dir,
         threads=args.threads,
         runs=args.runs,
         records=records,
-        settings={"chdb_core": chdb.__version__, "max_threads": args.threads},
+        first_run=args.first_run,
+        settings={"chdb_core": importlib.metadata.version("chdb-core"), "query_settings": settings,
+                  "options": CONFIGURATIONS[args.configuration].options},
     )
     harness.write_report(report, args.out)
 

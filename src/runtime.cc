@@ -4,6 +4,7 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "host_function.h"
 #include "shared_subplan.h"
 
 #include <condition_variable>
@@ -32,6 +33,18 @@ struct SessionState {
   MetadataCharge metadata;
   std::shared_ptr<SessionCatalog> catalog;
 };
+
+namespace {
+bool IsCancellation(const std::exception_ptr& error) noexcept {
+  try {
+    std::rethrow_exception(error);
+  } catch (const EngineError& e) {
+    return e.code() == ErrorCode::Cancelled;
+  } catch (...) {
+    return false;
+  }
+}
+}  // namespace
 
 struct RuntimeState : MemoryObserver {
   struct ReadyQueue {
@@ -472,7 +485,10 @@ struct RuntimeState : MemoryObserver {
       --query->pending_;
       if (cpu_task) { --cpu_inflight; --query->cpu_running_; }
       else { --io_inflight; context.io_running = false; }
-      if (error) FailLocked(*query, std::move(error));
+      // A worker can give up because the query is over. If the query was cancelled, its error is
+      // already there, and if its output is complete, as after a limit, nothing has failed.
+      if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
+        FailLocked(*query, std::move(error));
       if (cpu_task) {
         if (query->phase_ == QueryState::Phase::Active) {
           switch (result) {
@@ -696,6 +712,7 @@ struct RuntimeState : MemoryObserver {
     }
     cpu->Close();
     io->Close();
+    if (ledger->pages) ledger->pages->Close();
   }
 
   RuntimeOptions options;
@@ -819,6 +836,8 @@ bool QueryState::HasOutstandingIO(std::size_t index) const {
   return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
 
+std::size_t QueryState::io_threads() const noexcept { return runtime_->options.io_threads; }
+
 bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild(); }
 
 void QueryState::Cancel() noexcept {
@@ -843,13 +862,7 @@ void QueryState::MarkPublished() noexcept {
   if (IsForkedChild()) return;
   std::lock_guard lock(runtime_->mutex);
   published_ = true;
-  if (error_) {
-    try {
-      std::rethrow_exception(error_);
-    } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) error_ = nullptr;
-    } catch (...) {}
-  }
+  if (error_ && IsCancellation(error_)) error_ = nullptr;
 }
 
 void QueryState::FinishOutput() noexcept {
@@ -993,6 +1006,10 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
+  state->ledger->pages = detail::PageHeap::Make({
+      .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
+                      options.memory_limit),
+      .memory_limit = options.memory_limit, .threads = options.cpu_threads});
   state->ledger->observer = state;
   return std::shared_ptr<Runtime>(new Runtime(std::move(state)));
 }
@@ -1009,6 +1026,10 @@ MemoryStats Runtime::stats() const {
 std::size_t Runtime::cpu_threads() const noexcept { return state_->options.cpu_threads; }
 std::size_t Runtime::io_threads() const noexcept { return state_->options.io_threads; }
 uint64_t Runtime::memory_limit() const noexcept { return state_->options.memory_limit; }
+uint64_t Runtime::kept_memory_limit() const noexcept {
+  const auto& pages = state_->ledger->pages;
+  return pages ? pages->cap() : 0;
+}
 
 Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
     : runtime_(std::move(runtime)) {
@@ -1061,8 +1082,31 @@ void Session::DeclarePrimaryKey(std::string_view table, const std::vector<std::s
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
+void Session::RegisterCatalog(std::string name, detail::CatalogFunction resolve) {
+  if (name.empty()) throw EngineError(ErrorCode::Invalid, "catalog name must be nonempty");
+  if (!resolve) throw EngineError(ErrorCode::Invalid, "missing catalog function");
+  if (detail::FoldAscii(name) == detail::FoldAscii(state_->catalog->database->default_catalog()))
+    throw EngineError(ErrorCode::Invalid, "catalog name is taken by the session's own tables: " + name);
+  state_->catalog->RegisterHost(name, std::move(resolve));
+}
+
+bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
+
+void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
+                               detail::OpenEvaluator open) {
+  if (arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
+  if (!open) throw EngineError(ErrorCode::Invalid, "missing host function");
+  sql::CheckFunctionName(*this, name);
+  state_->catalog->RegisterFunction({std::move(name), std::move(arguments), std::move(result), std::move(open)});
+}
+
+bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
+
 std::vector<CatalogEntry> Session::ListTables() const {
-  const auto snapshot = state_->catalog->Snapshot();
+  auto snapshot = state_->catalog->Snapshot();
+  // Listing must not call the host. A view that reads a host catalog does not plan
+  // without it, and is listed with the columns from its creation.
+  snapshot.hosts = nullptr;
   std::vector<CatalogEntry> out;
   auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
     for (const auto& [_, obj] : *version) {

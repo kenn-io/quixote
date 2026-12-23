@@ -2,10 +2,25 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 
 namespace quixote::detail::parquet_scan {
+// Store a repeated value in whole blocks. GCC compiles std::fill to one store
+// per value at -O2, which made long runs of a narrow column cost more than
+// reading them.
+template <class T>
+void FillRun(T* out, size_t count, T value) noexcept {
+  constexpr size_t lanes = 32 / sizeof(T);
+  size_t i = 0;
+  if (count >= lanes) {
+    std::array<T, lanes> block;
+    for (auto& lane : block) lane = value;
+    for (; i + lanes <= count; i += lanes) std::memcpy(out + i, block.data(), sizeof(block));
+  }
+  for (; i < count; ++i) out[i] = value;
+}
 bool DictionaryIdsValid(std::span<const uint32_t> ids, uint32_t size) noexcept;
 
 // Parquet hybrid RLE, with non-owning input retained by the column's page lease.

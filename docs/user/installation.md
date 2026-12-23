@@ -1,10 +1,22 @@
+---
+type: Guide
+title: "Installation"
+description: "Install the Quixote Python package, ADBC driver, or C++20 SDK."
+generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
+---
+
 # Installation
 
-Install `quixote-engine` in its own virtual environment and import it as `quixote`. An unrelated web framework uses the same import name.
+Install Quixote as a Python package, ADBC driver, or C++ SDK. Put
+`quixote-engine` in its own virtual environment and import it as `quixote`. An
+unrelated web framework uses the same import name.
 
 ## Python wheel
 
-Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64. The wheel has no Python dependencies. Add `pyarrow` to run the examples, which pass PyArrow batches and tables.
+Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64
+(`manylinux_2_28`), Apple Silicon with macOS 15 or later, and Windows x86-64.
+The wheel has no Python dependencies. Add `pyarrow` to run the examples, which
+pass PyArrow batches and tables.
 
 === "uv"
 
@@ -30,25 +42,26 @@ uv pip install --python .venv/bin/python . pyarrow
 uv run --no-project --python .venv/bin/python python -I examples/getting_started.py
 ```
 
-The standard wheel and the source build above omit Vortex. To work with
-[Vortex files](vortex.md), build Quixote with the optional Vortex component.
+The standard wheel and source build omit Vortex. To read or write
+[Vortex files](vortex.md), build the optional Vortex component.
 
 ## ADBC driver
 
-To run SQL on Quixote from another language or an ADBC tool, install the
-standalone driver from the ADBC driver registry with
-[dbc](https://docs.columnar.tech/dbc/):
+To run SQL from another language or ADBC tool, install the standalone driver
+from the ADBC driver registry with [dbc](https://docs.columnar.tech/dbc/):
 
 ```sh
 dbc install quixote
 ```
 
-Any ADBC driver manager can then load it by the name `quixote`, without Python.
-See [ADBC](adbc.md) for examples. The Python wheel also includes the driver.
+Any ADBC driver manager can then load `quixote` without Python. See
+[ADBC](adbc.md) for examples. The Python wheel also includes the driver.
 
 ## C++20 SDK
 
-Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are qualified for Linux and macOS (the Windows SDK is not yet qualified). The SDK installs static libraries and its C++ ABI may change between revisions.
+Requires CMake 3.28 or later and a C++20 toolchain. Standalone SDKs are
+qualified for Linux and macOS. The Windows SDK is not yet qualified. The SDK
+installs static libraries, and its C++ ABI may change between revisions.
 
 ```sh
 cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -57,7 +70,9 @@ cmake --build build/sdk --parallel 4
 cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
-Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building `examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python; the Parquet target bundles its codecs.
+Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building
+`examples/cpp`. Core and Arrow C interchange need no `libarrow` or Python. The
+Parquet target bundles its codecs.
 
 ### Optional CMake components
 
@@ -68,4 +83,5 @@ Pass the installed prefix with `-DCMAKE_PREFIX_PATH=...` when building `examples
 | `QUIXOTE_BUILD_TBB=ON` | `tbb` | `Quixote::tbb` | Use shared oneTBB in place of the default thread pool |
 | `QUIXOTE_BUILD_ARROW_ADAPTER=ON` | `arrow_adapter` | `Quixote::arrow` | Use Apache Arrow C++ `RecordBatch` and reader objects |
 
-Request components with `find_package(Quixote CONFIG REQUIRED COMPONENTS parquet)`. Python builds with TBB enabled accept `Runtime(cpu_executor="tbb")`.
+Request components with `find_package(Quixote CONFIG REQUIRED COMPONENTS parquet)`.
+Python builds with TBB enabled accept `Runtime(cpu_executor="tbb")`.

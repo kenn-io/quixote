@@ -5,6 +5,8 @@
 #include <span>
 #include <string_view>
 
+#include "decimal.h"
+
 namespace quixote::detail {
 void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> selection, int32_t* ends);
 using ByteSearch = size_t (*)(std::string_view, char);
@@ -27,8 +29,14 @@ bool LikeString(std::string_view text, std::string_view pattern, ByteSearch sear
 bool LikeStringDynamic(std::string_view text, std::string_view pattern, char escape,
                        bool case_insensitive, ByteSearch search, bool& valid_pattern);
 std::string_view TrimSpaces(std::string_view text, bool left, bool right);
+std::string_view TrimCharacters(std::string_view text, std::string_view characters, bool left, bool right);
 std::string_view SplitPart(std::string_view text, std::string_view delimiter, int64_t part);
+// `start` counts from one, or from the end when it is negative; zero is before the first
+// character. A negative length takes the characters before `start`.
 std::string_view Substring(std::string_view text, int64_t start, int64_t length);
+std::string_view Substring(std::string_view text, Int128 start, Int128 length);
+// Characters `first` to `last`, both included. Negative positions count from the end.
+std::string_view SliceString(std::string_view text, Int128 first, Int128 last);
 std::string_view LeftString(std::string_view text, uint64_t count, bool negative);
 std::string_view RightString(std::string_view text, uint64_t count, bool negative);
 void ReverseString(std::string_view text, char* dst);

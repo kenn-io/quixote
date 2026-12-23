@@ -5,14 +5,6 @@
     "sha256": "14e1c5fc35d066202f3567cd2c2a91b41d81c915459bb3f54eba84760d66ab09",
     "copy": "docs/design/engine.md",
     "transformation": "Host path placeholders and local spec/plan links scrubbed for standalone repository.",
-    "local_amendments": "Slice 1 records tasks 1\u20134 completion and GCC sanitizer selection; see ../development-progress.md."
-  },
-  {
-    "source_workspace": "external-research-notes",
-    "source_path": "docs/superpowers/plans/2026-10-16-quixote-slice1.md",
-    "sha256": "503679d7bf8b03a150b7d514e18b622030ffa2cb2a7bec3f903b42f823933a26",
-    "copy": "docs/design/slice1.md",
-    "transformation": "Host path placeholders and local spec/plan links scrubbed for standalone repository.",
-    "local_amendments": "Slice 1 records tasks 1\u20134 completion and GCC sanitizer selection; see ../development-progress.md."
+    "local_amendments": "See ../development-progress.md. The companion docs/design/slice1.md plan was later retired to Git history."
   }
 ]

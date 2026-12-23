@@ -150,6 +150,11 @@ HEAD without building the engine. To run it as a local pre-commit hook, call
 - Use exported exceptions and budgeted PMR storage. Catch at task/C boundaries,
   preserve the first error and drain all accepted work. Keep exception virtuals
   inline for the qualified Apple RTTI behavior.
+- No query may overflow the stack. A function that calls itself as deep as an
+  expression or a plan nests calls `CheckStack` first, trees behind shared pointers
+  link their nodes with `TreePtr`, and long lists become balanced trees. Code that
+  builds a syntax tree node calls `SetNesting` once its parts are in place. See
+  `src/stack_guard.h`. Clang needs far larger frames than GCC, so test with both.
 - Coordinate CPU and I/O through the shared runtime. Async dependencies are
   allowed when measurements justify them. Keep contexts independent of worker
   identity; no thread-indexed aggregate state or production affinity policy.
@@ -207,99 +212,33 @@ HEAD without building the engine. To run it as a local pre-commit hook, call
   workers. Arena capacity is an upper bound; measure actual enqueued-task
   concurrency. Do not change process-wide TBB controls to force a library's
   requested worker count.
-- Draw benchmark charts only from complete `benchmarks/tpch/suite.py` output.
+- Follow [How we benchmark](docs/benchmarking.md) for every comparison with
+  another engine, and say with each time whether it is a first run or a warm
+  session. Draw benchmark charts only from complete output of the suites.
   Never render one from placeholder or invented numbers, even to check a
-  layout: a picture of made-up results was once passed on as a measurement. Use
-  a real results directory, or assert on the SVG text in a test. Published
-  TPC-H sweeps run from a clean checkout with `--max-background-cpus`, so
-  `suite.json` shows the machine was quiet.
+  layout: a picture of made-up results was once passed on as a measurement.
+  Use a real results directory, or assert on the SVG text in a test.
+- Take the time of another engine for a PR, commit, note or page only from
+  `suite.py`, or a script that takes its settings from `benchmarks/engines.py`,
+  and name those settings beside it.
+- Do not type benchmark numbers into `README.md` or `docs/user`. Run
+  `scripts/publish_benchmarks.py`, which checks the sweeps and writes the numbers
+  between markers. It cannot check two things. Before a sweep is published, have
+  another model argue what each engine's authors would suggest, try that, and keep
+  the review with the results. And look into a surprising number before you
+  publish it, above all when it favors Quixote.
 - Keep benchmark result files off `main` and off code branches. Commit a
   sweep's whole output directory to the orphan `benchmark-data` branch, and
   draw charts from a checkout of it at `build/benchmark-data`.
 - Prioritize measured throughput, CPU use, memory and latency. Code size is a
   diagnostic, not an independent acceptance gate.
 
-## Maintainer research and release qualification notes
+## Maintainer research and release qualification
 
-These rules apply to maintainer release qualification and long-running research
-studies on dedicated hosts. Outside contributors opening feature or fix PRs
-only need the sections above.
-
-- Use fresh regular-file copies at a fixed launch path for timing. Preserve
-  exact binaries and hashes. Preserve executable permissions when copying a
-  control; a matching byte hash alone does not make it runnable.
-  Never build, profile or transfer during unprofiled
-  measurements. Native timings use -O2; -O3 package tests do not prove Python speed.
-- Keep both original and matched Acero/page controls. Do not substitute a slower
-  relinked control. Preserve original Q512/R1024 retained-result boundary cases;
-  Q511 and varied arrivals are diagnostics, not replacement gates.
-  Verify actual Parquet page encodings before labeling benchmark controls.
-- Do not integrate staged scheduler, working-grant, input-view, selected-add,
-  mask or completion changes merely because a later diagnostic reverses a loss.
-  Consult the research index and requalify the complete candidate.
-- Treat any intermittent Acero-control crash as unresolved unless root-caused;
-  later passing probes do not establish a fix.
-- Installed-package qualification must verify actual loaded TBB/Arrow libraries.
-  Wheel runners must capture actual XML, build flags and failed images outside
-  disposable containers before teardown. Retire duplicate passing images only
-  after the complete host set passes and its canonical payloads verify. Update
-  container-owned receipts by atomic replacement in the host-writable directory.
-  On macOS pass DYLD variables through uv's env-file; retain private codec
-  force-loading and the dynamically loaded exception catch checks.
-  Keep loader diagnostics in check phases with explicit output contracts.
-  Timing validation requires quiet stderr and rejects expected dyld logging.
-- Keep RTTI enabled in optional LLVM C++ adapters and their LLVM dependency.
-  On Apple, test a host's standard exception catch after real JIT compilation;
-  engine-specific catches alone missed the no-RTTI adapter's exception failure.
-- Sanitizer sidecars must use the qualified sanitizer compiler, runtime and
-  instrumented archives together. Keep the native and sanitizer toolchains
-  separate; a partially instrumented Apple sidecar failed in unchanged footer code.
-- Give object-inspection commands an explicit disposable output: `objcopy
-  --dump-section` can rewrite its input if no output object is named.
-- Retain raw commands, source revisions, measured binaries, inputs, failures and
-  manifests in one verified compressed evidence bundle. Do not archive rebuildable
-  build intermediates or whole virtual environments. The shared runner rejects
-  directory captures containing CMake/Ninja build markers or `pyvenv.cfg`;
-  select required build flags and images explicitly. After freezing, remove
-  duplicate unpacked build output and transport archives. Generated environments and compiler
-  intermediates are disposable; preserve source, frozen evidence and active
-  toolchains. Keeping evidence does not require keeping runnable historical builds.
-- Frozen research artifacts may share hardlinks after byte-for-byte
-  deduplication. Never edit or relink them in place; restore or copy them into
-  the active workspace first. Content hashes and executable permissions remain
-  authoritative; frozen-file modification times may have been consolidated.
-- After installed-package evidence is frozen and verified, remove the experiment's
-  temporary SDK build trees and environments. Keep its active native/sanitizer
-  configurations and the shared ccache; SDKs and wheels recover from the capsule.
-- Use `scripts/experiment.py` and readable TOML recipes for new research drivers;
-  see `docs/experiments.md`. Keep host paths in ignored local configuration.
-  Start caller/collection latency investigations with query-only traces. Capture
-  full task events only when the unresolved question needs them: the writer
-  study measured substantial observer overhead and much larger evidence files.
-  Retain an unrecorded control and compare phases of the same slow caller.
-  Use `qualify` when a recipe needs build followed by check; the runner waits
-  for a successful build before starting checks. A yielded build handle is
-  still live and cannot justify a separate qualification or timing claim.
-  Use the same `--paths` build directory for measurement and archive commands;
-  its workspace lock prevents runner-owned maintenance from overlapping timing.
-  Confirm direct build, profiler and transfer handles have actually finished
-  before measuring; a polling timeout does not establish completion.
-  Write diagnostic C++ as source files, rather than generating it inside Python
-  drivers. Extend the shared runner when an actual experiment needs more support.
-  Reuse `scripts/cpu_profile.py` for exported macOS CPU samples and `pprof` for
-  Linux profiles; keep reusable analysis out of local throwaway drivers.
-- Sync remote research tools as a complete source bundle. Select managed files
-  from scripts, tool/Python tests and experiment sources with `git ls-files`,
-  then use the shared freeze/restore commands. Include imported case files and
-  helper modules in the same bundle. Keep generated caches, environments and
-  builds out. Run tool checks through a recipe with the host configuration so
-  child commands inherit the qualified PATH.
-  For a stdlib-only tools bundle, run
-  `uv run --no-project --python <interpreter> python ...`
-  with the qualified interpreter to avoid creating another bundle environment.
-- Stage transferred capsules in an experiment-named directory. The shared
-  workspace can contain unrelated capsules with the same basename; retire only
-  exact task-owned paths after verifying their canonical copies.
+Read [the qualification notes](docs/maintainer-qualification.md) before you
+qualify a release, time a build, or run a long research study on a dedicated
+host. They cover controls, evidence, sanitizers and installed packages. Feature
+and fix PRs do not need them.
 
 Development entry points: `cmake --preset dev`, `cmake --build --preset dev`,
 `ctest --preset dev`, and `QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest` for

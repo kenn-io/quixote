@@ -37,18 +37,21 @@ class Translator {
     if (fields_) vx_struct_fields_free(fields_);
   }
 
-  ExpressionHandle Predicate(const BoundExpr& e) {
+  // Vortex walks an expression with functions that call themselves, and does not check the
+  // stack. A deep predicate stays with our own filter.
+  ExpressionHandle Predicate(const BoundExpr& e, int depth = 0) {
+    if (depth > 64) return {};
     switch (e.op) {
       case Op::And:
       case Op::Or: {
-        auto left = Predicate(*e.left);
-        auto right = left ? Predicate(*e.right) : ExpressionHandle();
+        auto left = Predicate(*e.left, depth + 1);
+        auto right = left ? Predicate(*e.right, depth + 1) : ExpressionHandle();
         if (!right) return {};
         const vx_expression* both[] = {left.get(), right.get()};
         return ExpressionHandle(e.op == Op::And ? vx_expression_and(both, 2) : vx_expression_or(both, 2));
       }
       case Op::Not: {
-        auto child = Predicate(*e.left);
+        auto child = Predicate(*e.left, depth + 1);
         return child ? ExpressionHandle(vx_expression_not(child.get())) : ExpressionHandle();
       }
       case Op::IsNull:

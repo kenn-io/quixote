@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 #include "temporal.h"
+#include "time_format.h"
+#include "cast_text.h"
+#include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
+#include "digest.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
 #include <charconv>
 #include <cerrno>
 #include <cstdlib>
+#include <numbers>
 #include "c_locale.h"
 
 namespace quixote::detail {
@@ -44,102 +49,6 @@ bool ParseFloat(std::string_view text, std::pmr::string& scratch, Float& value, 
   if constexpr (std::is_same_v<Float, float>) value = numeric.ToFloat(scratch.c_str(), &end);
   else value = numeric.ToDouble(scratch.c_str(), &end);
   return end == scratch.data() + scratch.size() && (sql_mode || !(errno == ERANGE && std::isinf(value)));
-}
-
-// SQL CAST(text AS integer) accepts signed decimal and scientific notation and
-// rounds ties away from zero, matching DuckDB without binary-float rounding error.
-bool ParseSqlInteger(std::string_view text, Type target, Int128& result) {
-  constexpr std::string_view spaces = " \t\n\r\v\f";
-  const auto first = text.find_first_not_of(spaces);
-  if (first == text.npos) return false;
-  const auto last = text.find_last_not_of(spaces);
-  text = text.substr(first, last - first + 1);
-
-  bool negative = false;
-  if (text.front() == '-' || text.front() == '+') {
-    negative = text.front() == '-';
-    text.remove_prefix(1);
-  }
-  if (text.empty()) return false;
-
-  size_t i = 0;
-  const size_t int_start = i;
-  while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
-  const size_t int_end = i;
-
-  bool has_dot = false;
-  size_t frac_start = i, frac_end = i;
-  if (i < text.size() && text[i] == '.') {
-    has_dot = true;
-    ++i;
-    frac_start = i;
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
-    frac_end = i;
-  }
-  if (int_end == int_start && frac_end == frac_start) return false;
-
-  bool has_exp = false;
-  int64_t exp10 = 0;
-  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
-    has_exp = true;
-    ++i;
-    bool exp_neg = false;
-    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
-      exp_neg = text[i] == '-';
-      ++i;
-    }
-    const size_t exp_start = i;
-    constexpr int64_t kMaxExp = 32767;
-    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
-      exp10 = exp10 * 10 + (text[i] - '0');
-      if (exp10 > kMaxExp) return false;
-      ++i;
-    }
-    if (i == exp_start) return false;
-    if (exp_neg) exp10 = -exp10;
-  }
-  if (i != text.size()) return false;
-
-  if (negative && target.is_unsigned_integer() && (has_dot || has_exp)) return false;
-
-  const auto int_part = text.substr(int_start, int_end - int_start);
-  const auto frac_part = text.substr(frac_start, frac_end - frac_start);
-  const size_t total_digits = int_part.size() + frac_part.size();
-  auto digit_at = [&](size_t idx) -> char {
-    return idx < int_part.size() ? int_part[idx] : frac_part[idx - int_part.size()];
-  };
-  size_t sig_idx = 0;
-  while (sig_idx < total_digits && digit_at(sig_idx) == '0') ++sig_idx;
-  if (sig_idx == total_digits) {
-    result = 0;
-    return true;
-  }
-
-  const int64_t int_len = static_cast<int64_t>(int_part.size()) - static_cast<int64_t>(sig_idx) + exp10;
-  if (int_len > 21) return false;
-
-  UInt128 magnitude = 0;
-  if (int_len < 0) {
-    magnitude = 0;
-  } else if (int_len == 0) {
-    magnitude = digit_at(sig_idx) >= '5' ? 1 : 0;
-  } else {
-    for (int64_t k = 0; k < int_len; ++k) {
-      const size_t pos = sig_idx + static_cast<size_t>(k);
-      const char ch = pos < total_digits ? digit_at(pos) : '0';
-      magnitude = magnitude * 10 + static_cast<unsigned>(ch - '0');
-    }
-    const size_t next_pos = sig_idx + static_cast<size_t>(int_len);
-    if (next_pos < total_digits && digit_at(next_pos) >= '5') ++magnitude;
-  }
-
-  if (negative) {
-    if (target.is_unsigned_integer() && magnitude != 0) return false;
-    result = -static_cast<Int128>(magnitude);
-  } else {
-    result = static_cast<Int128>(magnitude);
-  }
-  return FitsInteger(result, target);
 }
 
 void ChangeAsciiCase(std::string_view text, char* dst, bool lower) {
@@ -589,8 +498,31 @@ Float FloatMath(Op op, Float x, int64_t digits, double factor) {
 }
 }
 
+static double EvaluateMath(MathFunction function, double x) {
+  switch (function) {
+    case MathFunction::Sin: return std::sin(x);
+    case MathFunction::Cos: return std::cos(x);
+    case MathFunction::Tan: return std::tan(x);
+    case MathFunction::Cot: return 1.0 / std::tan(x);
+    case MathFunction::Asin: return std::asin(x);
+    case MathFunction::Acos: return std::acos(x);
+    case MathFunction::Atan: return std::atan(x);
+    case MathFunction::Sinh: return std::sinh(x);
+    case MathFunction::Cosh: return std::cosh(x);
+    case MathFunction::Tanh: return std::tanh(x);
+    case MathFunction::Asinh: return std::asinh(x);
+    case MathFunction::Acosh: return std::acosh(x);
+    case MathFunction::Atanh: return std::atanh(x);
+    case MathFunction::Cbrt: return std::cbrt(x);
+    case MathFunction::Degrees: return x * (180.0 / std::numbers::pi);
+    case MathFunction::Radians: return x * (std::numbers::pi / 180.0);
+  }
+  return x;
+}
+
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
-                      const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out) {
+                      const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out,
+                      const QueryState* query) {
   // A non-null input column wins every row and outlives this expression.
   // Computed vectors may point into slots reused by the next sibling.
   if (expr.op == Op::Coalesce && expr.left->op == Op::Column && !left.validity) return left;
@@ -676,6 +608,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   if (expr.nullable) {
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
+  }
+  if (ReadsCollected(expr.op)) {
+    EvaluateCollected(expr, left, count, selection, out, query);
+    return result;
   }
   if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
@@ -834,6 +770,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::FormatInteger: {
           char buf[32];
           const auto value = ReadLane(left, row);
+          if (expr.left->type == Type::Boolean) {
+            out.strings[row] = out.built.Copy(value ? "true" : "false");
+            break;
+          }
           auto end = expr.left->type.is_unsigned_integer()
               ? std::to_chars(buf, std::end(buf), static_cast<uint64_t>(value)).ptr
               : std::to_chars(buf, std::end(buf), static_cast<int64_t>(value)).ptr;
@@ -867,8 +807,27 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::FormatFloat32: {
           char text[48];
-          auto end = std::to_chars(text, std::end(text), Float32Value(ReadLane(left, row))).ptr;
-          out.strings[row] = out.built.Copy({text, static_cast<size_t>(end - text)});
+          const auto value = ReadLane(left, row);
+          const size_t n = expr.left->type == Type::Float32
+              ? FormatFloat(Float32Value(value), text)
+              : FormatFloat(std::bit_cast<double>(static_cast<int64_t>(value)), text);
+          out.strings[row] = out.built.Copy({text, n});
+          break;
+        }
+        case Op::FormatDecimal: {
+          char text[48];
+          out.strings[row] = out.built.Copy({text, FormatDecimal(ReadLane(left, row), expr.left->type.scale(), text)});
+          break;
+        }
+        case Op::ParseDecimal:
+          failed = !ParseSqlDecimal(text_at(row), expr.type, (expr.value & 1) != 0, out.decimals[row]);
+          if (failed && (expr.value & 2)) failed = valid = false;
+          break;
+        case Op::ParseBoolean: {
+          bool value = false;
+          failed = !ParseSqlBoolean(text_at(row), value);
+          out.values[row] = value;
+          if (failed && (expr.value & 2)) failed = valid = false;
           break;
         }
         case Op::ParseFloat32: {
@@ -959,6 +918,39 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                        static_cast<int64_t>(ReadLane(right, row)), expr.right->type,
                                        static_cast<IntervalUnit>(expr.value), out.values[row]);
           break;
+        case Op::Strftime: {
+          auto& value = out.building;
+          value.clear();
+          expr.time_format->Format(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, value);
+          out.strings[row] = out.built.Copy(value);
+          break;
+        }
+        case Op::Strptime:
+          failed = !expr.time_format->Parse(text_at(row), out.values[row]);
+          if (failed && expr.value) failed = valid = false;
+          break;
+        case Op::MakeDate: {
+          const Int128 year = ReadLane(left, row), month = ReadLane(right, row), day = ReadLane(other, row);
+          failed = month < 1 || month > 12 || day < 1 || day > DaysInMonth(year, static_cast<int64_t>(month));
+          if (failed) break;
+          const Int128 days = DaysFromCivil(year, static_cast<int64_t>(month), static_cast<int64_t>(day));
+          failed = days < INT32_MIN || days > INT32_MAX;
+          if (!failed) out.values[row] = static_cast<int64_t>(days);
+          break;
+        }
+        case Op::MakeTime: {
+          const Int128 hour = ReadLane(left, row), minute = ReadLane(right, row);
+          const double second = ToDouble(ReadLane(other, row), expr.otherwise->type);
+          // 60 seconds are the next minute, and 24:00:00 is the end of the day.
+          failed = hour < 0 || hour > 24 || minute < 0 || minute > 59 || !(second >= 0 && second < 61);
+          if (failed) break;
+          const int64_t micros = static_cast<int64_t>(hour * 60 + minute) * 60'000'000 +
+                                 static_cast<int64_t>(std::round(second * 1e6));
+          constexpr int64_t kDay = 86'400'000'000;
+          failed = expr.type == Type::Int64 ? micros > kDay : micros >= kDay;
+          if (!failed) out.values[row] = micros;
+          break;
+        }
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
@@ -986,6 +978,56 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                            expr.op == Op::Log10 ? std::log10(x) :
                            expr.op == Op::Log2 ? std::log2(x) : std::exp(x);
           out.values[row] = std::bit_cast<int64_t>(r);
+          break;
+        }
+        case Op::MathFunction:
+          out.values[row] = std::bit_cast<int64_t>(EvaluateMath(static_cast<MathFunction>(expr.value),
+                                                                ToDouble(ReadLane(left, row), expr.left->type)));
+          break;
+        case Op::Atan2:
+          out.values[row] = std::bit_cast<int64_t>(std::atan2(ToDouble(ReadLane(left, row), expr.left->type),
+                                                              ToDouble(ReadLane(right, row), expr.right->type)));
+          break;
+        case Op::IsNan: case Op::IsInfinite: case Op::IsFinite: {
+          const double x = ToDouble(ReadLane(left, row), expr.left->type);
+          out.values[row] = expr.op == Op::IsNan ? std::isnan(x) : expr.op == Op::IsInfinite ? std::isinf(x) : std::isfinite(x);
+          break;
+        }
+        case Op::Gcd: case Op::Lcm: {
+          Int128 a = ReadLane(left, row), b = ReadLane(right, row);
+          if (a < 0) a = -a;
+          if (b < 0) b = -b;
+          Int128 divisor = a, rest = b;
+          while (rest) divisor = std::exchange(rest, divisor % rest);
+          // The multiple of two UInt64 values may not fit even here.
+          const Int128 factor = expr.op == Op::Gcd ? 1 : divisor ? a / divisor : 0;
+          const Int128 value = expr.op == Op::Gcd ? divisor : b;
+          failed = factor && value > INT64_MAX / factor;
+          if (!failed) out.values[row] = static_cast<int64_t>(factor * value);
+          break;
+        }
+        case Op::BitwiseAnd: out.values[row] = static_cast<int64_t>(ReadLane(left, row) & ReadLane(right, row)); break;
+        case Op::BitwiseOr: out.values[row] = static_cast<int64_t>(ReadLane(left, row) | ReadLane(right, row)); break;
+        case Op::BitwiseXor: out.values[row] = static_cast<int64_t>(ReadLane(left, row) ^ ReadLane(right, row)); break;
+        case Op::BitwiseNot: {
+          const Int128 flipped = ~ReadLane(left, row);
+          const Int128 mask = (Int128{1} << expr.type.integer_bits()) - 1;
+          out.values[row] = static_cast<int64_t>(expr.type.is_unsigned_integer() ? flipped & mask : flipped);
+          break;
+        }
+        case Op::ShiftLeft: {
+          const auto value = ReadLane(left, row), count = ReadLane(right, row);
+          const int bits = expr.type.integer_bits();
+          const int value_bits = bits - !expr.type.is_unsigned_integer();
+          // Nothing may leave the type: a count of 64 is only possible for zero.
+          failed = value < 0 || count < 0 || (value && (count >= bits || value >> static_cast<int>(value_bits - count) != 0));
+          if (!failed) out.values[row] = value ? static_cast<int64_t>(value << static_cast<int>(count)) : 0;
+          break;
+        }
+        case Op::ShiftRight: {
+          const auto count = ReadLane(right, row);
+          out.values[row] = count < 0 || count >= expr.type.integer_bits()
+                                ? 0 : static_cast<int64_t>(ReadLane(left, row) >> static_cast<int>(count));
           break;
         }
         case Op::Power: {
@@ -1022,7 +1064,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Length: out.values[row] = count_utf8(text_at(row)); break;
         case Op::ByteLength: out.values[row] = text_at(row).size(); break;
         case Op::Trim: case Op::LTrim: case Op::RTrim:
-          out.strings[row] = TrimSpaces(text_at(row), expr.op != Op::RTrim, expr.op != Op::LTrim);
+          out.strings[row] =
+              expr.right ? TrimCharacters(text_at(row), *ReadString(right, row), expr.op != Op::RTrim, expr.op != Op::LTrim)
+                         : TrimSpaces(text_at(row), expr.op != Op::RTrim, expr.op != Op::LTrim);
           break;
         case Op::Concat: {
           const auto prefix = text_at(row);
@@ -1088,7 +1132,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                          !left.strings, max_bytes, literal_search, out);
           break;
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
-        case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
+        case Op::Substr:
+          out.strings[row] = !expr.right ? Substring(text_at(row), expr.value, expr.length)
+              : Substring(text_at(row), ReadLane(right, row), expr.otherwise ? ReadLane(other, row) : Int128{1} << 100);
+          break;
+        case Op::Slice: out.strings[row] = SliceString(text_at(row), ReadLane(right, row), ReadLane(other, row)); break;
         case Op::Left: {
           const auto n = ReadLane(right, row);
           const bool neg = n < 0;
@@ -1224,6 +1272,29 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           char buf[4];
           const size_t n = EncodeUtf8(static_cast<uint32_t>(cp), buf);
           out.strings[row] = out.built.Copy({buf, n});
+          break;
+        }
+        case Op::Hex: {
+          if (expr.left->type.integer_bits()) {
+            char digits[16];
+            const auto end = HexNumber(static_cast<uint64_t>(ReadLane(left, row)), digits);
+            out.strings[row] = out.built.Copy({digits, end});
+            break;
+          }
+          const auto text = text_at(row);
+          if (text.size() > max_bytes / 2) {
+            failed = true;
+            break;
+          }
+          char* dst = out.built.Allocate(2 * text.size());
+          HexBytes(text, dst);
+          out.strings[row] = {dst, 2 * text.size()};
+          break;
+        }
+        case Op::Md5: {
+          char* dst = out.built.Allocate(32);
+          Md5Digest(text_at(row), dst);
+          out.strings[row] = {dst, 32};
           break;
         }
         case Op::Translate: {

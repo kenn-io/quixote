@@ -1,3 +1,10 @@
+---
+type: Explanation
+title: "Late-materialized top-K"
+description: "Design late materialization for top-K queries to avoid reading unused payload columns."
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:45:00Z" }
+---
+
 # Late-materialized top-K
 
 ## Why
@@ -280,6 +287,42 @@ Use K = 10, 100, 1,000, 10,000, plus larger K to find where the rewrite stops
 paying. Set the eligibility threshold from that crossover. Two seven-block
 series per host, Linux x86-64 and Apple M4, recipes under
 `benchmarks/experiments/`, frozen evidence, adverse results kept.
+
+## Skipping rows that cannot win
+
+Late materialization makes the payload cheap, but phase 1 still read the key
+and filter columns of every row. A top-K that reads directly from a scan now
+tells the scan which rows it would reject. This works with and without the
+two-phase plan, so it also helps queries that filter on their only payload.
+
+- **The bound.** Once a context's heap holds `K + OFFSET` rows, its worst row
+  bounds the result. A sort of more than 2,048 rows builds its heap after twice
+  that many have arrived. The operator publishes that row's first sort key, and its
+  source position when there is only one key, in a `TopKCutoff`
+  (`src/topk_cutoff.h`). Readers take a snapshot without a lock. An old
+  snapshot keeps too many rows but never too few.
+- **Row groups.** The scan starts with the groups whose statistics allow the
+  best keys. It skips a group whose best key sorts after the bound, and leaves
+  a group part way through once the rest of it cannot win.
+- **Rows.** The scan reads the key before the other filter columns and tests it
+  against the bound. The other columns decode only pages that hold a candidate,
+  so an expensive string search runs on few rows. If more than half the rows of
+  a batch remain, the next batches filter first as before.
+- **Text.** A text or binary key bounds row groups only, not single rows. The
+  bound holds the first 64 bytes of the string and whether more follow. If more
+  follow, only strings that differ within these bytes are excluded, because the
+  rest is unknown. Eight bytes would be too few: most URLs begin alike.
+- **Ties.** With one key, rows equal to the bound lose only if their slice
+  starts after the bounding row. With several keys they always stay.
+- **Order.** The scan visits groups out of source order, so the channel to the
+  top-K carries source positions on one context too.
+
+The bound applies when the first sort key is a plain integer, date, timestamp,
+text or binary column, or a decimal of up to 18 digits stored in at most eight
+bytes. No predicate or projected value may be able to raise an error, because
+skipping a row would hide it. While the worst row's key is null there is no
+bound. Floating-point keys never publish one. Scans that receive join filters or
+share pages with another scan ignore the bound, and so does the Vortex scan.
 
 ## Implementation choices and Linux measurements
 

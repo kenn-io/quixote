@@ -1,0 +1,516 @@
+"""Write the benchmark numbers on our pages from one checked summary.
+
+Nobody types a time, a ratio, a version or a setting into a page. This script
+collects them from a checkout of the `benchmark-data` branch, and refuses results
+that a reader could not trust. It then writes them between markers in the pages:
+
+  uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
+  uv run --no-sync python scripts/publish_benchmarks.py write
+  uv run --no-sync python scripts/publish_benchmarks.py check
+
+`published.toml` on that branch names the directories of one set of measurements, and the
+release and the commit of Quixote that they compare. Every suite in these directories
+counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
+says what a set needs, and here an incomplete one is an error.
+
+A marker in a page names one of the functions of `Pages` below and its arguments:
+
+  <!-- benchmarks: threads tpch-100/epyc-7763/warm-session --><!-- /benchmarks -->
+
+docs/benchmarking.md says what the two conditions are. Each has tables and charts of
+its own, and all of them name it.
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable
+import json
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+
+from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
+from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, ran_as_configured  # noqa: E402
+from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
+from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
+import draw_benchmarks as draw  # noqa: E402
+import render_benchmark_charts as charts  # noqa: E402
+
+ASSETS = ROOT / "docs" / "user" / "assets"
+SUMMARY = ASSETS / "benchmarks.json"
+PAGES = [ROOT / "README.md", *sorted((ROOT / "docs" / "user").rglob("*.md"))]
+BRANCH = "https://github.com/kenn-io/quixote/tree/benchmark-data"
+MARKER = re.compile(r"(<!-- benchmarks: (?P<call>[^>]+?) -->)(?P<body>(?:(?!<!-- benchmarks).)*?)(<!-- /benchmarks -->)", re.DOTALL)
+
+LABELS = {machine.name: machine.label for machine in MACHINES.values()}
+# What can change how fast Quixote is: everything but these.
+NOT_THE_ENGINE = (".github", "benchmarks", "docs", "examples", "scripts", "tests", "uv.lock", "*.md")
+DATA = {"tpch-1": "TPC-H SF 1", "tpch-10": "TPC-H SF 10", "tpch-100": "TPC-H SF 100", "clickbench": "ClickBench"}
+MEANS = {FIRST_RUN: "Each query runs in a new process. The time includes registering its tables.",
+         WARM_SESSION: "Each query has run once before we time it."}
+# Label, settings, and what stays in memory between queries.
+OURS = {
+    "quixote": ("Quixote plans", "hand-written plans", "nothing"),
+    "quixote-sql": ("Quixote SQL", "default settings", "nothing"),
+    "quixote-sql-open": ("Quixote SQL", "opened scans", "footers"),
+    "quixote-sql-open-keys": ("Quixote SQL with declared keys", "opened scans, declared primary keys", "footers"),
+    "polars": ("Polars plans", "hand-written lazy queries", "nothing"),
+}
+
+
+def _label(engine: str) -> str:
+    """`quixote-sql-open@0.5.1` is Quixote's release 0.5.1, and without a version it is the commit of main."""
+    name, _, release = engine.partition("@")
+    label = OURS[name][0] if name in OURS else CONFIGURATIONS[name].label.split(" (")[0]
+    return f"{label} {release}".rstrip()
+
+
+def _place(table: str) -> str:
+    """tpch-100/epyc-7763/first-run for tpch-100/epyc-7763/first-run/v1."""
+    return "/".join(table.split("/")[:3])
+
+
+def _parts(place: str) -> tuple[str, str, str]:
+    """The data, the machine and the condition of a table, as a reader should see them."""
+    try:
+        data, machine, condition = place.split("/")
+        return DATA[data], LABELS[machine], TITLES[condition]
+    except (KeyError, ValueError):
+        raise ValueError(f"{place!r} does not name the data, the machine and the condition, as in "
+                         "tpch-100/epyc-7763/warm-session") from None
+
+
+def same_engine(commit: str, other: str) -> bool:
+    """Whether two commits build the same Quixote. The benchmark scripts beside it may differ."""
+    done = subprocess.run(["git", "diff", "--quiet", commit, other, "--", ".", *(f":(exclude){path}" for path in NOT_THE_ENGINE)],
+                          cwd=ROOT, capture_output=True, text=True)
+    if done.returncode > 1:
+        raise ValueError(f"cannot compare {commit} with {other}; fetch them first: {done.stderr.strip()}")
+    return not done.returncode
+
+
+def _name(engine: str, commit: str, spec: dict) -> str:
+    """The name of an engine in the tables. Quixote is there twice: its release, and one commit of main."""
+    if engine not in QUIXOTE or same_engine(commit, spec["main"]):
+        return engine
+    if same_engine(commit, f"v{spec['release']}"):
+        return f"{engine}@{spec['release']}"
+    raise ValueError(f"{engine} ran from {commit}, which is neither the release {spec['release']} nor main at {spec['main']}")
+
+
+def _load(directory: Path, older: dict[str, dict]) -> dict:
+    """One suite's reports, checked as for a chart: complete, unchanged, verified, clean and quiet."""
+    suite = read_report(directory / "suite.json", older)
+    clickbench = suite.get("benchmark") == "clickbench"
+    loaded = (charts._load_single_clickbench if clickbench else charts._load_single_scaling)(directory, older=older)
+    host = suite["host"]
+    machine = MACHINES[host["cpu_model"], host["visible_cpus"]]
+    # The list of older results says what went wrong in their suites.
+    if bad := [f"{run['engine']} at {run['threads']} threads ({run['status']})" for run in suite["runs"] if run.get("status", "ok") != "ok"]:
+        if not suite["older"]:
+            raise ValueError(f"{directory} has no result for {', '.join(bad)}; run the suite again")
+    if suite["pin"] != "physical" and not charts._is_macos_suite(suite):
+        raise ValueError(f"{directory}: the engines were not bound to cores, so nobody can say how many they had")
+    if any(report.get("summary", {}).get("simd_ok") is False for series in loaded["reports"].values() for report in series.values()):
+        raise ValueError(f"{directory}: Quixote ran without its vector code")
+    for engine, series in loaded["reports"].items():
+        if not all(ran_as_configured(engine, report) for report in series.values()):
+            raise ValueError(f"{directory}: {engine} ran with other settings than benchmarks/engines.py has, which the page would show")
+        for report in series.values():
+            # The list of older results says what is known about them.
+            if (most := busiest_stretch(report)) is None and not report["older"]:
+                raise ValueError(f"{directory}: {engine} has no record of other programs during each query; run the suite with --lock")
+            if (most or 0.0) > machine.background_cpus:
+                raise ValueError(f"{directory}: other programs kept {most:.2f} CPUs busy for 20 seconds beside {engine}")
+        limits = {name: suite[name] for name in ("io_threads", "memory_limit", "query_memory_limit", "max_spill_bytes") if name in suite}
+        if engine in QUIXOTE and not set(limits.values()) <= {"default", "none"}:
+            raise ValueError(f"{directory}: Quixote ran with limits of ours, and not with its defaults: {limits}")
+    if any((run.get("environment") or run.get("host_env") or {}).get("temporary_file_system") in ("tmpfs", "ramfs") for run in suite["runs"]):
+        raise ValueError(f"{directory}: temporary files went into memory, so a query that needs them had less memory than another")
+    files = (suite.get("rewrite") or {}).get("parquet_version")
+    # V1 files that DuckDB wrote are a control, not the published V1 files.
+    files = {None: "v1", "V1": "v1-duckdb", "V2": "v2"}[files]
+    return {**loaded, "table": f"{'clickbench' if clickbench else 'tpch-' + suite['data_scale']}/{machine.name}/{condition_of(suite, directory)}/{files}"}
+
+
+def _pool(rounds: list[dict]) -> dict:
+    """The median of every timed run of every round, per query."""
+    queries: dict[str, list[float]] = {}
+    registering: dict[str, list[float]] = {}
+    for report in rounds:
+        for q in report["queries"]:
+            queries.setdefault(q["query"], []).extend(q["samples_ms"])
+            registering.setdefault(q["query"], []).extend(q.get("register_ms") or [])
+    medians = {q: round(median(samples), 3) for q, samples in sorted(queries.items())}
+    peaks = [q["peak_working_bytes"] for r in rounds for q in r["queries"] if q.get("peak_working_bytes")]
+    return {"total_s": round(sum(medians.values()) / 1e3, 3), "rounds_s": [round(r["total_median_ms"] / 1e3, 3) for r in rounds],
+            "queries_ms": medians,
+            **({"register_s": round(sum(map(median, registering.values())) / 1e3, 3)} if all(registering.values()) else {}),
+            **({"peak_bytes": max(peaks)} if peaks else {})}
+
+
+def _missing(tables: dict, clients: dict, release: str) -> list[str]:
+    """What the set lacks to be complete, on any of the machines."""
+    found = []
+    for machine in MACHINES.values():
+        for cell in cells(machine):
+            engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
+            name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
+            rounds = engines.get(name, {}).get("threads", {}).get(str(cell.threads), {}).get("rounds_s", [])
+            if (needed := rounds_needed(cell, rounds)) > len(rounds):
+                found.append(f"{machine.name}: {cell} has {len(rounds)} of {needed} rounds")
+            if cell.engine in CONFIGURATIONS and CONFIGURATIONS[cell.engine].engine in WITH_CLIENT and cell.engine in SHOWN:
+                version = engines.get(name, {}).get("version")
+                if version and version not in clients.get(cell.data, {}).get(cell.engine, {}):
+                    found.append(f"nobody compared {cell.engine} {version} with its own client on {cell.data}")
+    return list(dict.fromkeys(found))
+
+
+def collect(data: Path) -> dict:
+    """Read the suites below the directories that published.toml names. Refuse them unless a reader could check them, and all are there."""
+    spec = tomllib.loads((data / "published.toml").read_text())
+    # Someone who knows the other engines has to have looked at how we ran them.
+    if not (data / spec["review"]).read_text().strip():
+        raise ValueError(f"{spec['review']} is empty")
+    if same_engine(spec["main"], f"v{spec['release']}"):
+        raise ValueError(f"main at {spec['main']} is the same engine as the release {spec['release']}, so there is nothing to compare")
+    older = older_results(data / spec["older"]) if "older" in spec else {}
+    directories: list[Path] = []
+    for name in spec["rounds"]:
+        below = sorted(path.parent for path in (data / name).rglob("suite.json"))
+        if not below or set(below) & set(directories):
+            raise ValueError(f"{name} holds no suite, or another entry has the same one")
+        directories += below
+    tables: dict[str, dict] = {}
+    pooled: dict[tuple[str, str, int], list[dict]] = {}
+    clients: dict[str, dict[str, dict[str, list[dict]]]] = {}
+    reads: dict[str, dict] = {}
+    cores: dict[tuple[str, int], list[int]] = {}
+    versions: dict[str, str] = {}
+    copies: dict[str, str] = {}
+    for directory in directories:
+        name, loaded = directory.relative_to(data).as_posix(), _load(directory, older)
+        suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
+        # Older suites do not name the exact files.
+        table = tables.setdefault(loaded["table"], {"dataset_sha256": suite["dataset_sha256"], "timed_runs": suite["timed_runs"], "manifest": None,
+                                                    "source_manifest": None, "engines": {}})
+        if (suite["dataset_sha256"], suite["timed_runs"]) != (table["dataset_sha256"], table["timed_runs"]):
+            raise ValueError(f"{name} did not read the same files as often as the other rounds of {loaded['table']}")
+        if suite["timed_runs"] < TIMED_RUNS:
+            raise ValueError(f"{name} timed each query {suite['timed_runs']} times and not {TIMED_RUNS}")
+        for record in loaded["records"]:
+            # Two runs never take the same time for every query.
+            if (first := copies.setdefault(record["sha256"], name)) != name:
+                raise ValueError(f"{name} has a copy of {record['result']} from {first}, which is no other round")
+        for field, value in (("manifest", suite.get("manifest_sha256")), ("source_manifest", (suite.get("rewrite") or {}).get("source_manifest_sha256"))):
+            table[field] = table[field] or value
+        for threads, cpus in loaded["placements"].items():
+            if cores.setdefault((f"{benchmark}/{machine}", threads), cpus) != cpus:
+                raise ValueError(f"{name} used other cores at {threads} threads than the rounds before it")
+        # What a suite recorded beside a result counts only if the result does.
+        def recorded(field: str) -> list[tuple[str, dict]]:
+            return [(engine, entry) for engine, entry in suite.get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
+
+        for engine, check in recorded("client_checks"):
+            if not check["ok"]:
+                raise ValueError(f"{name}: our script made {engine} slower than its own client did")
+            if "question" in check:
+                raise ValueError(f"{name}: our script is much faster than {engine}'s own client, and nobody has explained it: {check['question']}")
+            clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
+                {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
+        for engine, count in recorded("file_reads"):
+            reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], spec), count["most_footers"])
+        for engine, series in loaded["reports"].items():
+            shown = _name(engine, loaded["commits"][engine], spec)
+            version = "" if "@" in shown else f"main ({spec['main'][:8]})" if engine in QUIXOTE else loaded["versions"][engine]
+            family = CONFIGURATIONS[engine].engine if engine in CONFIGURATIONS else shown
+            if versions.setdefault(family, version) != version:
+                raise ValueError(f"{name} has {engine} {version}, and another result has {versions[family]}. No version changes within a set")
+            table["engines"].setdefault(shown, {"version": version, "threads": {}})
+            for threads, report in series.items():
+                pooled.setdefault((loaded["table"], shown, threads), []).append(report)
+    for (table, engine, threads), rounds in sorted(pooled.items(), key=lambda item: -item[0][2]):
+        tables[table]["engines"][engine]["threads"][str(threads)] = _pool(rounds)
+    for name, table in tables.items():
+        original = tables.get(f"{_place(name)}/v1", {}).get("manifest")
+        if table["source_manifest"] and original and table["source_manifest"] != original:
+            raise ValueError(f"the files of {name} were not made from the v1 files beside them")
+        for engine, result in table["engines"].items():
+            defaults = configurations_of(CONFIGURATIONS[engine].engine)[0] if engine in CONFIGURATIONS else engine
+            if not any(defaults in t["engines"] for n, t in tables.items()
+                       if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
+                raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
+    if lacking := _missing(tables, clients, spec["release"]):
+        raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
+    return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec["release"],
+            "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
+
+
+def _seconds(value: float) -> str:
+    return f"{value:.2f} s"
+
+
+def _milliseconds(value: float) -> str:
+    return f"{value:.0f} ms" if round(value) < 1000 else f"{value / 1e3:.2f} s"
+
+
+def _equal(a: dict, b: dict) -> bool:
+    """Whether two totals differ by no more than the rounds of either do."""
+    # One round says nothing about its spread, so assume the most that we accept.
+    spread = max(max(c["rounds_s"]) / min(c["rounds_s"]) - 1 if len(c["rounds_s"]) > 1 else ROUND_MARGIN for c in (a, b))
+    value = a["total_s"] / b["total_s"]
+    return max(value, 1 / value) - 1 <= max(spread, 0.01)
+
+
+class Pages:
+    """What a marker can ask for. Each method returns Markdown."""
+
+    def __init__(self, summary: dict):
+        self.summary = summary
+
+    def _cell(self, table: str, threads: str, engine: str) -> dict:
+        try:
+            return self.summary["tables"][table]["engines"][engine]["threads"][str(threads)]
+        except KeyError:
+            raise ValueError(f"there is no result for {engine} at {threads} threads in {table}") from None
+
+    def _caption(self, place: str, engines: Iterable[str]) -> list[str]:
+        """What stands above every table, so that nobody reads one condition for the other."""
+        data, machine, condition = _parts(place)
+        own_client = [_label(e) for e in dict.fromkeys(engines) if e in CONFIGURATIONS and CONFIGURATIONS[e].engine == "clickhouse"]
+        note = f" {own_client[0]} starts a process for each query here too, and runs the query once untimed in it." \
+            if own_client and condition == TITLES[WARM_SESSION] else ""
+        return [f"**{condition}**, {data}, {machine}. {MEANS[place.split('/')[2]]}{note}", ""]
+
+    def _rows(self, place: str) -> list[tuple[str, str, dict]]:
+        """(engine, files, result) for each engine on one machine, v1 before v2.
+
+        An engine that takes as long with the v2 files as with the v1 files, at every thread count, has one row.
+        """
+        tables = {files: self.summary["tables"].get(f"{place}/{files}", {}).get("engines", {}) for files in ("v1", "v2")}
+        rows = []
+        for shown in SHOWN:
+            for engine in (shown, f"{shown}@{self.summary['release']}") if shown in QUIXOTE else (shown,):
+                if shown in TPCH_ONLY and place.startswith("clickbench"):
+                    continue
+                v1, v2 = (tables[files].get(engine) for files in ("v1", "v2"))
+                if not v1 or not v2:
+                    raise ValueError(f"there is no result for {engine} in {place}")
+                same = all(_equal(cell, v2["threads"][n]) for n, cell in v1["threads"].items() if n in v2["threads"])
+                rows += [(engine, "v1", v1)] + ([] if same else [(engine, "v2", v2)])
+        return rows
+
+    def _without_v2(self, rows: list[tuple[str, str, dict]]) -> list[str]:
+        """Which engines have no v2 row, because it would look like the one above it."""
+        both = {engine for engine, files, _ in rows if files == "v2"}
+        names = [_label(engine) for engine, *_ in rows if engine not in both]
+        return ["", f"No row for `v2`, because it changes the total by no more than the rounds differ: {', '.join(names)}."] if names else []
+
+    def threads(self, place: str) -> str:
+        """Total time of each engine and file set, by thread count."""
+        rows = self._rows(place)
+        counts = sorted({int(n) for _, _, result in rows for n in result["threads"]}, reverse=True)
+        lines = [*self._caption(place, (engine for engine, *_ in rows)),
+                 "| Engine | Files | " + " | ".join(f"{n} threads" for n in counts) + " |", "| --- | --- |" + " ---: |" * len(counts)]
+        for engine, files, result in rows:
+            cells = [_seconds(self._cell(f"{place}/{files}", str(n), engine)["total_s"]) for n in counts]
+            lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | " + " | ".join(cells) + " |")
+        return "\n".join([*lines, *self._without_v2(rows)])
+
+    def queries(self, place: str, threads: str) -> str:
+        """Time of every query, one column for each engine and file set."""
+        rows = self._rows(place)
+        columns = [(f"{_label(engine)} ({files})", self._cell(f"{place}/{files}", threads, engine)) for engine, files, _ in rows]
+        lines = [*self._caption(place, (engine for engine, *_ in rows)),
+                 "| Query | " + " | ".join(name for name, _ in columns) + " |", "| --- |" + " ---: |" * len(columns)]
+        for query in columns[0][1]["queries_ms"]:
+            lines.append(f"| {query} | " + " | ".join(_milliseconds(cell["queries_ms"][query]) for _, cell in columns) + " |")
+        return "\n".join([*lines, "| **Total** | " + " | ".join(_seconds(cell["total_s"]) for _, cell in columns) + " |", *self._without_v2(rows)])
+
+    def registering(self, place: str, threads: str) -> str:
+        """How much of a first run is registering the tables."""
+        lines = [*self._caption(place, ()), "| Engine | Files | Total | Of which registering tables |", "| --- | --- | ---: | ---: |"]
+        for engine, files, result in self._rows(place):
+            cell = self._cell(f"{place}/{files}", threads, engine)
+            if "register_s" not in cell:
+                raise ValueError(f"{place} does not time the registering of tables")
+            lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | {_seconds(cell['total_s'])} | {_seconds(cell['register_s'])} |")
+        return "\n".join(lines)
+
+    def settings(self, table: str, threads: str) -> str:
+        """Every configuration that we measured, with its settings, what it keeps in memory and its time."""
+        engines, once = self.summary["tables"][table]["engines"], False
+        lines = [*self._caption(_place(table), engines), "| Engine | Settings | Stays in memory between queries | Total |", "| --- | --- | --- | ---: |"]
+        order = [*OURS, *CONFIGURATIONS]
+        for engine, result in sorted(engines.items(), key=lambda item: (order.index(item[0].split("@")[0]), item[0])):
+            if threads in result["threads"]:
+                name = engine.split("@")[0]
+                if name in OURS:
+                    _, settings, keeps = OURS[name]
+                else:
+                    c = CONFIGURATIONS[name]
+                    settings, keeps = f"[{c.settings}]({c.link})" if c.link else c.settings, c.keeps
+                cell = result["threads"][threads]
+                once |= len(cell["rounds_s"]) == 1
+                star = "*" if len(cell["rounds_s"]) == 1 else ""
+                lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {settings} | {keeps} | {_seconds(cell['total_s'])}{star} |")
+        return "\n".join([*lines, *(["", "\\* One round. All other times are medians over at least three."] if once else [])])
+
+    def clients(self) -> str:
+        """Our scripts beside the engines' own clients. A difference of more than 5% has its reason with it."""
+        lines = ["| Engine | Data | Machine | Our script | Its own client | Difference |", "| --- | --- | --- | ---: | ---: | ---: |"]
+        reasons = {}
+        for data, engines in sorted(self.summary["clients"].items()):
+            for engine, versions in engines.items():
+                for version, checks in versions.items():
+                    for check in checks:
+                        ours, theirs = check["script_ms"], check["client_ms"]
+                        lines.append(f"| {_label(engine)} {version} ({CONFIGURATIONS[engine].settings}) | {DATA[data]} | {LABELS[check['machine']]} | "
+                                     f"{_seconds(ours / 1e3)} | {_seconds(theirs / 1e3)} | {ours / theirs - 1:+.1%} |")
+                        if "explained" in check:
+                            reasons[f"{_label(engine)}, {DATA[data].split(' SF')[0]}: {check['explained']}"] = None
+        return "\n".join([*lines, *(line for reason in reasons for line in ("", reason))])
+
+    def reads(self, data: str) -> str:
+        """The most often that one query reads the footer of one file, in each condition."""
+        lines = [f"{DATA[data]}. The engine reads the footer of one file at most this often in one query.", "",
+                 f"| Engine | {TITLES[FIRST_RUN]} | {TITLES[WARM_SESSION]} |", "| --- | ---: | ---: |"]
+        first, warm = (self.summary["reads"].get(f"{data}/{condition}", {}) for condition in (FIRST_RUN, WARM_SESSION))
+        for engine in first:
+            settings = OURS[engine.split("@")[0]][1] if engine.split("@")[0] in OURS else CONFIGURATIONS[engine].settings
+            cells = (f"{n['count']} ({n['query']})" if n["count"] > 1 else str(n["count"]) for n in (first[engine], warm[engine]))
+            lines.append(f"| {_label(engine)}, {settings} | " + " | ".join(cells) + " |")
+        return "\n".join(lines)
+
+    def sources(self) -> str:
+        """Where the raw results are, and the review of the settings."""
+        blob = BRANCH.replace("/tree/", "/blob/")
+        return "\n".join([*(f"- [`{name}`]({BRANCH}/{name})" for name in self.summary["rounds"]),
+                          *([f"- [What the older of these results are]({blob}/{self.summary['older']})"] if self.summary["older"] else []),
+                          f"- [Review of the settings]({blob}/{self.summary['review']})"])
+
+    def time(self, table: str, threads: str, engine: str) -> str:
+        return _seconds(self._cell(table, threads, engine)["total_s"])
+
+    def peak(self, table: str, threads: str, engine: str) -> str:
+        """The largest working memory of any query."""
+        if (peak := self._cell(table, threads, engine).get("peak_bytes")) is None:
+            raise ValueError(f"{engine} does not report its memory")
+        return f"{peak / 2**30:.1f} GiB" if peak >= 2**30 else f"{peak / 2**20:.0f} MiB"
+
+    def spread(self, place: str) -> str:
+        """How far the rounds of any engine are apart, for a sentence about how far to trust a total."""
+        rounds = [cell["rounds_s"] for _, _, result in self._rows(place) for cell in result["threads"].values()]
+        return f"{max(max(r) / min(r) - 1 for r in rounds):.0%}"
+
+    def ratio(self, table: str, threads: str, engine: str, other: str) -> str:
+        """For a sentence such as "DuckDB takes ... Quixote", on the same files. Differences that rounds show too do not count."""
+        a, b = self._cell(table, threads, engine), self._cell(table, threads, other)
+        value = a["total_s"] / b["total_s"]
+        return "about as long as" if _equal(a, b) else f"{value:.2f} times as long as"
+
+
+def render(call: str, summary: dict) -> str:
+    name, *arguments = call.split()
+    function = None if name.startswith("_") else getattr(Pages(summary), name, None)
+    if function is None:
+        raise ValueError(f"a benchmark marker asks for {name!r}, which does not exist")
+    return function(*arguments)
+
+
+def charts_of(summary: dict) -> dict[str, str]:
+    """File name and SVG of every chart in the summary, in light and dark."""
+    pages, drawings = Pages(summary), {}
+    for chart in summary["charts"]:
+        kind, (place, threads) = chart["kind"], chart["at"][0]
+        _, machine, condition = _parts(place)
+        if any(_parts(at)[2] != condition for at, _ in chart["at"]):
+            raise ValueError(f"{chart['name']}: one chart cannot show both conditions")
+        title = f"{condition}: {chart['title']}"
+        if kind == "totals":
+            subtitle, drawn, data = "Total of all queries, lower is better", [], []
+            for at, n in chart["at"]:
+                rows = pages._rows(at)
+                data.append((f"{_parts(at)[1]}, {n} threads", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
+                drawn += rows
+        elif kind == "scaling":
+            subtitle = f"{machine}, logarithmic scales, lower is better"
+            drawn = pages._rows(place)
+            data = [(_label(e), files, {int(n): cell["total_s"] for n, cell in r["threads"].items()}) for e, files, r in drawn]
+        else:
+            subtitle = f"{machine}, {threads} threads, lower is better"
+            drawn = [row for row in pages._rows(place) if row[0] in chart["engines"]]
+            if missing := set(chart["engines"]) - {row[0] for row in drawn}:
+                raise ValueError(f"{chart['name']}: the pages do not show {', '.join(sorted(missing))}")
+            data = [(_label(e), files, pages._cell(f"{place}/{files}", threads, e)["queries_ms"]) for e, files, _ in drawn]
+        versions = dict.fromkeys(f"{_label(engine)} {result['version']}".rstrip() for engine, _, result in drawn)
+        footer = "Medians of all runs. " + ", ".join(versions) + "."
+        for mode in ("light", "dark"):
+            drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, mode)
+    return drawings
+
+
+def update(pages: list[Path], summary: dict | None, *, write: bool) -> list[Path]:
+    """The pages whose numbers differ from the summary. With `write`, correct them."""
+    changed = {}
+
+    def replace(match: re.Match) -> str:
+        if summary is None:
+            raise ValueError(f"{SUMMARY.name} is missing")
+        body = render(match["call"], summary)
+        return match[1] + (f"\n\n{body}\n\n" if "\n" in body else body) + match[4]
+
+    for page in pages:
+        old = page.read_text()
+        if re.search(r"<!--\s*/?\s*benchmarks?\b", MARKER.sub("", old)):
+            raise ValueError(f"{page}: a benchmark marker has no partner, or is misspelled")
+        if (new := MARKER.sub(replace, old)) != old:
+            changed[page] = new
+    if write:
+        for page, new in changed.items():
+            page.write_text(new)
+    return list(changed)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("collect", help="Write the summary from a checkout of benchmark-data").add_argument("data", type=Path)
+    accept = commands.add_parser("accept", help="Check single results as `collect` would, before a set is complete")
+    accept.add_argument("directories", type=Path, nargs="+")
+    commands.add_parser("write", help="Write the summary's numbers into the pages")
+    commands.add_parser("check", help="Fail if a page differs from the summary")
+    args = parser.parse_args()
+    if args.command == "accept":
+        found = sorted(path.parent for directory in args.directories for path in directory.rglob("suite.json"))
+        for directory in found:
+            loaded = _load(directory, {})
+            print(f"Accepted: {loaded['table']}, {', '.join(loaded['reports'])}")
+        if not found:
+            parser.exit(1, "There are no results.\n")
+        return
+    if args.command == "collect":
+        SUMMARY.write_text(json.dumps(collect(args.data), indent=1) + "\n")
+        return
+    summary, writing = json.loads(SUMMARY.read_text()) if SUMMARY.exists() else None, args.command == "write"
+    changed = update(PAGES, summary, write=writing)
+    for name, svg in (charts_of(summary) if summary else {}).items():
+        path = ASSETS / name
+        if not path.exists() or path.read_text() != svg:
+            changed.append(path)
+            if writing:
+                path.write_text(svg)
+    for path in changed:
+        print(f"{'Updated' if writing else 'Differs from the summary'}: {path.relative_to(ROOT)}")
+    if changed and not writing:
+        parser.exit(1, "Run scripts/publish_benchmarks.py write. Do not edit these numbers by hand.\n")
+
+
+if __name__ == "__main__":
+    main()

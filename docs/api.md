@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Queries"
+description: "Query nullable columns with filters, projections and scalar or grouped aggregates."
+generated: { by: claude-code/claude-opus-5-5, at: "2026-12-06T18:30:45Z" }
+---
+
 # Queries
 
 Queries support flat nullable Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128 columns, filtering, projection,
@@ -117,6 +124,34 @@ or repeated FromSource calls. Failed admission neither consumes nor cancels it,
 so the caller can release held results and retry. A competing execution cannot
 cancel the execution that owns the source. Once execution starts, cancellation
 or failure does not make the source reusable.
+
+`FromSource(schema, open)` makes a repeatable input. Its leaf counts as an input
+that must be evaluated once, so repeated readers share it as they share a
+one-shot source. `PruneColumns` collects the columns that all readers need and
+replaces the leaf with one execution-local source of the narrowed schema
+(`table_source.cc`). That source calls `open` in its first `Next()`, claims the
+returned `BatchSource`, checks its schema and passes on at most one
+`RequestCancel()`, also when the cancel arrives during the open. It drops the
+host's source on the I/O worker at end of stream or on an error. The pipelines
+see an ordinary one-shot source. Its buffers are borrowed and not charged to Q,
+except where an operator copies them, such as for a second reader or the text keys
+of a join. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
+is checked and what the host must guarantee.
+
+A call of a host function (`Session::RegisterFunction`) is a stage of its own, like a
+window (`BoundPlan::ExtendsRows`), and nothing is moved across either. `CallStep` in
+`host_function.cc` evaluates the arguments on a CPU worker and hands them to the host on
+an I/O worker, which it holds only during the call. One context at a time takes rows, and
+a call starts only after the next stage has taken the last result. That bounds what a
+satisfied LIMIT wastes when calls are slow, but not to a fixed number. Column pruning
+drops a call whose result nobody reads. The step of a recursion cannot call a host
+function: a round does not pass on a cancel, and would ask again for rows that do not
+change. Its seed can.
+
+The request also carries ranges that `FilterHints` derives from the leaf's filter
+with `BindIntegerRange`. It stops at the first predicate that can raise an error,
+since a skipped row would hide it. It sends none when the readers have different
+filter stages. The plan keeps its filter.
 
 Failure discards unpublished output and drains accepted work before surfacing
 the first exception. Already handed-off batches remain valid. Foreign callbacks

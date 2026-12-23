@@ -329,12 +329,14 @@ def test_run_eval_no_warmup_skips_extra_pass(tmp_path: Path, monkeypatch: pytest
 
 
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("options", [[], ["--one-runtime"], ["--one-runtime", "--frontend", "sql"]])
 @pytest.mark.parametrize(("runtime_limit", "query_limit", "expected_status"), [
     ("64 MiB", "16 MiB", "pass"),
+    ("default", "default", "pass"),
     ("1 KiB", "16 MiB", "fail"),
     ("64 MiB", "1 KiB", "fail"),
 ])
-def test_eval_cli_reports_memory_for_timed_q6(tmp_path, monkeypatch, capsys,
+def test_eval_cli_reports_memory_for_timed_q6(tmp_path, monkeypatch, capsys, options,
                                              runtime_limit, query_limit, expected_status):
     pa, _, _, _, _ = _require_eval()
     import pyarrow.parquet as pq
@@ -353,8 +355,15 @@ def test_eval_cli_reports_memory_for_timed_q6(tmp_path, monkeypatch, capsys,
     monkeypatch.setattr(sys, "argv", [
         "eval.py", "--data-dir", str(tmp_path), "--queries", "6", "--threads", "1",
         "--mode", "benchmark", "--runs", "2", "--skip-hash-check", "--json-out", str(out),
-        "--memory-limit", runtime_limit, "--query-memory-limit", query_limit,
+        "--memory-limit", runtime_limit, "--query-memory-limit", query_limit, *options,
     ])
+    started = []
+    runtime = tpch_eval.qe.Runtime
+    monkeypatch.setattr(tpch_eval.qe, "Runtime", lambda **settings: started.append(1) or runtime(**settings))
+    profiled = []
+    for name in ("_execute_query", "_execute_sql_query"):
+        execute = getattr(tpch_eval, name)
+        monkeypatch.setattr(tpch_eval, name, lambda *a, execute=execute, **k: profiled.append(k["profile"]) or execute(*a, **k))
     # Without compiled objects the independent SIMD gate exits nonzero after writing the report.
     with pytest.raises(SystemExit) as exit_info:
         tpch_eval.main()
@@ -364,11 +373,21 @@ def test_eval_cli_reports_memory_for_timed_q6(tmp_path, monkeypatch, capsys,
     assert report["query_memory_limit"] == query_limit
     record, = report["queries"]
     assert record["status"] == expected_status, record["error"]
+    err = capsys.readouterr().err
+    assert ("Query Q06 failed." in err) == (expected_status == "fail") and "SIMD audit" in err
     if expected_status == "pass":
-        assert 0 < record["peak_working_bytes"] <= record["peak_reserved_bytes"] <= 16 * 1024**2
+        assert len(started) == (1 if options else 3)
+        # Only the untimed run may pay for a profile.
+        assert profiled == ([True, False, False] if options else [False] * 3)
+        assert 0 < record["peak_working_bytes"] <= 16 * 1024**2
+        with runtime(cpu_threads=1) as defaults, tpch_eval.qe.Session(defaults) as session:
+            limit = session.query_memory_limit if query_limit == "default" else 16 * 1024**2
+            assert record["peak_working_bytes"] <= record["peak_reserved_bytes"] <= limit
+            if options:
+                memory = defaults.memory_limit if runtime_limit == "default" else 64 * 1024**2
+                assert report["limits"] == {"io_threads": 2, "memory_limit_bytes": memory, "query_memory_limit_bytes": limit}
     else:
         assert "ResourceLimitError" in record["error"]
-    assert "Peak MiB" in capsys.readouterr().out
 
 
 def test_manifest_requires_selected_tables_and_matching_paths(tmp_path: Path):
@@ -574,39 +593,33 @@ def test_q11_strict_inventory_threshold(tmp_path):
     assert result.to_pydict() == {"ps_partkey": [4, 3], "value": [Decimal("99970.00"), Decimal("10.01")]}
 
 
-def test_retime_dataset_rejects_corrupt_and_escaping_tables(tmp_path: Path):
-    from benchmarks.tpch.generate import retime_dataset, sha256_file
-    from benchmarks.tpch.spec import TPCH_TABLES
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_the_peak_of_a_query_does_not_contain_the_query_before_it(tmp_path: Path):
+    from benchmarks.tpch import eval as tpch_eval
 
-    tables_dir = tmp_path / "tables"
-    tables_dir.mkdir()
-    tables_info = {}
-    for table in TPCH_TABLES:
-        path = tables_dir / f"{table}.parquet"
-        path.write_bytes(f"table-{table}".encode())
-        tables_info[table] = {"file": f"tables/{table}.parquet", "sha256": sha256_file(path)}
-    manifest = {
-        "scale": "0.01",
-        "threads": 4,
-        "duckdb_package": "1.5.6",
-        "tables": tables_info,
-        "queries": {f"Q{i:02d}": {"query_id": i, "rows": 1} for i in range(1, 23)},
-    }
-    manifest_path = tmp_path / "manifest.json"
+    lineitem = (tmp_path / "lineitem.parquet").resolve()
+    lineitem.write_bytes((REPO_ROOT / "tests/fixtures/tpch_q6.parquet").read_bytes())
+    limits = {"cpu_threads": 1, "io_threads": "default", "memory_limit": "default", "query_memory_limit": "default",
+              "spill_dir": None, "max_spill_bytes": 0}
+    with tpch_eval._session(None, **limits) as opened:
+        tpch_eval._register(opened[1], ("lineitem",), tmp_path, {lineitem}, file_format="parquet", open_scans=True, primary_keys=False)
+        large, small = (
+            tpch_eval._execute_sql_query(sql, ("lineitem",), tmp_path, {lineitem}, file_format="parquet", profile=True, opened=opened, **limits)[1]
+            for sql in ("SELECT l_quantity, l_discount, count(*) FROM lineitem GROUP BY 1, 2 ORDER BY 3", "SELECT count(*) FROM lineitem")
+        )
+        assert small.peak_working_bytes < large.peak_working_bytes <= opened[0].stats()["peak_working_bytes"]
 
-    # Mutating a table must fail before DuckDB touches anything.
-    (tables_dir / "lineitem.parquet").write_bytes(b"corrupted")
-    manifest_path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="corrupt table lineitem"):
-        retime_dataset(tmp_path, threads=2, timing_runs=1)
 
-    # Path escaping the dataset directory must be rejected.
-    escape = tmp_path.parent / "outside.parquet"
-    escape.write_bytes(b"outside")
-    manifest["tables"]["lineitem"] = {"file": "../outside.parquet", "sha256": sha256_file(escape)}
-    manifest_path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match="escapes dataset dir"):
-        retime_dataset(tmp_path, threads=2, timing_runs=1)
+def test_eval_refuses_options_that_do_not_fit_together(tmp_path: Path):
+    from benchmarks.tpch.eval import run_eval
+
+    for option, target in (({"open_scans": True}, {"frontend": "plans"}), ({"primary_keys": True}, {"frontend": "plans"}),
+                           ({"open_scans": True}, {"frontend": "sql", "file_format": "vortex"}),
+                           ({"one_runtime": True}, {"mode": "correctness"}),
+                           ({"one_runtime": True}, {"mode": "benchmark", "warmup": False})):
+        with pytest.raises(ValueError, match="need the SQL frontend|needs benchmark mode"):
+            run_eval(tmp_path, **target, **option)
+
 
 @pytest.mark.parametrize("qid, joins, sort", [(1, 0, "Sort"), (3, 2, "TopK"), (9, 5, "Sort")])
 def test_tpch_profiles(tmp_path, qid, joins, sort):

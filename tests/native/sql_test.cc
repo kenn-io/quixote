@@ -501,14 +501,15 @@ void DecorrelationEdgeCaseTests() {
     (void)s.Sql("SELECT (SELECT y FROM clean_sub) AS v").Collect();
   }, ErrorCode::Invalid, "more than one row");
 
-  // 7. EXISTS/IN inside OR/CASE work via mark columns; scalar subqueries inside OR/CASE still throw NotImplemented.
+  // 7. EXISTS, IN and scalar subqueries inside OR/CASE.
   auto or_ex = s.Sql(
       "SELECT id FROM users WHERE id = 3 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id) ORDER BY id")
       .Collect();
   CHECK(IntValues(or_ex, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
-  ExpectThrows([&] {
-    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 0");
-  }, ErrorCode::NotImplemented);
+  auto or_scalar = s.Sql(
+      "SELECT id FROM users WHERE id = 3 OR (SELECT COUNT(*) FROM items WHERE items.uid = users.id) > 1 ORDER BY id")
+      .Collect();
+  CHECK(IntValues(or_scalar, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
   // 8. Parameter inference and execution through mark subqueries (IN and correlated residual EXISTS).
   {
     auto stmt = sql::ParseStatement(
@@ -519,6 +520,17 @@ void DecorrelationEdgeCaseTests() {
     sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 1};
     auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+  }
+  {
+    // A scalar subquery inside OR gives a parameter its type.
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE id = $1 OR (id > 1 AND (SELECT y FROM clean_sub WHERE y = 2) = $2) ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 2};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
   }
   {
     auto stmt = sql::ParseStatement(
@@ -532,6 +544,18 @@ void DecorrelationEdgeCaseTests() {
     CHECK(planned.Explain().find("window") != std::string::npos);
     auto res = planned.Collect();
     CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  }
+  {
+    // A parameter inside a subquery that is planned for the outer values it reads.
+    auto stmt = sql::ParseStatement(
+        "SELECT id FROM users WHERE (SELECT SUM(val) FROM items WHERE items.uid < users.id AND items.val > $1) = $2 "
+        "ORDER BY id");
+    auto inf = sql::InferParameterTypes(s, stmt);
+    CHECK(inf.size() == 2 && inf[0] == Type::Int64 && inf[1] == Type::Int64);
+    sql::BoundParam p1{.type = Type::Int64, .is_null = false, .int_val = 1};
+    sql::BoundParam p2{.type = Type::Int64, .is_null = false, .int_val = 30};
+    auto res = sql::PlanStatement(s, stmt, {}, {p1, p2}).Collect();
+    CHECK(IntValues(res, 0) == (std::vector<std::optional<int64_t>>{2}));
   }
   {
     auto stmt = sql::ParseStatement(
@@ -675,6 +699,49 @@ void JoinsPushdownAndCteTests() {
   CHECK(IntValues(exc, 0) == (std::vector<std::optional<int64_t>>{3}));
 }
 
+// Threads divide a series into parts of 131,072 rows.
+void SeriesTests() {
+  Session s(MakeTestRuntime({4, 1, 64 << 20}), 48 << 20);
+  const auto rows = [&](const std::string& sql) { return s.Sql(sql).Collect().num_rows(); };
+  for (int n : {0, 1, 131071, 131072, 131073, 700000}) {
+    const auto series = "range(" + std::to_string(n) + ") r";
+    CHECK(rows("SELECT * FROM " + series) == n);
+    CHECK(rows("SELECT * FROM " + series + " WHERE r % 7 = 3") == (n + 3) / 7);
+    const auto sum = std::to_string(int64_t{n} * (n - 1) / 2);
+    CHECK(rows("SELECT 1 FROM (SELECT coalesce(sum(r), 0) AS a, count(*) AS c FROM " + series + ") q WHERE a = " + sum +
+               " AND c = " + std::to_string(n)) == 1);
+  }
+  CHECK(rows("SELECT * FROM range(1000000000000) LIMIT 5") == 5);
+  CHECK(rows("SELECT * FROM range(300000) a JOIN generate_series(299999, 0, -3) b ON a.a = b.b") == 100000);
+  // The next value after the last one would not fit the type.
+  const auto ends = [&](const std::string& arguments, const std::string& last) {
+    CHECK(rows("SELECT 1 FROM (SELECT count(*) AS c, min(n) AS a, max(n) AS b FROM generate_series(" + arguments +
+               ") n) q WHERE c = 300001 AND (a = " + last + " OR b = " + last + ")") == 1);
+  };
+  ends("9223372036854475807, 9223372036854775807", "9223372036854775807");
+  ends("-9223372036854475807 - 1, -9223372036854775807 - 1, -1", "-9223372036854775807 - 1");
+  ends("9223372036852675805, 9223372036854775807, 7", "9223372036854775805");
+
+  // 160 MB of numbers pass through 8 MiB, because no more than a batch per thread exists.
+  Session small(MakeTestRuntime({4, 1, 16 << 20}), 8 << 20);
+  CHECK(small.Sql("SELECT 1 FROM (SELECT count(*) AS c FROM range(20000000) r WHERE r % 2 = 0) q WHERE c = 10000000")
+            .Collect().num_rows() == 1);
+  // These would run for hours, so they can only end because they are cancelled.
+  for (const auto* sql : {"SELECT * FROM range(1000000000000)", "SELECT sum(r) FROM range(1000000000000) r"}) {
+    auto stream = small.Sql(sql).Stream();
+    const bool has_rows = std::string_view(sql).starts_with("SELECT *");
+    if (has_rows) CHECK(stream.Next()->num_rows() > 0);
+    detail::QueryAccess::CancelHandle(stream)();
+    bool cancelled = false;
+    try {
+      while (stream.Next()) {}
+    } catch (const EngineError& e) {
+      cancelled = e.code() == ErrorCode::Cancelled;
+    }
+    CHECK(cancelled);
+  }
+}
+
 void SharedCatalogAndDdlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   auto shared_db = std::make_shared<detail::DatabaseCatalog>();
@@ -720,6 +787,25 @@ void SharedCatalogAndDdlTests() {
   s2.Execute("CREATE VIEW v2 AS SELECT id FROM v1");
   s2.Execute("CREATE OR REPLACE VIEW v1 AS SELECT id FROM v2");
   ExpectThrows([&] { (void)s2.Sql("SELECT * FROM v1"); }, ErrorCode::Invalid, "cyclic view");
+
+  // An expression without an alias is named by its text, also when a view is read again.
+  s2.Execute("CREATE VIEW unnamed AS SELECT id, abs(v) + 1234567 FROM base; CREATE VIEW short AS SELECT 1+2;"
+             "CREATE VIEW nested AS SELECT u.id, u.id * 1000000 + 7 FROM unnamed u JOIN unnamed w ON u.id = w.id");
+  const auto names = [](const Schema& schema) {
+    std::vector<std::string> out;
+    for (const auto& field : schema.fields) out.push_back(field.name);
+    return out;
+  };
+  using Names = std::vector<std::string>;
+  const std::string twice = "SELECT * FROM unnamed a JOIN unnamed b ON a.id = b.id";
+  const Names expected{"id", "abs(v) + 1234567", "id_1", "abs(v) + 1234567_1"};
+  CHECK(names(s2.Sql(twice).schema()) == expected);
+  CHECK((names(s2.Sql("SELECT * FROM short a, short b").schema()) == Names{"1+2", "1+2_1"}));
+  CHECK((names(s2.Sql("SELECT * FROM nested a JOIN nested b ON a.id = b.id").schema()) ==
+         Names{"id", "u.id * 1000000 + 7", "id_1", "u.id * 1000000 + 7_1"}));
+  s2.Execute("CREATE TABLE copied AS " + twice);
+  CHECK(names(s2.GetTableSchema("copied")) == expected);
+  s2.Execute("DROP TABLE copied; DROP VIEW nested; DROP VIEW short; DROP VIEW unnamed");
 
   // SHOW TABLES, DESCRIBE, EXPLAIN, EXPLAIN ANALYZE, DROP VIEW/TABLE
   auto shown = s2.Sql("SHOW TABLES").Collect();
@@ -940,12 +1026,12 @@ void ReviewRegressionTests() {
   }
 
   // Round-2 review regressions (9b6d0eb):
-  // 1. Effective AST depth across composed parenthesized chains (OR, comma-FROM, UNION ALL)
+  // 1. Effective AST depth across composed parenthesized chains (+, comma-FROM, UNION ALL)
   {
-    std::string composed = "TRUE";
+    std::string composed = "1";
     for (int wrap = 0; wrap < 5; ++wrap) {
       std::string next = "(" + composed;
-      for (int i = 0; i < 300; ++i) next += " OR TRUE";
+      for (int i = 0; i < 300; ++i) next += " + 1";
       next += ")";
       composed = std::move(next);
     }
@@ -3022,6 +3108,7 @@ int main() {
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();
   JoinsPushdownAndCteTests();
+  SeriesTests();
   SharedCatalogAndDdlTests();
   CatalogConsistencyTests();
   FailedRegistrationTests();

@@ -1,3 +1,10 @@
+---
+type: Reference
+title: "Provenance and qualification"
+description: "Record component provenance and qualification for the query engine."
+generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
+---
+
 # Provenance and qualification
 
 Quixote implements its own runtime, budgeted ownership, bound expressions and
@@ -58,7 +65,11 @@ packing paths, including the profiled 5-bit case. These private-code checks do
 not establish installed-package or default-writer performance improvements.
 Vendored Zstandard 1.5.7 supplies compression/decompression through its C API and
 a private PIC static archive. Its 64 selected upstream files are unmodified;
-archive/file hashes and licenses are recorded in third-party provenance. Footer
+archive/file hashes and licenses are recorded in third-party provenance.
+Vendored Brotli 1.2.1 supplies decompression only, through its streaming C API and
+a private PIC static archive of 31 unmodified upstream files. A header renames its
+external symbols, so an application's own Brotli neither clashes with it nor
+replaces it. Footer
 interpretation and the private schema/group/range representation are Quixote
 code over the generated Thrift types; nullability comes from that private schema.
 No research-patched algorithm is imported.

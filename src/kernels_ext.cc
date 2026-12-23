@@ -2,6 +2,7 @@
 #include "temporal.h"
 #include "kernels_ext.h"
 #include "nested.h"
+#include "collected.h"
 #include "string_ops.h"
 #include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
@@ -22,6 +23,8 @@ bool FiniteMoments(const Moments& m) {
   return std::isfinite(m.mean) && std::isfinite(m.m2);
 }
 
+}  // namespace
+
 // Chan's merge for two nonempty partials. A singleton infinity has zero m2
 // until a second observation makes both moments undefined.
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count) {
@@ -33,6 +36,10 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
   left.m2 += right.m2 + delta * (delta * weight) * left_count;
   return FiniteMoments(left) ? left : kUndefinedMoments;
 }
+
+double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
+
+namespace {
 
 double RoundHalfToEven(double x) noexcept {
   // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
@@ -251,6 +258,13 @@ void UpdateStringExtremum(const BoundExpr& e, std::string_view candidate, Accumu
   auto& winner = aggregate_storage.strings[state.sum];
   if (op == Op::Min ? candidate < winner : candidate > winner) winner.assign(candidate);
 }
+// A lane is sign-extended, or zero-extended for an unsigned type, and so are its combinations.
+void CombineBits(Op op, uint64_t lane, Accumulator& a) {
+  if (!a.count) a.sum = lane;
+  else if (op == Op::BitAnd) a.sum &= lane;
+  else if (op == Op::BitOr) a.sum |= lane;
+  else a.sum ^= lane;
+}
 void AddDouble(Accumulator& a, double value) {
   a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + value);
 }
@@ -401,9 +415,30 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
       out.values[i] = static_cast<int64_t>(v);
   }
 }
+void MergeCollected(const BoundExpr& e, Accumulator& state, AggregateStorage& storage, std::string_view bytes,
+                    uint64_t count) {
+  if (!count) return;
+  if (!state.count) {
+    state.sum = storage.strings.size();
+    storage.strings.emplace_back();
+  }
+  MergeStored(e, bytes, storage.strings[state.sum]);
+  state.count += count;
+}
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
                         DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
+  if (StoresBytes(e.op)) {
+    if (!Collects(v, row)) return;
+    // Count the value last: growing the storage can exceed the budget.
+    if (!a.count) {
+      a.sum = aggregate_storage.strings.size();
+      aggregate_storage.strings.emplace_back();
+    }
+    AddToStored(e, v, row, aggregate_storage.strings[a.sum]);
+    ++a.count;
+    return;
+  }
   if (e.type.is_nested()) {
     if (!a.count) {
       a.sum = aggregate_storage.strings.size();
@@ -425,6 +460,8 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
         m.m2 += delta * (x - m.mean);
         if (!FiniteMoments(m)) m = kUndefinedMoments;
       }
+    } else if (IsBitwiseAggregate(e.op)) {
+      CombineBits(e.op, static_cast<uint64_t>(value), a);
     } else if (e.op == Op::AnyValue) {
       if (!a.count) Store(e, value, a, wide);
     } else if (e.op == Op::Min || e.op == Op::Max) {
@@ -441,6 +478,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
 void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, AggregateStorage& aggregate_storage,
                    const Accumulator& b, const DecimalSum* other, const AggregateStorage& source, KeptStrings* kept) {
   if (!b.count) return;
+  if (StoresBytes(e.op)) return MergeCollected(e, a, aggregate_storage, source.strings[b.sum], b.count);
   if (e.type.has_byte_offsets() || e.type.is_nested()) {
     UpdateStringExtremum(e, source.strings[b.sum], a, aggregate_storage, kept);
   } else if (IsVariance(e.op)) {
@@ -451,6 +489,8 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, Aggrega
       auto& m = aggregate_storage.numbers[a.sum].moments;
       m = MergeMoments(m, a.count, from, b.count);
     }
+  } else if (IsBitwiseAggregate(e.op)) {
+    CombineBits(e.op, b.sum, a);
   } else if (e.op == Op::AnyValue) {
     if (!a.count) Store(e, Stored(e, b, other), a, wide);
   } else if (e.op == Op::Min || e.op == Op::Max) {

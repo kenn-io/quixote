@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include <memory>
 #include <optional>
+#include <string_view>
 #include "scan.h"
 #include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
 class File;
-enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Unsupported };
+enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
 struct IndexBlock {
   int64_t offset = 0;
@@ -24,9 +27,10 @@ struct ColumnRange {
   Codec codec;
   bool external, encrypted, supported_encoding;
   int64_t null_count = -1;
-  std::optional<std::string> lower, upper;
+  std::optional<std::string_view> lower, upper;  // In the footer, which FooterColumns holds.
   int64_t nan_count = -1;
   bool exact_bounds = false;
+  int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   void Validate(int64_t rows, int64_t footer_start) const;
 };
@@ -34,13 +38,72 @@ struct ColumnIndexes {
   IndexBlock offsets, bounds;
   int64_t data_offset = 0;
 };
+
+// The metadata of the selected columns of one file. A footer describes every
+// column of every row group, and a query reads few of them. This keeps the
+// footer's bytes and decodes an entry when it is asked for. Planning goes
+// through all row groups of a column, often several times. Keep decodes such
+// a column once. Threads may call every member at the same time.
+class FooterColumns {
+ public:
+  // Where a column's leaves are in `positions`, and what decides how to read their bounds.
+  struct Source {
+    struct Leaf { size_t slot; bool type_order; };
+    Type type;
+    std::vector<Leaf> leaves;
+  };
+  using Sources = std::vector<Source>;
+
+  // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
+  // Every chunk has been checked.
+  FooterColumns(std::unique_ptr<uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions,
+                std::shared_ptr<MemoryLedger>);
+  ~FooterColumns();
+  FooterColumns(const FooterColumns&) = delete;
+  FooterColumns& operator=(const FooterColumns&) = delete;
+  void Keep(size_t column) const;
+  // Blank for a nested column, which has no chunk of its own.
+  ColumnRange Range(size_t column, size_t group) const {
+    const auto* kept = columns_[column].load(std::memory_order_acquire);
+    return kept ? kept->ranges[group] : ReadRange(column, group);
+  }
+  ColumnIndexes Indexes(size_t column, size_t group) const;
+  // The leaves of a nested column.
+  std::vector<ColumnRange> Nested(size_t column, size_t group) const;
+
+ private:
+  struct Column {
+    std::vector<ColumnRange> ranges;
+    // The bounds side by side. In the footer they are too far apart to go through quickly.
+    std::vector<char> bounds;
+    std::optional<MetadataCharge> charge;
+  };
+  ColumnRange ReadRange(size_t column, size_t group) const;
+  const uint8_t* Position(size_t group, const Source::Leaf& leaf) const {
+    return footer_.get() + positions_[group * slots_ + leaf.slot];
+  }
+  std::unique_ptr<uint8_t[]> footer_;
+  size_t footer_bytes_;
+  std::shared_ptr<const Sources> sources_;
+  std::vector<int64_t> rows_;
+  std::vector<uint32_t> positions_;
+  size_t slots_;
+  std::shared_ptr<MemoryLedger> ledger_;  // May be null.
+  std::optional<MetadataCharge> charge_;
+  std::unique_ptr<std::atomic<const Column*>[]> columns_;
+};
+
 struct RowGroup {
   int64_t rows;
   uint64_t ordinal;
-  std::vector<ColumnRange> columns;
+  const FooterColumns* footer;
+  size_t index;          // In its file.
+  bool indexed;          // Whether a selected column has a page index.
   size_t file_index = 0;
-  std::vector<ColumnIndexes> indexes; // Empty for unindexed files.
-  std::vector<std::vector<ColumnRange>> nested;
+  ColumnRange Column(size_t c) const { return footer->Range(c, index); }
+  ColumnIndexes Indexes(size_t c) const { return footer->Indexes(c, index); }
+  std::vector<ColumnRange> Nested(size_t c) const { return footer->Nested(c, index); }
 };
 struct NestedLeaf { ParquetLeaf path; ValueEncoding encoding; };
 struct FileLayout {
@@ -48,6 +111,7 @@ struct FileLayout {
   std::vector<ValueEncoding> encodings;
   int64_t footer_start;
   std::vector<std::vector<NestedLeaf>> leaves;
+  std::shared_ptr<const FooterColumns> columns;
 };
 struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
@@ -57,7 +121,8 @@ struct FileMetadata : FileLayout {
 // order when no projection is supplied.
 class DatasetMetadataReader {
  public:
-  explicit DatasetMetadataReader(std::optional<std::vector<std::string>> columns);
+  explicit DatasetMetadataReader(std::optional<std::vector<std::string>> columns,
+                                 std::shared_ptr<MemoryLedger> ledger = nullptr);
   ~DatasetMetadataReader();
   FileMetadata Read(const File&);
  private:
@@ -80,5 +145,5 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, Val
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
-                          bool require_all = false);
+                          bool require_all = false, std::shared_ptr<MemoryLedger> ledger = nullptr);
 }  // namespace quixote::detail::parquet_scan

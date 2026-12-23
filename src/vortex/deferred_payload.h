@@ -14,7 +14,7 @@ class HeldCharge {
   ~HeldCharge() { Release(); }
   void Charge(const std::shared_ptr<BudgetState>& state, uint64_t bytes) {
     Release();
-    state->Reserve(bytes);
+    state->ledger->MakeRoom(*state->Reserve(bytes));
     state_ = state;
     bytes_ = bytes;
   }

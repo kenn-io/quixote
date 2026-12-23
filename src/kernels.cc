@@ -85,6 +85,16 @@ int64_t StringPool::Insert(std::string_view text, size_t hash, size_t slot) {
   return id;
 }
 
+size_t StringPool::GrowthBytes(size_t count) const {
+  // Pages and blocks never move, but the lists of them and the slots do. What
+  // doubles more than once ends beside the last one it replaced.
+  const auto pages = count / kPageSize + 2;
+  size_t bytes = pages * kPageSize * sizeof(Entry);
+  bytes += 3 * (pages_.size() + pages) * sizeof(pages_[0]) + 3 * (blocks_.size() + count) * sizeof(blocks_[0]);
+  if (indexed_ + count >= slots_.size() / 8 * 5) bytes += 6 * (indexed_ + count) * sizeof(slots_[0]);
+  return bytes;
+}
+
 void StringPool::Grow() {
   std::pmr::vector<uint32_t> slots(slots_.empty() ? 32 : CheckedSize(slots_.size(), 2), slots_.get_allocator());
   const auto mask = slots.size() - 1;
@@ -169,7 +179,8 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
   if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
-  if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal)
+  if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
+      expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
     return "invalid cast: a string cannot be converted to " + expr.type.ToString();
   if (expr.type.id() == TypeId::Decimal128 || (expr.left && expr.left->type.id() == TypeId::Decimal128))
     return "decimal arithmetic overflow";
@@ -178,6 +189,12 @@ std::string FailureMessage(const BoundExpr& expr) {
     return "insufficient padding or string expression overflow";
   if (expr.op == Op::LikeExpr) return "LIKE pattern ends with incomplete ESCAPE sequence";
   if (expr.op == Op::Chr) return "invalid Unicode code point in chr";
+  if (expr.op == Op::ShiftLeft)
+    return "left shift out of range: it would lose bits of " + expr.type.ToString() + ", or its value or count is negative";
+  if (expr.op == Op::Gcd || expr.op == Op::Lcm) return "gcd or lcm out of the range of int64";
+  if (expr.op == Op::Strptime) return "strptime: a string does not match the format '" + expr.text + "'";
+  if (expr.op == Op::MakeDate) return "make_date: a year, month or day is out of range";
+  if (expr.op == Op::MakeTime) return "make_time: an hour, minute or second is out of range";
   if (expr.type.has_byte_offsets()) return "string expression overflow";
   return "expression overflow";
 }
@@ -220,6 +237,7 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
 
 Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                 uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
+  CheckStack();
   if (expr.op == Op::Literal) {
     if (expr.type.id() == TypeId::Decimal128) return {.kind = Vector::DecimalScalar, .decimal = expr.decimal};
     if (expr.type == Type::UInt64) return {.kind = Vector::DecimalScalar, .decimal = static_cast<uint64_t>(expr.value)};
@@ -530,7 +548,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
     // Substrings, trims and conditional arms can borrow a descendant's bytes.
     if (!expr.type.has_byte_offsets() || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
-    return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
+    return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot], scratch.query);
   }
   // Recursion may move descriptors, but never the payloads in their PMR vectors.
   auto& output = scratch.slots[slot];

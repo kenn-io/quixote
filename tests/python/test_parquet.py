@@ -9,6 +9,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+from parquet_footer import set_codec
 from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
@@ -173,7 +174,9 @@ def test_projection_from_wide_flat_schema(tmp_path):
         "flag": [True, False, None, True, False],
         "narrow": pa.array(range(5), type=pa.uint32()),
     }), path, row_group_size=2, use_dictionary=True,
-        compression={"note": "brotli", "value": "zstd", "price": "brotli", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
+        compression={"note": "lz4", "value": "zstd", "price": "lz4", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
+    for column in ("note", "price"):
+        set_codec(path, column, 3)  # LZO
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path), columns=["day", "value"])
         all_values = pa.table(scan.collect())
@@ -191,9 +194,9 @@ def test_projection_from_wide_flat_schema(tmp_path):
         assert pa.table(session.scan_parquet(path, columns=["flag"]).collect())["flag"].to_pylist() == [
             True, False, None, True, False]
         for columns in (["note"], ["price"]):
-            with pytest.raises(NotImplementedError):
+            with pytest.raises(NotImplementedError, match="unsupported Parquet compression codec LZO"):
                 session.scan_parquet(str(path), columns=columns).collect()
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(NotImplementedError, match="unsupported Parquet compression codec LZO"):
             session.scan_parquet(str(path)).collect()
         for columns in (["missing"], ["value", "value"]):
             with pytest.raises(ValueError):
@@ -1016,14 +1019,15 @@ def test_disjunction_of_string_keys_keeps_branch_conditions(tmp_path):
 def test_grouped_semi_join_keeps_outer_payload_unopened(tmp_path):
     path = tmp_path / "sales.parquet"
     pq.write_table(pa.table({"k": [1, 3], "qty": [4, 5], "price": [10, 20]}), path,
-                   compression={"k": "zstd", "qty": "zstd", "price": "brotli"})
+                   compression={"k": "zstd", "qty": "zstd", "price": "lz4"})
+    set_codec(path, "price", 3)  # LZO
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         parts = session.from_arrow(pa.table({"k": [2]}))
         sales = session.scan_parquet(path, columns=["k", "qty"])
         matched = sales.join(parts, "k", how="semi").group_by("k").agg(qe.col("qty").avg())
         outer = session.scan_parquet(path, columns=["k", "qty", "price"])
         assert outer.join(matched, "k").collect().num_rows == 0
-        with pytest.raises(NotImplementedError, match="unsupported Parquet compression"):
+        with pytest.raises(NotImplementedError, match="unsupported Parquet compression codec LZO"):
             outer.collect()
 
 
@@ -1043,10 +1047,13 @@ def test_grouped_semi_join_reads_each_file_projection(tmp_path, replace_path):
             other = tmp_path / "replacement.parquet"
             pq.write_table(pa.table({"k": [2, 1], "price": [80, 90]}), other, compression="zstd")
             other.replace(path)
-        out = session.scan_parquet(path, columns=["k", "price"]).join(groups, "k")
-        values = pa.table(out.select("price", "avg").collect()).to_pydict()
-        assert values == ({"price": [90], "avg": [4.0]} if replace_path else
-                          {"price": [10, 20], "avg": [4.0, 4.0]})
+        out = session.scan_parquet(path, columns=["k", "price"]).join(groups, "k").select("price", "avg")
+        if replace_path:
+            # The first scan was planned over the file that is gone.
+            with pytest.raises(OSError, match="changed since planning"):
+                out.collect()
+        else:
+            assert pa.table(out.collect()).to_pydict() == {"price": [10, 20], "avg": [4.0, 4.0]}
 
 
 def test_nested_join_defers_later_key_in_rejected_group(tmp_path):
@@ -1236,6 +1243,32 @@ def test_duckdb_boolean_pages(tmp_path, codec):
         db.from_arrow(pa.table({"flag": flags})).write_parquet(str(path), compression=codec)
     with make_runtime() as runtime, qe.Session(runtime) as session:
         assert pa.table(session.scan_parquet(path).collect()).column(0).to_pylist() == flags
+
+
+@pytest.mark.parametrize("sql_type,values", [
+    ("INTEGER", [-2**31, 2**31 - 1, -2**31, 0, None, 2**31 - 1, -5]),
+    ("UINTEGER", [2**31, 0, 2**32 - 1, None, 1, 2**32 - 1, 7]),
+    ("BIGINT", [-2**63, 2**63 - 1, None, -2**63, 1, 2**63 - 1, -9]),
+])
+def test_duckdb_delta_pages_with_wide_differences(tmp_path, sql_type, values):
+    # DuckDB 2.0 packs these 32-bit columns with 33-bit deltas, which PyArrow
+    # refuses. Expected values are the literals, not another reader's output.
+    import duckdb
+
+    path = tmp_path / "duckdb.parquet"
+    rows = [v if v is None else v ^ (i % 5) for i in range(700) for v in values]
+    source = pa.table({"pick": pa.array([i % 9 for i in range(len(rows))], pa.int32()),
+                       "v": pa.array(rows, pa.uint32() if sql_type == "UINTEGER" else pa.int64())})
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.from_arrow(source).to_view("source")
+        db.execute(f"COPY (SELECT pick, v::{sql_type} AS v FROM source) TO '{path}' "
+                   "(FORMAT PARQUET, PARQUET_VERSION V2, DICTIONARY_SIZE_LIMIT 9)")
+    assert pq.read_metadata(path).row_group(0).column(1).encodings == ("DELTA_BINARY_PACKED",)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.collect())["v"].to_pylist() == rows
+        # Filtering on another column makes the reader step over delta values.
+        assert pa.table(scan.filter(qe.col("pick") == 4).select("v").collect())["v"].to_pylist() == rows[4::9]
 
 
 @pytest.mark.parametrize("encoding", ["PLAIN", "RLE"])
@@ -1658,23 +1691,27 @@ def test_reversed_footer_bounds(tmp_path, indexed, dtype):
         assert pa.table(scan.filter(k == expected[0]).collect())["k"].to_pylist() == expected[:1]
         selected = scan.filter((k >= expected[0]) & (k <= expected[-1]))
         assert pa.table(selected.collect())["k"].to_pylist() == expected
-        # The zero null count still rules out this group using the cached footer.
-        path.write_bytes(b"")
-        assert pa.table(scan.filter(k.is_null()).collect()).num_rows == 0
+        # The zero null count still rules out this group, so its damaged data is not read.
+        corrupt_data_page(path, 0, 0)
+        damaged = session.scan_parquet(path)
+        assert pa.table(damaged.filter(k.is_null()).collect()).num_rows == 0
+        with pytest.raises(ValueError):
+            damaged.collect()
 
 
 @pytest.mark.parametrize("indexed", [False, True])
 def test_footer_prefix_prunes_disjoint_and_all_null_groups(tmp_path, indexed):
     path = tmp_path / "pruned.parquet"
     pq.write_table(pa.table({"k": ["ant", "bee", None, None]}), path,
-                   row_group_size=2, write_page_index=indexed)
+                   row_group_size=2, write_page_index=indexed, use_dictionary=False)
+    # Only the footer is usable. One group has byte bounds and the other has
+    # only its null count.
+    for group in range(2):
+        corrupt_data_page(path, group, 0)
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(path)
-        # Only the cached footer is available. One group has usable byte
-        # bounds and the other has only its null count.
-        path.write_bytes(b"")
         assert pa.table(scan.filter(qe.col("k").starts_with("key-003")).collect()).num_rows == 0
-        with pytest.raises(OSError, match="truncated"):
+        with pytest.raises(ValueError):
             scan.collect()
 
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
 #include "kernels_output.h"
@@ -37,10 +38,66 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
+// From this many groups on, a grouping no longer fits the nearest caches.
+constexpr size_t kLargeGrouping = 4096;
 }  // namespace
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 namespace {
+// Of a large grouping, load the slot of a later row, and a little later the group it names.
+constexpr size_t kSlotAhead = 32, kGroupAhead = 16;
+
+// Interns a string column into every `stride`-th entry of `ids` and `valid`.
+// Input is often sorted or clustered, and a string that repeats the one before
+// needs neither its hash nor a probe. The others miss the cache several times
+// each once the pool is large. Those loads overlap when a tile starts them
+// together, one step of the lookup at a time.
+void InternStrings(StringPool& pool, const StringColumnView& strings, uint64_t begin, size_t rows,
+                   Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
+  constexpr size_t kTile = 64;
+  std::string_view previous;
+  int64_t previous_id = -1;
+  std::array<std::string_view, kTile> texts;
+  std::array<size_t, kTile> hashes;
+  std::array<uint32_t, kTile> places;
+  std::array<int64_t, kTile> run_ids;
+  for (size_t first = 0; first < rows; first += kTile) {
+    const auto last = std::min(rows, first + kTile);
+    const bool large = pool.size() >= kLargeGrouping;
+    // The run of each row whose ID is not known yet, from one.
+    std::array<uint8_t, kTile> run_of{};
+    size_t runs = 0;
+    for (size_t r = first; r < last; ++r) {
+      const auto text = strings.Get(begin + (selection ? (*selection)[r] : r));
+      valid[r * stride] = text.has_value();
+      ids[r * stride] = 0;
+      if (!text) continue;
+      if (!runs && previous_id >= 0 && *text == previous) {
+        ids[r * stride] = previous_id;
+        continue;
+      }
+      if (!runs || *text != texts[runs - 1]) {
+        texts[runs] = *text;
+        hashes[runs] = HashText(*text);
+        if (large) pool.PrefetchSlot(hashes[runs]);
+        ++runs;
+      }
+      run_of[r - first] = static_cast<uint8_t>(runs);
+    }
+    if (!runs) continue;
+    if (large) {
+      for (size_t i = 0; i < runs; ++i) places[i] = pool.PrefetchCandidate(hashes[i]);
+      for (size_t i = 0; i < runs; ++i)
+        if (places[i]) __builtin_prefetch(pool.Get(places[i] - 1).data(), 0, 1);
+    }
+    for (size_t i = 0; i < runs; ++i) run_ids[i] = pool.Intern(texts[i], hashes[i]);
+    for (size_t r = first; r < last; ++r)
+      if (const auto run = run_of[r - first]) ids[r * stride] = run_ids[run - 1];
+    previous = texts[runs - 1];
+    previous_id = run_ids[runs - 1];
+  }
+}
+
 // Maps one batch for a state that appends groups: see GroupState::AllowAppending.
 // A row is looked up only if its key is sampled. Any other row becomes a new
 // group unless the row before it has the same key.
@@ -225,23 +282,50 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   } else if (groups.MapFixedKeys(input, begin, count, selection)) {
     // Fixed-width column keys were mapped directly from their physical lanes.
   } else if (keys == 1) {
-    auto* ids = work.ids.data();
-    VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-      VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [&](auto get, auto valid) {
-        for (std::size_t r = 0; r < rows; ++r) {
-          const auto row = index(r);
-          const bool present = valid(row);
-          ids[r] = groups.FindOne(present ? get(row) : 0, present);
-        }
+    work.keys.resize(rows);
+    work.valid.resize(rows);
+    const auto& expr = *plan.keys[0];
+    if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
+      InternStrings(groups.strings, StringColumnView(input[expr.column]), begin, rows, selection, 1,
+                    work.keys.data(), work.valid.data());
+    } else {
+      VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+        VisitGroupKey(groups, scratch, expr, input, begin, count, selection, [&](auto get, auto valid) {
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            work.valid[r] = valid(row);
+            work.keys[r] = work.valid[r] ? get(row) : 0;
+          }
+        });
       });
-    });
+    }
+    const auto* key = work.keys.data();
+    const auto* valid = work.valid.data();
+    const auto hash = [=](size_t r) { return HashGroupKey(0, key[r], valid[r]); };
+    const bool prefetch = groups.size() >= kLargeGrouping;
+    for (std::size_t r = 0; r < rows; ++r) {
+      if (prefetch) {
+        if (r + kSlotAhead < rows) groups.PrefetchSlot(hash(r + kSlotAhead));
+        if (r + kGroupAhead < rows) groups.PrefetchGroup(hash(r + kGroupAhead));
+      }
+      work.ids[r] = r && key[r] == key[r - 1] && valid[r] == valid[r - 1] ? work.ids[r - 1]
+                                                                          : groups.FindOne(key[r], valid[r]);
+    }
   } else {
     work.keys.resize(CheckedSize(rows, keys));
     work.valid.resize(work.keys.size());
     work.hashes.assign(rows, 0);
     for (std::size_t c = 0; c < keys; ++c) {
+      const auto& expr = *plan.keys[c];
+      if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
+        InternStrings(groups.strings, StringColumnView(input[expr.column]), begin, rows, selection, keys,
+                      work.keys.data() + c, work.valid.data() + c);
+        for (std::size_t r = 0; r < rows; ++r)
+          work.hashes[r] = HashGroupKey(work.hashes[r], work.keys[r * keys + c], work.valid[r * keys + c]);
+        continue;
+      }
       VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-        VisitGroupKey(groups, scratch, *plan.keys[c], input, begin, count, selection, [&](auto get, auto valid) {
+        VisitGroupKey(groups, scratch, expr, input, begin, count, selection, [&](auto get, auto valid) {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
             const bool present = valid(row);
@@ -253,9 +337,18 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         });
       });
     }
+    const bool prefetch = groups.size() >= kLargeGrouping;
     for (std::size_t r = 0; r < rows; ++r) {
-      work.ids[r] = groups.FindOrInsert(std::span(work.keys).subspan(r * keys, keys),
-                                      std::span(work.valid).subspan(r * keys, keys), work.hashes[r]);
+      if (prefetch) {
+        if (r + kSlotAhead < rows) groups.PrefetchSlot(work.hashes[r + kSlotAhead]);
+        if (r + kGroupAhead < rows) groups.PrefetchGroup(work.hashes[r + kGroupAhead]);
+      }
+      const std::span<const int64_t> key(work.keys.data() + r * keys, keys);
+      const std::span<const uint8_t> valid(work.valid.data() + r * keys, keys);
+      work.ids[r] = r && work.hashes[r] == work.hashes[r - 1] && std::equal(key.begin(), key.end(), key.data() - keys) &&
+                            std::equal(valid.begin(), valid.end(), valid.data() - keys)
+                        ? work.ids[r - 1]
+                        : groups.FindOrInsert(key, valid, work.hashes[r]);
     }
   }
   if (observe) groups.ObserveLookups(work.ids, groups_before, strings_before);
@@ -286,7 +379,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       const bool wide = WideAggregate(expr);
+      const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {
+        if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
                            wide ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage,
@@ -328,8 +423,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   }
 }
 
-Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+namespace {
+std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
@@ -359,6 +455,25 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     }
     columns.push_back(output.Finish());
   }
+  return columns;
+}
+}  // namespace
+
+Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {
+  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count);
+  const auto counted = CountedKey(count_plan);
+  OutputColumn output(budget, count_plan.schema.fields.back(), count);
+  Write(output, Type::Int64, count, [](auto r) { return r; },
+        [&](auto r) { return int64_t{counted == SIZE_MAX || tuples.Valid(begin + r)[counted]}; },
+        [](auto) { return true; });
+  columns.push_back(output.Finish());
+  return MakeBatch(budget, count_plan.schema, count, columns);
+}
+
+Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];

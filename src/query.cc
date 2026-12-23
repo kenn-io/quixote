@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "query.h"
+#include "iterate.h"
+#include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
+#include <span>
 
 namespace quixote::detail {
 Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
@@ -107,6 +110,11 @@ Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
   if (!source) throw EngineError(ErrorCode::Invalid, "missing batch source");
   return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(std::move(source)));
 }
+Query Session::FromSource(Schema schema, detail::OpenSource open) const {
+  if (!open) throw EngineError(ErrorCode::Invalid, "missing table source");
+  return detail::QueryAccess::Make(*this, std::make_shared<detail::Input>(
+      std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open))));
+}
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 
 Query Query::Filter(Expr predicate) const {
@@ -155,6 +163,12 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
 }
+Query detail::QueryAccess::ReadWhole(const Query& query) {
+  if (query.data_->read_whole) return query;
+  auto data = std::make_shared<QueryData>(*query.data_);
+  data->read_whole = true;
+  return Query(std::move(data));
+}
 
 bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
   return query.data_ && query.data_->binding.session == detail::RuntimeAccess::Bind(session).session;
@@ -184,16 +198,52 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
                                                    data, other.data_));
 }
 
+Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(const Query&)>& step, bool distinct) {
+  const auto& data = seed.data_;
+  auto schema = seed.schema();
+  if (schema.fields.empty()) throw EngineError(ErrorCode::Invalid, "a recursive query needs a column");
+  for (auto& field : schema.fields) {
+    if (distinct && field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
+    field.nullable = true;
+  }
+  auto plan = std::make_shared<const BoundPlan>(BindInput(schema));
+  auto working = std::make_shared<Input>(schema);
+  const auto next = step(Query(std::make_shared<QueryData>(data->binding, working, plan)));
+  if (data->binding.session != next.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "the seed and the step of a recursive query must belong to the same session");
+  const auto& fields = next.schema().fields;
+  if (schema.fields.size() != fields.size())
+    throw EngineError(ErrorCode::Invalid, "the seed and the step of a recursive query must have the same column count");
+  for (size_t i = 0; i < fields.size(); ++i)
+    if (schema.fields[i].type != fields[i].type)
+      throw EngineError(ErrorCode::Invalid, "recursive query column type mismatch at " + schema.fields[i].name);
+  // A round has no way to tell the host that it need not finish.
+  if (const auto* function = HostFunctionIn(*next.data_))
+    throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot call host function '" + function->name + "'");
+  auto kept = KeptParts(next.data_, *working);
+  auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->plan}, next.data_, std::move(working), distinct,
+                                               std::move(kept));
+  auto input = std::make_shared<Input>(std::move(schema), std::move(iterate));
+  return Query(std::make_shared<QueryData>(data->binding, std::move(input), std::move(plan), data));
+}
+
 Query Query::Limit(uint64_t rows, uint64_t offset) const {
   return Query(detail::QueryData::Derive(data_, [rows, offset](const auto& plan) {
     return detail::BindLimit(plan, rows, offset);
   }));
 }
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
-                    std::vector<Expr> expressions) const {
+                    std::vector<Expr> expressions, WindowFrame frame) const {
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
-      order = std::move(order_by), values = std::move(expressions)](const auto& plan) {
-    return detail::BindWindow(plan, partitions, order, values);
+      order = std::move(order_by), values = std::move(expressions), frame = std::move(frame)](const auto& plan) {
+    return detail::BindWindow(plan, partitions, order, values, frame);
+  }));
+}
+Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFunction> function,
+                                std::vector<Expr> arguments, std::string name) {
+  return Query(QueryData::Derive(query.data_, [function = std::move(function), arguments = std::move(arguments),
+                                               name = std::move(name)](const auto& plan) {
+    return BindCall(plan, function, arguments, name);
   }));
 }
 Query Query::Sort(std::vector<SortKey> keys) const {
@@ -205,6 +255,7 @@ const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
 namespace {
 std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
+  detail::CheckStack();
   std::string result;
   if (input.set_op) {
     const auto& [left, right, kind] = *input.set_op;
@@ -218,8 +269,13 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";
     result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
     result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
+  } else if (input.iterate) {
+    const auto& recursion = *input.iterate;
+    result = std::string(recursion.distinct ? "recursive union (" : "recursive union all (") +
+             ExplainPlan(*recursion.seed.input, *recursion.seed.plan) + ", " +
+             ExplainPlan(*recursion.step->input, *recursion.step->plan) + ")";
   } else {
-    result = input.table ? "table" : (input.scan ? "scan" : "stream");
+    result = input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
   }
   std::vector<const detail::BoundPlan*> stages;
   for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
@@ -227,6 +283,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     const auto& stage = **it;
     if (stage.window) {
       result += " -> window";
+      continue;
+    }
+    if (stage.call) {
+      result += " -> call " + stage.call->function->name;
       continue;
     }
     if (stage.single_row) {
@@ -494,4 +554,9 @@ Table Collection::Finish() {
   return *result;
 }
 
+Query UnionAllInOrder(std::span<const Query> parts) {
+  if (parts.size() == 1) return parts.front();
+  const size_t middle = parts.size() / 2;
+  return UnionAllInOrder(parts.first(middle)).UnionAll(UnionAllInOrder(parts.subspan(middle)));
+}
 }  // namespace quixote::detail

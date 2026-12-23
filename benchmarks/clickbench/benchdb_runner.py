@@ -14,6 +14,7 @@ Phases:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -130,6 +131,36 @@ def _verify_clickbench_corpus(
     return (hits_root / "*.parquet").as_posix()
 
 
+@contextlib.contextmanager
+def _sql_session(
+    qe,
+    opened: tuple[object, object] | None,
+    *,
+    hits_glob: str,
+    cpu_threads: int,
+    io_threads: int,
+    memory_limit: str,
+    query_memory_limit: str,
+    spill_dir: Path,
+    max_spill_bytes: str | int,
+):
+    if opened is not None:
+        yield opened
+        return
+    with (
+        qe.Runtime(
+            cpu_threads=cpu_threads,
+            io_threads=io_threads,
+            memory_limit=memory_limit,
+            spill_directory=spill_dir,
+            max_spill_bytes=max_spill_bytes,
+        ) as runtime,
+        qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
+    ):
+        session.register("hits", hits_glob)
+        yield runtime, session
+
+
 def _execute_sql_query(
     qe,
     pa,
@@ -142,18 +173,19 @@ def _execute_sql_query(
     query_memory_limit: str,
     spill_dir: Path,
     max_spill_bytes: str | int,
+    opened: tuple[object, object] | None = None,
 ):
-    with (
-        qe.Runtime(
-            cpu_threads=cpu_threads,
-            io_threads=io_threads,
-            memory_limit=memory_limit,
-            spill_directory=spill_dir,
-            max_spill_bytes=max_spill_bytes,
-        ) as runtime,
-        qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
-    ):
-        session.register("hits", hits_glob)
+    with _sql_session(
+        qe,
+        opened,
+        hits_glob=hits_glob,
+        cpu_threads=cpu_threads,
+        io_threads=io_threads,
+        memory_limit=memory_limit,
+        query_memory_limit=query_memory_limit,
+        spill_dir=spill_dir,
+        max_spill_bytes=max_spill_bytes,
+    ) as (runtime, session):
         t0 = time.perf_counter()
         query = session.sql(sql_text)
         result = query.collect()
@@ -245,34 +277,23 @@ def cmd_run(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="clickbench-spill-", dir=scratch_base) as spill_str:
         spill_dir = Path(spill_str)
 
-        # Validated warmup pass (warms OS page cache and verifies answers).
-        for qid in qids:
-            table, _ = _execute_sql_query(
-                qe,
-                pa,
-                hits_glob,
-                query_sql(qid),
+        # Keep one Runtime and Session for the run so kept pages are reused across
+        # queries instead of being unmapped and faulted again on every query.
+        with (
+            qe.Runtime(
                 cpu_threads=cpu_threads,
                 io_threads=args.io_threads,
                 memory_limit=args.memory_limit,
-                query_memory_limit=args.query_memory_limit,
-                spill_dir=spill_dir,
+                spill_directory=spill_dir,
                 max_spill_bytes=args.max_spill_bytes,
-            )
-            harness.verify_query(
-                corpus_dir,
-                qid,
-                table,
-                manifest=manifest,
-                normalize=harness.normalize_sql_result,
-            )
-
-        per_query_samples: dict[int, list[float]] = {qid: [] for qid in qids}
-        total_samples: list[float] = []
-        for _iteration in range(1, args.iterations + 1):
-            iter_total = 0.0
+            ) as runtime,
+            qe.Session(runtime, query_memory_limit=args.query_memory_limit) as session,
+        ):
+            session.register("hits", hits_glob)
+            opened = (runtime, session)
+            # Validated warmup pass (warms OS page cache and verifies answers).
             for qid in qids:
-                table, wall_s = _execute_sql_query(
+                table, _ = _execute_sql_query(
                     qe,
                     pa,
                     hits_glob,
@@ -283,6 +304,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                     query_memory_limit=args.query_memory_limit,
                     spill_dir=spill_dir,
                     max_spill_bytes=args.max_spill_bytes,
+                    opened=opened,
                 )
                 harness.verify_query(
                     corpus_dir,
@@ -291,9 +313,37 @@ def cmd_run(args: argparse.Namespace) -> None:
                     manifest=manifest,
                     normalize=harness.normalize_sql_result,
                 )
-                per_query_samples[qid].append(wall_s)
-                iter_total += wall_s
-            total_samples.append(iter_total)
+                del table
+
+            per_query_samples: dict[int, list[float]] = {qid: [] for qid in qids}
+            total_samples: list[float] = []
+            for _iteration in range(1, args.iterations + 1):
+                iter_total = 0.0
+                for qid in qids:
+                    table, wall_s = _execute_sql_query(
+                        qe,
+                        pa,
+                        hits_glob,
+                        query_sql(qid),
+                        cpu_threads=cpu_threads,
+                        io_threads=args.io_threads,
+                        memory_limit=args.memory_limit,
+                        query_memory_limit=args.query_memory_limit,
+                        spill_dir=spill_dir,
+                        max_spill_bytes=args.max_spill_bytes,
+                        opened=opened,
+                    )
+                    harness.verify_query(
+                        corpus_dir,
+                        qid,
+                        table,
+                        manifest=manifest,
+                        normalize=harness.normalize_sql_result,
+                    )
+                    del table
+                    per_query_samples[qid].append(wall_s)
+                    iter_total += wall_s
+                total_samples.append(iter_total)
 
     records: list[dict] = []
     for qid in qids:
