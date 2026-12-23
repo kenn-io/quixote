@@ -1094,9 +1094,14 @@ class PartitionWindows {
                    const Input& input, const BoundPlan& plan, size_t contexts, size_t chunk,
                    unsigned frame_block_bits, uint64_t range_bytes)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
-        chunk_(chunk), frame_block_bits_(frame_block_bits), range_bytes_(range_bytes), jobs_(resource_.get()) {
+        chunk_(chunk), frame_block_bits_(frame_block_bits), range_bytes_(range_bytes), jobs_(resource_.get()),
+        done_(resource_.get()) {
     jobs_.reserve(contexts);
-    for (size_t i = 0; i < contexts; ++i) jobs_.emplace_back(resource_.get());
+    done_.reserve(contexts);
+    for (size_t i = 0; i < contexts; ++i) {
+      jobs_.emplace_back(resource_.get());
+      done_.emplace_back(resource_.get());
+    }
   }
 
   // The working memory for the range of each context, if all of them fit. Nothing is allocated
@@ -1127,10 +1132,12 @@ class PartitionWindows {
   InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) {
     if (output.stopped) return InvokeResult::Finished;
     auto& job = jobs_[index];
-    if (!job.state && !job.serial) return Claim(query, output, job);
-    const bool head = job.ordinal == publish_.load(std::memory_order_acquire);
+    if (!job.state && blocked_.load(std::memory_order_acquire)) {
+      const auto published = PublishDone(query, output);
+      if (published != InvokeResult::Ready && published != InvokeResult::OutputBlocked) return published;
+    }
     if (job.serial) {
-      if (!head) return InvokeResult::Waiting;
+      if (!WaitFor(job.ordinal)) return InvokeResult::Waiting;
       if (!job.state) {
         ProfileScope work(output.op);
         job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
@@ -1148,40 +1155,84 @@ class PartitionWindows {
       return result;
     }
 
-    auto& state = *job.state;
-    if (state.CanEmit()) {
-      ProfileScope work(output.op, "Window.Partition");
-      if (auto batch = state.Emit(query)) job.ready.push_back(std::move(*batch));
-      if (state.CanEmit()) return InvokeResult::Ready;
+    if (job.state) {
+      {
+        ProfileScope work(output.op, "Window.Partition");
+        if (job.state->CanEmit()) {
+          if (auto batch = job.state->Emit(query)) job.ready.push_back(std::move(*batch));
+          if (job.state->CanEmit()) return InvokeResult::Ready;
+        }
+        job.state.reset();
+      }
+      {
+        std::lock_guard lock(publish_mutex_);
+        auto& done = done_[job.ordinal % done_.size()];
+        done.ready.swap(job.ready);
+        done.complete = true;
+      }
+      const auto published = PublishDone(query, output);
+      return published == InvokeResult::OutputBlocked ? InvokeResult::Ready : published;
     }
-    if (!head) return InvokeResult::Waiting;
-    {
-      std::lock_guard lock(output.mutex);
-      if (output.failed) return InvokeResult::Cancelled;
-      if (output.stopped) return InvokeResult::Finished;
-      if (output.Full()) return output.BlockProducer();
-      WindowState::Publish(output, std::move(job.ready[job.next++]));
-    }
-    if (job.next == job.ready.size()) {
-      job.ready.clear();
-      job.next = 0;
-      job.state.reset();
-      publish_.store(job.ordinal + 1, std::memory_order_release);
-      query.Wake();
-    }
-    return InvokeResult::Ready;
+    return Claim(query, output, job);
   }
 
  private:
-  // At most one range per context. Only its owner touches the state and
-  // pending output. A later range yields until all earlier output is visible.
+  // The range that a context works on. Only that context touches it.
   struct Job {
     explicit Job(BudgetResource* resource) : ready(resource) {}
     std::optional<WindowState> state;
     std::pmr::vector<Batch> ready;
-    size_t ordinal = 0, next = 0;
+    size_t ordinal = 0;
     bool serial = false;
   };
+  // The output of a finished range until all earlier output is visible. The context that
+  // finished it goes on with another range.
+  struct Done {
+    explicit Done(BudgetResource* resource) : ready(resource) {}
+    std::pmr::vector<Batch> ready;
+    size_t next = 0;
+    bool complete = false;
+  };
+
+  // Publishes the finished ranges that are next in order, as far as the output has room.
+  InvokeResult PublishDone(QueryState& query, OutputState& output) {
+    bool advanced = false, full = false;
+    {
+      std::lock_guard lock(publish_mutex_);
+      for (auto range = published_.load(std::memory_order_relaxed); !full; ++range) {
+        auto& done = done_[range % done_.size()];
+        if (!done.complete) break;
+        {
+          std::lock_guard output_lock(output.mutex);
+          if (output.failed) return InvokeResult::Cancelled;
+          if (output.stopped) return InvokeResult::Finished;
+          while (done.next < done.ready.size() && !output.Full())
+            WindowState::Publish(output, std::move(done.ready[done.next++]));
+          if (done.next < done.ready.size()) {
+            output.BlockProducer();
+            full = true;
+            break;
+          }
+        }
+        done.ready.clear();
+        done.next = 0;
+        done.complete = false;
+        published_.store(range + 1);
+        advanced = true;
+      }
+      blocked_.store(full, std::memory_order_release);
+    }
+    if (advanced && waiting_.exchange(false)) query.Wake();
+    return full ? InvokeResult::OutputBlocked : InvokeResult::Ready;
+  }
+
+  // Whether `ranges` ranges are published. If not, the context that publishes the next one
+  // wakes the query.
+  bool WaitFor(size_t ranges) {
+    if (published_.load() >= ranges) return true;
+    waiting_.store(true);
+    return published_.load() >= ranges;
+  }
 
   size_t LastPartition(const Batch& batch) const {
     const auto columns = Columns(batch);
@@ -1214,6 +1265,8 @@ class PartitionWindows {
     {
       std::lock_guard lock(source.mutex);
       if (splitting_ || closed_) return InvokeResult::Waiting;
+      // At most one range for each context is unpublished, so that memory stays bounded.
+      if (issued_ >= done_.size() && !WaitFor(issued_ - done_.size() + 1)) return InvokeResult::Waiting;
       batch = source.TakeBatch(&wake);
       if (!batch && !source.finished) return InvokeResult::Waiting;
       splitting_ = true;
@@ -1262,7 +1315,11 @@ class PartitionWindows {
   const unsigned frame_block_bits_;
   uint64_t range_bytes_;
   std::pmr::vector<Job> jobs_;
-  std::atomic<size_t> publish_{0};
+  std::mutex publish_mutex_;
+  std::pmr::vector<Done> done_;  // By ordinal. The mutex protects them.
+  std::atomic<size_t> published_{0};
+  // Set while finished output waits for room, and while a context waits for `published_`.
+  std::atomic<bool> blocked_{false}, waiting_{false};
   // The input channel's mutex protects these flags. Only the context
   // that claimed the splitter accesses the unfinished partition.
   bool splitting_ = false, closed_ = false;
