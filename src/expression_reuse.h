@@ -27,9 +27,9 @@ class RepeatedParts {
   // Nothing if no part repeats that is worth keeping.
   static std::unique_ptr<const RepeatedParts> Find(const BoundPlan& plan);
 
-  // How often expressions that are evaluated for the same rows read each part. A part is counted
-  // once for each reader, and a reader that is kept itself reads once.
-  using Reads = std::vector<uint32_t>;
+  // The ids of the parts that repeat in expressions which are evaluated for the same rows, and how
+  // often each is read. A reader that is kept itself reads once.
+  using Reads = std::vector<std::pair<uint32_t, uint32_t>>;
   static constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
 
   uint32_t IdOf(const BoundExpr& e) const {
@@ -37,8 +37,8 @@ class RepeatedParts {
     return known == ids_.end() ? kNone : known->second;
   }
   size_t size() const noexcept { return count_; }
-  // Whether a key or a value of the plan has such a part.
-  bool In(const BoundExpr& output) const { return with_parts_.contains(&output); }
+  // Whether this, which belongs to a key or a value of the plan, is or has such a part.
+  bool In(const BoundExpr& e) const { return with_parts_.contains(&e); }
   // The keys and values of the plan.
   const Reads& outputs() const noexcept { return outputs_; }
   // Nothing if no part repeats inside this predicate of the plan.
@@ -118,6 +118,7 @@ class KeptResults {
     Vector result;
     uint32_t left = 0;  // Reads to come.
   };
+  static constexpr size_t kMostResults = 256;  // Every new one looks through all.
   // Lets the next evaluation write into the buffers of a result that is no longer used.
   void LendBuffers(KernelScratch& scratch);
   bool Keep(KernelScratch& scratch, size_t first, Entry& entry);

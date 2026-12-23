@@ -2,6 +2,7 @@
 #include "expression_reuse.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <string>
 #include <utility>
@@ -24,8 +25,15 @@ class Numbering {
  public:
   struct Kind {
     const BoundExpr* node;
-    std::vector<uint32_t> parts;
+    std::array<uint32_t, 3> operands;
+    std::vector<uint32_t> fields;
     uint64_t work;
+    uint32_t same_hash;  // Another kind with the same hash, or kNone.
+
+    void ForEachPart(auto&& visit) const {
+      for (const auto part : operands) if (part != RepeatedParts::kNone) visit(part);
+      for (const auto part : fields) visit(part);
+    }
   };
   std::vector<Kind> kinds;
   std::unordered_map<const BoundExpr*, uint32_t> numbers;
@@ -33,25 +41,25 @@ class Numbering {
   uint32_t Of(const BoundExpr& e) {
     CheckStack();
     if (const auto known = numbers.find(&e); known != numbers.end()) return known->second;
-    std::vector<uint32_t> parts;
-    for (const auto* part : {&e.left, &e.right, &e.otherwise}) parts.push_back(*part ? Of(**part) : RepeatedParts::kNone);
-    for (const auto& field : e.fields) parts.push_back(Of(*field));
+    const auto operand = [&](const auto& part) { return part ? Of(*part) : RepeatedParts::kNone; };
+    Kind kind{&e, {operand(e.left), operand(e.right), operand(e.otherwise)}, {}, Work(e), RepeatedParts::kNone};
+    for (const auto& field : e.fields) kind.fields.push_back(Of(*field));
     size_t hash = std::hash<std::string>{}(e.text);
     const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 0x9e3779b97f4a7c15ULL; hash ^= hash >> 29; };
     mix(static_cast<uint64_t>(e.op)); mix(e.column); mix(static_cast<uint64_t>(e.value));
     mix(static_cast<uint64_t>(e.decimal)); mix(static_cast<uint64_t>(e.length));
     if (e.membership) mix(HashOf(*e.membership));
-    for (const auto part : parts) mix(part);
-    auto& same_hash = by_hash_[hash];
-    for (const auto known : same_hash)
-      if (kinds[known].parts == parts && SameOperator(*kinds[known].node, e)) return numbers[&e] = known;
-    uint64_t work = Work(e);
-    for (const auto part : parts)
-      if (part != RepeatedParts::kNone) work = std::min(work + kinds[part].work, uint64_t{1} << 32);
-    const auto number = static_cast<uint32_t>(kinds.size());
-    kinds.push_back({&e, std::move(parts), work});
-    same_hash.push_back(number);
-    return numbers[&e] = number;
+    kind.ForEachPart([&](uint32_t part) {
+      mix(part);
+      kind.work = std::min(kind.work + kinds[part].work, uint64_t{1} << 32);
+    });
+    auto& first = by_hash_.try_emplace(hash, RepeatedParts::kNone).first->second;
+    for (auto known = first; known != RepeatedParts::kNone; known = kinds[known].same_hash)
+      if (kinds[known].operands == kind.operands && kinds[known].fields == kind.fields && SameOperator(*kinds[known].node, e))
+        return numbers[&e] = known;
+    kind.same_hash = std::exchange(first, static_cast<uint32_t>(kinds.size()));
+    kinds.push_back(std::move(kind));
+    return numbers[&e] = first;
   }
 
  private:
@@ -71,7 +79,7 @@ class Numbering {
       hash = hash * 31 + std::hash<std::string>{}(list.strings.front()) * 7 + std::hash<std::string>{}(list.strings.back());
     return hash;
   }
-  std::unordered_map<size_t, std::vector<uint32_t>> by_hash_;
+  std::unordered_map<size_t, uint32_t> by_hash_;
 };
 }  // namespace
 
@@ -90,49 +98,51 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
     else if (!IsDistinctAggregate(value->op)) add(value->left, outputs);
   for (const auto& predicate : plan.predicates) add(predicate, predicates);
 
-  auto result = std::make_unique<RepeatedParts>();
+  const auto& kinds = numbering.kinds;
   std::unordered_map<uint32_t, uint32_t> kept;  // From numbers to ids.
+  std::vector<uint64_t> readers(kinds.size());
+  std::vector<uint32_t> reached;
   const auto count = [&](std::span<const uint32_t> of) {
-    std::vector<uint64_t> readers(numbering.kinds.size());
-    for (const auto root : of) ++readers[root];
-    std::vector<std::pair<uint32_t, uint32_t>> found;
+    const auto reach = [&](uint32_t n) { if (!std::exchange(readers[n], 1)) reached.push_back(n); };
+    for (const auto root : of) reach(root);
+    for (size_t i = 0; i < reached.size(); ++i) kinds[reached[i]].ForEachPart(reach);
     // Readers have larger numbers than what they read.
-    for (auto n = static_cast<uint32_t>(readers.size()); n-- > 0;) {
-      const auto& kind = numbering.kinds[n];
-      if (!readers[n] || IsLeaf(*kind.node)) continue;
-      const bool keep = readers[n] > 1 && kind.work >= kWorthKeeping && !kind.node->type.is_nested();
-      if (keep) found.emplace_back(n, static_cast<uint32_t>(std::min<uint64_t>(readers[n], kNone)));
-      for (const auto part : kind.parts)
-        if (part != kNone) readers[part] = std::min(readers[part] + (keep ? 1 : readers[n]), uint64_t{1} << 32);
+    std::ranges::sort(reached, std::greater{});
+    for (const auto n : reached) readers[n] = 0;
+    for (const auto root : of) ++readers[root];
+    Reads found;
+    for (const auto n : reached) {
+      const auto& kind = kinds[n];
+      const auto reads = std::exchange(readers[n], 0);
+      if (IsLeaf(*kind.node)) continue;
+      const bool keep = reads > 1 && kind.work >= kWorthKeeping && !kind.node->type.is_nested();
+      if (keep)
+        found.emplace_back(kept.try_emplace(n, static_cast<uint32_t>(kept.size())).first->second,
+                           static_cast<uint32_t>(std::min<uint64_t>(reads, kNone)));
+      kind.ForEachPart([&](uint32_t part) {
+        readers[part] = std::min(readers[part] + (keep ? 1 : reads), uint64_t{1} << 32);
+      });
     }
+    reached.clear();
     return found;
   };
-  const auto shared_outputs = count(outputs);
-  std::vector<std::vector<std::pair<uint32_t, uint32_t>>> shared_predicates;
-  for (const auto& predicate : predicates) shared_predicates.push_back(count({&predicate, 1}));
-  const auto number = [&](const auto& found) {
-    for (const auto& [n, reads] : found) kept.try_emplace(n, static_cast<uint32_t>(kept.size()));
-  };
-  number(shared_outputs);
-  for (const auto& found : shared_predicates) number(found);
+  auto shared_outputs = count(outputs);
+  // Parts have smaller numbers than what they are in.
+  std::vector<bool> with_parts(kinds.size());
+  for (const auto& [n, id] : kept) with_parts[n] = true;
+  for (uint32_t n = 0; n < kinds.size(); ++n) kinds[n].ForEachPart([&](uint32_t part) { if (with_parts[part]) with_parts[n] = true; });
+  std::unordered_map<const BoundExpr*, Reads> shared_predicates;
+  for (size_t i = 0; i < predicates.size(); ++i)
+    if (auto found = count({&predicates[i], 1}); !found.empty()) shared_predicates.emplace(plan.predicates[i].get(), std::move(found));
   if (kept.empty()) return {};
 
-  const auto reads = [&](const auto& found) {
-    Reads all(kept.size());
-    for (const auto& [n, times] : found) all[kept.at(n)] = times;
-    return all;
-  };
-  if (!shared_outputs.empty()) result->outputs_ = reads(shared_outputs);
-  for (size_t i = 0; i < predicates.size(); ++i)
-    if (!shared_predicates[i].empty()) result->predicates_.emplace(plan.predicates[i].get(), reads(shared_predicates[i]));
-  for (const auto& [node, n] : numbering.numbers)
+  auto result = std::make_unique<RepeatedParts>();
+  result->outputs_ = std::move(shared_outputs);
+  result->predicates_ = std::move(shared_predicates);
+  for (const auto& [node, n] : numbering.numbers) {
     if (const auto id = kept.find(n); id != kept.end()) result->ids_.emplace(node, id->second);
-  // Parts have smaller numbers than what they are in.
-  std::vector<bool> with(numbering.kinds.size());
-  for (uint32_t n = 0; n < with.size(); ++n)
-    with[n] = std::ranges::any_of(shared_outputs, [&](const auto& found) { return found.first == n; }) ||
-              std::ranges::any_of(numbering.kinds[n].parts, [&](uint32_t part) { return part != kNone && with[part]; });
-  for (const auto& root : roots) if (with[numbering.numbers.at(root.get())]) result->with_parts_.insert(root.get());
+    if (with_parts[n]) result->with_parts_.insert(node);
+  }
   result->count_ = kept.size();
   result->alive_ = std::move(roots);
   return result;
@@ -145,17 +155,18 @@ KeptResults::KeptResults(const RepeatedParts& parts, std::pmr::memory_resource* 
     : parts_(parts), resource_(resource), budget_(std::move(budget)), most_bytes_(most_bytes), entries_(parts.size()) {}
 
 void KeptResults::Begin(const RepeatedParts::Reads& reads, const Rows& rows) {
-  for (size_t id = 0; id < entries_.size(); ++id) {
-    entries_[id].held.reset();
-    entries_[id].left = reads[id];
-  }
+  End();
+  for (const auto& [id, times] : reads) entries_[id].left = times;
   reads_ = &reads;
   rows_ = rows;
 }
 
 void KeptResults::End() noexcept {
-  reads_ = nullptr;
-  for (auto& entry : entries_) entry.held.reset();
+  if (!reads_) return;
+  for (const auto& [id, times] : *std::exchange(reads_, nullptr)) {
+    entries_[id].held.reset();
+    entries_[id].left = 0;
+  }
 }
 
 // Views into the slots stay valid: the vectors only change their owner.
@@ -188,7 +199,7 @@ bool KeptResults::Keep(KernelScratch& scratch, size_t first, Entry& entry) {
   for (const auto& held : pool_) all += held->bytes;
   auto* to = Unused();
   if (to) all -= (*to)->bytes;
-  if (all > most_bytes_) return false;
+  if (all > most_bytes_ || (!to && pool_.size() == kMostResults)) return false;
   if (!to) to = &pool_.emplace_back(std::allocate_shared<Held>(std::pmr::polymorphic_allocator<Held>(resource_), resource_));
   (*to)->Swap(scratch, first, scratch.next - first);
   scratch.next = first;
