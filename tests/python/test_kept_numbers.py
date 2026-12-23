@@ -16,8 +16,8 @@ INTS = {pa.int8(): 8, pa.int16(): 16, pa.int32(): 32, pa.int64(): 64, pa.uint8()
 DOMAINS = {
     **{t: [0, 1, 2, 3, 100, 2 ** bits - 1, 2 ** (bits - 1)] if pa.types.is_unsigned_integer(t) else
           [0, 1, -1, 2, 100, 2 ** (bits - 1) - 1, -(2 ** (bits - 1))] for t, bits in INTS.items()},
-    pa.float32(): [0.0, -0.0, 1.5, -1.5, INF, -INF, NAN, 2.0 ** 100],
-    pa.float64(): [0.0, -0.0, 1.5, -1.5, INF, -INF, NAN, 1e-300, -1e300],
+    pa.float32(): [0.0, -0.0, 1.5, -1.5, INF, -INF, NAN, -NAN, 2.0 ** 100],
+    pa.float64(): [0.0, -0.0, 1.5, -1.5, INF, -INF, NAN, -NAN, 1e-300, -1e300],
     pa.bool_(): [True, False],
     pa.date32(): [date(1970, 1, 1), date(1969, 12, 31), date(2024, 2, 29), date(1, 1, 1), date(9999, 12, 31)],
     pa.timestamp("us"): [datetime(1970, 1, 1), datetime(1969, 12, 31, 23, 59), datetime(2024, 2, 29, 1, 2, 3, 4), datetime(1, 1, 1)],
@@ -67,74 +67,98 @@ def runtimes(tmp_path_factory):
         yield {1: one, 4: four}
 
 
+CALLS = [  # kind, SQL, whether the key descends and whether nulls come first
+    ("arg_min", "arg_min({v}, k)", False, False), ("arg_max", "arg_max({v}, k)", True, False),
+    ("first", "first({v} ORDER BY k NULLS FIRST)", False, True), ("first", "first({v} ORDER BY k NULLS LAST)", False, False),
+    ("first", "first({v} ORDER BY k DESC NULLS FIRST)", True, True), ("first", "first({v} ORDER BY k DESC NULLS LAST)", True, False),
+    ("last", "last({v} ORDER BY k NULLS LAST)", True, True), ("any_value", "any_value({v} ORDER BY k DESC NULLS LAST)", True, False),
+]
+
+
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("key", TYPES, ids=str)
 def test_kept_numbers_of_every_type(runtimes, key, threads):
     seeded = random.Random(f"{key} {threads}")
-    values = seeded.sample(TYPES, 5) + [key]
-    table = pa.table({"g": [seeded.randrange(250) for _ in range(ROWS)], "c": [seeded.random() < 0.7 for _ in range(ROWS)],
+    values = seeded.sample(TYPES, 4) + [key]
+    table = pa.table({"i": range(ROWS), "g": [seeded.randrange(250) for _ in range(ROWS)],
+                      "c": [seeded.choice([True, True, True, False, None]) for _ in range(ROWS)],
                       "k": column(seeded, key), **{f"v{i}": column(seeded, t) for i, t in enumerate(values)}})
-    table = pa.Table.from_batches(table.to_batches(max_chunksize=150))
-    calls = []  # name, SQL, column, whether it is filtered, and what comes first
+    # The batches are slices, and the first one does not start at the first row.
+    table = pa.Table.from_batches(table.slice(5).to_batches(max_chunksize=150))
+    calls = []
     for i in range(len(values)):
-        for call, sql, descending, nulls_first in [
-            ("arg_min", "arg_min({v}, k)", False, False), ("arg_max", "arg_max({v}, k)", True, False),
-            ("first", "first({v} ORDER BY k NULLS LAST)", False, False), ("first", "first({v} ORDER BY k DESC NULLS FIRST)", True, True),
-            ("last", "last({v} ORDER BY k NULLS LAST)", True, True), ("any_value", "any_value({v} ORDER BY k DESC NULLS LAST)", True, False),
-        ]:
+        for kind, sql, descending, nulls_first in CALLS:
             filtered = seeded.random() < 0.3
             sql = sql.format(v=f"v{i}") + (" FILTER (WHERE c)" if filtered else "")
-            calls.append((call, f"{sql} AS a{len(calls)}", f"v{i}", filtered, descending, nulls_first))
+            calls.append((kind, f"{sql} AS a{len(calls)}", f"v{i}", filtered, descending, nulls_first))
     columns = {name: table[name].to_pylist() for name in table.column_names}
+    select = ", ".join(sql for _, sql, *_ in calls)
     with qe.Session(runtimes[threads]) as session:
         session.register("t", table)
-        for grouping, limit in ((None, "64 MiB"), ("g % 3", "64 MiB"), ("g", "64 MiB"), ("g", "3 MiB")):
-            select = ", ".join(sql for _, sql, *_ in calls)
-            query = f"SELECT {select} FROM t" if grouping is None else f"SELECT {grouping} AS g, {select} FROM t GROUP BY 1"
-            with session.sql(query).stream(memory_limit=limit) as stream:
-                got = pa.Table.from_batches([pa.record_batch(batch) for batch in stream])
+        for query, group in ((f"SELECT {select} FROM t", lambda i, g: 0), (f"SELECT {select} FROM t WHERE i % 3 <> 1", lambda i, g: 0 if i % 3 != 1 else None),
+                             (f"SELECT g % 3 AS g, {select} FROM t GROUP BY 1", lambda i, g: g % 3), (f"SELECT g, {select} FROM t GROUP BY g", lambda i, g: g),
+                             (f"SELECT g, {select} FROM t WHERE i % 3 <> 1 GROUP BY g", lambda i, g: g if i % 3 != 1 else None)):
+            got = pa.table(session.sql(query).collect())
             rows = defaultdict(list)
-            for row, g in enumerate(columns["g"]):
-                rows[0 if grouping is None else g % 3 if grouping != "g" else g].append(row)
-            groups = got["g"].to_pylist() if grouping else [0]
+            for row, (i, g) in enumerate(zip(columns["i"], columns["g"])):
+                if group(i, g) is not None:
+                    rows[group(i, g)].append(row)
+            groups = got["g"].to_pylist() if "g" in got.column_names else [0]
             assert sorted(groups) == sorted(rows)
-            for a, (call, sql, name, filtered, descending, nulls_first) in enumerate(calls):
+            for a, (kind, sql, name, filtered, descending, nulls_first) in enumerate(calls):
                 assert got.schema.field(f"a{a}").type == table.schema.field(name).type
                 for g, value in zip(groups, got[f"a{a}"].to_pylist()):
                     pairs = [(columns[name][r], columns["k"][r]) for r in rows[g] if columns["c"][r] or not filtered]
-                    if not pairs:
-                        assert value is None
-                        continue
-                    assert any(same(value, v) for v in allowed(pairs, call, descending, nulls_first)), (sql, grouping, limit, g, value)
+                    assert any(same(value, v) for v in allowed(pairs, kind, descending, nulls_first)), (sql, query[-30:], g, value)
+
+
+# No key occurs twice in a group, so there is one right row.
+LARGE_KEYS = {
+    "int64": lambda i: i * 104_729 % 1_000_003 - 500_000, "uint64": lambda i: 2 ** 63 - 500_000 + i * 104_729 % 1_000_003,
+    "double": lambda i: (i * 104_729 % 1_000_003 - 500_000) / 7, "decimal": lambda i: Decimal(i * 104_729 % 1_000_003 - 500_000) / 100,
+}
 
 
 @pytest.mark.parametrize("limit", ["64 MiB", "1 MiB"])
-def test_partial_groups_of_kept_numbers(runtimes, limit):
+@pytest.mark.parametrize("kind", LARGE_KEYS)
+def test_partial_groups_of_kept_numbers(runtimes, kind, limit):
     """Rows of a group are far apart, so several threads and spilled runs each have a part of it."""
     before = runtimes[4].stats()["total_spilled_bytes"]
     n = 21_000
-    table = pa.table({"g": [i * 7919 % 7_001 for i in range(n)], "v": [None if i % 3 == 0 else i for i in range(n)],
-                      "k": [i * 104_729 % 1_000_003 for i in range(n)]})
+    types = {"uint64": pa.uint64(), "decimal": pa.decimal128(12, 2)}
+    keys = [None if i % 11 == 0 else LARGE_KEYS[kind](i) for i in range(n)]
+    table = pa.table({"g": [i * 7919 % 7_001 for i in range(n)], "k": pa.array(keys, types.get(kind)),
+                      "v": [None if i % 3 == 0 else i - 10_000 for i in range(n)],
+                      "w": pa.array([Decimal(i - 10_000) * 10 ** 25 for i in range(n)], pa.decimal128(38, 0))})
     table = pa.Table.from_batches(table.to_batches(max_chunksize=700))
     with qe.Session(runtimes[4]) as session:
-        query = "SELECT g, arg_min(v, k) AS a, arg_max(v, k) AS b, first(v ORDER BY k) AS c, last(v ORDER BY k) AS d FROM t GROUP BY g"
+        query = """SELECT g, arg_min(v, k) AS a, arg_max(v, k) AS b, first(v ORDER BY k NULLS LAST) AS c, last(v ORDER BY k NULLS FIRST) AS d,
+                   arg_max(w, k) AS e, count(DISTINCT v) AS f FROM t GROUP BY g"""
         with session.sql(query, tables={"t": table}).stream(memory_limit=limit) as stream:
             got = pa.Table.from_batches([pa.record_batch(batch) for batch in stream]).to_pylist()
     assert limit != "1 MiB" or runtimes[4].stats()["total_spilled_bytes"] > before
     rows = defaultdict(list)
-    for g, v, k in zip(*(table[name].to_pylist() for name in "gvk")):
-        rows[g].append((k, v))
+    for g, k, v, w in zip(*(table[name].to_pylist() for name in "gkvw")):
+        rows[g].append((k is None, k or 0, v, w))
     assert len(got) == len(rows)
     for row in got:
-        kept = sorted(rows[row["g"]])
-        known = [v for _, v in kept if v is not None] or [None]
-        assert (row["a"], row["b"], row["c"], row["d"]) == (known[0], known[-1], kept[0][1], kept[-1][1])
+        kept = sorted(rows[row["g"]], key=lambda r: r[:2])
+        keyed = [r for r in kept if not r[0]]
+        known = [r[2] for r in keyed if r[2] is not None] or [None]
+        # The last row with NULLS FIRST is one with a key, if there is any.
+        last = (keyed or kept[:1])[-1][2]
+        want = (known[0], known[-1], kept[0][2], last, keyed[-1][3] if keyed else None, len({r[2] for r in kept} - {None}))
+        assert tuple(row[name] for name in "abcdef") == want, row["g"]
 
 
-def test_the_same_kept_number_is_computed_once(runtimes):
-    table = pa.table({"g": [1, 1, 2], "v": [1, 2, 3], "k": [5, 4, None]})
+def test_equal_kept_numbers_and_the_groups_they_order(runtimes):
+    table = pa.table({"g": [1, 1, 2, 3], "v": [1, 2, 3, 0], "k": [5, 4, None, 1]})
     with qe.Session(runtimes[1]) as session:
-        result = session.sql("SELECT g, arg_min(v, k) AS a, arg_min(v, k) + 1 AS b, first(v ORDER BY k) AS c, arg_min(k, k) AS d "
-                             "FROM t GROUP BY g ORDER BY g", tables={"t": table}).collect()
-        # first() takes the row without a key, and arg_min does not.
-        assert pa.table(result).to_pylist() == [{"g": 1, "a": 2, "b": 3, "c": 2, "d": 4}, {"g": 2, "a": None, "b": None, "c": 3, "d": None}]
+        # The second and third are the first one in other words, and so are the last two.
+        query = """SELECT g, arg_min(v, k) AS a, min_by(v, k) AS b, arg_min(v, k) + 1 AS c, arg_max(v, k) AS d,
+                   first(v ORDER BY k DESC NULLS FIRST) AS e, last(v ORDER BY k NULLS LAST) AS f FROM t GROUP BY g ORDER BY g"""
+        # The row without a key comes first for first(), and does not count for arg_min.
+        assert [tuple(row.values()) for row in pa.table(session.sql(query, tables={"t": table}).collect()).to_pylist()] == [
+            (1, 2, 2, 3, 1, 1, 1), (2, None, None, None, None, 3, 3), (3, 0, 0, 1, 0, 0, 0)]
+        query = "SELECT g FROM t GROUP BY g HAVING count(*) > 0 ORDER BY arg_min(v, k) DESC NULLS LAST LIMIT 2"
+        assert pa.table(session.sql(query, tables={"t": table}).collect())["g"].to_pylist() == [1, 3]
