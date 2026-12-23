@@ -133,6 +133,7 @@ def test_missing_parts_of_a_file_are_read_before_a_process_starts(small_data: Pa
     import os
 
     path = small_data / "tables" / "lineitem.parquet"
+    path.write_bytes(os.urandom(5 * 4096 + 7))
     first_run.read_missing([path])
     assert first_run.read_missing([path]) == 0
     with path.open("rb") as file:
@@ -141,7 +142,22 @@ def test_missing_parts_of_a_file_are_read_before_a_process_starts(small_data: Pa
     dropped = first_run.read_missing([path])
     if not dropped:
         pytest.skip("this file system keeps the file in memory")
+    assert dropped == path.stat().st_size
     assert first_run.read_missing([path]) == 0
+
+
+def test_a_quixote_build_without_its_vector_code_fails_like_any_other_engine(tmp_path: Path, monkeypatch):
+    evaluate = pytest.importorskip("benchmarks.tpch.eval")
+    from benchmarks.tpch import simd_audit, suite
+
+    broken = simd_audit.SimdAuditReport(ok=False, status="fail", platform_arch="x86_64", avx2_objects={}, baseline_leaks={},
+                                        symmetry_gaps=[], neon_objects={}, errors=["no AVX2 object"])
+    monkeypatch.setattr(evaluate, "verify_manifest", lambda data_dir: {})
+    monkeypatch.setattr(evaluate, "audit_build_simd", lambda root, build: broken)
+    # The suite records this error for the engine and goes on with the next one.
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        suite.check_quixote(argparse.Namespace(data_dir=tmp_path, build_dir=tmp_path), "quixote")
+    assert "no AVX2 object" in failure.value.stderr
 
 
 def _turns(*pairs: tuple[float, float]) -> dict:

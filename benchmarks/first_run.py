@@ -19,6 +19,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import resource
 import statistics
 import subprocess
@@ -65,6 +66,9 @@ def measure(query: str, register: Callable[[], None], execute: Callable[[], Any]
     return result, times((registered - start) * 1000.0, (end - registered) * 1000.0)
 
 
+_ABSENT = bytes(state & 1 ^ 1 for state in range(256))  # mincore sets the lowest bit of a page that is in memory.
+
+
 def read_missing(paths: Iterable[Path]) -> int:
     """Read what the page cache lacks of these files. Returns those bytes."""
     libc, page, read = ctypes.CDLL(None, use_errno=True), mmap.PAGESIZE, 0
@@ -79,8 +83,9 @@ def read_missing(paths: Iterable[Path]) -> int:
             del start  # Else the mapping could not be closed.
             if failed:
                 raise OSError(ctypes.get_errno(), f"cannot tell what the page cache holds of {path}")
-            for index in [i for i, state in enumerate(present.raw) if not state & 1] if b"\0" in present.raw else []:
-                read += len(os.pread(file.fileno(), page, index * page))
+            for gap in re.finditer(b"\1+", present.raw[:(size + page - 1) // page].translate(_ABSENT)):
+                for offset in range(gap.start() * page, min(gap.end() * page, size), 1 << 24):
+                    read += len(os.pread(file.fileno(), min(1 << 24, gap.end() * page - offset), offset))
     return read
 
 
@@ -130,7 +135,8 @@ def main() -> None:
     order = [(run, query) for run in range(args.runs) for query in queries]
     turns, reports = Turns.from_environment(), []
     # The lock is ours, so that one turn can hold several processes. They must not wait for it.
-    environment = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV" and (not k.startswith("BENCHMARK_") or k == "BENCHMARK_COUNT_READS")}
+    environment = {k: v for k, v in os.environ.items()
+                   if k != "VIRTUAL_ENV" and (not k.startswith("BENCHMARK_") or k == "BENCHMARK_COUNT_READS")}
     with tempfile.TemporaryDirectory(prefix="first-run-") as scratch:
         out = Path(scratch) / "report.json"
         for step in order:
@@ -138,8 +144,8 @@ def main() -> None:
             with turns.query(last=step == order[-1]) as turn:
                 read_missing(files)
                 before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock
-                done = subprocess.run([*args.command, "--first-run", "--runs", "1", "--queries", str(step[1]), "--out", str(out)], env=environment,
-                                      stdout=subprocess.PIPE, stderr=None, text=True)
+                command = [*args.command, "--first-run", "--runs", "1", "--queries", str(step[1]), "--out", str(out)]
+                done = subprocess.run(command, env=environment, stdout=subprocess.PIPE, text=True)
                 disk = (resource.getrusage(resource.RUSAGE_CHILDREN).ru_inblock - before) * 512
             if done.returncode or not out.exists():
                 print(done.stdout[-2000:], file=sys.stderr)

@@ -128,7 +128,8 @@ def check_quixote(args: argparse.Namespace, engine: str) -> dict:
     quixote_eval.verify_manifest(args.data_dir)
     audit = dataclasses.asdict(quixote_eval.audit_build_simd(REPO_ROOT, args.build_dir))
     if not audit["ok"]:
-        raise RuntimeError(f"{engine}: the build lacks vector code ({audit['status']})")
+        found = "; ".join([*audit["errors"], *audit["symmetry_gaps"]])[:500]
+        raise subprocess.CalledProcessError(1, engine, stderr=f"the audit of the build's vector code failed: {found}")
     return audit
 
 
