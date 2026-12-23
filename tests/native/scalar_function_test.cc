@@ -479,7 +479,7 @@ void AStepWakesOthersWithoutItsLocks() {
     const auto step = detail::MakeCallPipeline(std::make_shared<detail::Input>(schema, channel), bound.upstream, output, 8 << 20);
 
     const auto idle = [](detail::QueryState&, std::size_t) { return detail::InvokeResult::Waiting; };
-    std::latch busy{1}, release{1}, parked{1}, go{1};
+    std::latch busy{1}, release{1}, parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
     std::thread::id hooked, stepped;
     auto first = detail::RuntimeAccess::Start(cancelled, idle, {}, [&] {
       busy.count_down();
@@ -496,26 +496,38 @@ void AStepWakesOthersWithoutItsLocks() {
         return done ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
       }
       if (done) return detail::InvokeResult::Finished;
+      stepping.count_down();
       go.wait();
       stepped = std::this_thread::get_id();
       done = true;
       return step.invoke(state, context);  // Hangs if it wakes with a lock that the hook needs.
     }, {}, {}, 2);
     parked.wait();
-    // Only one worker is free, so once it has run this query the context above is parked.
-    detail::RuntimeAccess::Start(session, [](detail::QueryState&, std::size_t) {
+    // Takes the other worker. Then the context above is parked, and nobody else can meet the hook.
+    auto other = detail::RuntimeAccess::Start(session, [&](detail::QueryState&, std::size_t) {
+      occupied.count_down();
+      over.wait();
       return detail::InvokeResult::Finished;
-    })->Wait();
+    });
+    stepping.wait();
+    occupied.wait();
     std::thread canceller([&] { cancelled.Cancel(); });
     busy.wait();
     go.count_down();
-    // The call itself is cancelled now, if there was one to make.
-    if (ended) query->Wait();
-    else CHECK(Fails([&] { query->Wait(); }).code() == ErrorCode::Cancelled);
-    CHECK(hooked == stepped && hooked != std::thread::id());
+    const auto result = [](detail::QueryState& state) -> std::optional<ErrorCode> {
+      try { state.Wait(); }
+      catch (const EngineError& error) { return error.code(); }
+      return {};
+    };
+    const auto stepped_result = result(*query);
     release.count_down();
+    over.count_down();
     canceller.join();
-    for (const auto& other : {first, second}) CHECK(Fails([&] { other->Wait(); }).code() == ErrorCode::Cancelled);
+    CHECK(!result(*other));
+    CHECK(result(*first) == ErrorCode::Cancelled && result(*second) == ErrorCode::Cancelled);
+    CHECK(hooked == stepped && hooked != std::thread::id());
+    // The call itself is cancelled, if there was one to make.
+    CHECK(stepped_result == (ended ? std::nullopt : std::optional(ErrorCode::Cancelled)));
   }
 }
 
