@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:31:49Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:44:13Z" }
 ---
 
 # C++
@@ -163,10 +163,11 @@ Do not start or read a query on the same runtime inside `open` or `Next()`.
 `Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
 destructors or release callbacks, and do not let `RequestCancel()` take a lock
 that a waiting `Next()` holds, or the query hangs. The same goes for a lock that you
-hold while you call `Cancel()` or `Close()`: these can call `RequestCancel()` and
-destroy sources before they return. Starting a query and releasing a batch never do.
-A release callback may call `Session::Cancel()`, but `RequestCancel()` can come after
-the callback has returned, so do not wait for it.
+hold while you call `Cancel()` or `Close()` from a thread of your own: these can call
+`RequestCancel()` and destroy sources before they return. Starting a query and releasing
+a batch never do. Code that Quixote calls, such as `Next()` or a release callback, may
+call `Session::Cancel()` too. Another thread then calls `RequestCancel()`, maybe after
+your code has returned.
 
 ## Look up tables on demand
 

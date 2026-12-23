@@ -236,12 +236,15 @@ void WorkerDropsTheStreamOfAnException() {
   // The cancel of the stream needs the lock that the host holds while it drops the stream.
   std::mutex mutex;
   ControlledCall call, forget;
+  // It also frees a result under that lock, which wakes the runtime.
   struct Owner {
     std::mutex& mutex;
     std::optional<ResultStream> stream;
+    std::optional<Table> result;
     ~Owner() {
       std::lock_guard lock(mutex);
       stream.reset();
+      result.reset();
     }
   };
   struct HostError : std::runtime_error {
@@ -253,7 +256,8 @@ void WorkerDropsTheStreamOfAnException() {
       [&] {
         std::lock_guard lock(mutex);
         call.release.count_down();
-      })).Stream());
+      })).Stream(), session.FromSource(OneRow()).Sort({{"x"}}).Collect());
+  CHECK(runtime->stats().held_bytes > 0);
   const std::weak_ptr<Owner> alive = owner;
   call.entered.wait();
   SlowToForget::gate = &forget;
