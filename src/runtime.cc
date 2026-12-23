@@ -6,6 +6,8 @@
 #include "sql/catalog.h"
 #include "shared_subplan.h"
 
+#include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <list>
 #include <string>
@@ -688,6 +690,31 @@ struct RuntimeState : MemoryObserver {
     });
   }
 
+  bool FinishQueries(const std::function<std::size_t()>& foreign) {
+    if (IsForkedChild()) return true;
+    CheckExternal();
+    // Queries that another thread starts from now on are not waited for.
+    std::vector<std::shared_ptr<QueryState>> running;
+    {
+      std::lock_guard lock(mutex);
+      running.assign(queries.begin(), queries.end());
+      for (const auto& query : running) CancelLocked(*query);
+    }
+    Pump();
+    // Most sources return soon, and then everything can be released in order.
+    const auto patience = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    std::unique_lock lock(mutex);
+    const auto finished = [&] {
+      return std::ranges::all_of(running, [](const auto& query) { return query->phase_ == QueryState::Phase::Done; });
+    };
+    while (!finished()) {
+      if (std::chrono::steady_clock::now() >= patience && cpu_inflight + io_inflight <= foreign()) return false;
+      // The other threads do not tell when they enter a source.
+      changed.wait_for(lock, std::chrono::milliseconds(10));
+    }
+    return true;
+  }
+
   void Close() {
     if (IsForkedChild()) {
       closed = true;
@@ -956,6 +983,9 @@ std::shared_ptr<MemoryLedger> RuntimeAccess::Ledger(const SessionBinding& bindin
   return binding.runtime->state_->ledger;
 }
 
+bool RuntimeAccess::FinishQueries(Runtime& runtime, const std::function<std::size_t()>& foreign) {
+  return runtime.state_->FinishQueries(foreign);
+}
 SessionBinding RuntimeAccess::Bind(const Session& session) {
   return {session.runtime_, session.state_};
 }

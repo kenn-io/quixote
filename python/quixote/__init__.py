@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import os
 import threading
 
+from . import _native
 from ._native import (
     Batch, CancelledError, Expr, Field, GroupedQuery, Query, QueryProfile, ResourceLimitError, Result, Runtime,
     lit_int8, lit_int16, lit_uint8, lit_uint16, lit_uint32, lit_uint64,
@@ -143,6 +144,14 @@ def close_default_session() -> None:
         previous.close()
 
 
+def _shutdown() -> None:
+    # No thread of the engine may need Python once it shuts down. Handlers that were registered
+    # before this one still run after it and can use Quixote as usual.
+    if _native._finish_queries():
+        _shutdown_defaults()
+    # Otherwise a Python source does not return, and closing would wait for it.
+
+
 def _shutdown_defaults() -> None:
     session: Session | None = None
     close_session = False
@@ -164,21 +173,24 @@ def _shutdown_defaults() -> None:
 
 def _before_fork() -> None:
     _state_lock.acquire()
+    _native._before_fork()
 
 
 def _after_fork_in_parent() -> None:
+    _native._after_fork_in_parent()
     _state_lock.release()
 
 
 def _after_fork_in_child() -> None:
     global _state_lock, _default_session, _default_session_owned, _default_runtime
+    _native._after_fork_in_child()
     _state_lock = threading.Lock()
     _default_session = None
     _default_session_owned = False
     _default_runtime = None
 
 
-atexit.register(_shutdown_defaults)
+atexit.register(_shutdown)
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(
         before=_before_fork,

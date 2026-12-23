@@ -367,7 +367,9 @@ I/O thread, `512 MiB` memory), with `RuntimeOptions::HostDefaults()`,
 helpers. On top of those explicit primitives, the Python package exposes a
 lazily initialized process-default `Runtime` (using `HostDefaults()` and
 optional `QUIXOTE_*` environment overrides) and process-default `Session`,
-cleaned up on interpreter exit and reset in forked children. Calling
+cleaned up on interpreter exit and reset in forked children. The exit also
+cancels the queries of all other runtimes, because no engine thread can enter
+Python once it shuts down (`python/bindings/gil.h`). Calling
 `qe.Session()` without a runtime attaches a fresh isolated catalog to that
 shared default runtime rather than spawning another thread pool.
 

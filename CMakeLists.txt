@@ -516,7 +516,7 @@ if(QUIXOTE_BUILD_PYTHON)
     "Staged nanobind CMake package directory" FORCE)
   find_package(nanobind 3.1.0 EXACT CONFIG REQUIRED)
   nanobind_add_module(_native NB_STATIC python/bindings/module.cc python/bindings/interchange.cc
-    python/bindings/types.cc)
+    python/bindings/types.cc python/bindings/gil.cc)
   target_include_directories(_native PRIVATE src third_party/nanoarrow/include)
   target_compile_definitions(_native PRIVATE NANOARROW_DLL=)
   target_link_libraries(_native PRIVATE Quixote::interchange)

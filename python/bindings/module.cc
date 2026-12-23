@@ -442,9 +442,37 @@ void RegisterSource(PySession& session, std::string name, nb::handle source) {
   WithoutGil unlock;
   session.value->RegisterTable(std::move(name), std::move(table));
 }
+// The runtimes that Python has made, for the end of the program. Only used with the GIL.
+std::vector<std::weak_ptr<Runtime>>& Runtimes() {
+  static auto* const runtimes = new std::vector<std::weak_ptr<Runtime>>;
+  return *runtimes;
+}
+void Remember(const std::shared_ptr<Runtime>& runtime) {
+  auto& all = Runtimes();
+  std::erase_if(all, [](const auto& each) { return each.expired(); });
+  all.push_back(runtime);
+}
+bool FinishQueries() {
+  BeginExit();
+  std::vector<std::shared_ptr<Runtime>> open;
+  for (const auto& each : Runtimes()) if (auto runtime = each.lock()) open.push_back(std::move(runtime));
+  WithoutGil unlock;
+  bool finished = true;
+  for (auto& runtime : open) finished &= detail::RuntimeAccess::FinishQueries(*runtime, ThreadsInside);
+  // Another thread may have dropped the last other reference meanwhile, and closing waits.
+  if (finished) open.clear();
+  else for (auto& runtime : open) Abandon(runtime);
+  return finished;
+}
+template <class T> void CloseNow(T& runtime_or_session) {
+  if (!CanFinish()) return;
+  WithoutGil unlock;
+  runtime_or_session.Close();
+}
 void Close(PyStream& stream) {
   if (stream.busy) throw nb::value_error("stream is already in use");
   if (!stream.value) return;
+  if (!CanFinish()) return Drop(stream.value, stream.session);
   Busy busy(stream);
   WithoutGil unlock;
   stream.value->Close(); stream.value.reset(); stream.session.reset();
@@ -525,7 +553,10 @@ void RegisterErrors(nb::module_& module) {
         case ErrorCode::Invalid: type = PyExc_ValueError; break;
         case ErrorCode::Type: type = PyExc_TypeError; break;
         case ErrorCode::ResourceLimit: type = PyTuple_GET_ITEM(types, 0); break;
-        case ErrorCode::Cancelled: type = PyTuple_GET_ITEM(types, 1); break;
+        // The end of the program has cancelled the query of a daemon thread. This ends the thread
+        // without a message, as Python would do soon. If it stopped while it writes one, Python
+        // would abort, because it could not flush stderr.
+        case ErrorCode::Cancelled: type = LeftBehind() ? PyExc_SystemExit : PyTuple_GET_ITEM(types, 1); break;
         case ErrorCode::IO: type = PyExc_OSError; break;
         case ErrorCode::NotImplemented: type = PyExc_NotImplementedError; break;
         case ErrorCode::Internal: break;
@@ -537,6 +568,12 @@ void RegisterErrors(nb::module_& module) {
 }  // namespace
 
 void Bind(nb::module_& module) {
+  // For quixote/__init__.py.
+  module.def("_finish_queries", &FinishQueries,
+             "Cancel running queries and wait for them, except for Python sources that do not return. Returns whether all have finished.");
+  module.def("_before_fork", &WithGil::BeforeFork);
+  module.def("_after_fork_in_parent", &WithGil::AfterForkInParent);
+  module.def("_after_fork_in_child", &WithGil::AfterForkInChild);
   RegisterErrors(module);
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nDefaults use all available process CPUs (affinity and cgroup aware), min(cpu_threads, 8)\nI/O threads, and 80% of physical/cgroup memory. Thread counts are positive integers.\nmemory_limit accepts integer bytes or a KiB/MiB/GiB string. Caller-held output can exceed\nthis admission limit. kept_memory_limit is the most memory to keep between queries, and\nzero keeps none. It defaults to a quarter of memory_limit and at most 8 GiB, or to none if\nmemory_limit is below 8 GiB. Only Linux keeps memory so far.")
@@ -552,15 +589,20 @@ void Bind(nb::module_& module) {
       if (!directory.is_none()) options.spill_directory = detail::PathFromText(FilePath(directory));
       options.max_spill_bytes = Bytes(max_spill, "max_spill_bytes", true);
       if (!kept.is_none()) options.kept_memory_limit = Bytes(kept, "kept_memory_limit", true);
-      WithoutGil unlock;
-      if (executor == "thread_pool") new (self) PyRuntime{Runtime::Make(options)};
-      else if (executor == "tbb") {
+      std::shared_ptr<Runtime> runtime;
+      {
+        WithoutGil unlock;
+        if (executor == "thread_pool") runtime = Runtime::Make(options);
+        else if (executor == "tbb") {
 #ifdef QUIXOTE_WITH_TBB
-        new (self) PyRuntime{MakeTbbRuntime(options)};
+          runtime = MakeTbbRuntime(options);
 #else
-        throw EngineError(ErrorCode::NotImplemented, "Quixote was built without the TBB executor");
+          throw EngineError(ErrorCode::NotImplemented, "Quixote was built without the TBB executor");
 #endif
-      } else throw EngineError(ErrorCode::Invalid, "unknown CPU executor: " + executor);
+        } else throw EngineError(ErrorCode::Invalid, "unknown CPU executor: " + executor);
+      }
+      Remember(runtime);
+      new (self) PyRuntime{std::move(runtime)};
     }, nb::kw_only(), "cpu_threads"_a = nb::none(), "io_threads"_a = nb::none(), "memory_limit"_a = nb::none(),
        "cpu_executor"_a = "thread_pool", "spill_directory"_a = nb::none(), "max_spill_bytes"_a = 0,
        "kept_memory_limit"_a = nb::none())
@@ -572,7 +614,7 @@ void Bind(nb::module_& module) {
                  "Configured admission memory limit in bytes.")
     .def_prop_ro("kept_memory_limit", [](const PyRuntime& self) { return self.value->kept_memory_limit(); },
                  "The most memory in bytes that the runtime keeps between queries, or zero.")
-    .def("close", [](PyRuntime& self) { WithoutGil unlock; self.value->Close(); })
+    .def("close", [](PyRuntime& self) { CloseNow(*self.value); })
     .def("stats", [](const PyRuntime& self) {
       auto stats = self.value->stats(); nb::dict out;
       out["active_reserved_bytes"] = stats.active_reserved_bytes;
@@ -595,7 +637,7 @@ void Bind(nb::module_& module) {
              ", memory_limit=" + std::to_string(self.value->memory_limit()) + ")";
     })
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
-    .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
+    .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { CloseNow(*self.value); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
   nb::class_<PySession>(module, "Session", "Build queries and manage a SQL catalog on a Runtime.\n\nOmit runtime to attach to the shared default Runtime. query_memory_limit defaults to\n1/4 of runtime.memory_limit. Close cancels and drains this session's work without closing\nthe runtime; retained results stay usable.")
     .def("__init__", [](PySession* self, nb::handle runtime, nb::handle memory) {
       nb::object default_rt;
@@ -712,7 +754,8 @@ void Bind(nb::module_& module) {
         scope = CaptureCallerScope();
         if (scope.valid()) {
           resolver = [&self, &scope](std::string_view name) -> std::optional<Query> {
-            nb::gil_scoped_acquire lock;
+            WithGil lock;
+            if (!lock) throw EngineError(ErrorCode::Cancelled, "Python is shutting down");
             return ResolveCallerTable(self, scope, name);
           };
         }
@@ -739,7 +782,8 @@ void Bind(nb::module_& module) {
         scope = CaptureCallerScope();
         if (scope.valid()) {
           resolver = [&self, &scope](std::string_view name) -> std::optional<Query> {
-            nb::gil_scoped_acquire lock;
+            WithGil lock;
+            if (!lock) throw EngineError(ErrorCode::Cancelled, "Python is shutting down");
             return ResolveCallerTable(self, scope, name);
           };
         }
@@ -764,9 +808,9 @@ void Bind(nb::module_& module) {
        "from the caller's Python scope (except inside CREATE VIEW).\n"
        "Returns the last statement's Result, or None when it produces no rows.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
-    .def("close", [](PySession& self) { WithoutGil unlock; self.value->Close(); })
+    .def("close", [](PySession& self) { CloseNow(*self.value); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)
-    .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
+    .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { CloseNow(*self.value); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
   nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query; arithmetic/comparison operands do not receive implicit casts.")
     .def("__add__", [](const Expr& self, nb::handle other) { return self.Add(Expression(other)); }, nb::is_operator())
     .def("__radd__", [](const Expr& self, nb::handle other) { return Expression(other).Add(self); }, nb::is_operator())

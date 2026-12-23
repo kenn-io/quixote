@@ -131,6 +131,17 @@ Read `runtime.stats()` after collection to see how much memory the query used.
 maximum working, reserved and caller-held bytes over the runtime's lifetime.
 Use a fresh runtime to measure one query.
 
+## When the program ends
+
+Python cancels nothing by itself, so Quixote cancels the queries that still run
+when the program ends, and releases what they use. You need not close runtimes,
+sessions or streams for that. A query in a daemon thread ends that thread with
+`SystemExit`, which Python does not report. Functions that you gave to `atexit`
+before you imported Quixote run later than this and can still use it.
+
+A Python source that does not return, such as a reader that waits for the
+network, does not hold up the end of the program. Its cleanup then does not run.
+
 ## Memory between queries
 
 On Linux a runtime keeps some memory that its queries have freed, so that the

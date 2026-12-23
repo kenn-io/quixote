@@ -111,6 +111,10 @@ struct RuntimeAccess {
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));
+  // Cancels the queries that run now and waits for them. A task inside a foreign source cannot
+  // be interrupted. `foreign` counts the threads that are inside one now. Returns false if after
+  // a short while only such tasks are left, which may never return. The runtime stays open.
+  static bool FinishQueries(Runtime& runtime, const std::function<std::size_t()>& foreign);
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);

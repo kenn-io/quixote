@@ -1,0 +1,180 @@
+"""How programs end, and what a forked child inherits, while the engine's threads use Python objects."""
+import os
+import subprocess
+import sys
+
+import pytest
+
+PRELUDE = '''
+import atexit, itertools, os, signal, sys, threading
+
+def later():
+    # Registered before Quixote's own handler, so it runs after that one.
+    table = pa.table(session.from_arrow(reader([batch] * 3)).select((qe.col("x") + 1).alias("y")).collect())
+    assert table.num_rows == 3 * batch.num_rows
+    assert qe.sql("SELECT 1 AS a").to_arrow().to_pydict() == {"a": [1]}
+    global left_open
+    left_open = stream([batch] * 100)
+    next(left_open)
+    print("LATER", flush=True)
+
+if "later" in sys.argv: atexit.register(later)
+
+import pyarrow as pa
+import quixote as qe
+
+batch = pa.record_batch({"x": pa.array(range(40_000))})
+runtime = qe.Runtime(cpu_executor=os.environ.get("QUIXOTE_TEST_CPU_EXECUTOR", "thread_pool"),
+                     cpu_threads=2, io_threads=1, memory_limit="64 MiB")
+session = qe.Session(runtime)
+
+def reader(batches): return pa.RecordBatchReader.from_batches(batch.schema, batches)
+def stream(batches): return session.from_arrow(reader(batches)).select((qe.col("x") + 1).alias("y")).stream()
+
+class Blocked:
+    """Returns some batches and then never again, like a reader that waits for the network."""
+    def __init__(self, batches): self.left, self.inside = batches, threading.Event()
+    def __iter__(self): return self
+    def __next__(self):
+        self.left -= 1
+        if self.left >= 0: return batch
+        self.inside.set()
+        threading.Event().wait()
+
+def in_daemon(function): threading.Thread(target=function, daemon=True).start()
+'''
+
+# Everything is released in order: Python reports no leak and no error.
+CLEAN = {
+    "query over a batch": 'query = qe.from_arrow(batch).filter(qe.col("x") < 512)',
+    "query over a reader": 'query = qe.from_arrow(reader([batch] * 4)).filter(qe.col("x") < 512)',
+    "stream": "open_stream = stream(itertools.repeat(batch)); first = next(open_stream)",
+    "unread stream": "open_stream = stream(itertools.repeat(batch))",
+    "stream in another library":
+        "exported = pa.RecordBatchReader.from_stream(stream(itertools.repeat(batch))); first = exported.read_next_batch()",
+}
+# Threads still have objects, or are in a source that does not return. The program must end all the same.
+BUSY = {
+    "daemon thread streams": """
+going = threading.Event()
+def consume():
+    for n, _ in enumerate(stream(itertools.repeat(batch))):
+        if n == 5: going.set()
+in_daemon(consume)
+going.wait()""",
+    "daemon thread collects": """
+class Endless(Blocked):
+    def __next__(self):
+        self.left -= 1
+        if self.left == 0: self.inside.set()
+        return batch
+source = Endless(5)
+in_daemon(lambda: session.from_arrow(reader(source)).filter(qe.col("x") < 0).collect())
+source.inside.wait()""",
+    "daemon threads start new queries": """
+going = threading.Event()
+def consume():
+    for n in itertools.count():
+        try:
+            for _ in stream([batch] * 4): pass
+        except BaseException: pass
+        if n == 5: going.set()
+in_daemon(consume); in_daemon(consume)
+going.wait()""",
+    "blocked source in a daemon thread": """
+source = Blocked(3)
+in_daemon(lambda: session.from_arrow(reader(source)).filter(qe.col("x") < 0).collect())
+source.inside.wait()""",
+    "blocked source in the default session": """
+source = Blocked(3)
+in_daemon(lambda: qe.from_arrow(reader(source)).filter(qe.col("x") < 0).collect())
+source.inside.wait()""",
+    "blocked source of an open stream": """
+source = Blocked(1)
+open_stream = stream(source)
+next(open_stream)
+source.inside.wait()""",
+    "blocked source of a stream that a generator closes": """
+source = Blocked(1)
+def rows():
+    with stream(source) as open_stream: yield from open_stream
+generator = rows()
+next(generator)
+source.inside.wait()""",
+}
+
+
+def run(program, *arguments):
+    return subprocess.run([sys.executable, "-W", "ignore", "-c", PRELUDE + program + '\nprint("END", flush=True)\n', *arguments],
+                          capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("name", CLEAN)
+def test_program_ends_in_order(name):
+    child = run(CLEAN[name])
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\n", "")
+
+
+@pytest.mark.parametrize("name", BUSY)
+def test_program_ends_while_threads_are_busy(name):
+    child = run(BUSY[name])
+    assert (child.returncode, child.stdout) == (0, "END\n"), child.stderr
+
+
+def test_exit_handlers_can_still_run_queries():
+    child = run("open_stream = stream(itertools.repeat(batch)); next(open_stream)", "later")
+    assert (child.returncode, child.stdout, child.stderr) == (0, "END\nLATER\n", "")
+
+
+def test_query_during_shutdown_fails_instead_of_waiting():
+    # Python deletes the module's variables after it has begun to shut down. No worker can read the source any more.
+    child = run("""
+class Late:
+    def __init__(self): self.source, self.session, self.write = reader([batch] * 3), session, os.write
+    def __del__(self):
+        try: self.session.from_arrow(self.source).collect()
+        except Exception as error: self.write(1, str(error).encode())
+late = Late()""")
+    assert child.returncode == 0, child.stderr
+    assert child.stdout == "END\nPython is shutting down"
+
+
+FORKS = {
+    # This thread does not give the GIL away on its own, so a worker waits for it when the process forks.
+    "worker waits for the GIL": """
+sys.setswitchinterval(1000)
+for _ in range(10):
+    open_stream = stream(itertools.repeat(batch))
+    next(open_stream)
+    for _ in range(100_000): pass
+    ends(os.fork())
+    open_stream.close()""",
+    "worker is in a blocked source": """
+source = Blocked(1)
+open_stream = stream(source)
+next(open_stream)
+source.inside.wait()
+ends(os.fork())""",
+    "source forks": """
+class Forking(Blocked):
+    def __next__(self):
+        child = os.fork()
+        if child == 0: os._exit(0)
+        assert os.waitpid(child, 0)[1] == 0
+        self.left -= 1
+        if self.left < 0: raise StopIteration
+        return batch
+assert sum(b.num_rows for b in stream(Forking(3))) == 3 * batch.num_rows""",
+} if hasattr(os, "fork") else {}
+
+
+@pytest.mark.parametrize("name", FORKS)
+def test_forked_child_ends(name):
+    child = run("""
+def ends(child):
+    if child == 0:
+        signal.alarm(20)  # Ends a child that waits for a thread it does not have.
+        sys.exit(0)
+    assert os.waitpid(child, 0)[1] == 0
+""" + FORKS[name])
+    assert (child.returncode, child.stdout) == (0, "END\n"), child.stderr
