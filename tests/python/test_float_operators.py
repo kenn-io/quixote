@@ -190,7 +190,7 @@ def test_casts_between_float_and_double(session):
 
 
 def test_integers_become_the_nearest_number(session):
-    # By way of DOUBLE, the last one would become the FLOAT below.
+    # By way of DOUBLE, the last one would become the FLOAT below. Apple's Clang 17 does that in a loop.
     values = [0, -1, 2**24 + 1, 2**53 + 1, -(2**53) - 1, 2**63 - 1, -(2**63), 2**62 + 2**38 + 1] * 40
     query = session.from_arrow(pa.table({"i": pa.array(values, pa.int64())}))
     out = pa.table(query.select(qe.col("i").cast(qe.Type.float64).alias("d"), qe.col("i").cast(qe.Type.float32).alias("f")).collect())

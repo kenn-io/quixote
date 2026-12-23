@@ -100,7 +100,9 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
   switch (expr.op) {
     case Op::Cast: {
       if (expr.type == Type::Float64) return run([](int64_t a, int64_t) { return ToLane(static_cast<double>(a)); });
-      if (expr.type == Type::Float32) return run([](int64_t a, int64_t) { return ToLane(static_cast<float>(a)); });
+      // Apple's Clang 17 converts a block by way of DOUBLE. That is exact for up to 32 bits, and rounds twice for 64.
+      if (expr.type == Type::Float32)
+        return bits < 64 && run([](int64_t a, int64_t) { return ToLane(static_cast<float>(a)); });
       const auto same = [](int64_t a, int64_t) { return a; };
       if (expr.type == Type::UInt64) return run(same, [](int64_t a, int64_t) { return a < 0; });
       if (!HasLanes(expr.type)) return false;
