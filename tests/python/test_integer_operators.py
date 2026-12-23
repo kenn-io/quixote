@@ -155,6 +155,66 @@ def check_without_failures(session, rng, name, build, model):
     assert out["x"].to_pylist() == [model(x, y, name) for x, y in rows]
 
 
+SIGNED = ["int8", "int16", "int32", "int64"]
+FAILS = {
+    "modulo": "invalid modulo: division by zero or operand overflow",
+    "int_divide": "invalid integer division: division by zero or operand overflow",
+    "shift_left": "left shift out of range",
+    "abs": "overflow",
+}
+
+
+def one(session, name, operator, a, b=1):
+    """The value for one pair, which stands behind others that cannot fail."""
+    columns = {"a": pa.array([1] * 1500 + [a], TYPES[name][0]), "b": pa.array([1] * 1500 + [b], TYPES[name][0])}
+    build = {**OPERATORS, **SIGNED_ONLY}[operator][0]
+    query = session.from_arrow(pa.table(columns)).select(build(qe.col("a"), qe.col("b")).alias("x"))
+    return pa.table(query.collect())["x"][-1].as_py()
+
+
+@pytest.mark.parametrize("name", TYPES)
+def test_division_by_zero(session, name):
+    for operator in ("modulo", "int_divide"):
+        for value in (0, 1, *limits(name)):
+            with pytest.raises(ValueError, match=FAILS[operator]):
+                one(session, name, operator, value, 0)
+
+
+@pytest.mark.parametrize("name", SIGNED)
+def test_the_smallest_value(session, name):
+    least, greatest = limits(name)
+    assert one(session, name, "modulo", least, -1) == 0
+    assert one(session, name, "int_divide", least + 1, -1) == greatest
+    assert one(session, name, "int_divide", least, 1) == least
+    assert one(session, name, "abs", least + 1) == greatest
+    for operator in ("int_divide", "abs"):
+        with pytest.raises(ValueError, match=FAILS[operator]):
+            one(session, name, operator, least, -1)
+    # These keep the low bits.
+    assert one(session, name, "negate", least) == least
+    assert one(session, name, "add", greatest, 1) == least
+    assert one(session, name, "subtract", least, 1) == greatest
+    assert one(session, name, "multiply", least, -1) == least
+
+
+@pytest.mark.parametrize("name", TYPES)
+def test_shifts_by_the_width_and_more(session, name):
+    least, greatest = limits(name)
+    bits = int(name.lstrip("uint"))
+    for count in (bits, bits + 1, 100):
+        assert one(session, name, "shift_right", greatest, count) == 0
+        assert one(session, name, "shift_right", least, count) == 0
+        assert one(session, name, "shift_left", 0, count) == 0
+        with pytest.raises(ValueError, match=FAILS["shift_left"]):
+            one(session, name, "shift_left", 1, count)
+    assert one(session, name, "shift_right", least, bits - 1) == (-1 if least else 0)
+    if least:
+        assert one(session, name, "shift_right", greatest, -1) == 0
+        for value, count in ((1, -1), (-1, 1), (1, bits - 1)):
+            with pytest.raises(ValueError, match=FAILS["shift_left"]):
+                one(session, name, "shift_left", value, count)
+
+
 WIDENS = [("int8", "int64"), ("int64", "int8"), ("uint8", "int64"), ("int32", "int64"), ("uint32", "int64"),
           ("int8", "int16"), ("uint8", "int32"), ("int16", "uint8"), ("uint16", "uint8"), ("uint8", "uint32")]  # fmt: skip
 
