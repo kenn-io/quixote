@@ -2,7 +2,7 @@
 type: Explanation
 title: "Quixote: independent C++ query engine design"
 description: "Design an embeddable C++ query engine with Arrow interchange and interchangeable CPU executors."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:44:13Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:09:05Z" }
 ---
 
 # Quixote: independent C++ query engine design
@@ -392,7 +392,8 @@ stops a query on a worker, or in a cancel hook or a cleanup, which can also run 
 of the host. If a hook or a cleanup is due then, the body of a CPU task leaves it to its
 end, which comes after the current turn. Any other thread gives it to a free worker, because
 the code of the host around it can go on for long and even wait for what the cancel ends. If
-no worker is free, the next CPU task that ends a turn makes room.
+no worker is free, the next CPU task that ends a turn makes room, or the next I/O task that
+ends. A worker counts as busy while it runs a hook or a cleanup.
 
 Blocking collection requires a caller outside that runtime's workers. Reject
 `Collect()` from an imported producer before submitting or consuming its child
