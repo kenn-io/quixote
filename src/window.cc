@@ -1132,7 +1132,7 @@ class PartitionWindows {
   InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) {
     if (output.stopped) return InvokeResult::Finished;
     auto& job = jobs_[index];
-    if (!job.state && blocked_.load(std::memory_order_acquire)) {
+    if (!job.state && blocked_.load()) {
       const auto published = PublishDone(query, output);
       if (published != InvokeResult::Ready && published != InvokeResult::OutputBlocked) return published;
     }
@@ -1209,6 +1209,8 @@ class PartitionWindows {
           while (done.next < done.ready.size() && !output.Full())
             WindowState::Publish(output, std::move(done.ready[done.next++]));
           if (done.next < done.ready.size()) {
+            // First the flag: the consumer can take a batch and wake a context right after this.
+            blocked_.store(true);
             output.BlockProducer();
             full = true;
             break;
@@ -1220,14 +1222,15 @@ class PartitionWindows {
         published_.store(range + 1);
         advanced = true;
       }
-      blocked_.store(full, std::memory_order_release);
+      if (!full) blocked_.store(false);
     }
     if (advanced && waiting_.exchange(false)) query.Wake();
     return full ? InvokeResult::OutputBlocked : InvokeResult::Ready;
   }
 
   // Whether `ranges` ranges are published. If not, the context that publishes the next one
-  // wakes the query.
+  // wakes the query. Each side writes its value before it reads the other's, so one of them
+  // sees the other.
   bool WaitFor(size_t ranges) {
     if (published_.load() >= ranges) return true;
     waiting_.store(true);
