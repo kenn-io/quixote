@@ -58,6 +58,10 @@ struct QueryData {
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };
 
+struct HostFunction;
+// A host function that some part of the step of a recursion calls, or null.
+const HostFunction* HostFunctionIn(const QueryData& step);
+
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
                               size_t contexts, uint64_t limit);
 // A plan whose shared parts are found.
@@ -75,9 +79,6 @@ std::shared_ptr<const IteratePlan> StartRecursion(const IteratePlan&);
 // One run of a plan that runs many times, collected inside the query that a recursion belongs to.
 PreparedPipeline PrepareRound(const QueryPlan&, const WorkingTable&, std::shared_ptr<OutputState>, size_t contexts,
                               uint64_t limit, bool spill_enabled);
-struct HostFunction;
-// A host function that some part of the step of a recursion calls, or null.
-const HostFunction* HostFunctionIn(const QueryData& step);
 // The parts of a recursion's step to keep from round to round (IteratePlan::kept).
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
                                                         const Input& working);

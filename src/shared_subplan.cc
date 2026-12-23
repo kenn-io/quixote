@@ -613,6 +613,16 @@ QueryPlan BuildPlan(const QueryData& data, size_t contexts, const SharedPlanner:
 }
 }  // namespace
 
+const HostFunction* HostFunctionIn(const QueryData& step) {
+  const HostFunction* found = nullptr;
+  (void)AnyChangingPart(step, {}, [&](const QueryData& node) {
+    for (auto stage = node.plan.get(); stage && !found; stage = stage->upstream.get())
+      if (stage->call) found = stage->call->function.get();
+    return found != nullptr;
+  });
+  return found;
+}
+
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
@@ -647,16 +657,6 @@ PreparedPipeline PrepareRound(const QueryPlan& plan, const WorkingTable& working
   if (copy.has_recursion) rows->readers.push_back(nullptr);
   return MakePipeline(ReuseGroupedProbePages(root), plan.root.plan, std::move(output), true, contexts, limit, producers,
                       spill_enabled, true);
-}
-
-const HostFunction* HostFunctionIn(const QueryData& step) {
-  const HostFunction* found = nullptr;
-  (void)AnyChangingPart(step, {}, [&](const QueryData& node) {
-    for (auto stage = node.plan.get(); stage && !found; stage = stage->upstream.get())
-      if (stage->call) found = stage->call->function.get();
-    return found != nullptr;
-  });
-  return found;
 }
 
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
