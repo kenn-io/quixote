@@ -1480,38 +1480,43 @@ void SerialWindowFillsItsOutput() {
 }
 
 // A result can repeat one long string in every row. Batches of such results may not take the memory
-// that a later and larger one needs, however much room for batches the output has.
-void SerialWindowLeavesMemoryForItsOutput() {
+// that a later one needs, however much room for batches the output has. The texts grow a lot from
+// one group of equal keys to the next, and each group is a batch.
+void SerialWindowLeavesMemoryForItsOutput(bool partitioned) {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"t", Type::Utf8, false, {}}}, {}};
   constexpr size_t kRows = 3;
-  // The length of the greatest text so far, for each batch.
-  for (const auto& lengths : std::vector<std::vector<size_t>>{std::vector<size_t>(5, 1 << 20),
-                                                              {256 << 10, 257 << 10, 258 << 10, 2400 << 10, 2401 << 10}}) {
+  struct Case {
+    std::vector<size_t> lengths;
+    uint64_t limit;
+    size_t first;  // How many batches one call makes at first.
+  };
+  for (const auto& [lengths, limit, first] : {Case{{20, 21, 22, 23, 24}, 10 << 20, 5}, Case{std::vector<size_t>(5, 1 << 20), 10 << 20, 1},
+                                              Case{{1 << 10, 16 << 10, 256 << 10, 2400 << 10, 2401 << 10}, 14 << 20, 1}}) {
     auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
     auto runtime = MakeTestRuntime({1, 1, 24 << 20});
-    Session session(runtime, lengths[0] == lengths[1] ? 8 << 20 : 14 << 20);
+    Session session(runtime, limit);
     auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
     input->max_buffered = lengths.size();
     output->max_buffered = 100;
     for (size_t b = 0; b < lengths.size(); ++b) {
       auto keys = MutableBuffer::Allocate(storage, kRows * sizeof(int64_t));
-      for (size_t r = 0; r < kRows; ++r) {
-        const auto key = static_cast<int64_t>(b * kRows + r);
-        std::memcpy(keys.data() + r * sizeof(key), &key, sizeof(key));
-      }
-      // Longer texts of one letter are greater. Only a new one is stored.
-      const std::string text(b && lengths[b] == lengths[b - 1] ? 1 : lengths[b], 'w');
+      const auto key = static_cast<int64_t>(b);
+      for (size_t r = 0; r < kRows; ++r) std::memcpy(keys.data() + r * sizeof(key), &key, sizeof(key));
+      const std::string text(lengths[b], 'w');  // Longer texts of one letter are greater.
       const std::vector<Column> columns{Column(std::move(keys).Freeze()),
           MakeStrings(storage, kRows, 4, [&](size_t r) { return StringValue(r ? std::string_view("w") : std::string_view(text)); })};
       input->PushBatch(MakeBatch(storage, schema, kRows, columns));
     }
     input->finished = true;
-    auto plan = BindWindow(BindInput(schema), {}, {{"k"}}, {Col("t").Max().Alias("m")}).upstream;
+    const std::vector<std::string> partitions(partitioned, "k");
+    const std::vector<SortKey> order(!partitioned, SortKey{"k"});
+    auto plan = BindWindow(BindInput(schema), partitions, order, {Col("t").Max().Alias("m")}).upstream;
     auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 4);
     size_t rows = 0;
     auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
       while (!output->Count() && !output->finished) (void)invoke(state, 0);
+      if (!rows && !partitioned) CHECK(output->Count() == first);
       while (auto batch = output->TakeBatch()) {
         for (size_t r = 0; r < batch->num_rows(); ++r, ++rows)
           CHECK(StringAt(Columns(*batch)[2], r)->size() == lengths[rows / kRows]);
@@ -3696,7 +3701,8 @@ int main() {
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
   SerialWindowFillsItsOutput();
-  SerialWindowLeavesMemoryForItsOutput();
+  SerialWindowLeavesMemoryForItsOutput(false);
+  SerialWindowLeavesMemoryForItsOutput(true);
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();

@@ -521,6 +521,13 @@ struct RowTotals {
   size_t groups = 0;
 };
 
+uint64_t LongestText(const Column& column, size_t rows) {
+  int64_t longest = 0;
+  for (size_t row = column.offset; row < column.offset + rows; ++row)
+    longest = std::max(longest, StringOffset(column, row + 1) - StringOffset(column, row));
+  return uint64_t(longest);
+}
+
 // The working memory that the query has left.
 uint64_t MemoryLeft(const QueryBudget& budget) {
   const auto& state = *budget.state();
@@ -535,7 +542,11 @@ class WindowState {
         spec_(*plan.window), batches_(resource_.get()), starts_(resource_.get()),
         peers_(resource_.get()), partitions_(resource_.get()), changed_(resource_.get()),
         aggregates_(spec_.functions.size(), resource_.get()), pending_(resource_.get()),
-        columns_(resource_.get()), warm_(resource_.get()) {
+        columns_(resource_.get()), warm_(resource_.get()), result_bytes_(resource_.get()) {
+    for (size_t f = plan_.schema.fields.size() - spec_.functions.size(); f < plan_.schema.fields.size(); ++f) {
+      const auto type = plan_.schema.fields[f].type;
+      result_bytes_.push_back(type.is_nested() ? SIZE_MAX : type.has_byte_offsets() ? type.offset_width() + 1 : ValueBitWidth(type) / 8 + 2);
+    }
     if (std::ranges::any_of(spec_.functions, WindowFrames::Handles))
       frames_.emplace(resource_, budget_, input_.schema, spec_, frame_block_bits);
   }
@@ -564,7 +575,6 @@ class WindowState {
     // The thread that returns from here goes on with a batch that it published. If that was the only
     // one, no other thread is woken, and one thread does the window and all that follows in turn.
     // So this publishes what the output has room for. A step evaluates one column of a batch.
-    uint64_t result_bytes = 0;
     for (size_t batches = 0, steps = 0; batches < kBatchesInOneCall; ++steps) {
       {
         std::lock_guard lock(output.mutex);
@@ -582,19 +592,15 @@ class WindowState {
         return InvokeResult::Finished;
       }
       if (!CanEmit() || (steps && query.ShouldYield())) return InvokeResult::Ready;
+      if (batches && columns_.empty() && !RoomForMore()) return InvokeResult::Ready;
       ProfileScope emit(output.op);
       auto batch = Emit(query);
       if (!batch && in_frame_) return InvokeResult::Ready;  // The next steps may be many.
       if (!batch) continue;
-      // Results can repeat a long string, and the next batch can be much larger than the ones before.
-      // So all batches of a call together take only a small part of what is left.
-      result_bytes += ResultBytes(*batch);
-      const bool scarce = MemoryLeft(*budget_) / 32 < result_bytes;
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
       if (output.stopped) return InvokeResult::Finished;
       Publish(output, std::move(*batch));
-      if (scarce) return InvokeResult::Ready;
       ++batches;
     }
     return InvokeResult::Ready;
@@ -605,13 +611,23 @@ class WindowState {
   friend class PartitionWindows;
   friend class RowWindows;
 
-  // The size of the columns that the functions made. The others are those of the input.
-  uint64_t ResultBytes(const Batch& batch) const {
-    uint64_t bytes = 0;
-    const auto columns = Columns(batch);
-    for (size_t c = columns.size() - spec_.functions.size(); c < columns.size(); ++c)
-      bytes += ColumnRangeBytes(plan_.schema.fields[c].type, columns[c], 0, batch.num_rows());
-    return bytes;
+  // The rows of the next batch.
+  size_t NextRows() const {
+    const size_t b = RangeIndex(starts_, position_);
+    return std::min({quantum, size_t(batches_[b].num_rows() - (position_ - starts_[b])), ReadyRows() - position_});
+  }
+
+  // Whether the output may get another batch before the last ones have left. A result can repeat a
+  // long string in every row. So all batches of a call together may take an eighth of what is left,
+  // if each were as large as the longest string so far allows. The steps that follow need memory
+  // too, and so does a longer string that comes later.
+  bool RoomForMore() const {
+    uint64_t row = 0;
+    for (const auto bytes : result_bytes_) {
+      if (bytes == SIZE_MAX) return false;
+      row += bytes;
+    }
+    return MemoryLeft(*budget_) / (8 * kBatchesInOneCall) / NextRows() >= row;
   }
 
   static void Publish(OutputState& output, Batch batch) {
@@ -753,6 +769,15 @@ class WindowState {
     const auto& current = batches_.back();
     const auto columns = Columns(current);
     const size_t count = current.num_rows();
+    for (size_t f = 0; f < spec_.functions.size(); ++f) {
+      const auto& function = spec_.functions[f];
+      const auto type = plan_.schema.fields[plan_.schema.fields.size() - spec_.functions.size() + f].type;
+      if (!type.has_byte_offsets()) continue;
+      // Such a result is a string of the input, or the default of lag and lead.
+      const auto longest = std::max<uint64_t>(LongestText(columns[function.column], count),
+                                              function.fallback ? function.fallback->text.size() : 0);
+      result_bytes_[f] = std::max(result_bytes_[f], longest + type.offset_width() + 1);
+    }
     changed_.assign(count, 0);
     if (!rows_) changed_[0] = kPartition | kPeer;
     for (size_t k = 0; k < spec_.keys.size(); ++k) {
@@ -1157,9 +1182,7 @@ class WindowState {
     const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
-    if (emit_count_ == 0) {
-      emit_count_ = std::min({quantum, size_t(batch.num_rows() - offset), ReadyRows() - position_});
-    }
+    if (emit_count_ == 0) emit_count_ = NextRows();
     const auto count = emit_count_;
     const size_t original = plan_.schema.fields.size() - spec_.functions.size();
     if (columns_.empty() && next_cell_ == 0) {
@@ -1257,6 +1280,8 @@ class WindowState {
   PendingColumn pending_;
   std::pmr::vector<Column> columns_;
   std::pmr::vector<size_t> warm_;  // For a range of rows, where each function starts before it.
+  // For each function, the most that one row of its result takes. SIZE_MAX if that is not known.
+  std::pmr::vector<uint64_t> result_bytes_;
   size_t rows_ = 0, position_ = 0, next_cell_ = 0, emit_count_ = 0;
   size_t stop_ = 0;  // Where the output ends, once that is known.
   bool sealed_ = false;
@@ -1350,10 +1375,7 @@ class WindowRanges {
       if (!TypeOf(input_.schema, function).has_byte_offsets()) continue;
       const auto& column = columns[function.column];
       if (RepeatsText(input_.schema, function)) {
-        int64_t longest = 0;
-        for (size_t row = column.offset; row < column.offset + batch.num_rows(); ++row)
-          longest = std::max(longest, StringOffset(column, row + 1) - StringOffset(column, row));
-        bytes.Add(rows, uint64_t(longest));
+        bytes.Add(rows, LongestText(column, batch.num_rows()));
       } else if (function.op == Op::Lag || function.op == Op::Lead) {
         bytes.Add(all(column));
       }
