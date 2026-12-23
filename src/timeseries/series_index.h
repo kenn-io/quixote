@@ -19,7 +19,7 @@ void CheckSeriesTypes(const Schema& schema, const SeriesColumns& columns);
 // Sets changed[i] if row `begin + i` has other keys than the row before it. changed[0] is always set.
 void MarkSeriesChanges(const Schema& schema, std::span<const size_t> keys, std::span<const Column> columns,
                        uint64_t begin, std::span<uint8_t> changed);
-// The time of each row from `begin` on, as a signed number that orders like it. Ignores nulls.
+// The time of each row from `begin` on, as signed numbers with the same order and distances. Ignores nulls.
 void ReadTimes(Type type, const Column& column, uint64_t begin, std::span<int64_t> times);
 
 // Holds a table in memory and finds its rows by series and time.

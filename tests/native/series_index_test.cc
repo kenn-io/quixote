@@ -67,11 +67,28 @@ void DistributesOtherRows() {
   CHECK(nulls.index.series() == 1 && nulls.Series(1) == (std::vector<Cell>{10, 13}));
 }
 
+void ManySeriesInAnyOrder() {
+  // More than the 1,024 keys of one group of lookups, once in order and once backward with a second round.
+  Rows forward(3), backward(3);
+  for (int64_t i = 0; i < 2500; ++i) {
+    forward[0].push_back(i * 7), forward[1].push_back(i), forward[2].push_back(i);
+    backward[0].push_back((2499 - i) % 1250), backward[1].push_back(-i), backward[2].push_back(i);
+  }
+  Built in_order({forward}, 300);
+  CHECK(!in_order.index.distributed() && in_order.index.series() == 2500);
+  for (const int64_t i : {0, 1023, 1024, 2499}) CHECK(in_order.Series(i * 7) == (std::vector<Cell>{i}));
+  CHECK(in_order.Series(1).empty());
+  Built mixed({backward}, 300);
+  CHECK(mixed.index.distributed() && mixed.index.series() == 1250);
+  for (const int64_t sym : {0, 1, 1249}) CHECK(mixed.Series(sym) == (std::vector<Cell>{2499 - sym, 1249 - sym}));
+}
+
 void HandlesNoRows() {
   Built empty({}, 4);
   CHECK(empty.index.series() == 0 && empty.Series(1).empty());
+  // Series 1 has a row but no time.
   Built nothing({{{{}, 1}, {1, {}}, {1, 2}}}, 4);
-  CHECK(nothing.Series(1).empty());
+  CHECK(nothing.index.series() == 1 && nothing.Series(1).empty());
 }
 
 void SearchesFromAnyHint() {
@@ -90,6 +107,7 @@ void SearchesFromAnyHint() {
 int main() {
   KeepsRowsThatAreInOrder();
   DistributesOtherRows();
+  ManySeriesInAnyOrder();
   HandlesNoRows();
   SearchesFromAnyHint();
 }

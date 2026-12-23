@@ -97,7 +97,7 @@ void CheckSeriesTypes(const Schema& schema, const SeriesColumns& columns) {
                                              type.ToString());
   }
   const auto time = schema.fields[columns.time].type;
-  if (time == Type::UInt64 || (!time.integer_bits() && !time.is_date() && !time.is_time() && time.id() != TypeId::Timestamp))
+  if (!time.integer_bits() && !time.is_date() && !time.is_time() && time.id() != TypeId::Timestamp)
     throw EngineError(ErrorCode::Type, "the time of a series must be a timestamp, date, time or integer, not " +
                                            time.ToString());
 }
@@ -141,8 +141,11 @@ void ReadTimes(Type type, const Column& column, uint64_t begin, std::span<int64_
     case 8: return is_signed ? copy.template operator()<int8_t>() : copy.template operator()<uint8_t>();
     case 16: return is_signed ? copy.template operator()<int16_t>() : copy.template operator()<uint16_t>();
     case 32: return is_signed ? copy.template operator()<int32_t>() : copy.template operator()<uint32_t>();
-    default: return copy.template operator()<int64_t>();
+    default: copy.template operator()<int64_t>();
   }
+  // Moving all unsigned numbers down by 2^63 keeps their order and their distances.
+  if (type == Type::UInt64)
+    for (auto& time : times) time = static_cast<int64_t>(static_cast<uint64_t>(time) ^ (uint64_t{1} << 63));
 }
 
 SeriesIndex::SeriesIndex(std::shared_ptr<BudgetResource> resource, const Schema& schema, SeriesColumns columns,
@@ -188,6 +191,8 @@ size_t SeriesIndex::NextPhase(const std::function<bool()>& stopped) {
       return chunks_.size();
     case Phase::Check:
       if (in_order_ && NumberStretches(stopped)) break;
+      if (stopped()) return 0;
+      for (auto& chunk : chunks_) std::pmr::vector<uint32_t>(resource_.get()).swap(chunk.stretches);
       groups_.resize(size_);
       phase_ = Phase::Group;
       return chunks_.size();
@@ -197,15 +202,16 @@ size_t SeriesIndex::NextPhase(const std::function<bool()>& stopped) {
       return chunks_.size();
     case Phase::Distribute:
       std::pmr::vector<uint32_t>(resource_.get()).swap(groups_);
-      // Short series share a task.
-      for (uint32_t series = 0, rows = 0; series < ranges_.size(); ++series) {
-        if (!rows) tasks_.push_back(series);
-        rows += ranges_[series].end - ranges_[series].begin;
-        if (rows >= task_rows_) rows = 0;
+      std::pmr::vector<Chunk>(resource_.get()).swap(chunks_);
+      // Short series share a task. A series has no rows if all of its times are null.
+      tasks_.push_back(0);
+      for (uint32_t series = 0, first = 0; series < ranges_.size(); ++series) {
+        if (ranges_[series].end - first < task_rows_ || series + 1 == ranges_.size()) continue;
+        tasks_.push_back(series + 1);
+        first = ranges_[series].end;
       }
       phase_ = Phase::Order;
-      if (!tasks_.empty()) return tasks_.size();
-      break;
+      return tasks_.size();
     case Phase::Order:
     case Phase::Ready: break;
   }
@@ -383,6 +389,7 @@ void SeriesIndex::Order(uint32_t series, std::pmr::vector<std::pair<int64_t, Row
   const auto [begin, end] = ranges_[series];
   if (std::is_sorted(times_.begin() + begin, times_.begin() + end)) return;
   scratch.clear();
+  scratch.reserve(end - begin);
   for (auto i = begin; i < end; ++i) scratch.emplace_back(times_[i], rows_[i]);
   // The source order decides between equal times.
   std::ranges::sort(scratch, {}, [](const auto& e) { return std::tuple(e.first, e.second.batch, e.second.row); });
