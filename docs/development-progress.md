@@ -1627,8 +1627,10 @@ measured on Apple Silicon.
 - **`range` and `generate_series` in SQL.** They are a scan that computes its
   numbers, so several threads can work on one, `LIMIT` ends it early, and joins
   know its size and bounds. 3,306 random calls gave DuckDB 2.0.1's answers.
-  Limitations: no dates or timestamps, and no column of another table as an
-  argument.
+  With dates or timestamps the step is an interval, and 32,000 random calls gave
+  the same rows. One case differs on purpose: DuckDB adds the parts of a
+  backward interval in reverse order for `TIMESTAMPTZ` and not for `TIMESTAMP`.
+  Limitation: no column of another table as an argument.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.

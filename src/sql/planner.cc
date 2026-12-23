@@ -4516,7 +4516,9 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
       } else {
-        for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg, Type::Int64);
+        const bool dates = ref.func_args.size() == 3 && IsIntervalStep(ref.func_args[2]);
+        for (const auto& arg : ref.func_args)
+          if (!IsIntervalStep(arg)) CollectUnboundExprConstraints(st, arg, dates ? Type::TimestampUs() : Type::Int64);
       }
       break;
     }

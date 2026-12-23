@@ -1,58 +1,113 @@
 // SPDX-License-Identifier: MIT
 // The SQL table functions range and generate_series.
+#include <algorithm>
+
 #include "series.h"
 #include "pipeline.h"
 #include "query.h"
+#include "sql/interval.h"
 #include "sql/planner_internal.h"
 
 namespace quixote::sql {
 namespace {
-// The value of a constant argument, or nullopt for NULL.
-std::optional<int64_t> ConstantInteger(PlannerState& st, const std::string& fn, const ExprAst& arg) {
+BoundVal Argument(PlannerState& st, const std::string& fn, const ExprAst& arg) {
   if (!IsStandaloneExpr(arg))
     Fail(arg.pos, fn + " requires constant arguments, not columns or subqueries", ErrorCode::NotImplemented);
-  auto v = BindExpr(st, arg, {}, nullptr, nullptr, Type::Int64);
+  return BindExpr(st, arg, {});
+}
+
+bool IsTemporal(const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; }
+
+// The value of an argument as an integer or a timestamp, or nullopt for NULL.
+std::optional<int64_t> Constant(PlannerState& st, const std::string& fn, BoundVal v, Type type, Position pos) {
   const bool text = v.literal_ast && v.literal_ast->kind == ExprKind::String;
-  if (!v.is_untyped_null && !text && !v.type.integer_bits()) Fail(arg.pos, fn + " requires integers", ErrorCode::Type);
-  v = CoerceTo(st, std::move(v), Type::Int64, arg.pos);
+  if (!v.is_untyped_null && !text && !(type == Type::Int64 ? v.type.integer_bits() != 0 : IsTemporal(v.type)))
+    Fail(pos, fn + (type == Type::Int64 ? " requires integers" : " requires dates or timestamps with an INTERVAL"), ErrorCode::Type);
+  v = CoerceTo(st, std::move(v), type, pos);
   // While the types of parameters are inferred, there is no value to check: as for NULL.
   if (st.inferred_params && st.params.empty() && v.has_param) return std::nullopt;
   try {
-    const auto constant = FoldConstant(st.session, std::move(v.expr), Type::Int64);
+    const auto constant = FoldConstant(st.session, std::move(v.expr), type);
     if (!constant) return std::nullopt;
     return detail::ExprAccess::Get(*constant).value;
   } catch (const EngineError& e) {
-    Fail(arg.pos, fn + ": " + e.what(), e.code());
+    Fail(pos, fn + ": " + e.what(), e.code());
   }
 }
+
+// The number of values, where `with_stop` includes one that is equal to `stop`.
+uint64_t CountSteps(const std::string& fn, int64_t start, int64_t stop, int64_t step, bool with_stop, Position pos) {
+  const auto distance = step > 0 ? detail::Int128{stop} - start : detail::Int128{start} - stop;
+  const auto width = step > 0 ? detail::Int128{step} : -detail::Int128{step};
+  // The last value lies at `distance`, or before it.
+  const auto reach = with_stop ? distance : distance - 1;
+  const auto rows = reach < 0 ? detail::Int128{0} : reach / width + 1;
+  if (rows > INT64_MAX) Fail(pos, fn + " has too many rows");
+  return static_cast<uint64_t>(rows);
+}
+
+// A series of timestamps, in UTC if an end has a time zone.
+std::shared_ptr<detail::ScanPlan> CalendarSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
+                                                 std::vector<BoundVal> ends, bool with_stop) {
+  if (args.size() != 3) Fail(args[0].pos, fn + " of dates requires a start, a stop and a step such as INTERVAL 1 DAY");
+  const auto zoned = [](const BoundVal& v) { return v.type.id() == TypeId::Timestamp && !v.type.timezone().empty(); };
+  const Type type = zoned(ends[0]) || zoned(ends[1]) ? Type::TimestampUtc() : Type::TimestampUs();
+  const auto start = Constant(st, fn, std::move(ends[0]), type, args[0].pos);
+  const auto stop = Constant(st, fn, std::move(ends[1]), type, args[1].pos);
+  if (!start || !stop || args[2].kind == ExprKind::Null) return detail::MakeSeries(fn, type, 0, 1, 0);
+
+  const auto step = ReadInterval(args[2], fn);
+  const auto micros = step.days * 86'400'000'000 + step.micros;
+  const bool up = step.months > 0 || step.days > 0 || step.micros > 0;
+  if (up && (step.months < 0 || step.days < 0 || step.micros < 0))
+    Fail(args[2].pos, fn + " does not support an interval that goes both forward and back", ErrorCode::NotImplemented);
+  if (!step.months && !micros) Fail(args[2].pos, fn + " requires a step other than zero");
+  if (step.months > INT32_MAX || step.months < -INT32_MAX || micros > INT64_MAX || micros < -INT64_MAX)
+    Fail(args[2].pos, fn + ": the interval is out of range");
+  const auto time = static_cast<int64_t>(micros);
+  if (step.months)
+    return detail::MakeCalendarSeries(fn, type, *start, {static_cast<int64_t>(step.months), time}, *stop, with_stop);
+  return detail::MakeSeries(fn, type, *start, time, CountSteps(fn, *start, *stop, time, with_stop, args[0].pos));
+}
+
+std::shared_ptr<detail::ScanPlan> IntegerSeries(PlannerState& st, const std::string& fn, const std::vector<ExprAst>& args,
+                                                std::vector<BoundVal> bound, bool with_stop) {
+  bool any_null = false;
+  int64_t start = 0, stop = 0, step = 1;
+  int64_t* const slots[] = {&start, &stop, &step};
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto value = Constant(st, fn, std::move(bound[i]), Type::Int64, args[i].pos);
+    any_null |= !value;
+    *slots[args.size() == 1 ? 1 : i] = value.value_or(1);
+  }
+  if (any_null) return detail::MakeSeries(fn, Type::Int64, 0, 1, 0);
+  if (step == 0) Fail(args[2].pos, fn + " requires a step other than zero");
+  return detail::MakeSeries(fn, Type::Int64, start, step, CountSteps(fn, start, stop, step, with_stop, args[0].pos));
+}
 }  // namespace
+
+bool IsIntervalStep(const ExprAst& arg) {
+  return arg.kind == ExprKind::Interval ||
+         (arg.kind == ExprKind::Unary && arg.text == "-" && arg.args[0].kind == ExprKind::Interval);
+}
 
 std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
   const auto fn = detail::FoldAscii(ref.name);
   const bool with_stop = fn == "generate_series";
   if (!with_stop && fn != "range") return std::nullopt;
-  const size_t count = ref.func_args.size();
-  if (count < 1 || count > 3) Fail(ref.pos, fn + " requires a stop, or a start, a stop and an optional step");
+  const auto& args = ref.func_args;
+  if (args.empty() || args.size() > 3) Fail(ref.pos, fn + " requires a stop, or a start, a stop and an optional step");
 
-  bool any_null = false;
-  int64_t start = 0, stop = 0, step = 1;
-  int64_t* const slots[] = {&start, &stop, &step};
-  for (size_t i = 0; i < count; ++i) {
-    const auto value = ConstantInteger(st, fn, ref.func_args[i]);
-    any_null |= !value;
-    *slots[count == 1 ? 1 : i] = value.value_or(1);
-  }
-  if (step == 0 && !any_null) Fail(ref.func_args[2].pos, fn + " requires a step other than zero");
-  const auto distance = step > 0 ? detail::Int128{stop} - start : detail::Int128{start} - stop;
-  const auto width = step > 0 ? detail::Int128{step} : -detail::Int128{step};
-  // The last value lies at `distance`, or before it.
-  const auto reach = with_stop ? distance : distance - 1;
-  const auto rows = any_null || reach < 0 ? detail::Int128{0} : reach / width + 1;
-  if (rows > INT64_MAX) Fail(ref.pos, fn + " has too many rows");
+  const bool by_interval = args.size() == 3 && IsIntervalStep(args[2]);
+  std::vector<BoundVal> bound;
+  for (size_t i = 0; i < args.size() - by_interval; ++i)
+    bound.push_back(Argument(st, fn, args[i]));
+  const bool dates = by_interval || std::ranges::any_of(bound, [](const auto& v) { return !v.is_untyped_null && IsTemporal(v.type); });
+  auto series = dates ? CalendarSeries(st, fn, args, std::move(bound), with_stop)
+                      : IntegerSeries(st, fn, args, std::move(bound), with_stop);
 
-  auto query = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(
-      detail::MakeSeries(fn, start, step, static_cast<uint64_t>(rows))));
-  // An alias also names the column. The function's name still finds it, as a second name.
+  auto query = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(std::move(series)));
+  // An alias also names the column. The function's name still finds it, as a hidden copy.
   auto names = ref.column_aliases;
   if (names.empty() && !ref.alias.empty()) names = {ref.alias};
   const bool renamed = ref.column_aliases.empty() && !names.empty() && detail::FoldAscii(names.front()) != fn;

@@ -721,6 +721,10 @@ void SeriesTests() {
   ends("9223372036854475807, 9223372036854775807", "9223372036854775807");
   ends("-9223372036854475807 - 1, -9223372036854775807 - 1, -1", "-9223372036854775807 - 1");
   ends("9223372036852675805, 9223372036854775807, 7", "9223372036854775805");
+  // Threads start their parts of a series of months at values that the planner found.
+  CHECK(rows("SELECT 1 FROM (SELECT count(*) AS c, count(DISTINCT CAST(d AS DATE)) AS k, min(d) AS a, max(d) AS b FROM "
+             "generate_series(DATE '0001-01-31', DATE '29999-12-31', INTERVAL 1 MONTH) t(d)) q WHERE c = 359988 AND k = c "
+             "AND a = DATE '0001-01-31' AND b = DATE '29999-12-28'") == 1);
 
   // 160 MB of numbers pass through 8 MiB, because no more than a batch per thread exists.
   Session small(MakeTestRuntime({4, 1, 16 << 20}), 8 << 20);
