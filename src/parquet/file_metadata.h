@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include "file.h"
 #include "scan.h"
 #include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
-class File;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
 struct IndexBlock {
@@ -115,18 +116,17 @@ struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
   uint32_t footer_bytes;
 };
-// One projection for a sequence of files. The first file sets the column
-// order when no projection is supplied.
-class DatasetMetadataReader {
- public:
-  explicit DatasetMetadataReader(std::optional<std::vector<std::string>> columns,
-                                 std::shared_ptr<MemoryLedger> ledger = nullptr);
-  ~DatasetMetadataReader();
-  FileMetadata Read(const File&);
- private:
-  struct State;
-  std::unique_ptr<State> state_;
+// The end of a file, read but not decoded.
+struct Footer {
+  std::unique_ptr<uint8_t[]> bytes;
+  uint32_t length;
+  int64_t start;
 };
+Footer ReadFooter(const File&);
+// Decodes the footers of one data set. The first file sets the column order when no
+// projection is supplied. Then every other file must have the same columns.
+std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
+                                        const std::shared_ptr<MemoryLedger>&, const Share& = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -143,5 +143,5 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, Val
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
-                          bool require_all = false, std::shared_ptr<MemoryLedger> ledger = nullptr);
+                          const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {});
 }  // namespace quixote::detail::parquet_scan

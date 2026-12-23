@@ -363,7 +363,7 @@ void ColumnsOnDemand(const std::vector<std::byte>& file) {
   for (int round = 0; round < 50; ++round) {
     const auto ledger = std::make_shared<quixote::detail::MemoryLedger>();
     {
-      const auto metadata = ReadMetadata(MemoryFile(file), {}, false, ledger);
+      const auto metadata = ReadMetadata(MemoryFile(file), {}, ledger);
       const auto before = ledger->stats().metadata_logical_bytes;
       CHECK(before >= metadata.footer_bytes);
       const auto width = metadata.schema.fields.size();

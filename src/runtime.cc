@@ -990,6 +990,28 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
   runtime->Pump();
   return query;
 }
+
+void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work) {
+  const auto& cpu = *binding.runtime->state_->cpu;
+  helpers = std::min(helpers, cpu.capacity() - 1);
+  struct Drain {
+    std::shared_ptr<QueryState> query;
+    ~Drain() {
+      if (!query) return;
+      query->Cancel();
+      try { query->Wait(); } catch (...) {}  // The caller did the work, or reports its own error.
+    }
+  } drain;
+  if (helpers && !cpu.IsWorker()) {
+    // Room for the contexts of any number of helpers.
+    constexpr uint64_t grant = 64 << 10;
+    try {
+      drain.query = Start(binding, [&work](QueryState&, std::size_t) { work(); return InvokeResult::Finished; },
+                          grant, {}, helpers, grant);
+    } catch (const EngineError&) {}  // A closed runtime, for example. The caller works alone.
+  }
+  work();
+}
 }  // namespace quixote::detail
 
 namespace quixote {

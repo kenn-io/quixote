@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <functional>
 #include <optional>
 #include "scan.h"
 
 namespace quixote::detail::parquet_scan {
+// Runs `work` here and on up to `helpers` other threads, which take tasks from the same counter.
+using Share = std::function<void(size_t helpers, const std::function<void()>& work)>;
+
 // Private storage boundary; implementations perform exact positional reads.
 class File {
  public:
@@ -17,5 +21,6 @@ class File {
 std::shared_ptr<File> OpenFile(const std::string& path);
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
-    std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows);
+    std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
+    const Share& = {});
 }  // namespace quixote::detail::parquet_scan
