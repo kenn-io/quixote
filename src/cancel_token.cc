@@ -11,16 +11,22 @@
 
 namespace quixote {
 namespace detail {
+static void RunCallback(const std::function<void()>& callback) noexcept {
+  try { callback(); }
+  catch (...) {}  // nobody here could handle it, and the token is cancelled all the same
+}
 struct CancelEntry {
   explicit CancelEntry(std::function<void()> value) : callback(std::move(value)) {}
-  void Run() noexcept {
-    try { callback(); }
-    catch (...) {}  // nobody here could handle it, and the token is cancelled all the same
-  }
   std::function<void()> callback;
   std::thread::id runner;  // while it runs
 };
 struct CancelState {
+  bool IsCancelled() const noexcept {
+    for (auto* state = this; state; state = state->outer.get())
+      if (state->cancelled) return true;
+    return false;
+  }
+  std::shared_ptr<const CancelState> outer;
   std::atomic<bool> cancelled{false};
   std::mutex mutex;  // guards what follows and the runners
   std::condition_variable returned;
@@ -28,7 +34,10 @@ struct CancelState {
   std::shared_ptr<CancelState> next_to_tell;  // for the one that cancelled it, see CancelledTokens
 };
 
-CancelSource::CancelSource() { token_.state_ = std::make_shared<CancelState>(); }
+CancelSource::CancelSource(const CancelToken& outer) {
+  token_.state_ = std::make_shared<CancelState>();
+  token_.state_->outer = outer.state_;
+}
 
 void CancelSource::Cancel(CancelledTokens& to_tell) noexcept {
   auto& state = token_.state_;
@@ -51,7 +60,9 @@ void CancelledTokens::Tell() noexcept {
         state->waiting.pop_back();
         entry->runner = std::this_thread::get_id();
       }
-      entry->Run();
+      RunCallback(entry->callback);
+      // What it owns goes away before anybody hears that it has returned.
+      entry->callback = nullptr;
       {
         std::lock_guard lock(state->mutex);
         entry->runner = {};
@@ -62,11 +73,15 @@ void CancelledTokens::Tell() noexcept {
 }
 }  // namespace detail
 
-bool CancelToken::cancelled() const noexcept { return state_ && state_->cancelled; }
+bool CancelToken::cancelled() const noexcept { return state_ && state_->IsCancelled(); }
 
 CancelCallback CancelToken::OnCancel(std::function<void()> callback) const {
   CancelCallback held;
   if (!state_ || !callback) return held;
+  if (cancelled()) {  // needs no memory
+    detail::RunCallback(callback);
+    return held;
+  }
   auto entry = std::make_shared<detail::CancelEntry>(std::move(callback));
   {
     std::lock_guard lock(state_->mutex);
@@ -77,7 +92,7 @@ CancelCallback CancelToken::OnCancel(std::function<void()> callback) const {
       return held;
     }
   }
-  entry->Run();
+  detail::RunCallback(entry->callback);
   return held;
 }
 

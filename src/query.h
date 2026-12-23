@@ -20,6 +20,8 @@ class Collection {
   bool WaitFor(std::chrono::milliseconds duration);
   Table Finish();
   void Cancel();
+  // Cancels it from any thread, also while another one is in Finish().
+  std::function<void()> Canceller() const;
   void Close();
  private:
   friend struct QueryAccess;

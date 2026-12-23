@@ -3707,8 +3707,15 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
                     const std::vector<BoundParam>& params,
                     const TableResolver& resolver,
                     std::optional<int64_t> statement_time_us) {
-  return detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     return PlanAs(statement, session, stmt, tables, params, resolver, statement_time_us);
+  });
+}
+
+Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
+               const TableResolver& resolver) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return PlanAs(statement, session, ParseStatement(text), tables, {}, resolver, std::nullopt);
   });
 }
 
@@ -4243,7 +4250,7 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const TableResolver& resolver) {
   const auto* ex = std::get_if<ExplainAst>(&stmt.body);
   if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
-  return detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     return PlanExplainedAs(statement, session, *ex, tables, params, resolver);
   });
 }
@@ -4256,17 +4263,21 @@ Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfil
 static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
-                                    const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
+                                    const TableResolver& resolver, std::optional<int64_t> statement_time_us,
+                                    bool& query_started) {
   auto check_cancelled = [&] {
-    if (cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+    if (cancelled()) detail::ThrowCancelled();
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
+    query_started = true;
     auto running = detail::QueryAccess::StartCollect(q, opts);
+    // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
+    const auto on_cancel = statement.token().OnCancel(running.Canceller());
     if (cancelled()) {
       running.Cancel();
       (void)running.Finish();
-      throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      detail::ThrowCancelled();
     }
     return running.Finish();
   };
@@ -4398,7 +4409,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     switch (cat->Rewrite(*prepared.stored.target.db, prepared.stored.target.schema, table_name, prepared.stored.version,
                          std::move(*rows), cancelled)) {
       case Status::Ok: break;
-      case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      case Status::Cancelled: detail::ThrowCancelled();
       case Status::Changed:
         Fail(pos, "table " + table_name + " changed while it was being rewritten; run the statement again");
     }
@@ -4422,7 +4433,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     switch (cat->Ingest(*prepared.target.db, prepared.target.schema, ins->name, std::move(*rows),
                         detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
       case Status::Ok: break;
-      case Status::Cancelled: throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+      case Status::Cancelled: detail::ThrowCancelled();
       case Status::NotFound: Fail(ins->pos, "table does not exist: " + ins->name);
       case Status::AlreadyExists:
       case Status::SchemaMismatch: Fail(ins->pos, "table " + ins->name + " changed while rows were inserted");
@@ -4458,13 +4469,37 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& statement, Se
     st.table_resolver = active_resolver;
     Query planned = PlanQuery(st, *cp->query).query;
     check_cancelled();
+    query_started = true;
     auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
+    const auto on_cancel = statement.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
     (void)running.Finish();
     return {std::nullopt, -1};
   }
 
   throw EngineError(ErrorCode::Internal, "unhandled SQL statement kind");
+}
+
+static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Session& session, const StatementAst& stmt,
+                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
+                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
+                                     const TableResolver& resolver, std::optional<int64_t> statement_time_us) {
+  detail::ActiveStatement statement(session, script);
+  const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
+  const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
+                     std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
+  bool query_started = false;
+  try {
+    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_started);
+    // One that writes has decided when it published.
+    if (reads) statement.Finish();
+    return result;
+  } catch (...) {
+    // An error of planning can have come from a cancel. From when its query starts, the statement says itself
+    // whether it was cancelled first.
+    if (!query_started) statement.Check();
+    throw;
+  }
 }
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
@@ -4474,25 +4509,19 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::function<bool()>& cancelled,
                                     const TableResolver& resolver,
                                     std::optional<int64_t> statement_time_us) {
-  const auto execute = [&](const detail::ActiveStatement& statement) {
-    const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
-    return ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us);
-  };
-  const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
-                     std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
-  return reads ? detail::ActiveStatement::Read(session, execute) : execute(detail::ActiveStatement(session));
+  return ExecuteOne(nullptr, session, stmt, tables, options, params, cancelled, resolver, statement_time_us);
 }
 
-SqlExecutionResult ExecuteScript(Session& session, const std::vector<StatementAst>& statements,
-                                 const std::map<std::string, Query>& tables, ExecutionOptions options,
-                                 const TableResolver& resolver) {
-  // Each statement is one of its own. This one stands for all, so that a cancel between two of them counts.
+SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const std::map<std::string, Query>& tables,
+                                 ExecutionOptions options, const TableResolver& resolver) {
+  // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
+  // one or between two of them counts.
   const detail::ActiveStatement script(session);
+  const auto statements = ParseScript(text);
+  if (statements.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
   SqlExecutionResult last;
-  for (const auto& statement : statements) {
-    script.Check();
-    last = ExecuteStatement(session, statement, tables, options, {}, {}, resolver);
-  }
+  for (const auto& statement : statements)
+    last = ExecuteOne(&script, session, statement, tables, options, {}, {}, resolver, std::nullopt);
   return last;
 }
 
@@ -4779,13 +4808,13 @@ std::vector<std::optional<Type>> PlanForTypes(
     const std::map<std::string, Query>& tables,
     const std::vector<BoundParam>& params,
     const std::vector<std::optional<BoundParam>>* known_params) {
-  return detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     return PlanForTypesAs(statement, session, stmt, tables, params, known_params);
   });
 }
 
 void ValidateStatement(const Session& session, const StatementAst& stmt, const std::vector<BoundParam>& params) {
-  detail::ActiveStatement::Read(session, [&](const detail::ActiveStatement& statement) {
+  detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
     auto types = PlanForTypesAs(statement, session, stmt, {}, params, nullptr);
     if (!params.empty() || stmt.param_count == 0) return types;
     std::vector<BoundParam> typed_nulls(stmt.param_count);
@@ -4830,8 +4859,7 @@ Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveSt
 namespace quixote {
 
 Query Session::Sql(std::string_view sql_text, const SqlCatalog& tables) const {
-  auto stmt = sql::ParseStatement(sql_text);
-  return sql::PlanStatement(*this, stmt, tables);
+  return sql::PlanText(*this, sql_text, tables);
 }
 
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables) {
@@ -4839,9 +4867,7 @@ SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog&
 }
 
 SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables, ExecutionOptions options) {
-  auto stmts = sql::ParseScript(sql_text);
-  if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
-  return sql::ExecuteScript(*this, stmts, tables, options);
+  return sql::ExecuteScript(*this, sql_text, tables, options);
 }
 
 }  // namespace quixote

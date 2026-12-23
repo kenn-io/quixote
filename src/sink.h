@@ -32,6 +32,8 @@ class SinkExecution {
   bool WaitFor(std::chrono::milliseconds);
   std::optional<QueryProfile> Finish();
   void Cancel();
+  // Cancels it from any thread, also while another one is in Finish().
+  std::function<void()> Canceller() const;
   void Close();
  private:
   friend struct QueryAccess;

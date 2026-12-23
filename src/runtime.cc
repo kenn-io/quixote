@@ -672,12 +672,13 @@ struct RuntimeState : MemoryObserver {
   // other. `also` runs in that step.
   template <class F>
   void DecideCancel(const SessionState* session, CancelledTokens& to_tell, F also) noexcept {
-    statements.Cancel(session, to_tell, [&] {
-      std::lock_guard lock(mutex);
-      also();
-      for (const auto& query : queries)
-        if (!session || query->session_id_ == session->id) CancelLocked(*query);
-    });
+    // Both locks come first. Whoever sees a token cancelled and then starts something waits until all is decided.
+    const auto listed = statements.Lock();
+    std::lock_guard lock(mutex);
+    also();
+    statements.CancelLocked(session, to_tell);
+    for (const auto& query : queries)
+      if (!session || query->session_id_ == session->id) CancelLocked(*query);
   }
 
   void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
@@ -1174,7 +1175,7 @@ std::vector<CatalogEntry> Session::ListTables() const {
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {
-  return detail::ActiveStatement::Read(*this, [&](const detail::ActiveStatement& statement) {
+  return detail::ActiveStatement::Plan(*this, [&](const detail::ActiveStatement& statement) {
     const auto snapshot = state_->catalog->Snapshot();
     const auto temp = snapshot.FindTemp(name);
     const auto object = temp ? temp : snapshot.FindMain("", name);
@@ -1186,6 +1187,7 @@ Schema Session::GetTableSchema(std::string_view name) const {
 namespace detail {
 ActiveStatements& RuntimeAccess::Statements(const Session& session) { return session.runtime_->state_->statements; }
 const SessionState* RuntimeAccess::State(const Session& session) noexcept { return session.state_.get(); }
+bool RuntimeAccess::IsForkedChild(const Session& session) noexcept { return session.runtime_->state_->IsForkedChild(); }
 void RuntimeAccess::CheckOpen(const Session& session) {
   if (session.runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   if (session.state_->closed) throw EngineError(ErrorCode::Invalid, "session is closed");

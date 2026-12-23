@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "cancel_token.h"
 #include "sql/catalog.h"
 
 #include <atomic>
@@ -288,7 +289,7 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   auto& target = temporary ? *temp : *database;
   std::lock_guard lock(target.mutex_);
-  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  if (cancelled && cancelled()) ThrowCancelled();
   if (existing != Existing::Replace && target.entries_->count(target.MakeKey(target.default_schema(), name))) {
     if (existing == Existing::Skip) return false;
     throw EngineError(ErrorCode::Invalid, "catalog object already exists: " + name);
@@ -339,7 +340,7 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
   previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
@@ -361,7 +362,7 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
   if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);

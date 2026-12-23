@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <quixote/error.h>
 #include <quixote/sql.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <iostream>
-#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -44,12 +45,17 @@ class RemoteCatalog : public Catalog {
     // Ends the wait below if the statement is cancelled. After this line the callback cannot outlive the
     // request, because `on_cancel` is destroyed first.
     const auto on_cancel = context.cancel().OnCancel([&] { request.Abort(); });
-    asked.count_down();
+    Announce();
+    // After a cancel, the statement ends as cancelled whatever this throws.
     if (!request.WaitForAnswer(30s)) throw std::runtime_error("no answer from the catalog server");
     // With an answer, this would return a query of `context.session()`, for example from FromSource().
     return std::nullopt;
   }
-  std::latch asked{1};
+  void Announce() {
+    asked = true;
+    asked.notify_all();
+  }
+  std::atomic<bool> asked{false};
 };
 
 int main() {
@@ -59,13 +65,22 @@ int main() {
 
   // Stands for a user who presses Cancel while the statement waits for the server.
   std::thread user([&] {
-    catalog->asked.wait();
+    catalog->asked.wait(false);
     session.Cancel();
   });
+  bool cancelled = false;
   try {
     (void)session.Sql("SELECT * FROM remote.public.orders");
+    std::cerr << "expected a cancel\n";
   } catch (const EngineError& error) {
-    if (error.code() == ErrorCode::Cancelled) std::cout << "cancelled\n";
+    cancelled = error.code() == ErrorCode::Cancelled;
+    if (!cancelled) std::cerr << error.what() << '\n';
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
   }
+  // The statement can have failed before it asked the catalog. The thread must not wait for ever then.
+  catalog->Announce();
   user.join();
+  if (!cancelled) return 1;
+  std::cout << "cancelled\n";
 }

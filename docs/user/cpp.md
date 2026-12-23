@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:42:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:11:58Z" }
 ---
 
 # C++
@@ -232,14 +232,16 @@ The program prints `cancelled`.
 - **How long it stays.** Keep the object that `OnCancel` returns. Its destructor takes
   the callback back, and waits if the callback runs at that moment. After that you can
   free what the callback uses. Do not destroy it under a lock that the callback takes.
-- **Statements inside a lookup.** SQL that your function plans to find its answer is
-  cancelled together with the statement that asked.
+- **Statements inside a lookup.** `Sql` and `Execute` that your function calls to find
+  its answer are cancelled together with the statement that asked, on any session. This
+  holds for calls on the thread on which Quixote called your function. A query of another
+  session that you run yourself, with `Collect()` for example, is not cancelled.
 - **Timeouts.** Set your own as well. Nobody may be there to cancel.
 - **`Close()`** cancels a lookup but does not wait for it. Before you destroy the
   session, wait for the threads that still use it.
 
-For a library that takes a `std::stop_token`, keep a `std::stop_source` beside the
-callback:
+For a library that takes a `std::stop_token`, keep a `std::stop_source` and declare it
+before the callback:
 
 ```cpp
 std::stop_source source;

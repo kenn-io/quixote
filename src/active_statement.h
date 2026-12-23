@@ -12,19 +12,13 @@ struct SessionState;
 // The SQL statements of a runtime that are planned or executed now.
 class ActiveStatements {
  public:
-  // Cancels the statements of `session`, or all of them if it is null. `also` runs in the same step. It
-  // cancels the queries, and can close the session or the runtime, so that no statement starts any more.
-  // What starts later is not affected. The caller tells the host after it has released its locks.
-  template <class F>
-  void Cancel(const SessionState* session, CancelledTokens& to_tell, F also) noexcept {
-    std::lock_guard lock(mutex_);
-    CancelLocked(session, to_tell);
-    also();
-  }
+  // While this is held, no statement starts or ends.
+  [[nodiscard]] std::unique_lock<std::mutex> Lock() noexcept { return std::unique_lock(mutex_); }
+  // Cancels the statements of `session`, or all of them if it is null. Needs the lock.
+  void CancelLocked(const SessionState* session, CancelledTokens& to_tell) noexcept;
 
  private:
   friend class ActiveStatement;
-  void CancelLocked(const SessionState* session, CancelledTokens& to_tell) noexcept;
   std::mutex mutex_;
   ActiveStatement* first_ = nullptr;
 };
@@ -34,15 +28,19 @@ class ActiveStatements {
 // Session::Cancel() could stop. It finds the statement instead.
 class ActiveStatement {
  public:
-  // Comes before the snapshot of the catalog that the statement reads. Throws if the session or the runtime
-  // is closed.
-  explicit ActiveStatement(const Session& session);
+  // Comes before the text is parsed and before the snapshot of the catalog that the statement reads. Throws if
+  // the session or the runtime is closed. Each statement of a script is part of `script`.
+  explicit ActiveStatement(const Session& session, const ActiveStatement* script = nullptr);
   ~ActiveStatement();
   ActiveStatement(const ActiveStatement&) = delete;
   ActiveStatement& operator=(const ActiveStatement&) = delete;
 
-  bool cancelled() const noexcept { return context_.cancel().cancelled(); }
-  void Check() const;  // throws if cancelled
+  const CancelToken& token() const noexcept { return context_.cancel(); }
+  bool cancelled() const noexcept { return token().cancelled(); }
+  // Throws if cancelled. That needs no memory, which can be why somebody cancels.
+  void Check() const;
+  // Ends the statement, or throws if it was cancelled before.
+  void Finish();
 
   // Runs `ask(context)`, a call to the host, and returns its answer. If the statement is cancelled before or
   // meanwhile, it throws that, whatever the host returned or threw.
@@ -60,13 +58,13 @@ class ActiveStatement {
     }
   }
 
-  // Runs all of a statement that only reads. Whether it was cancelled is decided at its end, also if that is
-  // an error. One that writes decides it when it publishes instead.
+  // Plans something as one statement. Whether it was cancelled is decided at its end, also if that is an error,
+  // which can have come from the cancel.
   template <class F>
-  static auto Read(const Session& session, F run) {
+  static auto Plan(const Session& session, F plan) {
     ActiveStatement statement(session);
     try {
-      auto result = run(statement);
+      auto result = plan(statement);
       statement.Finish();
       return result;
     } catch (...) {
@@ -89,7 +87,6 @@ class ActiveStatement {
     const ActiveStatement* previous_;
   };
   void Leave() noexcept;
-  void Finish();  // ends the statement, or throws if it was cancelled before
 
   ActiveStatements& all_;
   const SessionState* const session_;

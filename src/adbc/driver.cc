@@ -1434,30 +1434,31 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
-    const detail::ActiveStatement statement(*conn->session);
-    const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
-    const auto folded_name = detail::FoldAscii(name);
-    const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};
-    const auto check_version = [&](const detail::DatabaseCatalog::Version& ver, bool is_temp) {
-      const auto& db = is_temp ? snapshot.temp_catalog : snapshot.main_catalog;
-      if (catalog && detail::FoldAscii(db->default_catalog()) != folded_catalog) return false;
-      auto it = ver->end();
-      if (catalog && !db_schema) {
-        // A catalog alone can match a table in any of its schemas.
-        it = std::ranges::find_if(*ver, [&](const auto& entry) { return entry.first.second == folded_name; });
-      } else {
-        it = ver->find({detail::FoldAscii(db_schema ? db_schema : db->default_schema()), folded_name});
-      }
-      if (it == ver->end()) return false;
-      const auto& obj = it->second;
-      if (obj.kind() == CatalogObjectKind::View)
-        detail::interop::WriteSchema(sql::ResolveCatalogObjectSchema(*conn->session, statement, snapshot, obj, is_temp), schema);
-      else
-        detail::interop::WriteSchema(obj.table_schema(), schema);
-      return true;
-    };
-    if (check_version(snapshot.temp, true) || check_version(snapshot.main, false)) return;
-    Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
+    const auto found = detail::ActiveStatement::Plan(*conn->session, [&](const detail::ActiveStatement& statement) {
+      const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
+      const auto folded_name = detail::FoldAscii(name);
+      const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};
+      const auto find = [&](const detail::DatabaseCatalog::Version& ver, bool is_temp) -> std::optional<Schema> {
+        const auto& db = is_temp ? snapshot.temp_catalog : snapshot.main_catalog;
+        if (catalog && detail::FoldAscii(db->default_catalog()) != folded_catalog) return {};
+        auto it = ver->end();
+        if (catalog && !db_schema) {
+          // A catalog alone can match a table in any of its schemas.
+          it = std::ranges::find_if(*ver, [&](const auto& entry) { return entry.first.second == folded_name; });
+        } else {
+          it = ver->find({detail::FoldAscii(db_schema ? db_schema : db->default_schema()), folded_name});
+        }
+        if (it == ver->end()) return {};
+        const auto& obj = it->second;
+        if (obj.kind() != CatalogObjectKind::View) return obj.table_schema();
+        return sql::ResolveCatalogObjectSchema(*conn->session, statement, snapshot, obj, is_temp);
+      };
+      auto table = find(snapshot.temp, true);
+      if (!table) table = find(snapshot.main, false);
+      if (!table) Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
+      return *table;
+    });
+    detail::interop::WriteSchema(found, schema);
   });
 }
 

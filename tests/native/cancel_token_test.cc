@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // CancelToken and CancelCallback, which tell host code that nobody needs its answer any more.
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -11,6 +13,7 @@
 #include <vector>
 
 #include "check.h"
+#include "failing_new.h"
 #include "quixote/bind_context.h"
 #include "cancel_token.h"
 
@@ -110,6 +113,31 @@ void TakingBackWaitsForARunningCallback() {
   }
 }
 
+// A callback lets go of what it owns as soon as it has run, and before anybody hears that it has. Otherwise the
+// thread that cancels could still destroy it after the host has taken the callback back and freed the rest.
+void CallbacksLetGoOfWhatTheyOwn() {
+  detail::CancelSource source;
+  auto owned = std::make_shared<int>(0);
+  const std::weak_ptr<int> alive = owned;
+  const auto held = source.token().OnCancel([owned = std::move(owned)] {});
+  CHECK(!alive.expired());
+  Cancel(source);
+  CHECK(alive.expired());  // although `held` is still here
+}
+
+// Giving up must work in particular when memory is short.
+void ALateCallbackNeedsNoMemory() {
+  detail::CancelSource source;
+  Cancel(source);
+  int calls = 0;
+  std::function<void()> callback = [&calls] { ++calls; };
+  FailNewAfter(0);
+  try { const auto held = source.token().OnCancel(std::move(callback)); }
+  catch (const std::bad_alloc&) { calls = -100; }
+  FailNewAfter(-1);
+  CHECK(calls == 1);
+}
+
 void ACallbackCanTakeItselfBack() {
   detail::CancelSource source;
   int calls = 0;
@@ -155,6 +183,8 @@ int main() {
     TokensWithoutASourceStayQuiet();
     TakenBackCallbacksDoNotRun();
     TakingBackWaitsForARunningCallback();
+    CallbacksLetGoOfWhatTheyOwn();
+    ALateCallbackNeedsNoMemory();
     ACallbackCanTakeItselfBack();
     ExceptionsAreIgnored();
     AStandardTokenCanFollow();

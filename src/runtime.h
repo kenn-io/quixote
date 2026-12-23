@@ -113,6 +113,7 @@ struct RuntimeAccess {
   static const SessionState* State(const Session& session) noexcept;
   // Throws if the session or its runtime is closed. The lock of the statements is held.
   static void CheckOpen(const Session& session);
+  static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));

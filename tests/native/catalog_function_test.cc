@@ -6,6 +6,7 @@
 #include <functional>
 #include <iostream>
 #include <latch>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "active_statement.h"
 #include "array_fixture.h"
 #include "failing_new.h"
 #include "quixote/error.h"
@@ -571,9 +573,13 @@ void EachStatementHasItsOwnToken() {
   std::atomic<int> told{0};
   const auto canceller = std::this_thread::get_id();
   f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
-    const auto callback = context.cancel().OnCancel([&] { told += std::this_thread::get_id() == canceller; });
+    std::latch over{1};
+    const auto callback = context.cancel().OnCancel([&] {
+      told += std::this_thread::get_id() == canceller;
+      over.count_down();
+    });
     entered.count_down();
-    WaitForCancel(context.cancel());
+    over.wait();
     return std::nullopt;
   });
   Planning first([&] { (void)f.session.Sql("SELECT * FROM remote.data.t"); });
@@ -639,9 +645,10 @@ void EachStatementHasItsOwnToken() {
   CHECK(Values(other.Sql("SELECT id FROM remote.s.t").Collect()) == Cells{5});
 }
 
-// Gives its row only after it was released, and fails if it was cancelled before.
+// Gives its row only after it was released, and fails if it was cancelled before. A cancel can release it too.
 class HeldSource final : public BatchSource {
  public:
+  explicit HeldSource(bool until_cancel = false) : until_cancel_(until_cancel) {}
   const Schema& schema() const override { return kReviews; }
   std::optional<Batch> Next() override {
     if (given_) return {};
@@ -651,12 +658,35 @@ class HeldSource final : public BatchSource {
     given_ = true;
     return FixtureBatch(kReviews, {{7}, {7}});
   }
-  void RequestCancel() noexcept override { cancelled = true; }
+  void RequestCancel() noexcept override {
+    cancelled = true;
+    if (until_cancel_) release.count_down();
+  }
   std::latch entered{1}, release{1};
   std::atomic<bool> cancelled{false};
  private:
+  const bool until_cancel_;
   bool given_ = false;
 };
+
+// A lookup can run a statement of another session for its answer. Its query is cancelled with the lookup.
+void CancelReachesAQueryOfAnotherSession() {
+  Fixture f;
+  Session helper(f.runtime, 16 << 20);
+  for (const std::string text : {"SELECT id FROM held", "CREATE TABLE copied AS SELECT id FROM held", "INSERT INTO kept SELECT id FROM held"}) {
+    helper.Execute("CREATE OR REPLACE TABLE kept AS SELECT 1::BIGINT AS id");
+    const auto source = std::make_shared<HeldSource>(true);
+    f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) -> std::optional<Query> {
+      helper.Execute(text, {{"held", helper.FromSource(source)}});
+      return std::nullopt;
+    });
+    Planning planning([&] { (void)f.session.Sql("SELECT * FROM remote.s.t"); });
+    source->entered.wait();
+    f.session.Cancel();
+    CHECK(planning.Join() == ErrorCode::Cancelled);  // only the cancel ends the source
+    CHECK(Values(helper.Sql("SELECT count(*) FROM kept").Collect()) == Cells{1});
+  }
+}
 
 // Cancel() decides in one step what it cancels. Then it tells the host, without a lock, and that can take a
 // while. What ends or starts meanwhile does not change the decision.
@@ -664,7 +694,7 @@ void CancelDecidesBeforeItTells(bool told_first) {
   Fixture f;
   const auto query_before = std::make_shared<HeldSource>(), query_later = std::make_shared<HeldSource>();
   std::latch told_entered{1}, slow_entered{1}, slow_release{1}, later_entered{1}, later_release{1};
-  std::atomic<bool> later_told{false};
+  std::atomic<bool> later_told{false}, kept_known{false};
   std::atomic<int> kept_told{0};
   CancelToken kept_token;
   CancelCallback kept;
@@ -672,11 +702,12 @@ void CancelDecidesBeforeItTells(bool told_first) {
   std::optional<Planning> planned_before, planned_later, ran_before, ran_later;
   f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto table) -> std::optional<Query> {
     if (table == "told") {
+      std::latch over{1};
       const auto callback = context.cancel().OnCancel([&] {
         // The host is told. A statement that was planned before the cancel gets its answer now ...
         slow_release.count_down();
         before = planned_before->Join();
-        CHECK(kept_token.cancelled());
+        kept_known = kept_token.cancelled();
         // ... and a statement and a query begin.
         planned_later.emplace([&] { CHECK(f.Run("SELECT id FROM remote.s.later") == Cells{7}); });
         ran_later.emplace([&] {
@@ -685,9 +716,10 @@ void CancelDecidesBeforeItTells(bool told_first) {
         });
         later_entered.wait();
         query_later->entered.wait();
+        over.count_down();
       });
       told_entered.count_down();
-      WaitForCancel(context.cancel());
+      over.wait();
       return std::nullopt;
     }
     if (table == "slow") {
@@ -722,7 +754,7 @@ void CancelDecidesBeforeItTells(bool told_first) {
   query_before->release.count_down();
   query_later->release.count_down();
   CHECK(told->Join() == ErrorCode::Cancelled);
-  CHECK(before == ErrorCode::Cancelled);  // although it had its answer
+  CHECK(before == ErrorCode::Cancelled && kept_known);  // although it had its answer
   CHECK(kept_told == 1);
   CHECK(ran_before->Join() == ErrorCode::Cancelled && query_before->cancelled);
   CHECK(!planned_later->Join() && !later_told);
@@ -761,8 +793,77 @@ class CancelsAtTheEnd final : public BatchSource {
   bool given_ = false;
 };
 
-// A statement that only reads decides at its end whether it was cancelled, also if the end is an error. One
-// that writes decides it when it publishes.
+// Fails like a file that cannot be read. The query then stops its sources, and only this cancels the session.
+class FailsThenCancels final : public BatchSource {
+ public:
+  explicit FailsThenCancels(Session& session) : session_(session) {}
+  const Schema& schema() const override { return kReviews; }
+  std::optional<Batch> Next() override { throw EngineError(ErrorCode::IO, "cannot read the file"); }
+  void RequestCancel() noexcept override {
+    if (!stopped.exchange(true)) session_.Cancel();
+  }
+  std::atomic<bool> stopped{false};
+ private:
+  Session& session_;
+};
+
+// The error of a query is about the query. A cancel that comes later does not hide it.
+void AQueryKeepsItsFirstError() {
+  Fixture f;
+  f.session.Execute("CREATE TABLE t AS SELECT 1::BIGINT AS id");
+  for (const std::string text : {"SELECT id, rating FROM broken", "EXPLAIN ANALYZE SELECT id, rating FROM broken",
+                                 "CREATE TABLE copied AS SELECT id, rating FROM broken", "INSERT INTO t SELECT id FROM broken"}) {
+    const auto source = std::make_shared<FailsThenCancels>(f.session);
+    const SqlCatalog tables{{"broken", f.session.FromSource(source)}};
+    const auto message = Fails(ErrorCode::IO, [&] { f.session.Execute(text, tables); });
+    if (!message.ends_with("cannot read the file")) throw std::runtime_error("got: " + message);
+    CHECK(source->stopped);
+  }
+  CHECK(f.Run("SELECT count(*) FROM t") == Cells{1});
+}
+
+// Whoever sees that a statement is cancelled can start something new. The same cancel does not hit it, however
+// many statements it has yet to mark.
+void WhatFollowsACancelIsNotHit() {
+  Fixture f;
+  const auto query = f.session.FromTable(Reviews({7}, {4}));
+  std::list<detail::ActiveStatement> others;
+  for (int i = 0; i < 2000; ++i) others.emplace_back(f.session);
+  for (int run = 0; run < 20; ++run) {
+    // The last one to begin is marked first.
+    const detail::ActiveStatement seen(f.session);
+    std::thread canceller([&] { f.session.Cancel(); });
+    while (!seen.cancelled()) {}
+    std::optional<ErrorCode> code;
+    try { (void)query.Collect(); }
+    catch (const EngineError& error) { code = error.code(); }
+    canceller.join();
+    CHECK(!code);
+  }
+}
+
+// Somebody may cancel because memory is short. The statement still says that it was cancelled.
+void ACancelNeedsNoMemory() {
+  Fixture f;
+  f.session.RegisterCatalog("remote", [&](const auto&, auto, auto) -> std::optional<Query> {
+    f.session.Cancel();
+    FailNewAfter(0);
+    return std::nullopt;
+  });
+  const std::string text = "SELECT * FROM remote.s.t";
+  const std::function<void()> statements[]{[&] { (void)f.session.Sql(text); }, [&] { f.session.Execute(text); }};
+  for (const auto& statement : statements) {
+    std::optional<ErrorCode> code;
+    try { statement(); }
+    catch (const EngineError& error) { code = error.code(); }
+    catch (const std::bad_alloc&) {}
+    FailNewAfter(-1);
+    CHECK(code == ErrorCode::Cancelled);
+  }
+}
+
+// A statement that only reads decides at its end whether it was cancelled, also if planning ends with an
+// error. One that writes decides it when it publishes.
 void TheEndDecidesForReads() {
   Fixture f;
   // Planning a file comes after the last chance that a lookup has, and before the error.
@@ -777,6 +878,9 @@ void TheEndDecidesForReads() {
     Fails(ErrorCode::Cancelled, [&] { f.session.Execute("EXPLAIN " + text); });
   }
   CHECK(planned == 4);
+  // A write that has not published anything takes the cancel for its end as well, and not a later error.
+  for (const std::string text : {"CREATE TABLE copied AS SELECT nosuch FROM read_parquet('x')", "CREATE VIEW w AS SELECT nosuch FROM read_parquet('x')"})
+    Fails(ErrorCode::Cancelled, [&] { f.session.Execute(text); });
 
   const auto source = f.session.FromSource(kReviews, [&](const ScanRequest&) { return std::make_shared<CancelsAtTheEnd>(f.session); });
   const SqlCatalog tables{{"held", source}};
@@ -796,6 +900,9 @@ void ClosedSessionsStartNoStatement() {
   FAILS_WITH("session is closed", f.session.Sql("SELECT 1"));
   FAILS_WITH("session is closed", f.session.Execute("SELECT 1"));
   FAILS_WITH("session is closed", f.session.Execute("EXPLAIN SELECT 1"));
+  // A statement begins before its text is read. A cancel during that would have nothing to stop otherwise.
+  FAILS_WITH("session is closed", f.session.Sql("this is no SQL"));
+  FAILS_WITH("session is closed", f.session.Execute("this is no SQL"));
   FAILS_WITH("session is closed", f.session.Execute("CREATE TABLE x AS SELECT 1 AS a"));
   FAILS_WITH("session is closed", f.session.GetTableSchema("t"));
   CHECK(f.session.ListTables().empty());
@@ -921,6 +1028,75 @@ void CancelBetweenTwoStatementsOfAScript() {
   f.session.Execute("CREATE TABLE next AS SELECT 1 AS x");
 }
 
+// When Cancel() has returned, a script changes nothing any more, wherever it was.
+void ACancelledScriptChangesNothingMore() {
+  Fixture f;
+  std::string script;
+  for (int i = 0; i < 40; ++i) script += "CREATE OR REPLACE TABLE t" + std::to_string(i) + " AS SELECT 1 AS x;";
+  for (int run = 0; run < 150; ++run) {
+    std::atomic<bool> begun{false};
+    Planning running([&] {
+      begun = true;
+      f.session.Execute(script);
+    });
+    while (!begun) std::this_thread::yield();
+    for (int spin = 0; spin < run * 40; ++spin) std::atomic_thread_fence(std::memory_order_seq_cst);
+    f.session.Cancel();
+    // This waits for a statement that is publishing.
+    const auto after_cancel = detail::CatalogAccess::Get(f.session)->Snapshot().main;
+    const auto code = running.Join();
+    // The script can also have begun only after the cancel, or have been over.
+    if (code) CHECK(code == ErrorCode::Cancelled && detail::CatalogAccess::Get(f.session)->Snapshot().main == after_cancel);
+  }
+}
+
+// A lookup asks another session, and that one asks its own host. The outer statement is cancelled, but telling
+// the host is stuck in a callback of a third one. The inner one knows all the same, and asks for nothing more.
+void ANestedStatementKnowsBeforeItIsTold() {
+  Fixture f;
+  Session helper(f.runtime, 16 << 20);
+  std::latch stuck_entered{1}, inside{1}, callback_runs{1}, go_on{1};
+  std::vector<std::string> asked;
+  bool inner_knew = false;
+  std::atomic<int> kept_told{0};
+  CancelCallback kept;
+  std::optional<ErrorCode> inner;
+  helper.RegisterCatalog("own", [&](const auto& context, auto, auto table) {
+    asked.emplace_back(table);
+    kept = context.cancel().OnCancel([&] { ++kept_told; });
+    inside.count_down();
+    callback_runs.wait();
+    inner_knew = context.cancel().cancelled();
+    return context.session().FromTable(Reviews({1}, {1}));
+  });
+  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto table) -> std::optional<Query> {
+    if (table == "stuck") {
+      const auto callback = context.cancel().OnCancel([&] {
+        callback_runs.count_down();
+        go_on.wait();
+      });
+      stuck_entered.count_down();
+      go_on.wait();
+      return std::nullopt;
+    }
+    try { (void)helper.Sql("SELECT * FROM own.s.first, own.s.second"); }
+    catch (const EngineError& error) { inner = error.code(); }
+    return std::nullopt;
+  });
+  // The host is told about the older statement first.
+  Planning stuck([&] { (void)f.session.Sql("SELECT * FROM remote.s.stuck"); });
+  stuck_entered.wait();
+  Planning outer([&] { (void)f.session.Sql("SELECT * FROM remote.s.nested"); });
+  inside.wait();
+  std::thread canceller([&] { f.session.Cancel(); });
+  CHECK(outer.Join() == ErrorCode::Cancelled);
+  CHECK(inner_knew && inner == ErrorCode::Cancelled && asked == Calls{"first"});
+  CHECK(kept_told == 1);  // by the statement itself, before it was gone
+  go_on.count_down();
+  canceller.join();
+  CHECK(stuck.Join() == ErrorCode::Cancelled);
+}
+
 void ClosingTheRuntimeReachesAWaitingLookup() {
   auto runtime = MakeTestRuntime({2, 2, 64 << 20});
   Session session(runtime, 16 << 20), other(runtime, 16 << 20);
@@ -1018,10 +1194,14 @@ int main() {
       {"no lock", LookupsHoldNoLock},                     {"cycles", CyclesAreReported},
       {"cancel", CancelReachesAWaitingLookup},            {"after cancel", NothingCountsAfterCancel},
       {"close", CloseReachesAWaitingLookup},              {"tokens", EachStatementHasItsOwnToken},
+      {"other session", CancelReachesAQueryOfAnotherSession},
       {"cancel decides", CancelDecidesBeforeItTells},     {"cancel between steps", CancelBetweenTheStepsOfAStatement},
       {"cancel at any time", CancelAtAnyTime},            {"other lookups", CancelReachesTheOtherLookups},
-      {"reads end", TheEndDecidesForReads},               {"closed", ClosedSessionsStartNoStatement},
+      {"reads end", TheEndDecidesForReads},               {"first error", AQueryKeepsItsFirstError},
+      {"after a cancel", WhatFollowsACancelIsNotHit},     {"no memory", ACancelNeedsNoMemory},
+      {"closed", ClosedSessionsStartNoStatement},
       {"objects", CatalogsAreObjects},                    {"script", CancelBetweenTwoStatementsOfAScript},
+      {"script stops", ACancelledScriptChangesNothingMore}, {"nested knows", ANestedStatementKnowsBeforeItIsTold},
       {"runtime close", ClosingTheRuntimeReachesAWaitingLookup},
       {"close drops", NoStatementMissesItsCatalog},
       {"close at any time", CloseAtAnyTime},              {"listing", ListingAsksNoHost},

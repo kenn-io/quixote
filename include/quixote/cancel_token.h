@@ -13,7 +13,8 @@ struct CancelState;
 }  // namespace detail
 
 // Holds a callback of CancelToken::OnCancel. Its destructor takes the callback back. If the callback runs on
-// another thread at that moment, the destructor waits until it has returned.
+// another thread at that moment, the destructor waits until it has returned. So do not destroy it under a lock
+// that the callback takes.
 class QUIXOTE_EXPORT CancelCallback {
  public:
   CancelCallback() = default;  // holds none

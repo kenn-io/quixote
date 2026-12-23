@@ -2,7 +2,7 @@
 type: Explanation
 title: "SQL frontend and ADBC 1.1 API design"
 description: "Design an analytical SQL frontend and ADBC 1.1 driver for Quixote."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:42:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:11:58Z" }
 ---
 
 # SQL frontend and ADBC 1.1 API design
@@ -143,21 +143,26 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   Looking up a name that the thread is already looking up is an error, as a cyclic
   view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
   catalogs, so it never asks one.
-- **Active statements** (`ActiveStatement`): the runtime lists each statement from before
-  its catalog snapshot until it ends, so that a cancel finds it while it is planned and
+- **Active statements** (`ActiveStatement`): the runtime lists each statement from
+  before it is parsed until it ends, so that a cancel finds it while it is planned and
   has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a
   Python program decide in one step what they cancel: they mark the statements and the
-  running queries under the lock of the list and then that of the scheduler. After that,
-  without a lock, they run the callbacks that host code gave to its `CancelToken`. What
-  starts meanwhile is not affected, and a callback runs even if its statement has ended
-  by then. The list has a lock of its own because the scheduler's is the busiest one.
-  Every call to the host during planning goes through `ActiveStatement::AskHost`, which
-  makes a cancelled statement fail whatever the host answers. A statement that only reads
-  decides at its end whether it was cancelled. One that writes decides under the lock of
-  the catalog, right before it publishes, so that a change in the catalog is never
-  reported as cancelled. A script is in the list as a whole too, for a cancel between two
-  of its statements. A statement that host code plans for its answer is linked to the
-  outer one. A closed session or runtime starts none.
+  running queries under the lock of the list and that of the scheduler. They take both
+  before the first mark, so that whoever sees a cancelled token and starts something
+  waits until the decision is complete. After that, without a lock, they run the
+  callbacks that host code gave to its `CancelToken`. What starts meanwhile is not
+  affected, and a callback runs even if its statement has ended by then. The list has a
+  lock of its own because the scheduler's is the busiest one. Every call to the host
+  during planning goes through `ActiveStatement::AskHost`, which makes a cancelled
+  statement fail whatever the host answers. A statement that only reads decides at its
+  end whether it was cancelled, also if planning ends with an error. A query that has
+  failed keeps its own error, even if a cancel follows. One that writes decides under
+  the lock of the catalog, right before it publishes, so that a change in the catalog is
+  never reported as cancelled. A script is in the list as a whole too, for a cancel
+  between two of its statements. These are part of it, as is a statement that host code
+  runs for its answer, also on another session: their tokens count as cancelled as soon
+  as the outer one is, and a query that they run is cancelled with them. A closed
+  session or runtime starts no statement.
 - **Host functions** (`Session::RegisterFunction`): kept by case-folded name in the same
   snapshot. `host_calls.cc` takes each call out of the SELECT list, after aliases in the
   list are resolved and before GROUP BY and later clauses read it, and adds a plan step
