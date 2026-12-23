@@ -104,6 +104,11 @@ def test_sql_text_goes_into_a_blob_column(session):
     session.execute("DROP TABLE dst")
 
 
+def test_sql_encode_and_decode_keep_the_offset_width(session):
+    got = pa.table(session.sql("SELECT encode(s) AS a, encode(large) AS b, decode(encode(s)) AS c, decode(encode(large)) AS d FROM t").collect())
+    assert got.schema.types == [pa.binary(), pa.large_binary(), pa.string(), pa.large_string()]
+
+
 def test_sql_random_bytes_survive_text(session, duck):
     source = random.Random(20261223)
     values = [None if source.random() < 0.1 else source.randbytes(source.choice([0, 1, 7, 12, 13, 40])) for _ in range(5000)]
