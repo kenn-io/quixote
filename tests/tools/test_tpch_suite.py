@@ -541,6 +541,19 @@ def test_busy_cpu_seconds_sums_the_named_cpus(tmp_path: Path):
     assert suite.busy_cpu_seconds([0], tmp_path / "missing") is None
 
 
+def test_a_result_records_the_clock_range_of_every_kind_of_core(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    assert suite.clock_ranges(tmp_path / "missing") == []
+    # Two fast cores and a slow one, as in processors with two kinds of cores.
+    for name, low, high in (("policy0", 605264, 5157895), ("policy1", 605264, 5157895), ("policy10", 605264, 3289474)):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "cpuinfo_min_freq").write_text(f"{low}\n")
+        (tmp_path / name / "cpuinfo_max_freq").write_text(f"{high}\n")
+    (tmp_path / "policy11").mkdir()  # A core that is switched off has no files.
+    assert suite.clock_ranges(tmp_path) == [[605, 3289], [605, 5158]]
+
+
 def test_temporary_files_do_not_go_into_memory(tmp_path: Path, monkeypatch):
     from benchmarks.tpch import suite
 

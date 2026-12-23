@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "temporal.h"
+#include "time_format.h"
 #include "cast_text.h"
 #include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
+#include "digest.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
@@ -893,6 +895,39 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                        static_cast<int64_t>(ReadLane(right, row)), expr.right->type,
                                        static_cast<IntervalUnit>(expr.value), out.values[row]);
           break;
+        case Op::Strftime: {
+          auto& value = out.building;
+          value.clear();
+          expr.time_format->Format(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, value);
+          out.strings[row] = out.built.Copy(value);
+          break;
+        }
+        case Op::Strptime:
+          failed = !expr.time_format->Parse(text_at(row), out.values[row]);
+          if (failed && expr.value) failed = valid = false;
+          break;
+        case Op::MakeDate: {
+          const Int128 year = ReadLane(left, row), month = ReadLane(right, row), day = ReadLane(other, row);
+          failed = month < 1 || month > 12 || day < 1 || day > DaysInMonth(year, static_cast<int64_t>(month));
+          if (failed) break;
+          const Int128 days = DaysFromCivil(year, static_cast<int64_t>(month), static_cast<int64_t>(day));
+          failed = days < INT32_MIN || days > INT32_MAX;
+          if (!failed) out.values[row] = static_cast<int64_t>(days);
+          break;
+        }
+        case Op::MakeTime: {
+          const Int128 hour = ReadLane(left, row), minute = ReadLane(right, row);
+          const double second = ToDouble(ReadLane(other, row), expr.otherwise->type);
+          // 60 seconds are the next minute, and 24:00:00 is the end of the day.
+          failed = hour < 0 || hour > 24 || minute < 0 || minute > 59 || !(second >= 0 && second < 61);
+          if (failed) break;
+          const int64_t micros = static_cast<int64_t>(hour * 60 + minute) * 60'000'000 +
+                                 static_cast<int64_t>(std::round(second * 1e6));
+          constexpr int64_t kDay = 86'400'000'000;
+          failed = expr.type == Type::Int64 ? micros > kDay : micros >= kDay;
+          if (!failed) out.values[row] = micros;
+          break;
+        }
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
@@ -956,7 +991,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Length: out.values[row] = count_utf8(text_at(row)); break;
         case Op::ByteLength: out.values[row] = text_at(row).size(); break;
         case Op::Trim: case Op::LTrim: case Op::RTrim:
-          out.strings[row] = TrimSpaces(text_at(row), expr.op != Op::RTrim, expr.op != Op::LTrim);
+          out.strings[row] =
+              expr.right ? TrimCharacters(text_at(row), *ReadString(right, row), expr.op != Op::RTrim, expr.op != Op::LTrim)
+                         : TrimSpaces(text_at(row), expr.op != Op::RTrim, expr.op != Op::LTrim);
           break;
         case Op::Concat: {
           const auto prefix = text_at(row);
@@ -1022,7 +1059,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                          !left.strings, max_bytes, literal_search, out);
           break;
         case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
-        case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
+        case Op::Substr:
+          out.strings[row] = !expr.right ? Substring(text_at(row), expr.value, expr.length)
+              : Substring(text_at(row), ReadLane(right, row), expr.otherwise ? ReadLane(other, row) : Int128{1} << 100);
+          break;
+        case Op::Slice: out.strings[row] = SliceString(text_at(row), ReadLane(right, row), ReadLane(other, row)); break;
         case Op::Left: {
           const auto n = ReadLane(right, row);
           const bool neg = n < 0;
@@ -1158,6 +1199,29 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           char buf[4];
           const size_t n = EncodeUtf8(static_cast<uint32_t>(cp), buf);
           out.strings[row] = out.built.Copy({buf, n});
+          break;
+        }
+        case Op::Hex: {
+          if (expr.left->type.integer_bits()) {
+            char digits[16];
+            const auto end = HexNumber(static_cast<uint64_t>(ReadLane(left, row)), digits);
+            out.strings[row] = out.built.Copy({digits, end});
+            break;
+          }
+          const auto text = text_at(row);
+          if (text.size() > max_bytes / 2) {
+            failed = true;
+            break;
+          }
+          char* dst = out.built.Allocate(2 * text.size());
+          HexBytes(text, dst);
+          out.strings[row] = {dst, 2 * text.size()};
+          break;
+        }
+        case Op::Md5: {
+          char* dst = out.built.Allocate(32);
+          Md5Digest(text_at(row), dst);
+          out.strings[row] = {dst, 32};
           break;
         }
         case Op::Translate: {

@@ -1265,6 +1265,62 @@ def test_spilled_join_order_with_parallel_writes(tmp_path, how):
             assert stats["peak_working_bytes"] <= 64 << 20 and not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("keys", [["i"], ["s"], ["i", "s"]], ids=["int32", "string", "two_keys"])
+@pytest.mark.parametrize("how", ["inner", "full", "anti"])
+def test_spilled_join_assigns_rows_on_several_contexts(tmp_path, how, keys):
+    # The limit leaves 2 MiB for each of 8 contexts, and partitions split again.
+    duckdb = pytest.importorskip("duckdb")
+    n = 200000
+
+    def table(name, step, null):
+        values = [None if i % null == 0 else 7 if i % 1009 == 0 else i * step for i in range(n)]
+        return pa.table({"i": pa.array(values, pa.int32()),
+                         "s": [None if v is None or v % 401 == 0 else f"key-{v}" for v in values],
+                         name: [f"{name}-{i}" for i in range(n)]})
+
+    probe, build = table("u", 3, 211), table("v", 1, 509)
+    columns = ["u"] if how == "anti" else ["u", "v"]
+    with duckdb.connect() as db:
+        db.register("p", probe)
+        db.register("b", build)
+        on = " AND ".join(f"p.{key} = b.{key}" for key in keys)
+        expected = db.sql(f"SELECT {', '.join(columns)} FROM p {how} JOIN b ON {on} ORDER BY ALL").to_arrow_table()
+    for workers in (1, 8):
+        with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
+                qe.Session(rt) as s:
+            query = s.from_arrow(probe).join(s.from_arrow(build), keys, how=how).select(*columns)
+            actual = pa.table(query.stream(memory_limit="16 MiB"))
+            assert actual.sort_by([(c, "ascending") for c in columns]).equals(expected)
+            stats = rt.stats()
+            assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
+            assert stats["peak_working_bytes"] <= 16 << 20 and not list(tmp_path.iterdir())
+
+
+def test_spilled_build_filters_its_probe_scan(tmp_path):
+    # Several contexts add build keys to one filter; a lost key would drop rows.
+    import os
+    import pyarrow.parquet as pq
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+
+    n = 600000
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": range(n), "u": range(n)}), path, row_group_size=50000)
+    build = pa.table({"k": [None if i % 509 == 0 else i * 7919 % n for i in range(0, n, 2)],
+                      "v": [f"build-{i}" for i in range(0, n, 2)]})
+    expected = sorted(k for k in build["k"].to_pylist() if k is not None)
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    for workers in (1, 8):
+        with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=spill.resolve()) as rt, \
+                qe.Session(rt) as s:
+            query = s.scan_parquet(path).join(s.from_arrow(build), "k").select("u", "v")
+            actual = pa.table(query.stream(memory_limit="32 MiB"))
+            assert sorted(actual["u"].to_pylist()) == expected
+            assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+
+
 def test_parallel_spill_writes_stop_at_the_quota(tmp_path):
     probe, build = spill_write_tables()
     for quota in ("64 KiB", "3 MiB", "9 MiB"):

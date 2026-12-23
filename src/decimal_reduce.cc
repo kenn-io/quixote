@@ -167,6 +167,7 @@ bool AccumulateDecimalChain(const BoundExpr& product, std::span<const Column> in
 namespace {
 // Bind() can produce distinct nodes for the same operand of two aggregates.
 bool SameDecimalOperand(const BoundExpr& a, const BoundExpr& b) {
+  CheckStack();
   if (&a == &b) return true;
   if (a.type != b.type || a.op != b.op || a.type.id() != TypeId::Decimal128) return false;
   switch (a.op) {

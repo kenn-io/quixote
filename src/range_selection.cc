@@ -13,6 +13,7 @@ namespace quixote::detail {
 namespace {
 bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_t begin,
                    FilterRanges& ranges, std::array<size_t, 4>& indices) {
+  CheckStack();
   if (expr.op == Op::And) {
     return AddComparison(*expr.left, input, begin, ranges, indices) &&
            AddComparison(*expr.right, input, begin, ranges, indices);
@@ -162,6 +163,7 @@ bool StringPredicate::Matches(std::string_view text) const {
 // An AND evaluates both arms on every input row. Splitting it into filters
 // evaluates later arms on survivors only, so keep checked expressions intact.
 bool IsNonThrowingScanExpr(const BoundExpr& e) {
+  CheckStack();
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: return true;
     case Op::Cast: {
@@ -207,6 +209,7 @@ std::shared_ptr<const BoundExpr> CommonStringKeys(const BoundExpr& disjunction) 
   std::shared_ptr<const BoundExpr> key;
   InList list;
   auto visit = [&](auto&& self, const BoundExpr& branch) -> bool {
+    CheckStack();
     if (branch.op == Op::Or) return self(self, *branch.left) && self(self, *branch.right);
     if (branch.op != Op::And) return false;
     auto term = branch.left.get();
@@ -238,6 +241,7 @@ void SplitBooleanPredicates(BoundPlan& plan) {
   auto predicates = std::move(plan.predicates);
   plan.predicates.clear();
   auto append = [&](auto&& self, const auto& expr) -> void {
+    CheckStack();
     if (expr->op == Op::And) {
       self(self, expr->left);
       self(self, expr->right);
@@ -349,6 +353,7 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
   begin_ = begin;
   size_t size = 0;
   auto bind = [&](auto&& self, const BoundExpr& e, bool invert) -> bool {
+    CheckStack();
     // Push NOT through AND/OR. At a leaf, complement only the known
     // values: a null comparison is neither true nor false.
     if (e.op == Op::Not) return self(self, *e.left, !invert);

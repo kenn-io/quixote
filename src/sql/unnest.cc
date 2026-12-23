@@ -177,27 +177,19 @@ struct Rows {
   bool single = false;  // at most one for each row of the domain
 };
 
-ExprAst And(ExprAst a, ExprAst b) {
-  ExprAst out;
-  out.kind = ExprKind::Binary;
-  out.pos = a.pos;
-  out.text = "and";
-  out.args = {std::move(a), std::move(b)};
-  return out;
-}
-
 // left[0] = right[0] AND left[1] = right[1] ... on columns that are never NULL.
 ExprAst KeysEqual(const std::vector<std::string>& left, const std::vector<std::string>& right, Position pos) {
-  std::optional<ExprAst> out;
+  std::vector<ExprAst> terms;
   for (size_t i = 0; i < left.size(); ++i) {
     ExprAst equal;
     equal.kind = ExprKind::Binary;
     equal.pos = pos;
     equal.text = "=";
     equal.args = {PhysicalColumn(left[i], pos), PhysicalColumn(right[i], pos)};
-    out = out ? And(std::move(*out), std::move(equal)) : std::move(equal);
+    SetNesting(equal);
+    terms.push_back(std::move(equal));
   }
-  return *out;
+  return CombineTerms("and", std::move(terms));
 }
 
 // An aggregate that reads only outer columns is one of the outer query, which SQL evaluates there.
@@ -274,6 +266,7 @@ Rows PlanRows(PlannerState& st, const QueryAst& q, const OuterReads& reads, cons
     both->comma_join = true;
     both->left = std::move(leaf);
     both->right = std::move(sel.from);
+    SetNesting(*both);
     sel.from = std::move(both);
   } else {
     sel.from = std::move(leaf);
@@ -286,6 +279,7 @@ QueryAst SelectQuery(SelectAst select) {
   QueryAst out;
   out.pos = select.pos;
   out.body = std::move(select);
+  SetNesting(out);
   return out;
 }
 
@@ -395,7 +389,9 @@ ExprAst JoinSingleRow(PlannerState& st, Relation& outer, const Unnested& sub, Po
 namespace {
 
 const TableRefAst& FirstTable(const TableRefAst& ref) {
-  return ref.kind == TableRefKind::Join ? FirstTable(*ref.left) : ref;
+  const auto* first = &ref;
+  while (first->kind == TableRefKind::Join) first = first->left.get();
+  return *first;
 }
 
 // `ref` with its first table replaced.
@@ -403,6 +399,7 @@ std::shared_ptr<TableRefAst> WithFirstTable(const TableRefAst& ref, std::shared_
   if (ref.kind != TableRefKind::Join) return table;
   auto out = std::make_shared<TableRefAst>(ref);
   out->left = WithFirstTable(*ref.left, std::move(table));
+  SetNesting(*out);
   return out;
 }
 
@@ -451,7 +448,7 @@ struct KeyedTable {
 std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& ref, Relation& left, OuterScope& scope) {
   const auto& sub = *ref.subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return std::nullopt;
-  auto& from = st.laterals[ref.subquery].from;
+  auto& from = st.FactsOf(ref.subquery).from;
   const auto find_reads = [&] { return FindOuterReads(st, sub, *from, left.columns); };
   if (from && find_reads().columns.empty()) return std::nullopt;  // before its WITH is planned for nothing
   const CteScope ctes = scope.PlanCtes(sub);
@@ -502,7 +499,7 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
     c.nullable = c.nullable || outer;
     columns.push_back(std::move(c));
   }
-  std::optional<Expr> condition;
+  std::vector<Expr> conditions;
   if (join.on) {
     for (auto& p : Conjuncts(*join.on)) {
       if (!outer) {
@@ -510,9 +507,11 @@ Relation JoinKeyedTable(PlannerState& st, const TableRefAst& join, const Relatio
         continue;
       }
       auto bound = CoerceTo(st, BindExpr(st, p, columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
-      condition = condition ? condition->And(std::move(bound.expr)) : std::move(bound.expr);
+      conditions.push_back(std::move(bound.expr));
     }
   }
+  std::optional<Expr> condition;
+  if (!conditions.empty()) condition = FoldBalanced(std::move(conditions), &Expr::And);
   const auto type = outer ? JoinType::Left : JoinType::Inner;
   const bool flip = !st.inferred_params && (!condition || IsNonThrowingBound(columns, *condition)) &&
                     EstimateCardinality(left.query) < EstimateCardinality(right.query);
@@ -534,6 +533,7 @@ bool IsLateralJoin(const TableRefAst& ref) {
 }
 
 Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereConjuncts& where) {
+  detail::CheckStack(join.nesting);
   const auto type = join.join_type;
   if (type != JoinType::Inner && type != JoinType::Cross && type != JoinType::Left) {
     Fail(join.pos, "a LATERAL join must be INNER or LEFT");
@@ -552,7 +552,7 @@ Relation PlanLateralJoin(PlannerState& st, const TableRefAst& join, const WhereC
   const auto& lateral = FirstTable(*join.right);
   // A condition on `left` alone removes rows before the subquery is planned for them. Whether it
   // is one is certain only once the names of both sides are known. If it was not, plan again.
-  bool& may_push = st.laterals[lateral.subquery].push_conditions;
+  bool& may_push = st.FactsOf(lateral.subquery).push_conditions;
   for (;;) {
     const bool push = may_push;
     std::vector<ExprAst> below;
@@ -602,6 +602,13 @@ OuterScope::OuterScope(PlannerState& st, const std::vector<ColumnRef>& columns, 
                                                                             : "",
                  false) {
   if (!lateral) st.outer_scopes.back().select = st.select;
+  if (sub.on_scope) {
+    // Under an outer join, WHERE would also remove the rows that the outer join keeps.
+    st.outer_scopes.insert(st.outer_scopes.end() - 1,
+                           {&sub.on_scope->before, "in ON from a table before its join; move the condition to the ON of "
+                                                   "the join with that table, or to WHERE if no outer join is around it"});
+    ++scopes_;
+  }
   if (const auto* sel = std::get_if<SelectAst>(&sub.body)) select_.emplace(st, *sel);
 }
 

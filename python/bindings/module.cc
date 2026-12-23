@@ -159,6 +159,14 @@ Expr Literal(nb::handle input) {
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
+// A string names a column here, as it does in group_by and select.
+Expr Named(nb::handle input) {
+  return PyUnicode_Check(input.ptr()) ? Col(nb::cast<std::string>(input)) : Expression(input);
+}
+std::optional<Expr> OptionalExpression(nb::handle input) {
+  if (input.is_none()) return std::nullopt;
+  return Expression(input);
+}
 std::vector<SortKey> SortKeys(nb::handle order_by) {
   std::vector<SortKey> keys;
   auto add_key = [&](nb::handle key) {
@@ -821,6 +829,9 @@ void Bind(nb::module_& module) {
     .def("date_diff", [](const Expr& self, std::string unit, nb::handle start) {
       return self.DateDiff(std::move(unit), Expression(start));
     }, "unit"_a, "start"_a)
+    .def("strftime", &Expr::Strftime, "format"_a)
+    .def("strptime", &Expr::Strptime, "format"_a)
+    .def("try_strptime", &Expr::TryStrptime, "format"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
     .def("map_keys", &Expr::MapKeys)
     .def("map_values", &Expr::MapValues)
@@ -841,9 +852,12 @@ void Bind(nb::module_& module) {
     .def("byte_length", &Expr::ByteLength)
     .def("lower", &Expr::Lower)
     .def("upper", &Expr::Upper)
-    .def("trim", &Expr::Trim)
-    .def("ltrim", &Expr::LTrim)
-    .def("rtrim", &Expr::RTrim)
+    .def("trim", [](const Expr& self, nb::handle chars) { return self.Trim(OptionalExpression(chars)); },
+         "characters"_a = nb::none())
+    .def("ltrim", [](const Expr& self, nb::handle chars) { return self.LTrim(OptionalExpression(chars)); },
+         "characters"_a = nb::none())
+    .def("rtrim", [](const Expr& self, nb::handle chars) { return self.RTrim(OptionalExpression(chars)); },
+         "characters"_a = nb::none())
     .def("concat", [](const Expr& self, nb::handle other) { return self.Concat(Expression(other)); }, "other"_a)
     .def("starts_with", &Expr::StartsWith, "prefix"_a)
     .def("ends_with", &Expr::EndsWith, "suffix"_a)
@@ -854,7 +868,13 @@ void Bind(nb::module_& module) {
     .def("ilike", [](const Expr& self, nb::handle pattern, std::string escape) {
       return self.ILike(Expression(pattern), std::move(escape));
     }, "pattern"_a, "escape"_a = "")
-    .def("substr", &Expr::Substr, "start_1based"_a, "length"_a)
+    .def("substr", nb::overload_cast<int64_t, int64_t>(&Expr::Substr, nb::const_), "start_1based"_a, "length"_a)
+    .def("substr", [](const Expr& self, nb::handle start, nb::handle length) {
+      return self.Substr(Expression(start), OptionalExpression(length));
+    }, "start_1based"_a, "length"_a = nb::none())
+    .def("slice", [](const Expr& self, nb::handle first, nb::handle last) {
+      return self.Slice(Expression(first), OptionalExpression(last));
+    }, "first"_a, "last"_a = nb::none())
     .def("is_in", [](const Expr& self, nb::sequence items) {
       std::vector<InValue> values;
       values.reserve(nb::len(items));
@@ -904,6 +924,8 @@ void Bind(nb::module_& module) {
     .def("initcap", &Expr::InitCap)
     .def("ascii", &Expr::Ascii)
     .def("chr", &Expr::Chr)
+    .def("hex", &Expr::Hex)
+    .def("md5", &Expr::Md5)
     .def("translate", [](const Expr& self, nb::handle from, nb::handle to) {
       return self.Translate(Expression(from), Expression(to));
     }, "from_chars"_a, "to_chars"_a)
@@ -922,6 +944,19 @@ void Bind(nb::module_& module) {
       return e.StringAgg(std::move(separator), SortKeys(order_by));
     }, "separator"_a = ",", nb::kw_only(), "order_by"_a = nb::none(),
          "Join the non-null strings of a group. Without order_by they can come in any order.")
+    .def("first", [](const Expr& e, nb::handle order_by) { return e.First(SortKeys(order_by)); },
+         nb::kw_only(), "order_by"_a = nb::none(),
+         "The value in the first row of a group, which can be null. Without order_by it is any row.")
+    .def("arg_min", [](const Expr& e, nb::handle by) { return e.ArgMin(Named(by)); }, "by"_a,
+         "The value in the row where by is least. Rows where either is null do not count.")
+    .def("arg_max", [](const Expr& e, nb::handle by) { return e.ArgMax(Named(by)); }, "by"_a,
+         "The value in the row where by is greatest. Rows where either is null do not count.")
+    .def("corr", [](const Expr& e, nb::handle x) { return e.Corr(Named(x)); }, "x"_a,
+         "The correlation with x over the rows where both are present.")
+    .def("covar_pop", [](const Expr& e, nb::handle x) { return e.CovarPop(Named(x)); }, "x"_a)
+    .def("covar_samp", [](const Expr& e, nb::handle x) { return e.CovarSamp(Named(x)); }, "x"_a)
+    .def("regr_slope", [](const Expr& e, nb::handle x) { return e.RegrSlope(Named(x)); }, "x"_a,
+         "The slope of the least-squares line through the pairs of x and this value.")
     .def("list_agg", [](const Expr& e, nb::handle order_by) { return e.ListAgg(SortKeys(order_by)); },
          nb::kw_only(), "order_by"_a = nb::none(),
          "Collect all values of a group into a list, nulls included. Without order_by they can come in any order.")
@@ -988,6 +1023,18 @@ void Bind(nb::module_& module) {
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
     return StructPack(std::move(values));
   });
+  module.def("make_date", [](nb::handle year, nb::handle month, nb::handle day) {
+    return MakeDate(Expression(year), Expression(month), Expression(day));
+  }, "year"_a, "month"_a, "day"_a, "Build a Date32 from integers; a row out of range is an error.");
+  module.def("make_time", [](nb::handle hour, nb::handle minute, nb::handle second) {
+    return MakeTime(Expression(hour), Expression(minute), Expression(second));
+  }, "hour"_a, "minute"_a, "second"_a, "Build a microsecond time of day; seconds may have a fraction.");
+  module.def("make_timestamp", [](nb::handle year, nb::handle month, nb::handle day, nb::handle hour,
+                                  nb::handle minute, nb::handle second) {
+    return MakeTimestamp(Expression(year), Expression(month), Expression(day), Expression(hour),
+                         Expression(minute), Expression(second));
+  }, "year"_a, "month"_a, "day"_a, "hour"_a, "minute"_a, "second"_a,
+     "Build a microsecond timestamp; seconds may have a fraction.");
   module.def("null_if", [](nb::handle a, nb::handle b) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);

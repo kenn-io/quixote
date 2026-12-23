@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 // DELTA_LENGTH_BYTE_ARRAY pages from untrusted files, read through every path
-// that decodes their lengths.
+// that decodes their lengths, and text that is not valid UTF-8.
 #include "check.h"
 #include "parquet/column.h"
 #include "quixote/error.h"
+#include "quixote/parquet.h"
+#include "test_platform.h"
+#include "utf8.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -164,6 +169,16 @@ int main() {
   const auto extra = StringPage(4, {2, 0, 4, 0}, "abcdef", 0b1101);
   for (auto path : paths) CHECK(Decode(extra, 4, path, true) == "invalid");
 
+  // The first string ends inside a character that the third one completes. Paths
+  // that yield strings reject them. The others do not look at the text.
+  const auto split = StringPage(4, {2, 0, 3, 1}, "a\xc3\xa9" "bcd");
+  for (auto path : {Path::Read, Path::Select, Path::FilterProject}) CHECK(Decode(split, 4, path) == "invalid");
+  CHECK(Decode(split, 4, Path::SelectNothing).empty());
+  CHECK(Decode(split, 4, Path::Filter) == "13");
+  CHECK(Decode(split, 4, Path::Lengths) == "2|0|3|1");
+  CHECK(Decode(split, 4, Path::SelectLengths) == "0|3|1");
+  CHECK(Decode(split, 4, Path::FilterLengths) == "2|3|1");
+
   // A whole miniblock of lengths in few bits, which the vector code unpacks.
   std::vector<uint32_t> lengths{1};
   for (uint32_t i = 0; i < 32; ++i) lengths.push_back(lengths.back() + i % 3);
@@ -187,5 +202,37 @@ int main() {
     const auto page = StringPage(4, {2, 0, 3, 1}, "abcdef", {}, size);
     if (page == complete) break;
     for (auto path : paths) CHECK(Decode(page, 4, path) == "invalid");
+  }
+
+  // The same through the public API, for one thread and for several.
+  char pattern[] = "quixote-text-XXXXXX";
+  CHECK(mkdtemp(pattern));
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{pattern};
+  const auto file = (cleanup.path / "text.parquet").string();
+  const Schema schema{{{"name", Type::Utf8}, {"other", Type::Utf8}}, {}};
+  for (const std::string last : {"d\xc3\xa9", "d\xc3"}) {
+    const bool valid = last.size() == 3;
+    const std::vector<std::string> names{"a", "bb", "ccc", last};
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    const std::array columns{MakeStrings(budget, 4, 4, [&](size_t i) -> StringValue { return names[i]; }),
+                             MakeStrings(budget, 4, 4, [&](size_t i) -> StringValue { return names[i % 3]; })};
+    for (size_t threads : {1, 4}) {
+      auto runtime = Runtime::Make({threads, 1, 64 << 20});
+      Session session(runtime, 32 << 20);
+      WriteParquet(session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, 4, columns)})), file, {.overwrite=true});
+      auto fails = [&](auto run) {
+        try {
+          run();
+          return false;
+        } catch (const EngineError& error) {
+          CHECK(error.code() == ErrorCode::Invalid);
+          CHECK(std::string(error.what()).find("column \"name\" has a string that is not valid UTF-8, in file \"" + file) != std::string::npos);
+          return true;
+        }
+      };
+      CHECK(fails([&] { ScanParquet(session, file).Collect(); }) == !valid);
+      CHECK(fails([&] { auto stream = ScanParquet(session, file).Stream(); while (stream.Next()) {} }) == !valid);
+      ScanParquet(session, file, std::vector<std::string>{"other"}).Collect();
+    }
   }
 }

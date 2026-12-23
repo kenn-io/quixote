@@ -250,6 +250,16 @@ def test_sql_order_by_all(session, duck, sql, want):
     check(session, duck, sql, want)
 
 
+def test_sql_a_view_read_twice_names_its_outputs(session):
+    # The name of an expression without an alias is its text, which belongs to the view.
+    session.execute("CREATE TEMP VIEW unnamed AS SELECT k, abs(v) + 1234567 FROM t")
+    session.execute("CREATE TEMP VIEW nested AS SELECT a.k, a.k * 1000000 + 7 FROM unnamed a JOIN unnamed b ON a.k = b.k")
+    for view, name in (("unnamed", "abs(v) + 1234567"), ("nested", "a.k * 1000000 + 7")):
+        query = f"SELECT * FROM {view} a JOIN {view} b ON a.k = b.k"
+        assert pa.table(session.sql(query).collect()).column_names == ["k", name, "k_1", f"{name}_1"]
+        assert pa.table(session.execute(query)).column_names == ["k", name, "k_1", f"{name}_1"]
+
+
 def test_sql_all_stays_a_column_name_when_quoted(session, duck):
     check(session, duck, 'SELECT * FROM (VALUES (1, 9), (2, 8)) z(a, "all") ORDER BY "all"', [(2, 8), (1, 9)])
 
@@ -328,8 +338,8 @@ def test_sql_alias_errors(session, sql, message):
 
 
 def on_a_large_stack(work):
-    # Planning takes up to 22 KiB of stack for each level of an expression, so one near the
-    # limit of 1,000 levels does not fit the main thread of macOS (8 MiB) or Windows (1 MiB).
+    # The limit on nesting is lower on a thread with a small stack, such as the main thread
+    # of Windows (1 MiB).
     previous = threading.stack_size(64 << 20)
     try:
         with ThreadPoolExecutor(1) as pool:

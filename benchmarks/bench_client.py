@@ -52,22 +52,31 @@ PLAIN = {"datafusion": "benchmarks/plain_datafusion.py"}
 
 @dataclass(frozen=True)
 class Explanation:
-    """An alarm that our script did not cause: seconds for the whole suite, measured together."""
-    limit: float  # In place of TOTAL_MARGIN. Close to what was measured, so that a new mistake still shows.
+    """Why our script and the client differ although the script is not the cause: seconds for the whole suite."""
     script_s: float
     client_s: float
     plain_s: float  # The Python package with nothing of ours (--plain).
     where: str
+    why: str
+    limit: float = TOTAL_MARGIN  # How much slower our script may be. Close to what was measured, so that a new mistake still shows.
 
     def __str__(self) -> str:
         return (f"the Python package takes as long without our script: script {self.script_s:.2f} s, plain package "
-                f"{self.plain_s:.2f} s, client {self.client_s:.2f} s ({self.where})")
+                f"{self.plain_s:.2f} s, client {self.client_s:.2f} s ({self.where}). {self.why}")
 
 
-# By benchmark, configuration and version. The next version has to pass or be explained again.
+# DataFusion's Python package stays on version 2 of the memory allocator mimalloc, and the client has a newer
+# one. We built the client with version 2 and changed nothing else. ClickBench Q34 then took 0.88 s, as from
+# Python, and not 0.78 s. TPC-H Q6 took 0.98 s and not 1.27 s; from Python it takes 0.80 s. The plans, the
+# settings and the bytes read are the same.
+MIMALLOC = "The two contain different versions of the memory allocator."
+
+# By benchmark, engine and version. The next version has to pass or be explained again.
 EXPLAINED = {
-    ("clickbench", "datafusion-pushdown", "56.0.0"): Explanation(
-        0.07, script_s=10.82, client_s=10.30, plain_s=10.81, where="64 threads, EPYC 7763"),
+    ("clickbench", "datafusion", "56.0.0"): Explanation(
+        script_s=10.82, client_s=10.30, plain_s=10.81, where="with filter pushdown, 64 threads, EPYC 7763", why=MIMALLOC, limit=0.07),
+    ("tpch", "datafusion", "56.0.0"): Explanation(
+        script_s=26.94, client_s=31.32, plain_s=26.88, where="SF 100 with filter pushdown, 64 threads, EPYC 7763", why=MIMALLOC),
 }
 
 
@@ -87,7 +96,10 @@ def compare(benchmark: str, ours: dict, client: dict) -> dict:
         raise ValueError(f"{ours['engine']}: the client measured no time at all; use more data")
     slower = sum(mine.values()) / sum(theirs.values()) - 1.0
     queries = sorted(q for q, ms in theirs.items() if ms >= SHORTEST_MS and mine[q] / ms - 1.0 > QUERY_MARGIN)
-    explained = EXPLAINED.get((benchmark, ours["engine"], library)) if slower > TOTAL_MARGIN else None
+    family = CONFIGURATIONS[ours["engine"]].engine
+    explained = EXPLAINED.get((benchmark, family, library)) if abs(slower) > TOTAL_MARGIN else None
+    # A client that is much slower than our script may run something else, and would not show a slow script.
+    question = slower < -TOTAL_MARGIN and not explained
     return {
         "engine": ours["engine"],
         "threads": ours["threads"],
@@ -98,6 +110,7 @@ def compare(benchmark: str, ours: dict, client: dict) -> dict:
         "slower": round(slower, 4),
         "slow_queries": queries,
         **({"explained": str(explained), "limit": explained.limit} if explained else {}),
+        **({"question": "why is the client so much slower? It may run with other settings, or be built in another way"} if question else {}),
         "ok": slower <= (explained.limit if explained else TOTAL_MARGIN) and not queries,
     }
 
