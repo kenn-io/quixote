@@ -4212,14 +4212,12 @@ Silicon.
       where one thread needed 128 MiB before and 16 threads 192 MiB. While memory
       is short only one range is open at a time. Without one, a limit of 256 MiB
       was enough on one thread, where 384 MiB were needed.
-    - **These stay on one thread, with all rows in memory:** running totals and
-      other frames with an open end, which includes the default frame. `RANGE` and
-      `GROUPS` frames, and `EXCLUDE`. `rank`, `dense_rank`, `DISTINCT` aggregates
+    - **These stayed on one thread, with all rows in memory:** running totals,
+      `rank` and `dense_rank`, until the note on them below. Other frames with an
+      open end. `RANGE` and `GROUPS` frames, and `EXCLUDE`. `DISTINCT` aggregates
       and `IGNORE NULLS`. Frames, `lag` and `lead` that reach more than 32,768 rows.
       Nested columns. Functions that can write one string into many rows, such as
       `min` of a text column. One such function keeps the whole window there.
-    - A running total of an exact type could add up the totals of the ranges before
-      it. A floating-point one would change its last bits.
 
 - **Text columns no longer keep a window on one thread.** One text column was
   enough for that, even if it only passed through. The estimate of the memory for a
@@ -4245,6 +4243,40 @@ Silicon.
       With 512 MiB `lag` of this text went back to one thread. With a spill
       directory, where ranges may use an eighth of the limit, all of them did with
       1 GiB.
+
+- **Running totals and ranks without a partition run on all threads.** Such a
+  window, `sum(x) OVER (ORDER BY t)`, ran on one thread with all rows in memory. A
+  range of rows only lacks what all rows before it add up to. So each context first
+  adds up its own range. The totals of the ranges are then added in order, which
+  takes a few additions for each range under a lock. After that a range is
+  evaluated by the code that one thread uses, starting from the true total.
+
+    - **A context does not wait for an earlier range.** If one is not added up yet,
+      the next range is set aside with its own total, and its context takes more
+      input. Whoever adds the missing total makes the ranges behind it ready.
+    - **Equal keys share one value**, because the default frame ends at the last peer
+      of the current row. A range therefore ends where a group of equal keys ends.
+      About 15 comparisons find that place. A group longer than a range makes the
+      range longer. If all keys are equal, one thread evaluates all rows as before.
+    - **Results are the same to the last bit for any number of threads.** Integer and
+      decimal sums are added in 256 bits, so neither the order of additions nor an
+      overflow on the way matters. In 192 cases on 1, 2, 4 and 16 threads `avg`,
+      `min`, `max` and `sum` had the same bits as on one thread before, with NaN,
+      infinities and both zeros. `sum` and `avg` of floating-point numbers stay on
+      one thread, since the order of additions decides their last bits.
+    - `ROWS UNBOUNDED PRECEDING` used the evaluator for moving frames. It now takes
+      the shorter path of the default frame. On one thread that saves 8% to 22% of
+      the instructions of a query with `sum`, `avg` or `count(*)`. `count` of a column takes
+      6% more. The default frame takes about 1% more, for adding up each range first.
+    - No limit on memory that was enough before fails now, in 4 runs at each of 9 to 11
+      limits for five shapes of input. A `sum` over 3M rows with a rank worked with
+      125 MiB, where it needed 175.
+    - 3,526 random queries agreed with DuckDB 2.0.1 on ranges of 7 to 9,000 rows,
+      with ties from none to all rows, nulls, NaN and up to four functions.
+    - **Still on one thread:** `first_value`, `last_value` and `stddev` over the
+      default frame, frames that end before the current row, and totals over all rows
+      such as `sum(x) OVER ()`. `percent_rank`, `cume_dist` and `ntile` need the number
+      of all rows, so only their ranks run on all threads.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized

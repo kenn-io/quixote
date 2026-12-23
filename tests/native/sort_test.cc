@@ -1103,6 +1103,59 @@ void WindowRowsLeaveBeforeTheInputEnds() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A running total needs what all earlier ranges add up to. While the first range is not added up,
+// one context can add up all others that may be open. When the first total is there, any
+// context can evaluate them.
+void WindowTotalsWaitWithoutAContext() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  constexpr int64_t kRows = 60, kBatch = 5;
+  input->max_buffered = output->max_buffered = kRows / kBatch;
+  std::vector<Cell> values, sums, ranks;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> v;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      v.push_back(i);
+      sums.push_back(i * (i + 1) / 2);
+      ranks.push_back(i + 1);
+    }
+    values.insert(values.end(), v.begin(), v.end());
+    input->PushBatch(FixtureBatch(schema, {v}));
+  }
+  input->finished = true;
+  auto plan = BindWindow(BindInput(schema), {}, {{"v"}}, {Col("v").Sum().Alias("s"), DenseRank().Alias("r")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
+  std::vector<Batch> batches;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    // A range is taken once the first row after it is there, which is in the next batch.
+    for (size_t batch : {0, 1}) CHECK((void(batch), invoke(state, 0)) == InvokeResult::Ready);
+    CHECK(input->Count() == 10);
+    while (invoke(state, 1) == InvokeResult::Ready) {}
+    CHECK(input->Count() == 8 && invoke(state, 2) != InvokeResult::Ready);
+    CHECK(invoke(state, 0) == InvokeResult::Ready);
+    while (invoke(state, 2) == InvokeResult::Ready) {}
+    CHECK(input->Count() == 8 && !output->Count());  // Two ranges are done, but not the first.
+    for (size_t round = 0; round < 100 && !output->finished; ++round)
+      for (const size_t context : {0, 1, 2}) (void)invoke(state, context);
+    CHECK(output->finished);
+    while (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return InvokeResult::Finished;
+  });
+  query->Wait();
+  {
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 0) == values);
+    CHECK(Values(result, 1) == sums);
+    CHECK(Values(result, 2) == ranks);
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // The results of a range normally leave together. While memory is short they leave one by one,
 // and the range is not evaluated further until they have.
 void WindowRowsLeaveOneByOneWhileMemoryIsShort() {
@@ -1218,7 +1271,7 @@ void ShortQueryRunsDuringWindowReduction(bool ordered) {
         return InvokeResult::Finished;
       });
     }
-    return result;
+    return output->finished ? InvokeResult::Finished : result;
   });
   query->Wait();
   CHECK(short_query);
@@ -3317,6 +3370,7 @@ int main() {
   WindowRangesFinishOutOfOrder(true);
   WindowContextGoesOnBeforeEarlierRanges();
   WindowRowsLeaveBeforeTheInputEnds();
+  WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();
   SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
