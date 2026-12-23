@@ -145,13 +145,29 @@ def test_page_bounds_of_long_values_are_cut(tmp_path):
             assert (profile["pages_total"], profile["pages_pruned"]) == (10, 2 * pruned)
 
 
+@pytest.mark.parametrize(("values", "order"), [
+    (["a" * 300, "b" * 300, "c"], "ASCENDING"),
+    (["c" * 300, "b" * 300, "a"], "DESCENDING"),
+    # The values ascend. The first maximum is raised to "b" and the second one
+    # stays below it, so the stored bounds have no order to search by.
+    (["a" + "\x7f" * 256, "a\u0080"], "UNORDERED"),
+])
+def test_page_order_is_that_of_the_cut_bounds(tmp_path, values, order):
+    path = tmp_path / "order.parquet"
+    write(pa.table({"x": values}), path, page_rows=1)
+    with duckdb.connect(config={"threads": 1}) as db:
+        assert set(db.execute("SELECT boundary_order FROM parquet_page_index(?)", [str(path)]).fetchall()) == {(order,)}
+
+
 def test_page_without_an_upper_bound(tmp_path):
-    # The page index cannot leave out the bound of one page, so the chunk has none.
+    # The page index cannot leave out the bound of one page, so the chunk has
+    # none, whatever the pages after it hold.
     path = tmp_path / "open.parquet"
-    write(pa.table({"x": [b"a", b"b", b"\xff" * 300, b"c", b"a", b"b", b"c", b"d"]}), path, row_group_rows=4, page_rows=2)
+    write(pa.table({"x": [b"\xff" * 300, b"c", b"a", b"b", b"a", b"b", b"c", b"d"]}), path, row_group_rows=4, page_rows=2)
     meta = pq.read_metadata(path)
     assert [meta.row_group(i).column(0).has_column_index for i in range(2)] == [False, True]
     assert all(meta.row_group(i).column(0).has_offset_index for i in range(2))
+    assert [group[1:3] for group in footer(path, "x")] == [("a", None), ("a", None)]
     with make_runtime() as runtime, qe.Session(runtime) as session:
         found = session.scan_parquet(path).filter(qe.col("x") > b"c").collect()
         assert pa.table(found)["x"].to_pylist() == [b"\xff" * 300, b"d"]
