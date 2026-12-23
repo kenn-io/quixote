@@ -1339,6 +1339,34 @@ def test_spilled_join_emits_short_build_rows_together_beside_long_ones(tmp_path)
     assert len(batches) < n // 100
 
 
+@pytest.mark.parametrize("side", ["probe", "build"])
+@pytest.mark.parametrize("how", ["inner", "left", "anti"])
+def test_spilled_join_gathers_short_pairs_together_beside_long_ones(tmp_path, how, side):
+    # The same for the matches and for the probe rows without one.
+    n = 160000
+
+    def texts(name):
+        return ["x" * (256 << 10) if side == name and i % 30001 == 5 else f"{name}-{i}" for i in range(n)]
+
+    probe = pa.table({"k": pa.array(range(n), pa.int64()), "u": texts("probe")})
+    build = pa.table({"k": pa.array(range(0, 2 * n, 2), pa.int64()), "s": texts("build")})  # The even keys match.
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        columns = ["k", "u"] if how == "anti" else ["k", "u", "s"]
+        query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how).select(*columns)
+        batches = [pa.record_batch(batch) for batch in query.stream(memory_limit="16 MiB")]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    actual = pa.Table.from_batches(batches).sort_by("k")
+    odd, even = pa.array([i % 2 == 1 for i in range(n)]), pa.array([i % 2 == 0 for i in range(n)])
+    expected = {"inner": probe.filter(even), "left": probe, "anti": probe.filter(odd)}[how]
+    assert actual.select(["k", "u"]).equals(expected)
+    if how != "anti":
+        matches = actual if how == "inner" else actual.filter(even)
+        assert matches["s"].to_pylist() == build["s"].to_pylist()[:n // 2]
+    if how == "left":
+        assert actual.filter(odd)["s"].null_count == n // 2
+    assert len(batches) < n // 100
+
+
 @pytest.mark.parametrize("how", ["right", "full", "right_anti"])
 def test_spilled_join_emits_huge_build_rows_in_turn(tmp_path, how):
     # One chunk holds all four rows of 2 MB, because they share a key. A copy
