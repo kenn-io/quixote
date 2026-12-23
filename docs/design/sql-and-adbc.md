@@ -265,7 +265,8 @@ Parquet helpers in `include/quixote/parquet.h`:
   - A `WHERE` conjunct goes below an outer join when it reads one side only and the
     join adds no null rows for that side: the left side of `LEFT`, the right side
     of `RIGHT`. A column that `USING` merged counts as a column of that side, if
-    both have one type that is not floating point.
+    both have one type that is not floating point. A semi or anti join only takes
+    conditions on the side that it returns.
   - A conjunct that cannot be true where one side is all null removes the rows that
     the join adds there. `FULL` then becomes `LEFT` or `RIGHT`, and those become an
     inner join, whose tables join the inner region around it. `OutcomesWithNulls`

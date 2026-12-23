@@ -39,19 +39,25 @@ def db():
         yield con
 
 
+def rows(session, sql):
+    return sorted((tuple(r.values()) for r in session.sql(sql).collect().to_arrow().to_pylist()), key=repr)
+
+
 def answer(run, sql):
-    """The rows in a fixed order, or None for an error."""
+    """The rows in a fixed order, or None if a cast or a division failed on a row. No other error is expected."""
     try:
         return sorted(run(sql), key=repr)
-    except (ValueError, duckdb.Error):
-        return None
+    except (ValueError, duckdb.ConversionException, duckdb.InvalidInputException) as error:
+        if ("CAST(" in sql or "//" in sql) and re.search("invalid cast|integer division|Could not convert|Division by zero", str(error)):
+            return None
+        raise AssertionError(sql) from error
 
 
 def check(session, db, statements):
     different = []
-    for sql in statements:
-        found = answer(lambda q: [tuple(r.values()) for r in session.sql(q).collect().to_arrow().to_pylist()], sql)
-        expected = answer(lambda q: db.execute(q).fetchall(), sql)
+    for sql, reference in (s if isinstance(s, tuple) else (s, s) for s in statements):
+        found = answer(lambda q: rows(session, q), sql)
+        expected = answer(lambda q: db.execute(q).fetchall(), reference)
         # Either engine can leave out a row before another condition fails on it.
         if found != expected and None not in (found, expected):
             different.append((sql, found, expected))
@@ -92,6 +98,23 @@ TWO = OF_A + OF_B + OF_BOTH + SUBQUERIES + ["false", "NULL"]
 ])
 def test_same_rows_as_duckdb(session, db, kind, tables, conditions):
     check(session, db, [f"SELECT * FROM {tables.format(kind)} WHERE {c}" for c in conditions])
+
+
+@pytest.mark.parametrize("kind", ["SEMI", "ANTI"])
+def test_semi_and_anti_joins(session, db, kind):
+    constant = ["false", "NULL", "true"]
+    check(session, db, [
+        *(f"SELECT * FROM a {kind} JOIN b {on} WHERE {c}" for on in ("ON a.k = b.k AND b.y > 0", "USING (k)")
+          for c in [*OF_A, *constant, "a.x > 0 AND false"]),
+        # DuckDB has no RIGHT SEMI JOIN. It is a SEMI JOIN with its tables the other way round.
+        *((f"SELECT * FROM a RIGHT {kind} JOIN b ON a.k = b.k AND a.x > 0 WHERE {c}",
+           f"SELECT * FROM b {kind} JOIN a ON a.k = b.k AND a.x > 0 WHERE {c}") for c in [*OF_B, *constant, "b.y > 0 AND NULL"]),
+        # A column that an earlier USING merged is not one of this join.
+        *(f"SELECT * FROM a {outer} JOIN b USING (k) {kind} JOIN (SELECT z AS x, k AS w FROM c) q USING (x) WHERE {c}"
+          for outer in ("INNER", "LEFT", "RIGHT", "FULL") for c in ["k = 1", "k = 2", "k IS NULL", "x = 1", "k > 1 AND b.y > 0", *constant]),
+        *(f"SELECT * FROM a {kind} JOIN (SELECT z AS x FROM c) q USING (x) LEFT JOIN b USING (k) WHERE {c}"
+          for c in ["k = 1", "k = 4 AND b.y IS NULL", "b.y > 0"]),
+    ])
 
 
 def test_other_places(session, db):
@@ -150,22 +173,22 @@ def test_place_of_a_condition(session, tables, condition, below):
 
 
 def test_a_condition_that_can_fail_sees_no_other_rows(session):
-    def rows(sql):
-        return sorted((tuple(r.values()) for r in session.sql(sql).collect().to_arrow().to_pylist()), key=repr)
+    def found(sql):
+        return rows(session, sql)
 
     # The first condition leaves no row of a where x is 0.
-    assert rows("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE coalesce(b.y, a.x) > 1 AND 10 // a.x > 2") == [(4,), (None,)]
+    assert found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE coalesce(b.y, a.x) > 1 AND 10 // a.x > 2") == [(4,), (None,)]
     # Neither does this join, or the one that LEFT JOIN becomes.
-    assert rows("SELECT k FROM a JOIN (SELECT * FROM b WHERE k = 1) b USING (k) WHERE 10 // a.x > 2") == [(1,)]
-    assert rows("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND b.k = 1 WHERE b.y = 0 AND 10 // a.x > 2") == [(1,)]
-    assert rows("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k, p WHERE b.k = 1 AND b.t = 'p' AND 10 // a.x > 2 AND p.id = 1") == [(1,)]
+    assert found("SELECT k FROM a JOIN (SELECT * FROM b WHERE k = 1) b USING (k) WHERE 10 // a.x > 2") == [(1,)]
+    assert found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND b.k = 1 WHERE b.y = 0 AND 10 // a.x > 2") == [(1,)]
+    assert found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k, p WHERE b.k = 1 AND b.t = 'p' AND 10 // a.x > 2 AND p.id = 1") == [(1,)]
     # The same holds for a condition in ON. The row of a where x is 0 meets no row of b here.
     keep = "(SELECT * FROM a WHERE k <> 2 OR x > 0) a"
-    assert rows(f"SELECT a.k FROM {keep} LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 WHERE b.y >= 0") == [(1,), (2,)]
-    assert rows(f"SELECT b.k, a.k FROM b FULL JOIN {keep} ON a.k = b.k AND 10 // a.x > 1 WHERE b.y >= 0") == [
+    assert found(f"SELECT a.k FROM {keep} LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 WHERE b.y >= 0") == [(1,), (2,)]
+    assert found(f"SELECT b.k, a.k FROM b FULL JOIN {keep} ON a.k = b.k AND 10 // a.x > 1 WHERE b.y >= 0") == [
         (1, 1), (2, 2), (3, None), (5, None), (8, None), (None, None)]
     with pytest.raises(ValueError, match="division by zero"):
-        rows("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE 10 // a.x > 2")
+        found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE 10 // a.x > 2")
 
 
 def test_long_chains_are_planned_in_reasonable_time(session):

@@ -1287,12 +1287,16 @@ PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vec
                        return IsNonThrowingBound(rel.columns, BindCondition(st, c, rel.columns));
                      });
 
-  // A column that USING merged has the values of a side whose rows all have a match, or that is the only
-  // one with unmatched rows. Equal floating-point values can differ: 0.0 equals -0.0.
+  // A semi or anti join returns the columns of one side. Fewer rows of the other would change its answer.
+  const std::array returns{source.type != JoinType::RightSemi && source.type != JoinType::RightAnti,
+                           source.type != JoinType::LeftSemi && source.type != JoinType::LeftAnti};
+
+  // A column that USING merged here has the values of a side whose rows all have a match, or that is the
+  // only one with unmatched rows. Equal floating-point values can differ: 0.0 equals -0.0.
   std::map<std::string, std::string> merged;
-  if (!keeps[0] || !keeps[1]) {
+  if (returns[0] && returns[1] && (!keeps[0] || !keeps[1])) {
     const auto& side = source.inputs[keeps[1] ? 1 : 0].columns;
-    for (size_t i = 0; i < source.using_columns.size() && !rel.columns[i].merged_from.empty(); ++i) {
+    for (size_t i = 0; i < source.using_columns.size(); ++i) {
       const auto* c = ResolveColumn(side, "", source.using_columns[i], source.pos);
       if (c->type == rel.columns[i].type && !c->untyped_null && !c->type.is_floating())
         merged.emplace(rel.columns[i].physical, c->physical);
@@ -1304,6 +1308,7 @@ PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vec
     CollectColumns(detail::ExprAccess::Get(bound[i]), reads);
     const bool safe = IsNonThrowingBound(rel.columns, bound[i]);
     const auto fits = [&](size_t side) {
+      if (!returns[side]) return false;
       // Rows of this side that the join adds as nulls would stay.
       if (keeps[1 - side]) return false;
       // An error must come from a row that the condition would have seen above the join.
