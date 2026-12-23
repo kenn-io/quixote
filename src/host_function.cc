@@ -69,6 +69,7 @@ class CallStep {
         if (self->position_ == self->rows_->num_rows()) self->rows_.reset();
         self->calling_ = false;
       }
+      self->DropIfStopped();
       query.Wake();
     });
     return InvokeResult::Ready;  // The pending I/O parks this context.
@@ -82,9 +83,23 @@ class CallStep {
       evaluator = evaluator_;
     }
     if (evaluator) evaluator->RequestCancel();
+    evaluator.reset();
+    DropIfStopped();
   }
 
  private:
+  // A step whose rows nobody needs is not run again, but its query can go on for long. The host
+  // gets its evaluator back when the last call is over.
+  void DropIfStopped() noexcept {
+    std::optional<Batch> rows, ready;  // Destroyed without the locks, as is the evaluator.
+    std::shared_ptr<FunctionEvaluator> evaluator;
+    const std::scoped_lock lock(mutex_, cancel_mutex_);
+    if (calling_ || !output_->stopped) return;
+    rows.swap(rows_);
+    ready.swap(ready_);
+    evaluator.swap(evaluator_);
+  }
+
   // With mutex_ held. Returns whether there are rows now; sets ended_ if none will come.
   bool TakeRows(QueryState& query) {
     auto& source = *input_->channel;
@@ -132,6 +147,7 @@ class CallStep {
   std::optional<Batch> Call(Batch arguments, uint64_t rows) {
     try {
       auto result = Open().Evaluate(arguments);
+      if (output_->stopped) return {};
       const auto& fields = result.schema().fields;
       const auto& type = plan_->call->function->result;
       if (fields.size() != 1) Reject(ErrorCode::Type, std::to_string(fields.size()) + " columns instead of one");
@@ -183,6 +199,9 @@ PreparedPipeline MakeCallPipeline(std::shared_ptr<Input> input, std::shared_ptr<
             ProfileScope scope(op);
             return step->Invoke(query, index, step);
           },
-          limit, false, [step] { step->RequestCancel(); }};
+          limit, false, [step = std::weak_ptr(step)] {
+            // A finished branch of a UNION ALL is gone already.
+            if (const auto live = step.lock()) live->RequestCancel();
+          }};
 }
 }  // namespace quixote::detail

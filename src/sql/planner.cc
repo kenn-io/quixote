@@ -2192,8 +2192,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   for (auto& o : eff_order_by) {
     RequireOneOutput(o.expr, false, raw_names, repeats);
     if (o.expr.kind == ExprKind::Column) continue;
-    ResolveAliases(o.expr, items, rel.columns);
-    o.expr = host_calls.MatchItem(std::move(o.expr), items, "ORDER BY");
+    o.expr = host_calls.OrderKey(std::move(o.expr), items);
   }
   for (auto& d : eff_distinct_on) {
     RequireOneOutput(d, true, raw_names, repeats);
@@ -2310,7 +2309,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       return target;
     }
     if (auto aliased = resolve_select_alias(g)) return *aliased;
-    return host_calls.MatchItem(g, items, "GROUP BY");
+    return host_calls.GroupKey(g, items);
   };
   auto find_key_index = [](const std::vector<ExprAst>& keys, const std::vector<ColumnRef>& scope,
                            const ExprAst& expr) -> std::optional<size_t> {

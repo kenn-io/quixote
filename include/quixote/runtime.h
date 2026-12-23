@@ -116,7 +116,8 @@ class QUIXOTE_EXPORT Session {
   bool UnregisterCatalog(std::string_view name);
   // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` in a SELECT list. Each
   // execution calls `open` on an I/O thread before the first rows, at least once for each
-  // call in the query, and never if there are no rows. It returns a new evaluator each time.
+  // call that runs. A call does not run if there are no rows or nobody reads its result, and
+  // equal calls in one SELECT list are one call. `open` returns a new evaluator each time.
   // Executions can call it at the same time. Planning never calls it.
   // The answer must depend on the arguments alone: a call can be repeated, left out, or made
   // for a row that the query drops later. Names that differ only in ASCII case are one name.

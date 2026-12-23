@@ -41,8 +41,9 @@ class QUIXOTE_EXPORT FunctionEvaluator {
   // This runs on an I/O thread and may wait, but see the guide for what it must not wait for.
   virtual Batch Evaluate(const Batch& arguments) = 0;
   // The query needs no more rows or was cancelled. Called at most once, on any thread, also
-  // while Evaluate runs or just before it. Make Evaluate return soon, for example with an
-  // EngineError of ErrorCode::Cancelled. Must not wait. The query ends after Evaluate returns.
+  // while Evaluate runs or just before it. Must not wait. Make Evaluate return soon, with any
+  // batch or by throwing an EngineError of ErrorCode::Cancelled. Another exception fails the
+  // query even if it has all the rows it needs. The query ends after Evaluate returns.
   virtual void RequestCancel() noexcept = 0;
  private:
   friend struct detail::CallPlan;

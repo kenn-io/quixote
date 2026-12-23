@@ -309,8 +309,9 @@ class HostCalls {
   // Adds each call to the rows of the relation as a column, which then stands in its place.
   void Take(std::vector<SelectItemAst>& items);
   // What GROUP BY or ORDER BY `expr` means: the item as it is now if `expr` repeats one as it
-  // was written. Any other call in `expr` fails.
-  ExprAst MatchItem(ExprAst expr, const std::vector<SelectItemAst>& items, std::string_view clause) const;
+  // was written. Any other call in `expr` fails. ORDER BY can use aliases inside `expr`.
+  ExprAst GroupKey(const ExprAst& expr, const std::vector<SelectItemAst>& items) const;
+  ExprAst OrderKey(ExprAst expr, const std::vector<SelectItemAst>& items) const;
   // Grouping treats a constant in its own way, and a column with the result is none.
   void RefuseConstant() const;
 
@@ -322,12 +323,13 @@ class HostCalls {
   };
   bool In(const ExprAst& ast) const;
   void Replace(ExprAst& ast, bool needed);
+  const ExprAst* Repeated(const ExprAst& expr, const std::vector<SelectItemAst>& items) const;
   ExprAst AddColumn(const std::shared_ptr<const detail::HostFunction>& function, const ExprAst& call, bool needed);
 
   PlannerState& st_;
   Relation& rel_;
   std::vector<Call> calls_;
-  std::vector<ExprAst> written_;  // The items before Take.
+  std::vector<SelectItemAst> written_;  // The items before Take.
 };
 // The host function that `call` names, or null. Fails in a persistent view, which would
 // outlive the function.

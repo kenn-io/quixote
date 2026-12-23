@@ -9,6 +9,7 @@
 #include "host_function.h"
 #include "kernels_ext.h"
 #include "query.h"
+#include "shared_subplan.h"
 #include "sql/planner_internal.h"
 
 namespace quixote::sql {
@@ -18,24 +19,23 @@ namespace {
                      "; call it in the SELECT list of a subquery in FROM", ErrorCode::NotImplemented);
 }
 
+template <class Visit>
+void ForEachPart(const WindowAst& window, const Visit& visit) {
+  for (const auto& p : window.partition_by) visit(p);
+  for (const auto& o : window.order_by) visit(o.expr);
+  if (const auto& frame = window.frame) {
+    if (frame->start.offset) visit(*frame->start.offset);
+    if (frame->end.offset) visit(*frame->end.offset);
+  }
+}
+
 // Calls `visit` for each expression in `ast` that `ast` evaluates itself. Subqueries are
 // planned on their own, but what IN or ANY compares with one belongs to `ast`.
 template <class Visit>
 void ForEachPart(const ExprAst& ast, const Visit& visit) {
   for (const auto& arg : ast.args) visit(arg);
   if (ast.filter) visit(*ast.filter);
-  if (!ast.window) return;
-  for (const auto& p : ast.window->partition_by) visit(p);
-  for (const auto& o : ast.window->order_by) visit(o.expr);
-  if (const auto& frame = ast.window->frame) {
-    if (frame->start.offset) visit(*frame->start.offset);
-    if (frame->end.offset) visit(*frame->end.offset);
-  }
-}
-
-bool ReadsColumn(const ExprAst& ast) {
-  detail::CheckStack(ast.nesting);
-  return ast.kind == ExprKind::Column || std::ranges::any_of(ast.args, ReadsColumn);
+  if (ast.window) ForEachPart(*ast.window, visit);
 }
 
 // Whether `ast` evaluates its argument `i` for every row that it is evaluated for. AND, OR,
@@ -51,11 +51,12 @@ bool AlwaysEvaluates(const ExprAst& ast, size_t i) {
 
 // Whether SQL converts `value` to `type` without a CAST.
 bool Converts(const BoundVal& value, const Type& type) {
-  if (value.is_untyped_null || value.has_param || value.type == type) return true;
-  if (value.literal_ast && value.type.is_text() && (type.is_text() || QuotedStringCoercesTo(type))) return true;
+  if (value.is_untyped_null || value.type == type) return true;
+  const bool literal = value.literal_ast && value.literal_ast->kind != ExprKind::Param;
+  if (literal && value.type.is_text() && (type.is_text() || QuotedStringCoercesTo(type))) return true;
   if ((value.type.is_text() && type.is_text()) || (value.type.is_binary() && type.is_binary())) return true;
   const auto& node = detail::ExprAccess::Get(value.expr);
-  if (value.literal_ast && node.op == detail::Op::Literal && value.type.integer_bits() && type.integer_bits())
+  if (literal && node.op == detail::Op::Literal && value.type.integer_bits() && type.integer_bits())
     return detail::FitsInteger(node.value, type);
   if (value.type.is_nested() || type.is_nested()) return false;
   try {
@@ -90,6 +91,13 @@ void RefuseInFrom(const PlannerState& st, const TableRefAst& ref) {
   if (ref.left) RefuseInFrom(st, *ref.left);
   if (ref.right) RefuseInFrom(st, *ref.right);
 }
+
+// A call that is written inside OVER. One that an alias there stands for has a column of its own.
+void RefuseInWindows(const PlannerState& st, const ExprAst& expr) {
+  detail::CheckStack(expr.nesting);
+  if (expr.window) ForEachPart(*expr.window, [&](const ExprAst& part) { RefuseHostCalls(st, part, "OVER"); });
+  ForEachPart(expr, [&](const ExprAst& part) { RefuseInWindows(st, part); });
+}
 }  // namespace
 
 void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel) {
@@ -99,9 +107,9 @@ void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel) {
   if (sel.qualify) RefuseHostCalls(st, *sel.qualify, "QUALIFY");
   for (const auto& d : sel.distinct_on) RefuseHostCalls(st, d, "DISTINCT ON");
   for (const auto& w : sel.windows) {
-    for (const auto& p : w.spec.partition_by) RefuseHostCalls(st, p, "OVER");
-    for (const auto& o : w.spec.order_by) RefuseHostCalls(st, o.expr, "OVER");
+    ForEachPart(w.spec, [&](const ExprAst& part) { RefuseHostCalls(st, part, "OVER"); });
   }
+  for (const auto& item : sel.items) RefuseInWindows(st, item.expr);
 }
 
 bool HostCalls::In(const ExprAst& ast) const {
@@ -116,7 +124,7 @@ bool HostCalls::In(const std::vector<SelectItemAst>& items) const {
 }
 
 void HostCalls::Take(std::vector<SelectItemAst>& items) {
-  for (const auto& item : items) written_.push_back(item.expr);
+  written_ = items;
   for (auto& item : items) Replace(item.expr, true);
   for (const auto& call : calls_) {
     if (!call.needed)
@@ -132,15 +140,15 @@ void HostCalls::Replace(ExprAst& ast, bool needed) {
     ast = AddColumn(function, ast, needed);
     return;
   }
+  // Copies of an expression share its window and its filter.
   if (ast.window) {
-    auto spec = ast;
-    spec.args.clear();
-    spec.filter = nullptr;
-    RefuseHostCalls(st_, spec, "OVER");
+    auto window = std::make_shared<WindowAst>(*ast.window);
+    for (auto& p : window->partition_by) Replace(p, true);
+    for (auto& o : window->order_by) Replace(o.expr, true);
+    ast.window = std::move(window);
   }
   for (size_t i = 0; i < ast.args.size(); ++i) Replace(ast.args[i], needed && AlwaysEvaluates(ast, i));
   if (ast.filter && In(*ast.filter)) {
-    // Copies of an expression share this part.
     auto filter = std::make_shared<ExprAst>(*ast.filter);
     Replace(*filter, needed);
     ast.filter = std::move(filter);
@@ -161,7 +169,7 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   const auto& types = function->arguments;
   if (call.args.size() != types.size())
     Fail(call.pos, name + " requires " + std::to_string(types.size()) + (types.size() == 1 ? " argument" : " arguments"));
-  Call added{call, {}, needed, true};
+  Call added{call, {}, needed, false};
   std::vector<Expr> arguments;
   for (size_t i = 0; i < types.size(); ++i) {
     ExprAst arg = call.args[i];
@@ -173,7 +181,6 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
       Fail(arg.pos, "an argument of " + name + " cannot contain " + kind + "; compute it in a subquery in FROM",
            ErrorCode::NotImplemented);
     Replace(arg, true);
-    if (ReadsColumn(arg)) added.constant = false;
     auto value = BindExpr(st_, arg, rel_.columns, nullptr, nullptr, types[i]);
     if (!Converts(value, types[i]))
       Fail(arg.pos, name + " takes " + types[i].ToString() + " as argument " + std::to_string(i + 1) + ", got " +
@@ -182,6 +189,9 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   }
   const auto physical = st_.FreshCol("__fn");
   rel_.query = detail::QueryAccess::Call(rel_.query, function, std::move(arguments), physical);
+  added.constant = true;
+  for (const auto& value : detail::QueryAccess::Data(rel_.query).plan->upstream->call->arguments.values)
+    detail::VisitColumnRefs(*value, [&](size_t) { added.constant = false; });
   rel_.columns.push_back({"", "", physical, detail::FoldAscii(physical), physical, function->result, true, true});
   added.column.kind = ExprKind::Column;
   added.column.pos = call.pos;
@@ -192,11 +202,28 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
   return calls_.back().column;
 }
 
-ExprAst HostCalls::MatchItem(ExprAst expr, const std::vector<SelectItemAst>& items, std::string_view clause) const {
+const ExprAst* HostCalls::Repeated(const ExprAst& expr, const std::vector<SelectItemAst>& items) const {
   for (size_t i = 0; i < written_.size(); ++i) {
-    if (AstStructurallyEqual(expr, written_[i], &rel_.columns)) return items[i].expr;
+    if (AstStructurallyEqual(expr, written_[i].expr, &rel_.columns)) return &items[i].expr;
   }
-  RefuseHostCalls(st_, expr, clause);
+  return nullptr;
+}
+
+ExprAst HostCalls::GroupKey(const ExprAst& expr, const std::vector<SelectItemAst>& items) const {
+  if (const auto* item = Repeated(expr, items)) return *item;
+  RefuseHostCalls(st_, expr, "GROUP BY");
+  return expr;
+}
+
+ExprAst HostCalls::OrderKey(ExprAst expr, const std::vector<SelectItemAst>& items) const {
+  if (!written_.empty()) {
+    // Aliases stand for the items as they were written when it comes to repeating one.
+    ExprAst written = expr;
+    ResolveAliases(written, written_, rel_.columns);
+    if (const auto* item = Repeated(written, items)) return *item;
+  }
+  ResolveAliases(expr, items, rel_.columns);
+  RefuseHostCalls(st_, expr, "ORDER BY");
   return expr;
 }
 
@@ -222,13 +249,16 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   const std::vector<BoundParam> params;
   PlannerState st{session, tables, params};
   st.catalog.functions = nullptr;
-  try {
-    const auto parsed = ParseStatement("SELECT " + name + "()");
-    const auto& call = std::get<SelectAst>(std::get<QueryAst>(parsed.body).body).items.front().expr;
-    if (call.kind == ExprKind::Call && call.args.empty()) (void)BindExpr(st, call, {});
-  } catch (const EngineError&) {
-    // Not callable like this, unless the planner found no such function.
+  // The parser knows some functions only by their number of arguments.
+  for (const auto* arguments : {"()", "(NULL)", "(NULL, NULL)", "(NULL, NULL, NULL)"}) {
+    st.unknown_function = false;
+    try {
+      const auto parsed = ParseStatement("SELECT " + name + arguments);
+      (void)BindExpr(st, std::get<SelectAst>(std::get<QueryAst>(parsed.body).body).items.front().expr, {});
+    } catch (const EngineError&) {
+      // Not callable like this, unless the planner found no such function.
+    }
+    if (!st.unknown_function) refuse("this version of Quixote has a built-in function with that name" + advice);
   }
-  if (!st.unknown_function) refuse("this version of Quixote has a built-in function with that name" + advice);
 }
 }  // namespace quixote::sql

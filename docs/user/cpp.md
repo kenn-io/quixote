@@ -227,7 +227,8 @@ The program prints `most=2`.
 - **Where you cannot.** Other clauses, a correlated subquery and a stored view report an
   error. So does a place that does not need the call for every row, such as
   `CASE WHEN rare THEN acme_score(body) END` or an aggregate with `FILTER`: Quixote
-  makes all calls before it looks at the condition.
+  makes all calls before it looks at the condition. A call with constant arguments
+  alone is an error in a `SELECT` that groups.
 - **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
   `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
   the `LIMIT` into a subquery and call the function outside it to send fewer.
@@ -235,9 +236,9 @@ The program prints `most=2`.
   repeat a call, leave it out when nobody reads the result, or make it for a row that
   the query drops later. A view that a query reads twice calls the function twice.
 - **Batches.** Each has 1 to 32,768 rows, and a filter can leave few. Nulls are passed
-  on. The arguments have the types that you registered: SQL widens a number for you, but
-  any other conversion needs a `CAST`. Return one column with a row for each row you
-  got.
+  on. The arguments have the types that you registered. SQL converts a value for you
+  where that is safe, such as a smaller number or a quoted date. Otherwise the
+  statement needs a `CAST`. Return one column with a row for each row you got.
 - **Pointers into the arguments.** They are valid until you release the array that
   `ExportArray` gave you. Release it before `Evaluate` returns, and copy what you need
   later, for example for a request that is still being sent. Quixote uses the memory
@@ -251,9 +252,10 @@ The program prints `most=2`.
   `RuntimeOptions::io_threads` if functions wait often: C++ uses one by default, and a
   call that waits also holds up Parquet files.
 - **Cancelling.** Quixote calls `RequestCancel()` when the query is cancelled or needs
-  no more rows. Make `Evaluate` return soon, for example with an `EngineError` of
-  `ErrorCode::Cancelled`. The query ends only after `Evaluate` returns. Set your own
-  timeouts.
+  no more rows. The call comes at most once, on any thread, and can come just before
+  `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
+  throwing an `EngineError` of `ErrorCode::Cancelled`. Any other exception fails the
+  query. The query ends only after `Evaluate` returns. Set your own timeouts.
 - **Errors.** An exception ends the query and reaches the caller unchanged. Return null
   for a row that has no answer.
 - **Memory.** Quixote borrows your result, as with a data source.

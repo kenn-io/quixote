@@ -201,6 +201,11 @@ const std::vector<Accepted> kAccepted{
     {"SELECT id, @(x) AS s FROM t QUALIFY s > 2 AND row_number() OVER (ORDER BY id) < 3", kEveryX},
     {"SELECT x AS y, @(y) FROM t", kEveryX},
     {"SELECT @(x) AS s, s + 1 FROM t", kEveryX},
+    {"SELECT @(x) AS s, @(s + 1) FROM t ORDER BY @(s + 1)", {{}, {}, -5, -2, 0, 1, 3, 3, 3, 4, 4, 6}, true},
+    // OVER too, where a call of its own is refused.
+    {"SELECT id, @(x) AS s, row_number() OVER (ORDER BY s, id) FROM t", kEveryX},
+    {"SELECT id, @(x) AS s, sum(id) OVER (PARTITION BY s) FROM t", kEveryX},
+    {"SELECT id, @(x) AS s, row_number() OVER w FROM t WINDOW w AS (ORDER BY s DESC, id)", kEveryX},
     // Conditional forms that need the call for every row.
     {"SELECT coalesce(@(x), id) FROM t", kEveryX},
     {"SELECT CASE WHEN @(x) > 2 THEN @(x) ELSE id END FROM t", kEveryX},
@@ -238,6 +243,9 @@ void APlainLimitSendsOnlyItsRows() {
   CHECK(f.host.TakeSeen().size() == 2);
   CHECK(f.Run("SELECT id, acme_abs(x) + 1 FROM t WHERE id > 1 LIMIT 3").size() == 3);
   CHECK(f.host.TakeSeen().size() == 3);
+  CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 1").size() == 1);
+  CHECK(f.host.TakeSeen().size() == 1);
+  CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 2 OFFSET 1") == f.Run("SELECT abs(x) FROM t LIMIT 2 OFFSET 1"));
   // DISTINCT needs more input than it returns, so the LIMIT must stay above it.
   CHECK(f.Run("SELECT DISTINCT acme_abs(x) FROM t LIMIT 5").size() == 5);
   CHECK(f.Run("SELECT DISTINCT ON (g) g, acme_abs(x) FROM t LIMIT 2").size() == 2);
@@ -366,8 +374,10 @@ void ErrorsFromTheHostReachTheCaller() {
       CHECK(std::string(error.what()) == "worker went away");
     }
   }
-  CHECK(message(returns([](const Batch&) -> Batch { throw EngineError(ErrorCode::IO, "quota used up"); }),
-                ErrorCode::IO) == "quota used up");
+  // Also a cancel of its own that Quixote did not ask for.
+  for (const auto code : {ErrorCode::IO, ErrorCode::Cancelled})
+    CHECK(message(returns([code](const Batch&) -> Batch { throw EngineError(code, "quota used up"); }), code) ==
+          "quota used up");
   // Quixote checks what the host returns.
   const auto rejected = [&](std::function<std::shared_ptr<FunctionEvaluator>()> open, ErrorCode code,
                             std::string_view reason) {
@@ -390,26 +400,34 @@ void ErrorsFromTheHostReachTheCaller() {
 }
 
 void ACancelEndsTheCall() {
-  Fixture f;
-  std::latch calling{1}, cancelled{1};
-  auto alive = std::make_shared<int>(0);
-  const std::weak_ptr<int> evaluator = alive;
-  f.session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] {
-    return std::make_shared<Scripted>([&, kept = std::exchange(alive, nullptr)](const Batch&) -> Batch {
-      calling.count_down();
-      cancelled.wait();  // Hangs unless Quixote passes the request on.
-      Stop();
-    }, &cancelled);
-  });
-  auto query = f.session.Sql("SELECT acme_wait(x) FROM t");
-  std::optional<ErrorCode> code;
-  std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
-  calling.wait();
-  f.session.Cancel();
-  reader.join();
-  CHECK(code == ErrorCode::Cancelled);
-  CHECK(evaluator.expired());
-  CHECK(f.runtime->stats().active_reserved_bytes == 0 && f.runtime->stats().working_live_bytes == 0);
+  for (const bool closing : {false, true}) {
+    Fixture f;
+    std::latch calling{1}, cancelled{1};
+    auto alive = std::make_shared<int>(0);
+    const std::weak_ptr<int> evaluator = alive;
+    f.session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] {
+      return std::make_shared<Scripted>([&, kept = std::exchange(alive, nullptr)](const Batch&) -> Batch {
+        calling.count_down();
+        cancelled.wait();  // Hangs unless Quixote passes the request on.
+        Stop();
+      }, &cancelled);
+    });
+    auto query = f.session.Sql("SELECT acme_wait(x) FROM t");
+    if (closing) {
+      auto stream = query.Stream();
+      calling.wait();
+      stream.Close();
+    } else {
+      std::optional<ErrorCode> code;
+      std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
+      calling.wait();
+      f.session.Cancel();
+      reader.join();
+      CHECK(code == ErrorCode::Cancelled);
+    }
+    CHECK(evaluator.expired());
+    CHECK(f.runtime->stats().active_reserved_bytes == 0 && f.runtime->stats().working_live_bytes == 0);
+  }
 }
 
 void ACancelDuringOpenPreventsTheCall() {
@@ -435,30 +453,64 @@ void ACancelDuringOpenPreventsTheCall() {
 }
 
 void ALimitStopsACallItDoesNotNeed() {
-  Fixture f;
-  std::latch second{1}, cancelled{1};
-  std::atomic<int> calls{0};
-  // Its first call gives the rows that satisfy the LIMIT. The second one only ends on request.
-  f.session.RegisterFunction("acme_source", {Type::Int64}, Type::Int64, [&] {
-    return std::make_shared<Scripted>([&](const Batch& arguments) -> Batch {
-      if (++calls == 1) return arguments;
-      second.count_down();
-      cancelled.wait();
-      Stop();
-    }, &cancelled);
+  // The host can throw then, or return whatever it has.
+  for (const bool throwing : {true, false}) {
+    Fixture f;
+    std::latch second{1}, cancelled{1};
+    std::atomic<int> calls{0};
+    // Its first call gives the rows that satisfy the LIMIT. The second one only ends on request.
+    f.session.RegisterFunction("acme_source", {Type::Int64}, Type::Int64, [&] {
+      return std::make_shared<Scripted>([&](const Batch& arguments) -> Batch {
+        if (++calls == 1) return arguments;
+        second.count_down();
+        cancelled.wait();
+        if (throwing) Stop();
+        return FixtureBatch(kResult, {{}});
+      }, &cancelled);
+    });
+    // Holds back the first rows until that second call runs. A real function must not wait for
+    // another call. Here it shows that a query goes on around a call that waits.
+    f.session.RegisterFunction("acme_gate", {Type::Int64}, Type::Int64, [&] {
+      return std::make_shared<Scripted>([&](const Batch& arguments) {
+        second.wait();
+        return arguments;
+      });
+    });
+    f.session.RegisterQuery("stream", f.session.FromSource(std::make_shared<BatchesSource>(f.rows)));
+    CHECK(f.Run("SELECT * FROM (SELECT acme_gate(s) AS s FROM (SELECT acme_source(id) AS s FROM stream)) "
+                "WHERE s > 0 LIMIT 1") == Rows{{1}});
+    CHECK(calls == 2);
+  }
+}
+
+void AStoppedCallGivesItsEvaluatorBack() {
+  // The query goes on after the LIMIT in one part of it: another branch, or the side of a join
+  // that waits for this one. With one I/O thread, the later call runs once the first is over.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  session.RegisterTable("t", Table::FromBatches(kInput, {FixtureBatch(kInput, {{1}, {1}, {1}}), FixtureBatch(kInput, {{2}, {2}, {1}}),
+                                                         FixtureBatch(kInput, {{3}, {3}, {1}})}));
+  std::weak_ptr<FunctionEvaluator> first;
+  bool opened = false, released = false;
+  session.RegisterFunction("acme_first", {Type::Int64}, Type::Int64, [&] {
+    auto evaluator = std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
+    first = evaluator;
+    opened = true;
+    return evaluator;
   });
-  // Holds back the first rows until that second call runs. A real function must not wait for
-  // another call. Here it shows that a query goes on around a call that waits.
-  f.session.RegisterFunction("acme_gate", {Type::Int64}, Type::Int64, [&] {
+  session.RegisterFunction("acme_second", {Type::Int64}, Type::Int64, [&] {
     return std::make_shared<Scripted>([&](const Batch& arguments) {
-      second.wait();
+      released = opened && first.expired();
       return arguments;
     });
   });
-  f.session.RegisterQuery("stream", f.session.FromSource(std::make_shared<BatchesSource>(f.rows)));
-  CHECK(f.Run("SELECT * FROM (SELECT acme_gate(s) AS s FROM (SELECT acme_source(id) AS s FROM stream)) "
-              "WHERE s > 0 LIMIT 1") == Rows{{1}});
-  CHECK(calls == 2);
+  const std::string limited = "(SELECT * FROM (SELECT acme_first(id) AS s FROM t) WHERE s > 0 LIMIT 1)";
+  for (const auto& sql : {"SELECT * FROM " + limited + " UNION ALL SELECT acme_second(id) FROM t",
+                          "SELECT b.s FROM (SELECT acme_second(id) AS s FROM t) b LEFT JOIN " + limited + " a ON a.s = b.s"}) {
+    opened = released = false;
+    CHECK(session.Sql(sql).Collect().num_rows() >= 3);
+    if (!released) throw std::runtime_error("still kept: " + sql);
+  }
 }
 
 void ALimitSparesLaterBatches() {
@@ -480,28 +532,35 @@ void ALimitSparesLaterBatches() {
 void QueriesShareOneIoThread() {
   // A call holds the I/O thread only while it runs. If it waited for input or for room, the
   // steps around it could not go on: other calls, and sorts that spill.
-  const auto runtime = MakeTestRuntime({2, 1, 256 << 20, std::filesystem::temp_directory_path(), 1ULL << 30});
+  const auto runtime = MakeTestRuntime({2, 1, 64 << 20, std::filesystem::temp_directory_path(), 1ULL << 30});
+  constexpr int64_t kRows = 2000;
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < kRows; first += 100) {
+    Cells id, x;
+    for (auto i = first; i < first + 100; ++i) {
+      id.push_back(i);
+      x.push_back(i * 7919 % kRows - kRows / 2);
+    }
+    batches.push_back(FixtureBatch(kInput, {id, x, Cells(100, 1)}));
+  }
+  const auto table = Table::FromBatches(kInput, std::move(batches));
   std::atomic<int> failures{0};
   std::vector<std::thread> threads;
   for (int i = 0; i < 6; ++i) {
     threads.emplace_back([&] {
       try {
-        Session session(runtime, 8 << 20);
-        std::vector<Batch> batches;
-        for (int64_t b = 0; b < 20; ++b) batches.push_back(FixtureBatch(kInput, {{2 * b, 2 * b + 1}, {-b, b}, {b, b}}));
-        session.RegisterTable("t", Table::FromBatches(kInput, std::move(batches)));
+        Session session(runtime, 192 << 10);
+        session.RegisterTable("t", table);
         Host host;
         session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64,
                                  [&] { return std::make_shared<AbsEvaluator>(host); });
-        for (int run = 0; run < 5; ++run) {
-          const auto result = session.Sql(
-              "SELECT sum(a.s), sum(b.s) FROM (SELECT id, acme_abs(acme_abs(x) - 1) AS s FROM t) a "
-              "JOIN (SELECT id, acme_abs(x) AS s FROM (SELECT * FROM t ORDER BY x, id LIMIT 30)) b ON a.id = b.id").Collect();
-          const auto expected = session.Sql(
-              "SELECT sum(a.s), sum(b.s) FROM (SELECT id, abs(abs(x) - 1) AS s FROM t) a "
-              "JOIN (SELECT id, abs(x) AS s FROM (SELECT * FROM t ORDER BY x, id LIMIT 30)) b ON a.id = b.id").Collect();
-          if (Read(result, true) != Read(expected, true)) ++failures;
+        const std::string sql = "SELECT sum(id * s) FROM (SELECT id, @(@(x) - 9) AS s FROM (SELECT id, x FROM t ORDER BY x LIMIT 5000) "
+                                "ORDER BY s DESC, id LIMIT 5000)";
+        for (int run = 0; run < 3; ++run) {
+          const auto hosted = session.Sql(Hosted(sql)).Collect();
+          if (Read(hosted, true) != Read(session.Sql(Builtin(sql)).Collect(), true)) ++failures;
         }
+        if (host.TakeSeen().size() != 3 * 2 * kRows) ++failures;
       } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         ++failures;
@@ -510,6 +569,7 @@ void QueriesShareOneIoThread() {
   }
   for (auto& thread : threads) thread.join();
   CHECK(failures == 0);
+  CHECK(runtime->stats().total_spilled_bytes > 0);
 }
 
 void TheSessionLetsGoOfAFunction() {
@@ -615,6 +675,8 @@ const std::vector<Refused> kRefused{
     {"SELECT row_number() OVER (PARTITION BY @(x) ORDER BY id) FROM t", "OVER"},
     {"SELECT row_number() OVER (ORDER BY @(x), id) FROM t", "OVER"},
     {"SELECT row_number() OVER w FROM t WINDOW w AS (ORDER BY @(x), id)", "OVER"},
+    {"SELECT id FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN @(1) PRECEDING AND CURRENT ROW)", "OVER"},
+    {"SELECT id FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN @(1) PRECEDING AND CURRENT ROW) QUALIFY sum(x) OVER w > 0", "OVER"},
     {"VALUES (@(CAST(-1 AS BIGINT)))", "VALUES"},
     {"INSERT INTO m VALUES (7, @(CAST(-1 AS BIGINT)), 1)", "VALUES"},
     {"DELETE FROM m WHERE @(x) > 2", "WHERE"},
@@ -630,6 +692,9 @@ const std::vector<Refused> kRefused{
     {"SELECT (SELECT max(b.id + @(a.x)) FROM t b) FROM t a", "correlated"},
     {"SELECT id FROM t a WHERE id IN (SELECT @(b.x) FROM t b WHERE b.g = a.g)", "correlated"},
     {"SELECT a.id, l.s FROM t a CROSS JOIN LATERAL (SELECT @(b.x) AS s FROM t b WHERE b.id = a.id) l", "correlated"},
+    // Clauses of such a subquery that Quixote checks but never evaluates.
+    {"SELECT id FROM t a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM t b WHERE b.id = a.id)", "correlated"},
+    {"SELECT (SELECT b.x AS s FROM t b WHERE b.id = a.id ORDER BY @(s)) FROM t a", "correlated"},
     // Forms that do not need the call for every row.
     {"SELECT CASE WHEN id > 3 THEN @(x) END FROM t", "every row"},
     {"SELECT CASE WHEN id > 3 THEN id ELSE @(x) END FROM t", "every row"},
@@ -652,6 +717,7 @@ const std::vector<Refused> kRefused{
     {"SELECT @(CAST(-1 AS BIGINT)), count(*) FROM t GROUP BY ALL", "constant"},
     // A stored view would outlive the function.
     {"CREATE VIEW v AS SELECT @(x) AS s FROM m", "persistent view"},
+    {"CREATE VIEW v AS SELECT id FROM m a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM m b WHERE b.id = a.id)", "persistent view"},
 };
 void OtherUsesAreRefusedWhilePlanning() {
   ForEach(kRefused, [](const Refused& c) {
@@ -667,7 +733,7 @@ void OtherUsesAreRefusedWhilePlanning() {
 
 void NamesAreChecked() {
   Fixture f;
-  for (const std::string name : {"abs", "LOWER", "sum", "median", "row_number", "last", "coalesce", "if"}) {
+  for (const std::string name : {"abs", "LOWER", "sum", "median", "row_number", "last", "coalesce", "if", "date_add"}) {
     const auto error = Fails([&] { f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, f.open()); });
     if (error.code() != ErrorCode::Invalid || !Has(error.what(), name) || !Has(error.what(), "built-in"))
       throw std::runtime_error(name + ": got: " + error.what());
@@ -718,7 +784,7 @@ int main() {
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
-      {"recursion", ARecursionCallsTheHostInItsSeedAlone},
+      {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},
 #endif

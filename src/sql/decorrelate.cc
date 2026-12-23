@@ -640,7 +640,10 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
         std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
       it.expr.physical.clear();
     star = star || it.expr.kind == ExprKind::Star;
-    if (check_items) check_no_unresolved_window(check_no_unresolved_window, it.expr);
+    if (check_items) {
+      check_no_unresolved_window(check_no_unresolved_window, it.expr);
+      RefuseHostCalls(st, it.expr, "a correlated subquery");
+    }
     if (!check_items || it.expr.kind == ExprKind::Star || ContainsSubquery(it.expr)) continue;
     bind_checked(it.expr);
   }
@@ -665,6 +668,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
       continue;
     }
     check_no_unresolved_window(check_no_unresolved_window, o.expr);
+    RefuseHostCalls(st, o.expr, "a correlated subquery");
     if (uses_alias(uses_alias, o.expr) || ContainsSubquery(o.expr)) continue;
     ExprAst item = o.expr;
     BindOuterRefsToPhysical(item, inner_cols, outer_cols);
