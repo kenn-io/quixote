@@ -113,7 +113,9 @@ another statement modified it meanwhile.
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
 full precision, so `TIMESTAMP(1)` stores milliseconds rather than rounding to
-one digit. `TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset,
+one digit. `TIMESTAMP_S`, `TIMESTAMP_MS`, `TIMESTAMP_US`, `TIMESTAMP_NS` and
+`TIME_NS` name the same types, also before a literal:
+`TIMESTAMP_S '2024-01-01'`. `TIMESTAMP WITHOUT TIME ZONE '...'` ignores a written UTC offset,
 while an unqualified `TIMESTAMP '...+01:00'` converts to UTC. `X'00ff'` writes
 a byte string, and `from_hex(...)` takes a constant string such as a literal or
 bound parameter.

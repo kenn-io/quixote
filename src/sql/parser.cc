@@ -1860,6 +1860,25 @@ class Parser {
     return sub;
   }
 
+  bool AtUnitTypeName() const {
+    return AtKw("timestamp_s") || AtKw("timestamp_ms") || AtKw("timestamp_us") || AtKw("timestamp_ns") || AtKw("time_ns");
+  }
+
+  // TIMESTAMP_S '...' is CAST('...' AS TIMESTAMP_S), and so for the other units.
+  QUIXOTE_OWN_FRAME ExprAst ParseUnitLiteral() {
+    ExprAst cast;
+    cast.kind = ExprKind::Cast;
+    cast.pos = Peek().pos;
+    cast.text = Advance().folded;
+    ExprAst text;
+    text.kind = ExprKind::String;
+    text.pos = cast.pos;
+    text.text = Advance().text;
+    cast.args.push_back(std::move(text));
+    FinalizeExpr(cast);
+    return cast;
+  }
+
   static ExprAst IntegerAst(std::string_view text, Position p) {
     ExprAst number;
     number.kind = ExprKind::Number;
@@ -2153,6 +2172,7 @@ class Parser {
       FinalizeExpr(cast);
       return cast;
     }
+    if (AtUnitTypeName() && Peek(1).kind == TokKind::String) return ParseUnitLiteral();
     // TIMESTAMP WITH TIME ZONE '...' and TIMESTAMP WITHOUT TIME ZONE '...'.
     if (AtKw("timestamp") && (AtKw("with", 1) || AtKw("without", 1)) && AtKw("time", 2) && AtKw("zone", 3) &&
         Peek(4).kind == TokKind::String) {
