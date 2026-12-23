@@ -132,12 +132,12 @@ def test_scan_skips_our_groups_by_footer(tmp_path, name):
     x = qe.col("x")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(path)
-        # Only the footer that the scan has read already is left of the file.
-        path.write_bytes(b"")
-        for predicate in (x < literal(low), x > literal(high), (x > literal(low)) & (x < literal(high))):
-            assert pa.table(scan.filter(predicate).collect()).num_rows == 0
-        with pytest.raises(OSError, match="truncated"):
-            scan.filter(x > literal(low)).collect()
+        for predicate, expected in ((x < literal(low), []), (x > literal(high), []), (x <= literal(low), [low, low]),
+                                    ((x > literal(low)) & (x < literal(high)), []), (x > literal(low), [high, high])):
+            result = scan.filter(predicate).collect(profile=True)
+            assert pa.table(result)["x"].to_pylist() == expected
+            profile, = (op for op in result.profile.operators if op["name"] == "ParquetScan")
+            assert (profile["row_groups_total"], profile["row_groups_pruned"]) == (3, 2 if expected else 3)
 
 
 @pytest.mark.parametrize("contexts", [1, 4])
