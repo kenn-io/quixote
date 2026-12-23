@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -13,6 +16,7 @@
 #include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
+#include "quixote/profile.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
 #if defined(_WIN32)
@@ -71,8 +75,15 @@ void CheckIdle(const Runtime& runtime) {
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
 }
 
+// The memory that the runtime of each test keeps, so that a round gets blocks that others have used.
+uint64_t kept_memory = 0;
+std::shared_ptr<Runtime> MakeRuntime(RuntimeOptions options) {
+  options.kept_memory_limit = std::min(kept_memory, options.memory_limit);
+  return MakeTestRuntime(options);
+}
+
 void TestScanInEachRound(const Files& files, std::size_t workers) {
-  auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 3, .memory_limit = 256 << 20});
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 3, .memory_limit = 256 << 20});
   Session session(runtime);
   const auto edges = ScanParquet(session, files.edges);
   std::vector<bool> seen(kNodes);
@@ -97,7 +108,7 @@ void TestScanInEachRound(const Files& files, std::size_t workers) {
   CHECK(reached == expected);
   // A limit in the step ends each round before the scan has read the whole file.
   const auto limited = Recursive(session, "SELECT 0::BIGINT AS n",
-                                 "SELECT w.n + 1 FROM w CROSS JOIN (SELECT b FROM edges WHERE b >= 0 LIMIT 1) e WHERE w.n < 30",
+                                 "SELECT n + 1 FROM (SELECT n FROM edges CROSS JOIN w WHERE b >= n AND n < 30 LIMIT 1) e",
                                  false, edges);
   const auto counted = Column(limited);
   CHECK(counted.size() == 31 && counted.front() == 0 && counted.back() == 30);
@@ -107,7 +118,7 @@ void TestScanInEachRound(const Files& files, std::size_t workers) {
 
 // A file can keep decimals of up to 18 digits in 4 or 8 bytes, and a round hands them on like that.
 void TestNarrowDecimals(const Files& files, std::size_t workers) {
-  auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
   Session session(runtime, 32 << 20);
   const auto path = (files.dir / "decimals.parquet").string();
   WriteParquet(session.Sql("SELECT (n / 4)::DECIMAL(9, 2) AS d FROM (VALUES (1), (2), (6), (10), (NULL)) v(n)"), path,
@@ -126,7 +137,7 @@ void TestNarrowDecimals(const Files& files, std::size_t workers) {
 }
 
 void TestErrorInARound(const Files& files, std::size_t workers) {
-  auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
   Session session(runtime, 32 << 20);
   const auto query = Recursive(session, "SELECT 1::BIGINT AS n",
       "SELECT b + CAST(CASE WHEN w.n > 5000 THEN 'x' ELSE '0' END AS BIGINT) FROM edges JOIN w ON a = n", true,
@@ -137,9 +148,73 @@ void TestErrorInARound(const Files& files, std::size_t workers) {
   CheckIdle(*runtime);
 }
 
+// The step reads the grouped file in each round, but the file is read and grouped once.
+void TestGroupedFileIsKept(const Files& files, std::size_t workers) {
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto query = Recursive(session, "SELECT 0::BIGINT AS n",
+      "SELECT m FROM w JOIN (SELECT a, max(b) AS m, count(*) AS c FROM edges GROUP BY a) g ON g.a = w.n WHERE c = 3", true,
+      ScanParquet(session, files.edges));
+  std::vector<Cell> expected{0};
+  for (int64_t node = 0;;) {
+    node = std::max({To(node, 0), To(node, 1), To(node, 2)});
+    if (std::ranges::find(expected, Cell(node)) != expected.end()) break;
+    expected.push_back(node);
+  }
+  CHECK(expected.size() > 5);
+  CHECK(Column(query) == expected);
+  const auto profile = query.Collect({.profile = true}).profile();
+  uint64_t grouped = 0;
+  for (const auto& op : profile->operators)
+    if (op.name == "GroupBy") grouped += op.rows_in;
+  CHECK(grouped == uint64_t{3 * kNodes});
+  CheckIdle(*runtime);
+}
+
+// An empty seed gives nothing that would wake the other contexts, and the scan needs all of them to end.
+void TestKeptScanAfterAnEmptySeed(const Files& files, std::size_t workers) {
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto edges = ScanParquet(session, files.edges);
+  for (int run = 0; run < 50; ++run) {
+    const auto query = Recursive(session, "SELECT 1::BIGINT AS n WHERE false",
+                                 "SELECT n FROM w WHERE EXISTS (SELECT 1 FROM edges WHERE a = n AND b > 7)", true, edges);
+    CHECK(Column(query).empty());
+  }
+  CheckIdle(*runtime);
+}
+
+// A branch of a union and the build side of a join read the recursion while other parts of the query scan the file.
+void TestKeptScanInPartOfAQuery(const Files& files, std::size_t workers) {
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto edges = ScanParquet(session, files.edges);
+  for (const bool empty : {false, true}) {
+    const auto query = Recursive(session, empty ? "SELECT 1::BIGINT AS n WHERE false" : "SELECT 1::BIGINT AS n", "SELECT b FROM (SELECT a, b FROM edges WHERE b < 5000 AND a <> b) e "
+                                                "JOIN w ON a = n", true, edges);
+    auto reached = Column(query);
+    const auto count = reached.size();
+    CHECK(empty ? count == 0 : count > 1);
+    const std::map<std::string, Query> tables{{"r", query}, {"edges", edges}};
+    for (const std::string both : {"SELECT n FROM r UNION ALL SELECT a FROM edges WHERE b = 3",
+                                   "SELECT a FROM edges WHERE b = 3 UNION ALL SELECT n FROM r"}) {
+      auto expected = Column(session.Sql("SELECT a FROM edges WHERE b = 3", tables));
+      expected.insert(expected.end(), reached.begin(), reached.end());
+      auto rows = Column(session.Sql(both, tables));
+      std::ranges::sort(expected);
+      std::ranges::sort(rows);
+      CHECK(rows == expected);
+      if (!empty) CHECK(Column(session.Sql("SELECT * FROM (" + both + ") u LIMIT 1", tables)).size() == 1);
+    }
+    CHECK(Column(session.Sql("SELECT count(*) FROM edges JOIN r ON a = n", tables)) ==
+          std::vector<Cell>{static_cast<int64_t>(3 * count)});
+  }
+  CheckIdle(*runtime);
+}
+
 // The groups of each round exceed the budget. The set of the recursion stays small.
 void TestRoundsSpill(const Files& files, std::size_t workers) {
-  auto runtime = MakeTestRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20,
+  auto runtime = MakeRuntime({.cpu_threads = workers, .io_threads = 2, .memory_limit = 64 << 20,
                                   .spill_directory = std::filesystem::canonical(files.dir / "spill"),
                                   .max_spill_bytes = 1 << 30});
   Session session(runtime, 6 << 20);
@@ -156,12 +231,17 @@ void TestRoundsSpill(const Files& files, std::size_t workers) {
 int main() {
   try {
     const Files files;
-    const uint64_t rows = detail::RoundRowsPerContext();
-    using Setup = std::pair<std::size_t, uint64_t>;
-    for (const auto& [workers, rows_per_context] : {Setup{1, rows}, Setup{4, rows}, Setup{4, 1}, Setup{4, 30000}}) {
+    const uint64_t rows = detail::RoundRowsPerContext(), keep = 256 << 20;
+    using Setup = std::tuple<std::size_t, uint64_t, uint64_t>;
+    for (const auto& [workers, rows_per_context, kept] :
+         {Setup{1, rows, 0}, Setup{4, rows, 0}, Setup{4, 1, 0}, Setup{4, 30000, 0}, Setup{4, 30000, keep}}) {
       detail::RoundRowsPerContext() = rows_per_context;
+      kept_memory = kept;
       TestScanInEachRound(files, workers);
       TestRoundsSpill(files, workers);
+      TestGroupedFileIsKept(files, workers);
+      TestKeptScanAfterAnEmptySeed(files, workers);
+      TestKeptScanInPartOfAQuery(files, workers);
       TestNarrowDecimals(files, workers);
       TestErrorInARound(files, workers);
     }

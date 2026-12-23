@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks import first_run
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -43,6 +44,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Polars collect engine (default: auto)",
     )
     parser.add_argument("--out", type=Path)
+    first_run.add_option(parser)
     return parser.parse_args(argv)
 
 
@@ -783,7 +785,8 @@ def main() -> None:
 
     records = harness.time_queries(
         data_dir,
-        execute,
+        execute,  # A lazy scan opens its file when the query runs, so there is nothing to register.
+        first_run=args.first_run,
         runs=args.runs,
         queries=harness.parse_queries(args.queries),
         normalize=harness.normalize_sql_result,
@@ -795,6 +798,7 @@ def main() -> None:
         threads=args.threads,
         runs=args.runs,
         records=records,
+        first_run=args.first_run,
         settings={
             "collect_engine": args.engine,
             "polars_max_threads": os.environ.get("POLARS_MAX_THREADS"),

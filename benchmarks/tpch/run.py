@@ -30,6 +30,7 @@ import sys
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.conditions import WARM_SESSION  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS  # noqa: E402
 from benchmarks.tpch.cpus import core_count, default_thread_counts, stop_children_too  # noqa: E402
 
@@ -88,7 +89,7 @@ def check_tools() -> list[str]:
 
 
 def summarize(out_dir: Path) -> str:
-    reports = [json.loads(p.read_text()) for p in sorted(out_dir.glob("*-*t.json"))]
+    reports = [json.loads(p.read_text()) for p in sorted(out_dir.glob(f"*-*t-{WARM_SESSION}.json"))]
     totals: dict[str, dict[int, float]] = {}
     for r in reports:
         totals.setdefault(r["engine"], {})[r["threads"]] = r["total_median_ms"] / 1000.0
@@ -98,7 +99,7 @@ def summarize(out_dir: Path) -> str:
     lines = [
         f"# TPC-H SF {suite['data_scale']} on {suite['host']['cpu_model']}",
         "",
-        f"Total of the median seconds for 22 queries ({suite['timed_runs']} timed "
+        f"Warm session: total of the median seconds for 22 queries ({suite['timed_runs']} timed "
         f"run{'s' if suite['timed_runs'] != 1 else ''} per query). "
         f"Source {suite['source']['commit'][:10]}{' (uncommitted changes)' if suite['source']['dirty'] else ''}, "
         f"core pinning: {suite['pin']}.",
@@ -164,7 +165,7 @@ def main() -> None:
              "--scale", args.scale, "--threads", str(cores), "--timing-runs", "1"])
 
     step("Running the engines")
-    cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--data-dir", str(data_dir),
+    cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--condition", WARM_SESSION, "--data-dir", str(data_dir),
            "--out-dir", str(out_dir), "--engines", args.engines, "--threads", threads, "--runs", str(args.runs)]
     if build_dir is not None:
         cmd += ["--build-dir", str(build_dir)]

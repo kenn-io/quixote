@@ -960,8 +960,8 @@ const detail::BoundPlan* FilteredScan(const Query& query) {
 std::vector<std::string> NaturalJoinColumns(const Relation& left, const Relation& right, Position pos) {
   std::vector<std::string> names;
   for (const auto& c : left.columns) {
-    if (!c.hidden && std::ranges::any_of(right.columns, [&](const ColumnRef& other) {
-          return !other.hidden && other.folded_name == c.folded_name;
+    if (!c.hidden && !c.second_name && std::ranges::any_of(right.columns, [&](const ColumnRef& other) {
+          return !other.hidden && !other.second_name && other.folded_name == c.folded_name;
         })) names.push_back(c.name);
   }
   if (names.empty()) Fail(pos, "the inputs of a NATURAL JOIN have no column name in common");
@@ -1053,6 +1053,7 @@ Relation PlanJoin(PlannerState& st, JoinInputs source, const std::vector<ColumnR
       out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
       out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false,
                           merged_untyped, std::move(merged_params)});
+      out_cols.back().second_name = lc.second_name && rc.second_name;  // The first names stay visible.
       for (const ColumnRef* side : {&lc, &rc}) {
         auto& behind = out_cols.back().merged_from;
         if (side->merged_from.empty()) behind.push_back(side->physical);
@@ -1462,6 +1463,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       return PlanValues(st, ref.values_rows, ref.pos, ref.alias, aliases);
     }
     case TableRefKind::TableFunc: {
+      if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto fn = detail::FoldAscii(ref.name);
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
       if (!KnownFileFormat(format)) Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
@@ -1591,7 +1593,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         });
       };
       for (const auto& c : cols) {
-        if (!fq.empty() && c.folded_qualifier != fq) continue;
+        if (c.second_name || (!fq.empty() && c.folded_qualifier != fq)) continue;
         if (!c.hidden || !fq.empty()) ++matched;
         if (exclude(c) || merged_from_excluded(c)) continue;
         // alias.* keeps that input's own columns, including USING keys that the
@@ -1816,6 +1818,10 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
     case Op::Add:
     case Op::Subtract:
     case Op::Multiply:
+    case Op::BitwiseAnd:
+    case Op::BitwiseOr:
+    case Op::BitwiseXor:
+    case Op::ShiftRight:
       return e.type.integer_bits() && CanProjectGroupKey(*e.left, columns) && CanProjectGroupKey(*e.right, columns);
     default:
       return false;
@@ -2991,7 +2997,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
         FailUngrouped(st, ast, pre_cols);
       }
-      for (const auto& a : ast.args) self(self, a);
+      try {
+        for (const auto& a : ast.args) self(self, a);
+      } catch (const EngineError&) {
+        RefuseUnsupportedCall(st, ast, pre_cols);
+        throw;
+      }
       if (ast.filter) self(self, *ast.filter);
       if (ast.window) {
         for (const auto& p : ast.window->partition_by) self(self, p);
@@ -4435,8 +4446,6 @@ std::vector<std::optional<Type>> InferParameterTypes(
   return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
-namespace {
-
 bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
@@ -4450,6 +4459,8 @@ bool IsStandaloneExpr(const ExprAst& ast) {
   if (ast.filter && !IsStandaloneExpr(*ast.filter)) return false;
   return true;
 }
+
+namespace {
 
 bool ContainsParam(const ExprAst& ast) {
   if (ast.kind == ExprKind::Param) return true;
@@ -4513,6 +4524,8 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
       const auto fn = detail::FoldAscii(ref.name);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
+      } else {
+        for (const auto& arg : ref.func_args) CollectUnboundExprConstraints(st, arg, Type::Int64);
       }
       break;
     }

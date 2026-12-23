@@ -1,11 +1,11 @@
-"""Generate light and dark SVG TPC-H benchmark charts from measured JSON results.
+"""Generate light and dark SVG benchmark charts from the output of the benchmark suites.
 
 Result files are kept on the `benchmark-data` branch, not with the code. Check
 it out once, then draw the charts:
 
   git fetch origin benchmark-data
   git worktree add build/benchmark-data benchmark-data
-  uv run --no-sync python scripts/render_benchmark_charts.py
+  uv run --no-sync python scripts/render_benchmark_charts.py --scaling-dir build/benchmark-data/tpch/...
 """
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from benchmarks.conditions import TITLES, condition_of, shared_condition  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, describe  # noqa: E402
 
-DATA_DIR = ROOT / "build" / "benchmark-data"
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
 
 PALETTES = {
@@ -76,185 +76,6 @@ FONT_SANS = "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Hel
 FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
 
 
-def _load_suite(quixote_file: Path, datafusion_file: Path) -> dict:
-    qj = json.loads(quixote_file.read_text())
-    dj = json.loads(datafusion_file.read_text())
-    qq = {r["query"]: r for r in qj["queries"]}
-    dq = {r["query"]: r for r in dj["queries"]}
-    queries = []
-    for i in range(1, 23):
-        key = f"Q{i:02d}"
-        queries.append(
-            {
-                "query": key,
-                "quixote_ms": qq[key]["median_ms"],
-                "duckdb_ms": qq[key]["duckdb_ms"],
-                "datafusion_ms": dq[key]["median_ms"],
-                "peak_mib": qq[key]["peak_working_bytes"] / (1024 * 1024),
-            }
-        )
-    return {
-        "quixote_s": sum(q["quixote_ms"] for q in queries) / 1000.0,
-        "duckdb_s": sum(q["duckdb_ms"] for q in queries) / 1000.0,
-        "datafusion_s": sum(q["datafusion_ms"] for q in queries) / 1000.0,
-        "queries": queries,
-    }
-
-
-def render_summary_svg(linux: dict, m4: dict, mode: str) -> str:
-    p = PALETTES[mode]
-    w, h = 760, 316
-    bar_x = 156
-    bar_max_w = 456
-    max_val = 160.0  # seconds
-
-    def bx(sec: float) -> float:
-        return (sec / max_val) * bar_max_w
-
-    lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="TPC-H SF 100 total execution time: Quixote (hand-written plans) vs DuckDB 2.0.1 (SQL) vs DataFusion 55.0 (SQL)">',
-        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total (22 queries, 8 threads)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="11.5" fill="{p["subtle"]}">23 GiB Zstd Parquet · warm cache · lower is better · not an apples-to-apples SQL benchmark</text>',
-    ]
-
-    # Legend top-right
-    legend = [
-        ("Quixote (plans)", p["quixote"], 430),
-        ("DuckDB (SQL)", p["duckdb"], 538),
-        ("DataFusion (SQL)", p["datafusion"], 638),
-    ]
-    for label, color, lx in legend:
-        lines.append(f'  <rect x="{lx}" y="22" width="10" height="10" rx="2.5" fill="{color}"/>')
-        lines.append(
-            f'  <text x="{lx + 15}" y="31" font-family="{FONT_SANS}" font-size="11.5" font-weight="500" fill="{p["muted"]}">{label}</text>'
-        )
-
-    # Vertical grid lines
-    grid_top = 74
-    grid_bottom = 270
-    for sec in (0, 40, 80, 120, 160):
-        gx = bar_x + bx(sec)
-        lines.append(
-            f'  <line x1="{gx:.1f}" y1="{grid_top}" x2="{gx:.1f}" y2="{grid_bottom}" stroke="{p["grid"]}" stroke-width="1" stroke-dasharray="{"" if sec == 0 else "3,3"}"/>'
-        )
-        lines.append(
-            f'  <text x="{gx:.1f}" y="{grid_bottom + 17}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{sec}s</text>'
-        )
-
-    groups = [
-        ("Linux x86-64", "AVX2 · 8 CPU / 8 I/O", linux, 88),
-        ("Apple Silicon M4", "NEON · 8 CPU / 8 I/O", m4, 184),
-    ]
-
-    for title, sub, data, gy in groups:
-        lines.append(
-            f'  <text x="24" y="{gy + 22}" font-family="{FONT_SANS}" font-size="13" font-weight="650" fill="{p["text"]}">{title}</text>'
-        )
-        lines.append(
-            f'  <text x="24" y="{gy + 39}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">{sub}</text>'
-        )
-
-        rows = [
-            ("Quixote", data["quixote_s"], p["quixote"], True),
-            ("DuckDB", data["duckdb_s"], p["duckdb"], False),
-            ("DataFusion", data["datafusion_s"], p["datafusion"], False),
-        ]
-        for idx, (_name, val, color, is_primary) in enumerate(rows):
-            ry = gy + idx * 24
-            bw = max(4.0, bx(val))
-            bh = 16 if is_primary else 14
-            y_off = 0 if is_primary else 1
-            lines.append(
-                f'  <rect x="{bar_x}" y="{ry + y_off}" width="{bw:.1f}" height="{bh}" rx="4" fill="{color}"/>'
-            )
-            label_x = bar_x + bw + 8
-            val_text = f"{val:.1f}s"
-            weight = "700" if is_primary else "500"
-            tcolor = p["quixote_text"] if is_primary else p["muted"]
-            lines.append(
-                f'  <text x="{label_x:.1f}" y="{ry + 12}" font-family="{FONT_MONO}" font-size="11.5" font-weight="{weight}" fill="{tcolor}">{val_text}</text>'
-            )
-
-    lines.append(
-        f'  <text x="24" y="{h - 11}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Quixote 8c70ca9 hand-written plans (-O2 -g0 -DNDEBUG) · DuckDB 2.0.1 SQL · DataFusion 55.0.0 SQL · 22/22 verified</text>'
-    )
-    lines.append("</svg>")
-    return "\n".join(lines) + "\n"
-
-
-def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
-    p = PALETTES[mode]
-    w = 760
-    row_h = 26
-    top_y = 78
-    h = top_y + 22 * row_h + 44
-    max_s = 34.0  # Q18 Linux DataFusion is 32.67s
-
-    panels = [
-        ("Linux x86-64 (AVX2)", linux["queries"], 58, 300),
-        ("Apple Silicon M4 (NEON)", m4["queries"], 426, 300),
-    ]
-
-    lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="Per-query TPC-H SF 100 latency for Q01 through Q22 across Linux x86-64 and Apple Silicon M4">',
-        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
-        f'  <text x="22" y="32" font-family="{FONT_SANS}" font-size="14.5" font-weight="650" fill="{p["text"]}">TPC-H SF 100 per-query latency (Q01-Q22)</text>',
-    ]
-
-    # Legend top-right
-    legend = [
-        ("Quixote (plans)", p["quixote"], 430),
-        ("DuckDB (SQL)", p["duckdb"], 538),
-        ("DataFusion (SQL)", p["datafusion"], 638),
-    ]
-    for label, color, lx in legend:
-        lines.append(f'  <rect x="{lx}" y="21" width="10" height="10" rx="2.5" fill="{color}"/>')
-        lines.append(
-            f'  <text x="{lx + 14}" y="30" font-family="{FONT_SANS}" font-size="11" font-weight="500" fill="{p["muted"]}">{label}</text>'
-        )
-
-    for title, queries, px, pw in panels:
-        lines.append(
-            f'  <text x="{px}" y="62" font-family="{FONT_SANS}" font-size="12" font-weight="650" fill="{p["text"]}">{title}</text>'
-        )
-        bottom_y = top_y + 22 * row_h
-        for sec in (0, 10, 20, 30):
-            gx = px + (sec / max_s) * pw
-            lines.append(
-                f'  <line x1="{gx:.1f}" y1="{top_y - 4}" x2="{gx:.1f}" y2="{bottom_y}" stroke="{p["grid"]}" stroke-width="1" stroke-dasharray="{"" if sec == 0 else "2,3"}"/>'
-            )
-            lines.append(
-                f'  <text x="{gx:.1f}" y="{bottom_y + 15}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10" fill="{p["subtle"]}">{sec}s</text>'
-            )
-
-        for idx, q in enumerate(queries):
-            ry = top_y + idx * row_h
-            if idx % 2 == 1:
-                lines.append(
-                    f'  <rect x="{px - 36}" y="{ry - 1}" width="{pw + 42}" height="{row_h}" fill="{p["border"]}" opacity="0.22"/>'
-                )
-            lines.append(
-                f'  <text x="{px - 8}" y="{ry + 16}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" font-weight="600" fill="{p["muted"]}">{q["query"]}</text>'
-            )
-            vals = [
-                (q["quixote_ms"] / 1000.0, p["quixote"], 6),
-                (q["duckdb_ms"] / 1000.0, p["duckdb"], 5),
-                (q["datafusion_ms"] / 1000.0, p["datafusion"], 5),
-            ]
-            by = ry + 3
-            for val, color, bh in vals:
-                bw = max(2.0, (val / max_s) * pw)
-                lines.append(f'  <rect x="{px}" y="{by}" width="{bw:.1f}" height="{bh}" rx="1.5" fill="{color}"/>')
-                by += bh + 1.5
-
-    lines.append(
-        f'  <text x="22" y="{h - 10}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">Median of 3 runs · 8 threads · Quixote hand-written plans vs DuckDB 2.0.1 &amp; DataFusion 55 SQL · lower is better</text>'
-    )
-    lines.append("</svg>")
-    return "\n".join(lines) + "\n"
-
-
 SCALING_ENGINES = (
     # key, label, dash pattern, marker
     ("quixote", "Quixote plans", "", "circle"),
@@ -269,6 +90,8 @@ SCALING_ENGINES = (
 
 # Other processes may use at most this share of the benchmark's cores during a published run.
 MAX_OTHER_CPU_SHARE = 0.02
+# A suite that watched the whole socket has this limit instead. More than it would cost about 1%.
+MAX_OTHER_CPUS_ON_SOCKET = 0.5
 QUERY_NAMES = {f"Q{n:02d}" for n in range(1, 23)}
 CLICKBENCH_QUERY_NAMES = {f"Q{n:02d}" for n in range(43)}
 CLICKBENCH_ENGINES = (
@@ -298,6 +121,15 @@ def other_cpu_share(record: dict) -> float:
     return record["other_cpu_s"] / (record["wall_s"] * capacity)
 
 
+def _refuse_noise(path: Path, record: dict, others: float, share: float) -> None:
+    """Refuse a run beside which other processes used too many of the watched CPUs, `share` of the run's own."""
+    if record.get("watched") == "socket":
+        if others > MAX_OTHER_CPUS_ON_SOCKET:
+            raise ValueError(f"{path}: other processes used {others:.1f} CPUs of the socket during this run")
+    elif share > MAX_OTHER_CPU_SHARE:
+        raise ValueError(f"{path}: other processes used {share:.1%} of the benchmark's cores during this run")
+
+
 def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Check one engine report against its suite record and return (report, record, total seconds).
 
@@ -306,6 +138,7 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
     medians add up to.
     """
     report = json.loads(path.read_text())
+    shared_condition([("suite.json", suite), (path, report)])
     records = [r for r in suite.get("runs", []) if r.get("result") == path.name]
     if len(records) != 1 or (records[0]["engine"], records[0]["threads"]) != (report.get("engine"), report.get("threads")):
         raise ValueError(f"{path}: suite.json does not record this run")
@@ -335,10 +168,8 @@ def _verified_total(path: Path, suite: dict, publication: bool) -> tuple[dict, d
         if "other_cpu_s" not in record:
             if not _is_macos_suite(suite):
                 raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        elif other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
-            raise ValueError(
-                f"{path}: other processes used {other_cpu_share(record):.1%} of the benchmark's cores during this run"
-            )
+        else:
+            _refuse_noise(path, record, record["other_cpu_s"] / record["wall_s"], other_cpu_share(record))
     return report, record, report["total_median_ms"] / 1000.0
 
 
@@ -348,6 +179,7 @@ def _load_single_scaling(directory: Path, publication: bool = True,
     """Validate and load one suite.py output directory."""
     excluded = exclude_engines or set()
     suite = json.loads((directory / "suite.json").read_text())
+    condition = condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -358,10 +190,8 @@ def _load_single_scaling(directory: Path, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob("*-*t.json")):
-        if path.stem.endswith((".tmp", ".failed")):
-            continue
-        engine_hint = path.stem.rsplit("-", 1)[0]
+    for path in sorted(directory.glob(f"*-*t-{condition}.json")):
+        engine_hint = path.name.removesuffix(f"-{condition}.json").rsplit("-", 1)[0]
         if engine_hint in excluded:
             continue
         report, record, seconds = _verified_total(path, suite, publication)
@@ -400,10 +230,10 @@ def _load_single_scaling(directory: Path, publication: bool = True,
 
 
 def _refuse_failed(suite: dict, excluded: set[str]) -> None:
-    """Without the point that failed, a line would end early or go straight across, and nobody would know."""
+    """Without a point that failed or was set aside, a line would end early or go straight across, and nobody would know."""
     for run in suite.get("runs", []):
-        if run.get("status") == "failed" and run["engine"] not in excluded:
-            raise ValueError(f"{run['engine']} failed at {run['threads']} threads ({run.get('error')}); measure it again, "
+        if run.get("status") in ("failed", "disturbed") and run["engine"] not in excluded:
+            raise ValueError(f"{run['engine']} {'failed' if run['status'] == 'failed' else 'was disturbed'} at {run['threads']} threads ({run.get('error')}); measure it again, "
                              "or leave it out with --exclude-engine")
 
 
@@ -443,9 +273,10 @@ def _name_engines(data: dict) -> dict:
 
 
 def _files_label(suite: dict) -> str:
-    """Which files were read: the published ones, or their copy with Parquet V2 encodings."""
+    """The condition, and which files were read: the published ones, or their copy with Parquet V2 encodings."""
     rewrite = suite.get("rewrite")
-    return f"Parquet {rewrite['parquet_version']} files by {rewrite['writer']}" if rewrite else "published Parquet files"
+    files = f"Parquet {rewrite['parquet_version']} files by {rewrite['writer']}" if rewrite else "published Parquet files"
+    return f"{TITLES[suite['condition']]} · {files}"
 
 
 def _built_label(data: dict, engine: str, label: str) -> str:
@@ -460,6 +291,7 @@ def _check_compatible_baseline(primary_suite: dict, baseline_suite: dict,
     p_host = primary_suite.get("host") or {}
     b_host = baseline_suite.get("host") or {}
     checks = [
+        ("condition", primary_suite.get("condition"), baseline_suite.get("condition")),
         ("data_scale", primary_suite.get("data_scale"), baseline_suite.get("data_scale")),
         ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
         ("host.cpu_model", p_host.get("cpu_model"), b_host.get("cpu_model")),
@@ -1030,7 +862,7 @@ def render_per_query_comparison_svg(data: dict, mode: str, *, threads: int | Non
     else:
         quiet_part = "other processes not measured"
     prov_line = (
-        f"Measured by benchmarks/tpch/suite.py · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
+        f"Measured by benchmarks/tpch/suite.py · {TITLES[data['suite']['condition']]} · {_quixote_rev_label(data)}{_query_memory_budget_label(data, t)} · "
         f"{_built_label(data, 'duckdb', 'DuckDB')} · {quiet_part} · 22/22 verified"
     )
     out.append(f'  <text x="24" y="{h - 40}" font-family="{FONT_SANS}" font-size="10.5" font-weight="550" fill="{p["muted"]}">{summary_line}</text>')
@@ -1048,6 +880,7 @@ def clickbench_other_cpu_share(record: dict) -> float:
 def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tuple[dict, dict, float]:
     """Validate one ClickBench engine report against its suite.json record."""
     report = json.loads(path.read_text())
+    shared_condition([("suite.json", suite), (path, report)])
     records = [
         r for r in suite.get("runs", [])
         if r.get("result") == path.name and r.get("status") == "ok"
@@ -1079,10 +912,8 @@ def _verified_clickbench_total(path: Path, suite: dict, publication: bool) -> tu
         if other is None:
             if not _is_macos_suite(suite):
                 raise ValueError(f"{path}: the suite did not measure what other processes used during this run")
-        elif clickbench_other_cpu_share(record) > MAX_OTHER_CPU_SHARE:
-            raise ValueError(
-                f"{path}: other processes used {clickbench_other_cpu_share(record):.1%} of the benchmark's cores during this run"
-            )
+        else:
+            _refuse_noise(path, record, other, clickbench_other_cpu_share(record))
     return report, record, report["total_median_ms"] / 1000.0
 
 
@@ -1094,6 +925,7 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
     suite = json.loads((directory / "suite.json").read_text())
     if suite.get("benchmark") != "clickbench":
         raise ValueError(f"{directory}: not a ClickBench suite directory")
+    condition = condition_of(suite, directory)
     commit = suite.get("source", {}).get("commit", "")
     dirty = suite.get("source", {}).get("dirty") is not False
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or (dirty and publication):
@@ -1104,10 +936,8 @@ def _load_single_clickbench(directory: Path, *, publication: bool = True,
     versions: dict[str, str] = {}
     records: list[dict] = []
     placements: dict[int, list[int]] = {}
-    for path in sorted(directory.glob("*-*t.json")):
-        if path.stem.endswith((".tmp", ".failed")):
-            continue
-        engine_hint = path.stem.rsplit("-", 1)[0]
+    for path in sorted(directory.glob(f"*-*t-{condition}.json")):
+        engine_hint = path.name.removesuffix(f"-{condition}.json").rsplit("-", 1)[0]
         if engine_hint in excluded:
             continue
         report, record, seconds = _verified_clickbench_total(path, suite, publication)
@@ -1160,6 +990,7 @@ def _check_compatible_clickbench_baseline(primary_suite: dict, baseline_suite: d
     b_host = baseline_suite.get("host") or {}
     checks = [
         ("benchmark", primary_suite.get("benchmark"), baseline_suite.get("benchmark")),
+        ("condition", primary_suite.get("condition"), baseline_suite.get("condition")),
         ("rows", primary_suite.get("rows"), baseline_suite.get("rows")),
         ("partitions", primary_suite.get("partitions"), baseline_suite.get("partitions")),
         ("dataset_sha256", primary_suite.get("dataset_sha256"), baseline_suite.get("dataset_sha256")),
@@ -1298,8 +1129,8 @@ def render_clickbench_summary_svg(
     first_q_label = _quixote_rev_label(panels[0][2])
     for title, _sub, data, _threads in panels[1:]:
         s = data["suite"]
-        if (s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
-            first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
+        if (s["condition"], s.get("rows"), s.get("partitions"), s.get("timed_runs")) != (
+            first_suite["condition"], first_suite.get("rows"), first_suite.get("partitions"), first_suite.get("timed_runs")
         ):
             raise ValueError(
                 f"ClickBench summary panel {title!r} has incompatible dataset or run count "
@@ -1704,22 +1535,8 @@ def render_format_scaling_svg(tpch: dict, clickbench: dict, mode: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def render_logo_svg() -> str:
-    """Minimal geometric Q + columnar bars mark for navbar and favicon."""
-    return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
-  <rect x="2" y="2" width="28" height="28" rx="7" fill="#0f766e"/>
-  <rect x="8" y="15" width="3.5" height="9" rx="1.2" fill="#ccfbf1"/>
-  <rect x="13.5" y="11" width="3.5" height="13" rx="1.2" fill="#ffffff"/>
-  <rect x="19" y="8" width="3.5" height="16" rx="1.2" fill="#5eead4"/>
-  <path d="M21.5 21.5L26 26" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
-</svg>
-"""
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", type=Path, default=DATA_DIR,
-                        help="Checkout of the benchmark-data branch (default: build/benchmark-data)")
     parser.add_argument("--scaling-dir", type=Path, default=None,
                         help="Suite output directory to render scaling SVGs from")
     parser.add_argument("--baseline-dir", type=Path, action="append", default=None,
@@ -1822,24 +1639,7 @@ def main() -> None:
         print(f"Wrote scaling SVG assets to {args.out_dir}")
         return
 
-    runs = args.data_dir / "tpch" / "sf100-8t"
-    if not runs.is_dir():
-        parser.exit(1, f"{runs} not found. Check out the benchmark-data branch first:\n"
-                       "  git fetch origin benchmark-data\n"
-                       "  git worktree add build/benchmark-data benchmark-data\n")
-    linux = _load_suite(runs / "linux-quixote-duckdb.json", runs / "linux-datafusion.json")
-    m4 = _load_suite(runs / "m4-quixote-duckdb.json", runs / "m4-datafusion.json")
-
-    for mode in ("light", "dark"):
-        (args.out_dir / f"tpch-sf100-summary-{mode}.svg").write_text(
-            render_summary_svg(linux, m4, mode)
-        )
-        (args.out_dir / f"tpch-sf100-queries-{mode}.svg").write_text(
-            render_queries_svg(linux, m4, mode)
-        )
-
-    (args.out_dir / "logo.svg").write_text(render_logo_svg())
-    print(f"Wrote SVG assets to {args.out_dir}")
+    parser.error("choose what to draw: --scaling-dir, --clickbench-scaling-dir, --clickbench-summary or --format-comparison")
 
 
 if __name__ == "__main__":
