@@ -1129,6 +1129,7 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
         base_label="origin/main",
         pin="none",
         rounds=2,
+        confirm_rounds=0,
         expected_queries=None,
         clickbench_data_dir=cb_dir,
         clickbench_rounds=2,
@@ -1265,135 +1266,159 @@ def test_run_paired_comparison_with_clickbench_reuses_build_combines_verdict_and
     assert pr_smoke.touches_clickbench_harness(["benchmarks/tpch/queries.py"]) is False
 
 
-def test_confirm_retest_clears_transient_regression_and_confirms_real_regression(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class _Bench:
+    """Runs whose times depend on the build: `ms(suite, side, shift)` gives the queries of one report."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ms: Any) -> None:
+        self.shift = {"base": 0, "head": 0}
+        self.builds: list[tuple[str, int]] = []
+        self.runs: list[tuple[str, str, int, str | None]] = []
+        self.dirs = {}
+        for name, manifest in (("tpch", {"scale": "100"}), ("clickbench", {"dataset": "partitioned-100"})):
+            self.dirs[name] = tmp_path / name
+            self.dirs[name].mkdir()
+            (self.dirs[name] / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.work = tmp_path / "work"
+
+        def build(repo: Path, wt: Path, bld: Path, sha: str, *, shift: int = 0, **kwargs: Any) -> None:
+            self.shift[wt.name] = shift
+            self.builds.append((wt.name, shift))
+
+        def run(suite: str) -> Any:
+            def once(wt: Path, *args: Any, queries: str | None = None, **kwargs: Any) -> tuple[dict[str, Any], float]:
+                self.runs.append((suite, wt.name, self.shift[wt.name], queries))
+                times = ms(suite, wt.name, self.shift[wt.name])
+                if isinstance(times, Exception):
+                    raise times
+                asked = times if queries is None else {f"Q{int(q):02d}": times[f"Q{int(q):02d}"] for q in queries.split(",")}
+                return _eval_report(asked), 0.02
+            return once
+
+        monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
+        monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
+        monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", build)
+        monkeypatch.setattr(pr_smoke, "_run_eval_once", run("tpch"))
+        monkeypatch.setattr(pr_smoke, "_run_clickbench_once", run("clickbench"))
+
+    def compare(self, **options: Any) -> pr_smoke.SmokeResult:
+        return pr_smoke.run_paired_comparison(
+            self.work.parent, self.work, self.dirs["tpch"], base_sha="b" * 40, head_sha="a" * 40,
+            pin="none", rounds=3, expected_queries=None, **options,
+        )
+
+
+ALL_BUILDS = [(side, shift) for shift in (0, *pr_smoke.BUILD_SHIFTS) for side in ("base", "head")]
+
+
+def test_a_total_that_moved_is_judged_by_the_mean_over_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first build of the base is lucky by 4%, the others are not.
+    lucky = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 960.0 if (side, shift) == ("base", 0) else 1000.0, "Q02": 50.0})
+    result = lucky.compare()
+    assert lucky.builds == ALL_BUILDS and result.builds == 4
+    # Eight rounds with the first builds, then three with each other pair, of the whole suite.
+    assert [run[2] for run in lucky.runs] == [0] * 16 + [shift for shift in pr_smoke.BUILD_SHIFTS for _ in range(6)]
+    assert {run[3] for run in lucky.runs} == {None}
+    assert result.status == "no_regression" and result.total_status is None
+    assert (result.base_total_ms, result.head_total_ms, result.total_delta_pct) == (1040.0, 1050.0, 0.96)
+    assert result.queries[0].base_ms == 990.0
+    comment = pr_smoke.render_comment(result)
+    assert ": no regression (total 1.0% slower)\n" in comment
+    assert "- **Total, mean of 4 builds each:** 1.04 s -> 1.05 s (**10 ms / 1.0% slower**)" in comment
+    assert "- **Build totals:** base `[1.01 s, 1.05 s, 1.05 s, 1.05 s]` vs head `[1.05 s, 1.05 s, 1.05 s, 1.05 s]`" in comment
+    assert "base and head were each built 4 times with their code at other addresses" in comment
+
+
+def test_a_total_that_is_slower_in_every_build_stays_slower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else 1040.0})
+    result = bench.compare()
+    assert (result.status, result.total_status, result.total_delta_pct, result.builds) == ("slower", "slower", 4.0, 4)
+    assert ": slower (total 4.0% slower)\n" in pr_smoke.render_comment(result)
+
+
+def test_a_total_past_the_limit_is_settled_even_if_its_rounds_scatter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The first head is 4% slower in the mean, and the rounds of both lie 6% apart. That is no verdict, and no answer.
+    calls = {"base": 0, "head": 0}
+
+    def ms(suite: str, side: str, shift: int) -> dict[str, float]:
+        calls[side] += 1
+        return {"Q01": (1040.0 if side == "head" and not shift else 1000.0) + (30.0 if calls[side] % 2 else -30.0)}
+
+    bench = _Bench(tmp_path, monkeypatch, ms)
+    alone = bench.compare(confirm_rounds=0)
+    assert (alone.status, alone.total_status, alone.total_delta_pct) == ("no_regression", None, 4.0)
+    calls.update(base=0, head=0)
+    result = bench.compare()
+    assert (result.status, result.builds, result.total_delta_pct) == ("no_regression", 4, 1.0)
+
+
+def test_only_the_queries_that_moved_run_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def ms(suite: str, side: str, shift: int) -> dict[str, float]:
+        if suite == "tpch":
+            return {"Q01": 1000.0}
+        # Q16 is slower in every build. Q17 is slower and Q18 is faster in the first builds only.
+        head = side == "head"
+        return {"Q16": 1200.0 if head else 1000.0, "Q17": 1200.0 if head and not shift else 1000.0,
+                "Q18": 800.0 if head and not shift else 1000.0, "Q32": 20000.0}
+
+    bench = _Bench(tmp_path, monkeypatch, ms)
+    result = bench.compare(clickbench_data_dir=bench.dirs["clickbench"], clickbench_queries="16,17,18,32")
+    # TPC-H did not move, so it does not run again.
+    assert bench.builds == ALL_BUILDS and [run[0] for run in bench.runs] == ["tpch"] * 6 + ["clickbench"] * 24
+    assert {run[3] for run in bench.runs if run[2]} == {"16,17,18"}
+    cb = result.clickbench
+    assert cb is not None and (result.builds, cb.builds) == (1, 4)
+    assert (result.status, cb.regressed_queries, cb.improved_queries, cb.unconfirmed_queries) == ("slower", ["Q16"], [], ["Q17", "Q18"])
+    # Its total did not move either, and stays what the first builds showed.
+    assert cb.base_build_totals_ms == [] and cb.base_total_ms == 23000.0
+    comment = pr_smoke.render_comment(result)
+    assert "1 query slower (TPC-H total no change, ClickBench total 0.9% slower)" in comment
+    assert "- **Queries flagged slower:** Q16 (mean of 4 builds each)" in comment
+    assert "- **Cleared by more builds:** Q17, Q18 (within the limits in the mean of 4 builds each)" in comment
+
+
+@pytest.mark.parametrize("head_ms, options, status", [
+    (1010.0, {}, "no_regression"),
+    # Without rounds for further builds, the first ones decide.
+    (1200.0, {"confirm_rounds": 0}, "slower"),
+])
+def test_the_first_builds_can_be_enough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, head_ms: float, options: dict[str, int], status: str
 ) -> None:
-    tpch_dir = tmp_path / "tpch"
-    tpch_dir.mkdir()
-    (tpch_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
-    cb_dir = tmp_path / "clickbench"
-    cb_dir.mkdir()
-    (cb_dir / "manifest.json").write_text(json.dumps({"dataset": "partitioned-100", "rows": 1000}), encoding="utf-8")
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else head_ms})
+    result = bench.compare(**options)
+    assert (result.status, result.builds) == (status, 1) and bench.builds == ALL_BUILDS[:2]
 
-    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
-    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
-    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
 
-    def _cb_report(timings: dict[str, float]) -> dict[str, Any]:
-        return {
-            "benchmark": "clickbench",
-            "dataset": "partitioned-100",
-            "summary": {"passed": len(timings), "failed": 0, "total": len(timings)},
-            "queries": [
-                {
-                    "query": q,
-                    "status": "pass",
-                    "rows": 10,
-                    "median_ms": ms,
-                    "min_ms": ms,
-                    "cpu_ms": ms,
-                    "peak_working_bytes": 512 * 1024 * 1024,
-                    "peak_spilled_bytes": 0,
-                    "total_spilled_bytes": 0,
-                }
-                for q, ms in timings.items()
-            ],
-        }
+@pytest.mark.parametrize("shifted, attributable", [
+    # A build that fails only with its code moved, or a base that fails, is not the pull request's fault.
+    ({"build": RuntimeError("ld: out of memory")}, False),
+    ({"base": RuntimeError("wrong result")}, False),
+    ({"head": RuntimeError("wrong result")}, True),
+])
+def test_a_further_build_that_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shifted: dict[str, Exception], attributable: bool
+) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: shifted[side] if shift and side in shifted else {"Q01": 1000.0 if side == "base" else 1200.0})
+    if "build" in shifted:
+        first = pr_smoke.prepare_worktree_and_build
 
-    # Case A: TPC-H Q03 spikes during initial pass while Q01 improves and total stays within 5%.
-    # Confirmation retest runs only these two, clears Q03 and confirms Q01 -> verdict becomes "1 query faster".
-    tpch_calls: list[tuple[str, str | None]] = []
+        def build(*args: Any, shift: int = 0, **kwargs: Any) -> None:
+            if shift:
+                raise pr_smoke.BuildPhaseError("build", str(shifted["build"]))
+            first(*args, shift=shift, **kwargs)
 
-    def fake_tpch_transient(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        q_arg = kwargs.get("queries")
-        tpch_calls.append((wt.name, q_arg))
-        if q_arg == "3,1":
-            return _eval_report({"Q03": 1000.0, "Q01": 1500.0 if wt.name == "base" else 1200.0}), 0.02
-        if wt.name == "base":
-            return _eval_report({"Q01": 1500.0, "Q03": 1000.0, "Q09": 10000.0}), 0.02
-        return _eval_report({"Q01": 1200.0, "Q03": 1150.0, "Q09": 10000.0}), 0.02
+        monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", build)
+    result = bench.compare()
+    assert result.status == "failed" and pr_smoke._is_pr_attributable_failure(result) is attributable
+    assert str(next(iter(shifted.values()))) in (result.failure_detail or "")
 
-    monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_tpch_transient)
-    res_cleared = pr_smoke.run_paired_comparison(
-        tmp_path,
-        tmp_path / "work",
-        tpch_dir,
-        base_sha="b" * 40,
-        head_sha="a" * 40,
-        pin="none",
-        rounds=3,
-        confirm_rounds=3,
-        expected_queries=None,
-    )
-    assert [q for _, q in tpch_calls] == [None] * 6 + ["3,1"] * 6
-    assert res_cleared.status == "faster"
-    assert res_cleared.regressed_queries == []
-    assert res_cleared.unconfirmed_queries == ["Q03"]
-    assert res_cleared.improved_queries == ["Q01"]
-    assert res_cleared.confirm_rounds == 3
-    md_cleared = pr_smoke.render_comment(res_cleared)
-    assert "### TPC-H smoke (SF 100, 16t): 1 query faster (total 1.2% faster)\n" in md_cleared
-    assert "- **Retest cleared:** Q03 (did not reproduce on 3-round retest)" in md_cleared
-    assert "- **Queries flagged faster:** Q01 (confirmed on 3-round retest)" in md_cleared
 
-    # Case B: ClickBench Q16 genuinely regresses (total < 5%); retest confirms Q16 and keeps verdict "1 query slower".
-    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda *a, **kw: (_eval_report({"Q01": 1000.0}), 0.02))
-    cb_calls: list[tuple[str, str | None]] = []
-
-    def fake_cb_real_regression(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        q_arg = kwargs.get("queries")
-        cb_calls.append((wt.name, q_arg))
-        if q_arg == "16":
-            return _cb_report({"Q16": 1000.0 if wt.name == "base" else 1200.0}), 0.03
-        if wt.name == "base":
-            return _cb_report({"Q16": 1000.0, "Q32": 10000.0}), 0.02
-        return _cb_report({"Q16": 1200.0, "Q32": 10000.0}), 0.02
-
-    monkeypatch.setattr(pr_smoke, "_run_clickbench_once", fake_cb_real_regression)
-    res_confirmed = pr_smoke.run_paired_comparison(
-        tmp_path,
-        tmp_path / "work",
-        tpch_dir,
-        base_sha="b" * 40,
-        head_sha="a" * 40,
-        pin="none",
-        rounds=2,
-        confirm_rounds=3,
-        expected_queries=None,
-        clickbench_data_dir=cb_dir,
-        clickbench_rounds=2,
-        clickbench_queries="16,32",
-    )
-    assert [q for _, q in cb_calls if q == "16"] == ["16"] * 6
-    assert res_confirmed.status == "slower"
-    assert res_confirmed.clickbench is not None
-    assert res_confirmed.clickbench.regressed_queries == ["Q16"]
-    assert res_confirmed.clickbench.unconfirmed_queries == []
-    assert res_confirmed.clickbench.confirm_rounds == 3
-    md_confirmed = pr_smoke.render_comment(res_confirmed)
-    assert "1 query slower (TPC-H total no change, ClickBench total 1.8% slower)" in md_confirmed
-    assert "- **Queries flagged slower:** Q16 (confirmed on 3-round retest)" in md_confirmed
-
-    # Case C: confirm_rounds=0 disables confirmation retest.
-    cb_calls.clear()
-    res_no_confirm = pr_smoke.run_paired_comparison(
-        tmp_path,
-        tmp_path / "work",
-        tpch_dir,
-        base_sha="b" * 40,
-        head_sha="a" * 40,
-        pin="none",
-        rounds=2,
-        confirm_rounds=0,
-        expected_queries=None,
-        clickbench_data_dir=cb_dir,
-        clickbench_rounds=2,
-        clickbench_queries="16,32",
-    )
-    assert [q for _, q in cb_calls if q == "16"] == []
-    assert res_no_confirm.clickbench is not None
-    assert res_no_confirm.clickbench.confirm_rounds == 0
-    assert res_no_confirm.status == "slower"
+def test_noise_beside_a_further_build_leaves_no_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bench = _Bench(tmp_path, monkeypatch, lambda suite, side, shift: {"Q01": 1000.0 if side == "base" else 1200.0})
+    quiet = pr_smoke._run_eval_once
+    monkeypatch.setattr(pr_smoke, "_run_eval_once", lambda wt, *a, **kw: (quiet(wt, *a, **kw)[0], 0.9 if bench.shift[wt.name] else 0.02))
+    result = bench.compare()
+    assert (result.status, result.max_other_cpus, result.base_total_ms) == ("inconclusive", 0.9, None)
 
 
 @pytest.mark.parametrize("base, head, verdict", [
@@ -1475,29 +1500,6 @@ def test_more_rounds_decide_when_the_first_ones_differ(tmp_path: Path, monkeypat
     # The same difference in every round.
     real, _ = compare(spread, [x * 1.08 for x in spread])
     assert real.status == "slower" and real.total_status == "slower"
-
-
-def test_faster_queries_are_retested_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    (data_dir / "manifest.json").write_text(json.dumps({"scale": "100"}), encoding="utf-8")
-    monkeypatch.setattr(pr_smoke.tpch_cpus, "busy_cpu_seconds", lambda cpus: 0.0)
-    monkeypatch.setattr(pr_smoke.tpch_cpus, "wait_until_quiet", lambda *a, **kw: 0.01)
-    monkeypatch.setattr(pr_smoke, "prepare_worktree_and_build", lambda *a, **kw: None)
-
-    def fake_eval(wt: Path, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        if kwargs.get("queries") == "1":
-            return _eval_report({"Q01": 1500.0}), 0.02
-        return _eval_report({"Q01": 1500.0 if wt.name == "base" else 1300.0, "Q09": 20000.0}), 0.02
-
-    monkeypatch.setattr(pr_smoke, "_run_eval_once", fake_eval)
-    result = pr_smoke.run_paired_comparison(
-        tmp_path, tmp_path / "work", data_dir, base_sha="b" * 40, head_sha="a" * 40,
-        pin="none", rounds=3, confirm_rounds=3, expected_queries=None,
-    )
-    assert result.status == "no_regression" and result.improved_queries == []
-    assert result.unconfirmed_queries == ["Q01"]
-    assert "- **Retest cleared:** Q01 (did not reproduce on 3-round retest)" in pr_smoke.render_comment(result)
 
 
 def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> None:
@@ -1754,7 +1756,9 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     repo.mkdir()
     git(repo, "init", "-b", "main")
     (repo / "f.txt").write_text("v1\n", encoding="utf-8")
-    git(repo, "add", "f.txt")
+    (repo / pr_smoke.SHIFTED_SOURCE).parent.mkdir()
+    (repo / pr_smoke.SHIFTED_SOURCE).write_text("int f();\n", encoding="utf-8")
+    git(repo, "add", ".")
     git(repo, "commit", "-m", "c1")
     sha1 = git(repo, "rev-parse", "HEAD")
 
@@ -1789,6 +1793,20 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)
     assert len(uv_calls) == 2 and stale.exists()
 
+    # A further build of the same source has some bytes in front of its code, and the next one does not keep them.
+    source = wt / pr_smoke.SHIFTED_SOURCE
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=21040)
+    assert len(uv_calls) == 4 and not stale.exists()
+    assert source.read_text(encoding="utf-8") == 'int f();\n\nasm(".text\\n.skip 21040, 0x90\\n");\n'
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=9008)
+    assert source.read_text(encoding="utf-8").count("asm") == 1 and ".skip 9008," in source.read_text(encoding="utf-8")
+    pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)
+    assert len(uv_calls) == 8 and source.read_text(encoding="utf-8") == "int f();\n"
+    uv_calls.clear()
+    uv_calls.extend([[], []])
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"old-obj")
+
     # Switching to sha2 deletes build_dir (removing stale.o) and rebuilds.
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha2)
     assert len(uv_calls) == 4 and not stale.exists()
@@ -1807,6 +1825,10 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     assert len(uv_calls) == 6
     assert git(wt, "rev-parse", "HEAD") == other_sha
     assert (wt / "other.txt").read_text(encoding="utf-8") == "from other\n"
+    # Without the file to shift, the build says so and makes no unshifted one.
+    with pytest.raises(pr_smoke.BuildPhaseError, match="no src/kernels_ext.cc to shift"):
+        pr_smoke.prepare_worktree_and_build(other_repo, wt, bld, other_sha, shift=9008)
+    assert len(uv_calls) == 6
 
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, prune_worktrees=False)
     assert len(uv_calls) == 8
@@ -1953,6 +1975,55 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     )
     assert out_done == []
     assert branch_sha_calls == ["main", "main"]
+
+
+def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Path) -> None:
+    clock, noisy, order = [1000.0], {"sha_1", "sha_2"}, []
+    open_prs = [_make_pr(1, "sha_1"), _make_pr(2, "sha_2")]
+
+    class StubClient:
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            return number
+
+    def compare(*args: Any, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        order.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="inconclusive" if head_sha in noisy else "no_regression", base_sha=base_sha, head_sha=head_sha,
+            scale="100", host="linux-x86_64", threads=16, rounds=1, pinned=True,
+        )
+
+    def tick(at: float) -> None:
+        clock[0] = at
+        pr_smoke.poll_once(
+            StubClient(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=tmp_path / "state.json", settle_seconds=300, cooldown_seconds=1800, max_runs=1, now_fn=lambda: clock[0],
+            compare_fn=compare, fetch_fn=lambda *a, expected_head_sha, **kw: ("base", expected_head_sha), ensure_clone_fn=lambda *a, **kw: None,
+        )
+
+    tick(1000)
+    tick(1400)
+    tick(1500)
+    assert order == ["sha_1", "sha_2"]
+    open_prs.append(_make_pr(3, "sha_3"))
+    tick(3400)  # The third settles, and the first two are due again. The one that waited longer comes first.
+    tick(3800)  # Now the third is due as well, and it never ran.
+    tick(3900)
+    assert order[2:] == ["sha_1", "sha_3", "sha_2"]
 
 
 def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tmp_path: Path) -> None:
@@ -2121,7 +2192,7 @@ def test_render_comment_redacts_paths_mentions_and_backticks(tmp_path: Path) -> 
     assert "@alice" not in md and "@\u200balice" in md
 
 
-def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comment(tmp_path: Path) -> None:
+def test_poll_once_isolates_failures_retries_noisy_runs_and_persists_before_comment(tmp_path: Path) -> None:
     clock = [1000.0]
     open_prs = [
         _make_pr(1, "sha_broken_fetch"),
@@ -2186,17 +2257,17 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
     pr_smoke.poll_once(
         StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
-        max_inconclusive_attempts=2, now_fn=lambda: clock[0],
+        now_fn=lambda: clock[0],
         compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
     )
     assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
 
-    # Tick 2 (t=1310): PR #1 errors, PR #2 base-fails (no comment!), PR #3 defers noisy (1/2, no comment!), PR #4 succeeds!
+    # Tick 2 (t=1310): PR #1 errors, PR #2 base-fails (no comment!), PR #3 defers noisy (no comment!), PR #4 succeeds!
     clock[0] = 1310.0
     out2 = pr_smoke.poll_once(
         StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
-        max_inconclusive_attempts=2, now_fn=lambda: clock[0],
+        now_fn=lambda: clock[0],
         compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
     )
     actions = {o["pr"]: o["action"] for o in out2}
@@ -2208,21 +2279,32 @@ def test_poll_once_isolates_failures_caps_noisy_retries_and_persists_before_comm
     st = pr_smoke.PollerState.load(state_path)
     assert st.prs["2"].last_benchmarked_sha is None and st.prs["2"].infra_failures == 1
 
-    # Tick 3 (t=3200): cooldown expired; PR #3 hits inconclusive cap (2/2), posts inconclusive once, and marks SHA done.
-    clock[0] = 3200.0
-    out3 = pr_smoke.poll_once(
-        StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
-        state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
-        max_inconclusive_attempts=2, now_fn=lambda: clock[0],
-        compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
-    )
-    assert {o["pr"]: o["action"] for o in out3}[3] == "commented"
+    # The noisy PR #3 stays in the queue and posts nothing. Its pauses grow from 30 minutes to two hours and no further.
+    def tick(at: float) -> dict[int, str]:
+        clock[0] = at
+        return {o["pr"]: o["action"] for o in pr_smoke.poll_once(
+            StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
+            state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=10,
+            now_fn=lambda: clock[0],
+            compare_fn=fake_compare, fetch_fn=fake_fetch, ensure_clone_fn=lambda *a, **kw: None,
+        )}
+
+    at = 1310.0
+    for pause in (1800, 3600, 7200, 7200, 7200):
+        assert 3 not in tick(at + pause - 1)
+        at += pause
+        assert tick(at)[3] == "deferred_noisy"
     st3 = pr_smoke.PollerState.load(state_path)
-    assert st3.prs["3"].last_benchmarked_sha == "sha_noisy"
+    assert st3.prs["3"].last_benchmarked_sha is None and st3.prs["3"].inconclusive_attempts == 6
+    # The first quiet run settles it.
+    quiet_compare, noisy_compare = lambda *a, head_sha, **kw: noisy_compare(*a, head_sha="quiet", **kw), fake_compare
+    fake_compare = quiet_compare
+    assert tick(at + 7200)[3] == "commented" and posted[-1][0] == 3
+    assert pr_smoke.PollerState.load(state_path).prs["3"].inconclusive_attempts == 0
 
     # Tick 4 (8 days later, PR #4 closed): closed PR #4 is pruned from state.
     open_prs[:] = [p for p in open_prs if p.number != 4]
-    clock[0] = 3200.0 + 8 * 86400
+    clock[0] = at + 9 * 86400
     pr_smoke.poll_once(
         StubClient(), repo="acme/quixote", work_dir=work_dir, data_dir=tmp_path / "data",
         state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=0,
