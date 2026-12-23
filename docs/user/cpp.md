@@ -269,7 +269,8 @@ The program prints `most=2`.
 ### Combine the values of a group
 
 If SQL cannot combine your values, such as sketches of distinct users, collect them with
-`list()` and give the list to your own function:
+`list()` and give the list to your own function. This works for small groups. A way to
+register your own aggregate is planned.
 
 ```cpp
 --8<-- "examples/cpp/merge_sets.cc"
@@ -280,10 +281,12 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
 - **Subquery.** Compute the list in a subquery, as here. `acme_merge_sets(list(users))` in one
   `SELECT` is an error.
 - **Order.** The values come in any order, and it can change from run to run. If your result
-  depends on it, use `list(users ORDER BY ...)`.
-- **Nulls.** The list contains them. The list of no rows at all is null itself.
-- **Memory.** All values of one group must fit in the memory limit of the query. The lists of
-  the other groups go to disk if you set `RuntimeOptions::spill_directory`.
+  depends on it, use `list(users ORDER BY ...)` with keys that no two rows share.
+- **Nulls.** `list()` keeps them. Without `GROUP BY`, a query of no rows gives one list that is
+  null itself. The function here returns null if it finds no set, as `sum()` does.
+- **Memory.** All values of a group are in memory at once. Allow several times the size of
+  the largest group in the memory limit of the query. One group can have 2 GiB at most. If you
+  set `RuntimeOptions::spill_directory`, the values of other groups can go to disk.
 
 ## Profile and memory stats
 
