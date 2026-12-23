@@ -2959,11 +2959,11 @@ void PartitionedStoredRows() {
       .Collect({.max_contexts = 2, .profile = true});
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
   CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
-  const std::string far = "S:a value too long to be kept inline";
+  const std::string longest = "S:a value too long to be kept inline";
   const std::string slope = "F:4611686018427387904", undefined = "F:9221120237041090560";  // 2 and NaN.
   CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
       {"<NULL>", "S:++", "S:", "I:5", slope, "I:6"},
-      {"S:a", far + "+" + far.substr(2) + "+" + far.substr(2) + "+ten+ten+ten+twelve+twelve+twelve", far, "I:12", slope, "I:9"},
+      {"S:a", longest + "+" + longest.substr(2) + "+" + longest.substr(2) + "+ten+ten+ten+twelve+twelve+twelve", longest, "I:12", slope, "I:9"},
       {"S:b", "S:seven+seven+seven", "S:seven", "<NULL>", undefined, "I:6"},
       {"S:c", "S:none+none+none", "<NULL>", "<NULL>", "<NULL>", "I:3"}}));
 }
