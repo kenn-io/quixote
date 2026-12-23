@@ -507,6 +507,7 @@ Column SeriesIndex::Gather(const std::shared_ptr<QueryBudget>& budget, size_t co
     return MakeStrings(budget, rows.size(), type.offset_width(), [&](size_t i) -> StringValue {
       return rows[i].batch == none ? StringValue{} : StringAt(at(rows[i]), rows[i].row);
     });
+  if (rows.empty()) return {};
   if (type == Type::Boolean) {
     auto values = MutableBuffer::Allocate(budget, (rows.size() + 7) / 8);
     auto* bits = reinterpret_cast<uint8_t*>(values.data());
