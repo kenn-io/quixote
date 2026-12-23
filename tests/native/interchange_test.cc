@@ -638,7 +638,8 @@ void SortReleasesForeignInputOutsidePublication() {
 void LimitReleasesForeignInputOutsidePublication() {
   // Four batches of one row, and a stream that wants two of them. By the time the source has ended,
   // the third waits behind the first two, so the limit drops it. Every release in turn cancels the
-  // session, or none does.
+  // session, or none does. The hook runs after the task, so a lock held at the release would not
+  // show. This checks that the query ends, with the right rows or cancelled, and frees every batch.
   for (const auto workers : {1u, 2u}) {
     for (const int cancel_at : {-1, 0, 1, 2, 3}) {
       auto runtime = Runtime::Make({workers, 1, 4 << 20});

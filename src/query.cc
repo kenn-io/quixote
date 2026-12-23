@@ -45,7 +45,14 @@ struct StreamData {
       profiler.reset();
     }
   }
-  ~StreamData() { try { Close(); } catch (...) {} }
+  ~StreamData() {
+    if (!query || closed || eof) return;
+    if (query->MayWait()) {
+      try { Close(); } catch (...) {}
+    } else {
+      query->Drop();
+    }
+  }
   void Close() {
     if (closed || !query) return;
     if (query->IsForkedChild()) {
@@ -249,6 +256,13 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
       order = std::move(order_by), values = std::move(expressions), frame = std::move(frame)](const auto& plan) {
     return detail::BindWindow(plan, partitions, order, values, frame);
+  }));
+}
+Query detail::QueryAccess::Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,
+                                  std::vector<FramedExpressions> calls) {
+  return Query(QueryData::Derive(query.data_, [partitions = std::move(partitions), order = std::move(order),
+                                               calls = std::move(calls)](const auto& plan) {
+    return BindWindow(plan, partitions, order, calls);
   }));
 }
 Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFunction> function,

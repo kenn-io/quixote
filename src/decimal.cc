@@ -2,6 +2,7 @@
 #include "decimal.h"
 #include "cast_text.h"
 #include "quixote/error.h"
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 
@@ -48,9 +49,10 @@ std::string DecimalString(Int128 value, int scale) {
   return {text, FormatDecimal(value, scale, text)};
 }
 
-float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
-  // Keep every digit through strtof so a binary64 intermediate cannot round
-  // away the deciding digit at a binary32 midpoint. No decimal point is needed.
+namespace {
+// Reads coefficient * 10^-scale with strtof or strtod, which round once.
+template <class Read>
+auto ReadDigits(Int128 coefficient, int scale, Read read) {
   constexpr auto max_digits = kUInt128Digits10 + 1;
   std::array<char, 1 + max_digits + sizeof("e-255")> text;
   size_t first = text.size() - 1;
@@ -61,14 +63,74 @@ float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
       magnitude /= 10;
     } while (magnitude);
   };
-  prepend_digits(scale);
+  prepend_digits(static_cast<unsigned>(scale));
   text.at(--first) = '-';
   text.at(--first) = 'e';
   auto magnitude = static_cast<UInt128>(coefficient);
   if (coefficient < 0) magnitude = UInt128{0} - magnitude;
   prepend_digits(magnitude);
   if (coefficient < 0) text.at(--first) = '-';
-  return std::strtof(text.data() + first, nullptr);
+  return read(text.data() + first, nullptr);
+}
+
+// Three pieces of the digits, each exact in a double, and their sum with what it rounds off.
+DoublePair Split(Int128 value) noexcept {
+  constexpr uint64_t mask = (uint64_t{1} << 48) - 1;
+  const auto piece = [&](int shift) { return static_cast<double>(static_cast<int64_t>(static_cast<uint64_t>(value >> shift) & mask)); };
+  const double top = static_cast<double>(static_cast<int64_t>(value >> 96)) * 0x1p96, middle = piece(48) * 0x1p48, bottom = piece(0);
+  const double upper = top + middle, high = upper + bottom;
+  return {high, (middle - (upper - top)) + (bottom - (high - upper))};
+}
+
+// What is left of the dividend after quotient * divisor.
+double Rest(DoublePair dividend, DoublePair divisor, double quotient) noexcept {
+  return std::fma(-quotient, divisor.high, dividend.high) + (dividend.low - quotient * divisor.low);
+}
+}  // namespace
+
+float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
+  // Keep every digit through strtof so a binary64 intermediate cannot round
+  // away the deciding digit at a binary32 midpoint. No decimal point is needed.
+  return ReadDigits(coefficient, scale, std::strtof);
+}
+
+double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept {
+  if (!scale) return static_cast<double>(coefficient);
+  const auto digits = Split(coefficient);
+  // The quotient and a correction are good for about 30 digits.
+  const auto& power = decimal_power_pairs[scale];
+  const double inverse = decimal_power_inverses[scale], quotient = digits.high * inverse;
+  const double more = Rest(digits, power, quotient) * inverse, error = std::fabs(quotient) * 0x1p-98;
+  const double least = quotient + (more - error), most = quotient + (more + error);
+  if (least == most) return least;
+  // At or next to the middle of two values. At the middle, the number is a multiple of 2^-scale.
+  const auto fives = DecimalPower(scale) >> scale;
+  if (coefficient % fives == 0) return std::ldexp(static_cast<double>(coefficient / fives), -scale);
+  return ReadDigits(coefficient, scale, std::strtod);
+}
+
+double DecimalSum::Average(uint64_t count, int scale) const noexcept {
+  const auto narrow = std::bit_cast<Int128>(low);
+  DoublePair sum;
+  if (high == (narrow < 0 ? ~UInt128{0} : 0)) {
+    sum = Split(narrow);
+  } else {
+    sum.high = static_cast<double>(static_cast<int64_t>(std::bit_cast<Int128>(high) >> 96));
+    const auto append = [&](UInt128 word, int shift) {
+      // sum * 2^32 + digits, with what the addition rounds off
+      const double digits = static_cast<uint32_t>(word >> shift), before = sum.high * 0x1p32, after = before + digits;
+      sum = {after, sum.low * 0x1p32 + (digits - (after - before))};
+    };
+    for (int shift = 64; shift >= 0; shift -= 32) append(high, shift);
+    for (int shift = 96; shift >= 0; shift -= 32) append(low, shift);
+  }
+  const auto rows = Split(count);
+  const auto& power = decimal_power_pairs[scale];
+  const double units = rows.high * power.high, quotient = sum.high / units;
+  if (sum.low == 0 && units <= 0x1p53) return quotient;  // Both are exact.
+  const DoublePair divisor{units, std::fma(rows.high, power.high, -units) + (rows.high * power.low + rows.low * power.high)};
+  // An average that lies exactly between two values comes out exactly here, and takes the even one.
+  return quotient + Rest(sum, divisor, quotient) / units;
 }
 
 bool DecimalSum::Get(Type type, Int128& value) const noexcept {

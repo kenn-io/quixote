@@ -37,7 +37,7 @@ ALLOWED_WINDOWS_SYSTEM_DLLS = frozenset({
 
 
 def validate_pythons(pythons, only):
-    expected = {f"cp3{minor}-win_amd64" for minor in range(11, 15)}
+    expected = {f"cp3{minor}-win_amd64" for minor in range(11, 16)}
     if only:
         if only not in expected:
             raise ValueError(f"unsupported native wheel identifier: {only}")

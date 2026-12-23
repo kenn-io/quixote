@@ -2,7 +2,7 @@
 type: Guide
 title: "Parquet"
 description: "Read and write Parquet data using the Python and C++ interfaces."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-09T18:33:46Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:15:35Z" }
 ---
 
 # Parquet
@@ -42,6 +42,10 @@ running query then finishes with the old rows or raises the error, but it never
 mixes the two. To read the new file, build the query again. A name registered
 with a path does that for every statement. One registered with
 `scan_parquet(...)` keeps the files it was built with.
+
+Registering a path reads the footers as well. The session keeps them, up to
+64 MiB, until its next statement that reads files. That statement uses them if
+the files have not changed, and drops the rest.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
