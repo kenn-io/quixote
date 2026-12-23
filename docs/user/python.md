@@ -143,6 +143,8 @@ can still use it.
 The end of the program waits up to a second for a Python source that has not
 returned, such as a reader that waits for the network. After that its cleanup
 does not run, and queries in later `atexit` functions raise `CancelledError`.
+The cleanup itself, such as a `finally` block that closes a connection, has no
+such limit.
 
 ## Memory between queries
 

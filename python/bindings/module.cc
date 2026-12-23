@@ -478,9 +478,11 @@ bool FinishQueries() {
   // Most sources return soon, and then everything can be released in order.
   const auto patience = std::chrono::steady_clock::now() + std::chrono::seconds(1);
   for (;;) {
+    // Counted first: whoever has finished starting by then is among the queries that are cancelled.
+    const auto starting = ThreadsStarting();
     std::size_t tasks = 0;
     for (auto& runtime : open) tasks += detail::RuntimeAccess::CancelQueries(*runtime, std::chrono::milliseconds(10));
-    if (!tasks && !ThreadsStarting()) break;
+    if (!tasks && !starting) break;
     // Every task that is left is inside a Python source, and nothing can interrupt it.
     if (std::chrono::steady_clock::now() >= patience && tasks <= ThreadsInside()) { GiveUp(); break; }
     if (!tasks) std::this_thread::sleep_for(std::chrono::milliseconds(1));
