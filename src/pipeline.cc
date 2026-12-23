@@ -3946,7 +3946,6 @@ struct Stage {
   std::shared_ptr<SharedResult> producer;
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
-  std::shared_ptr<SharedResult> reads;  // the shared part that is its input
 };
 // Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
 void StopStages(std::span<Stage> stages) {
@@ -3981,10 +3980,9 @@ void StopStages(std::span<Stage> stages) {
 void StopUnreadParts(std::vector<Stage>& stages) {
   for (size_t i = stages.size(); i-- > 0;) {
     const auto& part = stages[i];
-    if (!part.producer || part.output->finished || std::ranges::any_of(stages, [&](const Stage& stage) {
-          return stage.reads == part.producer && !stage.output->stopped && !stage.output->finished;
-        })) continue;
-    if (!part.output->stopped) StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
+    if (!part.producer || part.output->finished || part.output->stopped) continue;
+    if (std::ranges::all_of(part.producer->read_by, [](const auto& reader) { return reader->stopped || reader->finished; }))
+      StopStages(std::span(stages).subspan(part.begin, i + 1 - part.begin));
   }
 }
 std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
@@ -4865,7 +4863,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
-    if (input->shared) ++input->shared->readers;
+    if (input->shared) {
+      ++input->shared->readers;
+      input->shared->read_by.push_back(destination);
+    }
     // One execution-local cursor for each logical use of a one-shot source.
     if (input->source) input = std::make_shared<Input>(*input);
     GroupOutput groups{prefix, {}};
@@ -4878,7 +4879,6 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters, std::move(groups));
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source ? input : nullptr});
-    stages.back().reads = input->shared;
     input = std::make_shared<Input>((*it)->schema, destination);
   }
 }

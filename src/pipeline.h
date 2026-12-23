@@ -143,6 +143,8 @@ struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
   size_t readers = 0;
+  // The outputs of the stages that read it. When a limit has stopped all of them, it stops as well.
+  std::vector<std::shared_ptr<OutputState>> read_by;
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;
