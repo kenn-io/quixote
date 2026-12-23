@@ -1,0 +1,110 @@
+{
+  "runs": [
+    {
+      "engine": "duckdb-metadata-cache",
+      "threads": 8,
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "benchmarks/tpch/bench_duckdb.py",
+        "--data-dir",
+        "build/sf100-v2",
+        "--threads",
+        "8",
+        "--runs",
+        "3",
+        "--out",
+        "build/results/duckdb-v2/tpch-sf100-round-4/duckdb-metadata-cache-8t.tmp.json",
+        "--configuration",
+        "duckdb-metadata-cache"
+      ],
+      "env": {},
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {},
+      "started_utc": "2026-12-23T00:48:06Z",
+      "background_cpus_before": null,
+      "result": "duckdb-metadata-cache-8t.json",
+      "sha256": "55ef5ae25328d74ae69712d56ad7e32342d9060fe982464bdcba9d8edc503a9f",
+      "wall_s": 90.8,
+      "loadavg_before": [
+        10.8,
+        14.45,
+        14.26
+      ],
+      "loadavg_after": [
+        10.77,
+        13.44,
+        13.88
+      ]
+    },
+    {
+      "engine": "duckdb-metadata-cache",
+      "threads": 18,
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "benchmarks/tpch/bench_duckdb.py",
+        "--data-dir",
+        "build/sf100-v2",
+        "--threads",
+        "18",
+        "--runs",
+        "3",
+        "--out",
+        "build/results/duckdb-v2/tpch-sf100-round-4/duckdb-metadata-cache-18t.tmp.json",
+        "--configuration",
+        "duckdb-metadata-cache"
+      ],
+      "env": {},
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {},
+      "started_utc": "2026-12-23T00:51:21Z",
+      "background_cpus_before": null,
+      "result": "duckdb-metadata-cache-18t.json",
+      "sha256": "d24bf11e4ac6e01ee7df8345e12b907d8b220074b3182fd1749ac748ef14790c",
+      "wall_s": 57.8,
+      "loadavg_before": [
+        26.36,
+        18.22,
+        15.68
+      ],
+      "loadavg_after": [
+        30.66,
+        20.88,
+        16.85
+      ]
+    }
+  ],
+  "data_scale": "100",
+  "dataset_sha256": "29b11d9f40135671931671fdf97752639e93643ceaca39c4d2b95278092417a0",
+  "files_sha256": "7b7afb52c2982e39cc73b65e8696f899da85219ba32d15b681e7212a1b6a1b68",
+  "manifest_sha256": "71f6d45c0c4596088321a2202bcef3e4fe91ec61c87ae9e79b2fa9d7aa5cf9bc",
+  "rewrite": {
+    "source_manifest_sha256": "c1745e15c71269396749bad0dd961e7dc3e55d217ad37f0b88b7d03de2261e55",
+    "writer": "duckdb 2.1.0.dev2612211253",
+    "parquet_version": "V2"
+  },
+  "source": {
+    "commit": "7cf022bc77f4ac64571c491000c9e28314224b5e",
+    "dirty": false
+  },
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_model": "arm",
+    "visible_cpus": 18,
+    "python": "3.14.4"
+  },
+  "pin": "none",
+  "numa_node": null,
+  "timed_runs": 3,
+  "io_threads": 8,
+  "memory_limit": "16 GiB",
+  "query_memory_limit": "8 GiB"
+}

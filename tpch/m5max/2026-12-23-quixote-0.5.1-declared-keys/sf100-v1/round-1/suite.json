@@ -1,0 +1,84 @@
+{
+  "runs": [
+    {
+      "engine": "quixote-sql-open-keys",
+      "threads": 18,
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "benchmarks/tpch/eval.py",
+        "--data-dir",
+        "build/sf100",
+        "--mode",
+        "benchmark",
+        "--require-all",
+        "--one-runtime",
+        "--threads",
+        "18",
+        "--io-threads",
+        "8",
+        "--runs",
+        "3",
+        "--memory-limit",
+        "16 GiB",
+        "--query-memory-limit",
+        "8 GiB",
+        "--build-dir",
+        "build/wheel/tpch-bench",
+        "--json-out",
+        "build/results/quixote-0.5.1-declared-keys/tpch-sf100/quixote-sql-open-keys-18t.tmp.json",
+        "--frontend",
+        "sql",
+        "--open-scans",
+        "--declare-primary-keys"
+      ],
+      "env": {},
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {
+        "temporary_directory": "~/workspaces/quixote-bench/tmp",
+        "temporary_file_system": "apfs"
+      },
+      "started_utc": "2026-12-23T00:41:11Z",
+      "background_cpus_before": null,
+      "result": "quixote-sql-open-keys-18t.json",
+      "sha256": "0945095a91e4d7b711a053009db68637f8b66df6cd1d1304c1777ac4f926f98e",
+      "wall_s": 79.9,
+      "loadavg_before": [
+        18.2,
+        15.49,
+        13.69
+      ],
+      "loadavg_after": [
+        22.01,
+        17.38,
+        14.57
+      ]
+    }
+  ],
+  "data_scale": "100",
+  "dataset_sha256": "395a9d7ac993c2e012cad8953d165c7b003eb47276dbcb20e2c886f2cf07b924",
+  "files_sha256": "30838a5d569d2e17cb665a3c227f7a8d252b870564a7ba2f246f74325f82d320",
+  "manifest_sha256": "c1745e15c71269396749bad0dd961e7dc3e55d217ad37f0b88b7d03de2261e55",
+  "rewrite": null,
+  "source": {
+    "commit": "d5baba24ed99cc4e2093dac9e035abe88beed7b7",
+    "dirty": false
+  },
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_model": "arm",
+    "visible_cpus": 18,
+    "python": "3.14.4"
+  },
+  "pin": "none",
+  "numa_node": null,
+  "timed_runs": 3,
+  "io_threads": 8,
+  "memory_limit": "16 GiB",
+  "query_memory_limit": "8 GiB"
+}

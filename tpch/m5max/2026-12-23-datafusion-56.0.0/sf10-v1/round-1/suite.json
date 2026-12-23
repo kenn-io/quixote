@@ -1,0 +1,116 @@
+{
+  "runs": [
+    {
+      "engine": "datafusion-pushdown",
+      "threads": 18,
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "benchmarks/tpch/bench_datafusion.py",
+        "--data-dir",
+        "build/sf10",
+        "--threads",
+        "18",
+        "--runs",
+        "5",
+        "--out",
+        "build/results/datafusion-56.0.0/tpch-sf10-round-1/datafusion-pushdown-18t.tmp.json",
+        "--configuration",
+        "datafusion-pushdown"
+      ],
+      "env": {
+        "TOKIO_WORKER_THREADS": "18"
+      },
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {
+        "temporary_directory": "~/workspaces/quixote-bench/tmp",
+        "temporary_file_system": "apfs"
+      },
+      "started_utc": "2026-12-23T02:54:59Z",
+      "background_cpus_before": null,
+      "result": "datafusion-pushdown-18t.json",
+      "sha256": "a6a41f3cad90f65c5a4a89b85ff2769b3aa96989568446414ccb1749b8c3f49d",
+      "wall_s": 20.6,
+      "loadavg_before": [
+        16.52,
+        17.17,
+        15.95
+      ],
+      "loadavg_after": [
+        18.48,
+        17.58,
+        16.13
+      ]
+    },
+    {
+      "engine": "datafusion-pushdown",
+      "threads": 8,
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "benchmarks/tpch/bench_datafusion.py",
+        "--data-dir",
+        "build/sf10",
+        "--threads",
+        "8",
+        "--runs",
+        "5",
+        "--out",
+        "build/results/datafusion-56.0.0/tpch-sf10-round-1/datafusion-pushdown-8t.tmp.json",
+        "--configuration",
+        "datafusion-pushdown"
+      ],
+      "env": {
+        "TOKIO_WORKER_THREADS": "8"
+      },
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {
+        "temporary_directory": "~/workspaces/quixote-bench/tmp",
+        "temporary_file_system": "apfs"
+      },
+      "started_utc": "2026-12-23T02:55:20Z",
+      "background_cpus_before": null,
+      "result": "datafusion-pushdown-8t.json",
+      "sha256": "514db1182d6b8e4acfb7cd05ceb68d866442a36c56290213ca47d167bc0306bc",
+      "wall_s": 35.4,
+      "loadavg_before": [
+        18.48,
+        17.58,
+        16.13
+      ],
+      "loadavg_after": [
+        15.37,
+        16.92,
+        15.95
+      ]
+    }
+  ],
+  "data_scale": "10",
+  "dataset_sha256": "374c4177cfd3271454236f0cc05044bad3651521ffcc920657684ce7e40f8931",
+  "files_sha256": "66a868d0e8f8dae38c3a79f61c842276f5f03e88acb6e3496211ae76238fdba3",
+  "manifest_sha256": "188d9ac4a78f977c97d3d7c344ab8e748b3d8a0f3d2ce7577591f799035508bd",
+  "rewrite": null,
+  "source": {
+    "commit": "51db09de5805d95345e73941f5a6c982367e61a4",
+    "dirty": false
+  },
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_model": "arm",
+    "visible_cpus": 18,
+    "python": "3.14.4"
+  },
+  "pin": "none",
+  "numa_node": null,
+  "timed_runs": 5,
+  "io_threads": 8,
+  "memory_limit": "16 GiB",
+  "query_memory_limit": "8 GiB"
+}

@@ -1,0 +1,106 @@
+{
+  "runs": [
+    {
+      "engine": "polars",
+      "threads": 18,
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "benchmarks/tpch/bench_polars.py",
+        "--data-dir",
+        "build/sf100",
+        "--threads",
+        "18",
+        "--runs",
+        "3",
+        "--out",
+        "build/results/polars/tpch-sf100-round-3/polars-18t.tmp.json"
+      ],
+      "env": {
+        "POLARS_MAX_THREADS": "18"
+      },
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {},
+      "started_utc": "2026-12-23T01:00:48Z",
+      "background_cpus_before": null,
+      "result": "polars-18t.json",
+      "sha256": "73ed65c3b60d994ec333de9191ea6992206b508b8e30eea67baf80f939b1b5d1",
+      "wall_s": 88.7,
+      "loadavg_before": [
+        15.71,
+        17.25,
+        16.77
+      ],
+      "loadavg_after": [
+        28.22,
+        21.35,
+        18.42
+      ]
+    },
+    {
+      "engine": "polars",
+      "threads": 8,
+      "command": [
+        "uv",
+        "run",
+        "--no-project",
+        "benchmarks/tpch/bench_polars.py",
+        "--data-dir",
+        "build/sf100",
+        "--threads",
+        "8",
+        "--runs",
+        "3",
+        "--out",
+        "build/results/polars/tpch-sf100-round-3/polars-8t.tmp.json"
+      ],
+      "env": {
+        "POLARS_MAX_THREADS": "8"
+      },
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {},
+      "started_utc": "2026-12-23T01:02:22Z",
+      "background_cpus_before": null,
+      "result": "polars-8t.json",
+      "sha256": "72dc71cb5ff1448dd4b68e67f31feb4e7485c16565fc9cbf9cfeceece009949e",
+      "wall_s": 144.2,
+      "loadavg_before": [
+        26.12,
+        21.03,
+        18.32
+      ],
+      "loadavg_after": [
+        11.72,
+        16.88,
+        17.05
+      ]
+    }
+  ],
+  "data_scale": "100",
+  "dataset_sha256": "395a9d7ac993c2e012cad8953d165c7b003eb47276dbcb20e2c886f2cf07b924",
+  "files_sha256": "30838a5d569d2e17cb665a3c227f7a8d252b870564a7ba2f246f74325f82d320",
+  "manifest_sha256": "c1745e15c71269396749bad0dd961e7dc3e55d217ad37f0b88b7d03de2261e55",
+  "rewrite": null,
+  "source": {
+    "commit": "7cf022bc77f4ac64571c491000c9e28314224b5e",
+    "dirty": false
+  },
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_model": "arm",
+    "visible_cpus": 18,
+    "python": "3.14.4"
+  },
+  "pin": "none",
+  "numa_node": null,
+  "timed_runs": 3,
+  "io_threads": 8,
+  "memory_limit": "16 GiB",
+  "query_memory_limit": "8 GiB"
+}

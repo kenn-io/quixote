@@ -47,7 +47,20 @@ files. `v2` are the same rows, rewritten by DuckDB with Parquet V2 encodings
 | --- | --- |
 | `*/epyc-7763/2026-12-22-duckdb-2.0.1/` | DuckDB 2.0.1 on one socket of the server at 64, 32, 16 and 8 threads: TPC-H SF 100 and ClickBench on both sets of files, with `parquet_metadata_cache = true` in two rounds that agree within 1.5%, and with defaults on `v1`. `clickbench/.../duckdb-v1/` is a control: V1 files that DuckDB wrote. `round-1-8t` belongs to `round-1`. `clients/` holds the same queries through DuckDB's own client, which took between 2.3% less and 0.5% more time than our script. |
 | `*/ryzen-ai-9-hx-370/2026-12-22-duckdb-2.0.1/` | DuckDB 2.0.1 with `parquet_metadata_cache = true` on the mini-PC at 12 and 8 threads: TPC-H SF 1, 10 and 100, and ClickBench, on both sets of files. No run read more than 1.4 GB from disk, and none spilled. |
-| `tpch/m5max/2026-12-22-{duckdb-2.0.1,chdb-4.5.1,polars-2.2.0}/` | TPC-H SF 1, 10 and 100 on the laptop at 18 and 8 threads, two rounds: DuckDB with `parquet_metadata_cache = true` on both sets of files, chDB without remembered join sizes and Polars on `v1`. Not published. A system service of macOS used about one core beside many of these runs. The two rounds agree within 4%, but not DuckDB's at SF 10, which differ by up to 16% and need another round. |
+| `tpch/m5max/2026-12-22-{duckdb-2.0.1,chdb-4.5.1,polars-2.2.0}/` | TPC-H SF 1, 10 and 100 on the laptop at 18 and 8 threads, two rounds: DuckDB with `parquet_metadata_cache = true` on both sets of files, chDB without remembered join sizes and Polars on `v1`. Not published. A system service of macOS used about one core beside many of these runs. The two rounds agree within 4%, but not DuckDB's at SF 10, which differ by up to 16%. Their third round is in 2026-12-23. |
+| `*/m5max/2026-12-23-<engine>/` | One night on the laptop at 18 and 8 threads, with the lid closed and on mains power. TPC-H SF 100, 10 and 1, and ClickBench: ClickHouse 26.12.2, DataFusion 56.0.0 and Quixote 0.5.1 (SQL and plans), and more rounds of DuckDB, chDB and Polars. Use only these rounds at SF 100, not those of 2026-12-22. At SF 100 and on ClickBench the rounds agree within 4.2%, except for three cases on `v1` at 18 threads: DuckDB (23.08 to 27.34 s) and Polars (21.95 to 24.22 s) at SF 100, and DuckDB on ClickBench (10.11 to 10.76 s). At SF 10 and SF 1, rounds that differ by more than 5% have a third one. |
+| `tpch/m5max/2026-12-23-control-pass/` | The same night, SF 100 at 18 threads: DuckDB before and after every other engine, because the laptop itself had become slower and faster during the night. A single total at 18 threads is good to about 10%. The number in a directory's name is its place in the order. |
+| `*/m5max/2026-12-23-defaults/` | DataFusion, chDB, DuckDB and Quixote SQL with the settings that they have when nobody changes them, one round. |
+
+A `suite.json` without `cpu_clock_ranges_mhz` names only the governor of the machine's clock. These
+are the other settings, read on 2026-12-23. The server was not restarted since 2026-12-11,
+nor the mini-PC since 2026-12-13:
+
+| Machine | Driver | Governor | Clock |
+| --- | --- | --- | --- |
+| `epyc-7763` | `acpi-cpufreq` | `schedutil` | 1.5 to 3.53 GHz with boost |
+| `ryzen-ai-9-hx-370` | `amd-pstate-epp` | `powersave`, preference `balance_performance` | from 0.6 GHz up to 5.16 GHz on four cores and 3.29 GHz on eight |
+| `m5max` | macOS | power mode 2 | not readable without administrator rights |
 
 `investigations/` holds measurements that answer a question, with a README of
 their own. The first is `2026-12-22-how-we-measure/`: what moves these numbers

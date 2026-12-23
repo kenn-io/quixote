@@ -1,0 +1,140 @@
+{
+  "runs": [
+    {
+      "engine": "quixote-sql-open",
+      "threads": 18,
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "benchmarks/tpch/eval.py",
+        "--data-dir",
+        "build/sf10",
+        "--mode",
+        "benchmark",
+        "--require-all",
+        "--one-runtime",
+        "--threads",
+        "18",
+        "--io-threads",
+        "8",
+        "--runs",
+        "5",
+        "--memory-limit",
+        "16 GiB",
+        "--query-memory-limit",
+        "8 GiB",
+        "--build-dir",
+        "build/wheel/tpch-bench",
+        "--json-out",
+        "build/results/quixote-0.5.1/tpch-sf10-round-2/quixote-sql-open-18t.tmp.json",
+        "--frontend",
+        "sql",
+        "--open-scans"
+      ],
+      "env": {},
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {
+        "temporary_directory": "~/workspaces/quixote-bench/tmp",
+        "temporary_file_system": "apfs"
+      },
+      "started_utc": "2026-12-23T03:00:24Z",
+      "background_cpus_before": null,
+      "result": "quixote-sql-open-18t.json",
+      "sha256": "26589e36ceb6fb81f68ece7566b36729555681553f2c3a060aaa278e3c92c275",
+      "wall_s": 16.0,
+      "loadavg_before": [
+        13.15,
+        15.52,
+        15.64
+      ],
+      "loadavg_after": [
+        13.66,
+        15.54,
+        15.65
+      ]
+    },
+    {
+      "engine": "quixote-sql-open",
+      "threads": 8,
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "benchmarks/tpch/eval.py",
+        "--data-dir",
+        "build/sf10",
+        "--mode",
+        "benchmark",
+        "--require-all",
+        "--one-runtime",
+        "--threads",
+        "8",
+        "--io-threads",
+        "8",
+        "--runs",
+        "5",
+        "--memory-limit",
+        "16 GiB",
+        "--query-memory-limit",
+        "8 GiB",
+        "--build-dir",
+        "build/wheel/tpch-bench",
+        "--json-out",
+        "build/results/quixote-0.5.1/tpch-sf10-round-2/quixote-sql-open-8t.tmp.json",
+        "--frontend",
+        "sql",
+        "--open-scans"
+      ],
+      "env": {},
+      "cpus": [],
+      "monitored_cpus": [],
+      "capacity_cpus": 0,
+      "environment": {
+        "temporary_directory": "~/workspaces/quixote-bench/tmp",
+        "temporary_file_system": "apfs"
+      },
+      "started_utc": "2026-12-23T03:00:40Z",
+      "background_cpus_before": null,
+      "result": "quixote-sql-open-8t.json",
+      "sha256": "4e5d3114a6e7b76646e50ca956a0c0dbeac3890e112af2cfa315ac1b55c677e9",
+      "wall_s": 24.3,
+      "loadavg_before": [
+        13.66,
+        15.54,
+        15.65
+      ],
+      "loadavg_after": [
+        12.23,
+        15.06,
+        15.47
+      ]
+    }
+  ],
+  "data_scale": "10",
+  "dataset_sha256": "374c4177cfd3271454236f0cc05044bad3651521ffcc920657684ce7e40f8931",
+  "files_sha256": "66a868d0e8f8dae38c3a79f61c842276f5f03e88acb6e3496211ae76238fdba3",
+  "manifest_sha256": "188d9ac4a78f977c97d3d7c344ab8e748b3d8a0f3d2ce7577591f799035508bd",
+  "rewrite": null,
+  "source": {
+    "commit": "d5baba24ed99cc4e2093dac9e035abe88beed7b7",
+    "dirty": false
+  },
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_model": "arm",
+    "visible_cpus": 18,
+    "python": "3.14.4"
+  },
+  "pin": "none",
+  "numa_node": null,
+  "timed_runs": 5,
+  "io_threads": 8,
+  "memory_limit": "16 GiB",
+  "query_memory_limit": "8 GiB"
+}
