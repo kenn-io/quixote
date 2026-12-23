@@ -1286,11 +1286,17 @@ measured on Apple Silicon.
   - **What got worse.** A join that learns only from its last rows that it has to
     spill has read its build side before it writes, so the two no longer overlap.
     That costs up to 7%.
-  - **Near the memory limit.** Of 9,300 random joins with limits around what they
-    need, 48 worked only before and 42 only after the change. No answer differed.
+  - **Near the memory limit.** Of 7,680 runs of semi joins that a bitmap may settle,
+    at limits around what they need, 20 worked only before and 22 only after the
+    change. No answer differed. Other random joins came out even too, but few of them
+    take this path. A first version failed here: with 1.2 to 1.5 MiB for the whole
+    query, a sort or window after the join no longer had enough beside the scan that
+    goes on. So a join waits only if there are at least 4 MiB for each thread.
   - **What is left.** With a directory, Q21 is still about a fifth slower than
     without one. A join that may spill takes in its build rows one batch at a time,
-    and it does not read keys on several threads. At tight limits, about 20 of 25 joins and
+    and it does not read keys on several threads. Below about 5 GiB, Q21 still spills,
+    because its build rows take more than an eighth of the limit. Filling the bitmap
+    while the rows arrive would avoid keeping them. At tight limits, most joins and
     groupings of TPC-H at SF 1 that spill although they would fit still do so.
   - **What did not work.** A wider rule also estimated the other compact forms of the
     index, such as consecutive keys. It saved little more, and queries near their

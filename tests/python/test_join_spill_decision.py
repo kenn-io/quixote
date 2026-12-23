@@ -73,6 +73,16 @@ def test_keys_too_far_apart_are_spilled(tmp_path, how, workers, position):
     assert spilled > 0
 
 
+def test_little_memory_for_each_thread_spills(tmp_path):
+    # The bitmap would fit here too. But the scan goes on beside the operators after the join, and
+    # with so little memory a sort among them would no longer have enough.
+    (tmp_path / "few").mkdir()
+    assert run(tmp_path / "few", KEYS, "semi", 8) == (matches(KEYS), 0)
+    rows, spilled = run(tmp_path, KEYS, "semi", 9)
+    assert rows == matches(KEYS)
+    assert spilled > 0
+
+
 @pytest.mark.parametrize(("how", "options"), [
     ("left", {}), ("anti", {}),
     ("inner", {"columns": ("u", "v")}),  # the output has a build column
