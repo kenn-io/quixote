@@ -482,6 +482,9 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Fails if a call cannot work whatever its columns are, because the function is unknown or not
+// supported. For a call in a grouped SELECT that failed: a missing group key is not its first problem.
+void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Reports a name in a grouped SELECT that is no group key.
 [[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 

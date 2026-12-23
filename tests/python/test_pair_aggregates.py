@@ -71,7 +71,7 @@ def test_arg_extremes_by_every_type_match_duckdb(engines, by):
 def test_pair_statistics_match_duckdb(engines):
     pairs = [("y", "v"), ("v", "y"), ("z", "y"), ("m", "v"), ("v", "z"), ("x", "y"), ("v", "2"), ("id", "id")]
     calls = ", ".join(f"{fn}({a}, {b}) AS {fn[-3:]}{i}" for i, (a, b) in enumerate(pairs)
-                      for fn in ("corr", "covar_pop", "covar_samp", "regr_slope"))
+                      for fn in ("corr", "covar_pop", "covar_samp", "regr_slope", "regr_count"))
     check(engines, f"SELECT g, {calls} FROM t GROUP BY g ORDER BY g")
     check(engines, f"SELECT {calls} FROM t")
     check(engines, f"SELECT {calls} FROM t WHERE false")
@@ -119,6 +119,19 @@ def test_filters_and_neighbors_match_duckdb(engines):
         check(engines, query)
 
 
+def test_regr_count_counts_like_count(engines):
+    for query in [
+        "SELECT g, regr_count(y, v) FILTER (WHERE id <> 2) AS a, regr_count(x, y ORDER BY id) AS b, count(*) AS n "
+        "FROM t GROUP BY g HAVING regr_count(y, v) <> 1 ORDER BY g",
+        # Without rows it is 0, also where a join finds no row for the subquery.
+        "SELECT id, (SELECT regr_count(o.y, o.v) FROM t o WHERE o.g = t.v) AS a FROM t ORDER BY id",
+        "SELECT regr_count(NULL, v) AS a, regr_count(y, 1) + 1 AS b FROM t",
+    ]:
+        check(engines, query)
+    result = pa.table(engines[0].sql("SELECT regr_count(y, v) AS a FROM t").collect())
+    assert result.schema.field("a").type == pa.int64()
+
+
 def test_an_order_decides_between_tied_rows(engines):
     check(engines, "SELECT g, arg_max(s, id % 2 ORDER BY id) AS a, arg_max(s, id % 2 ORDER BY id DESC) AS b, "
                    "arg_min(id, y ORDER BY v DESC NULLS LAST, id) FILTER (WHERE id > 1) AS c, "
@@ -133,6 +146,7 @@ def test_first_without_an_order_keeps_nulls(engines):
 @pytest.mark.parametrize("call, error", [
     ("arg_max(v)", ValueError), ("arg_max(v, id, 2)", NotImplementedError), ("arg_max(v, n)", TypeError),
     ("corr(v, s)", TypeError), ("corr(v)", ValueError), ("corr(DISTINCT v, id)", NotImplementedError),
+    ("regr_count(v, s)", TypeError), ("regr_count(v)", ValueError), ("regr_count(DISTINCT v, id)", NotImplementedError),
     ("last(v)", NotImplementedError), ("last(DISTINCT v ORDER BY id)", NotImplementedError),
     ("any_value(DISTINCT v ORDER BY id)", NotImplementedError), ("arg_max(v, id, 2 ORDER BY id)", NotImplementedError),
     ("arg_max(v ORDER BY id)", ValueError), ("arg_max(v, id ORDER BY n)", TypeError), ("first(v, id)", ValueError), ("arg_max(max(v), id)", ValueError),

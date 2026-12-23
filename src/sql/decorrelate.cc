@@ -34,8 +34,10 @@ bool IsCountIfName(std::string_view fn) { return fn == "count_if" || fn == "coun
 bool IsArgMaxName(std::string_view fn) { return fn == "arg_max" || fn == "argmax" || fn == "max_by"; }
 bool IsArgMinName(std::string_view fn) { return fn == "arg_min" || fn == "argmin" || fn == "min_by"; }
 bool IsPairName(std::string_view fn) {
-  return fn == "corr" || fn == "covar_pop" || fn == "covar_samp" || fn == "regr_slope";
+  return fn == "corr" || fn == "covar_pop" || fn == "covar_samp" || fn == "regr_slope" || fn == "regr_count";
 }
+// The aggregates that are 0 and not null without rows.
+bool IsCountName(std::string_view fn) { return fn == "count" || IsCountIfName(fn) || fn == "regr_count"; }
 }  // namespace
 
 bool IsAggregateName(std::string_view fn) {
@@ -417,8 +419,8 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
     case ExprKind::Call: {
       if (expr.window) return false;
       const auto fn = detail::FoldAscii(expr.text);
-      if (IsAggregateName(fn) && fn != "count" && !IsCountIfName(fn)) return true;
-      if (fn == "count" || fn == "coalesce" || fn == "ifnull" || fn == "nvl" ||
+      if (IsAggregateName(fn) && !IsCountName(fn)) return true;
+      if (IsCountName(fn) || fn == "coalesce" || fn == "ifnull" || fn == "nvl" ||
           fn == "greatest" || fn == "least" || fn == "if" || fn == "iff" || fn == "typeof") return false;
       // Strict scalar functions: NULL if any arg is guaranteed NULL.
       if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling" || fn == "round" ||
@@ -1447,7 +1449,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   const size_t arguments = ast.args.size() - ast.order_flags.size();
   if (!within_group && !ordered && !extreme && !ast.order_flags.empty()) {
     // Floating-point numbers can round or overflow differently when they are added in another order.
-    const bool moments = fn.starts_with("stddev") || fn.starts_with("var") || IsPairName(fn);
+    const bool moments = fn.starts_with("stddev") || fn.starts_with("var") || (IsPairName(fn) && !IsCountName(fn));
     if (moments || ((fn == "sum" || fn == "avg") && bind_arg(ast.args[0]).type.is_floating()))
       Fail(ast.pos, "ORDER BY is not supported for " + fn + " where it can change a floating-point result",
            ErrorCode::NotImplemented);
@@ -1559,7 +1561,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     if (pair) {
       const auto op = fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
                     : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
-      raw_agg = detail::ExprAccess::PairAggregate(op, std::move(a.expr), std::move(b.expr), filter_cond);
+      raw_agg = detail::ExprAccess::PairAggregate(op, a.expr, b.expr, filter_cond);
       result_type = Type::Float64;
     } else {
       result_type = a.type;
@@ -1569,6 +1571,14 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     sc.fields.reserve(cols.size());
     for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
     (void)detail::BindSelect(detail::BindInput(sc), {raw_agg});  // Reports arguments of the wrong type.
+    if (fn == "regr_count") {
+      // The other statistics need totals of the pairs. This one is a count of the rows with a pair.
+      is_count = true;
+      result_type = Type::Int64;
+      auto complete = a.expr.IsNotNull().And(b.expr.IsNotNull());
+      if (filter_cond) complete = filter_cond->And(std::move(complete));
+      raw_agg = IfElse(std::move(complete), Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+    }
   } else {
     // Repeating a value changes neither its AND nor its OR.
     if (ast.flag && fn != "sum" && fn != "avg" && fn != "bit_and" && fn != "bit_or" && !quantile) {
@@ -2070,6 +2080,16 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                       std::optional<Type> expected_type);
 
 }  // namespace
+
+void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  if (ast.kind != ExprKind::Call) return;
+  try {
+    std::vector<WindowBinding> windows;
+    (void)BindExpr(st, ast, cols, nullptr, &windows);
+  } catch (const EngineError& error) {
+    if (error.code() == ErrorCode::NotImplemented) throw;
+  }
+}
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
@@ -2853,7 +2873,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!group_env || !group_env->active) Fail(ast.pos, "aggregate function '" + fn + "' is not allowed here");
         return BindAggregateCall(st, ast, cols, *group_env, expected_type);
       }
-      if (ast.filter) Fail(ast.pos, "FILTER is only valid on aggregate functions");
+      if (ast.filter) {
+        auto unfiltered = ast;
+        unfiltered.filter.reset();
+        RefuseUnsupportedCall(st, unfiltered, cols);
+        Fail(ast.pos, "FILTER is only valid on aggregate functions");
+      }
       if (auto bound = BindDateFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
 
       // Conditional & null functions

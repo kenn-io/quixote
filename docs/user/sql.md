@@ -411,7 +411,8 @@ specification under `QUALIFY`.
 - `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
   numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
   number that never changes is `NaN`, and so is `regr_slope` where `x` never
-  does, as in DuckDB; PostgreSQL returns null.
+  does, as in DuckDB; PostgreSQL returns null. `regr_count(y, x)` is the number of
+  those rows.
 - `ORDER BY` inside other aggregates has no effect where the order cannot matter.
   It is an error in a floating-point `sum` or `avg`, in the variance functions and
   in those of two numbers such as `corr`, where it can change the result.

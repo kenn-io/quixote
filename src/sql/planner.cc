@@ -2991,7 +2991,12 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
         FailUngrouped(st, ast, pre_cols);
       }
-      for (const auto& a : ast.args) self(self, a);
+      try {
+        for (const auto& a : ast.args) self(self, a);
+      } catch (const EngineError&) {
+        RefuseUnsupportedCall(st, ast, pre_cols);
+        throw;
+      }
       if (ast.filter) self(self, *ast.filter);
       if (ast.window) {
         for (const auto& p : ast.window->partition_by) self(self, p);
