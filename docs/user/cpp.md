@@ -131,6 +131,21 @@ you already have an Arrow C Stream of the requested columns, return
   table, not what a filter leaves. A wrong number never makes a result wrong, although a
   `LIMIT` without an order can pick other rows. But if a large table claims to be small, a
   join keeps it in memory. The query is then slower, or fails at its memory limit.
+- **Keys of a join.** With `.allow_join_bounds = true`, `min` and `max` can also come from a
+  join. For the keys 2, 5 and 8 of a small table, your source hears 2 to 8 and can leave
+  out all other rows. Quixote reads the small table first and then calls `open`. If that
+  table has no key, or none within the filter of the query, it does not call `open`. A
+  range comes under these conditions:
+    - A row of your table counts only if it has a match, as in an inner join,
+      `IN (SELECT ...)` or `EXISTS`. A list such as `IN (2, 5)` is not a join.
+    - The keys are compared as `INTEGER`, `BIGINT` or `DATE`. Your column can have a smaller
+      whole-number type if the other side has one of these.
+    - The query reads your table only once, and the other side fits in memory.
+
+  It is off because it shows your source values of another table: with a single key, the
+  key itself. If the source asks a server, the server sees them. So the application
+  should decide about it. A library that provides the source should ask and not turn it
+  on by itself.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.

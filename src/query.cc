@@ -121,6 +121,7 @@ Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions 
   if (!open) throw EngineError(ErrorCode::Invalid, "missing table source");
   auto input = std::make_shared<detail::Input>(std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open)));
   input->estimated_rows = options.estimated_rows;
+  input->allow_join_bounds = options.allow_join_bounds;
   return detail::QueryAccess::Make(*this, std::move(input));
 }
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
