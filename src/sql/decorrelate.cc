@@ -2493,6 +2493,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           r = CoerceTo(st, std::move(r), Type::Int64, ast.pos);
         if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
         if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        // The rules below go by the types. So a quoted number gets the type of the other one first.
+        if (IsQuotedStringLiteral(l) && IsNumeric(r.type)) l = CoerceTo(st, std::move(l), r.type, ast.pos);
+        if (IsQuotedStringLiteral(r) && IsNumeric(l.type)) r = CoerceTo(st, std::move(r), l.type, ast.pos);
         // DATE - DATE is a number of days. DATE plus or minus an integer is the
         // date that many days away; an integer minus a date has no meaning.
         if ((op == "+" || op == "-") && (l.type.is_date() || r.type.is_date())) {
