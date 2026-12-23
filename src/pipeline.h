@@ -260,6 +260,13 @@ class OrderedBatches {
     }
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
+  bool ordered() const { return ordered_; }
+  uint64_t next() const { return next_; }
+  // The rows from next() on went out without a slot.
+  void Advance(uint64_t extent) {
+    next_ += extent;
+    if (ahead_) AdvanceSkipped();
+  }
   bool empty() const { return count_ == 0 && (!ahead_ || ahead_->empty_ranges.empty()); }
   bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
   std::optional<Batch>& DirectSlot(std::size_t context) { return slots_[context].batch; }
@@ -339,6 +346,11 @@ struct PreparedPipeline {
   bool serial_start = false;
   std::function<void()> cancel_sources;
 };
+// A build side is read in order only if no row group has more rows than this. While one
+// context reads its group, those with later ones can hold back about 32,768 rows each and
+// then have to wait. Up to 131,072 rows a group the order can pay for that; with 1,048,576
+// it made joins ten times as slow. A test can lower it.
+std::atomic<uint64_t>& OrderedBuildGroupRows();
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);

@@ -34,9 +34,10 @@ jobs:
           cache: false
       - name: Check changed Markdown before building the site
         if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: scripts/check-frontmatter.sh "$BASE"
+        # The checkout is the merge with the base branch. Its first parent has every change that
+        # is already there. The event's base commit can be older, and pages that other pull
+        # requests changed since then would count as changes of this one.
+        run: scripts/check-frontmatter.sh HEAD^1
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.13.0"

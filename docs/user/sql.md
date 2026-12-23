@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:21:56Z" }
 ---
 
 # SQL
@@ -105,6 +105,10 @@ FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
 
 A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
 31 January and 29 February comes 29 March.
+
+A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
+To give the columns of a table other names, write them after an alias:
+`FROM main.sales AS s(day, amount)`.
 
 ## Scripts, views and tables
 
