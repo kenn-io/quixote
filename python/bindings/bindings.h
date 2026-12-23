@@ -3,34 +3,27 @@
 #include <nanobind/nanobind.h>
 #include <memory>
 #include <optional>
+#include "gil.h"
 #include "quixote/interchange.h"
 #include "query.h"
 
 namespace quixote::python {
 namespace nb = nanobind;
-// Destructors and foreign C consumers may arrive with or without the GIL.
-class WithoutGil {
- public:
-  WithoutGil() : state_(PyGILState_Check() ? PyEval_SaveThread() : nullptr) {}
-  ~WithoutGil() { if (state_) PyEval_RestoreThread(state_); }
- private:
-  PyThreadState* state_;
-};
 struct PyRuntime {
   std::shared_ptr<Runtime> value;
-  ~PyRuntime() { WithoutGil unlock; value.reset(); }
+  ~PyRuntime() { Drop(value); }
 };
 struct PySession {
   std::shared_ptr<Session> value;
   std::shared_ptr<Runtime> runtime;
-  ~PySession() { WithoutGil unlock; value.reset(); runtime.reset(); }
+  ~PySession() { Drop(value, runtime); }
 };
 struct PyQuery {
   std::optional<Query> value;
   std::shared_ptr<Session> session;
   PyQuery(Query query, std::shared_ptr<Session> owner)
       : value(std::move(query)), session(std::move(owner)) {}
-  ~PyQuery() { WithoutGil unlock; value.reset(); session.reset(); }
+  ~PyQuery() { Drop(value, session); }
 };
 struct PyStream {
   std::optional<ResultStream> value;
@@ -39,7 +32,7 @@ struct PyStream {
   bool busy = false;
   PyStream(ResultStream stream, std::shared_ptr<Session> owner)
       : value(std::move(stream)), session(std::move(owner)), completion(detail::QueryAccess::Completion(*value)) {}
-  ~PyStream() { WithoutGil unlock; value.reset(); session.reset(); }
+  ~PyStream() { Drop(value, session); }
 };
 struct PyGroupedQuery {
   PyGroupedQuery(Query value, std::shared_ptr<Session> owner, std::vector<Expr> keys)

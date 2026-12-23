@@ -70,7 +70,8 @@ class Plan final : public ScanPlan {
   const Schema& schema() const override { return schema_; }
   const char* ProfileName() const override { return "Series"; }
   std::optional<uint64_t> EstimatedRows() const override { return bounds_.rows; }
-  std::optional<ScanFilterEstimate> EstimateScan(std::span<const std::shared_ptr<const BoundExpr>>) const override {
+  std::optional<ScanFilterEstimate> EstimateScan(std::span<const std::shared_ptr<const BoundExpr>>,
+                                                 const std::vector<bool>& /*wanted*/) const override {
     ScanFilterEstimate estimate{bounds_.rows, bounds_.rows, 1, 1, {}};
     auto& column = estimate.columns.emplace_back();
     column.null_count = 0;

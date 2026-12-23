@@ -2128,9 +2128,17 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           fn.aggregate = std::move(aggregate.expr);
         }
       }
+      if (fn.frame && RunsByRow(*fn.frame, fn.op, value.field.type)) {
+        fn.frame.reset();
+        fn.by_row = true;
+      }
     } else if (!IsAggregate(node.op) && node.op != Op::Rank && node.op != Op::DenseRank &&
                node.op != Op::RowNumber) {
       throw EngineError(ErrorCode::Invalid, "expected a window function or aggregate");
+    } else if (fn.frame && RunsByRow(*fn.frame, fn.op, Type::Int64)) {
+      // The rows up to this one are as many as its number.
+      fn.op = Op::RowNumber;
+      fn.frame.reset();
     }
     result.schema.fields.push_back(std::move(field));
     window->functions.push_back(std::move(fn));

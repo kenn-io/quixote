@@ -1851,7 +1851,7 @@ bool PreferSingleStageDistinctCount(const Query& input, const GroupEnv& group) {
 
   // A global DISTINCT can use one bit per value for dense integers. Keep
   // that plan when the column's range is smaller than the input row count.
-  const auto stats = EstimateQueryStats(input);
+  const auto stats = EstimateQueryStats(input, std::span(&value->name, 1));
   const size_t column = value - fields.begin();
   return column >= stats.col_ndv.size() || !stats.col_ndv[column] || *stats.col_ndv[column] >= stats.base_rows;
 }

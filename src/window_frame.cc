@@ -128,6 +128,21 @@ std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<
   return std::make_shared<const BoundFrame>(bound);
 }
 
+bool RunsByRow(const BoundFrame& frame, Op function, Type input) {
+  if (frame.unit != WindowFrame::Unit::Rows || frame.start.kind != FrameEdge::Unbounded ||
+      frame.end.kind != FrameEdge::CurrentRow || frame.exclude != WindowFrame::Exclude::None)
+    return false;
+  switch (function) {
+    case Op::CountRows:
+    case Op::Count: return true;
+    case Op::Sum:
+    case Op::Avg: return !input.is_floating();
+    case Op::Min:
+    case Op::Max: return !input.is_nested() && !input.has_byte_offsets();
+    default: return false;
+  }
+}
+
 namespace {
 constexpr size_t kNoRow = SIZE_MAX;
 constexpr size_t kInterruptRows = 4096;
