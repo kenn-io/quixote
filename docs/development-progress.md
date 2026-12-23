@@ -3911,24 +3911,25 @@ measured on Apple Silicon.
   three quarters of the switches at 16 threads, but the moving sum took 8%
   longer.
 
-  With this change, beside DuckDB 2.0.1, with `benchmarks/compare_sql.py` on the
+  The windows of #372 beside DuckDB 2.0.1, with `benchmarks/compare_sql.py` on the
   same host and data. No declared keys, no spill directory, median of three
-  rounds in milliseconds:
+  rounds in milliseconds. Quixote is `51cea564` with this change, so the numbers
+  also contain the parallel start of the sort (#448) and the kept buffer of
+  distinct windows (#447):
 
   | Window at 32 threads | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
   | --- | ---: | ---: | ---: | ---: |
-  | `sum`, `ROWS 5 PRECEDING`, by customer | 233 | 371 | 238 | 345 |
-  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING`, by customer | 257 | 373 | 297 | 351 |
-  | `min`, three rows either side, by customer | 226 | 371 | 236 | 348 |
-  | `sum`, `RANGE INTERVAL 30 DAY PRECEDING`, by customer | 193 | 398 | 207 | 384 |
-  | `first_value` by customer | 222 | 255 | 227 | 233 |
-  | `count(DISTINCT)` by customer | 311 | 152 | 319 | 139 |
-  | `sum`, `ROWS 100 PRECEDING`, no partition | 1,582 | 187 | 1,651 | 175 |
-  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,538 | 193 | 1,653 | 205 |
+  | `sum`, `ROWS 5 PRECEDING`, by customer | 169 | 372 | 166 | 350 |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING`, by customer | 193 | 373 | 207 | 352 |
+  | `min`, three rows either side, by customer | 159 | 373 | 164 | 351 |
+  | `sum`, `RANGE INTERVAL 30 DAY PRECEDING`, by customer | 157 | 399 | 166 | 389 |
+  | `first_value` by customer | 159 | 257 | 164 | 233 |
+  | `count(DISTINCT)` by customer | 127 | 159 | 132 | 139 |
+  | `sum`, `ROWS 100 PRECEDING`, no partition | 1,593 | 187 | 1,687 | 181 |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,612 | 231 | 1,568 | 194 |
 
-  A window without a partition runs on one thread and does not change here.
-  `count(DISTINCT)` still reserves memory for every partition, which is a change
-  of its own.
+  A window without a partition runs on one thread and does not change here. That
+  is now the largest gap.
 
   At most one range for each context is unpublished, as before, so a slow first
   range stops the others after a while. A query with 24 results for each of 3M
