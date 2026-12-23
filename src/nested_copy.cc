@@ -21,15 +21,15 @@ class StopCheck {
   explicit StopCheck(const QueryState* query) : query_(query) {}
   // Call it before copying this many bytes.
   void Add(uint64_t bytes) {
-    if (bytes < kEvery - bytes_) bytes_ += bytes;
-    else Check();
+    if (bytes < kEvery - bytes_) {
+      bytes_ += bytes;
+      return;
+    }
+    if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "copy of nested values cancelled");
+    bytes_ = std::min(bytes, kEvery);
   }
 
  private:
-  void Check() {
-    if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "copy of nested values cancelled");
-    bytes_ = 0;
-  }
   static constexpr uint64_t kEvery = 8 << 20;
   const QueryState* query_;
   uint64_t bytes_ = kEvery;  // The first call checks.
@@ -87,7 +87,7 @@ Buffer CopyBitmap(const std::shared_ptr<QueryBudget>& budget, std::span<const Co
   std::memset(to, 0, out.size());
   uint64_t row = 0;
   for (const auto& run : runs) {
-    stop.Add(run.count / 8);
+    stop.Add((run.count + 7) / 8);
     if (run.column) CopyBits(Bits(run.column->*buffer), run.begin, to, row, run.count);
     row += run.count;
   }
@@ -127,8 +127,9 @@ Buffer CopyFixed(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
 }
 
 // Makes each null of a column a run without one.
-void SplitAtNulls(std::span<const ColumnRun> runs, std::pmr::vector<ColumnRun>& out) {
+void SplitAtNulls(std::span<const ColumnRun> runs, std::pmr::vector<ColumnRun>& out, StopCheck stop) {
   for (const auto& run : runs) {
+    stop.Add((run.count + 7) / 8);
     const auto* valid = run.column ? Bits(run.column->validity) : nullptr;
     if (!valid) {
       AddRun(out, run);
@@ -186,7 +187,7 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
   BudgetResource resource(budget);
   std::pmr::vector<ColumnRun> split(&resource), inner(&resource);
   if (nulls) {
-    SplitAtNulls(runs, split);
+    SplitAtNulls(runs, split, stop);
     runs = split;
   }
   if (type.id() == TypeId::kStruct) {

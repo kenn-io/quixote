@@ -23,8 +23,9 @@ inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint
   AddRun(runs, {column, column ? column->offset + row : 0, 1});
 }
 
-// A field of a struct as it is stored. One that may not be null has nulls only where the whole struct is
-// null. It gets no bitmap for them, because a reader of the field alone takes such a bitmap for an error.
+// A field of a struct, or the elements of a list, as stored. A field that may not be null has nulls only where
+// the whole struct is null. It gets no bitmap for them, because a reader of the field alone takes such a bitmap
+// for an error.
 inline Column StoredField(const Field& field, Column column) {
   if (!field.nullable) column.validity = {};
   return column;
