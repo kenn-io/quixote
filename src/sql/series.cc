@@ -124,7 +124,7 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref) {
                       : IntegerSeries(st, fn, args, std::move(bound), with_stop);
 
   auto query = detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(std::move(series)));
-  // An alias also names the column. The function's name still finds it, as a hidden copy.
+  // An alias also names the column. The function's name still finds it, as a second name.
   auto names = ref.column_aliases;
   if (names.empty() && !ref.alias.empty()) names = {ref.alias};
   const bool renamed = ref.column_aliases.empty() && !names.empty() && detail::FoldAscii(names.front()) != fn;
