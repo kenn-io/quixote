@@ -28,7 +28,8 @@ before. So we measure two conditions and never put them into the same table.
 The clock of the first run starts before the tables are registered, because engines read the
 footers of Parquet files at different moments: some when you register a file, some when you
 query it. The sum is fair to both. Starting the process and importing the library are not in
-the time. Every engine registers only the tables that the query uses.
+the time. Every engine registers only the tables that the query uses, so that none pays for
+files that the query does not need.
 
 **Not measured: cold storage.** In both conditions the files are in the page cache of the
 operating system. Reading them from a disk first would mostly measure the disk.
@@ -149,8 +150,9 @@ DuckDB runs before and after every other engine, and the page says how far to tr
 
 ## Answers and failures
 
-DuckDB writes a reference answer for every query. Every run of every engine must match it:
-decimals exactly, floating-point numbers within 0.001%. A wrong answer is a failure.
+DuckDB writes a reference answer for every query. Each engine must match it, decimals exactly
+and floating-point numbers within 0.001%. In a first run we check the answer that was timed.
+In a warm session we check the one of the untimed run. A wrong answer is a failure.
 
 If an engine cannot run a query, we record the query and the error and go on. The table shows
 the failure and gives that engine no total.
@@ -163,13 +165,17 @@ the failure and gives that engine no total.
 3. All result files go to the branch
    [`benchmark-data`](https://github.com/kenn-io/quixote/tree/benchmark-data), as they are.
    Nobody edits them.
-4. A script writes every table, ratio and chart of the page from these files. Nobody types a
-   number.
+4. Every table, ratio and chart of the page comes from these files. Nobody types a number.
 
 A set counts only if it is complete. If an engine, a query, a round, a comparison with an
 engine's client or the check of an answer is missing, there is no page. A result without a
-condition does not count, and no table shows both conditions. The tools refuse what breaks
-these rules, so that nobody has to remember them.
+condition does not count, and no table shows both conditions.
+
+The tools should refuse what breaks these rules, so that nobody has to remember them. The
+suites already set aside a result with a wrong answer, a missing query or a busy machine, and
+the chart code refuses a missing or a mixed condition. **Not there yet:** the script that
+writes the page, its refusal of an incomplete set, and one command that measures a whole set.
+They come with the new benchmark page. Until then a person checks these points.
 
 ## When we publish a mistake
 
