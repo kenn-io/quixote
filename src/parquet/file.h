@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <functional>
 #include <optional>
 #include "scan.h"
@@ -10,6 +11,8 @@ struct Share {
   // Runs `work` here and on up to `helpers` other threads. It takes tasks from a shared counter.
   std::function<void(size_t helpers, const std::function<void()>& work)> run;
   size_t piece_bytes = 64 << 10;  // About 0.1 ms of work.
+  // Counts the row groups that no piece held, so that the caller read them again alone.
+  std::atomic<size_t>* read_again = nullptr;
 };
 
 // Private storage boundary; implementations perform exact positional reads.

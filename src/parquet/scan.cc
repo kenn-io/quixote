@@ -2548,9 +2548,11 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
-  const detail::parquet_scan::Share share{[&](size_t helpers, const std::function<void()>& work) {
-    detail::RuntimeAccess::Share(binding, helpers, work);
-  }};
+  detail::parquet_scan::Share share;
+  if (detail::RuntimeAccess::CpuCapacity(binding) > 1)
+    share.run = [&](size_t helpers, const std::function<void()>& work) {
+      detail::RuntimeAccess::Share(binding, helpers, work);
+    };
   if (expanded.size() == 1) {
     auto scan = detail::parquet_scan::MakeScan(
         detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns),

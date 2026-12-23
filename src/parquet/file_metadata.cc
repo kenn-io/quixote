@@ -1162,16 +1162,23 @@ class GroupDecoder {
 class SplitList {
  public:
   // `in` starts at the header of the list, in the footer that begins at `footer`.
-  SplitList(CompactReader in, const uint8_t* footer, const LeafPlan& plan, size_t piece_bytes)
-      : footer_(footer), plan_(&plan), count_(in.Sequence().count), end_(in.end()) {
-    // The header of the column list with the number of columns, and that of the first field.
-    constexpr size_t kStartBytes = 4;
-    const std::string_view bytes(reinterpret_cast<const char*>(in.position()), in.remaining());
-    pieces_.push_back({in.position(), end_, {}, {}});
-    for (auto from = piece_bytes; from + piece_bytes < bytes.size(); from += piece_bytes) {
-      const auto at = bytes.substr(from, piece_bytes).find(bytes.substr(0, kStartBytes));
+  SplitList(CompactReader in, const uint8_t* footer, const LeafPlan& plan, const Share& share)
+      : footer_(footer), plan_(&plan), read_again_(share.read_again), count_(in.Sequence().count), end_(in.end()) {
+    const auto* begin = in.position();
+    const std::string_view bytes(reinterpret_cast<const char*>(begin), in.remaining());
+    pieces_.push_back({begin, end_, {}, {}});
+    const auto piece_bytes = std::max<size_t>(share.piece_bytes, 1);
+    if (!share.run || !count_ || bytes.size() / 2 < piece_bytes) return;
+    // What all row groups of a file begin with: the header of the column list, which holds
+    // the number of columns, and the header of the first column's first field.
+    int16_t id = 0;
+    if (in.Field(id) != CompactReader::List || id != 1) return;
+    in.Sequence();
+    const auto start = bytes.substr(0, static_cast<size_t>(in.position() - begin) + 1);
+    for (auto from = piece_bytes; bytes.size() - from > piece_bytes; from += piece_bytes) {
+      const auto at = bytes.substr(from, piece_bytes).find(start);
       if (at == bytes.npos) continue;
-      pieces_.back().stop = in.position() + from + at;
+      pieces_.back().stop = begin + from + at;
       pieces_.push_back({pieces_.back().stop, end_, {}, {}});
     }
   }
@@ -1187,8 +1194,13 @@ class SplitList {
         GroupDecoder::Read(in, footer_, *plan_, groups);
         ends.push_back(static_cast<uint32_t>(in.position() - footer_));
       }
-    } catch (...) {}
+    } catch (...) {
+      // Where a piece begins wrongly, a few bytes can ask for the positions of many columns.
+      groups.positions.resize(ends.size() * plan_->slot_count);
+      groups.positions.shrink_to_fit();
+    }
   }
+  size_t bytes() const { return static_cast<size_t>(end_ - pieces_.front().begin); }
 
   // After every piece was read. Leaves `in` after the list, or fails as a single pass would.
   GroupList Finish(CompactReader& in) {
@@ -1197,7 +1209,7 @@ class SplitList {
     in = {pieces_.front().begin, end_};
     for (auto& [begin, stop, groups, ends] : pieces_) {
       if (begin == in.position() && left && !ends.empty()) {
-        // The last piece does not know where the list ends and can have read more.
+        // A piece does not know where the list ends and can have read more.
         const auto take = std::min<size_t>(left, ends.size());
         in = {footer_ + ends[take - 1], end_};
         left -= take;
@@ -1206,9 +1218,10 @@ class SplitList {
         out.positions.insert(out.positions.end(), groups.positions.begin(),
                              groups.positions.begin() + take * plan_->slot_count);
       }
-      for (; left && in.position() < stop; --left) GroupDecoder::Read(in, footer_, *plan_, out);
+      ReadAgain(in, stop, left, out);
     }
-    for (; left; --left) GroupDecoder::Read(in, footer_, *plan_, out);
+    ReadAgain(in, nullptr, left, out);
+    pieces_ = {};
     return out;
   }
 
@@ -1218,8 +1231,16 @@ class SplitList {
     GroupList groups;
     std::vector<uint32_t> ends;  // Where each row group ends, from the start of the footer.
   };
+  // Up to `stop`, or to the end of the list.
+  void ReadAgain(CompactReader& in, const uint8_t* stop, uint32_t& left, GroupList& out) {
+    for (; left && (!stop || in.position() < stop); --left) {
+      GroupDecoder::Read(in, footer_, *plan_, out);
+      if (read_again_) read_again_->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
   const uint8_t* footer_;
   const LeafPlan* plan_;
+  std::atomic<size_t>* read_again_;
   uint32_t count_;
   const uint8_t* end_;
   std::vector<Piece> pieces_;
@@ -1227,19 +1248,24 @@ class SplitList {
 
 void ReadPieces(std::span<SplitList> lists, const Share& share) {
   std::vector<std::pair<SplitList*, size_t>> tasks;
-  for (auto& list : lists)
+  size_t bytes = 0;
+  for (auto& list : lists) {
+    bytes += list.bytes();
     for (size_t i = 0; i < list.pieces(); ++i) tasks.emplace_back(&list, i);
+  }
   std::atomic<size_t> next{0};
   const auto work = [&] {
     for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();)
       tasks[i].first->Read(tasks[i].second);
   };
-  if (share.run && tasks.size() > 1) share.run(tasks.size() - 1, work);
+  // Waking a thread takes about as long as reading a small footer.
+  const auto helpers = std::min(tasks.size() - 1, bytes / std::max<size_t>(share.piece_bytes, 1));
+  if (share.run && helpers) share.run(helpers, work);
   else work();
 }
 
 GroupList ReadList(CompactReader& in, const uint8_t* footer, const LeafPlan& plan, const Share& share) {
-  SplitList list(in, footer, plan, share.run ? share.piece_bytes : SIZE_MAX / 2);
+  SplitList list(in, footer, plan, share);
   ReadPieces({&list, 1}, share);
   return list.Finish(in);
 }
@@ -1274,7 +1300,7 @@ struct FooterSchema {
   int64_t rows = 0;
 
   // The row groups of another file with this schema, if it has the same.
-  std::optional<SplitList> Match(const Footer& footer, int64_t& file_rows, size_t piece_bytes) const {
+  std::optional<SplitList> Match(const Footer& footer, int64_t& file_rows, const Share& share) const {
     const auto *begin = footer.bytes.get(), *end = begin + footer.length;
     if (!prefix || footer.length < prefix + suffix || !std::equal(rest.begin(), rest.begin() + prefix, begin) ||
         !std::equal(rest.end() - suffix, rest.end(), end - suffix)) return {};
@@ -1282,7 +1308,7 @@ struct FooterSchema {
     try {
       file_rows = in.Int64();
       int16_t id = 3;
-      if (in.Field(id) == CompactReader::List && id == 4) return SplitList(in, begin, *plan, piece_bytes);
+      if (in.Field(id) == CompactReader::List && id == 4) return SplitList(in, begin, *plan, share);
     } catch (const EngineError&) {}
     return {};
   }
@@ -1517,11 +1543,12 @@ Footer FooterReader::Read(const File& file) {
     Invalid("invalid Parquet footer length");
   const auto bytes = size_t{length} + CompactReader::kPadding;
   if (bytes > size_ - used_) {
-    // The files of a data set mostly have footers of one size. Leave room for the others,
-    // but do not take much more than this footer asks for.
+    // The files of a data set mostly have footers of one size. Leave room for the next ones,
+    // up to a few megabytes. The kernel provides only the pages that are used.
     constexpr size_t kMostAhead = 4 << 20;
-    size_ = bytes + std::min(bytes * (std::max<size_t>(files_, 1) - 1), kMostAhead);
-    block_ = std::make_shared_for_overwrite<uint8_t[]>(size_);
+    const auto footers = 1 + std::min(kMostAhead / bytes, std::max<size_t>(files_, 1) - 1);
+    block_ = std::make_shared_for_overwrite<uint8_t[]>(footers * bytes);
+    size_ = footers * bytes;
     used_ = 0;
   }
   files_ -= files_ != 0;
@@ -1552,7 +1579,7 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
     std::vector<SplitList> lists;
     std::vector<int64_t> rows;
     for (size_t f = files.size(); f < footers.size(); ++f) {
-      auto list = schema.Match(footers[f], rows.emplace_back(), share.piece_bytes);
+      auto list = schema.Match(footers[f], rows.emplace_back(), share);
       if (!list) break;
       lists.push_back(std::move(*list));
     }

@@ -63,8 +63,9 @@ FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::
   std::optional<FileMetadata> whole;
   std::exception_ptr error;
   std::string message;
+  ErrorCode code{};
   try { whole = ReadMetadata(file, columns); }
-  catch (const EngineError& e) { error = std::current_exception(); message = e.what(); }
+  catch (const EngineError& e) { error = std::current_exception(); message = e.what(); code = e.code(); }
   for (const size_t piece_bytes : {40, 333}) {
     const Share share{[](size_t helpers, const std::function<void()>& work) {
       std::vector<std::thread> threads;
@@ -82,7 +83,7 @@ FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::
           CHECK(a.Column(c) == b.Column(c) && a.Indexes(c) == b.Indexes(c) && a.Nested(c) == b.Nested(c));
       }
     } catch (const EngineError& e) {
-      CHECK(!whole && message == e.what());
+      CHECK(!whole && message == e.what() && code == e.code());
     }
   }
   if (error) std::rethrow_exception(error);
@@ -371,8 +372,21 @@ void StatisticsThatLookLikeRowGroups(const std::vector<std::byte>& file) {
   }
 }
 
-// Files of one data set, decoded together. Each one gives what it gives alone, or the first
-// that cannot be read fails all of them.
+// Splitting a footer changes nothing but the time, so a mistake there can hide. Every piece of
+// an ordinary file must be of use. The first column's offset differs from group to group.
+void PiecesAreOfUse(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref && ref->row_groups.size() > 1);
+  std::atomic<size_t> again{0};
+  size_t most = 0;
+  const Share share{[&](size_t helpers, const std::function<void()>& work) { most = std::max(most, helpers); work(); },
+                    FooterLength(file) / 6, &again};
+  CHECK(ReadMetadata(MemoryFile(file), {}, nullptr, share).groups.size() == ref->row_groups.size());
+  CHECK(most >= 1 && again == 0);
+}
+
+// Files of one data set, decoded together. Each one gives what it gives alone with the columns
+// of the data set, or the first that cannot be read fails all of them.
 void DataSets(const std::vector<std::byte>& file) {
   const auto ref = Reference(file);
   CHECK(ref);
@@ -385,9 +399,21 @@ void DataSets(const std::vector<std::byte>& file) {
   other.key_value_metadata.back().key = "note";
   auto wrong = *ref;
   wrong.num_rows += 1;
+  auto unsigned_keys = *ref;  // Another type for the first column.
+  unsigned_keys.schema[1].__set_converted_type(format::ConvertedType::UINT_64);
+  auto turned = *ref;  // The columns in another order.
+  std::swap(turned.schema[1], turned.schema[3]);
+  for (auto& group : turned.row_groups) std::swap(group.columns[0], group.columns[2]);
+  auto narrow = *ref;  // One column less.
+  narrow.schema.pop_back();
+  narrow.schema.front().__set_num_children(2);
+  narrow.column_orders.pop_back();
+  for (auto& group : narrow.row_groups) group.columns.pop_back();
   const auto a = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7}), b = WithFooter(file, fewer, {1, 2, 3, 4, 5, 7}),
       c = WithFooter(file, other, {1, 2, 3, 4, 5, 7}), late = WithFooter(file, *ref, {1, 2, 4, 3, 5, 7}),
-      repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}), bad = WithFooter(file, wrong, {1, 2, 3, 4, 5, 7});
+      repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}, &unsigned_keys.schema),
+      retyped = WithFooter(file, unsigned_keys, {1, 2, 3, 4, 5, 7}), other_order = WithFooter(file, turned, {1, 2, 3, 4, 5, 7}),
+      bad = WithFooter(file, wrong, {1, 2, 3, 4, 5, 7}), two = WithFooter(file, narrow, {1, 2, 3, 4, 5, 7});
   auto damaged = a;
   damaged[damaged.size() - 8 - FooterLength(a) / 2] ^= std::byte{0xff};
   const Share share{[](size_t helpers, const std::function<void()>& work) {
@@ -396,24 +422,39 @@ void DataSets(const std::vector<std::byte>& file) {
     work();
     for (auto& thread : threads) thread.join();
   }, 200};
-  const std::array<const std::vector<std::byte>*, 7> kinds{&a, &b, &c, &late, &repeated, &bad, &damaged};
+  const std::array<const std::vector<std::byte>*, 10> kinds{&a, &b, &c, &late, &repeated, &retyped, &other_order,
+                                                            &bad, &damaged, &two};
   std::mt19937 random(5);
   int read = 0, failed = 0;
   for (int round = 0; round < 300; ++round) {
     std::vector<const std::vector<std::byte>*> files;
     // Mostly files with one schema, as in a real data set, and few that cannot be read.
     for (size_t i = 1 + random() % 12; i > 0; --i)
-      files.push_back(kinds[random() % 3 ? random() % 2 : random() % (round % 3 ? 5 : 7)]);
+      files.push_back(kinds[random() % 3 ? random() % 2 : random() % (round % 3 ? 7 : 10)]);
+    // All columns, or some in an order of their own.
+    std::optional<std::vector<std::string>> columns;
+    if (round % 4 == 0) columns = {"w", "k"};
+    auto names = columns;
     std::vector<FileMetadata> alone;
     std::string message;
-    try { for (const auto* one : files) alone.push_back(ReadMetadata(MemoryFile(*one), {})); }
-    catch (const EngineError& error) { message = error.what(); }
+    try {
+      for (const auto* one : files) {
+        alone.push_back(ReadMetadata(MemoryFile(*one), names));
+        if (!names) {
+          names.emplace();
+          for (const auto& field : alone.front().schema.fields) names->push_back(field.name);
+        }
+        // Without a projection, all files have as many columns as the first.
+        if (!columns && Reference(*one)->schema.size() != names->size() + 1)
+          throw EngineError(ErrorCode::Invalid, "unexpected Parquet column: w");
+      }
+    } catch (const EngineError& error) { message = error.what(); }
     for (const auto& how : {Share{}, share}) {
       FooterReader reader(files.size());
       std::vector<Footer> footers;
       for (const auto* one : files) footers.push_back(reader.Read(MemoryFile(*one)));
       try {
-        const auto together = DecodeFooters(std::move(footers), {}, nullptr, how);
+        const auto together = DecodeFooters(std::move(footers), columns, nullptr, how);
         CHECK(message.empty() && together.size() == alone.size());
         for (size_t f = 0; f < alone.size(); ++f) {
           CHECK(together[f].schema == alone[f].schema && together[f].groups.size() == alone[f].groups.size());
@@ -572,6 +613,7 @@ int main(int argc, char** argv) {
   StatisticsThatLookLikeRowGroups(groups);
   CountEndsTheList(groups);
   DataSets(groups);
+  PiecesAreOfUse(groups);
   FieldOrderDoesNotChangeTheResult(groups);
   ColumnCountMustFitTheSchema(groups);
   std::vector<std::vector<std::byte>> files{groups};
@@ -583,6 +625,7 @@ int main(int argc, char** argv) {
     CHECK(kind == "values" || kind == "invalid");
     if (kind == "values") {
       MatchesGeneratedReader(bytes);
+      if (name.starts_with("polars")) PiecesAreOfUse(bytes);
       ++readable;
     }
     files.push_back(std::move(bytes));
