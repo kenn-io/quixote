@@ -126,7 +126,7 @@ table = query.select(qe.col("units").sum().alias("sold")).to_arrow()
 assert table.to_pydict() == {"sold": [11]}
 ```
 
-Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64
+Prebuilt wheels cover CPython 3.11 through 3.15 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See
 the [installation guide](https://quixote.sh/installation/) for source builds
 and the C++20 SDK.

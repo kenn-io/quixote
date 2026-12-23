@@ -294,8 +294,7 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
 
 double ToDouble(Int128 v, Type t) {
   if (t.is_floating()) return FloatValue(v, t);
-  if (t.id() == TypeId::Decimal128) return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
-  return static_cast<double>(v);
+  return DecimalToFloat64(v, t.id() == TypeId::Decimal128 ? t.scale() : 0);
 }
 
 Int128 FloorDiv128(Int128 value, int64_t divisor) {
