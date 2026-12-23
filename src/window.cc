@@ -470,6 +470,11 @@ void AccumulateSlice(Op op, Type type, const Column& col, const Vector& view,
   }
 }
 
+// The type of a function's input. These two have none, and the window's input may have no columns.
+Type TypeOf(const Schema& input, const WindowFunction& function) {
+  return function.op == Op::CountRows || function.op == Op::RowNumber ? Type::Int64 : input.fields[function.column].type;
+}
+
 class WindowState {
  public:
   WindowState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -553,8 +558,7 @@ class WindowState {
     stop_ = stop;
     sealed_ = true;
     for (const auto& function : spec_.functions)
-      warm_.push_back(function.op == Op::CountRows ? first
-                      : WindowFrames::StartFor(function, input_.schema.fields[function.column].type, first));
+      warm_.push_back(WindowFrames::StartFor(function, TypeOf(input_.schema, function), first));
   }
 
   void Seal() {
@@ -1117,10 +1121,11 @@ class WindowState {
 class WindowRanges {
  public:
   WindowRanges(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const Input& input,
-               const BoundPlan& plan, size_t contexts, size_t chunk, unsigned frame_block_bits, uint64_t range_bytes)
+               const BoundPlan& plan, size_t contexts, size_t chunk, unsigned frame_block_bits, uint64_t range_bytes,
+               const char* span)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
-        chunk_(chunk), frame_block_bits_(frame_block_bits), range_bytes_(range_bytes), jobs_(resource_.get()),
-        done_(resource_.get()) {
+        chunk_(chunk), frame_block_bits_(frame_block_bits), range_bytes_(range_bytes), span_(span),
+        jobs_(resource_.get()), done_(resource_.get()) {
     jobs_.reserve(contexts);
     done_.reserve(contexts);
     for (size_t i = 0; i < contexts; ++i) {
@@ -1156,7 +1161,7 @@ class WindowRanges {
       return Claim(query, output, job);
     }
     {
-      ProfileScope work(output.op, "Window.Partition");
+      ProfileScope work(output.op, span_);
       if (job.state->CanEmit()) {
         if (auto batch = job.state->Emit(query)) job.ready.push_back(std::move(*batch));
         if (job.state->CanEmit()) return InvokeResult::Ready;
@@ -1263,6 +1268,7 @@ class WindowRanges {
   const size_t chunk_;
   const unsigned frame_block_bits_;
   const uint64_t range_bytes_;
+  const char* const span_;  // What the profile calls the work on a range.
   std::pmr::vector<Job> jobs_;
   // The input channel's mutex protects these flags. Only the context that claimed the
   // splitter touches what is kept between ranges.
@@ -1283,7 +1289,10 @@ class WindowRanges {
 // the usual evaluator can run independently, even for lag and lead.
 class PartitionWindows : public WindowRanges {
  public:
-  using WindowRanges::WindowRanges;
+  PartitionWindows(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const Input& input,
+                   const BoundPlan& plan, size_t contexts, size_t chunk, unsigned frame_block_bits, uint64_t range_bytes)
+      : WindowRanges(std::move(resource), std::move(budget), input, plan, contexts, chunk, frame_block_bits, range_bytes,
+                     "Window.Partition") {}
 
   // Whether the ranges of all contexts fit. Nothing is allocated before that is known. A query
   // that can spill has other operators that take memory until little is left, so the ranges may
@@ -1399,7 +1408,8 @@ class RowWindows : public WindowRanges {
   RowWindows(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const Input& input,
              const BoundPlan& plan, size_t contexts, size_t chunk, unsigned frame_block_bits, uint64_t range_bytes,
              RowReach reach)
-      : WindowRanges(std::move(resource), std::move(budget), input, plan, contexts, chunk, frame_block_bits, range_bytes),
+      : WindowRanges(std::move(resource), std::move(budget), input, plan, contexts, chunk, frame_block_bits, range_bytes,
+                     "Window.Rows"),
         reach_(reach), held_(resource_.get()), starts_(resource_.get()) {}
 
   // What all functions of the window reach around a range, or null if one of them needs all rows.
@@ -1416,10 +1426,6 @@ class RowWindows : public WindowRanges {
   }
 
  private:
-  static Type TypeOf(const Schema& input, const WindowFunction& function) {
-    return function.op == Op::CountRows || function.op == Op::RowNumber ? Type::Int64 : input.fields[function.column].type;
-  }
-
   InvokeResult Claim(QueryState& query, OutputState& output, Job& job) override {
     auto& source = *input_.channel;
     std::optional<Batch> batch;
@@ -1464,8 +1470,9 @@ class RowWindows : public WindowRanges {
       std::lock_guard lock(source.mutex);
       closed_ = job.last;
       splitting_ = false;
+      wake |= !closed_ && (source.batch.has_value() || source.finished || received_ >= next_ + chunk_ + reach_.after);
     }
-    if (wake || !job.last) query.Wake();
+    if (wake) query.Wake();
     // Input without rows still has to end.
     return issued && !job.state ? HandOver(query, output, job) : InvokeResult::Ready;
   }
@@ -1491,7 +1498,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   const auto fixed = [](const Field& f) { return !f.type.is_nested() && !f.type.has_byte_offsets(); };
   const auto chunk = sort_step_rows.output;
   const auto reach = RowWindows::Reach(input->schema, *plan->window, chunk);
-  const bool eligible = contexts > 1 && (plan->window->partition_keys || reach) &&
+  const bool eligible = (plan->window->partition_keys ? contexts > 1 : bool(reach)) &&
       std::ranges::all_of(input->schema.fields, fixed) && std::ranges::all_of(plan->schema.fields, fixed);
   struct Lazy {
     std::once_flag init;

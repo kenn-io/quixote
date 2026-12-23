@@ -1196,9 +1196,7 @@ std::optional<RowReach> WindowFrames::Reach(const WindowFunction& function, Type
   if (!frame) return {};
   // StartFor goes back by less than one row more than the frame has.
   const auto back = SplitMatters(function.op, input) ? std::max<int64_t>(0, frame->end - frame->begin) : 0;
-  const RowReach reach{size_t(std::max<int64_t>(0, back - frame->begin)), size_t(std::max<int64_t>(0, frame->end - 1))};
-  if (reach.before > limit || reach.after > limit) return {};
-  return reach;
+  return RowReach{size_t(std::max<int64_t>(0, back - frame->begin)), size_t(std::max<int64_t>(0, frame->end - 1))};
 }
 
 // A FoldWindow splits a frame at `split_`. The first split is where the first frame begins. It

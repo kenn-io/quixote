@@ -37,8 +37,8 @@ class WindowFrames {
   ~WindowFrames();
   static bool Handles(const WindowFunction& function);
   // How many rows before and after a range of rows a function needs to evaluate the range by
-  // itself, in a window without partitions. Null if that takes more than `limit` rows on a side,
-  // or if it depends on the partition as a whole.
+  // itself, in a window without partitions. Null if a frame reaches more than `limit` rows to a
+  // side, or if the function depends on the partition as a whole.
   static std::optional<RowReach> Reach(const WindowFunction& function, Type input, size_t limit);
   // The row to start from for results from `first` on that are the same to the last bit as if
   // every row before had been evaluated too. That matters for floating-point folds alone.
