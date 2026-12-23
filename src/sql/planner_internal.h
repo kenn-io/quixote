@@ -224,6 +224,9 @@ struct PlannerState {
   // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
   // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
+  // What registering files has left for the first statement that reads any. Planning may ask for
+  // the same files again. PlanToRun drops all of it, so a long statement does not hold it.
+  std::unique_ptr<detail::OpenedFilesMap> left_open;
   // What this statement has found in host catalogs, by case-folded catalog, schema and
   // table. References to one table must read one query, so every planner state of a
   // statement shares this.
@@ -678,6 +681,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
+bool IsQuotedStringLiteral(const BoundVal& v);
+Type WithQuotedLiteral(const std::optional<Type>& typed, const BoundVal& quoted, Position pos);
 
 // Helper to resolve common type of two BoundVals (handling untyped NULL).
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);

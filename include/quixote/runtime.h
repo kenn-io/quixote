@@ -75,6 +75,14 @@ class QUIXOTE_EXPORT Runtime {
   std::shared_ptr<detail::RuntimeState> state_;
 };
 
+// EXPERIMENTAL: this can still change. What a host can say about a table that it reads itself.
+struct SourceOptions {
+  // About how many rows the table has, before any filter. It helps to put joins in a good order.
+  // A wrong number never makes a result wrong. But a join can then keep the larger side in memory,
+  // so the query gets slower or fails at its memory limit. Without one, plans assume 10,000 rows.
+  std::optional<uint64_t> estimated_rows{};
+};
+
 class QUIXOTE_EXPORT Session {
  public:
   explicit Session(std::shared_ptr<Runtime> runtime,
@@ -92,7 +100,8 @@ class QUIXOTE_EXPORT Session {
   // calls it. Executions can call it at the same time. The query applies its own
   // filters to every row. `open` lives as long as the queries made from it.
   Query FromSource(Schema schema,
-                   std::function<std::shared_ptr<BatchSource>(const ScanRequest&)> open) const;
+                   std::function<std::shared_ptr<BatchSource>(const ScanRequest&)> open,
+                   SourceOptions options = {}) const;
   void RegisterTable(std::string name, Table table);
   void RegisterQuery(std::string name, Query query);
   // Declares that no two rows of a registered table share values in `columns`
