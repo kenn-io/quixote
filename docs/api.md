@@ -138,6 +138,16 @@ except where an operator copies them, such as for a second reader or the text ke
 of a join. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
 is checked and what the host must guarantee.
 
+A call of a host function (`Session::RegisterFunction`) is a stage of its own, like a
+window (`BoundPlan::ExtendsRows`), and nothing is moved across either. `CallStep` in
+`host_function.cc` evaluates the arguments on a CPU worker and hands them to the host on
+an I/O worker, which it holds only during the call. One context at a time takes rows, and
+a call starts only after the next stage has taken the last result. That bounds what a
+satisfied LIMIT wastes when calls are slow, but not to a fixed number. Column pruning
+drops a call whose result nobody reads. The step of a recursion cannot call a host
+function: a round does not pass on a cancel, and would ask again for rows that do not
+change. Its seed can.
+
 The request also carries ranges that `FilterHints` derives from the leaf's filter
 with `BindIntegerRange`. It stops at the first predicate that can raise an error,
 since a skipped row would hide it. It sends none when the readers have different

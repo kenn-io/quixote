@@ -55,6 +55,10 @@ struct QueryData {
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };
 
+struct HostFunction;
+// A host function that some part of the step of a recursion calls, or null.
+const HostFunction* HostFunctionIn(const QueryData& step);
+
 PreparedPipeline PrepareQuery(const QueryData&, std::shared_ptr<OutputState>, bool collect,
                               size_t contexts, uint64_t limit);
 // A plan whose shared parts are found.

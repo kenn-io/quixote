@@ -7,7 +7,7 @@ namespace {
 template <bool Bitmap, bool FullRange = false>
 uint64_t Mask(const RuntimeFilter& f, const std::byte* p, unsigned width, unsigned count) {
   const auto low = _mm256_set1_epi64x(f.low), high = _mm256_set1_epi64x(f.high);
-  const auto extent = _mm256_set1_epi64x(f.words().size() * 64 - 1);
+  const auto extent = _mm256_set1_epi64x(f.index_mask() * 64 + 63);
   // Bias unsigned deltas into signed order for the AVX2 bounds check.
   const auto sign = _mm256_set1_epi64x(INT64_MIN);
   const auto origin = Bitmap && !FullRange ? _mm256_xor_si256(low, sign) : low;
@@ -22,7 +22,7 @@ uint64_t Mask(const RuntimeFilter& f, const std::byte* p, unsigned width, unsign
     const auto x = _mm256_sub_epi64(key, origin);
     if constexpr (Bitmap) {
       const auto outside = FullRange ? _mm256_setzero_si256() : _mm256_cmpgt_epi64(x, last);
-      const auto index = _mm256_srli_epi64(_mm256_and_si256(x, extent), 6);
+      const auto index = _mm256_srli_epi64(_mm256_andnot_si256(outside, _mm256_and_si256(x, extent)), 6);
       const auto words = _mm256_i64gather_epi64(reinterpret_cast<const long long*>(f.words().data()), index, 8);
       auto bit_key = x;
       if constexpr (FullRange) {
@@ -38,7 +38,7 @@ uint64_t Mask(const RuntimeFilter& f, const std::byte* p, unsigned width, unsign
         auto hash = _mm256_mul_epu32(_mm256_xor_si256(x, _mm256_srli_epi64(x, 32)),
                                     _mm256_set1_epi64x(0x9e3779b1));
         hash = _mm256_xor_si256(hash, _mm256_srli_epi64(hash, 31));
-        const auto idx = _mm256_and_si256(_mm256_srli_epi64(hash, 12), _mm256_set1_epi64x(f.words().size() - 1));
+        const auto idx = _mm256_and_si256(_mm256_srli_epi64(hash, 12), _mm256_set1_epi64x(f.index_mask()));
         const auto words = _mm256_i64gather_epi64(reinterpret_cast<const long long*>(f.words().data()), idx, 8);
         auto bit = [](__m256i v) {
           return _mm256_sllv_epi64(_mm256_set1_epi64x(1), _mm256_and_si256(v, _mm256_set1_epi64x(63)));

@@ -2,6 +2,7 @@
 #include "sql/catalog.h"
 
 #include <atomic>
+#include "host_function.h"
 #include "quixote/error.h"
 #include "path_text.h"
 #include "runtime.h"
@@ -261,7 +262,7 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  return {temp, database, temp->Current(), database->Current(), hosts_};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_};
 }
 
 std::shared_ptr<const CatalogFunction> CatalogSnapshot::FindHost(std::string_view catalog) const {
@@ -366,16 +367,24 @@ bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view
   return previous != nullptr;
 }
 
+// Publishes a new version of `entries` that has `value` for `name`, or no entry when `value` is
+// null. The caller destroys what is returned after it releases the admission lock, also when
+// an allocation fails, because the host's code can run then.
+template <class Map>
+static std::shared_ptr<const Map> Publish(std::shared_ptr<const Map>& entries, std::string name,
+                                          typename Map::mapped_type value) {
+  auto next = entries ? std::make_shared<Map>(*entries) : std::make_shared<Map>();
+  if (value) next->insert_or_assign(std::move(name), std::move(value));
+  else next->erase(name);
+  return std::exchange(entries, std::move(next));
+}
+
 void SessionCatalog::RegisterHost(std::string_view name, CatalogFunction resolve) {
-  // Keep the function until the lock is released, also when an allocation fails.
   const auto function = std::make_shared<const CatalogFunction>(std::move(resolve));
-  auto key = FoldAscii(name);
   std::shared_ptr<const HostCatalogs> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  auto next = hosts_ ? std::make_shared<HostCatalogs>(*hosts_) : std::make_shared<HostCatalogs>();
-  next->insert_or_assign(std::move(key), function);
-  previous = std::exchange(hosts_, std::move(next));
+  previous = Publish(hosts_, FoldAscii(name), function);
 }
 
 bool SessionCatalog::UnregisterHost(std::string_view name) {
@@ -384,18 +393,36 @@ bool SessionCatalog::UnregisterHost(std::string_view name) {
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   if (!hosts_ || !hosts_->contains(key)) return false;
-  auto next = std::make_shared<HostCatalogs>(*hosts_);
-  next->erase(key);
-  previous = std::exchange(hosts_, std::move(next));
+  previous = Publish(hosts_, key, nullptr);
+  return true;
+}
+
+void SessionCatalog::RegisterFunction(HostFunction function) {
+  const auto shared = std::make_shared<const HostFunction>(std::move(function));
+  std::shared_ptr<const HostFunctions> previous;
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  previous = Publish(functions_, FoldAscii(shared->name), shared);
+}
+
+bool SessionCatalog::UnregisterFunction(std::string_view name) {
+  const auto key = FoldAscii(name);
+  std::shared_ptr<const HostFunctions> previous;
+  std::lock_guard admission(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (!functions_ || !functions_->contains(key)) return false;
+  previous = Publish(functions_, key, nullptr);
   return true;
 }
 
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
+  std::shared_ptr<const HostFunctions> functions;
   std::lock_guard lock(admission_);
   closed_ = true;
   hosts.swap(hosts_);
+  functions.swap(functions_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }

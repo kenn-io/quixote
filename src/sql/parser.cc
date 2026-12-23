@@ -1197,8 +1197,9 @@ class Parser {
     return left;
   }
 
-  std::shared_ptr<TableRefAst> ParseJoinedTable() {
-    auto left = ParseTablePrimary();
+  // One table and the joins after it. The caller may have read the table already.
+  std::shared_ptr<TableRefAst> ParseJoinedTable(std::shared_ptr<TableRefAst> left = nullptr) {
+    if (!left) left = ParseTablePrimary();
     size_t links = 0;
     for (;;) {
       CountChain(links, Peek().pos);
@@ -1239,6 +1240,11 @@ class Parser {
         break;
       }
       auto right = ParseTablePrimary();
+      // In a JOIN b JOIN c ON ... ON ..., the first condition joins b and c, and the last joins a to them.
+      if (*jt != JoinType::Cross && !natural && !AtKw("on") && !AtKw("using")) {
+        DepthGuard guard(depth_, Peek().pos);
+        right = ParseJoinedTable(std::move(right));
+      }
       auto j = std::make_shared<TableRefAst>();
       j->kind = TableRefKind::Join;
       j->pos = p;
@@ -2119,7 +2125,7 @@ class Parser {
     }
     if (MatchKw("extract")) {
       ExpectSym("(");
-      const auto field = detail::FoldAscii(ParseIdent());
+      const auto field = detail::FoldAscii(Peek().kind == TokKind::String ? Advance().text : ParseIdent());
       ExpectKw("from");
       auto arg = ParseExpr();
       ExpectSym(")");

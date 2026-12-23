@@ -21,6 +21,7 @@ void RuntimeFilter::AllocateWords(size_t count, bool defer_zero) {
   if (!count) return;
   words_ = static_cast<uint64_t*>(resource_->allocate(count * sizeof(uint64_t), alignof(uint64_t)));
   word_count_ = count;
+  index_mask_ = std::bit_ceil(uint64_t(count)) - 1;
   if (!defer_zero) std::memset(words_, 0, count * sizeof(uint64_t));
 }
 
@@ -30,9 +31,8 @@ RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_byt
   const auto cap = std::bit_floor(max_bytes / sizeof(uint64_t));
   if (empty() || !cap) return;
   const uint64_t distance = uint64_t(high) - uint64_t(low);
-  const uint64_t required = distance / 64 + 1;
-  // Small exact maps fit in L1. Avoid a large sparse map for a few keys.
-  dense_ = required <= cap && (prefer_exact || required <= 4096 || required <= rows / 2 + 1);
+  const uint64_t required = ExactWords(low, high);
+  dense_ = required <= max_bytes / sizeof(uint64_t) && (prefer_exact || WorthExact(required, rows));
   // Fold up to four segments of the estimated range onto one map. A scan
   // over ordered keys can walk a larger map with sequential word accesses.
   const auto span = sample.empty() ? distance : uint64_t(sample.back()) - uint64_t(sample.front());
@@ -45,7 +45,7 @@ RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_byt
     return;
   }
   // Aim for sixteen bits per input row in the hashed representation.
-  AllocateWords(std::bit_ceil(dense_ ? size_t(required) : std::min(cap, rows / 4 + 1)), defer_zero);
+  AllocateWords(dense_ ? size_t(required) : std::bit_ceil(std::min(cap, rows / 4 + 1)), defer_zero);
 }
 
 namespace {
@@ -53,13 +53,13 @@ struct Location { size_t word; uint64_t bits; };
 Location Locate(const RuntimeFilter& f, int64_t key) {
   uint64_t x = uint64_t(key) - uint64_t(f.low);
   if (f.bitmap()) {
-    const auto word = size_t(x >> 6) & (f.words().size() - 1);
+    const auto word = size_t(x >> 6) & f.index_mask();
     if (f.fold_shift()) x ^= (x >> f.fold_shift()) * RuntimeFilter::kFoldStride;
     return {word, UINT64_C(1) << (x & 63)};
   }
   x = uint32_t(x ^ (x >> 32)) * UINT64_C(0x9e3779b1);
   x ^= x >> 31;
-  return {size_t(x >> 12) & (f.words().size() - 1),
+  return {size_t(x >> 12) & f.index_mask(),
           (UINT64_C(1) << (x & 63)) | (UINT64_C(1) << ((x >> 6) & 63))};
 }
 }
@@ -70,7 +70,7 @@ void RuntimeFilter::ClearRange(size_t begin, size_t end) {
 }
 
 void RuntimeFilter::Insert(int64_t key) {
-  if (!word_count_) return;
+  if (!word_count_ || (dense_ && (key < low || key > high))) return;
   const auto [word, bits] = Locate(*this, key);
   distinct_ += dense_ && !(words_[word] & bits);
   words_[word] |= bits;
@@ -156,7 +156,7 @@ uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count)
 #if defined(QUIXOTE_HAS_RUNTIME_FILTER_AVX2)
   if (__builtin_cpu_supports("avx2")) return RuntimeMaskAvx2(*this, p, width, count);
 #elif defined(__aarch64__)
-  const auto extent = vdupq_n_u64(word_count_ * 64 - 1);
+  const auto extent = vdupq_n_u64(index_mask_ * 64 + 63);
   unsigned i = 0;
   uint64_t result = 0;
   for (; i + 2 <= count; i += 2, p += 2 * width) {
@@ -166,7 +166,7 @@ uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count)
     uint64x2_t match;
     if (bitmap()) {
       const auto within = vcleq_u64(x, vdupq_n_u64(uint64_t(high) - uint64_t(low)));
-      const auto idx = vshrq_n_u64(vandq_u64(x, extent), 6);
+      const auto idx = vshrq_n_u64(vandq_u64(vandq_u64(x, extent), within), 6);
       const uint64x2_t words{words_[vgetq_lane_u64(idx, 0)], words_[vgetq_lane_u64(idx, 1)]};
       if (fold_shift_) {
         const auto segment = vshlq_u64(x, vdupq_n_s64(-int64_t(fold_shift_)));
@@ -179,7 +179,7 @@ uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count)
       if (word_count_) {
         x = vmull_n_u32(vmovn_u64(veorq_u64(x, vshrq_n_u64(x, 32))), 0x9e3779b1u);
         x = veorq_u64(x, vshrq_n_u64(x, 31));
-        const auto idx = vandq_u64(vshrq_n_u64(x, 12), vdupq_n_u64(word_count_ - 1));
+        const auto idx = vandq_u64(vshrq_n_u64(x, 12), vdupq_n_u64(index_mask_));
         const uint64x2_t words{words_[vgetq_lane_u64(idx, 0)], words_[vgetq_lane_u64(idx, 1)]};
         auto bit = [](uint64x2_t v) {
           return vshlq_u64(vdupq_n_u64(1), vreinterpretq_s64_u64(vandq_u64(v, vdupq_n_u64(63))));

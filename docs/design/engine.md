@@ -350,7 +350,8 @@ validates the plan and skips the input. Output uses the ordinary channel,
 handoff, first-error, and drain contracts. The output mutex protects
 publication. Materialization and retained-input cleanup happen outside the
 output mutex, because foreign array release callbacks and exported-buffer
-accounting can re-enter cancellation synchronously. Publication rechecks failure
+accounting can re-enter cancellation synchronously. The same holds for rows that
+a limit drops and for the build side of a finished join. Publication rechecks failure
 after cleanup, and the EOF wake also runs unlocked. Sort comparisons check
 cancellation every 4096 comparisons, and each invocation checks cancellation
 before doing more work. Parallel and external sorting require separate workload evidence. No sort

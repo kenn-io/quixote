@@ -3,6 +3,7 @@
 #include "time_format.h"
 #include "regex_engine.h"
 #include "window_frame.h"
+#include "host_function.h"
 #include "collected.h"
 #include "kernels_ext.h"
 
@@ -2152,6 +2153,28 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
   result.upstream = std::make_shared<BoundPlan>(std::move(projected));
   // Ordinary projections own output handoff, canonicalization and collection.
   return StageInput(result);
+}
+
+BoundPlan BindCall(const BoundPlan& input, std::shared_ptr<const HostFunction> function,
+                   const std::vector<Expr>& arguments, const std::string& name) {
+  const auto source = BindInput(input.schema);
+  auto call = std::make_shared<CallPlan>();
+  for (const auto& argument : arguments) {
+    const auto i = call->arguments.values.size();
+    auto value = Bind(ExprAccess::Get(argument), source, false);
+    if (arguments.size() != function->arguments.size() || value.field.type != function->arguments[i])
+      throw EngineError(ErrorCode::Internal, "a call's arguments differ from its declaration");
+    call->arguments.values.push_back(std::move(value.expr));
+    call->arguments.schema.fields.push_back({"arg" + std::to_string(i), function->arguments[i], true, {}});
+  }
+  auto plan = BindInput(input.schema);
+  for (size_t i = 0; i < plan.values.size(); ++i) call->pass_through.push_back(i);
+  plan.schema.fields.push_back({name, function->result, true, {}});
+  CheckNames(plan.schema);
+  call->function = std::move(function);
+  plan.call = std::move(call);
+  plan.upstream = std::make_shared<BoundPlan>(input);
+  return StageInput(plan);
 }
 
 namespace {

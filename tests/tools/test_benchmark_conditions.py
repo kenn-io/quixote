@@ -287,6 +287,12 @@ def test_the_chart_script_draws_only_what_it_was_given(tmp_path: Path, monkeypat
     assert refused.value.code == 2 and not list(tmp_path.iterdir())
 
 
+def test_disk_reads_are_unknown_where_the_system_counts_something_else(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    before = first_run.disk_bytes_read()
+    assert before is None and first_run.disk_bytes_read(before) is None
+
+
 def test_the_runners_load_where_python_has_no_posix_modules():
     # As on Windows, where the runners work and the suites do not. CI runs no tests of the tools there.
     code = ("import sys; sys.modules.update(resource=None, fcntl=None); "
@@ -297,7 +303,7 @@ def test_the_runners_load_where_python_has_no_posix_modules():
 
 @pytest.mark.skipif(not __import__("os").getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
 @pytest.mark.parametrize("options", [{"frontend": "plans"}, {"frontend": "sql"}, {"frontend": "sql", "open_scans": True}])
-def test_a_first_run_of_quixote_is_not_compared_with_warm_times_of_duckdb(tmp_path: Path, options: dict):
+def test_a_first_run_of_quixote_times_registering_and_the_query(tmp_path: Path, options: dict):
     import datetime as dt
     from decimal import Decimal
 
@@ -310,11 +316,10 @@ def test_a_first_run_of_quixote_is_not_compared_with_warm_times_of_duckdb(tmp_pa
     pq.write_table(pa.table({"revenue": [Decimal("6.0000")]}), tmp_path / "golden" / "q06.parquet")
     (tmp_path / "manifest.json").write_text(json.dumps({
         "scale": "tiny", "threads": 2, "tables": {"lineitem": {"file": "tables/lineitem.parquet"}},
-        "queries": {"Q06": {"file": "golden/q06.parquet", "duckdb_median_ms": 5.0}}}))
+        "queries": {"Q06": {"file": "golden/q06.parquet"}}}))
     report = run_eval(tmp_path, mode="benchmark", query_ids=[6], runs=1, threads=2, first_run=True, **options)
     (record,) = report["queries"]
-    assert (record["status"], report["condition"], report["duckdb_threads"]) == ("pass", FIRST, None)
-    assert record["duckdb_ms"] is None and record["ratio_vs_duckdb"] is None
+    assert (record["status"], report["condition"]) == ("pass", FIRST)
     assert record["samples_ms"] == pytest.approx([record["register_ms"][0] + record["query_ms"][0]], abs=0.002)
     # Hand-written plans open their files in the query.
     assert (record["register_ms"][0] > 0) == (options["frontend"] == "sql")

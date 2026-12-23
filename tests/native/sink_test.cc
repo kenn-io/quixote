@@ -7,7 +7,9 @@
 #include "quixote/error.h"
 #include <atomic>
 #include <latch>
+#include <span>
 #include <thread>
+#include <utility>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -110,8 +112,51 @@ void ParallelPreparation() {
   }
 }
 
+// Gives its batch away. The last user of the batch releases the memory.
+class OneBatch final : public BatchSource {
+ public:
+  explicit OneBatch(Batch batch) : schema_(batch.schema()), batch_(std::move(batch)) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override { return std::exchange(batch_, std::nullopt); }
+  void RequestCancel() noexcept override {}
+ private:
+  Schema schema_;
+  std::optional<Batch> batch_;
+};
+
+void JoinReleasesBuildRowsOutsidePublication() {
+  // A join with nothing left to compute after it hands its rows straight to the sink. At its end it
+  // drops the build rows, and here their release cancels the session.
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  for (const std::size_t workers : {1, 2}) {
+    auto runtime = MakeTestRuntime({workers, 1, 4 << 20});
+    Session session(runtime, 1 << 20);
+    int64_t value = 5;
+    std::atomic<int> releases{0};
+    auto source = [&] {
+      auto ledger = std::make_shared<MemoryLedger>();
+      std::shared_ptr<int64_t> owner(&value, [&](int64_t*) { ++releases; session.Cancel(); });
+      const Column column{Buffer::Import(ledger, owner, std::as_bytes(std::span(&value, 1)))};
+      return std::make_shared<OneBatch>(
+          MakeBatch(std::make_shared<QueryBudget>(ledger, 65536), schema, 1, std::span(&column, 1)));
+    }();
+    auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{5, 6}})}))
+        .Join(session.FromSource(source), {"x"}, {"x"}, JoinType::Left);
+    Observed result; result.release.count_down();
+    auto operation = QueryAccess::StartSink(query, [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) {
+      return std::make_shared<ProbeSink>(result);
+    }, 1);
+    bool cancelled = false;
+    try { operation.Finish(); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Cancelled); cancelled = true; }
+    CHECK(cancelled && releases == 1);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  }
+}
+
 int main() {
   ParallelPreparation();
+  JoinReleasesBuildRowsOutsidePublication();
   const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 1 << 20);

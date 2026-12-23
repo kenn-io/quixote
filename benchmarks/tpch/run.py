@@ -162,7 +162,7 @@ def main() -> None:
     else:
         step(f"Generating TPC-H SF {args.scale} in {data_dir}")
         run(["uv", "run", "--no-project", "benchmarks/tpch/generate.py", str(data_dir),
-             "--scale", args.scale, "--threads", str(cores), "--timing-runs", "1"])
+             "--scale", args.scale, "--threads", str(cores)])
 
     step("Running the engines")
     cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--condition", WARM_SESSION, "--data-dir", str(data_dir),

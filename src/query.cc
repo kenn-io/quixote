@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "query.h"
 #include "iterate.h"
+#include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
 #include "quixote/error.h"
@@ -216,6 +217,9 @@ Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(
   for (size_t i = 0; i < fields.size(); ++i)
     if (schema.fields[i].type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "recursive query column type mismatch at " + schema.fields[i].name);
+  // A round has no way to tell the host that it need not finish.
+  if (const auto* function = HostFunctionIn(*next.data_))
+    throw EngineError(ErrorCode::NotImplemented, "the step of a recursive query cannot call host function '" + function->name + "'");
   auto kept = KeptParts(next.data_, *working);
   auto iterate = std::make_shared<IteratePlan>(JoinChild{data->input, data->plan}, next.data_, std::move(working), distinct,
                                                std::move(kept));
@@ -233,6 +237,13 @@ Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> 
   return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
       order = std::move(order_by), values = std::move(expressions), frame = std::move(frame)](const auto& plan) {
     return detail::BindWindow(plan, partitions, order, values, frame);
+  }));
+}
+Query detail::QueryAccess::Call(const Query& query, std::shared_ptr<const HostFunction> function,
+                                std::vector<Expr> arguments, std::string name) {
+  return Query(QueryData::Derive(query.data_, [function = std::move(function), arguments = std::move(arguments),
+                                               name = std::move(name)](const auto& plan) {
+    return BindCall(plan, function, arguments, name);
   }));
 }
 Query Query::Sort(std::vector<SortKey> keys) const {
@@ -272,6 +283,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     const auto& stage = **it;
     if (stage.window) {
       result += " -> window";
+      continue;
+    }
+    if (stage.call) {
+      result += " -> call " + stage.call->function->name;
       continue;
     }
     if (stage.single_row) {

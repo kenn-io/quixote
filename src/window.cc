@@ -479,6 +479,16 @@ Type TypeOf(const Schema& input, const WindowFunction& function) {
   return CountsRows(function.op) ? Type::Int64 : input.fields[function.column].type;
 }
 
+// Whether the function can write one string of its input many times.
+bool RepeatsText(const Schema& input, const WindowFunction& function) {
+  if (!TypeOf(input, function).has_byte_offsets()) return false;
+  switch (function.op) {
+    case Op::Min: case Op::Max: case Op::FirstValue: case Op::LastValue: case Op::NthValue: return true;
+    case Op::Lag: case Op::Lead: return function.ignore_nulls;
+    default: return false;
+  }
+}
+
 class WindowState {
  public:
   WindowState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -1140,7 +1150,7 @@ class WindowRanges {
   }
   virtual ~WindowRanges() = default;
 
-  // The working memory for one range.
+  // The working memory for one range, without its text.
   static uint64_t RangeBytes(uint64_t limit, const Input& input, const BoundPlan& plan, size_t chunk) {
     // Leave room for each context to retain two input chunks and their
     // results, plus growing peer and partition indexes. In particular a
@@ -1148,7 +1158,7 @@ class WindowRanges {
     WorkingBound range(limit);
     for (const auto* schema : {&input.schema, &plan.schema}) {
       for (const auto& field : schema->fields) {
-        range.Add(chunk, 2 * (ValueBitWidth(field.type) / 8 + 1));
+        range.Add(chunk, 2 * ((field.type.has_byte_offsets() ? field.type.offset_width() : ValueBitWidth(field.type) / 8) + 1));
         range.Add(2 * (chunk / WindowState::quantum + 2), sizeof(Column));
       }
     }
@@ -1165,13 +1175,16 @@ class WindowRanges {
       if (const auto ended = PublishBlocked(query, output)) return *ended;
       return Claim(query, output, job);
     }
+    if (job.at_once && blocked_.load()) {
+      const auto published = PublishDone(query, output);
+      if (published != InvokeResult::Ready) return published;
+    }
     {
       ProfileScope work(output.op, span_);
-      if (job.state->CanEmit()) {
+      if (job.state->CanEmit())
         if (auto batch = job.state->Emit(query)) job.ready.push_back(std::move(*batch));
-        if (job.state->CanEmit()) return InvokeResult::Ready;
-      }
-      job.state.reset();
+      if (!job.state->CanEmit()) job.state.reset();
+      else if (!job.at_once) return InvokeResult::Ready;
     }
     return HandOver(query, output, job);
   }
@@ -1183,8 +1196,43 @@ class WindowRanges {
     std::optional<WindowState> state;
     std::pmr::vector<Batch> ready;
     size_t ordinal = 0;
+    // Results leave batch by batch, not after the whole range. That is for short memory: it needs
+    // less, and wakes the consumer more often.
+    bool at_once = false;
     bool serial = false, last = false;
   };
+
+  // The working memory that the query has left.
+  uint64_t Room() const {
+    const auto& budget = *budget_->state();
+    return budget.limit - std::min(budget.limit, budget.used.load(std::memory_order_relaxed));
+  }
+
+  // The text that a batch brings to a range of `rows` rows: its own, and what functions write
+  // from it. Some can repeat its longest string in every row.
+  uint64_t TextBytes(const Batch& batch, size_t rows) const {
+    WorkingBound bytes(budget_->state()->limit);
+    const auto columns = Columns(batch);
+    const auto all = [&](const Column& c) {
+      return uint64_t(StringOffset(c, c.offset + batch.num_rows()) - StringOffset(c, c.offset));
+    };
+    for (size_t c = 0; c < columns.size(); ++c)
+      if (input_.schema.fields[c].type.has_byte_offsets()) bytes.Add(all(columns[c]));
+    for (const auto& function : plan_.window->functions) {
+      if (!TypeOf(input_.schema, function).has_byte_offsets()) continue;
+      const auto& column = columns[function.column];
+      if (RepeatsText(input_.schema, function)) {
+        int64_t longest = 0;
+        for (size_t row = column.offset; row < column.offset + batch.num_rows(); ++row)
+          longest = std::max(longest, StringOffset(column, row + 1) - StringOffset(column, row));
+        bytes.Add(rows, uint64_t(longest));
+      } else if (function.op == Op::Lag || function.op == Op::Lead) {
+        bytes.Add(all(column));
+      }
+      if (function.fallback) bytes.Add(rows, function.fallback->text.size());
+    }
+    return bytes.bytes();
+  }
 
   // Takes input for a context that has no range.
   virtual InvokeResult Claim(QueryState& query, OutputState& output, Job& job) = 0;
@@ -1197,20 +1245,25 @@ class WindowRanges {
     return published;
   }
 
+  // Hands over the results so far. The range is complete once it has no state.
   InvokeResult HandOver(QueryState& query, OutputState& output, Job& job) {
     {
       std::lock_guard lock(publish_mutex_);
       auto& done = done_[job.ordinal % done_.size()];
-      done.ready.swap(job.ready);
-      done.last = std::exchange(job.last, false);
-      done.complete = true;
+      if (done.ready.empty()) done.ready.swap(job.ready);
+      else std::ranges::move(job.ready, std::back_inserter(done.ready));
+      job.ready.clear();
+      if (!job.state) {
+        done.last = std::exchange(job.last, false);
+        done.complete = true;
+      }
     }
     const auto published = PublishDone(query, output);
     return published == InvokeResult::OutputBlocked ? InvokeResult::Ready : published;
   }
 
-  // The output of a finished range until all earlier output is visible. The context that
-  // finished it goes on with another range.
+  // The output of a range until all earlier output is visible. The context that finished a range
+  // goes on with another one.
   struct Done {
     explicit Done(BudgetResource* resource) : ready(resource) {}
     std::pmr::vector<Batch> ready;
@@ -1225,7 +1278,7 @@ class WindowRanges {
       std::lock_guard lock(publish_mutex_);
       for (auto range = published_.load(std::memory_order_relaxed); !full; ++range) {
         auto& done = done_[range % done_.size()];
-        if (!done.complete) break;
+        if (!done.complete && done.ready.empty()) break;
         {
           std::lock_guard output_lock(output.mutex);
           if (output.failed) return InvokeResult::Cancelled;
@@ -1246,6 +1299,7 @@ class WindowRanges {
         }
         done.ready.clear();
         done.next = 0;
+        if (!done.complete) break;
         done.complete = false;
         published_.store(range + 1);
         advanced = true;
@@ -1371,11 +1425,14 @@ class PartitionWindows : public WindowRanges {
     if (batch && output.op) output.op->Input(batch->num_rows());
     // A short tail, a partition covering a whole batch or pressure from
     // another stage hands the suffix and all remaining input to one reader.
-    const auto& budget = *budget_->state();
-    const auto used = budget.used.load(std::memory_order_relaxed);
-    const auto room = budget.limit - std::min(budget.limit, used);
-    const auto split = batch && batch->num_rows() == chunk_ && room / jobs_.size() >= range_bytes_
-        ? LastPartition(*batch) : 0;
+    const auto room = Room();
+    const auto fits = [&] {
+      auto bytes = range_bytes_;
+      const size_t rows = batch->num_rows() + (tail_ ? tail_->num_rows() : 0);
+      if (tail_) bytes += TextBytes(*tail_, rows);
+      return room / jobs_.size() >= bytes + TextBytes(*batch, rows);
+    };
+    const auto split = batch && batch->num_rows() == chunk_ && fits() ? LastPartition(*batch) : 0;
     std::optional<Batch> previous;
     if (split) {
       previous = std::move(tail_);
@@ -1427,6 +1484,8 @@ class RowWindows : public WindowRanges {
     if (window.partition_keys) return {};
     RowReach all;
     for (const auto& function : window.functions) {
+      // This class cannot hand over to one thread when a range turns out to repeat a long string.
+      if (RepeatsText(input, function)) return {};
       const auto one = WindowFrames::Reach(function, TypeOf(input, function), limit);
       if (!one) return {};
       all = {std::max(all.before, one->before), std::max(all.after, one->after)};
@@ -1443,9 +1502,7 @@ class RowWindows : public WindowRanges {
       std::lock_guard lock(source.mutex);
       if (splitting_ || closed_) return InvokeResult::Waiting;
       // At most one range for each context is unpublished, and only one while memory is short.
-      const auto& budget = *budget_->state();
-      const auto room = budget.limit - std::min(budget.limit, budget.used.load(std::memory_order_relaxed));
-      const auto most = std::clamp<size_t>(room / range_bytes_, 1, jobs_.size());
+      const auto most = std::clamp<size_t>(Room() / (range_bytes_ + text_), 1, jobs_.size());
       if (issued_ >= most && !WaitFor(issued_ - most + 1)) return InvokeResult::Waiting;
       if (!ended_ && received_ < next_ + chunk_ + reach_.after) {
         batch = source.TakeBatch(&wake);
@@ -1471,6 +1528,10 @@ class RowWindows : public WindowRanges {
         const auto held = size_t(std::ranges::lower_bound(starts_, next_ + reach_.after) - starts_.begin());
         job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
         job.state->Assign(std::span(held_).first(held), std::span(starts_).first(held), first, next_, received_);
+        uint64_t text = 0;
+        for (const auto& one : std::span(held_).first(held)) text += TextBytes(one, one.num_rows());
+        text_ = std::max(text_, text);
+        job.at_once = published_.load() == job.ordinal && Room() / 2 < range_bytes_ + text_;
       }
       if (job.last) Release(received_);
     }
@@ -1498,17 +1559,18 @@ class RowWindows : public WindowRanges {
   std::pmr::vector<Batch> held_;
   std::pmr::vector<size_t> starts_;       // The first row of each held batch.
   size_t received_ = 0, next_ = 0;        // Rows taken from the input, and the start of the next range.
+  uint64_t text_ = 0;                     // The most text of a range so far.
   bool ended_ = false;
 };
 }  // namespace
 
 Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
                               std::shared_ptr<OutputState> output, size_t contexts) {
-  const auto fixed = [](const Field& f) { return !f.type.is_nested() && !f.type.has_byte_offsets(); };
+  const auto flat = [](const Field& f) { return !f.type.is_nested(); };
   const auto chunk = sort_step_rows.output;
   const auto reach = RowWindows::Reach(input->schema, *plan->window, chunk);
   const bool eligible = (plan->window->partition_keys ? contexts > 1 : bool(reach)) &&
-      std::ranges::all_of(input->schema.fields, fixed) && std::ranges::all_of(plan->schema.fields, fixed);
+      std::ranges::all_of(input->schema.fields, flat) && std::ranges::all_of(plan->schema.fields, flat);
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<WindowRanges> parallel;
