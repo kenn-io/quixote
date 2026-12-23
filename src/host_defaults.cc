@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "host_defaults.h"
+#include "page_heap.h"
 #include "quixote/runtime.h"
 
 #include <algorithm>
@@ -436,6 +437,10 @@ std::size_t RuntimeOptions::DefaultIoThreads(std::size_t cpu_threads) noexcept {
 
 uint64_t RuntimeOptions::DefaultQueryMemoryLimit(uint64_t runtime_memory_limit) noexcept {
   return std::max<uint64_t>(1, runtime_memory_limit / 4);
+}
+
+uint64_t RuntimeOptions::DefaultKeptMemoryLimit(uint64_t runtime_memory_limit) noexcept {
+  return detail::PageHeap::DefaultCap(runtime_memory_limit);
 }
 
 RuntimeOptions RuntimeOptions::HostDefaults() {

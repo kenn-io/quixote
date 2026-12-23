@@ -37,6 +37,8 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(cleaned.length() + label.byte_length(), qe.Expr)
             day = qe.col("day").date_add_days(3)
             assert_type(day.date_diff_days(qe.col("day")), qe.Expr)
+            assert_type(day.strftime("%Y").strptime("%Y"), qe.Expr)
+            assert_type(qe.make_timestamp(2024, qe.col("month"), 1, 2, 3, 4.5), qe.Expr)
             assert_type(day.month() + day.day(), qe.Expr)
             selected = query.select("x", (qe.col("x") - 1).alias("previous"))
             assert_type(selected, qe.Query)

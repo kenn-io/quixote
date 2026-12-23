@@ -1,17 +1,55 @@
-# <img src="docs/user/assets/logo.svg" alt="" width="34" height="34" align="absmiddle">&nbsp;Quixote
+<p align="center">
+  <img src="docs/user/assets/logo.svg" width="160" height="160" alt="Quixote logo">
+</p>
 
-[![Docs](https://img.shields.io/badge/docs-quixote.sh-0f766e)](https://quixote.sh/)
-[![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776ab)](https://quixote.sh/installation/)
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599c)](https://quixote.sh/cpp/)
-[![License](https://img.shields.io/badge/license-MIT-475569)](LICENSE)
+<h1 align="center">Quixote</h1>
 
-Quixote is a query engine for Arrow data and Parquet files. It is written in
-C++20, and you can call it from Python or C++. Build a query by chaining
-methods such as `filter`, `join` and `group_by`, or by writing SQL. Quixote
-runs it on as many threads as you give it, and also ships an ADBC driver.
+<p align="center">
+  <a href="https://quixote.sh/cpp/"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://quixote.sh/"><img src="https://img.shields.io/badge/Docs-quixote.sh-blue" alt="Docs"></a>
+  <a href="https://discord.gg/fDnmxB8Wkq"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&amp;logoColor=white" alt="Discord"></a>
+</p>
 
-Quixote is an alpha release (`0.5.1`), and its APIs will change.
-Documentation is at [quixote.sh](https://quixote.sh/).
+<p align="center">
+  <a href="https://quixote.sh/">Documentation</a> ·
+  <a href="https://quixote.sh/installation/">Setup Guide</a> ·
+  <a href="https://quixote.sh/sql/">SQL Guide</a>
+</p>
+
+**A query engine for Arrow data and Parquet files.**
+
+Quixote is written in C++20, and you can call it from Python or C++. Build a
+query by chaining methods such as `filter`, `join` and `group_by`, or by writing
+SQL. Quixote runs it on as many threads as you give it, and also ships an ADBC
+driver.
+
+<p align="center">
+  <img src=".github/assets/query-profile.png" width="728" alt="A Python script joins two Parquet files with Quixote SQL, then prints the top three shops and a profile with the time and rows of each operator.">
+</p>
+
+> **Alpha software.** Quixote is an alpha release (`0.5.1`), and its APIs will
+> change.
+
+## What you can do
+
+- **Pass Arrow data in and out.** Quixote reads Arrow arrays and streams
+  through the Arrow C Data Interface and hands results back the same way, so
+  PyArrow, Polars and other Arrow libraries can exchange data with it without
+  copying. It handles 19 scalar types plus struct, list and map columns.
+- **Read and write Parquet directly.** The reader and writer don't need
+  Arrow C++. Scans skip row groups and pages that a filter rules out.
+- **Query with SQL or ADBC.** Call `qe.sql()` or `qe.execute()` for
+  PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
+  or connect from external tools through the bundled ADBC 1.1 driver. The SQL
+  planner runs cost-based join ordering, column pruning, and subquery scoping;
+  see [SQL optimizer and known limits](https://quixote.sh/sql/#query-optimizer).
+- **Run the usual query operations.** Filters, computed columns, every join
+  type, grouped aggregates, window functions, set operations, sorting and
+  top-K, with AVX2 and NEON versions of the inner loops.
+- **Stay inside a memory limit.** Each query gets a memory budget. Sorts, hash
+  joins, grouped aggregates and set operations that outgrow it can spill to
+  disk. A query profile reports time, rows and memory per operator.
 
 ## Built by coding agents, and open to yours
 
@@ -92,26 +130,6 @@ Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64
 (`manylinux_2_28`), Apple Silicon (macOS 15 or later), and Windows x86-64. See
 the [installation guide](https://quixote.sh/installation/) for source builds
 and the C++20 SDK.
-
-## What it does
-
-- **Takes and returns Arrow data.** Quixote reads Arrow arrays and streams
-  through the Arrow C Data Interface and hands results back the same way, so
-  PyArrow, Polars and other Arrow libraries can exchange data with it without
-  copying. It handles 19 scalar types plus struct, list and map columns.
-- **Reads and writes Parquet on its own.** The reader and writer don't need
-  Arrow C++. Scans skip row groups and pages that a filter rules out.
-- **Plans SQL and speaks ADBC.** Call `qe.sql()` or `qe.execute()` for
-  PostgreSQL-style queries, views, in-memory tables and `COPY ... TO` Parquet,
-  or connect from external tools through the bundled ADBC 1.1 driver. The SQL
-  planner runs cost-based join ordering, column pruning, and subquery scoping;
-  see [SQL optimizer and known limits](https://quixote.sh/sql/#query-optimizer).
-- **Runs the usual query operations.** Filters, computed columns, every join
-  type, grouped aggregates, window functions, set operations, sorting and
-  top-K, with AVX2 and NEON versions of the inner loops.
-- **Stays inside a memory limit.** Each query gets a memory budget. Sorts, hash
-  joins, grouped aggregates and set operations that outgrow it can spill to
-  disk. A query profile reports time, rows and memory per operator.
 
 ## Links
 

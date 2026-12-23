@@ -1065,9 +1065,14 @@ void PartitionedWindowsAcrossSortChunks() {
     }
   }
   const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {groups, keys, values}, 3, true)});
-  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
-  Session session(runtime, 384 << 20);
+  // A query that can spill leaves more memory to its other operators before it takes this path.
+  const auto spill_dir = MakeTestDirectory("quixote-partitioned-windows-spill");
+  struct Case { bool spill; uint64_t limit; bool parallel; };
+  for (const auto& [spill, limit, parallel] : {Case{false, 384 << 20, true}, Case{true, 1 << 30, true},
+                                               Case{true, 384 << 20, false}})
   for (bool collect : {false, true}) {
+    auto runtime = spill ? MakeTestRuntime({4, 1, limit, spill_dir}) : MakeTestRuntime({4, 1, limit});
+    Session session(runtime, limit);
     auto query = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({"a", "k"}, {}, {Col("v").Sum().Alias("s"), Col("v").Lag().Alias("prev"),
                                   RowNumber().Alias("rn")});
@@ -1086,11 +1091,13 @@ void PartitionedWindowsAcrossSortChunks() {
     CHECK(Values(result, 3) == sums);
     CHECK(Values(result, 4) == previous);
     CHECK(Values(result, 5) == numbers);
-    CHECK(profile && std::ranges::any_of(profile->spans, [](const TraceSpan& span) {
+    CHECK(profile && parallel == std::ranges::any_of(profile->spans, [](const TraceSpan& span) {
       return span.name == "Window.Partition";
     }));
+    CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
-  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  std::filesystem::remove_all(spill_dir);
 }
 
 // Drive two contexts on one worker. Finish the second range before allowing
@@ -1153,6 +1160,27 @@ void WindowRangesFinishOutOfOrder(bool cancel) {
   }
   invoke = {};
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// State for each context would exceed the budget. A few rows in one partition need none of it.
+void SmallWindowBudgetWithManyContexts() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 256 << 10);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->batch = FixtureBatch(schema, {{1, 1, 2}, {3, 4, 5}});
+  input->finished = true;
+  auto plan = BindWindow(BindInput(schema), {"k"}, {{"v"}}, {Col("v").Sum().Alias("s")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 1024);
+  std::vector<Batch> batches;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto result = invoke(state, index);
+    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return output->finished ? InvokeResult::Finished : result;
+  });
+  query->Wait();
+  CHECK(Values(Table::FromBatches(plan->schema, std::move(batches)), 2) == (std::vector<Cell>{3, 7, 5}));
 }
 
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
@@ -3292,6 +3320,7 @@ int main() {
   PartitionedWindowsAcrossSortChunks();
   WindowRangesFinishOutOfOrder(false);
   WindowRangesFinishOutOfOrder(true);
+  SmallWindowBudgetWithManyContexts();
   WindowLargeLiteralDefaults();
   WindowStreamingPartitionsBoundedMemory();
   WindowStreamingRetiresMidBatchPartitions();

@@ -220,15 +220,21 @@ void SparseBuildPrunesInteriorPages() {
     for (int lane = 0; lane < 16; ++lane) keys.push_back(start + lane);
   auto runtime = MakeTestRuntime({1, 1, 32 << 20});
   Session session(runtime, 16 << 20);
-  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})})),
-               path, {.row_group_rows=16, .page_rows=8});
   auto build = session.FromTable(Table::FromBatches(schema, {
       FixtureBatch(schema, {{INT64_MAX, INT64_MIN, INT64_MIN}})}));
-  auto result = ScanParquet(session, path).Join(build, {"k"}, {"k"}).Collect({.profile = true});
-  CHECK(Values(result) == (std::vector<Cell>{INT64_MIN, INT64_MIN, INT64_MAX}));
-  auto profile = result.profile();
-  const auto scan = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
-  CHECK(scan != profile->operators.end() && scan->pages_total == 8 && scan->pages_pruned == 6);
+  // One row group for each run of keys lets the footer rule out the two in the
+  // middle. In a single group only the page index can.
+  for (const uint32_t group_rows : {16, 64}) {
+    WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})})),
+                 path, {.row_group_rows=group_rows, .page_rows=8, .overwrite=true});
+    auto result = ScanParquet(session, path).Join(build, {"k"}, {"k"}).Collect({.profile = true});
+    CHECK(Values(result) == (std::vector<Cell>{INT64_MIN, INT64_MIN, INT64_MAX}));
+    auto profile = result.profile();
+    const auto scan = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
+    CHECK(scan != profile->operators.end());
+    if (group_rows == 16) CHECK(scan->row_groups_total == 4 && scan->row_groups_pruned == 2);
+    else CHECK(scan->row_groups_pruned == 0 && scan->pages_total == 8 && scan->pages_pruned == 6);
+  }
 }
 
 void ParallelRowRanges(const std::filesystem::path& root) {

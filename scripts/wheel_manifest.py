@@ -85,6 +85,7 @@ VORTEX_SKIPS = {
         "test_round_trip_pyarrow_table",
         "test_columns_and_filter",
         "test_string_view_predicates",
+        "test_aggregates_of_lengths_beside_the_text",
         "test_dense_filtered_batches_outlive_scan",
         "test_partial_pushdown_preserves_nulls_and_counts",
         "test_sql_read_vortex_and_copy",

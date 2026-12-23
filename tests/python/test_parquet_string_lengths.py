@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """OCTET_LENGTH over Parquet strings, which the scan can answer without copying them."""
 import os
+import statistics
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -101,6 +102,20 @@ def test_lengths_beside_the_strings_themselves(strings, workers):
                        "s": [min(g, key=str.encode) for g in groups]}
         got = run("SELECT k, sum(octet_length(s)) AS n, count(*) AS c FROM t WHERE s <> '' GROUP BY k ORDER BY k")
         assert got == {"k": [0, 1, 2], "n": [sum(map(_size, g)) for g in groups], "c": [len(g) for g in groups]}
+        # These read a length together with the text or with another column.
+        got = run("SELECT k, list(octet_length(s) ORDER BY s) AS l, arg_max(octet_length(s), s) AS a, "
+                  "first(octet_length(s) ORDER BY s DESC) AS f, median(octet_length(s)) AS m, "
+                  "covar_pop(octet_length(s), i) FILTER (WHERE s LIKE '%x%') AS c FROM t WHERE s <> '' GROUP BY k ORDER BY k")
+        assert got["l"] == [[_size(v) for v in sorted(g, key=str.encode)] for g in groups]
+        assert got["a"] == got["f"] == [_size(max(g, key=str.encode)) for g in groups]
+        assert got["m"] == [statistics.median(map(_size, g)) for g in groups]
+        pairs = [[(_size(v), i) for i, v in enumerate(values) if v and "x" in v and i % 3 == k] for k in range(3)]
+        assert got["c"] == [pytest.approx(statistics.covariance(*zip(*p)) * (len(p) - 1) / len(p)) for p in pairs]
+        # Only lengths are read here, by aggregates that take one operand and by those that take two.
+        got = run("SELECT median(octet_length(s)) AS m, max(octet_length(s)) AS a, "
+                  "arg_max(octet_length(s), i) AS l, corr(octet_length(s), octet_length(s)) AS c FROM t WHERE s <> ''")
+        assert got == {"m": [statistics.median(map(_size, kept))], "a": [max(map(_size, kept))], "l": [_size(kept[-1])],
+                       "c": [pytest.approx(1.0)]}
         longest = sorted(((-_size(v), i) for i, v in enumerate(values) if v))[:5]
         for where in ("s <> ''", "s IS NOT NULL"):
             got = run(f"SELECT i, k FROM t WHERE {where} ORDER BY octet_length(s) DESC, i LIMIT 5")

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "temporal.h"
+#include "time_format.h"
 #include "cast_text.h"
 #include "collected.h"
 #include "kernels_ext.h"
@@ -894,6 +895,39 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                        static_cast<int64_t>(ReadLane(right, row)), expr.right->type,
                                        static_cast<IntervalUnit>(expr.value), out.values[row]);
           break;
+        case Op::Strftime: {
+          auto& value = out.building;
+          value.clear();
+          expr.time_format->Format(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, value);
+          out.strings[row] = out.built.Copy(value);
+          break;
+        }
+        case Op::Strptime:
+          failed = !expr.time_format->Parse(text_at(row), out.values[row]);
+          if (failed && expr.value) failed = valid = false;
+          break;
+        case Op::MakeDate: {
+          const Int128 year = ReadLane(left, row), month = ReadLane(right, row), day = ReadLane(other, row);
+          failed = month < 1 || month > 12 || day < 1 || day > DaysInMonth(year, static_cast<int64_t>(month));
+          if (failed) break;
+          const Int128 days = DaysFromCivil(year, static_cast<int64_t>(month), static_cast<int64_t>(day));
+          failed = days < INT32_MIN || days > INT32_MAX;
+          if (!failed) out.values[row] = static_cast<int64_t>(days);
+          break;
+        }
+        case Op::MakeTime: {
+          const Int128 hour = ReadLane(left, row), minute = ReadLane(right, row);
+          const double second = ToDouble(ReadLane(other, row), expr.otherwise->type);
+          // 60 seconds are the next minute, and 24:00:00 is the end of the day.
+          failed = hour < 0 || hour > 24 || minute < 0 || minute > 59 || !(second >= 0 && second < 61);
+          if (failed) break;
+          const int64_t micros = static_cast<int64_t>(hour * 60 + minute) * 60'000'000 +
+                                 static_cast<int64_t>(std::round(second * 1e6));
+          constexpr int64_t kDay = 86'400'000'000;
+          failed = expr.type == Type::Int64 ? micros > kDay : micros >= kDay;
+          if (!failed) out.values[row] = micros;
+          break;
+        }
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
