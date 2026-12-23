@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:21:56Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T16:18:14Z" }
 ---
 
 # SQL
@@ -578,6 +578,10 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
+- **Large constants.** An argument of `range` or `generate_series` and the
+  default of `lag` or `lead` are computed while SQL plans the statement. That can
+  take up to 16 MiB for each of them, enough for a text of about 3 million
+  characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
   limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
   under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and
