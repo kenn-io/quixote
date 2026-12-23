@@ -1318,6 +1318,8 @@ PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vec
   for (size_t i = 0; i < preds.size(); ++i) {
     std::set<std::string> reads;
     CollectColumns(detail::ExprAccess::Get(bound[i]), reads);
+    // Binding can drop a column, as in x IN (NULL). The condition is bound again where it goes.
+    ForEachColumn(std::as_const(preds[i]), [&](const ExprAst& c) { reads.insert(c.physical); });
     const bool safe = IsNonThrowingBound(rel.columns, bound[i]);
     const auto fits = [&](size_t side) {
       if (!returns[side]) return false;

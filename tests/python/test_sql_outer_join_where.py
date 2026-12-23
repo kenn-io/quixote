@@ -69,9 +69,12 @@ OF_B = ["b.y > 0", "b.y IS NULL", "b.k IS NULL", "b.y IS NOT NULL", "NOT (b.y IS
         "CASE WHEN b.y > 0 THEN false ELSE true END", "b.y IS DISTINCT FROM 1", "(b.y > 0) IS NULL", "(b.y > 0) IS NOT TRUE",
         "b.y > 0 OR b.y < 0", "b.y > 0 OR b.y IS NULL", "b.y > 0 AND t IS NULL", "b.y BETWEEN 0 AND 2", "5 BETWEEN b.y AND 9",
         "greatest(b.y, 0) = 0", "concat(t, 'x') = 'x'", "nullif(b.y, 0) > 1", "TRY_CAST(t AS INTEGER) IS NULL",
-        "CAST(t AS INTEGER) > 1", "10 // b.y > 2", "lower(t) LIKE 'q%'", "year(b.d) = 2024", "b.d >= DATE '2024-01-01'"]
+        "CAST(t AS INTEGER) > 1", "10 // b.y > 2", "lower(t) LIKE 'q%'", "year(b.d) = 2024", "b.d >= DATE '2024-01-01'",
+        # The planner simplifies these until they read no column.
+        "(b.y IN (NULL)) IS NULL", "NOT ((b.y NOT IN (NULL)) IS NOT NULL)"]
 OF_BOTH = ["a.x > b.y", "a.x > 1 OR b.y > 1", "a.x > 1 OR b.y IS NULL", "coalesce(a.x, b.y) > 1", "a.k IS NULL AND b.k IS NULL",
-           "a.x IS DISTINCT FROM b.y", "a.x IN (b.y, 1)", "a.x > 0 AND b.y IS NULL", "a.x > 0 AND b.y > 0"]
+           "a.x IS DISTINCT FROM b.y", "a.x IN (b.y, 1)", "a.x > 0 AND b.y IS NULL", "a.x > 0 AND b.y > 0",
+           "(b.y IN (NULL)) IS NULL AND a.x > 0"]
 OF_C = ["c.z > 0", "c.z IS NULL", "c.k = b.k", "c.k = a.k AND b.y IS NULL", "c.z > b.y OR a.x > 1"]
 OF_KEY = ["k = 2", "k IS NULL", "coalesce(k, 0) < 3", "k = a.k", "k = b.k", "k > a.x", "k > 0 AND b.y > 0"]
 SUBQUERIES = ["a.k IN (SELECT k FROM b WHERE y > 0)", "a.x > (SELECT min(y) FROM b) AND b.y > 0",
