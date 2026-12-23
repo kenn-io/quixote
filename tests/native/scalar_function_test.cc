@@ -27,6 +27,7 @@
 #include "host_function.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "quixote/interchange.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -337,6 +338,55 @@ void ArgumentsConvertAsElsewhereInSql() {
   rejects("SELECT acme_abs(1, 2)", "requires 1 argument");
   rejects("SELECT acme_abs(DISTINCT 1)", "plain arguments");
   rejects("SELECT acme_abs(1) OVER ()", "OVER");
+}
+
+// A list holds the values of a group, so a function of it is an aggregate that the host computes.
+void ListsOfAGroupReachTheHost() {
+  Fixture f;
+  // Adds up the items of each list, as sum() does.
+  const auto add_up = [] {
+    return std::make_shared<Scripted>([](const Batch& arguments) {
+      ArrowSchema schema{};
+      ArrowArray array{};
+      ExportArray(arguments, &schema, &array);
+      const auto& lists = *array.children[0];
+      const auto& items = *lists.children[0];
+      const auto is_null = [](const ArrowArray& a, int64_t i) {
+        const auto* valid = static_cast<const uint8_t*>(a.buffers[0]);
+        return valid && !(valid[(a.offset + i) / 8] >> ((a.offset + i) % 8) & 1);
+      };
+      const auto* ends = static_cast<const int32_t*>(lists.buffers[1]) + lists.offset;
+      const auto* values = static_cast<const int64_t*>(items.buffers[1]) + items.offset;
+      Cells out;
+      for (int64_t i = 0; i < lists.length; ++i) {
+        Cell sum;
+        if (!is_null(lists, i)) {
+          for (auto k = ends[i]; k < ends[i + 1]; ++k)
+            if (!is_null(items, k)) sum = sum.value_or(0) + values[k];
+        }
+        out.push_back(sum);
+      }
+      array.release(&array);
+      schema.release(&schema);
+      return FixtureBatch(kResult, {out});
+    });
+  };
+  f.session.RegisterFunction("acme_sum", {Type::List(Type::Int64)}, Type::Int64, add_up);
+  detail::host_call_rows = 3;  // so that most calls get a part of a batch
+  for (const std::string values : {"SELECT g, x FROM t", "SELECT g, x FROM t WHERE id > 9", "SELECT g, x FROM t WHERE id = 3",
+                                   "SELECT i % 100 AS g, CASE WHEN i % 7 > 0 THEN i END AS x FROM range(5000) AS r(i)"}) {
+    for (const std::string group : {" GROUP BY g", ""}) {
+      const auto grouped = [&](const std::string& aggregate) {
+        return "SELECT " + std::string(group.empty() ? "" : "g, ") + aggregate + " AS v FROM (" + values + ")" + group;
+      };
+      if (f.Run("SELECT " + std::string(group.empty() ? "" : "g, ") + "acme_sum(v) AS v FROM (" + grouped("list(x)") + ")") !=
+          f.Run(grouped("sum(x)")))
+        throw std::runtime_error("differs: " + values + group);
+    }
+  }
+  detail::host_call_rows = 32768;
+  const auto error = Fails([&] { f.session.Sql("SELECT acme_sum(list(x)) FROM t"); });
+  CHECK(Has(error.what(), "compute it in a subquery in FROM"));
 }
 
 void BatchesStaySmall() {
@@ -951,6 +1001,7 @@ int main() {
       {"writes", StatementsCanStoreResults},             {"refused calls", OtherUsesAreRefusedWhilePlanning},
       {"names", NamesAreChecked},                        {"sessions", FunctionsBelongToOneSession},
       {"parameters", AStatementCanHaveParameters},       {"conversions", ArgumentsConvertAsElsewhereInSql},
+      {"lists", ListsOfAGroupReachTheHost},
       {"batches", BatchesStaySmall},                     {"errors", ErrorsFromTheHostReachTheCaller},
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},

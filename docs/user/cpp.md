@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:37:35Z" }
 ---
 
 # C++
@@ -265,6 +265,25 @@ The program prints `most=2`.
   function is an error, and a later release can add one with a plain name. Functions
   belong to the session. `UnregisterFunction(name)` removes one, and queries that are
   already planned keep it.
+
+### Combine the values of a group
+
+If SQL cannot combine your values, such as sketches of distinct users, collect them with
+`list()` and give the list to your own function:
+
+```cpp
+--8<-- "examples/cpp/merge_sets.cc"
+```
+
+The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
+
+- **Subquery.** Compute the list in a subquery, as here. `acme_merge_sets(list(users))` in one
+  `SELECT` is an error.
+- **Order.** The values come in any order, and it can change from run to run. If your result
+  depends on it, use `list(users ORDER BY ...)`.
+- **Nulls.** The list contains them. The list of no rows at all is null itself.
+- **Memory.** All values of one group must fit in the memory limit of the query. The lists of
+  the other groups go to disk if you set `RuntimeOptions::spill_directory`.
 
 ## Profile and memory stats
 
