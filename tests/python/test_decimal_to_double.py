@@ -43,7 +43,7 @@ def test_cast_gives_the_nearest_double(session, precision, scale):
     assert pa.table(session.sql("SELECT x FROM t").select(qe.col("x").cast(qe.Type.float64).alias("a")).collect())["a"].to_pylist() == nearest
 
 
-@pytest.mark.parametrize("text", ["9007199254740993.0", "9007199254740993", "-9007199254740995.00", "0.12345678901234567890", "1.00000000000000000000000",
+@pytest.mark.parametrize("text", ["0.9999999999999999", "9007199254740990.00000000", "9007199254740993.0", "9007199254740993", "-9007199254740995.00", "0.12345678901234567890", "1.00000000000000000000000",
                                   "9999999999999999999999999999999999999.9", "0.00000000000000000000000000000000000001", "0.3", "0"])
 def test_casts_of_literals(session, text):
     assert pa.table(session.sql(f"SELECT CAST({text} AS DOUBLE) AS a").collect())["a"].to_pylist() == [float(Decimal(text))]

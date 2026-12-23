@@ -73,25 +73,9 @@ auto ReadDigits(Int128 coefficient, int scale, Read read) {
   return read(text.data() + first, nullptr);
 }
 
-// dividend / divisor as a DOUBLE. `sure` if no error of this calculation can have moved it to a
-// neighbour of the nearest one. That leaves only quotients next to the middle of two DOUBLEs.
-struct Rounded { double value; bool sure; };
-Rounded Divide(DoublePair dividend, DoublePair divisor) noexcept {
-  const double quotient = dividend.high / divisor.high;
-  const double rest = std::fma(-quotient, divisor.high, dividend.high) + (dividend.low - quotient * divisor.low);
-  const double more = rest / divisor.high, error = std::fabs(quotient) * 0x1p-98;
-  return {quotient + more, quotient + (more - error) == quotient + (more + error)};
-}
-
-DoublePair Pair(Int128 decimal) noexcept {
-  constexpr Int128 narrow = Int128{1} << 62;
-  if (decimal > -narrow && decimal < narrow) {  // Converting 128 bits takes a function call.
-    const auto value = static_cast<int64_t>(decimal);
-    const auto high = static_cast<double>(value);
-    return {high, static_cast<double>(value - static_cast<int64_t>(high))};
-  }
-  const auto high = static_cast<double>(decimal);
-  return {high, static_cast<double>(decimal - static_cast<Int128>(high))};
+// What is left of the dividend after quotient * divisor.
+double Rest(DoublePair dividend, DoublePair divisor, double quotient) noexcept {
+  return std::fma(-quotient, divisor.high, dividend.high) + (dividend.low - quotient * divisor.low);
 }
 }  // namespace
 
@@ -103,13 +87,19 @@ float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
 
 double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept {
   if (!scale) return static_cast<double>(coefficient);
-  // Data from outside can have more than 38 digits.
-  const auto limit = DecimalPower(38);
-  if (coefficient > -limit && coefficient < limit) {
-    const auto quotient = Divide(Pair(coefficient), decimal_power_pairs[scale]);
-    if (quotient.sure) return quotient.value;
-  }
-  return ReadDigits(coefficient, scale, std::strtod);
+  // Three pieces of the digits, each exact in a double, and their sum with what it rounds off.
+  constexpr uint64_t mask = (uint64_t{1} << 48) - 1;
+  const auto piece = [&](int shift) { return static_cast<double>(static_cast<int64_t>(static_cast<uint64_t>(coefficient >> shift) & mask)); };
+  const double top = static_cast<double>(static_cast<int64_t>(coefficient >> 96)) * 0x1p96, middle = piece(48) * 0x1p48, bottom = piece(0);
+  const double upper = top + middle, digits = upper + bottom;
+  const DoublePair dividend{digits, (middle - (upper - top)) + (bottom - (digits - upper))};
+  // The quotient and a correction are good for about 30 digits. If the result still depends on what
+  // comes after them, it lies next to the middle of two values, and the text decides.
+  const auto& power = decimal_power_pairs[scale];
+  const double inverse = decimal_power_inverses[scale], quotient = digits * inverse;
+  const double more = Rest(dividend, power, quotient) * inverse, error = std::fabs(quotient) * 0x1p-98;
+  const double least = quotient + (more - error), most = quotient + (more + error);
+  return least == most ? least : ReadDigits(coefficient, scale, std::strtod);
 }
 
 double DecimalSum::Average(uint64_t count, int scale) const noexcept {
@@ -123,12 +113,13 @@ double DecimalSum::Average(uint64_t count, int scale) const noexcept {
       sum = {after, sum.low * 0x1p32 + (digits - (after - before))};
     }
   }
-  const auto rows = Pair(count);
-  const auto power = decimal_power_pairs[scale];
+  const DoublePair rows{static_cast<double>(count), static_cast<double>(static_cast<Int128>(count) - static_cast<Int128>(static_cast<double>(count)))};
+  const auto& power = decimal_power_pairs[scale];
   const double units = rows.high * power.high;
-  // If the average lies exactly between two DOUBLEs, this is exact too and takes the even one.
-  const auto average = Divide(sum, {units, std::fma(rows.high, power.high, -units) + (rows.high * power.low + rows.low * power.high)});
-  return negative ? -average.value : average.value;
+  const DoublePair divisor{units, std::fma(rows.high, power.high, -units) + (rows.high * power.low + rows.low * power.high)};
+  // An average that lies exactly between two values comes out exactly here, and takes the even one.
+  const double quotient = sum.high / units, average = quotient + Rest(sum, divisor, quotient) / units;
+  return negative ? -average : average;
 }
 
 bool DecimalSum::Get(Type type, Int128& value) const noexcept {

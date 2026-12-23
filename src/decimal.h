@@ -42,6 +42,11 @@ inline constexpr auto decimal_power_pairs = [] {
   }
   return pairs;
 }();
+inline constexpr auto decimal_power_inverses = [] {
+  std::array<double, 39> inverses{};
+  for (int i = 0; i <= 38; ++i) inverses[i] = 1 / decimal_power_pairs[i].high;
+  return inverses;
+}();
 double WideDecimalToFloat64(Int128 coefficient, int scale) noexcept;
 // The DOUBLE that is nearest to a decimal. Dividing the rounded digits by the power of ten would
 // round twice, and miss it for a quarter of the numbers with more than 15 digits.
