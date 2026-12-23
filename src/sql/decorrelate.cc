@@ -548,21 +548,7 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
     if (!ast.qualifier.empty()) {
       if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
           sc && sc->type.id() == TypeId::kStruct) {
-        ExprAst column;
-        column.kind = ExprKind::Column;
-        column.pos = ast.pos;
-        column.text = sc->name;
-        column.physical = sc->physical;
-        ExprAst field;
-        field.kind = ExprKind::String;
-        field.pos = ast.pos;
-        field.text = ast.text;
-        ExprAst access;
-        access.kind = ExprKind::Call;
-        access.pos = ast.pos;
-        access.text = "struct_field";
-        access.args = {std::move(column), std::move(field)};
-        ast = std::move(access);
+        ast = FieldOf(*sc, ast.text, ast.pos);
         return;
       }
     }

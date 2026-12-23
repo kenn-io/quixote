@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:59:37Z" }
 ---
 
 # SQL
@@ -213,6 +213,8 @@ yet. An unsupported form raises `NotImplementedError` or `ValueError`.
 - `SELECT * EXCLUDE (a, b)` leaves columns out, and `SELECT * REPLACE (upper(name)
   AS name)` changes one in place. Both work after `t.*` too, and `EXCLUDE` comes
   first. `EXCLUDE (t.id)` removes the column of one table only.
+- `s.*` gives each field of the struct column `s` as a column, with `EXCLUDE` and
+  `REPLACE` as after a table. If a table is called `s` too, it means the table.
 - `FROM t` selects every column, and `FROM t SELECT a WHERE b > 1` puts the
   tables first. `TABLE t` is the PostgreSQL spelling of `FROM t`.
 - `UNION BY NAME` and `UNION ALL BY NAME` match columns by name. A column that
