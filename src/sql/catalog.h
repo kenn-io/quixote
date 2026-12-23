@@ -224,7 +224,8 @@ class SessionCatalog {
 
   // Registering files reads their metadata, and the next statement needs it again. It takes
   // everything that is here and drops what it does not read, so nothing stays for long. Until
-  // then a session holds at most kMostOpenedBytes. Files beyond that are read twice.
+  // then a session holds at most kMostOpenedBytes. Files beyond that are read twice. Null
+  // files remove what an earlier registration of the same paths has left.
   static constexpr uint64_t kMostOpenedBytes = 64 << 20;
   void LeaveOpened(std::string format, std::vector<std::string> paths, std::shared_ptr<const OpenedFiles> files);
   OpenedFilesMap TakeOpened() noexcept;
@@ -238,6 +239,7 @@ class SessionCatalog {
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   std::mutex opened_mutex_;
   OpenedFilesMap opened_;
+  uint64_t opened_bytes_ = 0;
 };
 
 // Internal access for file-format hooks, ADBC shared catalogs, and SQL planner.

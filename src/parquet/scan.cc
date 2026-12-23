@@ -27,7 +27,6 @@
 #include <cerrno>
 #include <cstring>
 #include <chrono>
-#include <ctime>
 #if defined(__APPLE__)
 #include <numeric>
 #endif
@@ -80,14 +79,13 @@ class LocalFile final : public VectoredFile {
     return Describe(current) && current.changed == version_.changed;
   }
   static Version VersionAt(const std::string& path) { return LocalFile(path).version(); }
-  // In the unit of Version. A file that changed less than two seconds before `now` could change
-  // again without a new time, because some file systems count in steps.
-  static int64_t Now(int64_t ahead) {
-    FILETIME now;
-    GetSystemTimeAsFileTime(&now);
-    return static_cast<int64_t>((uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime) + ahead * 10'000'000;
+  // A file that changed less than two seconds before `now` could change again without a new
+  // time, because some file systems count in steps. FAT has no time of change.
+  static bool Settled(const Version& version, std::chrono::system_clock::time_point now) {
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;  // Of a FILETIME, since 1601.
+    const auto ticks = std::chrono::duration_cast<Ticks>(now.time_since_epoch()).count() + 116'444'736'000'000'000;
+    return std::max(version.written, version.changed) <= ticks - 2 * 10'000'000;
   }
-  static bool Settled(const Version& version, int64_t now) { return version.changed <= now - 2 * 10'000'000; }
   bool SameContent() const override {
     Version current;
     return Describe(current) && current.size == version_.size && current.written == version_.written;
@@ -163,9 +161,10 @@ class LocalFile final : public VectoredFile {
     return ::fstat(fd_, &stat) == 0 && Describe(stat).changed == version_.changed;
   }
   // A file that changed less than two seconds before `now` could change again without a new
-  // time, because some file systems count in steps.
-  static int64_t Now(int64_t ahead) { return std::time(nullptr) + ahead; }
-  static bool Settled(const Version& version, int64_t now) { return version.changed.first < now - 2; }
+  // time, because some file systems count in steps. Some have no time of change of their own.
+  static bool Settled(const Version& version, std::chrono::system_clock::time_point now) {
+    return std::max(version.written, version.changed).first < std::chrono::system_clock::to_time_t(now) - 2;
+  }
   static Version VersionAt(const std::string& path) {
     struct stat stat;
     if (::stat(path.c_str(), &stat) < 0) IOError();
@@ -2693,7 +2692,8 @@ struct OpenedParquet final : detail::OpenedFiles {
 
 // The footers of a new scan, unless one of the files could change without a trace. `now` is
 // from before the files were opened.
-std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Plan& plan, int64_t now) {
+std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Plan& plan,
+                                                 std::chrono::system_clock::time_point now) {
   auto kept = std::make_shared<OpenedParquet>();
   kept->bound = plan.bound;
   if (plan.file) {
@@ -2717,8 +2717,12 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
     if (file->version() != *kept.version) return {};
     return std::make_shared<Plan>(std::move(file), kept.bound);
   }
-  for (size_t f = 0; f < paths.size(); ++f)
-    if (LocalFile::VersionAt(paths[f]) != kept.bound->parts[f]->version) return {};
+  for (size_t f = 0; f < paths.size(); ++f) {
+    // The scan opens the files by the paths in `parts`.
+    const auto& part = *kept.bound->parts[f];
+    if (detail::PathText(std::filesystem::absolute(detail::PathFromText(paths[f]))) != part.path ||
+        LocalFile::VersionAt(part.path) != part.version) return {};
+  }
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
 
@@ -2738,22 +2742,21 @@ Query ScanExpandedParquet(const Session& session, const std::vector<std::string>
       session, std::make_shared<detail::Input>(OpenParquet(session, expanded, std::move(columns))));
 }
 
-void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded, int64_t ahead = 0) {
+void RegisterExpandedParquet(Session& session, std::string name, std::vector<std::string> expanded,
+                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
-  const auto now = LocalFile::Now(ahead);
   const auto scan = OpenParquet(session, expanded, std::nullopt);
   const auto& plan = static_cast<const detail::parquet_scan::Plan&>(*scan);
   detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), expanded, plan.schema(), false);
-  if (auto footers = KeepFooters(plan, now))
-    detail::CatalogAccess::Get(session)->LeaveOpened("parquet", std::move(expanded), std::move(footers));
+  detail::CatalogAccess::Get(session)->LeaveOpened("parquet", std::move(expanded), KeepFooters(plan, now));
 }
 
 }  // namespace
 
-void detail::parquet_scan::RegisterParquetAhead(Session& session, std::string name, std::vector<std::string> paths,
-                                                int64_t seconds) {
-  RegisterExpandedParquet(session, std::move(name), std::move(paths), seconds);
+void detail::parquet_scan::RegisterParquetAt(Session& session, std::string name, std::vector<std::string> paths,
+                                             std::chrono::system_clock::time_point now) {
+  RegisterExpandedParquet(session, std::move(name), std::move(paths), now);
 }
 
 Query ScanParquet(const Session& session, const std::string& path,

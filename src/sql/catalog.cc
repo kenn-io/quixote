@@ -421,15 +421,18 @@ void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> pa
   if (closed_) return;
   if (const auto it = opened_.find(key); it != opened_.end()) {
     replaced = std::move(it->second);
+    opened_bytes_ -= replaced->bytes();
     opened_.erase(it);
   }
-  uint64_t bytes = files->bytes();
-  for (const auto& [_, other] : opened_) bytes += other->bytes();
-  if (bytes <= kMostOpenedBytes) opened_.emplace(std::move(key), std::move(files));
+  if (!files || files->bytes() > kMostOpenedBytes - opened_bytes_) return;
+  const auto bytes = files->bytes();
+  opened_.emplace(std::move(key), std::move(files));
+  opened_bytes_ += bytes;
 }
 
 OpenedFilesMap SessionCatalog::TakeOpened() noexcept {
   std::lock_guard lock(opened_mutex_);
+  opened_bytes_ = 0;
   return std::exchange(opened_, {});
 }
 

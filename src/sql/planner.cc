@@ -219,8 +219,8 @@ Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const
   auto& opened = st.file_scans[{format, paths}];
   if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
   if (!st.left_open) st.left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
-  const auto left = st.left_open->extract({format, paths});
-  Query q = hooks.scan(st.session, paths, left ? left.mapped() : nullptr);
+  const auto left = st.left_open->find({format, paths});
+  Query q = hooks.scan(st.session, paths, left == st.left_open->end() ? nullptr : left->second);
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }
@@ -4029,6 +4029,14 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const Statemen
   return out;
 }
 
+// Plans a query that runs while the planner's state is still there. What registering files has
+// left for other tables is dropped first.
+Query PlanToRun(PlannerState& st, const QueryAst& ast) {
+  Query query = PlanQuery(st, ast).query;
+  st.left_open.reset();
+  return query;
+}
+
 struct PreparedInsert {
   DdlTarget target;
   Schema schema;  // the table's, which inserted rows take
@@ -4093,6 +4101,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       throw;
     }
     st.inferred_params = inferred;
+    st.left_open = std::move(probe.left_open);
   }
   if (produced != source_count)
     Fail(ins.pos, "INSERT has " + std::to_string(source_count) + " target columns but its query returns " +
@@ -4148,7 +4157,7 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     }
     return {std::move(target), std::move(schema), std::move(src.query)};
   }
-  Query query = PlanQuery(st, rows).query;
+  Query query = PlanToRun(st, rows);
   st.insert_values = nullptr;
   return {std::move(target), std::move(schema), std::move(query)};
 }
@@ -4291,7 +4300,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       PlannerState st{session, tables, params};
       if (statement_time_us) st.statement_time_us = *statement_time_us;
       st.table_resolver = active_resolver;
-      Query planned = PlanQuery(st, *ct->query).query;
+      Query planned = PlanToRun(st, *ct->query);
       table = collect(planned, options);
     } else {
       Schema columns;
@@ -4327,7 +4336,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
     st.rewrite_source = numbered;
-    Query planned = PlanQuery(st, prepared.rows).query;
+    Query planned = PlanToRun(st, prepared.rows);
     std::optional<Table> rows;
     try {
       const Table collected = collect(planned, options);
@@ -4404,7 +4413,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     PlannerState st{session, tables, params};
     if (statement_time_us) st.statement_time_us = *statement_time_us;
     st.table_resolver = active_resolver;
-    Query planned = PlanQuery(st, *cp->query).query;
+    Query planned = PlanToRun(st, *cp->query);
     check_cancelled();
     auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
     if (cancelled && cancelled()) running.Cancel();
