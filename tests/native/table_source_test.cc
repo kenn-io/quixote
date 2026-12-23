@@ -805,9 +805,9 @@ std::string Show(const std::vector<ScanRequest::Filter>& filters) {
   std::string out;
   for (const auto& f : filters) {
     std::string conditions;
-    if (f.min || f.max) conditions = (f.min ? f.min->ToString() : "") + ".." + (f.max ? f.max->ToString() : "");
-    for (const auto& value : f.one_of) conditions += "='" + value.as_string() + "'";
-    for (const auto& value : f.none_of) conditions += "!'" + value.as_string() + "'";
+    if (f.min || f.max) conditions = (f.min ? f.min->value.ToString() : "") + ".." + (f.max ? f.max->value.ToString() : "");
+    for (const auto& value : f.one_of) conditions += "='" + std::string(value.as_string()) + "'";
+    for (const auto& value : f.none_of) conditions += "!'" + std::string(value.as_string()) + "'";
     CHECK(f.nulls != Nulls::Any && (conditions.empty() || f.nulls == Nulls::None));
     if (conditions.empty()) conditions = f.nulls == Nulls::Only ? "null" : "not null";
     out += (out.empty() ? "" : " ") + std::to_string(f.column) + ':' + conditions;
@@ -832,7 +832,11 @@ void FiltersBecomeHints() {
       CHECK(std::ranges::count(request.columns, f.column) == 1);
       std::vector<Value> values = f.one_of;
       values.insert(values.end(), f.none_of.begin(), f.none_of.end());
-      for (const auto& end : {f.min, f.max}) if (end) values.push_back(*end);
+      for (const auto& end : {f.min, f.max}) {
+        if (!end) continue;
+        CHECK(end->inclusive);
+        values.push_back(end->value);
+      }
       for (const auto& value : values) CHECK(value.type() == typed.fields[f.column].type && !value.is_null());
     }
     return std::make_shared<EventSource>(std::make_shared<Log>(), Narrow(typed, request.columns),
@@ -999,9 +1003,9 @@ void SkippingRowsKeepsTheAnswer() {
   auto host = [&](Use use) {
     return [&, use](const ScanRequest& request) {
       const auto value = [](const Event& e, std::size_t column) -> std::optional<Value> {
-        if (column == 2) return e.name ? std::optional<Value>(*e.name) : std::nullopt;
+        if (column == 2) return e.name ? std::optional(Value::Utf8(*e.name)) : std::nullopt;
         const auto number = column == 0 ? std::optional(e.id) : column == 1 ? e.n : std::optional(e.day);
-        return number ? std::optional<Value>(*number) : std::nullopt;
+        return number ? std::optional(Value::Int64(*number)) : std::nullopt;
       };
       const auto uses = [use](Use member) { return use == member || use == Use::Everything; };
       std::vector<Event> kept;
@@ -1010,8 +1014,8 @@ void SkippingRowsKeepsTheAnswer() {
         for (const auto& f : request.filters) {
           using Nulls = ScanRequest::Filter::Nulls;
           const auto v = value(row, f.column);
-          if (uses(Use::Min) && f.min) skip |= !v || v->as_int64() < f.min->as_int64();
-          if (uses(Use::Max) && f.max) skip |= !v || v->as_int64() > f.max->as_int64();
+          if (uses(Use::Min) && f.min) skip |= !v || v->as_int64() < f.min->value.as_int64();
+          if (uses(Use::Max) && f.max) skip |= !v || v->as_int64() > f.max->value.as_int64();
           if (uses(Use::OneOf) && !f.one_of.empty()) skip |= !v || !std::ranges::count(f.one_of, *v);
           if (uses(Use::NoneOf) && !f.none_of.empty()) skip |= !v || std::ranges::count(f.none_of, *v);
           if (uses(Use::Nulls)) skip |= f.nulls == (v ? Nulls::Only : Nulls::None);

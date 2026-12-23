@@ -104,7 +104,8 @@ the requested columns, return `ImportStream(&stream)` instead of writing a class
   send less, use `request.filters`. Each entry has a `column`, which is a position in
   the registered schema, and says what a row needs there to pass:
     - `min` and `max`: the smallest and largest value of an integer or date column,
-      from filters such as `id >= 95` or `BETWEEN`. Both ends are inside.
+      from filters such as `id >= 95` or `BETWEEN`. Each has a `value`. If `inclusive` is
+      false, that value itself does not pass. For now it is always true.
     - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
     - `none_of`: it must have none of these, from `site <> 'oslo'`.
     - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`

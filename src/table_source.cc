@@ -181,8 +181,8 @@ std::vector<ScanRequest::Filter> FilterHints(const Schema& schema, const BoundPl
     const auto& type = schema.fields[column].type;
     if (const auto& limits = conditions.limits; limits && limits->low <= limits->high) {
       const auto all = limits_of(type);
-      if (limits->low > all.low) filter.min = ValueAccess::Make(type, limits->low);
-      if (limits->high < all.high) filter.max = ValueAccess::Make(type, limits->high);
+      if (limits->low > all.low) filter.min = {ValueAccess::Make(type, limits->low)};
+      if (limits->high < all.high) filter.max = {ValueAccess::Make(type, limits->high)};
     }
     if (conditions.not_null || filter.min || filter.max || !filter.one_of.empty() || !filter.none_of.empty())
       filter.nulls = Nulls::None;

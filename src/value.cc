@@ -1,16 +1,40 @@
 // SPDX-License-Identifier: MIT
 #include "value.h"
+#include "batch.h"
 #include "cast_text.h"
 #include "temporal.h"
 #include "quixote/error.h"
 #include <bit>
 
 namespace quixote {
-Value::Value(double value, Type type) : Value(std::move(type), std::bit_cast<int64_t>(value), {}) {}
+namespace {
+bool HasNumber(const Type& type) {
+  return type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp;
+}
+}  // namespace
 
 Value Value::Null(Type type) {
   Value result(std::move(type), 0, {});
   result.null_ = true;
+  return result;
+}
+
+Value Value::Integer(Type type, int64_t value) {
+  if (!HasNumber(type)) throw EngineError(ErrorCode::Type, "not an integer, date, time or timestamp type: " + type.ToString());
+  const auto bits = detail::ValueBitWidth(type);
+  const bool fits = type.is_unsigned_integer() ? value >= 0 && (bits == 64 || value >> bits == 0)
+                                               : bits == 64 || value >> (bits - 1) == value >> 63;
+  if (!fits) throw EngineError(ErrorCode::Invalid, std::to_string(value) + " does not fit type " + type.ToString());
+  return {std::move(type), value, {}};
+}
+
+Value Value::Decimal(Type type, int64_t high, uint64_t low) {
+  if (type.id() != TypeId::Decimal128) throw EngineError(ErrorCode::Type, "not a decimal type: " + type.ToString());
+  Value result(std::move(type), static_cast<int64_t>(low), {});
+  result.high_ = high;
+  const auto number = detail::ValueAccess::Decimal(result);
+  if (!detail::FitsDecimal(number, result.type_))
+    throw EngineError(ErrorCode::Invalid, result.ToString() + " does not fit type " + result.type_.ToString());
   return result;
 }
 
@@ -19,8 +43,7 @@ void Value::Reject(const char* wanted) const {
 }
 
 int64_t Value::as_int64() const {
-  if (null_ || !(type_.integer_bits() || type_.is_date() || type_.is_time() || type_.id() == TypeId::Timestamp))
-    Reject("an integer, date or time");
+  if (null_ || !HasNumber(type_)) Reject("an integer, date or time");
   if (type_ == Type::UInt64 && bits_ < 0)
     throw EngineError(ErrorCode::Invalid, ToString() + " does not fit a signed 64-bit integer");
   return bits_;
@@ -34,10 +57,9 @@ uint64_t Value::as_uint64() const {
 }
 
 double Value::as_double() const {
-  if (null_ || !(type_.is_floating() || type_.integer_bits())) Reject("a number");
-  if (type_ == Type::Float64) return std::bit_cast<double>(bits_);
+  if (null_ || !type_.is_floating()) Reject("a floating-point number");
   if (type_ == Type::Float32) return std::bit_cast<float>(static_cast<int32_t>(bits_));
-  return type_ == Type::UInt64 ? static_cast<double>(static_cast<uint64_t>(bits_)) : static_cast<double>(bits_);
+  return std::bit_cast<double>(bits_);
 }
 
 bool Value::as_bool() const {
@@ -45,9 +67,14 @@ bool Value::as_bool() const {
   return bits_ != 0;
 }
 
-const std::string& Value::as_string() const {
+std::string_view Value::as_string() const {
   if (null_ || !type_.has_byte_offsets()) Reject("text or binary");
   return text_;
+}
+
+std::pair<int64_t, uint64_t> Value::as_decimal() const {
+  if (null_ || type_.id() != TypeId::Decimal128) Reject("a decimal");
+  return {high_, static_cast<uint64_t>(bits_)};
 }
 
 std::string Value::ToString() const {

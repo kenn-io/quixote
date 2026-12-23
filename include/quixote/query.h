@@ -58,17 +58,21 @@ struct ScanRequest {
   // the number of rows matters.
   std::vector<std::size_t> columns;
 
-  // EXPERIMENTAL: this struct can still change.
+  // EXPERIMENTAL: these two structs can still change.
+  struct Bound {
+    Value value;
+    bool inclusive = true;         // Whether `value` itself can pass. So far always.
+  };
   // What a row needs in one column to pass the query's filter. Each member is a condition
   // of its own. A source may leave out the rows that break one, and no others. It may also
   // use only some members or none: the query filters every row again. A later release can
   // give conditions for more types, so ignore a filter on a column whose type you do not
-  // handle. Values have the type of the column.
+  // handle. Values have the type of the column and are not NULL.
   struct Filter {
     enum class Nulls : uint8_t { Any, None, Only };
     std::size_t column;            // Position in the registered schema.
     Nulls nulls = Nulls::Any;      // None if a null cannot pass, so also beside each condition below.
-    std::optional<Value> min, max; // Both ends inclusive, and min <= max. For integers but UInt64, and dates.
+    std::optional<Bound> min, max; // For integers but UInt64, and dates. min <= max.
     std::vector<Value> one_of;     // The value is one of these. Empty if there is no such condition. For text.
     std::vector<Value> none_of;    // The value is none of these. For text.
   };

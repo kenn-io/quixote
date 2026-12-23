@@ -25,9 +25,10 @@ Event ReadEvent(int64_t id) {
 // a source may use less of it than this one, or nothing.
 bool CanPass(const Event& event, const ScanRequest& request) {
   for (const auto& filter : request.filters) {
-    if (filter.column == 0 && filter.min && event.id < filter.min->as_int64()) return false;
-    if (filter.column == 0 && filter.max && event.id > filter.max->as_int64()) return false;
-    if (filter.column == 1 && !filter.one_of.empty() && std::ranges::count(filter.one_of, Value(event.site)) == 0)
+    if (filter.column == 0 && filter.min && event.id < filter.min->value.as_int64()) return false;
+    if (filter.column == 0 && filter.max && event.id > filter.max->value.as_int64()) return false;
+    if (filter.column == 1 && !filter.one_of.empty() &&
+        std::ranges::count(filter.one_of, event.site, &Value::as_string) == 0)
       return false;
   }
   return true;
