@@ -1702,19 +1702,23 @@ class Parser {
     return left;
   }
 
+  // Parses an operator and its right side, and makes left the result.
+  QUIXOTE_OWN_FRAME void ParseOperation(ExprAst& left, ExprAst (Parser::*right)()) {
+    const auto& token = Advance();
+    ExprAst e;
+    e.kind = ExprKind::Binary;
+    e.pos = token.pos;
+    e.text = token.text == "**" ? "^" : token.text;
+    SetArgs(e, std::move(left), (this->*right)());
+    FinalizeExpr(e);
+    left = std::move(e);
+  }
+
   ExprAst ParseConcat() {
     auto left = ParseBits();
-    size_t links = 0;
-    while (MatchSym("||")) {
+    for (size_t links = 0; AtSym("||");) {
       CountChain(links, Peek().pos);
-      const Position p = Peek().pos;
-      ExprAst e;
-      e.kind = ExprKind::Binary;
-      e.pos = p;
-      e.text = "||";
-      SetArgs(e, std::move(left), ParseBits());
-      FinalizeExpr(e);
-      left = std::move(e);
+      ParseOperation(left, &Parser::ParseBits);
     }
     return left;
   }
@@ -1722,24 +1726,11 @@ class Parser {
   // As in DuckDB and PostgreSQL, these bind alike, from the left, and weaker than +.
   ExprAst ParseBits() {
     auto left = ParseAdd();
-    size_t links = 0;
-    while (AtSym("&") || AtSym("|") || AtSym("<<") || AtSym(">>")) {
+    for (size_t links = 0; AtSym("&") || AtSym("|") || AtSym("<<") || AtSym(">>");) {
       CountChain(links, Peek().pos);
-      const Position p = Peek().pos;
-      std::string op = Advance().text;
-      left = Operation(std::move(op), std::move(left), ParseAdd(), p);
+      ParseOperation(left, &Parser::ParseAdd);
     }
     return left;
-  }
-
-  ExprAst Operation(std::string op, ExprAst left, ExprAst right, Position p) {
-    ExprAst e;
-    e.kind = ExprKind::Binary;
-    e.pos = p;
-    e.text = std::move(op);
-    SetArgs(e, std::move(left), std::move(right));
-    FinalizeExpr(e);
-    return e;
   }
 
   ExprAst ParseAdd() {
@@ -1780,18 +1771,9 @@ class Parser {
 
   ExprAst ParseMul() {
     auto left = ParsePower();
-    size_t links = 0;
-    while (AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%")) {
+    for (size_t links = 0; AtSym("*") || AtSym("/") || AtSym("//") || AtSym("%");) {
       CountChain(links, Peek().pos);
-      const Position p = Peek().pos;
-      std::string op = Advance().text;
-      ExprAst e;
-      e.kind = ExprKind::Binary;
-      e.pos = p;
-      e.text = std::move(op);
-      SetArgs(e, std::move(left), ParsePower());
-      FinalizeExpr(e);
-      left = std::move(e);
+      ParseOperation(left, &Parser::ParsePower);
     }
     return left;
   }
@@ -1799,11 +1781,9 @@ class Parser {
   // From the left, and weaker than a sign: -3 ^ 2 is 9 and 2 ^ 3 ^ 2 is 64.
   ExprAst ParsePower() {
     auto left = ParseUnary();
-    size_t links = 0;
-    while (AtSym("^") || AtSym("**")) {
+    for (size_t links = 0; AtSym("^") || AtSym("**");) {
       CountChain(links, Peek().pos);
-      const Position p = Advance().pos;
-      left = Operation("^", std::move(left), ParseUnary(), p);
+      ParseOperation(left, &Parser::ParseUnary);
     }
     return left;
   }
