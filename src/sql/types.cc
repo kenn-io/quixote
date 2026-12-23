@@ -311,10 +311,11 @@ Type ParseSqlType(const ExprAst& cast_node) {
   Fail(cast_node.pos, "unsupported SQL type: " + cast_node.text);
 }
 
-namespace {
 bool IsNumeric(Type t) {
   return t.integer_bits() || t.is_floating() || t.id() == TypeId::Decimal128;
 }
+
+namespace {
 int IntegerDecimalDigits(Type t) {
   switch (t.id()) {
     case TypeId::Int8: case TypeId::UInt8: return 3;
@@ -433,6 +434,13 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
           Fail(literal_ast->pos, "'" + literal_ast->text + "' cannot be converted to " + target_type.ToString());
         return detail::ExprAccess::Make(std::move(number));
       }
+      if (target_type.is_binary()) {
+        const auto size = detail::ParsedBlobSize(literal_ast->text);
+        if (!size) Fail(literal_ast->pos, std::string(detail::kInvalidBlobText));
+        std::string bytes(*size, '\0');
+        detail::ParseBlob(literal_ast->text, bytes.data());
+        return target_type == Type::Binary() ? LitBinary(bytes) : LitBinary(bytes).Cast(target_type);
+      }
       if (target_type == Type::Boolean) {
         bool value = false;
         if (detail::ParseSqlBoolean(literal_ast->text, value)) return Lit(value);
@@ -468,11 +476,20 @@ std::optional<Expr> EvaluateConstant(const Session& session, Expr expr, Type tar
   if (node.op == detail::Op::Literal && node.type == target_type) return expr;
   auto plan = detail::BindSelect(detail::BindInput({}), {expr.Cast(target_type)});
   const auto session_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
-  const auto limit = max_string_bytes ? std::min<uint64_t>(session_limit, kMaxFoldBudgetBytes) : session_limit;
+  // Planning takes this memory outside of the runtime's limit, so there is a small one for each constant.
+  const auto limit = std::min<uint64_t>(session_limit, kMaxFoldBudgetBytes);
   auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), limit);
   detail::BudgetResource resource(budget);
   detail::KernelScratch scratch(&resource);
-  auto batch = detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
+  const auto batch = [&] {
+    try {
+      return detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit || session_limit <= limit) throw;
+      throw EngineError(ErrorCode::ResourceLimit, "a constant takes more than " + std::to_string(limit >> 20) +
+                        " MiB to compute while the statement is planned");
+    }
+  }();
   const auto col = detail::Columns(batch).front();
   const auto vec = detail::ColumnVector(target_type, col);
   if (vec.validity && !(vec.validity[0] & 1)) {

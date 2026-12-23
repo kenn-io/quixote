@@ -381,7 +381,7 @@ hashes) are archived on the
 - Linux mini-PC TPC-H SF 1, SF 10, and SF 100 (`12` and `8` cores): `tpch/ryzen-ai-9-hx-370/2026-12-14-faa130c` overlaid onto same-host six-engine baselines `tpch/ryzen-ai-9-hx-370/2026-12-13-f263f51`
 - ClickBench partitioned-100 (`43` queries, `Q00` to `Q42`): `clickbench/epyc-7763/2026-12-14-faa130c`, `clickbench/m5max/2026-12-14-faa130c`, and `clickbench/ryzen-ai-9-hx-370/2026-12-14-faa130c` overlaid onto their matching `2026-12-13-f263f51` and `2026-12-13-chdb-d9751f2` baselines
 
-`scripts/render_benchmark_charts.py` draws charts from a checkout of
+`scripts/publish_benchmarks.py` draws charts from a checkout of
 `benchmark-data`.
 
 ## Run it yourself

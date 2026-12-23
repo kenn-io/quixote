@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-11T16:05:22Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # Behavior and limits
@@ -96,6 +96,9 @@ LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
 limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+Casts between text and binary types keep the bytes, as in Arrow. A cast to text
+raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
+A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
 
 Integer arithmetic uses the wider operand type when signedness matches. For mixed
 signedness it uses the smallest signed type that can hold both ranges. Combining
@@ -108,7 +111,8 @@ Integer casts check the destination range. Cast to Utf8 for base-ten text.
 
 Two Float32 operands produce Float32 for addition, subtraction, multiplication and
 division. Combining Float32 with another numeric type uses Float64. All other
-divisions, floating-point sums and averages return Float64. Decimal sum uses precision 38 and keeps
+divisions, floating-point sums and averages return Float64. A decimal becomes the nearest
+Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
 between numeric types; reducing a decimal's scale truncates toward zero. Use

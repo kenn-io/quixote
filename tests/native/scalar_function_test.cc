@@ -27,6 +27,7 @@
 #include "host_function.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "quixote/interchange.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
@@ -339,6 +340,108 @@ void ArgumentsConvertAsElsewhereInSql() {
   rejects("SELECT acme_abs(1) OVER ()", "OVER");
 }
 
+// A batch in Arrow's C layout.
+struct Exported {
+  explicit Exported(const Batch& batch) { ExportArray(batch, &schema, &array); }
+  ~Exported() {
+    if (array.release) array.release(&array);
+    if (schema.release) schema.release(&schema);
+  }
+  static bool IsNull(const ArrowArray& a, int64_t i) {
+    const auto* valid = static_cast<const uint8_t*>(a.buffers[0]);
+    return valid && !(valid[(a.offset + i) / 8] >> ((a.offset + i) % 8) & 1);
+  }
+  static const int32_t* Ends(const ArrowArray& a) { return static_cast<const int32_t*>(a.buffers[1]) + a.offset; }
+  ArrowSchema schema{};
+  ArrowArray array{};
+};
+
+// A list holds the values of a group, so a function of it is an aggregate that the host computes.
+void ListsOfAGroupReachTheHost() {
+  Fixture f;
+  // Adds up the items of each list, as sum() does.
+  f.session.RegisterFunction("acme_sum", {Type::List(Type::Int64)}, Type::Int64, [] {
+    return std::make_shared<Scripted>([](const Batch& arguments) {
+      const Exported input(arguments);
+      const auto& lists = *input.array.children[0];
+      const auto& items = *lists.children[0];
+      const auto* ends = Exported::Ends(lists);
+      const auto* values = static_cast<const int64_t*>(items.buffers[1]) + items.offset;
+      Cells out;
+      for (int64_t i = 0; i < lists.length; ++i) {
+        Cell sum;
+        for (auto k = Exported::IsNull(lists, i) ? ends[i + 1] : ends[i]; k < ends[i + 1]; ++k)
+          if (!Exported::IsNull(items, k)) sum = sum.value_or(0) + values[k];
+        out.push_back(sum);
+      }
+      return FixtureBatch(kResult, {out});
+    });
+  });
+  detail::host_call_rows = 3;  // so that most calls get a part of a batch
+  for (const std::string values : {"SELECT g, x FROM t", "SELECT g, x FROM t WHERE id > 9", "SELECT g, x FROM t WHERE id = 3",
+                                   "SELECT i % 100 AS g, CASE WHEN i % 7 > 0 THEN i END AS x FROM range(5000) AS r(i)"}) {
+    for (const std::string group : {" GROUP BY g", ""}) {
+      const auto grouped = [&](const std::string& aggregate) {
+        return "SELECT " + std::string(group.empty() ? "" : "g, ") + aggregate + " AS v FROM (" + values + ")" + group;
+      };
+      if (f.Run("SELECT " + std::string(group.empty() ? "" : "g, ") + "acme_sum(v) AS v FROM (" + grouped("list(x)") + ")") !=
+          f.Run(grouped("sum(x)")))
+        throw std::runtime_error("differs: " + values + group);
+    }
+  }
+
+  // Joins binary values, zeros and high bytes included, as string_agg() does.
+  struct Joined {
+    std::vector<uint8_t> valid;
+    std::vector<int32_t> ends{0};
+    std::string bytes;
+    const void* buffers[3]{};
+    const void* root[1]{};
+    ArrowArray column{};
+    ArrowArray* columns[1]{};
+  };
+  f.session.RegisterFunction("acme_join", {Type::List(Type::Binary())}, Type::Binary(), [] {
+    return std::make_shared<Scripted>([](const Batch& arguments) {
+      const Exported input(arguments);
+      const auto& lists = *input.array.children[0];
+      const auto& items = *lists.children[0];
+      auto out = std::make_unique<Joined>();
+      out->valid.resize((lists.length + 7) / 8);
+      for (int64_t i = 0; i < lists.length; ++i) {
+        const auto *ends = Exported::Ends(lists), *bytes = Exported::Ends(items);
+        for (auto k = Exported::IsNull(lists, i) ? ends[i + 1] : ends[i]; k < ends[i + 1]; ++k) {
+          if (Exported::IsNull(items, k)) continue;
+          out->valid[i / 8] |= 1 << (i % 8);
+          if (bytes[k + 1] > bytes[k]) out->bytes.append(static_cast<const char*>(items.buffers[2]) + bytes[k], bytes[k + 1] - bytes[k]);
+        }
+        out->ends.push_back(static_cast<int32_t>(out->bytes.size()));
+      }
+      out->buffers[0] = out->valid.data();
+      out->buffers[1] = out->ends.data();
+      out->buffers[2] = out->bytes.data();
+      out->column = {lists.length, -1, 0, 3, 0, out->buffers, nullptr, nullptr, [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+      out->columns[0] = &out->column;
+      ArrowSchema field{"z", "r", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+      ArrowSchema* fields[] = {&field};
+      ArrowSchema schema{"+s", "", nullptr, 0, 1, fields, nullptr, [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+      ArrowArray array{lists.length, 0, 0, 1, 1, out->root, out->columns, nullptr, [](ArrowArray* a) {
+                         delete static_cast<Joined*>(a->private_data);
+                         a->release = nullptr;
+                       }, out.get()};
+      out.release();
+      return ImportArray(&schema, &array);
+    });
+  });
+  f.session.Execute("CREATE TABLE b AS SELECT * FROM (VALUES (1, 1, x'00ff80'), (2, 1, x''), (3, 1, x'7f00'), (4, 2, NULL), "
+                    "(5, 3, x''), (6, 4, x'01'), (7, 4, NULL)) AS v(id, g, b)");
+  CHECK(f.Run("SELECT g, acme_join(l) IS NOT DISTINCT FROM s FROM (SELECT g, list(b ORDER BY id) AS l, "
+              "string_agg(b, '' ORDER BY id) AS s FROM b GROUP BY g)") == (Rows{{1, 1}, {2, 1}, {3, 1}, {4, 1}}));
+  detail::host_call_rows = 32768;
+
+  const auto error = Fails([&] { f.session.Sql("SELECT acme_sum(list(x)) FROM t"); });
+  CHECK(Has(error.what(), "compute it in a subquery in FROM"));
+}
+
 void BatchesStaySmall() {
   Fixture f;
   std::vector<uint64_t> sizes;
@@ -523,8 +626,9 @@ struct LoneStep {
 };
 
 void AStepWakesOthersWithoutItsLocks() {
-  // A thread that wakes a query can have to run the cancel hook of any query that is ending, and
-  // the hook can lead to the step that wakes.
+  // The end of the task that wakes a query can have to run the cancel hook of any query that is
+  // ending, and the hook can lead to the step that woke. A wake itself runs no hook, so a lock held
+  // there would not show. This checks that the hook runs after the step and that the queries end.
   for (const bool ended : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
@@ -548,7 +652,7 @@ void AStepWakesOthersWithoutItsLocks() {
       go.wait();
       stepped = std::this_thread::get_id();
       done = true;
-      return lone.step.invoke(state, context);  // The hook hangs if this wakes with a lock it needs.
+      return lone.step.invoke(state, context);
     }, {}, {}, 2);
     parked.wait();
     // Takes the other worker. Then the context above is parked, and nobody else can meet the hook.
@@ -573,7 +677,8 @@ void AStepWakesOthersWithoutItsLocks() {
 
 void AStepFreesBatchesWithoutItsLocks() {
   // Freeing memory that a query gave to its caller wakes the runtime too. A source can pass such
-  // batches on, here one with rows for a call or one without any.
+  // batches on, here one with rows for a call or one without any. As above, a lock held there would
+  // not show. This checks that the hook runs after it, and that the step goes on after both batches.
   for (const bool empty : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
@@ -599,7 +704,7 @@ void AStepFreesBatchesWithoutItsLocks() {
         go.wait();
         freed = std::this_thread::get_id();
       }
-      return lone.step.invoke(state, context);  // The hook hangs if this frees with a lock it needs.
+      return lone.step.invoke(state, context);
     });
     ready.wait();
     // Takes every worker that is not in the step. Then nobody else can meet the hook.
@@ -951,6 +1056,7 @@ int main() {
       {"writes", StatementsCanStoreResults},             {"refused calls", OtherUsesAreRefusedWhilePlanning},
       {"names", NamesAreChecked},                        {"sessions", FunctionsBelongToOneSession},
       {"parameters", AStatementCanHaveParameters},       {"conversions", ArgumentsConvertAsElsewhereInSql},
+      {"lists", ListsOfAGroupReachTheHost},
       {"batches", BatchesStaySmall},                     {"errors", ErrorsFromTheHostReachTheCaller},
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},

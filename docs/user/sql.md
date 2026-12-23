@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:12:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # SQL
@@ -105,6 +105,10 @@ FROM generate_series(DATE '2024-01-01', DATE '2024-12-31', INTERVAL 1 DAY) t(d);
 
 A step of months is added to the value before it, as in DuckDB and PostgreSQL. After
 31 January and 29 February comes 29 March.
+
+A name with parentheses in `FROM` is always a function: `range(3)` or `main.range(3)`.
+To give the columns of a table other names, write them after an alias:
+`FROM main.sales AS s(day, amount)`.
 
 ## Scripts, views and tables
 
@@ -254,13 +258,27 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
   looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
   `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
+  and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
+  `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
+  before it runs. Other text needs a `CAST`, such as a `VARCHAR` column beside a number.
 - Text casts to `BOOLEAN` from `true`, `t`, `yes`, `y`, `1` and their opposites in
   any case, as in DuckDB. PostgreSQL also takes `on` and `off`.
 - Every number and `BOOLEAN` casts to `VARCHAR`, so `price || ' EUR'` works. A
   `FLOAT` or `DOUBLE` prints the shortest digits that read back as the same
   number, such as `0.1`, `100000.0` or `1e+16`. A `DECIMAL` prints all its
   decimal places and always a digit before the point; DuckDB prints
-  `DECIMAL(3,3)` as `.125`. Casts between `VARCHAR` and `BLOB` are not supported.
+  `DECIMAL(3,3)` as `.125`.
+- A cast between `VARCHAR` and `BLOB` uses DuckDB's notation: `\xAA` is one byte
+  and every other ASCII character stands for itself. `'a\x41'::BLOB` has the
+  bytes of `aA`, and `X'00ff41'::VARCHAR` is `\x00\xFFA`. The text also writes
+  quotes and backslashes as `\x27`, `\x22` and `\x5C`.
+- `encode(text)` returns the UTF-8 bytes of a text. `decode(blob)` returns the
+  text of such bytes and raises an error for others. PostgreSQL's functions of
+  these names take a format and work the other way round.
+- A quoted literal beside a `BLOB` is a `BLOB`, as in `b = 'abc'`. Any other
+  text needs a `CAST`, and so does a `BLOB` where text is expected: `upper(b)`
+  is an error.
 
 ### Dates and times
 
@@ -351,6 +369,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
   `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
   `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- A list of column names after an alias can be shorter than the columns. In
+  `FROM sales AS s(day)` the other columns keep their names. The same holds for
+  `WITH s(day) AS (...)` and `CREATE VIEW s(day) AS ...`.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
@@ -511,6 +532,9 @@ is refused too.
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
   in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
   `WHERE` if no outer join is around it.
+- An alias after a join in parentheses makes one table of it:
+  `SELECT q.day FROM (sales JOIN shops USING (shop)) AS q`. The names `sales` and
+  `shops` do not reach outside. If both have a column `id`, the second is `q.id_1`.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
@@ -574,6 +598,10 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
+- **Large constants.** An argument of `range` or `generate_series` and the
+  default of `lag` or `lead` are computed while SQL plans the statement. That can
+  take up to 16 MiB for each of them, enough for a text of about 3 million
+  characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
   limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
   under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and

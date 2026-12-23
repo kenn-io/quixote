@@ -13,6 +13,7 @@
 namespace quixote::sql {
 
 Type ParseSqlType(const ExprAst& cast_node);
+bool IsNumeric(Type t);
 std::chrono::sys_days ParseIsoDate(std::string_view text, Position pos);
 // A timestamp literal: whole seconds since the epoch in UTC (after any offset),
 // the fraction in nanoseconds and how many fraction digits were written.

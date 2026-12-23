@@ -256,6 +256,29 @@ void DecimalFloat32Limits() {
   }
 }
 
+void DecimalFloat64Limits() {
+  using namespace quixote::detail;
+  struct Case { Int128 coefficient; int scale; double nearest; };
+  const Int128 odd = (Int128{1} << 53) + 1;  // Between two values of a double.
+  const Case cases[] = {
+      {odd * 10, 1, 0x1p53}, {odd * 10 + 1, 1, 0x1p53 + 2}, {odd * 10 - 1, 1, 0x1p53}, {-odd * 10 - 1, 1, -0x1p53 - 2},
+      {odd * 5, 1, 0x1p52}, {(odd + 2) * 5, 1, 0x1p52 + 2}, {Int128{1} << 53, 22, 9.007199254740992e-07}, {Int128{1} << 53, 23, 9.007199254740992e-08},
+      {DecimalPower(38) - 1, 0, 1e38}, {DecimalPower(38) - 1, 38, 1.}, {1, 38, 1e-38}, {0, 38, 0.},
+      {kInt128Min, 0, -0x1p127}, {kInt128Max, 0, 0x1p127}, {kInt128Min, 1, -1.7014118346046923e37}, {kInt128Max, 38, 1.7014118346046923},
+  };
+  for (const auto& test : cases)
+    CHECK(std::bit_cast<uint64_t>(DecimalToFloat64(test.coefficient, test.scale)) == std::bit_cast<uint64_t>(test.nearest));
+
+  // A sum of more than 128 bits: 2^40 times the largest decimal, and the smallest.
+  for (const bool negative : {false, true}) {
+    DecimalSum sum;
+    sum.Add(negative ? 1 - DecimalPower(38) : DecimalPower(38) - 1);
+    for (int i = 0; i < 40; ++i) sum.Merge(DecimalSum{sum});
+    CHECK(sum.Average(uint64_t{1} << 40, 0) == (negative ? -1e38 : 1e38));
+    CHECK(sum.Average(uint64_t{1} << 40, 38) == (negative ? -1. : 1.));
+  }
+}
+
 void MathKernelTests() {
   // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
   auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
@@ -460,6 +483,33 @@ void TryCastTests() {
     threw = true;
   }
   CHECK(threw);
+}
+
+void CastsBetweenTextAndBytes() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const std::array<StringValue, 4> bytes{"abc", std::string_view("\xff\0", 2), "\xc3\xa4 and more than twelve", ""};
+  const Schema schema{{{"b", Type::Binary(), false}}};
+  const std::vector columns{MakeStrings(budget, bytes.size(), 4, [&](size_t i) { return bytes[i]; })};
+  const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, bytes.size(), columns)}));
+  for (const auto text : {Type::Utf8, Type::LargeUtf8()}) {
+    const auto result = query.Select({Col("b").TryCast(text).Alias("s"), Col("b").TryCast(text).Cast(Type::Binary()).Alias("b"),
+                                      Col("b").TryCast(text).IsNull().Alias("n")}).Collect();
+    CHECK(result.schema().fields[0].type == text && result.schema().fields[0].nullable);
+    CHECK(result.schema().fields[1].type == Type::Binary());
+    CHECK(Values(result, 2) == (std::vector<Cell>{0, 1, 0, 0}));
+    for (const size_t column : {0, 1})
+      for (const size_t row : {0, 2, 3}) CHECK(StringAt(Columns(result.batches()[0])[column], row) == bytes[row]);
+    bool threw = false;
+    try {
+      (void)query.Select({Col("b").Cast(text)}).Collect();
+    } catch (const EngineError& error) {
+      threw = std::string_view(error.what()).find("not valid UTF-8") != std::string_view::npos;
+    }
+    CHECK(threw);
+  }
 }
 
 void DecimalQueries() {
@@ -1107,7 +1157,9 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
   SharedStream s(workers);
   int entered = 0;
-  for (int run = 0; run < 40; ++run) {
+  // Often the limit is met before a worker gets to the stream, so this goes on until one was there. A single
+  // worker may never be.
+  for (int run = 0; run < 40 || (workers > 1 && entered == 0); ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch);
     // The stream itself, or a second part that is shared as well and reads it: which row it keeps is open.
     const auto stream = s.session.FromSource(source);
@@ -1128,7 +1180,6 @@ void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
       CHECK(source->cancels > 0);
     }
   }
-  CHECK(workers == 1 || entered > 0);
   s.CheckIdle();
 }
 
@@ -1889,6 +1940,118 @@ void ParallelSpillPublishRetryPreservesSource() {
   CHECK(stats.held_bytes == 0);
   CHECK(std::filesystem::is_empty(path));
   CHECK(std::filesystem::remove(path));
+}
+
+// Groups from disk leave in slices. When not even one row of a slice finds memory, the batches that
+// wait in the output still hold some, so the slice has to wait for them. Without any such batch
+// nothing gives memory back, and the query has to end with an error. With `alone` the other contexts
+// sleep meanwhile. Otherwise they could go on in the place of one that waits for nothing, and hide it.
+void SpillOutputWaitsForMemory(bool comes_back, bool alone) {
+  using namespace quixote::detail;
+  const auto path = MakeTestDirectory("quixote-spill-output-waits");
+  constexpr size_t limit = 20 << 20, rows = 40'000, batch_rows = 10'000;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Utf8, false}}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const auto text = [](size_t key) { return std::to_string(key) + std::string(key < 3'200 ? 4096 : 4, 'w'); };
+  std::vector<Batch> batches;
+  for (size_t begin = 0; begin < rows; begin += batch_rows) {
+    auto keys = MutableBuffer::Allocate(storage, batch_rows * sizeof(int64_t));
+    std::vector<std::string> values;
+    for (size_t r = 0; r < batch_rows; ++r) {
+      const auto key = static_cast<int64_t>(begin + r);
+      std::memcpy(keys.data() + r * sizeof(key), &key, sizeof(key));
+      values.push_back(text(begin + r));
+    }
+    const std::vector<Column> columns{Column(std::move(keys).Freeze()),
+        MakeStrings(storage, batch_rows, 4, [&](size_t r) -> StringValue { return values[r]; })};
+    batches.push_back(MakeBatch(storage, schema, batch_rows, columns));
+  }
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").AnyValue().Alias("v")}));
+  auto output = std::make_shared<OutputState>();
+  output->max_buffered = 4;
+  auto invoke = MakePipeline(std::make_shared<Input>(Table::FromBatches(schema, std::move(batches))), plan, output,
+                             false, 4, limit).invoke;
+  // One worker, so that contexts run in turn and the test decides what happens between two calls.
+  auto runtime = MakeTestRuntime({1, 1, limit + (2 << 20), path});
+  Session session(runtime, limit);
+  std::vector<uint8_t> seen(rows);
+  std::vector<MutableBuffer> ballast;
+  size_t calls_with_ballast = 0;
+  const auto take_all_memory = [&](QueryState& state) {
+    for (size_t bytes = limit; bytes >= 64;) {
+      try {
+        ballast.push_back(MutableBuffer::Allocate(state.budget(), bytes));
+      } catch (const EngineError&) {
+        bytes /= 2;
+      }
+    }
+  };
+  const auto take_batches = [&](QueryState& state) {
+    for (;;) {
+      bool wake = false;
+      std::optional<Batch> batch;
+      {
+        std::lock_guard lock(output->mutex);
+        batch = output->TakeBatch(&wake);
+      }
+      if (wake) state.Wake();
+      if (!batch) return;
+      const auto keys = Values(Table::FromBatches(plan->schema, {*batch}), 0);
+      for (uint64_t r = 0; r < keys.size(); ++r) {
+        const auto key = size_t(*keys[r]);
+        CHECK(StringAt(Columns(*batch)[1], r) == text(key) && !std::exchange(seen[key], 1));
+      }
+    }
+  };
+  std::optional<size_t> awake;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (awake && *awake != index) return InvokeResult::Waiting;
+    const auto result = invoke(state, index);
+    bool waiting, finished;
+    {
+      std::lock_guard lock(output->mutex);
+      waiting = output->Count();
+      finished = output->finished;
+    }
+    // From the first batch on nothing is free. The contexts get their turns while it is still there.
+    if (waiting && !calls_with_ballast) {
+      take_all_memory(state);
+      if (!comes_back) {
+        take_batches(state);
+        take_all_memory(state);
+      }
+      if (alone) awake = index;
+    }
+    if (!ballast.empty() || calls_with_ballast) ++calls_with_ballast;
+    if (comes_back && calls_with_ballast && calls_with_ballast < 12) {
+      state.Wake();
+      return InvokeResult::Ready;
+    }
+    if (comes_back) {
+      ballast.clear();
+      awake.reset();
+    }
+    // From here on only the engine wakes its contexts, also when a blocked output gets room. If it
+    // left one waiting for nothing, the query would never end.
+    take_batches(state);
+    return finished ? InvokeResult::Finished : result;
+  }, {}, {}, 4);
+  bool refused = false;
+  try {
+    query->Wait();
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::ResourceLimit);
+    refused = true;
+  }
+  ballast.clear();
+  CHECK(calls_with_ballast > 0 && refused == !comes_back);
+  if (comes_back) CHECK(std::ranges::count(seen, 1) == rows);
+  query = {};
+  invoke = {};
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.peak_working_bytes <= limit);
+  CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+  CHECK(std::filesystem::is_empty(path) && std::filesystem::remove(path));
 }
 
 void AggregateStages() {
@@ -3194,12 +3357,14 @@ int main() {
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();
+    DecimalFloat64Limits();
     DecimalQueries();
     MathKernelTests();
     MathFunctionAndBitTests();
     GreatestLeastTests();
     DateFunctionTests();
     TryCastTests();
+    CastsBetweenTextAndBytes();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
@@ -3209,6 +3374,9 @@ int main() {
     CancelledAggregateStops();
     StringFlushWriters();
     ParallelSpillPublishRetryPreservesSource();
+    SpillOutputWaitsForMemory(true, false);
+    SpillOutputWaitsForMemory(true, true);
+    SpillOutputWaitsForMemory(false, true);
     OrderedLimits();
     LimitDrainsAcceptedSourceIO(0);
     LimitDrainsAcceptedSourceIO(1);

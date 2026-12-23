@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: human:wesm, at: "2026-12-06T02:59:40Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
 ---
 
 # C++
@@ -88,11 +88,13 @@ in batches. Register the query under a name to use it in SQL as often as you lik
 --8<-- "examples/cpp/table_source.cc"
 ```
 
-The program prints `events=5` and `largest=990`. The first query asks for column
-`id` from 95 on, so the source starts there. The second asks for column `n` of
-every row. A query that just counts rows asks for no columns: return batches with
-the right number of rows and no columns. If you already have an Arrow C Stream of
-the requested columns, return `ImportStream(&stream)` instead of writing a class.
+The program prints `events=5, sent 5` and `latest=98, sent 33`. The first query asks for
+column `id` from 95 on, so the source sends five rows of its hundred. The second asks
+for the events of one site. A query that just counts rows asks for no columns: return
+`Batch::WithoutColumns(request.Project(schema), rows)`. In every case,
+`request.Project(schema)` is the schema that your source and its batches must have. If
+you already have an Arrow C Stream of the requested columns, return
+`ImportStream(&stream)` instead of writing a class.
 
 - **When it runs.** Planning, `Explain()` and `LIMIT 0` do not call `open`. Each
   execution calls it at most once, even if the query names the table twice, so
@@ -101,15 +103,34 @@ the requested columns, return `ImportStream(&stream)` instead of writing a class
   both opens both. Two queries that run together each call `open`, possibly at the
   same time.
 - **Filters.** Quixote filters every row itself, so you can return all of them. To
-  send less, use `request.ranges`. Each entry has a `column`, which is a position in
-  the registered schema, and a `min`, a `max` or both. Values equal to `min` or
-  `max` are inside the range. You may leave out rows that are outside a range or
-  have a null in that column, but no others. Ranges come from comparisons of an
-  integer or date column with constants, such as `id >= 95` or `BETWEEN`. Dates are
-  numbers here: days since 1970 for Date32 and milliseconds for Date64. Many
-  filters give no range. Examples are a filter with `OR`, a filter on a UInt64
-  column, a filter that follows one that can fail, and different filters in a query
-  that reads the table twice.
+  send less, use `request.filters`. Each entry has a `column`, which is a position in
+  the registered schema, and says what a row needs there to pass:
+    - `min` and `max`: the smallest and largest value of an integer or date column,
+      from filters such as `id >= 95` or `BETWEEN`. Each has a `value`. If `inclusive` is
+      false, that value itself does not pass. For now it is always true.
+    - `one_of`: a text column must have one of these values, from `site = 'oslo'`.
+    - `none_of`: it must have none of these, from `site <> 'oslo'`. Never beside `one_of`.
+    - `nulls`: `Only` for `IS NULL`. `None` if a null cannot pass, from `IS NOT NULL`
+      and whenever one of the others is set.
+
+    Each of them stands for itself. Use the ones you like, leave out the rows that
+    break them, and no others. A later release can fill them for more types, so skip an
+    entry if you do not handle the type of its column. `as_int64()` reads a date as
+    days since 1970 for Date32 and as milliseconds for Date64. Compare those numbers and
+    not whole days: for `day < DATE '1970-01-03'`, the largest value is the last
+    millisecond of the day before. Text is compared byte by byte, zeros included.
+- **What leaves the machine.** A hint contains values from the query: its literals and the
+  values of its parameters. If you send hints to a server, it sees them.
+- **When there is no hint.** A filter can always come without one. That is so for
+  `OR`, `IN`, `LIKE`, a range on a UInt64 column, and a filter that follows one that
+  can fail. If a query reads the table twice, the source is opened once for both, and
+  usually gets no hints, even if both parts have the same `WHERE`.
+- **Size.** If you know about how many rows the table has, say so with
+  `FromSource(schema, open, {.estimated_rows = 5'000'000})`. A join keeps its smaller
+  side in memory, and Quixote assumes 10,000 rows if you say nothing. Count the whole
+  table, not what a filter leaves. A wrong number never makes a result wrong, although a
+  `LIMIT` without an order can pick other rows. But if a large table claims to be small, a
+  join keeps it in memory. The query is then slower, or fails at its memory limit.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
   not stop computation. It does keep that thread from reading Parquet files.
   Raise `RuntimeOptions::io_threads` if sources wait often.
@@ -162,7 +183,12 @@ wrong results:
 Do not start or read a query on the same runtime inside `open` or `Next()`.
 `Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
 destructors or release callbacks, and do not let `RequestCancel()` take a lock
-that a waiting `Next()` holds, or the query hangs.
+that a waiting `Next()` holds, or the query hangs. The same goes for a lock that you
+hold while you call `Cancel()` or `Close()` from a thread of your own: these can call
+`RequestCancel()` and destroy sources before they return. Starting a query and releasing
+a batch never do. Code that Quixote calls, such as `Next()` or a release callback, may
+call `Session::Cancel()` too. Another thread then calls `RequestCancel()`, maybe after
+your code has returned.
 
 ## Look up tables on demand
 
@@ -197,12 +223,13 @@ The program prints `lookup: eu.orders` and `total=55`.
   persistent view cannot use the catalog.
 - **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
   copy from it into tables of the session.
-- **Lifetime.** `UnregisterCatalog(name)`, a new registration of the name and
-  `Session::Close()` make the session drop the function. Queries that are already
-  planned keep working. These calls do not wait: a statement on another thread can
-  still call the function and holds it until the statement ends. So let the function
-  own what it uses, for example through a `std::shared_ptr`. The session is the
-  exception. Capture it by reference, or the two keep each other alive.
+- **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
+  session drop the function. Queries that are already planned keep working.
+  `Session::Close()` drops it too. It also cancels the queries of the session and waits
+  for them, and no other can start. None of these calls waits for the function: a
+  statement on another thread can still call it and holds it until the statement ends.
+  So let the function own what it uses, for example through a `std::shared_ptr`. The
+  session is the exception. Capture it by reference, or the two keep each other alive.
 
 ## Call your own function
 
@@ -266,6 +293,31 @@ The program prints `most=2`.
   belong to the session. `UnregisterFunction(name)` removes one, and queries that are
   already planned keep it.
 
+### Combine the values of a group
+
+If SQL cannot combine your values, such as sketches of distinct users, collect them with
+`list()` and give the list to your own function. This works for small groups. A way to
+register your own aggregate is planned.
+
+```cpp
+--8<-- "examples/cpp/merge_sets.cc"
+```
+
+The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
+
+- **Subquery.** Compute the list in a subquery, as here. `acme_merge_sets(list(users))` in one
+  `SELECT` is an error.
+- **Order.** The values come in any order, and it can change from run to run. If your result
+  depends on it, use `list(users ORDER BY ...)` with keys that no two rows share.
+- **Nulls.** `list()` keeps them. Without `GROUP BY`, a query of no rows gives one list that is
+  null itself. The function here returns null if it finds no set, as `sum()` does.
+- **Memory.** All values of a group are in memory at once, and the query needs room to work
+  beside them. For its memory limit, allow ten times the size of the largest group and 100
+  bytes for each of its values. Set `RuntimeOptions::spill_directory`, so that the values
+  of other groups can go to disk. One group can have 2 GiB at most.
+- **Speed.** A query calls your function on one I/O thread, one batch after the other. The
+  other cores do not help with the merge.
+
 ## Profile and memory stats
 
 Capture a query profile with `auto profile = query.Collect({.profile = true}).profile();`.
@@ -301,8 +353,19 @@ succeeds with a null array release callback.
 
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
-Call `Next()`, `WaitFor()` and `Close()` from your own threads, not inside a
-callback.
+Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
+the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
+`RequestCancel()`, and the destructors of sources and functions.
+
+Such code can own a stream, a session or a runtime, and can be the last to give it up.
+The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
+their sources is called on another thread meanwhile, or when your code returns. Memory
+and sources stay until the queries have ended. The threads of a runtime end in the
+background in that case. If your program must know that all is over before it exits, keep
+the runtime in your own code and close it there.
+
+If the stream or session belongs to another runtime, its destructor waits as usual. Two
+runtimes whose sources wait for each other in this way hang.
 
 ## Window functions
 

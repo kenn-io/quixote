@@ -53,6 +53,10 @@ class QueryState {
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
   void Cancel() noexcept;
+  // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
+  // running a cancel hook in the code of the host that destroys the stream.
+  bool MayWait() const noexcept;
+  void Drop() noexcept;
   void Fail(std::exception_ptr error) noexcept;
   // A sink has durably published its output; later cancellations must not fail it.
   void MarkPublished() noexcept;
