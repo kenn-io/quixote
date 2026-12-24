@@ -203,8 +203,9 @@ struct KernelScratch {
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
   std::size_t next = 0;
-  // Lets the evaluation of one long row stop when its query is cancelled.
+  // Lets the evaluation of one long row, or of a very long expression, stop when its query is cancelled.
   const QueryState* query = nullptr;
+  uint32_t evaluated = 0;
   // What CastPart reads while a nested value is cast.
   const Vector* parts = nullptr;
 };

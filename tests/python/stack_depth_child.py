@@ -24,6 +24,18 @@ FORMS = {  # name: (SQL of a size, a size that has to run, its answer)
     "right-deep left join": (lambda n: "SELECT count(*) AS x FROM t a" + "".join(
         f" LEFT JOIN (t a{i}" for i in range(min(n, 200))) + "".join(
         f") ON a{i - 1 if i else ''}.k = a{i}.k AND a{i}.k < 3" for i in reversed(range(min(n, 200)))) + " WHERE a.k > 1", 15, 2),
+    # Deep parts of a step that changes in each round and of one that does not, and recursions in each other's steps
+    # and in a row.
+    "step": (lambda n: "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM " + "(SELECT k FROM " * n + "r"
+             + ") s WHERE k < 3" * n + ") SELECT max(k) AS x FROM r", 10, 3),
+    "kept part of a step": (lambda n: "WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT r.k + 1 FROM r JOIN (SELECT a.k FROM t a" + "".join(
+        f" JOIN t a{i} ON a.k = a{i}.k" for i in range(min(n, 100))) + ") j ON j.k = r.k WHERE r.k < 3) SELECT max(k) AS x FROM r", 40, 3),
+    "recursions in steps": (lambda n: "SELECT * FROM (" + "".join(
+        f"WITH RECURSIVE r{i}(k) AS (SELECT 1 UNION SELECT k + 1 FROM r{i} WHERE k < 3 AND k < (" for i in range(min(n, 30))) + "SELECT 4"
+        + "".join(f")) SELECT max(k) + 1 AS x FROM r{i}" for i in reversed(range(min(n, 30)))) + ") q", 5, 4),
+    "recursions in a row": (lambda n: "WITH RECURSIVE r0(k) AS (SELECT 1 UNION SELECT k + 1 FROM r0 WHERE k < 3)" + "".join(
+        f", r{i}(k) AS (SELECT k FROM r{i - 1} UNION SELECT k + 1 FROM r{i} WHERE k < 3)" for i in range(1, min(n, 100)))
+        + f" SELECT max(k) AS x FROM r{min(n, 100) - 1}", 15, 3),
     "fused": (lambda n: "WITH c0 AS (SELECT k FROM t)" + "".join(
         f", c{i + 1} AS (SELECT k + 1 AS k FROM c{i})" for i in range(n)) + f" SELECT max(k) AS x FROM c{n}", 1500, 1503),
 }
