@@ -2,6 +2,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "decimal_reduce.h"
 #include "masked_reduce.h"
@@ -416,6 +417,11 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
+    if (expr.type.is_nested() && KeepsKey(expr.op)) {
+      return DecodeKeys(budget, expr.type, 1, [&](size_t) -> StringValue {
+        return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
+      });
+    }
     if (expr.type.is_nested()) {
       return PackCells(budget, expr.type, 1, [&](size_t) {
         return state[c].count ? DecodeCell(expr.type, aggregate_storage.strings[state[c].sum]) : CellValue{};
