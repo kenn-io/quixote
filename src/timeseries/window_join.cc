@@ -213,8 +213,11 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   result.aggregates.include_start = start.included;
   result.aggregates.include_end = end.included;
 
-  auto inputs = BindInput(source.schema);
-  inputs.upstream = std::make_shared<BoundPlan>(source);
+  // If the values are computed by a projection, this picks its columns there, and is no stage of its own.
+  const bool fused = !source.aggregate && !source.ExtendsRows() && !source.single_row && source.order.empty() &&
+                     !source.row_limit && source.distinct == BoundPlan::Distinct::None;
+  auto inputs = fused ? source : BindInput(source.schema);
+  if (!fused) inputs.upstream = std::make_shared<BoundPlan>(source);
   auto values = std::exchange(inputs.values, {});
   inputs.schema.fields.clear();
   const auto add = [&](size_t column, std::string name) {
