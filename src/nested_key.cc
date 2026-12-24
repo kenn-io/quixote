@@ -421,13 +421,19 @@ Buffer Copy(const std::shared_ptr<QueryBudget>& budget, std::span<const std::byt
 }
 
 template <class Offset>
-Buffer Offsets(const std::shared_ptr<QueryBudget>& budget, std::span<const uint64_t> ends, const char* overflow) {
+Buffer Offsets(const std::shared_ptr<QueryBudget>& budget, std::span<const uint64_t> ends, const char* overflow,
+               const QueryState* query) {
   if (!ends.empty() && ends.back() > static_cast<uint64_t>(std::numeric_limits<Offset>::max()))
     throw EngineError(ErrorCode::ResourceLimit, overflow);
   auto out = MutableBuffer::Allocate(budget, CheckedSize(ends.size() + 1, sizeof(Offset)));
   auto* to = reinterpret_cast<Offset*>(out.data());
   *to++ = 0;
-  for (const auto end : ends) *to++ = static_cast<Offset>(end);
+  while (!ends.empty()) {
+    CheckCancelled(query);
+    const auto part = ends.first(std::min(ends.size(), kCheckBytes));
+    for (const auto end : part) *to++ = static_cast<Offset>(end);
+    ends = ends.subspan(part.size());
+  }
   return std::move(out).Freeze();
 }
 
@@ -441,8 +447,8 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level, const Qu
   if (type.has_list_offsets() || type.has_byte_offsets()) {
     out.offset_width = type.offset_width();
     out.offsets = out.offset_width == 8
-        ? Offsets<int64_t>(budget, level.ends, "nested value exceeds 64-bit offsets")
-        : Offsets<int32_t>(budget, level.ends, type.is_nested() ? "list exceeds 32-bit offsets" : "byte data exceeds 32-bit offsets");
+        ? Offsets<int64_t>(budget, level.ends, "nested value exceeds 64-bit offsets", query)
+        : Offsets<int32_t>(budget, level.ends, type.is_nested() ? "list exceeds 32-bit offsets" : "byte data exceeds 32-bit offsets", query);
   }
   std::pmr::vector<uint64_t>(level.ends.get_allocator()).swap(level.ends);
   if (type.is_nested()) {
