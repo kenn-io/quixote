@@ -1266,72 +1266,6 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
   }
 }
 
-// Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
-// if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
-bool State::HasSummary(const RowGroup& group) const {
-  if (summaries_.empty() || !group.rows) return false;
-  const auto& layout = plan_.Layout(group);
-  return std::ranges::all_of(summaries_, [&](const auto& summary) {
-    const auto type = layout.schema.fields[summary.column].type;
-    if (type.is_nested()) return false;
-    const auto stats = group.Column(summary.column);
-    if (summary.need.count && stats.null_count < 0) return false;
-    if (!summary.need.extremes) return true;
-    if (stats.null_count == group.rows) return !stats.lower && !stats.upper;
-    return type.has_byte_offsets() ? ExtremeStrings(stats, type).has_value()
-                                   : ExtremeNumbers(stats, layout.encodings[summary.column], type).has_value();
-  });
-}
-
-bool State::Summarize(Context& context) const {
-  const auto& group = plan_.metadata.groups[context.group];
-  if (context.split || !HasSummary(group)) return false;
-  const auto& layout = plan_.Layout(group);
-  auto& [extremes, present] = context.summary;
-  extremes.clear();
-  present.clear();
-  try {
-    for (const auto& [c, need] : summaries_) {
-      const auto type = layout.schema.fields[c].type;
-      const auto stats = group.Column(c);
-      const bool none = !need.extremes || stats.null_count == group.rows;
-      present.push_back(static_cast<uint64_t>(group.rows - std::max<int64_t>(stats.null_count, 0)));
-      if (type.has_byte_offsets()) {
-        const auto strings = none ? std::nullopt : ExtremeStrings(stats, type);
-        extremes.push_back(MakeStrings(budget_, 2, type.offset_width(), [&](size_t i) -> StringValue {
-          if (!strings) return std::nullopt;
-          return i ? strings->second : strings->first;
-        }));
-        continue;
-      }
-      const size_t width = ValueBitWidth(type) <= 8 ? 1 : ValueBitWidth(type) / 8;
-      auto values = MutableBuffer::Allocate(budget_, 2 * width);
-      std::memset(values.data(), 0, values.size());
-      if (none) {
-        auto validity = MutableBuffer::Allocate(budget_, 1);
-        validity.data()[0] = {};
-        extremes.emplace_back(std::move(values).Freeze(), std::move(validity).Freeze());
-        continue;
-      }
-      const auto numbers = ExtremeNumbers(stats, layout.encodings[c], type);
-      const auto store = [&]<class T>(T) {
-        const T pair[]{static_cast<T>(numbers->first), static_cast<T>(numbers->second)};
-        std::memcpy(values.data(), pair, sizeof(pair));
-      };
-      if (width == 1) store(int8_t{});
-      else if (width == 2) store(int16_t{});
-      else if (width == 4) store(int32_t{});
-      else if (width == 8) store(int64_t{});
-      else store(Int128{});
-      extremes.emplace_back(std::move(values).Freeze());
-    }
-  } catch (const EngineError& error) {
-    if (error.code() != ErrorCode::ResourceLimit) throw;
-    return false;  // Reading it stays within the budget.
-  }
-  return true;
-}
-
 bool State::ClaimRange(Context& context) {
   const auto ticket = next_ticket_.fetch_add(1, std::memory_order_relaxed);
   if (ticket >= plan_.metadata.groups.size() + boundaries_.size()) return false;
@@ -1544,6 +1478,72 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
     }
     if (!indexed) context.selection.reset();
   });
+  return true;
+}
+
+// Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
+// if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
+bool State::HasSummary(const RowGroup& group) const {
+  if (summaries_.empty() || !group.rows) return false;
+  const auto& layout = plan_.Layout(group);
+  return std::ranges::all_of(summaries_, [&](const auto& summary) {
+    const auto type = layout.schema.fields[summary.column].type;
+    if (type.is_nested()) return false;
+    const auto stats = group.Column(summary.column);
+    if (summary.need.count && stats.null_count < 0) return false;
+    if (!summary.need.extremes) return true;
+    if (stats.null_count == group.rows) return !stats.lower && !stats.upper;
+    return type.has_byte_offsets() ? ExtremeStrings(stats, type).has_value()
+                                   : ExtremeNumbers(stats, layout.encodings[summary.column], type).has_value();
+  });
+}
+
+bool State::Summarize(Context& context) const {
+  const auto& group = plan_.metadata.groups[context.group];
+  if (context.split || !HasSummary(group)) return false;
+  const auto& layout = plan_.Layout(group);
+  auto& [extremes, present] = context.summary;
+  extremes.clear();
+  present.clear();
+  try {
+    for (const auto& [c, need] : summaries_) {
+      const auto type = layout.schema.fields[c].type;
+      const auto stats = group.Column(c);
+      const bool none = !need.extremes || stats.null_count == group.rows;
+      present.push_back(static_cast<uint64_t>(group.rows - std::max<int64_t>(stats.null_count, 0)));
+      if (type.has_byte_offsets()) {
+        const auto strings = none ? std::nullopt : ExtremeStrings(stats, type);
+        extremes.push_back(MakeStrings(budget_, 2, type.offset_width(), [&](size_t i) -> StringValue {
+          if (!strings) return std::nullopt;
+          return i ? strings->second : strings->first;
+        }));
+        continue;
+      }
+      const size_t width = ValueBitWidth(type) <= 8 ? 1 : ValueBitWidth(type) / 8;
+      auto values = MutableBuffer::Allocate(budget_, 2 * width);
+      std::memset(values.data(), 0, values.size());
+      if (none) {
+        auto validity = MutableBuffer::Allocate(budget_, 1);
+        validity.data()[0] = {};
+        extremes.emplace_back(std::move(values).Freeze(), std::move(validity).Freeze());
+        continue;
+      }
+      const auto numbers = ExtremeNumbers(stats, layout.encodings[c], type);
+      const auto store = [&]<class T>(T) {
+        const T pair[]{static_cast<T>(numbers->first), static_cast<T>(numbers->second)};
+        std::memcpy(values.data(), pair, sizeof(pair));
+      };
+      if (width == 1) store(int8_t{});
+      else if (width == 2) store(int16_t{});
+      else if (width == 4) store(int32_t{});
+      else if (width == 8) store(int64_t{});
+      else store(Int128{});
+      extremes.emplace_back(std::move(values).Freeze());
+    }
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;  // Reading it stays within the budget.
+  }
   return true;
 }
 
