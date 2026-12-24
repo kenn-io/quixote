@@ -88,11 +88,15 @@ uint64_t Times(uint64_t a, uint64_t b) {
   return __builtin_mul_overflow(a, b, &product) ? UINT64_MAX : product;
 }
 
-// Counts how many rows a query over tables can have at most.
+// What a query over tables can give its threads to do, at most.
 class RowLimits {
  public:
   struct Limits {
     uint64_t rows, most;  // that a part gives, and that any step inside it gives or tests
+    // Into how many pieces the work is divided. A bound for rows is a bad measure for threads: 3,000 by 3,000
+    // rows can become 9 million, but the join hands out its left side in pieces of 4,096 rows, so one thread
+    // does it all. 63 others that look for work made that six times slower.
+    uint64_t pieces;
   };
   // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
   // not known here, and a function of the host may wait, so that other threads have to go on.
@@ -104,6 +108,7 @@ class RowLimits {
     Limits out{};
     if (input.table) {
       out.rows = input.table->num_rows();
+      out.pieces = Pieces(out.rows, 4096);
     } else if (input.join) {
       const auto left = Of(*input.join->left.input, *input.join->left.plan);
       if (!left) return {};
@@ -115,28 +120,33 @@ class RowLimits {
       if (!left) return {};
       const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
       if (!right) return {};
-      out = {Plus(left->rows, right->rows), std::max(left->most, right->most)};
+      out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces)};
     } else {
       return {};
     }
     // No step gives more rows than it reads, but an aggregate without keys gives one row for none. From the
     // last step to the first:
     uint64_t above = UINT64_MAX;
-    bool one = false;
+    bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->call) return {};
+      sorts = sorts || !stage->order.empty() || stage->window;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || (stage->aggregate && stage->keys.empty());
     }
     out.most = std::max({out.most, out.rows, uint64_t{one}});
+    // Sorting divides the rows that a join gives, however few pieces it read. Most joins give far fewer than
+    // they could, so only a few threads are for that. They sort millions of rows as fast as 64 do.
+    if (sorts) out.pieces = std::max(out.pieces, std::min<uint64_t>(4, Pieces(out.rows, kRowsPerContext)));
     out.rows = std::min(one ? 1 : out.rows, above);
     return out;
   }
 
  private:
+  static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);
-    Limits out{pairs, std::max(left.most, right.most)};
+    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces)};
     switch (join.type) {
       case JoinType::Inner: case JoinType::Cross: break;
       case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
@@ -145,7 +155,11 @@ class RowLimits {
       case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
       case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
     }
-    if (join.filter) out.most = std::max(out.most, pairs);
+    if (join.filter) {
+      // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
+      out.most = std::max(out.most, pairs);
+      out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
+    }
     return out;
   }
   size_t parts_left_ = 4096;
@@ -159,13 +173,18 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   const auto enough = [&](uint64_t rows, uint64_t rows_per_context) {
     return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
   };
-  if (data.input->table) return enough(data.input->table->num_rows(), 32768);
-  if (const auto limits = RowLimits().Of(*data.input, *data.plan)) return enough(limits->most, RowsPerContext());
+  if (data.input->table) return enough(data.input->table->num_rows(), kRowsPerContext);
+  if (const auto limits = RowLimits().Of(*data.input, *data.plan)) {
+    const uint64_t rows_per_context = RowsPerContext();
+    // Tests want contexts that race, also those that find nothing to do.
+    if (rows_per_context == kRowsPerContext) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
+    return enough(limits->most, rows_per_context);
+  }
   return contexts;
 }
 
 std::atomic<uint64_t>& RowsPerContext() {
-  static std::atomic<uint64_t> rows = 32768;
+  static std::atomic<uint64_t> rows = kRowsPerContext;
   return rows;
 }
 

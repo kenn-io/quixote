@@ -1235,16 +1235,29 @@ void QueriesOverFewRowsTakeFewThreads() {
   const auto join = [](const Query& a, const Query& b, JoinType type = JoinType::Inner) {
     return a.Join(b, {"x"}, {"x"}, type).Select({Col("x")});
   };
-  CHECK(contexts(join(few, few)) == 1 && contexts(join(few, some)) == 4 && contexts(join(some, some)) == 8);
-  CHECK(contexts(join(join(few, few), few)) == 8);
+  const auto twenty = table(20000);
+  CHECK(contexts(join(few, few)) == 1);
+  // These can become 400 million rows. By the rows that the join reads, two threads would be enough.
+  CHECK(contexts(join(twenty, twenty)) == 8);
+  // But a join hands out its rows in pieces of 4096, and each of these tables is one piece.
+  CHECK(contexts(join(some, some)) == 2 && contexts(join(join(some, some), some)) == 3 && contexts(join(twenty, some)) == 6);
+  // What sorts the rows of a join has more to do than these pieces show, if they can be many.
+  const auto numbered = [](const Query& rows) { return rows.Window({}, {{"x"}}, {RowNumber().Alias("n")}); };
+  CHECK(contexts(join(some, some).Sort({{"x"}})) == 4 && contexts(numbered(join(some, some))) == 4);
+  CHECK(contexts(join(some, some).Sort({{"x"}}).Limit(1)) == 4 && contexts(join(join(some, some).Sort({{"x"}}), few)) == 5);
+  CHECK(contexts(join(some, few).Sort({{"x"}})) == 4 && contexts(join(few, few).Sort({{"x"}})) == 1);
+  CHECK(contexts(some.UnionAll(some).Sort({{"x"}})) == 1 && contexts(join(twenty, twenty).Sort({{"x"}})) == 8);
+  // The pieces are smaller if a condition is to be tested. Without keys, they hold a number of pairs.
+  const auto less = Col("x").Less(Col("x_right"));
+  CHECK(contexts(twenty.Join(some, {"x"}, {"x"}, JoinType::Inner, less)) == 8);
+  CHECK(contexts(some.Join(some, {}, {}, JoinType::Inner, less)) == 8);
   CHECK(contexts(join(many, none)) == 2 && contexts(join(many, few).Limit(1)) == 8);
   // Rows without a partner stay in an outer join. A semi or anti join gives each row of one side at most once.
-  const auto twenty = table(20000);
   CHECK(contexts(join(twenty, none, JoinType::Left)) == 1 && contexts(join(twenty, twenty, JoinType::Full)) == 8);
   CHECK(contexts(join(twenty, none, JoinType::Full).UnionAll(join(none, twenty, JoinType::Full))) == 2);
   for (const auto type : {JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti})
     CHECK(contexts(join(twenty, twenty, type)) == 1);
-  CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, Col("x").Less(Col("x_right")))) == 8);
+  CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, less)) == 7);
 
   CHECK(contexts(few.UnionAll(few)) == 1 && contexts(twenty.UnionAll(twenty)) == 2 && contexts(twenty.Intersect(twenty)) == 2);
   // An aggregate without keys gives one row, also for none, and a limit no more than it says. What they read counts.
@@ -1256,7 +1269,7 @@ void QueriesOverFewRowsTakeFewThreads() {
     CHECK(contexts(pairs.Join(twenty, {}, {}, JoinType::Cross)) == 8);
     CHECK(contexts(one.Limit(0).Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")}).Join(few, {}, {}, JoinType::Cross)) <= 2);
   }
-  CHECK(contexts(join(some.Limit(10), some)) == 1 && contexts(join(some.Distinct(), some)) == 8);
+  CHECK(contexts(join(some.Limit(10), some)) == 1 && contexts(join(some.Distinct(), some)) == 2);
   CHECK(contexts(join(few, few).GroupBy({Col("x")}, {CountRows().Alias("n")}).Sort({{"x"}})) == 1);
 
   // The numbers of rows can be too large to multiply. No tables hold so many, but joins can.
@@ -1264,7 +1277,7 @@ void QueriesOverFewRowsTakeFewThreads() {
   for (int i = 0; i < 8; ++i) wide = join(wide, some);
   CHECK(contexts(wide) == 8 && contexts(wide.UnionAll(wide)) == 8);
   // An option can only take threads away.
-  CHECK(contexts(join(some, some), {.max_contexts = 3}) == 3 && contexts(join(few, few), {.max_contexts = 3}) == 1);
+  CHECK(contexts(join(twenty, twenty), {.max_contexts = 3}) == 3 && contexts(join(few, few), {.max_contexts = 3}) == 1);
 
   // Nobody knows how many rows these have.
   const auto stream = session.FromSource(std::make_shared<WaitingSource>(FixtureBatch(schema, {{1}})));

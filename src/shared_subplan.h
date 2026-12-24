@@ -56,11 +56,12 @@ struct QueryData {
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };
 
-// How many contexts run a query, unless `options` allow fewer: one for each 32,768 rows that a step of it can have at
-// most. A query over tables of a few rows then has one, and no other thread is woken to find nothing to do. All of
-// them where the number of rows is not certain.
+// Fewer rows are not worth another thread, which has to be woken for them.
+inline constexpr uint64_t kRowsPerContext = 32768;
+// How many contexts run a query, unless `options` allow fewer: one for each `kRowsPerContext` rows that a step of it can
+// have at most, but no more than there are pieces of work. All of them where that is not certain.
 std::size_t InputContexts(const QueryData& query, ExecutionOptions options);
-// Those 32,768 for joins and unions. The runtime of the native tests sets less, to have several contexts for few rows.
+// The same number for joins and unions. The runtime of the native tests sets less, to have several contexts for few rows.
 std::atomic<uint64_t>& RowsPerContext();
 
 struct HostFunction;
