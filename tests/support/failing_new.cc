@@ -2,6 +2,7 @@
 #include "failing_new.h"
 #include <cstdlib>
 #include <new>
+#include <utility>
 
 namespace {
 // Windows frees aligned allocations separately; elsewhere free() handles both.
@@ -15,7 +16,12 @@ void FreeAligned(void* ptr) noexcept {
 thread_local int remaining = -1;
 thread_local bool only_one = false;
 thread_local int failures = 0;
-void CheckAllocation() {
+thread_local std::size_t call_bytes = 0;
+thread_local void (*call_before)(void*) = nullptr;
+thread_local void* call_argument = nullptr;
+void CheckAllocation(std::size_t size) {
+  // Cleared first: the call may allocate too.
+  if (call_before && size >= call_bytes) std::exchange(call_before, nullptr)(call_argument);
   if (remaining == 0) {
     ++failures;
     if (only_one) remaining = -1;
@@ -27,14 +33,19 @@ void CheckAllocation() {
 void FailNewAfter(int count) noexcept { remaining = count; only_one = false; }
 void FailOneNewAfter(int count) noexcept { remaining = count; only_one = true; }
 int FailedNewCount() noexcept { return failures; }
+void CallBeforeNew(std::size_t bytes, void (*call)(void*), void* argument) noexcept {
+  call_bytes = bytes;
+  call_before = call;
+  call_argument = argument;
+}
 void* operator new(std::size_t size) {
-  CheckAllocation();
+  CheckAllocation(size);
   if (auto* ptr = std::malloc(size ? size : 1)) return ptr;
   throw std::bad_alloc();
 }
 void* operator new[](std::size_t size) { return ::operator new(size); }
 void* operator new(std::size_t size, std::align_val_t alignment) {
-  CheckAllocation();
+  CheckAllocation(size);
   void* ptr = nullptr;
   // PMR byte/bitmap containers can request alignment 1. posix_memalign also
   // requires a multiple of sizeof(void*); rounding up still meets the request.
