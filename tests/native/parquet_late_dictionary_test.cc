@@ -1,11 +1,20 @@
 // SPDX-License-Identifier: MIT
 // A reader that begins in the middle of a column chunk leaves a large dictionary
 // alone until a page needs it. The pages are built here to choose which ones do.
+#include "array_fixture.h"
 #include "check.h"
 #include "expression.h"
 #include "parquet/column.h"
+#include "parquet/file.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/error.h"
+#include "runtime_factory.h"
+#include "vendor/parquet/parquet_types.h"
+#include "vendor/thrift/protocol/TCompactProtocol.h"
+#include "vendor/thrift/transport/TBufferTransports.h"
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,9 +38,18 @@ void Varint(Bytes& out, uint64_t value) {
   out.push_back(value);
 }
 void Append(Bytes& out, const Bytes& more) { out.insert(out.end(), more.begin(), more.end()); }
-Bytes MakePage(int kind, int32_t values, int encoding, const Bytes& body) {
+// One literal, which is all that a valid Snappy page needs.
+Bytes Snappy(const Bytes& body) {
+  Bytes out;
+  Varint(out, body.size());
+  out.insert(out.end(), {61 << 2, uint8_t(body.size() - 1), uint8_t((body.size() - 1) >> 8)});
+  Append(out, body);
+  return out;
+}
+Bytes MakePage(int kind, int32_t values, int encoding, const Bytes& plain, bool snappy = false) {
+  const auto body = snappy ? Snappy(plain) : plain;
   Bytes page{0x15, uint8_t(kind * 2), 0x15};
-  Varint(page, body.size() * 2); page.push_back(0x15);
+  Varint(page, plain.size() * 2); page.push_back(0x15);
   Varint(page, body.size() * 2); page.insert(page.end(), {uint8_t(kind == Entries ? 0x4c : 0x2c), 0x15});
   Varint(page, (uint32_t(values) << 1) ^ uint32_t(values >> 31));
   page.insert(page.end(), {0x15, uint8_t(encoding * 2)});
@@ -46,16 +64,18 @@ Bytes Ints(const std::vector<int32_t>& values) {
   return out;
 }
 // Entry i is 100 + i.
-Bytes DictionaryPage(int32_t entries, int encoding = Plain) {
+Bytes DictionaryPage(int32_t entries, int encoding = Plain, bool snappy = false) {
   std::vector<int32_t> values;
   for (int32_t i = 0; i < entries; ++i) values.push_back(100 + i);
-  return MakePage(Entries, entries, encoding, Ints(values));
+  return MakePage(Entries, entries, encoding, Ints(values), snappy);
 }
 // One group of eight IDs of two bits, of which the page declares four.
-Bytes Coded(int a, int b, int c, int d) {
-  return MakePage(Data, kRows, Dictionary, {2, 3, uint8_t(a | b << 2 | c << 4 | d << 6), 0});
+Bytes Coded(int a, int b, int c, int d, bool snappy = false) {
+  return MakePage(Data, kRows, Dictionary, {2, 3, uint8_t(a | b << 2 | c << 4 | d << 6), 0}, snappy);
 }
-Bytes Values(int32_t first) { return MakePage(Data, kRows, Plain, Ints({first, first + 1, first + 2, first + 3})); }
+Bytes PlainPage(int32_t first, bool snappy = false) {
+  return MakePage(Data, kRows, Plain, Ints({first, first + 1, first + 2, first + 3}), snappy);
+}
 Bytes Chunk(std::initializer_list<Bytes> pages) {
   Bytes out;
   for (const auto& page : pages) Append(out, page);
@@ -68,6 +88,7 @@ struct Options {
   std::optional<int32_t> wanted;  // Skip pages whose entries all differ from it.
   std::vector<PageLocation> index;
   Codec codec = Codec::Uncompressed;
+  size_t quantum = SIZE_MAX;   // Bytes that the decoder handles before it pauses.
   Type type = Type::Int32;
 };
 struct Result {
@@ -100,10 +121,11 @@ Result Read(const Bytes& chunk, uint32_t rows, uint32_t begin, const Options& op
     PageInput input(budget, 0, chunk.size(), kFirstRead);
     reader.StartAt(begin, options.index.empty() ? 0 : input.UseRange(options.index, begin, rows));
     if (options.put_off) input.PutOffDictionary();
-    size_t quantum = SIZE_MAX;
+    size_t quantum = options.quantum;
     for (uint32_t row = begin; row < rows;) {
       do {
         while (!reader.Prepare(input, quantum)) {
+          quantum = options.quantum;
           while (input.pending()) {
             const auto target = input.read_buffer().first(std::min(options.step, input.read_size()));
             std::memcpy(target.data(), chunk.data() + input.read_offset(), target.size());
@@ -153,25 +175,29 @@ std::vector<PageLocation> Index(const Bytes& dictionary, const std::vector<Bytes
 }
 
 void ReadsOnFirstUse() {
-  const auto large = DictionaryPage(kEntries);
-  const std::vector<Bytes> pages{Coded(0, 1, 2, 3), Values(10), Coded(3, 2, 1, 0), Values(20), Coded(1, 1, 2, 2)};
-  auto chunk = large;
-  for (const auto& page : pages) Append(chunk, page);
   const std::string all = "100 101 102 103; 10 11 12 13; 103 102 101 100; 20 21 22 23; 101 101 102 102";
-  for (size_t step : {size_t(1), size_t(50), SIZE_MAX}) {
+  for (const Options& base : {Options{}, {.step = 1}, {.step = 50}, {.codec = Codec::Snappy}, {.codec = Codec::Snappy, .quantum = 16}}) {
+    const bool snappy = base.codec == Codec::Snappy;
+    const auto large = DictionaryPage(kEntries, Plain, snappy);
+    const std::vector<Bytes> pages{Coded(0, 1, 2, 3, snappy), PlainPage(10, snappy), Coded(3, 2, 1, 0, snappy),
+                                   PlainPage(20, snappy), Coded(1, 1, 2, 2, snappy)};
+    auto chunk = large;
+    for (const auto& page : pages) Append(chunk, page);
+    const auto last = Chunk({large, pages[0], pages[1], pages[3]});
     for (bool indexed : {false, true}) {
-      Options now{.put_off = false, .step = step}, late{.step = step};
+      auto now = base, late = base;
+      now.put_off = false;
       if (indexed) now.index = late.index = Index(large, pages);
       CHECK(Read(chunk, 20, 0, now).values == all);
       CHECK(Read(chunk, 20, 0, late).values == all);
       // From inside a page with indices, from a PLAIN page before one, and from the last page.
-      CHECK(Read(chunk, 20, 2, late).values == "102 103" + all.substr(15));
+      const auto inside = Read(chunk, 20, 2, late);
+      CHECK(inside.values == "102 103" + all.substr(15));
       CHECK(Read(chunk, 20, 5, late).values == "11 12 13" + all.substr(28));
       CHECK(Read(chunk, 20, 18, late).values == "102 102");
       // The first read brings the header of the dictionary and a part of it. No other byte is read twice.
-      CHECK(Read(chunk, 20, 2, late).bytes <= kFirstRead + chunk.size());
+      CHECK(inside.bytes <= kFirstRead + chunk.size());
       // No page of these rows needs the dictionary.
-      const auto last = Chunk({large, pages[0], pages[1], pages[3]});
       if (indexed) now.index = late.index = Index(large, {pages[0], pages[1], pages[3]});
       const auto skipped = Read(last, 12, 5, late), read = Read(last, 12, 5, now);
       CHECK(skipped.values == "11 12 13; 20 21 22 23" && read.values == skipped.values);
@@ -180,7 +206,7 @@ void ReadsOnFirstUse() {
     }
   }
   // A small dictionary comes with its header, and is there before any page asks.
-  const auto small = Chunk({DictionaryPage(4), pages[0], pages[1], pages[2]});
+  const auto small = Chunk({DictionaryPage(4), Coded(0, 1, 2, 3), PlainPage(10), Coded(3, 2, 1, 0)});
   const auto found = Read(small, 12, 5);
   CHECK(found.values == "11 12 13; 103 102 101 100" && found.bytes == small.size());
 }
@@ -201,7 +227,7 @@ void WidensNoReadOfADictionary() {
 
 void SkipsRejectedPages() {
   const auto large = DictionaryPage(kEntries);
-  const std::vector<Bytes> pages{Coded(0, 1, 2, 3), Values(10), Coded(3, 2, 1, 0), Values(20), Coded(1, 1, 2, 2)};
+  const std::vector<Bytes> pages{Coded(0, 1, 2, 3), PlainPage(10), Coded(3, 2, 1, 0), PlainPage(20), Coded(1, 1, 2, 2)};
   auto chunk = large;
   for (const auto& page : pages) Append(chunk, page);
   // 12 is no entry, so the pages with indices hold no match. The dictionary says so
@@ -214,7 +240,7 @@ void SkipsRejectedPages() {
 
 // A page that needs a damaged dictionary fails as it does without waiting.
 void DamagedDictionaries() {
-  const auto good = DictionaryPage(kEntries), coded = Coded(0, 1, 2, 3), plain = Values(10);
+  const auto good = DictionaryPage(kEntries), coded = Coded(0, 1, 2, 3), plain = PlainPage(10);
   const auto body = Ints(std::vector<int32_t>(kEntries, 7));
   const auto missing_values = MakePage(Entries, kEntries + 1, Plain, body);
   const auto packed = DictionaryPage(kEntries, BitPacked);
@@ -264,6 +290,90 @@ void DamagedDictionaries() {
   CHECK(Read(Chunk({packed, coded, plain}), 8, 5).values == "invalid: invalid Parquet dictionary encoding");
   CHECK(Read(Chunk({missing_values, coded, plain}), 8, 5).values == "11 12 13");
 }
+
+// A file of one Int32 column in one row group, held in memory.
+class MemoryFile final : public File {
+ public:
+  MemoryFile(const Bytes& chunk, const std::vector<PageLocation>& index, uint32_t rows) : bytes_{'P', 'A', 'R', '1'} {
+    namespace format = parquet_format;
+    namespace thrift = quixote_thrift::thrift;
+    Append(bytes_, chunk);
+    format::ColumnMetaData meta;
+    meta.__set_type(format::Type::INT32);
+    meta.__set_encodings({format::Encoding::PLAIN, format::Encoding::RLE, format::Encoding::RLE_DICTIONARY});
+    meta.__set_path_in_schema({"x"});
+    meta.__set_codec(format::CompressionCodec::UNCOMPRESSED);
+    meta.__set_num_values(rows);
+    meta.__set_total_uncompressed_size(chunk.size());
+    meta.__set_total_compressed_size(chunk.size());
+    meta.__set_dictionary_page_offset(4);
+    meta.__set_data_page_offset(4 + index.front().offset);
+    format::ColumnChunk column;
+    column.__set_meta_data(meta);
+    format::RowGroup group;
+    group.__set_columns({column});
+    group.__set_num_rows(rows);
+    group.__set_total_byte_size(chunk.size());
+    format::SchemaElement root, leaf;
+    root.__set_name("schema");
+    root.__set_num_children(1);
+    leaf.__set_name("x");
+    leaf.__set_type(format::Type::INT32);
+    leaf.__set_repetition_type(format::FieldRepetitionType::REQUIRED);
+    format::FileMetaData footer;
+    footer.__set_version(1);
+    footer.__set_schema({root, leaf});
+    footer.__set_num_rows(rows);
+    footer.__set_row_groups({group});
+    auto wire = std::make_shared<thrift::transport::TMemoryBuffer>();
+    thrift::protocol::TCompactProtocolT<thrift::transport::TMemoryBuffer> protocol(wire);
+    footer.write(&protocol);
+    const auto text = wire->getBufferAsString();
+    bytes_.insert(bytes_.end(), text.begin(), text.end());
+    for (unsigned shift = 0; shift < 32; shift += 8) bytes_.push_back(uint8_t(text.size() >> shift));
+    bytes_.insert(bytes_.end(), {'P', 'A', 'R', '1'});
+  }
+  int64_t size() const override { return bytes_.size(); }
+  bool CanReadAvailable() const noexcept override { return false; }
+  size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  void Read(int64_t offset, std::span<std::byte> out) const override {
+    std::memcpy(out.data(), bytes_.data() + offset, out.size());
+    std::lock_guard lock(mutex_);
+    reads.emplace_back(offset, offset + int64_t(out.size()));
+  }
+  mutable std::vector<std::pair<int64_t, int64_t>> reads;
+ private:
+  mutable std::mutex mutex_;
+  Bytes bytes_;
+};
+
+// Three threads share the row group. How many of them read all of the dictionary?
+void ScanPutsOffDictionaries() {
+  // Larger than the first read of a scan.
+  constexpr int32_t entries = PageInput::kLookahead / 4 + 1;
+  const auto large = DictionaryPage(entries);
+  struct Case { std::vector<Bytes> pages; std::vector<Cell> values; int readers; };
+  const Case cases[]{
+      {{Coded(0, 1, 2, 3), PlainPage(10), PlainPage(20)}, {100, 101, 102, 103, 10, 11, 12, 13, 20, 21, 22, 23}, 1},
+      {{Coded(0, 1, 2, 3), PlainPage(10), Coded(3, 2, 1, 0)}, {100, 101, 102, 103, 10, 11, 12, 13, 103, 102, 101, 100}, 2},
+  };
+  for (const auto& test : cases) {
+    auto chunk = large;
+    for (const auto& page : test.pages) Append(chunk, page);
+    const uint32_t rows = test.values.size();
+    auto file = std::make_shared<MemoryFile>(chunk, Index(large, test.pages), rows);
+    // With more memory for each thread a scan reads such a short column at once.
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+    Session session(runtime, 32 << 20);
+    auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kRows);
+    file->reads.clear();
+    const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan))
+        .Select({Col("x").Cast(Type::Int64)}).Collect({{}, 4});
+    CHECK(Values(result) == test.values);
+    const auto end = int64_t(4 + large.size());
+    CHECK(std::ranges::count_if(file->reads, [&](const auto& r) { return r.first < end && r.second >= end; }) == test.readers);
+  }
+}
 }
 
 int main() {
@@ -271,4 +381,5 @@ int main() {
   WidensNoReadOfADictionary();
   SkipsRejectedPages();
   DamagedDictionaries();
+  ScanPutsOffDictionaries();
 }
