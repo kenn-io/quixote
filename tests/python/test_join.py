@@ -1390,39 +1390,46 @@ def test_spilled_semi_join_ignores_the_size_of_other_build_columns(tmp_path, how
 WIDE = pa.schema([("k", pa.int64()), ("s", pa.string())])
 
 
-@pytest.mark.parametrize("case", ["left", "full", "anti with a filter", "semi with a filter", "right_semi", "inner without the text",
-                                  "right_anti without the text", "right with the text in a filter", "semi of a wide probe"])
+@pytest.mark.parametrize("case", ["left", "full", "anti with a filter", "semi with a filter", "right_semi", "inner",
+                                  "right_anti", "right with a filter", "semi of a wide probe"])
 def test_spilled_join_sizes_batches_by_the_columns_that_they_copy(tmp_path, case):
-    # The text of one side is long in every row. None of these batches holds a
-    # copy of it for each row, so they must not come row by row.
+    # One side has 200 rows with a long text. No result holds that text, so its
+    # rows must not come one by one. A sort by the text and a filter keep it in
+    # the input of the join.
     n, few = 160000, 200
-    how = case.split()[0]
     wide = pa.table([pa.array(range(few), pa.int64()), pa.array(["x" * (150 << 10)] * few)], schema=WIDE)
-    many = pa.table({"k": pa.array([i % few if how == "right_semi" else i for i in range(n)], pa.int64())})
+    many = pa.table({"k": pa.array(range(n), pa.int64())})
+    repeated = pa.table({"k": pa.array([i % few for i in range(n)], pa.int64())})
     text = qe.col("s") != "y"
     with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
-        long, short = (s.from_arrow(pa.Table.from_batches(t.to_batches(max_chunksize=m))) for t, m in ((wide, 4), (many, 2000)))
-        rest = s.from_arrow(pa.table([pa.array(range(few, n), pa.int64()), pa.array(["z"] * (n - few))], schema=WIDE))
-        both = qe.union_all([long, rest])
+        def source(table, rows):
+            return s.from_arrow(pa.Table.from_batches(table.to_batches(max_chunksize=rows)))
+
+        short, again = source(many, 2000), source(repeated, 2000)
+        rest = source(pa.table([pa.array(range(few, n), pa.int64()), pa.array(["z"] * (n - few))], schema=WIDE), 2000)
+        both = qe.union_all([source(wide, 4), rest])
         # Computed texts count toward the limit, so these few rows spill.
-        long = long.select("k", qe.col("s").concat("x").alias("s"))
-        query, rows = {
-            "left": lambda: (short.join(long, "k", how="left").filter(qe.col("s").is_null()).select("k"), n - few),
-            "full": lambda: (short.join(long, "k", how="full").filter(qe.col("s").is_null()).select("k"), n - few),
-            "anti with a filter": lambda: (short.join(long, "k", how="anti", filter=text), n - few),
-            "semi with a filter": lambda: (short.join(both, "k", how="semi", filter=text), n),
-            "right_semi": lambda: (short.join(long, "k", how="right_semi").select("k"), few),
-            "inner without the text": lambda: (short.join(both.distinct(), "k").select("k"), n),
-            "right_anti without the text": lambda: (short.limit(few).join(both.distinct(), "k", how="right_anti").select("k"), n - few),
-            "right with the text in a filter": lambda: (
-                short.limit(few).join(both, "k", how="right", filter=text).select("k", "k_right"), n),
-            "semi of a wide probe": lambda: (both.distinct().join(short, "k", how="semi").select("k"), n),
+        long = source(wide, 4).select("k", qe.col("s").concat("x").alias("s"))
+        nothing = short.filter(qe.col("k") < 0)
+        # The query, its rows, and the most batches. Each partition and each
+        # chunk of wide rows ends one.
+        query, rows, most = {
+            "left": lambda: (short.join(long, "k", how="left").filter(qe.col("s").is_null()).select("k"), n - few, 1000),
+            "full": lambda: (short.join(long, "k", how="full").filter(qe.col("s").is_null()).select("k"), n - few, 1000),
+            "anti with a filter": lambda: (short.join(long, "k", how="anti", filter=text), n - few, 1000),
+            # The filter does read the text of 200 pairs.
+            "semi with a filter": lambda: (short.join(both, "k", how="semi", filter=text), n, 1000),
+            "right_semi": lambda: (again.join(long.sort("s"), "k", how="right_semi").select("k"), few, 60),
+            "inner": lambda: (again.join(long.sort("s"), "k").select("k"), n, 1000),
+            "right_anti": lambda: (nothing.join(long.sort("s"), "k", how="right_anti").select("k"), few, 60),
+            "right with a filter": lambda: (
+                nothing.join(long, "k", how="right", filter=text).select("k", "k_right"), few, 60),
+            "semi of a wide probe": lambda: (both.sort("s").join(short, "k", how="semi").select("k"), n, 2000),
         }[case]()
         batches = [pa.record_batch(batch).num_rows for batch in query.stream(memory_limit="16 MiB")]
         assert rt.stats()["total_spilled_bytes"] > 0
     assert sum(batches) == rows
-    # A batch of the filter does hold the text, so 200 of them have one row.
-    assert len(batches) < n // 100 + few
+    assert len(batches) <= most, len(batches)
 
 
 @pytest.mark.parametrize("how", ["semi", "anti", "inner"])
