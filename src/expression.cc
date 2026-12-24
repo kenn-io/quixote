@@ -2451,6 +2451,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
           throw EngineError(ErrorCode::Invalid, "nth_value counts rows from one");
         fn.offset = static_cast<uint64_t>(node.value);
         fn.ignore_nulls = node.op == Op::AnyValue || node.length != 0;
+        SimplifyFrame(fn);
         field.type = value.field.type;
         field.nullable = true;
       } else {

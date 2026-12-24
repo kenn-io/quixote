@@ -147,6 +147,11 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {});
+  // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
+  // which take turns with running queries. `work` takes its tasks from a shared counter and
+  // returns when none is left. It must not throw on a helper. The caller waits only for
+  // helpers that have begun, and never for a thread to come free.
+  static void Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
 };
 }  // namespace detail
 }  // namespace quixote
