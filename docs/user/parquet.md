@@ -93,8 +93,8 @@ checks every string that a query takes from the file, and raises an error that
 names the column and the file. Damaged text that a query uses only in a filter,
 or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
 
-A decimal column of up to 18 digits must hold values that fit in 64 bits. A larger
-one in the file raises an error that names the column and the file.
+A decimal column of up to 18 digits must hold values that fit in 64 bits. If a query
+reads one that does not, it raises an error that names the column and the file.
 
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.

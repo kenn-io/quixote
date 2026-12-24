@@ -108,7 +108,7 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
 
 void ThrowTooLarge(const Type& decimal) {
   throw EngineError(ErrorCode::Invalid, "a value has more digits than its type " + decimal.ToString() +
-                                        " allows; cast the column to a decimal type with more digits");
+                                        " allows; cast the column to a decimal type with 38 digits");
 }
 
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round) {

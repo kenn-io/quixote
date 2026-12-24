@@ -5,6 +5,7 @@ decimal in 64 bits in many places. Every answer must be the exact one or an erro
 """
 from collections import Counter, defaultdict
 from decimal import Decimal
+from fractions import Fraction
 import re
 
 import pyarrow as pa
@@ -21,9 +22,9 @@ ROWS, GROUPS = 60_000, 20_000
 
 
 def raw(numbers, kind=TYPE):
-    """A decimal column with these unscaled numbers, which nobody checks."""
+    """A decimal column with these unscaled numbers, which nobody checks. Below a NULL there is a large one."""
     valid = pa.array([n is not None for n in numbers]).buffers()[1] if None in numbers else None
-    words = b"".join((n or 0).to_bytes(16, "little", signed=True) for n in numbers)
+    words = b"".join((2**64 + 5 if n is None else n).to_bytes(16, "little", signed=True) for n in numbers)
     return pa.Array.from_buffers(kind, len(numbers), [valid, pa.py_buffer(words)])
 
 
@@ -35,6 +36,12 @@ def quantile(values, which):
     return sorted(values)[max(0, -(-len(values) * which // 100) - 1)]
 
 
+def middle(values):
+    """Between two values the engine rounds toward zero."""
+    ordered, half = sorted(values), len(values) // 2
+    return ordered[half] if len(values) % 2 else int(Fraction(ordered[half - 1] + ordered[half], 2))
+
+
 # For each group its rows as (i, d) in the order of i, without nulls. `one` is the same for all rows, `g` has many values.
 AGGREGATES = {
     "sum(d)": lambda rows: sum(d for _, d in rows),
@@ -43,10 +50,13 @@ AGGREGATES = {
     "avg(d)": lambda rows: pytest.approx(sum(d for _, d in rows) / len(rows) / 100),
     "count(DISTINCT d)": lambda rows: len({d for _, d in rows}),
     "sum(DISTINCT d)": lambda rows: sum({d for _, d in rows}),
+    "median(d)": lambda rows: middle([d for _, d in rows]),
     "quantile_disc(d, 0.9)": lambda rows: quantile([d for _, d in rows], 90),
     "arg_max(i, d)": lambda rows: max(rows, key=lambda r: r[1])[0],
+    "arg_min(i, d)": lambda rows: min(rows, key=lambda r: r[1])[0],
     "arg_min(d, i)": lambda rows: rows[0][1],
     "first(d ORDER BY i, g) FILTER (WHERE d IS NOT NULL)": lambda rows: rows[0][1],
+    "string_agg(CAST(i AS VARCHAR), ' ' ORDER BY d) FILTER (WHERE d IS NOT NULL)": lambda rows: " ".join(str(i) for i, _ in sorted(rows, key=lambda r: r[1])),
     "first(i ORDER BY d DESC, i) FILTER (WHERE d IS NOT NULL)": lambda rows: max(rows, key=lambda r: (r[1], -r[0]))[0],
 }
 WINDOWS = {
@@ -59,9 +69,9 @@ WINDOWS = {
 
 @pytest.fixture(scope="module", params=[2**64, 2**62], ids=["beyond 64 bits", "within 64 bits"])
 def table(request):
-    """Different small numbers, and a few large ones that have the low bits of another number of their group."""
+    """Different small numbers, and a few large ones of either sign that have the low bits of another number of their group."""
     small = [i * 37 % 100_003 for i in range(ROWS)]
-    values = [None if i % 11 == 0 else request.param + small[(i + GROUPS) % ROWS] if i % 1000 == 3 else small[i] for i in range(ROWS)]
+    values = [None if i % 11 == 0 else (-1) ** (i // 1000) * request.param + small[(i + GROUPS) % ROWS] if i % 1000 == 3 else small[i] for i in range(ROWS)]
     columns = {"i": pa.array(range(ROWS), pa.int64()), "g": pa.array([i % GROUPS for i in range(ROWS)], pa.int64()),
                "one": pa.array([1] * ROWS, pa.int64()), "d": raw(values)}
     return pa.Table.from_batches(pa.table(columns).to_batches(max_chunksize=2000))
@@ -71,6 +81,10 @@ def table(request):
 def runtimes():
     with make_runtime(cpu_threads=1) as one, make_runtime(cpu_threads=4) as four:
         yield {1: one, 4: four}
+
+
+def fits(table):
+    return all(d is None or abs(number(d)) < 2**63 for d in table["d"].to_pylist())
 
 
 def answers(runtime, table, query, limit):
@@ -106,6 +120,7 @@ def test_every_aggregate_is_exact_or_an_error(runtimes, table, key, threads, lim
             assert (number(x) if isinstance(x, Decimal) else x) == want[k], (call, k)
     # These keep whole numbers or need none.
     assert not refused & {"min(d)", "max(d)", "arg_min(d, i)", *WINDOWS}
+    assert not refused or not fits(table)
 
 
 # Statements that group, compare or carry the value itself.
@@ -125,15 +140,29 @@ STATEMENTS = {
 def test_the_value_itself_is_exact_or_an_error(runtimes, table, query, threads, limit):
     got = answers(runtimes[threads], table, query, limit)
     if got is None:
-        assert "GROUP BY d" in query or "DISTINCT" in query
+        assert ("GROUP BY d" in query or "DISTINCT" in query) and not fits(table)
         return
     rows = list(zip(map(number, got["x"]), got["n"]))
     assert (rows if "ORDER BY" in query else sorted(rows, key=str)) == STATEMENTS[query]([number(d) for d in table["d"].to_pylist()])
 
 
-def write(path, numbers, declared=12, column=lambda values: values, **options):
-    """A file whose fields have 16 bytes, although the column says that it has few digits."""
-    pq.write_table(pa.table({"i": range(len(numbers)), "d": column(raw(numbers, pa.decimal128(38, 2)))}), path, store_schema=False, **options)
+@pytest.mark.parametrize("function", ["round", "trunc"])
+def test_rounding_to_more_places_than_the_type_has(runtimes, function):
+    """A number of the type has nothing left at this place, and one with more digits does."""
+    def run(value):
+        table = pa.table({"d": raw([value])})
+        with qe.Session(runtimes[1]) as session:
+            return pa.table(session.sql(f"SELECT {function}(d, -11) AS x FROM t", tables={"t": table}).collect()).column(0).to_pylist()
+
+    assert run(10**12 - 1) == run(-(10**12) + 1) == [0]
+    assert run(10**13) == [10**11] and run(-2 * 10**13) == [-2 * 10**11]
+    with pytest.raises(ValueError, match="overflow"):
+        run(2**64)
+
+
+def write(path, numbers, declared=12, digits=38, **options):
+    """A file whose fields have 10 to 16 bytes, although the column says that it has few digits."""
+    pq.write_table(pa.table({"i": range(len(numbers)), "d": raw(numbers, pa.decimal128(digits, 2))}), path, store_schema=False, **options)
     declare_precision(path, "d", declared)
     return str(path)
 
@@ -142,7 +171,7 @@ SMALL = [700, None, -5, 2**62, -(2**63), 2**63 - 1, 3] * 300
 
 
 @pytest.mark.parametrize("large", [2**64 + 700, -(2**64) - 5, 2**63, -(2**63) - 1])
-@pytest.mark.parametrize("options", [{"use_dictionary": True}, {"use_dictionary": False}, {"use_dictionary": False, "column_encoding": "BYTE_STREAM_SPLIT"}],
+@pytest.mark.parametrize("options", [{"digits": 38}, {"digits": 22, "use_dictionary": False}, {"digits": 30, "use_dictionary": False, "column_encoding": "BYTE_STREAM_SPLIT"}],
                          ids=["dictionary", "plain", "split"])
 def test_a_parquet_column_refuses_what_does_not_fit_64_bits(runtimes, tmp_path, large, options):
     message = re.escape("Parquet column \"d\" has a value with more digits than its type decimal128(12, 2) allows, in file ")

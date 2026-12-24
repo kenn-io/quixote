@@ -125,9 +125,9 @@ between numeric types; reducing a decimal's scale truncates toward zero. Use
 overflow fails; errors from the input expression still propagate.
 
 Quixote does not check that the values of a decimal column from Arrow have as few
-digits as its type allows. A larger value is taken as it is, and a query that
-cannot compute with it exactly raises an error. Cast such a column to a type with
-more digits first.
+digits as its type allows. A value with more digits is taken as it is, and a query
+that cannot compute with it exactly raises an error. Cast such a column to a type
+with 38 digits first.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
