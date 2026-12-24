@@ -2,7 +2,7 @@
 type: Reference
 title: "How we benchmark"
 description: "What we measure, how, and what must be true before we publish a benchmark number."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T11:05:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:10:00Z" }
 ---
 
 # How we benchmark
@@ -149,6 +149,35 @@ A laptop is never that quiet. There the other programs together may use two and 
 and nothing runs while somebody works on it. Its speed also changes with its temperature. So
 the page says how far its rounds are apart, which is how far to trust a total. We measure it with
 all its cores only, because somebody works on it during the day.
+
+## Is a difference of 1 to 3% real?
+
+This is about two versions of Quixote, for example before and after a change. Two builds of the
+same source differ by up to 3% on TPC-H if only the addresses of their code differ. So a small
+difference can be luck, even if it comes back in every round. More rounds with the same two
+builds only measure that luck more exactly.
+
+To find out:
+
+1. Build each version three or four times, and move its code a little each time. One line at
+   the end of `src/kernels_ext.cc` does that, with another number for each build:
+   `asm(".text\n.skip 21040, 0x90\n");`
+2. Run all builds in turns, in a new order every round, for 9 to 12 rounds. Four or five
+   queries are enough.
+3. Compare the mean over the builds of one version with the mean over those of the other, in
+   processor cycles if you can. How far the builds of one version lie apart tells you how far
+   to trust the difference.
+
+Count instructions too, with one thread. Then the count is exact, and more instructions are
+more work. With many threads it varies, because the order in which threads meet changes how much
+each of them groups. Equal instructions do not prove that nothing changed: lines that a query
+never runs can still make the compiler arrange a busy function worse. One change ran 0.3% more
+instructions and needed 1.6 to 4% more cycles, until its new lines moved into a function of
+their own.
+
+The bot that comments on pull requests (`benchmarks/tpch/pr_smoke.py`) starts with one build of
+each version. If a total or a query moves by more than its limit, it makes three more builds of
+each and judges by the mean over all of them.
 
 ## Answers and failures
 
