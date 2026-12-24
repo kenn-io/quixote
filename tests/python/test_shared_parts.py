@@ -42,6 +42,12 @@ def test_each_level_reads_the_one_below_twice(session, level, last):
     assert rows(session, chain(level, last)) == [(1, 2), (3, 4)]
 
 
+def test_a_result_that_doubles_with_each_level_can_be_cancelled(session):
+    # Nobody can cancel a query before its stream exists.
+    twice = "SELECT * FROM {c} UNION ALL SELECT * FROM {c}"
+    session.sql(chain(twice, "SELECT * FROM {c}")).stream().close()
+
+
 def joins(session, sql):
     return sum(op["name"] == "HashJoin" for op in session.sql(sql).collect(profile=True).profile.operators)
 
