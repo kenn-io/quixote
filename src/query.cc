@@ -124,15 +124,15 @@ class RowLimits {
     } else {
       return {};
     }
-    // No step gives more rows than it reads, but an aggregate without keys gives one row for none. From the
-    // last step to the first:
+    // No step gives more rows than it reads, but an aggregate without keys gives one row for none, and so does
+    // a subquery that stands for a value. From the last step to the first:
     uint64_t above = UINT64_MAX;
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->call) return {};
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
-      one = one || (stage->aggregate && stage->keys.empty());
+      one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
     }
     out.most = std::max({out.most, out.rows, uint64_t{one}});
     // Sorts and windows divide the rows that a join gives, which can be many more than it read. Most joins

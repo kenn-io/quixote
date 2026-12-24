@@ -1264,14 +1264,16 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, less)) == 7);
 
   CHECK(contexts(few.UnionAll(few)) == 1 && contexts(twenty.UnionAll(twenty)) == 2 && contexts(twenty.Intersect(twenty)) == 2);
-  // An aggregate without keys gives one row, also for none, and a limit no more than it says. What they read counts.
+  // An aggregate without keys gives one row, also for none, and so does a subquery that stands for a value.
+  // A limit gives no more than it says. What they read counts.
   const auto sum = many.Select({Col("x").Sum().Alias("s")});
   CHECK(contexts(sum) == 2 && contexts(sum.Join(few, {}, {}, JoinType::Cross)) == 2);
   for (const auto& nothing : {none, many.Limit(0)}) {
-    const auto one = nothing.Select({Col("x").Sum().Alias("s")});
-    const auto pairs = one.Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")});
-    CHECK(contexts(pairs.Join(twenty, {}, {}, JoinType::Cross)) == 8);
-    CHECK(contexts(one.Limit(0).Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")}).Join(few, {}, {}, JoinType::Cross)) <= 2);
+    for (const auto& one : {nothing.Select({Col("x").Sum().Alias("s")}), detail::QueryAccess::SingleRow(nothing).Select({Col("x").Alias("s")})}) {
+      const auto pairs = one.Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")});
+      CHECK(contexts(pairs.Join(twenty, {}, {}, JoinType::Cross)) == 8);
+      CHECK(contexts(one.Limit(0).Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")}).Join(few, {}, {}, JoinType::Cross)) <= 2);
+    }
   }
   CHECK(contexts(join(some.Limit(10), some)) == 1 && contexts(join(some.Distinct(), some)) == 2);
   CHECK(contexts(join(few, few).GroupBy({Col("x")}, {CountRows().Alias("n")}).Sort({{"x"}})) == 1);
@@ -1280,7 +1282,7 @@ void QueriesOverFewRowsTakeFewThreads() {
   auto wide = join(some, some);
   for (int i = 0; i < 8; ++i) wide = join(wide, some);
   CHECK(contexts(wide) == 8 && contexts(wide.UnionAll(wide)) == 8);
-  // An option can only take threads away.
+  // The option is an upper bound.
   CHECK(contexts(join(twenty, twenty), {.max_contexts = 3}) == 3 && contexts(join(few, few), {.max_contexts = 3}) == 1);
 
   // Nobody knows how many rows these have.
