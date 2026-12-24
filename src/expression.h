@@ -455,7 +455,7 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
-  // Not for a dictionary of single bytes. Two such keys are looked up by their bytes.
+  // Not for a dictionary of single bytes: a grouping by two such texts looks up the pair of bytes.
   bool single_bytes_as_text = false;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.

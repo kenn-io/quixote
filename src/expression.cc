@@ -2746,6 +2746,6 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
     projection.coded_text.push_back(projection.outputs[key->column]);
     needs_text[key->column] = true;  // Listed once.
   }
-  projection.single_bytes_as_text = plan.keys.size() == 2;
+  projection.single_bytes_as_text = plan.keys.size() == 2 && projection.coded_text.size() == 2;
 }
 }  // namespace quixote::detail
