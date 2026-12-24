@@ -341,6 +341,7 @@ void DecimalSlices() {
 void DecimalsBeyond64Bits() {
   const Field amount{"amount", Type::Decimal128(12, 2), true, {}};
   auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 4096);
+  using detail::Int128;
   constexpr size_t rows = 11;
   const Int128 beyond = Int128{1} << 64;
   uint32_t identity[rows];
