@@ -1422,6 +1422,107 @@ void SpillAtGroupMerge() {
   CHECK(std::filesystem::remove(path));
 }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+// Each context scans one batch of its own.
+struct BatchPerContext : quixote::detail::ScanPlan {
+  std::vector<Batch> batches;
+  mutable std::atomic<size_t> finished{0};
+  explicit BatchPerContext(std::vector<Batch> value) : batches(std::move(value)) {}
+  const Schema& schema() const override { return batches[0].schema(); }
+  struct State : quixote::detail::ScanState {
+    const BatchPerContext& input;
+    std::vector<uint64_t> positions;
+    std::vector<quixote::detail::Column> columns;
+    explicit State(const BatchPerContext& input)
+        : input(input), positions(input.batches.size()), columns(input.batches.size()) {}
+    std::optional<std::span<const quixote::detail::Column>> BorrowOutput(std::size_t, uint32_t) override { return {}; }
+    quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows,
+                                     quixote::detail::ScanWork&) override {
+      using namespace quixote::detail;
+      const auto& batch = input.batches[index];
+      auto& position = positions[index];
+      if (position == batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
+      const auto rows = std::min(max_rows, batch.num_rows() - position);
+      columns[index] = Columns(batch)[0];
+      columns[index].offset += position;
+      return {ScanStatus::Ready, {&columns[index], 1}, rows, (index << 32) + std::exchange(position, position + rows)};
+    }
+    quixote::detail::ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override {
+      throw std::runtime_error("unfiltered grouping requested hydration");
+    }
+  };
+  std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
+      const quixote::detail::ScanProjection&, std::size_t contexts,
+      std::span<const quixote::detail::ScanKeyFilter>) const override {
+    CHECK(contexts == batches.size());
+    return std::make_unique<State>(*this);
+  }
+};
+
+// One context has a batch that is large enough for arrays, and each of the others a small one. Their groups go into
+// those arrays at the end, whose keys come out in order. With many contexts that takes blocks of counters for 65,536
+// keys each. If there is no memory for them, the groups are written to disk instead.
+void SmallBatchesAtGroupMerge() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const auto path = MakeTestDirectory("quixote-small-batches");
+  constexpr size_t limit = 96 << 20, headroom = 96 << 10;
+  for (const size_t contexts : {3, 24}) {
+    std::vector<Batch> batches;
+    std::map<int64_t, int64_t> counts;
+    for (size_t context = 0; context < contexts; ++context) {
+      std::vector<Cell> keys(context ? 12 : 8000);
+      for (size_t i = 0; i < keys.size(); ++i) {
+        // Both ends of the range are in each batch, so that a small one has too few rows for it.
+        keys[i] = i == 0 ? 1 : i == 1 ? 300'000 : int64_t((i * 7919 + context * 104'729) % 300'000 + 1);
+        ++counts[*keys[i]];
+      }
+      const auto fixture = FixtureBatch(schema, {keys});
+      auto column = Columns(fixture)[0];
+      column.validity = {};
+      auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+      batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+    }
+    Rows expected;
+    for (const auto& [key, count] : counts) expected.push_back({key, count});
+    for (const bool pressure : {false, true}) {
+      auto runtime = MakeTestRuntime({1, 1, 128 << 20, path});
+      Session session(runtime, limit);
+      auto input = std::make_shared<BatchPerContext>(batches);
+      auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+      auto output = std::make_shared<OutputState>();
+      auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, contexts, limit).invoke;
+      bool merging = false;
+      auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+        MutableBuffer held;
+        if (!merging && input->finished == contexts) {
+          merging = true;
+          const auto used = state.budget()->state()->used.load();
+          CHECK(used + headroom < limit);
+          if (pressure) held = MutableBuffer::Allocate(state.budget(), limit - used - headroom);
+        }
+        const auto result = invoke(state, index);
+        return output->table ? InvokeResult::Finished : result;
+      }, {}, [output] { output->Fail(); }, contexts);
+      query->Wait();
+      CHECK(merging && output->table);
+      CHECK(SortedRows(*output->table) == expected);
+      Rows unsorted;  // Only arrays give their keys in order.
+      for (const auto& batch : output->table->batches()) {
+        const auto k = ColumnVector(Type::Int64, Columns(batch)[0], 0), c = ColumnVector(Type::Int64, Columns(batch)[1], 0);
+        for (uint64_t r = 0; r < batch.num_rows(); ++r)
+          unsorted.push_back({static_cast<int64_t>(ReadLane(k, r)), static_cast<int64_t>(ReadLane(c, r))});
+      }
+      const bool to_disk = pressure && contexts == 24;
+      CHECK((runtime->stats().total_spilled_bytes > 0) == to_disk);
+      if (!to_disk) CHECK(unsorted == expected);
+      CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+    }
+  }
+  CHECK(std::filesystem::remove(path));
+}
+#endif
+
 void MergeYieldsAndCancels(bool cancel) {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
@@ -4320,6 +4421,9 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "merge") {
       MergeAcrossManyContexts();
       SpillAtGroupMerge();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      SmallBatchesAtGroupMerge();
+#endif
       DistinctPrefixStreamClosedEarly();
       MergeInputsFreedBeforeOutput();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

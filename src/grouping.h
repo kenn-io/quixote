@@ -298,6 +298,12 @@ class GroupState {
   // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
   bool FitsDense(const GroupState& hashed) const;
   void AddToDense(const GroupState& hashed);
+  // What AddToDense can allocate at most.
+  size_t DenseBytesToCome() const {
+    if (dense_counts_.size() <= 1) return 0;
+    return std::ranges::count_if(dense_counts_, [](const auto& block) { return block.size() != kBlockKeys; }) *
+        kBlockKeys * sizeof(uint16_t);
+  }
   int64_t InternKey(std::string_view text);
   uint32_t MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid);
   struct KeyRange { int64_t low, high; size_t begin, end; };

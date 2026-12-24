@@ -1317,7 +1317,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
-                                     budget_->state()->limit / groups_.size() / 3, groups_.size())) {
+                                     std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
+                                     groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
@@ -2285,6 +2286,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   // The context whose arrays cover the groups of all others, if there is one. A context that only had small batches
   // has a hash table. Its few groups go into those arrays here, so that the others need no hash table for its sake.
+  // Without room for that, the merge goes on with hash tables, which it can write to disk.
   std::optional<size_t> GatherDense() {
     size_t widest = 0;
     const auto width = [&](size_t i) { return std::pair(groups_[i].state->DistinctWords(), groups_[i].state->size()); };
@@ -2297,6 +2299,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       hashed += group.state->size();
       if (hashed > target.size() || !target.FitsDense(*group.state)) return {};
     }
+    if (hashed && target.DenseBytesToCome() > GroupHeadroom() / 2) return {};
     if (hashed) for (auto& group : groups_) if (!target.CoversDistinct(*group.state)) {
       target.AddToDense(*group.state);
       group.state->Reset();
