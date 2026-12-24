@@ -187,6 +187,9 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   // like the column that it reads.
   std::vector<Expr> renamed;
   std::vector<std::string> output_names;
+  // Computes what the functions read together with the right rows, and not in a stage of its own.
+  std::vector<Expr> columns;
+  for (const auto& field : right.schema.fields) columns.push_back(Col(field.name));
   for (const auto& expression : aggregates) {
     const auto& node = ExprAccess::Get(expression);
     if (node.op != Op::Alias || node.name.empty())
@@ -198,9 +201,16 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     auto name = "aggregate" + std::to_string(renamed.size());
     const auto& taken = right.schema.fields;
     while (std::ranges::find(taken, name, &Field::name) != taken.end()) name += '_';
-    renamed.push_back(ExprAccess::Make(*node.left).Alias(std::move(name)));
+    auto function = *node.left;
+    if (function.left && function.left->op != Op::Column) {
+      auto input = "input of " + name;
+      while (std::ranges::find(taken, input, &Field::name) != taken.end()) input += '_';
+      columns.push_back(ExprAccess::Make(*function.left).Alias(input));
+      function.left = std::make_shared<const ExprNode>(ExprAccess::Get(Col(input)));
+    }
+    renamed.push_back(ExprAccess::Make(std::move(function)).Alias(std::move(name)));
   }
-  const auto windowed = BindWindow(right, keys, {{time}}, renamed, frame);
+  const auto windowed = BindWindow(BindSelect(right, columns), keys, {{time}}, renamed, frame);
   const auto& bound = *windowed.upstream->window;
   const auto& source = *windowed.upstream->upstream->upstream;  // Below the sort, with the values as columns.
   const auto& output = windowed.schema.fields;
