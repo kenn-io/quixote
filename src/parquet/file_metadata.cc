@@ -792,6 +792,11 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
   return nullptr;
 }
 
+bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
+              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  return !Excluding(file, group, filters, predicates);
+}
+
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr) {
   CheckStack();
   if (expr->op == Op::Not) return expr->left;
