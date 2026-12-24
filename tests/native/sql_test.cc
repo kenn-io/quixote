@@ -2601,14 +2601,13 @@ void JoinOrderingAndBuildFlipTests() {
     CHECK(IntValues(chk_res, 0) == (std::vector<std::optional<int64_t>>{3}));
 
     // Duplicate join-key deduplication: real a.k = b.k in EC plus same key in OR must
-    // emit only one join key pair (two __jk columns total, one per side).
+    // compare only one pair. Plain columns join under their own names, and a column
+    // that is compared a second time gets a __jk copy.
     auto dup_q = s.Sql(
         "SELECT or_a.k FROM or_a, or_b WHERE or_a.k = or_b.k AND "
         "((or_a.k = or_b.k AND or_a.y = 3) OR (or_a.k = or_b.k AND or_b.z = 5))");
     const std::string dup_plan = dup_q.Explain();
-    size_t jk_count = 0;
-    for (size_t pos = 0; (pos = dup_plan.find("__jk", pos)) != std::string::npos; pos += 4) ++jk_count;
-    CHECK(jk_count == 2);
+    CHECK(dup_plan.find("__jk") == std::string::npos);
   }
 
   // 9. Graph shapes: 4-cycle, disconnected components, and 14-table greedy fallback (N > 12).

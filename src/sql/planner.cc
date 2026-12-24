@@ -737,23 +737,39 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
   std::optional<std::pair<Relation, Relation>> inputs;
   if (residuals.empty() && !eqs.empty() && (!left.keys.empty() || !right.keys.empty())) inputs.emplace(left, right);
   std::vector<std::string> left_keys, right_keys;
-  if (!eqs.empty()) {
-    std::vector<Expr> lproj, rproj;
-    for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
-    for (const auto& c : right.columns) rproj.push_back(Col(c.physical));
-    for (const auto& [la, ra] : eqs) {
-      auto lb = BindExpr(st, la, left.columns);
-      auto rb = BindExpr(st, ra, right.columns);
-      auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
-      std::string lk = st.FreshCol("__jk");
-      std::string rk = st.FreshCol("__jk");
-      lproj.push_back(std::move(lu.expr).Alias(lk));
-      rproj.push_back(std::move(ru.expr).Alias(rk));
-      left_keys.push_back(std::move(lk));
-      right_keys.push_back(std::move(rk));
+  // A key that is a column of its input joins under its own name. Any other key is
+  // computed into a column that the join's output drops again.
+  std::vector<Expr> left_computed, right_computed;
+  auto add_key = [&](Expr key, const Relation& side, std::vector<std::string>& keys, std::vector<Expr>& computed) {
+    const auto& node = detail::ExprAccess::Get(key);
+    if (node.op == detail::Op::Column && std::ranges::find(keys, node.name) == keys.end() &&
+        std::ranges::find(side.columns, node.name, &ColumnRef::physical) != side.columns.end()) {
+      keys.push_back(node.name);
+      return;
     }
-    left.query = left.query.Select(std::move(lproj));
-    right.query = right.query.Select(std::move(rproj));
+    keys.push_back(st.FreshCol("__jk"));
+    computed.push_back(std::move(key).Alias(keys.back()));
+  };
+  for (const auto& [la, ra] : eqs) {
+    auto lb = BindExpr(st, la, left.columns);
+    auto rb = BindExpr(st, ra, right.columns);
+    auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
+    add_key(std::move(lu.expr), left, left_keys, left_computed);
+    add_key(std::move(ru.expr), right, right_keys, right_computed);
+  }
+  // Leave an input that already has exactly its columns as it is. A projection between
+  // two joins, even one that changes nothing but a name, is a pipeline stage of its own.
+  auto project = [](Relation& side, const std::vector<Expr>& computed) {
+    if (computed.empty() && std::ranges::equal(side.query.schema().fields, side.columns, {}, &Field::name,
+                                               &ColumnRef::physical)) return;
+    std::vector<Expr> columns;
+    for (const auto& c : side.columns) columns.push_back(Col(c.physical));
+    columns.insert(columns.end(), computed.begin(), computed.end());
+    side.query = side.query.Select(std::move(columns));
+  };
+  if (!eqs.empty()) {
+    project(left, left_computed);
+    project(right, right_computed);
   }
 
   std::vector<ColumnRef> combined = left.columns;
@@ -771,8 +787,8 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                      ? left.query.Join(right.query, {}, {}, JoinType::Cross, res_expr)
                      : left.query.Join(right.query, left_keys, right_keys, JoinType::Inner, res_expr);
 
-  // Drop temporary join key columns (__jk*) so combined schema matches `combined` exactly.
-  if (!left_keys.empty()) {
+  // Drop the computed keys, so that the output has exactly the columns of `combined`.
+  if (!left_computed.empty() || !right_computed.empty()) {
     std::vector<Expr> clean;
     clean.reserve(combined.size());
     for (const auto& c : combined) clean.push_back(Col(c.physical));
