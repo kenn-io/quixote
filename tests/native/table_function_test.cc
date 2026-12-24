@@ -15,6 +15,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <pthread.h>
+#endif
 #include "array_fixture.h"
 #include "batch.h"
 #include "failing_new.h"
@@ -573,6 +576,34 @@ void CancelReachesACall() {
   FAILS_WITH("unknown table or view: never", f.session.Sql("SELECT * FROM never"));
 }
 
+// glibc ends a thread by unwinding its stack. That is no exception, and C++ ends the process if a handler keeps it.
+// Python before 3.14 ends its threads this way when it shuts down.
+void ACallCanEndItsThread() {
+#if defined(__GLIBC__)
+  Fixture f;
+  f.session.RegisterTableFunction("acme_ends", {{}, [](const BindContext&, const Call&) -> Query { pthread_exit(nullptr); }});
+  struct Statement {
+    Session& session;
+    std::string sql;
+  };
+  for (const std::string sql : {"SELECT * FROM acme_ends()", "WITH a AS (SELECT * FROM acme_ends()) SELECT * FROM a",
+                                "SELECT t.* FROM range(3) r(k), LATERAL (SELECT * FROM acme_ends()) t", "CREATE TABLE never AS SELECT * FROM acme_ends()"}) {
+    Statement statement{f.session, sql};
+    pthread_t thread;
+    void* result = &f;
+    CHECK(pthread_create(&thread, nullptr, [](void* argument) -> void* {
+      auto& [session, text] = *static_cast<Statement*>(argument);
+      (void)session.Execute(text);
+      return argument;
+    }, &statement) == 0 && pthread_join(thread, &result) == 0);
+    CHECK(result == nullptr);  // It never came back from the call.
+  }
+  f.session.Cancel();  // finds no statement of the ended threads
+  CHECK(f.Run("SELECT count(*) FROM acme_sequence(3)") == Cells{3});
+  FAILS_WITH("unknown table or view: never", f.session.Sql("SELECT * FROM never"));
+#endif
+}
+
 void CyclesAreReported() {
   Fixture f;
   const auto calls = [&](const std::string& name, std::function<std::string(int64_t)> sql) {
@@ -715,7 +746,7 @@ int main() {
       {"errors", ErrorsOfTheHostStayAsTheyAre},  {"views", ViewsCallWhenRead},
       {"registration", RegistrationRules},       {"lifetime", FunctionsLiveInTheSessionAlone},
       {"no lock", CallsHoldNoLock},              {"cycles", CyclesAreReported},
-      {"cancel", CancelReachesACall},
+      {"cancel", CancelReachesACall},            {"end of the thread", ACallCanEndItsThread},
       {"parameters", ParametersTakeTheDeclaredTypes},
       {"run", ARunKeepsOnlyItsPlan},
   };
