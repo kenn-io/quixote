@@ -29,10 +29,7 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     if (decimal) {
       const Int128 value = ReadLane(v, row);
       if (interned) return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
-      // Two values that differ only above 64 bits must not share a group.
-      const auto lane = static_cast<int64_t>(value);
-      if (lane != value) throw EngineError(ErrorCode::Invalid, "group key overflow");
-      return lane;
+      return Lane64(value, expr.type);
     }
     const auto lane = ReadLane(v, row);
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
@@ -383,6 +380,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         continue;
       }
       const bool wide = WideAggregate(expr);
+      const auto [slots, width] = wide ? groups.DecimalSlots(c) : std::pair<DecimalSum*, size_t>{};
+      if (AccumulateLanes(expr, v, rows, selection, {ids, state + c, aggregates, slots, width, groups.aggregate_storage})) continue;
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {
         if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);

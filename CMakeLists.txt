@@ -87,7 +87,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels_ext.cc src/integer_ops.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
@@ -446,8 +446,10 @@ if(QUIXOTE_BUILD_ADBC)
     target_link_options(quixote_adbc_shared PRIVATE
       "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt")
   else()
+    # The driver stays in memory after dlclose(). It has objects that live until the process ends, and a thread
+    # of its own may still be on its last instructions.
     target_link_options(quixote_adbc_shared PRIVATE
-      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined")
+      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined" "LINKER:-z,nodelete")
   endif()
   set_target_properties(quixote_adbc_shared PROPERTIES LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.def")
@@ -833,6 +835,15 @@ if(BUILD_TESTING)
   target_link_libraries(cancel_token_test PRIVATE Quixote::core)
   add_test(NAME cancel_token COMMAND cancel_token_test)
   set_tests_properties(cancel_token PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(table_function_test tests/native/table_function_test.cc tests/support/failing_new.cc)
+  target_include_directories(table_function_test PRIVATE src tests/support)
+  target_link_libraries(table_function_test PRIVATE Quixote::core)
+  if(TARGET quixote_adbc)
+    target_link_libraries(table_function_test PRIVATE Quixote::adbc)
+    target_compile_definitions(table_function_test PRIVATE QUIXOTE_TEST_ADBC=1)
+  endif()
+  add_test(NAME table_function COMMAND table_function_test)
+  set_tests_properties(table_function PROPERTIES LABELS core TIMEOUT 20)
   add_executable(scalar_function_test tests/native/scalar_function_test.cc)
   target_include_directories(scalar_function_test PRIVATE src tests/support)
   target_link_libraries(scalar_function_test PRIVATE Quixote::interchange)

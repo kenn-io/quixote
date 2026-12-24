@@ -47,32 +47,17 @@ void VisitWidth(Type type, Visit visit) {
   }
 }
 template <class T>
-T Load(const Column& column, uint64_t row) {
+T LoadAt(const std::byte* values, uint64_t row) {
   T value;
-  std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(T), sizeof(T));
+  std::memcpy(&value, values + row * sizeof(T), sizeof(T));
   return value;
 }
 uint64_t FixedWord(Type type, const Column& column, uint64_t row) {
   uint64_t word = 0;
-  VisitWidth(type, [&]<class T>() { word = Load<T>(column, row); });
+  VisitWidth(type, [&]<class T>() { word = LoadAt<T>(column.values.data(), column.offset + row); });
   return word;
 }
 
-// The hash of the keys of a row, whose types are those of the key columns `own` of `schema`. A row with a null
-// key has none.
-std::optional<uint64_t> HashKeys(const Schema& schema, std::span<const size_t> own, std::span<const size_t> keys,
-                                 std::span<const Column> columns, uint64_t row) {
-  uint64_t hash = 0;
-  for (size_t k = 0; k < keys.size(); ++k) {
-    const auto& column = columns[keys[k]];
-    if (!Valid(column, row)) return {};
-    const auto type = schema.fields[own[k]].type;
-    const uint64_t word = type.has_byte_offsets() ? HashText64(TextAt(column, row))
-        : type == Type::Boolean ? BooleanAt(column, row) : FixedWord(type, column, row);
-    hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + word);
-  }
-  return hash;
-}
 // Compares keys without nulls.
 bool EqualKeys(const Schema& schema, std::span<const size_t> keys, std::span<const Column> columns, uint64_t row,
                std::span<const size_t> other_keys, std::span<const Column> others, uint64_t other) {
@@ -121,8 +106,13 @@ void MarkSeriesChanges(const Schema& schema, std::span<const size_t> keys, std::
         changed[i] |= BooleanAt(column, begin + i) != BooleanAt(column, begin + i - 1);
     } else {
       VisitWidth(type, [&]<class T>() {
-        for (size_t i = 1; i < changed.size(); ++i)
-          changed[i] |= Load<T>(column, begin + i) != Load<T>(column, begin + i - 1);
+        const auto* values = column.values.data() + (column.offset + begin) * sizeof(T);
+        T previous = LoadAt<T>(values, 0);
+        for (size_t i = 1; i < changed.size(); ++i) {
+          const T value = LoadAt<T>(values, i);
+          changed[i] |= value != previous;
+          previous = value;
+        }
       });
     }
     if (const auto* valid = ValidBits(column))
@@ -134,7 +124,8 @@ void MarkSeriesChanges(const Schema& schema, std::span<const size_t> keys, std::
 
 void ReadTimes(Type type, const Column& column, uint64_t begin, std::span<int64_t> times) {
   const auto copy = [&]<class T>() {
-    for (size_t i = 0; i < times.size(); ++i) times[i] = Load<T>(column, begin + i);
+    const auto* values = column.values.data() + (column.offset + begin) * sizeof(T);
+    for (size_t i = 0; i < times.size(); ++i) times[i] = LoadAt<T>(values, i);
   };
   const bool is_signed = !type.is_unsigned_integer();
   switch (ValueBitWidth(type)) {
@@ -151,9 +142,15 @@ void ReadTimes(Type type, const Column& column, uint64_t begin, std::span<int64_
 SeriesIndex::SeriesIndex(std::shared_ptr<BudgetResource> resource, const Schema& schema, SeriesColumns columns,
                          size_t task_rows, size_t lookup_rows)
     : resource_(std::move(resource)), schema_(schema), columns_(std::move(columns)), task_rows_(task_rows),
-      lookup_rows_(lookup_rows), batches_(resource_.get()), starts_(resource_.get()), views_(resource_.get()), chunks_(resource_.get()),
-      groups_(resource_.get()), tasks_(resource_.get()), times_(resource_.get()), rows_(resource_.get()),
-      ranges_(resource_.get()) {}
+      lookup_rows_(lookup_rows), text_keys_(resource_.get()), batches_(resource_.get()), starts_(resource_.get()),
+      views_(resource_.get()), chunks_(resource_.get()), groups_(resource_.get()), tasks_(resource_.get()),
+      times_(resource_.get()), rows_(resource_.get()), ranges_(resource_.get()) {
+  for (const auto key : columns_.keys) text_keys_.push_back(schema.fields[key].type.has_byte_offsets());
+}
+
+SeriesIndex::View::View(const Column& column)
+    : values(column.values.data()), valid(ValidBits(column)), offsets(column.offsets.data()), offset(column.offset),
+      offset_width(column.offset_width) {}
 
 void SeriesIndex::Append(const std::shared_ptr<QueryBudget>& budget, Batch batch) {
   if (!batch.num_rows()) return;
@@ -168,7 +165,7 @@ void SeriesIndex::Append(const std::shared_ptr<QueryBudget>& budget, Batch batch
       if (wide[c].value_width) wide[c] = GatherColumn(budget, schema_.fields[c], wide[c], all);
     batch = MakeSinkBatch(budget, schema_, batch.num_rows(), wide);
   }
-  for (const auto& column : Columns(batch)) views_.push_back({column.values.data(), ValidBits(column), column.offset});
+  for (const auto& column : Columns(batch)) views_.emplace_back(column);
   starts_.push_back(size_);
   size_ += static_cast<uint32_t>(batch.num_rows());
   batches_.push_back(std::move(batch));
@@ -289,10 +286,10 @@ bool SeriesIndex::NumberStretches(const std::function<bool()>& stopped) {
   std::array<uint32_t, Lookup::rows> numbers;
   size_t count = 0;
   const auto flush = [&] {
-    const auto first = static_cast<uint32_t>(dictionary_->keys.size());
+    const auto first = static_cast<uint32_t>(dictionary_->size());
     Number(*dictionary_, {rows.data(), count}, numbers.data(), *lookup);
     // Every stretch has a new key only if each one got a new number.
-    const bool all_new = dictionary_->keys.size() == first + count;
+    const bool all_new = dictionary_->size() == first + count;
     count = 0;
     return all_new;
   };
@@ -309,7 +306,7 @@ bool SeriesIndex::NumberStretches(const std::function<bool()>& stopped) {
   // Keys got their numbers in no particular order within a group of lookups.
   std::pmr::vector<Range> ordered(ranges_.size(), resource_.get());
   for (size_t i = 0; i < ordered.size(); ++i) {
-    const auto row = dictionary_->keys[i];
+    const auto row = dictionary_->rows[i];
     const auto position = starts_[row.batch] + row.row;
     ordered[i] = *std::ranges::lower_bound(ranges_, position, {}, &Range::begin);
   }
@@ -323,22 +320,30 @@ void SeriesIndex::Group(Chunk& chunk) {
   std::pmr::vector<uint8_t> changed(chunk.count, resource_.get());
   MarkSeriesChanges(schema_, columns_.keys, columns, chunk.row, changed);
   const std::span groups(groups_.data() + chunk.begin, chunk.count);
+  // A null in a key is a change, so the rows of a stretch have a null in it together or not at all.
+  std::pmr::vector<View> nullable(resource_.get());
+  for (const auto key : columns_.keys)
+    if (columns[key].validity.size()) nullable.emplace_back(columns[key]);
+  const auto has_keys = [&](uint32_t row) {
+    return std::ranges::all_of(nullable, [&](const View& view) { return bits::GetBit(view.valid, view.offset + row); });
+  };
   std::pmr::vector<Row> firsts(resource_.get());
   for (uint32_t i = 0; i < chunk.count; ++i)
-    if (changed[i] && std::ranges::all_of(columns_.keys, [&](size_t key) { return Valid(columns[key], chunk.row + i); }))
-      firsts.push_back({chunk.batch, chunk.row + i});
+    if (changed[i] && has_keys(chunk.row + i)) firsts.push_back({chunk.batch, chunk.row + i});
   Dictionary dictionary(resource_.get());
   const auto lookup = std::allocate_shared<Lookup>(ResourceAllocator<Lookup>(resource_), resource_.get());
   std::pmr::vector<uint32_t> numbers(firsts.size(), resource_.get());
   Number(dictionary, firsts, numbers.data(), *lookup);
-  chunk.keys = std::move(dictionary.keys);
+  chunk.keys = std::move(dictionary.rows);
   chunk.places.assign(chunk.keys.size(), 0);
+  const View times(time);
   size_t next = 0;
   uint32_t group = none;
   for (uint32_t i = 0; i < chunk.count; ++i) {
     if (changed[i]) group = next < firsts.size() && firsts[next].row == chunk.row + i ? numbers[next++] : none;
-    groups[i] = group != none && Valid(time, chunk.row + i) ? group : none;
-    if (groups[i] != none) ++chunk.places[group];
+    const bool placed = group != none && (!times.valid || bits::GetBit(times.valid, times.offset + chunk.row + i));
+    groups[i] = placed ? group : none;
+    if (placed) ++chunk.places[group];
   }
 }
 
@@ -353,7 +358,7 @@ void SeriesIndex::PlaceGroups(const std::function<bool()>& stopped) {
     const auto first = numbers.size();
     numbers.resize(first + chunk.keys.size());
     Number(*dictionary_, chunk.keys, numbers.data() + first, *lookup);
-    next.resize(dictionary_->keys.size());
+    next.resize(dictionary_->size());
     for (size_t i = 0; i < chunk.keys.size(); ++i) next[numbers[first + i]] += chunk.places[i];
   }
   uint32_t position = 0;
@@ -396,51 +401,139 @@ void SeriesIndex::Order(uint32_t series, std::pmr::vector<std::pair<int64_t, Row
   for (auto i = begin; i < end; ++i) std::tie(times_[i], rows_[i]) = scratch[i - begin];
 }
 
-void SeriesIndex::Match(const KeyRows& input, size_t count, Lookup& lookup) const {
-  for (size_t i = 0; i < count; ++i) {
-    const auto hash = input.own ? HashKeys(schema_, columns_.keys, input.keys, Columns(batches_[input.own[i].batch]), input.own[i].row)
-                                : HashKeys(schema_, columns_.keys, input.keys, input.columns, input.rows[i]);
-    lookup.valid[i] = hash.has_value();
-    lookup.hashes[i] = static_cast<uint32_t>(hash.value_or(0));
+void SeriesIndex::StartLoad(size_t count, Lookup& lookup) const {
+  const auto places = std::max<size_t>(1, columns_.keys.size()) * Lookup::rows;
+  if (lookup.words.size() < places) {
+    lookup.words.resize(places);
+    if (std::ranges::find(text_keys_, 1) != text_keys_.end()) lookup.texts.resize(places);
   }
+  std::fill_n(lookup.valid.begin(), count, uint8_t{1});
+}
+
+template <class Source>
+void SeriesIndex::Load(size_t key, size_t count, Lookup& lookup, Source at) const {
+  auto* words = lookup.words.data() + key * Lookup::rows;
+  const auto type = schema_.fields[columns_.keys[key]].type;
+  for (size_t i = 0; i < count; ++i) {
+    const auto [view, row] = at(i);
+    if (view->valid) lookup.valid[i] &= bits::GetBit(view->valid, view->offset + row);
+  }
+  if (text_keys_[key]) {
+    auto* texts = lookup.texts.data() + key * Lookup::rows;
+    for (size_t i = 0; i < count; ++i) {
+      const auto [view, row] = at(i);
+      if (!lookup.valid[i]) {
+        // The bytes of the text that was here before may be gone.
+        texts[i] = {}, words[i] = 0;
+        continue;
+      }
+      const auto begin = StringOffset(view->offsets, view->offset + row, view->offset_width);
+      const auto end = StringOffset(view->offsets, view->offset + row + 1, view->offset_width);
+      if (end == begin) texts[i] = {};
+      else texts[i] = {reinterpret_cast<const char*>(view->values) + begin, static_cast<size_t>(end - begin)};
+      words[i] = HashText64(texts[i]);
+    }
+  } else if (type == Type::Boolean) {
+    for (size_t i = 0; i < count; ++i) {
+      const auto [view, row] = at(i);
+      words[i] = bits::GetBit(reinterpret_cast<const uint8_t*>(view->values), view->offset + row);
+    }
+  } else {
+    VisitWidth(type, [&]<class T>() {
+      for (size_t i = 0; i < count; ++i) {
+        const auto [view, row] = at(i);
+        words[i] = LoadAt<T>(view->values, view->offset + row);
+      }
+    });
+  }
+}
+
+void SeriesIndex::Match(const Dictionary& dictionary, size_t count, Lookup& lookup) const {
+  std::array<uint64_t, Lookup::rows> hashes{};
+  for (size_t key = 0; key < columns_.keys.size(); ++key) {
+    const auto* words = lookup.words.data() + key * Lookup::rows;
+    for (size_t i = 0; i < count; ++i) hashes[i] = Mix(hashes[i] + UINT64_C(0x9e3779b97f4a7c15) + words[i]);
+  }
+  for (size_t i = 0; i < count; ++i) lookup.hashes[i] = static_cast<uint32_t>(hashes[i]);
   const auto rows = static_cast<int>(count);
-  const auto& table = input.dictionary.table;
+  const auto& table = dictionary.table;
+  Matching matching{dictionary, lookup, text_keys_};
   table.prefetch_blocks(rows, lookup.hashes.data());
   table.early_filter(rows, lookup.hashes.data(), lookup.matches.data(), lookup.slots.data());
   table.find(rows, lookup.hashes.data(), lookup.matches.data(), lookup.slots.data(), lookup.ids.data(),
-             &lookup.workspace, Compare, const_cast<KeyRows*>(&input));
+             &lookup.workspace, Compare, &matching);
 }
 
+// Nulls have no place in the table, but a row with one may meet a key by chance. The caller leaves it out.
 void SeriesIndex::Compare(int count, const uint16_t* selection, const uint32_t* ids, uint32_t* mismatches, uint16_t* out,
                           void* context) {
-  const auto& input = *static_cast<const KeyRows*>(context);
-  const auto& index = input.index;
-  *mismatches = 0;
-  for (int i = 0; i < count; ++i) {
-    const auto lane = selection ? selection[i] : static_cast<uint16_t>(i);
-    const auto first = input.dictionary.keys[ids[lane]];
-    const auto columns = input.own ? Columns(index.batches_[input.own[lane].batch]) : input.columns;
-    const auto row = input.own ? input.own[lane].row : input.rows[lane];
-    const bool valid = std::ranges::all_of(input.keys, [&](size_t key) { return Valid(columns[key], row); });
-    if (!valid || !EqualKeys(index.schema_, index.columns_.keys, Columns(index.batches_[first.batch]), first.row,
-                             input.keys, columns, row))
-      out[(*mismatches)++] = lane;
+  const auto& [dictionary, lookup, texts] = *static_cast<const Matching*>(context);
+  const auto keys = texts.size();
+  uint32_t missed = 0;
+  const auto compare = [&](auto equal) {
+    for (int i = 0; i < count; ++i) {
+      const auto lane = selection ? selection[i] : static_cast<uint16_t>(i);
+      out[missed] = lane;
+      missed += !equal(lane, size_t{ids[lane]});
+    }
+  };
+  if (keys == 1 && !texts[0]) {
+    compare([words = lookup.words.data(), known = dictionary.words.data()](size_t lane, size_t id) {
+      return words[lane] == known[id];
+    });
+  } else {
+    compare([&](size_t lane, size_t id) {
+      for (size_t key = 0; key < keys; ++key) {
+        const auto place = key * Lookup::rows + lane, known = id * keys + key;
+        if (lookup.words[place] != dictionary.words[known]) return false;
+        if (texts[key] && lookup.texts[place] != dictionary.texts[known]) return false;
+      }
+      return true;
+    });
   }
+  *mismatches = missed;
 }
 
 void SeriesIndex::Number(Dictionary& dictionary, std::span<const Row> rows, uint32_t* numbers, Lookup& lookup) const {
+  const auto width = schema_.fields.size();
+  const auto keys = columns_.keys.size();
+  struct Adding {
+    Matching matching;
+    Dictionary& dictionary;
+    const Row* rows;
+  };
   for (size_t begin = 0; begin < rows.size(); begin += lookup_rows_) {
     const auto count = std::min(lookup_rows_, rows.size() - begin);
-    KeyRows input{*this, dictionary, columns_.keys, {}, nullptr, rows.data() + begin, &dictionary.keys};
-    Match(input, count, lookup);
+    const auto* first = rows.data() + begin;
+    StartLoad(count, lookup);
+    for (size_t key = 0; key < keys; ++key) {
+      const auto* views = views_.data() + columns_.keys[key];
+      Load(key, count, lookup, [&](size_t i) {
+        return std::pair{views + size_t{first[i].batch} * width, uint64_t{first[i].row}};
+      });
+    }
+    Match(dictionary, count, lookup);
     uint32_t absent = 0;
     for (size_t i = 0; i < count; ++i)
       if (!swiss_util::GetBit(lookup.matches.data(), i)) lookup.absent[absent++] = static_cast<uint16_t>(i);
+    Adding adding{{dictionary, lookup, text_keys_}, dictionary, first};
     dictionary.table.map_new_keys(absent, lookup.absent.data(), lookup.hashes.data(), lookup.ids.data(),
-        &lookup.workspace, Compare, [](int added, const uint16_t* selection, void* context) {
-          const auto& input = *static_cast<KeyRows*>(context);
-          for (int i = 0; i < added; ++i) input.added->push_back(input.own[selection[i]]);
-        }, &input);
+        &lookup.workspace,
+        [](int n, const uint16_t* selection, const uint32_t* ids, uint32_t* mismatches, uint16_t* out, void* context) {
+          Compare(n, selection, ids, mismatches, out, &static_cast<Adding*>(context)->matching);
+        },
+        [](int added, const uint16_t* selection, void* context) {
+          auto& [matching, dictionary, rows] = *static_cast<Adding*>(context);
+          for (int i = 0; i < added; ++i) {
+            const auto lane = selection[i];
+            dictionary.rows.push_back(rows[lane]);
+            for (size_t key = 0; key < matching.texts.size(); ++key)
+              dictionary.words.push_back(matching.lookup.words[key * Lookup::rows + lane]);
+            if (!matching.lookup.texts.empty())
+              for (size_t key = 0; key < matching.texts.size(); ++key)
+                dictionary.texts.push_back(matching.lookup.texts[key * Lookup::rows + lane]);
+          }
+        }, &adding);
     std::copy_n(lookup.ids.begin(), count, numbers + begin);
   }
 }
@@ -453,7 +546,12 @@ void SeriesIndex::Find(std::span<const size_t> keys, std::span<const Column> col
   }
   for (size_t begin = 0; begin < rows.size(); begin += lookup_rows_) {
     const auto count = std::min(lookup_rows_, rows.size() - begin);
-    Match({*this, *dictionary_, keys, columns, rows.data() + begin}, count, lookup);
+    StartLoad(count, lookup);
+    for (size_t key = 0; key < keys.size(); ++key) {
+      const View view(columns[keys[key]]);
+      Load(key, count, lookup, [&](size_t i) { return std::pair{&view, rows[begin + i]}; });
+    }
+    Match(*dictionary_, count, lookup);
     for (size_t i = 0; i < count; ++i)
       series[begin + i] = lookup.valid[i] && swiss_util::GetBit(lookup.matches.data(), i) ? lookup.ids[i] : none;
   }
