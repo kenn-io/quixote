@@ -1366,6 +1366,33 @@ void WindowRangesLeaveInAnyOrder(bool partitioned, size_t room) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Eight threads, ranges of five rows, and totals that pass from range to range. The grouping needs no order. So ranges
+// finish far ahead of others that still wait for their totals.
+void RunningTotalsBelowAGrouping() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({8, 1, 1 << 30});
+  Session session(runtime, 1 << 30);
+  const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kRows = 2000;
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows; row += 50) {
+    std::vector<Cell> v;
+    for (int64_t i = row; i < row + 50; ++i) v.push_back(i);
+    batches.push_back(FixtureBatch(schema, {std::vector<Cell>(50, 1), v}));
+  }
+  const auto input = Table::FromBatches(schema, std::move(batches));
+  for (size_t round = 0; round < 20; ++round) {
+    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"v"}}, {Col("v").Sum().Alias("s"), DenseRank().Alias("r")})
+        .GroupBy({Col("one")}, {Col("s").Sum(), Col("r").Sum(), Col("r").CountDistinct()}).Collect();
+    CHECK(Values(result, 1) == (std::vector<Cell>{(kRows - 1) * kRows * (kRows + 1) / 6}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{kRows * (kRows + 1) / 2}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{kRows}));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // A partition that fills several batches is a range too. The context that takes it leaves the input
 // after it to the others. That does not hold for a function that can write a long string for every
 // row: nobody knows what memory that needs, so its context takes all that follows.
@@ -3909,6 +3936,7 @@ int main() {
     WindowRangesLeaveInAnyOrder(partitioned, 100);
     WindowRangesLeaveInAnyOrder(partitioned, 1);
   }
+  RunningTotalsBelowAGrouping();
   LargePartitionLeavesTheRestToOthers(false);
   LargePartitionLeavesTheRestToOthers(true);
   LargePartitionNeedsRoomForItsFunctions(true);
