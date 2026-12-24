@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Random regular expressions and replacements, compared with DuckDB."""
 import random
+import re
 
 import duckdb
 import pyarrow as pa
@@ -46,7 +47,7 @@ def test_many_texts_match_duckdb(seed):
     # After some text the matcher goes on with a table of states, for each batch anew.
     state = random.Random(100 + seed)
     fixed = ["", "abc", "^abc", "x$", "^$", "é", "a\nb", "ab|cx", "[a-c]+x", ".*a.*b", "(?s).*a.*b$", "(?i)sk", "(?i)s+k", "(?m)^a", "(?m)b$",
-             "(?m)^$", "(?m)$\n^a", "a$|^b", "[ab]*a[ab]{12}", r"\d+ ", "и+[^a]", "(?i)^k|s$"]
+             "(?m)^$", "(?m)$\n^a", "(?m)$^", "(?m)b\n$^", "a$|^b", "[ab]*a[ab]{12}", r"\d+ ", "и+[^a]", "(?i)^k|s$"]
     values = [None if state.random() < 0.02 else "".join(state.choices(LETTERS if i % 3 else ["a", "b", "\n"], k=state.choice([0, 1, 2, 3, 5, 8, 20, 60])))
               for i in range(1500)]
     source = pa.record_batch({"s": pa.array(values, pa.string())})
@@ -65,17 +66,19 @@ def test_many_texts_match_duckdb(seed):
     assert found > 40
 
 
-def test_a_table_that_does_not_fit_the_limit_is_not_needed():
-    values = ["ab" * 40, "ba" * 30 + "c"] * 2000
-    pattern = "[ab]*a[ab]{14}c"  # Needs very many states.
+def test_a_pattern_with_too_many_states():
+    # Which of the last 15 letters were an a makes a state each. The table is full at some point, or, with the
+    # small limit, there is no memory for more of it. The answers come without it then.
+    state = random.Random(5)
+    values = ["".join(state.choices("ab", k=60)) + state.choice(["c", ""]) for _ in range(3000)]
+    pattern = "[ab]*a[ab]{14}c"
+    expected = [re.search(pattern, value) is not None for value in values]
+    assert 500 < sum(expected) < 1000
     with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
-        def answer(limit):
+        for limit in ("64 MiB", "64 KiB"):
             source = session.from_arrow(pa.record_batch({"s": values}))
-            return pa.table(source.select(qe.col("s").regexp_like(pattern).alias("r")).collect(memory_limit=limit))["r"].to_pylist()
-
-        expected = [value.endswith("c") for value in values]
-        assert answer("64 MiB") == expected
-        assert answer("300 KiB") == expected
+            result = source.select(qe.col("s").regexp_like(pattern).alias("r")).collect(memory_limit=limit)
+            assert pa.table(result)["r"].to_pylist() == expected, limit
 
 
 @pytest.mark.parametrize("seed", range(4))
