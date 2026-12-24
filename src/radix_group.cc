@@ -692,15 +692,8 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
             uint64_t lane = 0x9e3779b97f4a7c15ULL;
             if (IsValid(v, ri)) {
               const Int128 raw = ReadLane(v, ri);
-              int64_t val = 0;
-              if (is_dec) {
-                val = static_cast<int64_t>(raw);
-                if (val != raw) throw EngineError(ErrorCode::Invalid, "group key overflow");
-              } else if (is_float) {
-                val = expr.type == Type::Float32 ? FloatKey(Float32Value(raw)) : FloatKey(FloatValue(raw, expr.type));
-              } else {
-                val = static_cast<int64_t>(raw);
-              }
+              const int64_t val = !is_float ? Lane64(raw, expr.type)
+                                  : expr.type == Type::Float32 ? FloatKey(Float32Value(raw)) : FloatKey(FloatValue(raw, expr.type));
               std::byte* dst = rows_base + r * stride;
               SetValidBit(dst, c);
               std::memcpy(dst + slot.offset, &val, sizeof(int64_t));
@@ -839,7 +832,7 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         for (size_t r = 0; r < n; ++r) {
           const uint64_t ri = row_at(r);
           if (IsValid(v, ri)) {
-            const int64_t val = static_cast<int64_t>(ReadLane(v, ri));
+            const int64_t val = Lane64(ReadLane(v, ri), expr.left->type);
             std::byte* dst = rows_base + r * stride;
             SetValidBit(dst, bit_idx);
             std::memcpy(dst + slot.offset, &val, sizeof(int64_t));

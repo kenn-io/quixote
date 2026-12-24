@@ -1,5 +1,4 @@
 import os
-import sys
 from decimal import Decimal
 
 import pyarrow as pa
@@ -443,8 +442,9 @@ def test_narrow_writer_tight_budget(tmp_path, workers):
 def test_single_column_sink_tiny_session_grant(tmp_path):
     source = pa.record_batch({"k": pa.array(range(64001), type=pa.int64())})
     path = tmp_path / "small.parquet"
-    # Measured needs: 8859 bytes on Linux. Windows (MSVC's standard library) needed 256 more when last measured.
-    limit = 9344 if sys.platform == "win32" else 8960
+    # Less than half of the 32 KiB of values in a row group. The query needs about 9 KiB, and some bytes more with
+    # every member that a stage of a query gets.
+    limit = 12 << 10
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit=limit) as s:
         s.from_arrow(source).sink_parquet(path, compression="uncompressed",
                                           row_group_rows=4096, page_rows=257)

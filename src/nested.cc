@@ -394,8 +394,8 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     const auto& item = from.fields().front().type;
     Vector items;
     // The elements of a column are read where they are. But if a filter left few of them, these are
-    // collected first, so that the others cost neither time nor memory.
-    const auto* column = value.nested_column;
+    // collected first, so that the others cost neither time nor memory. A column without rows may have no offsets.
+    const auto* column = count ? value.nested_column : nullptr;
     const auto first = column ? StringOffset(*column, value.offset) : 0;
     if (column) {
       elements = StringOffset(*column, value.offset + count) - first;

@@ -1191,7 +1191,9 @@ Schema ExecuteSchema(StatementState& st) {
   }
   if (row.size() < stmt.param_count) {
     auto types = sql::InferParameterTypes(*st.connection->session, stmt);
+    const size_t given = row.size();
     row.resize(stmt.param_count);
+    for (size_t i = given; i < row.size(); ++i) row[i].unknown = true;
     for (size_t i = 0; i < types.size(); ++i) {
       if (row[i].is_null) row[i].type = types[i].value_or(Type::Int32);
     }

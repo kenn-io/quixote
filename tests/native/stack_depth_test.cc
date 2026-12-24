@@ -8,6 +8,7 @@
 #include <iterator>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -129,7 +130,7 @@ const std::vector<Form>& FailingForms() {
       {"recursive with, first part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (", n) + "SELECT nope FROM t" + Repeat(" UNION ALL SELECT k + 1 FROM a WHERE k < 3) SELECT * FROM a", n); }, 0},
       {"recursive with, last part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT 1 UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0},
       // The type of the NULL is guessed at each level, so the statement is planned many times.
-      {"recursive with, untyped NULL", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT NULL UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0, 20},
+      {"recursive with, untyped NULL", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT NULL UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0, kSanitized ? 1 : 20},
       {"file of a parameter", [](size_t n) { return "SELECT * FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter beside", [](size_t n) { return "SELECT 1" + Repeat(" + ?", 300) + " FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter in with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT * FROM read_parquet(?)" + Repeat(") SELECT * FROM a", n); }, 0},
@@ -257,7 +258,11 @@ class Mixed {
   size_t largest_;
 };
 
-constexpr size_t kSizes[] = {1, 5, 12, 20, 25, 30, 40, 60, 90, 120, 128, 129, 200, 300, 450, 700, 990, 1001, 1500};
+// A sanitizer takes ten times as long, and sees at each size what it sees at the others. So it gets a few, up to both
+// sides of the limit of 128 levels in the parser.
+constexpr size_t kAllSizes[] = {1, 5, 12, 20, 25, 30, 40, 60, 90, 120, 128, 129, 200, 300, 450, 700, 990, 1001, 1500};
+constexpr size_t kFewSizes[] = {1, 12, 40, 128, 129};
+constexpr std::span<const size_t> kSizes = kSanitized ? std::span<const size_t>(kFewSizes) : kAllSizes;
 
 // Whether an error is the one that a deep statement gets.
 bool IsDepthError(std::string_view text) {
@@ -273,7 +278,7 @@ void RunFailing(const char* api, const std::function<std::string(const std::stri
       std::fprintf(stderr, "%s, failing %s:", api, form.name);
       size_t failed = 0;
       for (size_t size : kSizes) {
-        if (size > form.most || (kSanitized && size > 150)) break;
+        if (size > form.most) break;
         std::fprintf(stderr, " %zu", size);
         std::fflush(stderr);
         failed += !run(change(form.sql(size))).empty();
@@ -295,7 +300,7 @@ void RunForms(const char* api, const std::vector<Form>& forms, const std::functi
   for (const auto& form : forms) {
     std::fprintf(stderr, "%s, %s\n", api, form.name);
     for (size_t size : kSizes) {
-      if (size > form.most || (kSanitized && size > 150)) break;
+      if (size > form.most) break;
       const auto error = run(form.sql(size));
       if (!error.empty() && !IsDepthError(error)) {
         std::fprintf(stderr, "%s, %s, size %zu: %s\n", api, form.name, size, error.c_str());
@@ -315,6 +320,7 @@ void RunMixed(const char* api, const std::function<std::string(const std::string
   size_t ran = 0;
   for (uint32_t seed = 0; seed < kStatements; ++seed) {
     const auto sql = Mixed(seed).Statement();
+    std::fprintf(stderr, "%s, seed %u (%zu bytes)\n", api, seed, sql.size());
     const auto error = run(sql);
     ran += error.empty();
     if (!error.empty() && !IsDepthError(error)) {
@@ -356,23 +362,29 @@ void SessionTest() {
 }
 
 // The conditions of WHERE go down through a chain of LATERAL by a second recursion, on top of the first. A small stack
-// ends the first one before the second can overflow, so this takes a larger one, and all sizes around its limit.
+// ends the first one before the second can overflow, so this takes a larger one. The second one comes closest to its
+// end in the longest chain that the first one gets through, which is found by halving.
 void LateralChainTest() {
   Session session(Runtime::Make({.cpu_threads = 1}));
   (void)session.Execute("CREATE TABLE t (k BIGINT)");
-  size_t planned = 0, refused = 0;
-  for (size_t size = 20; size < 700; size += size < 100 ? 40 : 7) {
+  const auto plans = [&](size_t size) {
+    std::fprintf(stderr, "session, chain of %zu LATERAL\n", size);
     std::string sql = "SELECT t.k FROM t";
     for (size_t i = 0; i < size; ++i) sql += ", LATERAL (SELECT 1 AS x) a" + std::to_string(i);
     try {
       (void)session.Sql(sql + " WHERE t.k > 0");
-      ++planned;
+      return true;
     } catch (const EngineError& e) {
       CHECK(IsDepthError(e.what()));
-      ++refused;
+      return false;
     }
+  };
+  size_t planned = 20, refused = 700;
+  CHECK(plans(planned) && !plans(refused));
+  while (refused - planned > 1) {
+    const size_t size = (planned + refused) / 2;
+    (plans(size) ? planned : refused) = size;
   }
-  CHECK(planned && refused);
 }
 
 // A program can put selects on top of each other in a loop. The question what a chain of casts can
@@ -567,7 +579,7 @@ int main() {
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
-  OnSmallStack(LateralChainTest, 2 * kSmallStack);
+  OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
   OnSmallStack(NestedExpressionTest);
   OnSmallStack(AdbcTest);

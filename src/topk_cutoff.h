@@ -52,6 +52,7 @@ class TopKCutoff {
   TopKCutoff(size_t column, Type type, const BoundPlan::OrderKey& key, bool only_key)
       : column(column), type(type), descending(key.descending), nulls_first(key.nulls_first), only_key(only_key) {}
 
+  // Only the Parquet reader takes a cutoff, and it refuses a decimal of up to 18 digits that needs more than 64 bits.
   static bool Supports(Type type) {
     return type.has_byte_offsets() || type.integer_bits() || type.is_date() || type.is_time() || type.id() == TypeId::Timestamp ||
         (type.id() == TypeId::Decimal128 && type.precision() <= 18);

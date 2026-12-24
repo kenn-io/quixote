@@ -172,10 +172,23 @@ def test_types_that_a_null_takes(session):
     for value, kind in (("DATE '2024-01-01'", pa.date32()), ("'x'", pa.string()), ("1.5", pa.decimal128(2, 1)), ("n::INTEGER", pa.int32()),
                         ("n::SMALLINT", pa.int16()), ("n::TINYINT", pa.int8()), ("coalesce(v, n::SMALLINT)", pa.int16()),
                         ("v", pa.int32()), ("max(v) OVER ()", pa.int32()), ("CASE WHEN v IS NULL OR v > DATE '2024-01-01' THEN DATE '2024-02-02' END", pa.date32()),
-                        ("CASE WHEN v IS NULL THEN 'x' ELSE v || 'y' END", pa.string()), ("coalesce(v, n > 5)", pa.bool_()), ("struct_pack(a := n)", pa.struct([("a", pa.int64())])), ("n > 1", pa.bool_())):
+                        ("CASE WHEN v IS NULL THEN 'x' ELSE v || 'y' END", pa.string()), ("coalesce(v, n > 5)", pa.bool_()), ("struct_pack(a := n)", pa.struct([("a", pa.int64())])), ("n > 1", pa.bool_()),
+                        # hour() takes nothing but a timestamp.
+                        ("CASE WHEN v IS NULL OR hour(v) = 5 THEN TIMESTAMP '2024-01-01 05:00:00' END", pa.timestamp("us"))):
         table = session.sql(f"WITH RECURSIVE r(n, v) AS (SELECT 1, NULL UNION ALL SELECT n + 1, {value} FROM r WHERE n < 2) "
                             "SELECT v FROM r ORDER BY n").collect().to_arrow()
         assert table.schema.types == [kind] and table["v"].null_count == (2 if value in ("v", "max(v) OVER ()") else 1), value
+    # Two columns with functions that take different types.
+    assert rows(session.sql("WITH RECURSIVE r(n, t, x) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, TIMESTAMP '2024-01-01 05:00:00', 'a' FROM r "
+                            "WHERE n < 3 AND (t IS NULL OR hour(t) = 5) AND (x IS NULL OR upper(x) = 'A')) SELECT count(t), max(x) FROM r")) == [(2, "a")]
+
+
+def test_a_null_that_can_be_a_date_is_no_timestamp(session):
+    # The last part returns the type that it is given for d, and works for a date and for a timestamp. Nothing but a
+    # date fits the query around it. The Boolean column keeps the planner from settling d with a second type before.
+    sql = ("WITH RECURSIVE r(n, d, b) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, d, year(d) > 2000 FROM r WHERE n < 3) "
+           "SELECT count(*) AS n, count(date_add_days(d, 1)) AS d, count(b) AS b FROM r")
+    assert rows(session.sql(sql)) == [(3, 0, 0)]
 
 
 def test_names_types_and_nulls(session):
@@ -296,11 +309,22 @@ ERRORS = {
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, 'x' FROM r WHERE p < 5 AND p = n::VARCHAR || 'x') SELECT * FROM r":
         (ValueError, "column 'p' of the recursive query 'r' starts as a NULL without a type; write NULL::BIGINT, for example"),
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, nothing FROM r WHERE n < 3) SELECT * FROM r":
-        (ValueError, "unknown column: nothing"),
+        (ValueError, "unknown column: nothing$"),
+    # The error can come from the NULL, and then says how to give it a type.
+    "WITH RECURSIVE r(n, l) AS (SELECT 1, NULL UNION ALL SELECT n + 1, (SELECT list(a) FROM e) FROM r WHERE list_contains(l, 1)) SELECT * FROM r":
+        (TypeError, "list_contains requires a list. Column 'l' of the recursive query 'r' starts as a NULL without a type. "
+                    "If this is about it, write for example CAST\\(NULL AS TIMESTAMP\\)$"),
+    # Only the recursion with the error says it, and not those around it.
+    "WITH RECURSIVE o(k) AS (SELECT NULL UNION ALL (WITH RECURSIVE i(k) AS (SELECT NULL UNION ALL SELECT list_contains(k, 1) FROM i) SELECT k FROM i)) SELECT * FROM o":
+        (TypeError, "requires a list. Column 'k' of the recursive query 'i' starts as a NULL without a type. If this is about it, write for example CAST\\(NULL AS TIMESTAMP\\)$"),
+    "WITH RECURSIVE r(n, p, q) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, 2, struct_pack(a := n) FROM r WHERE q.a = 1) SELECT * FROM r":
+        (ValueError, "unknown column: q.a. Column 'q' of the recursive query 'r' starts as a NULL without a type."),
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, a FROM r LEFT JOIN e ON a = n AND (b = 1 OR p IN (SELECT n FROM t)) WHERE p > 1) SELECT * FROM r":
         (NotImplementedError, "subquery in this expression context is not supported"),
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, a FROM r, e WHERE n = DATE '2024-01-01') SELECT * FROM r":
-        (TypeError, "incompatible SQL types: int64 and date32"),
+        (TypeError, "incompatible SQL types: int64 and date32. Column 'p' of the recursive query 'r' starts as a NULL without a type. If this is about it,"),
+    "WITH RECURSIVE r(n, p, q) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, a, a FROM r, e WHERE n = DATE '2024-01-01') SELECT * FROM r":
+        (TypeError, "int64 and date32. Columns 'p', 'q' of the recursive query 'r' start as a NULL without a type. If this is about one of them,"),
     "WITH RECURSIVE r(n, d) AS (SELECT 1, 5 UNION ALL SELECT n, TIMESTAMP '2024-01-01 00:00:00' FROM r) SELECT * FROM r":
         (TypeError, "column 40: column 'd' of the recursive query 'r' is int64 in its first part and cannot be timestamp.* in its last"),
     "WITH RECURSIVE r(n, d) AS (SELECT 1, TIMESTAMP '2024-01-01 00:00:00' UNION ALL SELECT n, 5 FROM r) SELECT * FROM r":

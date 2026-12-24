@@ -49,8 +49,15 @@ bool AlwaysEvaluates(const ExprAst& ast, size_t i) {
   return i == 0 || (fn != "coalesce" && fn != "ifnull" && fn != "nvl" && fn != "if" && fn != "iff");
 }
 
-// Whether SQL converts `value` to `type` without a CAST.
-bool Converts(const BoundVal& value, const Type& type) {
+}  // namespace
+
+bool IsPlainName(std::string_view name) {
+  const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+  return !name.empty() && letter(name[0]) &&
+         std::ranges::all_of(name, [&](char c) { return letter(c) || (c >= '0' && c <= '9'); });
+}
+
+bool ConvertsImplicitly(const BoundVal& value, const Type& type) {
   if (value.is_untyped_null || value.type == type) return true;
   const bool literal = value.literal_ast && value.literal_ast->kind != ExprKind::Param;
   if (literal && value.type.is_text() && (type.is_text() || QuotedStringCoercesTo(type))) return true;
@@ -65,7 +72,6 @@ bool Converts(const BoundVal& value, const Type& type) {
     return false;
   }
 }
-}  // namespace
 
 std::shared_ptr<const detail::HostFunction> FindHostFunction(const PlannerState& st, const ExprAst& call) {
   if (!st.catalog.functions || call.kind != ExprKind::Call) return {};
@@ -182,7 +188,7 @@ ExprAst HostCalls::AddColumn(const std::shared_ptr<const detail::HostFunction>& 
            ErrorCode::NotImplemented);
     Replace(arg, true);
     auto value = BindExpr(st_, arg, rel_.columns, nullptr, nullptr, types[i]);
-    if (!Converts(value, types[i]))
+    if (!ConvertsImplicitly(value, types[i]))
       Fail(arg.pos, name + " takes " + types[i].ToString() + " as argument " + std::to_string(i + 1) + ", got " +
                         value.type.ToString() + "; use CAST", ErrorCode::Type);
     arguments.push_back(CoerceTo(st_, std::move(value), types[i], arg.pos).expr);
@@ -239,17 +245,17 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   const auto refuse = [&](const std::string& reason) {
     throw EngineError(ErrorCode::Invalid, "cannot register function '" + name + "': " + reason);
   };
-  const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
-  if (name.empty() || !letter(name[0]) || name.starts_with("__") ||
-      !std::ranges::all_of(name, [&](char c) { return letter(c) || (c >= '0' && c <= '9'); }))
+  if (!IsPlainName(name) || name.starts_with("__"))
     refuse("a name has letters, digits and underscores, and does not start with a digit or two underscores");
   const std::string advice = "; use another name, for example with a prefix ('acme_" + name + "')";
   // Whether the planner knows the name is for the planner to say. There is no list to keep.
   const std::map<std::string, Query> tables;
   const std::vector<BoundParam> params;
-  const detail::ActiveStatement statement(session);
+  const detail::ActiveStatement active(session);
+  StatementState statement(active);
   PlannerState st{session, statement, tables, params};
   st.catalog.functions = nullptr;
+  st.catalog.table_functions = nullptr;
   // The parser knows some functions only by their number of arguments, and some stand in FROM.
   for (const auto& call : {name + "()", name + "(NULL)", name + "(NULL, NULL)", name + "(NULL, NULL, NULL)",
                            "* FROM " + name + "(NULL)"}) {

@@ -424,7 +424,7 @@ bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
     const auto digits = (expr.op == Op::Round || expr.op == Op::Trunc) ? expr.value : 0;
     const auto drop = expr.left->type.scale() - digits;
     if (drop <= 0) output = value;
-    else if (drop > expr.left->type.precision()) output = 0;
+    else if (drop > 38) output = 0;  // Nothing is left of any 128-bit number, however few digits its type has.
     else {
       const auto divisor = DecimalPower(drop);
       output = value / divisor;
