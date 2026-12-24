@@ -1845,7 +1845,7 @@ class BuildStore {
     return BatchBytes(batch, columns, ref.offset, 1) >= BatchBytes(batch, columns, 0, batch.num_rows()) / 2;
   }
 
-  // The bytes of these columns in the build rows of `pairs`. A pair without one has none.
+  // The bytes of these columns in the build rows of `pairs`. A pair without one gets nulls.
   uint64_t PairBytes(std::span<const Pair> pairs, std::span<const uint32_t> columns) const {
     const auto& fields = plan_.right.plan->schema.fields;
     uint64_t bytes = 0;
@@ -1863,8 +1863,12 @@ class BuildStore {
         }
         continue;
       }
+      const auto null = NullBytes(type);
       for (auto pair : pairs) {
-        if (pair.right == missing) continue;
+        if (pair.right == missing) {
+          bytes += null;
+          continue;
+        }
         const auto ref = rows_[pair.right];
         bytes += ColumnRangeBytes(type, Columns(batches_[ref.batch])[c], ref.offset, 1);
       }
@@ -2212,6 +2216,22 @@ struct Copied {
   uint64_t largest = 0, pairs = kPairs;  // the largest pair, and how many usually fit
 };
 
+// The build rows that a join emits after the probe, each with nulls for the probe side.
+struct Emitted {
+  Emitted(const JoinPlan& plan, BudgetResource* r) : columns(r) {
+    const auto nleft = plan.left.plan->schema.fields.size();
+    for (size_t out = 0; out < plan.schema.fields.size(); ++out) {
+      const auto source = static_cast<uint32_t>(plan.output_columns.empty() ? out : plan.output_columns[out]);
+      if (RightOnly(plan.type)) columns.push_back(source);
+      else if (source < nleft) nulls += NullBytes(plan.schema.fields[out].type);
+      else columns.push_back(static_cast<uint32_t>(source - nleft));
+    }
+  }
+  static constexpr uint64_t kScratch = sizeof(Pair) + sizeof(uint32_t);
+  std::pmr::vector<uint32_t> columns;  // of the build side
+  uint64_t nulls = 0;                  // the bytes beside them
+};
+
 // How many of `pairs` to gather as one batch, at least one. Go by the bytes
 // of these pairs: one long value must not split up all the others. None of them
 // takes more than `largest`.
@@ -2311,26 +2331,16 @@ class GraceJoin {
         probe_bytes_(std::min<uint64_t>(contexts, 8) << 17),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
-        buffer_(r), flush_(r), matches_(r), others_(r), emitted_(r), parts_(r),
+        buffer_(r), flush_(r), matches_(r), others_(r), emitted_(plan, r), parts_(r),
         left_hits_(r), read_hits_(r), right_hits_(r) {
     const auto nleft = plan.left.plan->schema.fields.size();
     matches_.AddMatches(plan);
     for (size_t out = 0; out < plan.schema.fields.size(); ++out) {
       const auto& type = plan.schema.fields[out].type;
       const auto source = static_cast<uint32_t>(plan.output_columns.empty() ? out : plan.output_columns[out]);
-      if (RightOnly(plan.type)) {
-        emitted_.push_back(source);
-        continue;
-      }
-      const bool left = source < nleft;
-      const auto column = static_cast<uint32_t>(left ? source : source - nleft);
-      if (left) {
-        others_.Add(others_.left, column, type);
-        null_width_ += NullBytes(type);
-      } else {
-        others_.fixed += NullBytes(type);
-        emitted_.push_back(column);
-      }
+      if (RightOnly(plan.type)) break;
+      if (source < nleft) others_.Add(others_.left, source, type);
+      else others_.fixed += NullBytes(type);
     }
   }
 
@@ -3111,15 +3121,15 @@ class GraceJoin {
     // ranges of all the others.
     const auto limit = budget_->state()->limit / 16;
     uint64_t bytes;
-    const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_, emitted_,
-                                     null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
+    const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_, emitted_.columns,
+                                     emitted_.nulls + Emitted::kScratch, bytes);
     // A single row can exceed the share of a context. Copies of such rows would
     // add up in the operators that take the batches, where nothing here can
     // wait for them. The chunk holds the row anyway, so its batch refers to it.
     // But that keeps the whole build batch alive. If the row is a small part of
     // it, contexts take turns with copies.
-    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_, emitted_);
-    if (borrow) bytes = null_width_;
+    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_, emitted_.columns);
+    if (borrow) bytes = emitted_.nulls;
     if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
     tail_bytes_ += p.tail_bytes = bytes;
     p.tail_begin = tail_;
@@ -3166,8 +3176,7 @@ class GraceJoin {
   size_t ranged_ = 0, keys_ = 0;
   Copied matches_;  // pairs, as the filter reads them if there is one
   Copied others_;   // probe rows without a build row
-  std::pmr::vector<uint32_t> emitted_;  // The build columns of the output.
-  uint64_t null_width_ = 0;             // of the probe columns beside them
+  const Emitted emitted_;
   bool chunk_ready_ = false, probe_done_ = false;
   std::atomic<bool> io_{false};
   // Pop in bucket order. At most one fan-out per recursion level is live.
@@ -3204,7 +3213,7 @@ class JoinState {
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(plan.filter && std::ranges::all_of(
             plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
-        copied_(resource_.get()) {
+        copied_(resource_.get()), emitted_(plan, resource_.get()) {
     copied_.AddMatches(plan);
     if (!plan.filter && (LeftOnly(plan.type) || RightOnly(plan.type))) {
       auto& side = LeftOnly(plan.type) ? copied_.left : copied_.right;
@@ -3666,7 +3675,8 @@ class JoinState {
         uint64_t used;
         local.tail = true;
         local.tail_begin = tail_position_;
-        tail_position_ = store_->FitRows(tail_position_, kPairs, share_, copied_.right, copied_.fixed, used);
+        tail_position_ = store_->FitRows(tail_position_, kPairs, share_, emitted_.columns,
+                                         emitted_.nulls + Emitted::kScratch, used);
         local.tail_end = tail_position_;
         local.count = local.lane = 0;
       } else {
@@ -3804,8 +3814,10 @@ class JoinState {
       left_nested_ = Nested(plan_.left, copied_.left);
       sized_ = true;
     }
-    const bool emits = tail_ || plan_.filter || !RightOnly(plan_.type);
-    const auto width = emits ? copied_.fixed + copied_.build_bytes + (tail_ ? 0 : left_bytes_) : sizeof(Pair);
+    if (tail_ && !tail_bytes_)
+      tail_bytes_ = Emitted::kScratch + emitted_.nulls + store_->AllBytes(emitted_.columns) / build_rows;
+    const bool emits = plan_.filter || !RightOnly(plan_.type);
+    const auto width = tail_ ? tail_bytes_ : emits ? copied_.fixed + copied_.build_bytes + left_bytes_ : sizeof(Pair);
     const auto free = Free();
     most_ = static_cast<uint32_t>(std::clamp<uint64_t>(free / 4 / width, 1, rows));
     // Matches can repeat a row that is much longer than usual, in all contexts at
@@ -4066,6 +4078,8 @@ class JoinState {
   static constexpr uint64_t kScratchBytes = sizeof(ProbeContext) + Lookup::kStack;
   bool sized_ = false, left_nested_ = false;
   uint64_t left_bytes_ = 0;
+  const Emitted emitted_;
+  uint64_t tail_bytes_ = 0;  // the usual size of a row that it emits
 };
 
 class SpillableJoinState final : public JoinState {

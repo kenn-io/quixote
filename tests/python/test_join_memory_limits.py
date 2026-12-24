@@ -19,6 +19,9 @@ TABLES = {
     # The usual text is short, but every tenth row of `f` finds one that is not.
     "o": pa.table({"id": pa.array(range(BUILD), pa.int64()), "s": ["x" * (8000 if i == 7 else 5) for i in range(BUILD)]}),
     "f": pa.table({"k": pa.array([7 if i % 10 == 0 else i * 7919 % BUILD for i in range(PROBE)], pa.int64())}),
+    # A null of the struct takes about 500 bytes.
+    "z": pa.table({"id": pa.array(range(BUILD), pa.int64()), "st": pa.StructArray.from_arrays(
+        [pa.array(range(BUILD), pa.int64())] * 60, names=[f"f{i}" for i in range(60)])}),
     "w": pa.table({"k": pa.array(range(1500), pa.int64()), "wide": [f"{i}" * 4000 for i in range(1500)]}),
 }
 QUERIES = {
@@ -39,6 +42,8 @@ QUERIES = {
     "wide rows without a match": (
         "SELECT * FROM w LEFT JOIN (SELECT id % 10000 * 100 AS j, c0 FROM b) AS b ON w.k = b.j AND w.k + b.c0 >= 0",
         1515),
+    "nulls for the build side": ("SELECT p.u, z.st FROM p LEFT JOIN z ON p.k = z.id + 100000 AND p.k < z.id", PROBE),
+    "nulls for the probe side": ("SELECT z.st, b.id FROM z RIGHT JOIN b ON z.id + 100000 = b.id", BUILD),
 }
 
 
@@ -63,7 +68,8 @@ def attempt(runtime, query, limit):
 @pytest.mark.parametrize("name", QUERIES)
 def test_more_memory_never_makes_a_join_fail(tmp_path, name):
     query, expected = QUERIES[name]
-    limits = [int(2**20 * 1.25**step) for step in range(15)]  # 1 to 23 MiB
+    # 1 to 23 MiB. Writing many fields with the smallest limits takes seconds, so leave these out there.
+    limits = [int(2**20 * 1.25**step) for step in range(3 if "nulls" in name else 0, 15)]
     with make_runtime(cpu_threads=16, spill_directory=tmp_path.resolve()) as runtime:
         counts = [rows_of(runtime, query, limit) for limit in limits]
         expected = expected or rows_of(runtime, query, 2**30)
