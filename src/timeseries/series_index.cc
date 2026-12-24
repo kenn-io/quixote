@@ -67,7 +67,7 @@ std::optional<uint64_t> HashKeys(const Schema& schema, std::span<const size_t> o
     const auto& column = columns[keys[k]];
     if (!Valid(column, row)) return {};
     const auto type = schema.fields[own[k]].type;
-    const uint64_t word = type.has_byte_offsets() ? HashText64(TextAt(column, row))
+    const uint64_t word = type.has_byte_offsets() ? HashText(TextAt(column, row))
         : type == Type::Boolean ? BooleanAt(column, row) : FixedWord(type, column, row);
     hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + word);
   }
