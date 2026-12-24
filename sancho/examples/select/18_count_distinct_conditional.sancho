@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each group of staff by dept
+  cities = count(distinct city)
+  rich   = count(where salary > 60)
+  poor   = sum(salary where salary <= 60)

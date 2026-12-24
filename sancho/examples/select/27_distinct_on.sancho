@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each row of sales
+  keep dept, amount
+  sort by amount down
+  first 1 rows for each dept

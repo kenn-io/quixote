@@ -1,0 +1,5 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  keep name
+  budget = depts[dept].budget

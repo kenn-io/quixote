@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: each pair of staff as s, sales as x
+  where s.dept == x.dept
+  key id   = s.id
+  key sale = x.sale
+  amount = x.amount

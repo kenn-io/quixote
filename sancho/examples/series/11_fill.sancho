@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table filled: each row of readings
+  let known_before = last(readings of sensor as r from ts - 10 min through ts where r.value is present)
+  value       = value otherwise known_before.value
+  was_missing = readings.value is missing and value is present

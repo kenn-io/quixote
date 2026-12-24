@@ -1,0 +1,12 @@
+use "inputs.sancho"
+
+table answer: each group of lineitem by orderkey
+  let order  = orders[orderkey]
+  quantity   = sum(quantity)
+  name       = customer[order.custkey].name
+  custkey    = order.custkey
+  orderdate  = order.orderdate
+  totalprice = order.totalprice
+  having quantity > 300
+  sort by totalprice down, orderdate
+  first 100 rows

@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  keep name
+  sort by name
+  keep only name

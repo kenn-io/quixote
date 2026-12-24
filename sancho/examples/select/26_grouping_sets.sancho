@@ -1,0 +1,13 @@
+use "inputs.sancho"
+
+table by_dept: each group of staff by dept
+  level = "dept"
+  paid  = sum(salary)
+
+table overall: one group of staff
+  level = "all"
+  dept : text? = missing
+  paid  = sum(salary)
+
+table answer: each row of by_dept or overall
+  keep level, dept, paid

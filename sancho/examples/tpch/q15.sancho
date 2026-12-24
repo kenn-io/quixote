@@ -1,0 +1,13 @@
+use "inputs.sancho"
+
+table revenue: each group of lineitem by suppkey
+  where shipdate from 1996-01-01 before 1996-04-01
+  total_revenue = sum(extendedprice * (1 - discount))
+
+table answer: each row of revenue
+  let seller = supplier[suppkey]
+  name    = seller.name
+  address = seller.address
+  phone   = seller.phone
+  keep total_revenue
+  having total_revenue == max(total_revenue within all)

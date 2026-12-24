@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: one group of staff
+  where salary > 1000
+  people = count()
+  mean   = mean(salary)

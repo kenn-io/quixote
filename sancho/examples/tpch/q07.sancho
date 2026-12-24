@@ -1,0 +1,12 @@
+use "inputs.sancho"
+
+table shipping: each row of lineitem
+  supp_nation = nation[supplier[suppkey].nationkey].name
+  cust_nation = nation[customer[orders[orderkey].custkey].nationkey].name
+  where shipdate from 1995-01-01 through 1996-12-31
+    and (supp_nation == "FRANCE" and cust_nation == "GERMANY" or supp_nation == "GERMANY" and cust_nation == "FRANCE")
+  l_year = year(shipdate)
+  volume = extendedprice * (1 - discount)
+
+table answer: each group of shipping by supp_nation, cust_nation, l_year
+  revenue = sum(volume)

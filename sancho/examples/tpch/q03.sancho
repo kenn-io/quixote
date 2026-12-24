@@ -1,0 +1,10 @@
+use "inputs.sancho"
+
+table answer: each group of lineitem by orderkey
+  where shipdate > 1995-03-15 and orders[orderkey].orderdate < 1995-03-15
+    and customer[orders[orderkey].custkey].mktsegment == "BUILDING"
+  revenue      = sum(extendedprice * (1 - discount))
+  orderdate    = orders[orderkey].orderdate
+  shippriority = orders[orderkey].shippriority
+  sort by revenue down, orderdate
+  first 10 rows

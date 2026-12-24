@@ -1,0 +1,15 @@
+use "inputs.sancho"
+
+table sold: each row of lineitem
+  let order  = orders[orderkey]
+  let seller = supplier[suppkey]
+  let home   = nation[seller.nationkey]
+  where order.orderdate from 1994-01-01 before 1995-01-01
+    and customer[order.custkey].nationkey == seller.nationkey
+    and region[home.regionkey].name == "ASIA"
+  name    = home.name
+  revenue = extendedprice * (1 - discount)
+
+table answer: each group of sold by name
+  revenue = sum(revenue)
+  sort by revenue down

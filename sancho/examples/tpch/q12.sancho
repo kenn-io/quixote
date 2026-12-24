@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: each group of lineitem by shipmode
+  where shipmode in ("MAIL", "SHIP") and receiptdate from 1994-01-01 before 1995-01-01
+    and commitdate < receiptdate and shipdate < commitdate
+  high_line_count = count(where orders[orderkey].orderpriority in ("1-URGENT", "2-HIGH"))
+  low_line_count  = count() - high_line_count

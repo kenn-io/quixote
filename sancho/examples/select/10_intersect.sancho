@@ -1,0 +1,4 @@
+use "inputs.sancho"
+
+table answer: each group of staff by city
+  where exists(guests as g where g.city same as city)

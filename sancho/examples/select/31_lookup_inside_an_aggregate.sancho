@@ -1,0 +1,5 @@
+use "inputs.sancho"
+
+table answer: each group of staff by city
+  budget = sum(depts[dept].budget)
+  known  = count(where depts[dept] is present)

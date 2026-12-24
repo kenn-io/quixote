@@ -1,0 +1,5 @@
+use "inputs.sancho"
+
+table answer: each group of staff by city
+  a = sum(salary where dept == "a")
+  b = sum(salary where dept == "b")

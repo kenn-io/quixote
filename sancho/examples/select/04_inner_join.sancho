@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  let home = depts[dept]
+  where home is present
+  cost = salary / home.budget

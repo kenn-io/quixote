@@ -1,0 +1,13 @@
+use "inputs.sancho"
+
+table shipped: each group of lineitem by partkey, suppkey
+  where shipdate from 1994-01-01 before 1995-01-01
+  quantity = sum(quantity)
+
+table surplus: each row of partsupp
+  where part[partkey].name like "forest%" and availqty > 0.5 * shipped[partkey, suppkey].quantity
+
+table answer: each row of supplier
+  where nation[nationkey].name == "CANADA" and exists(surplus as s where s.suppkey == suppkey)
+  keep name, address
+  sort by name

@@ -1,0 +1,5 @@
+use "inputs.sancho"
+
+table answer: each row of staff
+  share = salary / sum(salary within dept)
+  place = rank(salary within dept)

@@ -1,0 +1,11 @@
+use "inputs.sancho"
+
+table macd: each row of daily
+  let fast = decayed_mean(history of close, span: 12)
+  let slow = decayed_mean(history of close, span: 26)
+  line   = fast - slow
+  signal = decayed_mean(history of line, span: 9)
+
+table smooth: each row of trades
+  keep price
+  drift = decayed_mean(history of price, half_life: 5 min)

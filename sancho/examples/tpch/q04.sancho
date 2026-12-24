@@ -1,0 +1,6 @@
+use "inputs.sancho"
+
+table answer: each group of orders by orderpriority
+  where orderdate from 1993-07-01 before 1993-10-01
+    and exists(lineitem as l where l.orderkey == orderkey and l.commitdate < l.receiptdate)
+  order_count = count()

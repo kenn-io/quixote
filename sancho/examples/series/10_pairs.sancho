@@ -1,0 +1,12 @@
+use "inputs.sancho"
+
+table returns: each row of daily
+  where universe[sym] is present
+  ret = close / prior(close) - 1
+
+table pairs: each pair of returns as a, returns as b
+  where a.date == b.date and a.sym < b.sym and a.ret is present and b.ret is present
+  series left  = a.sym
+  series right = b.sym
+  time   date  = a.date
+  correlation = corr(last 60 rows of a.ret, b.ret)

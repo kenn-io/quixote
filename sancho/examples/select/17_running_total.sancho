@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table answer: each row of sales
+  series dept = dept
+  order  sale = sale
+  total  = sum(history of amount)
+  change = amount - prior(amount)

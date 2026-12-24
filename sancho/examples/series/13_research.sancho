@@ -1,0 +1,29 @@
+use "inputs.sancho"
+
+table minutes: each group of trades by sym, start = floor(ts, 1 min)
+  where time_of_day(ts, NY) from 09:30 before 16:00
+  minute = time_of_day(start, NY)
+  close  = last(price)
+  volume = sum(size)
+
+table features: each row of minutes
+  let inside = quotes of sym from start before start + 1 min
+  let ret    = close / prior(close, 30) - 1
+  let usual  = minutes as m before start where m.sym == sym and m.minute == minute last 20 rows
+  let past   = last 120 rows of this
+  spread = median((inside.ask - inside.bid) / (inside.ask + inside.bid) * 2) * 10_000
+  zscore = (ret - mean(past.ret)) / std(past.ret)
+  busy   = volume / mean(usual.volume)
+  hindsight label = next(close, 30) / close - 1
+
+table signals: each row of features where zscore is present
+  let market = this within start
+  hindsight keep label
+  signal = rank(market.zscore) <= count(market) / 5 and spread < 5 and busy > 1.5
+
+hindsight table report: each group of signals by month = floor(date(start, NY), 1 month)
+  where signal and label is present
+  signals    = count()
+  mean_label = mean(label)
+  t_stat     = mean(label) / std(label) * sqrt(count())
+  hit_rate   = mean(1 if label > 0 else 0)

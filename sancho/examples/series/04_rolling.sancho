@@ -1,0 +1,7 @@
+use "inputs.sancho"
+
+table stretched: each row of trades
+  let recent = last 10 min of this
+  keep price
+  vwap     = mean(recent.price, weight: recent.size)
+  distance = (price - vwap) / std(recent.price)

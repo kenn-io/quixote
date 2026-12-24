@@ -1,0 +1,13 @@
+use "inputs.sancho"
+
+table stock: each row of partsupp
+  where nation[supplier[suppkey].nationkey].name == "GERMANY"
+  value = supplycost * availqty
+
+table total: one group of stock
+  value = sum(value)
+
+table answer: each group of stock by partkey
+  value = sum(value)
+  having value > total.value * 0.0001
+  sort by value down
