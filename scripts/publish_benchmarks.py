@@ -188,6 +188,11 @@ def _recorded(field: str, loaded: dict) -> list[tuple[str, dict]]:
     return [(engine, entry) for engine, entry in loaded["suite"].get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
 
 
+def _refuse_a_trial(name: str, suite: dict) -> None:
+    if suite["timed_runs"] < TIMED_RUNS:
+        raise ValueError(f"{name} timed each query {suite['timed_runs']} times and not {TIMED_RUNS}")
+
+
 def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
     """How long our script and the engine's own client took in this suite."""
     benchmark, machine, *_ = loaded["table"].split("/")
@@ -252,6 +257,7 @@ def collect(data: Path) -> dict:
             raise ValueError(f"{name} is from a machine whose times are on the page, so it belongs to the rounds")
         if not _recorded("client_checks", loaded):
             raise ValueError(f"{name} compares no engine with its own client")
+        _refuse_a_trial(name, loaded["suite"])
         _add_comparisons(clients, name, loaded)
     failures = spec.get("failure", [])
     failed: dict[tuple[str, str, int], list[dict]] = {}
@@ -265,8 +271,7 @@ def collect(data: Path) -> dict:
                                                     "source_manifest": None, "engines": {}})
         if (suite["dataset_sha256"], suite["timed_runs"]) != (table["dataset_sha256"], table["timed_runs"]):
             raise ValueError(f"{name} did not read the same files as often as the other rounds of {loaded['table']}")
-        if suite["timed_runs"] < TIMED_RUNS:
-            raise ValueError(f"{name} timed each query {suite['timed_runs']} times and not {TIMED_RUNS}")
+        _refuse_a_trial(name, suite)
         for record in loaded["records"]:
             # Two runs never take the same time for every query.
             if (first := copies.setdefault(record["sha256"], name)) != name:

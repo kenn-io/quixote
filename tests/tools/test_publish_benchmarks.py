@@ -265,8 +265,10 @@ def test_a_machine_that_is_not_ready_can_lend_its_comparisons_with_the_clients(d
     assert summary["clients"]["tpch-100"][CACHED]["1.0"] == [{"machine": "ryzen-ai-9-hx-370", "threads": 64, "script_ms": 3300.0, "client_ms": 3000.0}]
     # Its times stay out.
     assert {table.split("/")[1] for table in summary["tables"]} == {"epyc-7763"}
-    for name, message in (("set/warm-session/tpch-100-v1/others-round-2", "belongs to the rounds"), ("nothing", "compares no engine")):
-        write_suite(data / "nothing", {("polars", 64): 700.0}, host={**HOST, "cpu_model": "lender", "visible_cpus": 24})
+    write_suite(data / "nothing", {("polars", 64): 700.0}, host={**HOST, "cpu_model": "lender", "visible_cpus": 24})
+    write_suite(data / "trial", {(CACHED, 64): 700.0}, host={**HOST, "cpu_model": "lender", "visible_cpus": 24}, timed_runs=1)
+    for name, message in (("set/warm-session/tpch-100-v1/others-round-2", "belongs to the rounds"), ("nothing", "compares no engine"),
+                          ("trial", "trial timed each query 1 times and not 3")):
         describe(data, extra=f'machines = ["epyc-7763"]\ncomparisons = ["{name}"]\n')
         with pytest.raises(ValueError, match=message):
             publish.collect(data)
