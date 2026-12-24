@@ -48,6 +48,9 @@ def rows(result):
     f"SELECT i, (SELECT max(n) FROM (SELECT {N} AS n FROM t LIMIT 5) q) AS m FROM t LIMIT 2",
     f"WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r) SELECT k * 2 AS d FROM r LIMIT 5",
     f"SELECT * FROM (SELECT {N} AS n FROM t LIMIT 3) a UNION ALL SELECT * FROM (SELECT {N} FROM t LIMIT 2) b",
+    # A limit of more than a batch of rows.
+    "SELECT r + 1 AS n FROM range(90000) r WHERE r % 2 = 0 LIMIT 40000", "SELECT length(r::VARCHAR) AS n FROM range(90000) r WHERE r % 2 = 0 LIMIT 40000 OFFSET 3",
+    "SELECT CAST(CASE WHEN r = 89000 THEN 'x' ELSE '1' END AS INTEGER) AS n FROM range(90000) r WHERE r % 2 = 0 LIMIT 34000",
 ])
 def test_rows_that_a_limit_leaves_out_are_not_computed(engines, sql):
     session, db = engines
