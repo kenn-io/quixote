@@ -102,6 +102,31 @@ def test_every_type(name, source, contexts, tmp_path):
                 check(name, kept, [(None, *r.values()) for r in out.to_pylist()], False)
 
 
+CONSTANTS = [
+    *((t, "7", 7) for t in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT")),
+    ("UBIGINT", "'18446744073709551615'", 2**64 - 1),
+    ("REAL", "1.5", 1.5),
+    ("DOUBLE", "1.5", 1.5),
+    ("DECIMAL(9,2)", "1.25", Decimal("1.25")),
+    ("DECIMAL(38,2)", "1.25", Decimal("1.25")),
+    ("DATE", "'2024-02-29'", dt.date(2024, 2, 29)),
+    ("TIMESTAMP", "'2024-02-29 01:02:03'", dt.datetime(2024, 2, 29, 1, 2, 3)),
+]
+
+
+@pytest.mark.parametrize("group", ["", " GROUP BY g"])
+@pytest.mark.parametrize(("type_", "text", "value"), CONSTANTS)
+def test_a_constant_and_a_typed_null(type_, text, value, group):
+    functions = ["min", "max", *(["avg"] if isinstance(value, (int, float)) else [])]
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"g": [i % 3 for i in range(ROWS)]}))
+        for constant, want in ((text, value), ("NULL", None)):
+            chosen = ", ".join(f"{f}(CAST({constant} AS {type_})) AS {f}" for f in functions)
+            out = pa.table(session.sql(f"SELECT {chosen} FROM t{group}").collect())
+            row = {f: float(want) if f == "avg" and want else want for f in functions}
+            assert out.to_pylist() == [row] * (3 if group else 1)
+
+
 def bits(value):
     return None if value is None else "nan" if math.isnan(value) else struct.pack("<d", value)
 

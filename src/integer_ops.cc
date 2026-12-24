@@ -21,6 +21,8 @@ void Load(const Vector& from, const LaneRows& rows, LaneBlock& to) {
 void LoadLanes(const Vector& from, const LaneRows& rows, LaneBlock& to) {
   switch (from.kind) {
     case Vector::Scalar: std::fill_n(to.begin(), rows.count, from.scalar); break;
+    // A constant UInt64.
+    case Vector::DecimalScalar: std::fill_n(to.begin(), rows.count, static_cast<int64_t>(from.decimal)); break;
     case Vector::Int8: Load<int8_t>(from, rows, to); break;
     case Vector::Int16: Load<int16_t>(from, rows, to); break;
     case Vector::Integers32: Load<int32_t>(from, rows, to); break;

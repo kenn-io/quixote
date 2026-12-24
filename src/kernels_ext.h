@@ -105,8 +105,8 @@ struct LaneRows {
 // Small, because blocks lie on the stack, under expressions that can be nested deeply; see stack_guard.h.
 inline constexpr uint64_t kLaneBlock = 256;
 using LaneBlock = std::array<int64_t, kLaneBlock>;
-// Loads what ReadLane has for each row, for a vector that is not a bitmap, a decimal, text or nested. A lane
-// of a UInt64 has its bits.
+// Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
+// A lane of a UInt64 has its bits.
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
