@@ -135,7 +135,7 @@ class ThreadPool final : public Executor {
     injection_.slots.resize(count);
     for (auto& queue : locals_) queue.slots.resize(std::min<std::size_t>(4, count));
     uncreated_ = count;
-    for (std::size_t i = 0; i < std::min<std::size_t>(2, count); ++i) Create(i);
+    for (std::size_t i = 0; i < (tree ? std::min<std::size_t>(2, count) : count); ++i) Create(i);
     for (auto n = uncreated_.load(); n; n = uncreated_.load()) uncreated_.wait(n);
     if (create_error_) {
       Close();
@@ -208,21 +208,28 @@ class ThreadPool final : public Executor {
     bool local_first = false;
   };
 
-  // Creates a worker. Its thread creates two more, and so on. This takes half as long as one after the other, and it
-  // spreads the threads over the cores. Each soon goes to sleep. If one thread created all, the kernel would put most of
-  // them on a core that the one before has just left, and the first query would have to wait until they are spread.
+  // On Linux each thread creates two more. This takes half as long as one after the other, and it spreads the threads over
+  // the cores. Each soon goes to sleep. If one thread created all, the kernel would put most of them on a core that the one
+  // before has just left, and the first query would have to wait until they are spread. macOS spreads them by itself. With
+  // a tree, first queries took 2% longer there.
+#ifdef __linux__
+  static constexpr bool tree = true;
+#else
+  static constexpr bool tree = false;
+#endif
+
   void Create(std::size_t index) noexcept {
     std::size_t settled = 1;
     try {
       (*workers_)[index].emplace(Task([this, index] {
         for (const auto next : {2 * index + 2, 2 * index + 3})
-          if (next < capacity()) Create(next);
+          if (tree && next < capacity()) Create(next);
         Run(index);
       }));
     } catch (...) {
       if (!create_failed_.exchange(true)) create_error_ = std::current_exception();
       // Nobody creates the workers that this one would have, nor those after them.
-      for (auto first = 2 * index + 2, width = std::size_t{2}; first < capacity(); first = 2 * first + 2, width *= 2)
+      for (auto first = 2 * index + 2, width = std::size_t{2}; tree && first < capacity(); first = 2 * first + 2, width *= 2)
         settled += std::min(width, capacity() - first);
     }
     if (uncreated_.fetch_sub(settled) == settled) uncreated_.notify_all();
