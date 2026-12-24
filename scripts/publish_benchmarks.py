@@ -441,7 +441,7 @@ class Pages:
 
     def not_ready(self) -> str:
         """The machines of a set that this page does not have yet."""
-        labels = [label for name, label in LABELS.items() if name not in self.summary["machines"]]
+        labels = [machine.label for machine in MACHINES.values() if machine.name not in self.summary["machines"]]
         return f"Not here yet, because their results are not complete: {' and '.join(labels)}." if labels else ""
 
     def disk(self, place: str, threads: str) -> str:
@@ -624,6 +624,9 @@ def local_chart(directory: Path, mode: str, engines: list[str] | None = None) ->
 def update(pages: list[Path], summary: dict | None, *, write: bool) -> list[Path]:
     """The pages whose numbers differ from the summary. With `write`, correct them."""
     changed = {}
+    if summary and (missing := Pages(summary).not_ready()) and \
+            not any(match["call"].split()[0] == "not_ready" for page in pages for match in MARKER.finditer(page.read_text())):
+        raise ValueError(f"no page has the marker not_ready, so no reader would learn this: {missing}")
 
     def replace(match: re.Match) -> str:
         if summary is None:

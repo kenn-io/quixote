@@ -235,8 +235,14 @@ def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
     summary = publish.collect(data)
     assert {table.split("/")[1] for table in summary["tables"]} == {"epyc-7763"}
     # The page has to say so.
-    monkeypatch.setattr(publish, "LABELS", {"epyc-7763": "AMD EPYC 7763", mini.name: mini.label})
     assert publish.render("not_ready", summary) == "Not here yet, because their results are not complete: AMD Ryzen AI 9 HX 370."
+    page = data / "page.md"
+    page.write_text(f"<!-- benchmarks: threads {WARM} --><!-- /benchmarks -->")
+    for write in (True, False):
+        with pytest.raises(ValueError, match="no page has the marker not_ready.*AMD Ryzen AI 9 HX 370"):
+            publish.update([page], summary, write=write)
+    page.write_text(page.read_text() + "\n<!-- benchmarks: not_ready --><!-- /benchmarks -->")
+    assert publish.update([page], summary, write=True) == [page] and "Not here yet" in page.read_text()
     # The machines that it names have to be complete all the same.
     shutil.rmtree(round_of(data, number=3))
     with pytest.raises(ValueError, match="epyc-7763: tpch-100 v1 warm-session: polars at 64 threads has 2 of 3 rounds"):
