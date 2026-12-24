@@ -528,6 +528,9 @@ void ColumnReader::FinishPage(Page page) {
   }
   plain_ = nullptr;
   delta_active_ = false;
+  // Clear any run left from the previous page, so a page whose own encoding
+  // sets no indices cannot read through the last page's dictionary stream.
+  indices_.Reset({}, 0);
   dictionary_indices_ = page.encoding == format::Encoding::RLE_DICTIONARY ||
                         page.encoding == format::Encoding::PLAIN_DICTIONARY;
   encoding_ = dictionary_indices_ && narrow_dictionary_ ? ValueEncoding{4, false} : physical_;

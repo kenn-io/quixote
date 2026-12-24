@@ -105,6 +105,10 @@ The suite takes the lock before it starts an engine. The engine gives it back
 after the first query that ends 20 seconds or more into its turn, and takes it
 again for the next one. Only CPU use during the turns counts as noise.
 
+The bot that comments on pull requests, `benchmarks/tpch/pr_smoke.py`, takes the same file
+with `--machine-lock`. It holds it for a whole comparison, with its builds. A warm session
+that goes on after that has to read its files into memory again.
+
 `quixote-sql` registers Parquet paths and reads their footers for every query.
 `quixote-sql-open` registers opened scans, which keep their footers in memory
 like DuckDB's metadata cache does. In a warm session it also opens the files before the

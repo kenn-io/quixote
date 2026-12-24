@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/integer_ops.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
@@ -299,7 +299,7 @@ if(QUIXOTE_BUILD_PARQUET)
       set_tests_properties(parquet_runtime_filter PROPERTIES LABELS parquet PROCESSORS 4)
     endif()
     add_executable(parquet_decode_test tests/native/parquet_decode_test.cc)
-    target_include_directories(parquet_decode_test PRIVATE src tests/support)
+    target_include_directories(parquet_decode_test PRIVATE src tests/support third_party/zstd/lib)
     target_link_libraries(parquet_decode_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_decode COMMAND parquet_decode_test)
     set_tests_properties(parquet_decode PROPERTIES LABELS parquet TIMEOUT 10)
@@ -603,6 +603,11 @@ if(BUILD_TESTING)
   target_include_directories(series_index_test PRIVATE src tests/support)
   target_link_libraries(series_index_test PRIVATE Quixote::core)
   add_test(NAME series_index COMMAND series_index_test)
+  add_executable(asof_join_test tests/native/asof_join_test.cc)
+  target_include_directories(asof_join_test PRIVATE src tests/support)
+  target_link_libraries(asof_join_test PRIVATE Quixote::core)
+  add_test(NAME asof_join COMMAND asof_join_test)
+  set_tests_properties(asof_join PROPERTIES PROCESSORS 4)
   add_executable(ordered_scan_test tests/native/ordered_scan_test.cc)
   target_include_directories(ordered_scan_test PRIVATE src tests/support)
   target_link_libraries(ordered_scan_test PRIVATE Quixote::core)
@@ -939,6 +944,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME sql COMMAND sql_test)
   set_tests_properties(sql PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
+  add_executable(sql_recursive_test tests/native/sql_recursive_test.cc)
+  target_include_directories(sql_recursive_test PRIVATE src tests/support)
+  target_link_libraries(sql_recursive_test PRIVATE Quixote::core)
+  add_test(NAME sql_recursive COMMAND sql_recursive_test)
+  set_tests_properties(sql_recursive PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
   add_subdirectory(tests/consumer)
 endif()
 

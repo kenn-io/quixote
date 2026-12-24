@@ -96,6 +96,9 @@ inline Int128 ReadLane(const Vector& v, uint64_t i) {
       return LoadLane<int64_t>(v, i);
   }
 }
+inline bool IsValid(const Vector& value, uint64_t row) noexcept {
+  return !value.validity || bits::GetBit(value.validity, value.offset + row);
+}
 // The rows of one block of a batch: `count` from `begin` on, or those in `selected`.
 struct LaneRows {
   uint64_t begin, count;
@@ -119,7 +122,7 @@ inline bool NarrowAverage(const BoundExpr& e) {
   return bits && bits <= 32;
 }
 inline bool WideAggregate(const BoundExpr& e) {
-  return e.type.id() == TypeId::Decimal128 ||
+  return e.type.id() == TypeId::Decimal128 || e.op == Op::KeepNumber ||
          (e.op == Op::Avg && !e.left->type.is_floating() && !NarrowAverage(e));
 }
 
@@ -137,7 +140,7 @@ inline void AddNarrowAverage(Accumulator& a, AggregateStorage& storage, const Ty
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
   return IsVariance(e.op) || IsBitwiseAggregate(e.op) || e.op == Op::AnyValue || e.op == Op::Collect ||
-         e.op == Op::KeepFirst || e.op == Op::CoMoments || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
+         e.op == Op::KeepFirst || e.op == Op::KeepNumber || e.op == Op::CoMoments || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
 // Adds a partial state of an aggregate that stores bytes, for `count` rows.
@@ -162,6 +165,7 @@ bool AccumulateLanes(const BoundExpr&, const Vector&, uint64_t rows, Selection, 
 void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage&, const Accumulator&,
                    const DecimalSum*, const AggregateStorage&, KeptStrings* kept = nullptr);
 inline bool AggregateValid(Op op, const Accumulator& a) {
+  if (op == Op::KeepNumber) return a.count && a.sum;
   return a.count > static_cast<uint64_t>(op == Op::VarSamp || op == Op::StddevSamp);
 }
 Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*, const AggregateStorage*);

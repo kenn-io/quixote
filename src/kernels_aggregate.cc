@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
 #include "kernels_output.h"
@@ -370,6 +371,10 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       auto v = Evaluate(scratch, *expr.left, input, begin, count, selection);
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      if (expr.op == Op::KeepNumber) {
+        KeepNumbers(expr, v, rows, selection, {}, &accumulator, 0, {&decimals[c], 0});
+        continue;
+      }
       auto* wide = WideAggregate(expr) ? &decimals[c] : nullptr;
       if (AccumulateLanes(expr, v, rows, selection, {nullptr, &accumulator, 0, wide, 0, scratch.aggregate_storage})) continue;
       for (size_t r = 0; r < rows; ++r)

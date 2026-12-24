@@ -147,8 +147,9 @@ you already have an Arrow C Stream of the requested columns, return
   should decide about it. A library that provides the source should ask and not turn it
   on by itself.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
-  not stop computation. It does keep that thread from reading Parquet files.
-  Raise `RuntimeOptions::io_threads` if sources wait often.
+  not stop computation. It does keep that thread from reading Parquet files and from
+  calling [your functions](#call-your-own-function). Raise `RuntimeOptions::io_threads`
+  if sources wait often.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
   of a pool. The waiting call holds an I/O thread, and the other source may need that
@@ -319,6 +320,8 @@ The program prints `most=2`.
 - **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
   `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
   the `LIMIT` into a subquery and call the function outside it to send fewer.
+  A `WITH` query that is read twice makes all its calls before it gives its first row,
+  so a `LIMIT` outside it does not end them early.
 - **What it must promise.** The result depends only on the arguments. Quixote may
   repeat a call, leave it out when nobody reads the result, or make it for a row that
   the query drops later. A view that a query reads twice calls the function twice.
