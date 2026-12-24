@@ -2,6 +2,7 @@
 // SQL that nests deeply either runs or fails with an error, also on a thread with a small
 // stack. A crash of this program is the failure it looks for.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <functional>
 #include <iterator>
@@ -105,6 +106,34 @@ const std::vector<Form>& Forms() {
       {"limits that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT k FROM c" + std::to_string(i) + " LIMIT 9)"; }) + " SELECT k FROM c" + std::to_string(n); }, 300, 300},
   };
   return forms;
+}
+
+// Forms that fail at their innermost level, so that the error passes through all the others. On Windows a handler
+// runs on top of the function that threw.
+const std::vector<Form>& FailingForms() {
+  static const std::vector<Form> forms = {
+      {"call outside of the groups", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t GROUP BY k * 2"; }, 0},
+      {"add outside of the groups", [](size_t n) { return "SELECT k" + Repeat(" + 1", n) + " FROM t GROUP BY k * 2"; }, 0},
+      {"case outside of the groups", [](size_t n) { return "SELECT " + Repeat("CASE WHEN true THEN ", n) + "k" + Repeat(" END", n) + " FROM t GROUP BY k * 2"; }, 0},
+      {"having outside of the groups", [](size_t n) { return "SELECT count(*) FROM t GROUP BY k * 2 HAVING " + Repeat("abs(", n) + "k" + Repeat(")", n) + " > 0"; }, 0},
+      {"aggregate in an aggregate", [](size_t n) { return "SELECT sum(" + Repeat("abs(", n) + "sum(k)" + Repeat(")", n) + ") FROM t"; }, 0},
+      {"with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT nope FROM t" + Repeat(") SELECT * FROM a", n); }, 0},
+      {"file of a parameter", [](size_t n) { return "SELECT * FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
+      {"file of a parameter beside", [](size_t n) { return "SELECT (SELECT max(k" + Repeat(" + ?", n) + ") FROM t) FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
+      {"cast of a text", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "CAST('x' AS BIGINT)" + Repeat(")", n) + " FROM t"; }, 0},
+  };
+  return forms;
+}
+
+// `sql` with a column that does not exist in the place of k.
+std::string WithUnknownColumn(const std::string& sql) {
+  const auto letter = [&](size_t i) { return i < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_'); };
+  std::string out;
+  for (size_t i = 0; i < sql.size(); ++i) {
+    if (sql[i] == 'k' && !letter(i + 1) && (i == 0 || !letter(i - 1))) out += "nope";
+    else out += sql[i];
+  }
+  return out;
 }
 
 // The same with calls of the host function same(), each of which becomes a step of the plan.
@@ -224,9 +253,29 @@ bool IsDepthError(std::string_view text) {
   return false;
 }
 
+// Runs every form at every size with an error at the innermost level. All that matters is that `run` returns.
+void RunFailing(const char* api, const std::function<std::string(const std::string&)>& run) {
+  const auto all = [&](const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& change) {
+    for (const auto& form : forms) {
+      std::fprintf(stderr, "%s, failing %s:", api, form.name);
+      size_t failed = 0;
+      for (size_t size : kSizes) {
+        if (size > form.most || (kSanitized && size > 150)) break;
+        std::fprintf(stderr, " %zu", size);
+        std::fflush(stderr);
+        failed += !run(change(form.sql(size))).empty();
+      }
+      std::fprintf(stderr, ", %zu failed\n", failed);
+    }
+  };
+  all(FailingForms(), [](const std::string& sql) { return sql; });
+  all(Forms(), WithUnknownColumn);
+}
+
 // Runs every form at every size through `run`, which returns the error or an empty string.
 void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run) {
   for (const auto& form : forms) {
+    std::fprintf(stderr, "%s, %s\n", api, form.name);
     for (size_t size : kSizes) {
       if (size > form.most || (kSanitized && size > 150)) break;
       const auto error = run(form.sql(size));
@@ -281,6 +330,10 @@ void SessionTest() {
   };
   RunForms("session", Forms(), run);
   RunForms("session", HostForms(), run);
+  RunFailing("session", [&](const std::string& sql) -> std::string {
+    try { (void)session.Sql(sql); } catch (const EngineError& e) { return e.what(); }
+    return {};
+  });
   RunMixed("session", run);
 }
 
@@ -326,6 +379,7 @@ void AdbcTest() {
   CHECK(run("CREATE TABLE t (k BIGINT)", false).empty() && run("INSERT INTO t VALUES (1), (2), (3)", false).empty());
   RunForms("adbc", Forms(), [&](const std::string& sql) { return run(sql, true); });
   RunMixed("adbc", [&](const std::string& sql) { return run(sql, true); });
+  RunFailing("adbc", [&](const std::string& sql) { return run(sql, true); });
   CHECK(driver.ConnectionRelease(&connection, &error) == ADBC_STATUS_OK);
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);
   if (driver.release) CHECK(driver.release(&driver, &error) == ADBC_STATUS_OK);
