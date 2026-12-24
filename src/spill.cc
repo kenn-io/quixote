@@ -30,6 +30,9 @@ namespace {
   throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + win32::ErrorText(error));
 }
 HANDLE Native(SpillHandle file) { return reinterpret_cast<HANDLE>(file); }
+bool IsFull(DWORD error) { return error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL; }
+#else
+bool IsFull(int error) { return error == ENOSPC || error == EDQUOT; }
 #endif
 
 // No part of the directory may be a link, so that nobody can lead the files
@@ -83,7 +86,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
 }
 SpillDirectory::~SpillDirectory() = default;
 
-SpillHandle SpillDirectory::Create() const {
+SpillHandle SpillDirectory::Create(bool* full) const {
   static std::atomic<uint64_t> counter{};
   for (;;) {
     const auto name = path_ / (L"quixote-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -93,7 +96,9 @@ SpillHandle SpillDirectory::Create() const {
                                     FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED,
                                     nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-      if (GetLastError() != ERROR_FILE_EXISTS) WinError("create");
+      const auto error = GetLastError();
+      if (full) *full = IsFull(error);
+      if (error != ERROR_FILE_EXISTS) WinError("create", error);
       continue;
     }
     // A POSIX-style delete removes the name when the handle that requests it closes,
@@ -142,7 +147,7 @@ SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
 }
 SpillDirectory::~SpillDirectory() { close(fd_); }
 
-int SpillDirectory::Create() const {
+int SpillDirectory::Create(bool* full) const {
   static std::atomic<uint64_t> counter{};
   for (;;) {
     char name[96];
@@ -151,6 +156,7 @@ int SpillDirectory::Create() const {
     int fd = openat(fd_, name, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
       if (errno == EEXIST || errno == EINTR) continue;
+      if (full) *full = IsFull(errno);
       IoError("create");
     }
     while (unlinkat(fd_, name, 0) < 0) {
@@ -165,8 +171,18 @@ int SpillDirectory::Create() const {
 }
 #endif
 
-SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger)
-    : ledger_(std::move(ledger)), fd_(ledger_->spill->Create()), profile_(ProfileScope::Current()) {}
+SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger) : SpillFile(ledger, ledger->spill->Create()) {}
+SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger, SpillHandle file)
+    : ledger_(std::move(ledger)), fd_(file), profile_(ProfileScope::Current()) {}
+std::optional<SpillFile> SpillFile::TryCreate(const std::shared_ptr<MemoryLedger>& ledger) {
+  bool full = false;
+  try {
+    return SpillFile(ledger, ledger->spill->Create(&full));
+  } catch (const EngineError&) {
+    if (!full) throw;
+    return {};
+  }
+}
 SpillFile::SpillFile(SpillFile&& other) noexcept
     : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_),
       size_(std::exchange(other.size_, 0)), rows_(std::exchange(other.rows_, 0)) {}
@@ -195,7 +211,11 @@ void SpillFile::Discard() noexcept {
 
 void SpillFile::Truncate(uint64_t size, uint64_t rows) {
   if (fd_ < 0 || size >= size_) return;
-#if !defined(_WIN32)  // There, each write says where it goes.
+#if defined(_WIN32)  // Each write says where it goes.
+  FILE_END_OF_FILE_INFO end;
+  end.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
+  if (!SetFileInformationByHandle(Native(fd_), FileEndOfFileInfo, &end, sizeof(end))) WinError("truncate");
+#else
   if (ftruncate(fd_, size) < 0 || lseek(fd_, size, SEEK_SET) < 0) IoError("truncate");
 #endif
   ledger_->ReleaseSpill(size_ - size, profile_);
@@ -208,7 +228,7 @@ void SpillFile::Append(std::span<const std::byte> bytes) {
   ProfileScope io(profile_, nullptr, ProfilePhase::Spill);
   const auto reserved = bytes.size();
   no_room_ = true;
-  ledger_->ReserveSpill(reserved);
+  ledger_->ReserveSpill(reserved, optional_);
   no_room_ = false;
   while (!bytes.empty()) {
 #if defined(_WIN32)
@@ -217,14 +237,14 @@ void SpillFile::Append(std::span<const std::byte> bytes) {
                            win32::Chunk(bytes.size()), &n) || !n) {
       const auto error = GetLastError();
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
-      no_room_ = error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL;
+      no_room_ = IsFull(error);
       WinError("write", error);
     }
 #else
     const auto n = write(fd_, bytes.data(), bytes.size());
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
-      no_room_ = n < 0 && (errno == ENOSPC || errno == EDQUOT);
+      no_room_ = n < 0 && IsFull(errno);
       const auto error = errno;
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
       errno = error;
@@ -277,10 +297,13 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
 bool SpillWriter::TryWrite(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
   const auto size = file.size_, rows = file.rows_;
   file.no_room_ = false;
+  file.optional_ = true;
   try {
     WriteFrame(file, batch, budget);
+    file.optional_ = false;
     return true;
   } catch (const EngineError&) {
+    file.optional_ = false;
     file.Truncate(size, rows);
     if (!file.no_room_) throw;
     return false;

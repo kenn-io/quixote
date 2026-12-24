@@ -36,14 +36,6 @@ Batch Slice(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource
   return MakeSinkBatch(budget, batch.schema(), rows, columns);
 }
 
-// Whether there is much room left on disk with so many more bytes. These rows can stay in memory, but a sort or a
-// join that needs the disk later may have no other way.
-bool LeavesRoom(MemoryLedger& ledger, uint64_t bytes) {
-  if (!ledger.max_spill_bytes) return true;
-  std::lock_guard lock(ledger.mutex);
-  return ledger.counters.spilled_bytes + ledger.reserved_spill_bytes + bytes <= ledger.max_spill_bytes / 2;
-}
-
 class RowStore {
  public:
   RowStore(std::shared_ptr<OutputState> from, std::shared_ptr<SharedResult> part, Schema schema)
@@ -110,36 +102,10 @@ class RowStore {
     writing_ = true;
     query.StartIO(index, [this, &query, budget, frame_bytes] {
       reserve_ = {};
-      if (!stored_) stored_ = std::make_shared<StoredRows>(resource_, SpillFile(budget->state()->ledger));
-      auto& file = stored_->file;
-      const auto begin = file.size(), first_row = file.rows();
-      bool room = true;
-      while (room && file.size() - begin < frame_bytes) {
-        std::optional<Batch> frame;
-        uint64_t bytes = 0;
-        {
-          std::lock_guard lock(mutex_);
-          if (batches_->empty()) break;
-          const auto& batch = batches_->front();
-          auto rows = std::min(kFrameRows, batch.num_rows() - first_);
-          while (rows > 1 && (bytes = RangeBytes(batch, first_, rows)) > frame_bytes) rows /= 2;
-          bytes = RangeBytes(batch, first_, rows);
-          frame = Slice(budget, resource_.get(), batch, first_, rows);
-        }
-        room = LeavesRoom(*budget->state()->ledger, bytes) && SpillWriter::TryWrite(file, *frame, budget);
-        if (!room) break;
-        std::optional<Batch> written;  // freed after the lock
-        std::lock_guard lock(mutex_);
-        waiting_bytes_ -= std::min(waiting_bytes_, bytes);
-        first_ += frame->num_rows();
-        if (first_ == batches_->front().num_rows()) {
-          written = std::move(batches_->front());
-          owned_bytes_ -= std::min(owned_bytes_, OwnedBytes(*written, *budget));
-          batches_->pop_front();
-          first_ = 0;
-        }
-      }
-      if (file.size() > begin) stored_->pieces.push_back({begin, file.size() - begin, first_row});
+      if (!stored_)
+        if (auto file = SpillFile::TryCreate(budget->state()->ledger))
+          stored_ = std::make_shared<StoredRows>(resource_, std::move(*file));
+      const bool room = stored_ && WriteRows(budget, frame_bytes);
       Reserve(budget);
       {
         std::lock_guard lock(mutex_);
@@ -148,6 +114,40 @@ class RowStore {
       }
       query.Wake();
     });
+  }
+
+  // False if the disk has no more room.
+  bool WriteRows(const std::shared_ptr<QueryBudget>& budget, uint64_t frame_bytes) {
+    auto& file = stored_->file;
+    const auto begin = file.size(), first_row = file.rows();
+    bool room = true;
+    while (room && file.size() - begin < frame_bytes) {
+      std::optional<Batch> frame;
+      uint64_t bytes = 0;
+      {
+        std::lock_guard lock(mutex_);
+        if (batches_->empty()) break;
+        const auto& batch = batches_->front();
+        auto rows = std::min(kFrameRows, batch.num_rows() - first_);
+        while (rows > 1 && (bytes = RangeBytes(batch, first_, rows)) > frame_bytes) rows /= 2;
+        bytes = RangeBytes(batch, first_, rows);
+        frame = Slice(budget, resource_.get(), batch, first_, rows);
+      }
+      room = SpillWriter::TryWrite(file, *frame, budget);
+      if (!room) break;
+      std::optional<Batch> written;  // freed after the lock
+      std::lock_guard lock(mutex_);
+      waiting_bytes_ -= std::min(waiting_bytes_, bytes);
+      first_ += frame->num_rows();
+      if (first_ == batches_->front().num_rows()) {
+        written = std::move(batches_->front());
+        owned_bytes_ -= std::min(owned_bytes_, OwnedBytes(*written, *budget));
+        batches_->pop_front();
+        first_ = 0;
+      }
+    }
+    if (file.size() > begin) stored_->pieces.push_back({begin, file.size() - begin, first_row});
+    return room;
   }
 
   void Finish(const std::shared_ptr<QueryBudget>& budget) {
@@ -162,6 +162,12 @@ class RowStore {
     batches_.reset();
     std::lock_guard lock(part_->output->mutex);
     if (stored_) {
+      stored_->rest_first.reserve(rest.size());
+      auto row = stored_->file.rows();
+      for (const auto& batch : rest) {
+        stored_->rest_first.push_back(row);
+        row += batch.num_rows();
+      }
       stored_->rest = std::move(rest);
       part_->stored = std::move(stored_);
     } else {
@@ -212,8 +218,7 @@ class State final : public ScanState {
         }
         if (piece >= on_disk) {
           c.frames.push_back(rows_->rest[piece - on_disk]);
-          c.row = rows_->file.rows();
-          for (size_t i = 0; i < piece - on_disk; ++i) c.row += rows_->rest[i].num_rows();
+          c.row = rows_->rest_first[piece - on_disk];
         } else {
           const auto& [offset, bytes, first_row] = rows_->pieces[piece];
           c.reader = SpillReader(offset);
@@ -282,12 +287,13 @@ class Plan final : public ScanPlan {
   const Schema& schema() const override { return schema_; }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts,
                                   std::span<const ScanKeyFilter>) const override {
-    return std::make_unique<State>(schema_, rows_, std::move(budget), projection, contexts);
+    // The plan lives as long as the query. The scan lets go of the rows at their end.
+    return std::make_unique<State>(schema_, std::move(rows_), std::move(budget), projection, contexts);
   }
 
  private:
   const Schema schema_;
-  const std::shared_ptr<const StoredRows> rows_;
+  mutable std::shared_ptr<const StoredRows> rows_;  // until it opens, once
 };
 }  // namespace
 

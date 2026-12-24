@@ -3,7 +3,9 @@
 #include "query.h"
 #include "runtime_factory.h"
 #include "spill.h"
+#include "test_platform.h"
 #include "utf8.h"
+#include <atomic>
 #include <filesystem>
 #include <numeric>
 
@@ -15,12 +17,9 @@ constexpr int64_t kRows = 40'000;
 const Schema schema{{{"x", Type::Int64, false}}};
 
 struct Directory {
-  Directory() : path((std::filesystem::temp_directory_path() / "quixote-shared-XXXXXX").string()) {
-    CHECK(mkdtemp(path.data()));
-    path = std::filesystem::canonical(path).string();
-  }
+  Directory() : path(MakeTestDirectory("quixote-shared")) {}
   ~Directory() { std::filesystem::remove(path); }
-  std::string path;
+  const std::filesystem::path path;
 };
 
 Query Numbers(const Session& session) {
@@ -54,7 +53,7 @@ void RowsGoToDisk() {
   for (const size_t workers : {1, 4}) {
     // Without a directory the rows do not fit.
     for (const bool spill : {false, true}) {
-      auto runtime = MakeTestRuntime({workers, 2, 64 << 20, spill ? directory.path : ""});
+      auto runtime = MakeTestRuntime({workers, 2, 64 << 20, spill ? directory.path : std::filesystem::path{}});
       Session session(runtime, 900 << 10);
       bool failed = false;
       try {
@@ -88,8 +87,7 @@ void AFullDiskIsNoError() {
     CHECK(Values(rows, 0) == Range(kRows - 99, kRows));
     const auto stats = runtime->stats();
     CHECK(!stats.working_live_bytes && !stats.spilled_bytes);
-    // It leaves half of the room to others. A frame has a few bytes more than its rows.
-    CHECK(stats.peak_spilled_bytes <= limit / 2 + 1000);
+    CHECK(stats.peak_spilled_bytes <= limit / 2);  // It leaves half of the room to others.
     nothing = nothing || stats.total_spilled_bytes < 10'000;  // The sort of the result can write its 99 rows.
     everything = everything || stats.total_spilled_bytes > kRows * 16;
   }
@@ -124,6 +122,22 @@ void AFailedWriteKeepsTheFile() {
   CHECK(!ledger->stats().spilled_bytes);
 }
 
+// Frames of one row are mostly headers, and these count as well.
+void HalfOfTheRoomIsForOthers() {
+  const Directory directory;
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->spill = std::make_shared<SpillDirectory>(directory.path);
+  ledger->max_spill_bytes = 10'000;
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto row = FixtureBatch(schema, {Range(0, 1)});
+  SpillFile first(ledger), second(ledger), other(ledger);
+  while (SpillWriter::TryWrite(first, row, budget) && SpillWriter::TryWrite(second, row, budget)) {}
+  CHECK(first.size() && second.size() && first.size() + second.size() <= 5000);
+  CHECK(!SpillWriter::TryWrite(second, row, budget));
+  // What has to go to disk can use all of it.
+  while (ledger->stats().spilled_bytes < 9000) SpillWriter::Write(other, row, budget);
+}
+
 void CancelledAtAnyTime() {
   const Directory directory;
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
@@ -131,7 +145,7 @@ void CancelledAtAnyTime() {
   const auto query = TwoReaders(Part(Numbers(session)));
   for (int wait = 0; wait < 200; ++wait) {
     auto stream = query.Stream();
-    for (volatile int i = 0; i < wait * 3000; ++i) {}
+    for (int i = 0; i < wait * 3000; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
     session.Cancel();
   }
   CHECK(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes);
@@ -149,12 +163,27 @@ void AReaderCanStopEarly() {
   CHECK(Values(rows) == (std::vector<Cell>{kRows - 1, kRows - 2, kRows - 3, kRows * (kRows + 1) / 2}));
   CHECK(runtime->stats().total_spilled_bytes);
 }
+
+// The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
+void TheLastReaderFreesTheRows() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 2 << 20);
+  const auto part = Part(Numbers(session));
+  const auto sum = [&](const char* name) { return part.Select({Col("n").Sum().Alias(name)}); };
+  auto stream = Numbers(session).Join(sum("a"), {}, {}, JoinType::Cross).Join(sum("b"), {}, {}, JoinType::Cross).Stream();
+  CHECK(stream.Next());
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes && !stats.spilled_bytes);
+}
 }  // namespace
 
 int main() {
   AFailedWriteKeepsTheFile();
   RowsGoToDisk();
   AFullDiskIsNoError();
+  HalfOfTheRoomIsForOthers();
+  TheLastReaderFreesTheRows();
   CancelledAtAnyTime();
   AReaderCanStopEarly();
 }

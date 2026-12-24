@@ -12,11 +12,12 @@ struct StoredRows {
   struct Piece { uint64_t offset, bytes, first_row; };
 
   StoredRows(std::shared_ptr<BudgetResource> r, SpillFile f)
-      : resource(std::move(r)), file(std::move(f)), pieces(resource.get()), rest(resource.get()) {}
+      : resource(std::move(r)), file(std::move(f)), pieces(resource.get()), rest(resource.get()), rest_first(resource.get()) {}
   std::shared_ptr<BudgetResource> resource;
   SpillFile file;
   std::pmr::vector<Piece> pieces;
   std::pmr::vector<Batch> rest;  // the last rows, for which the disk had no more room
+  std::pmr::vector<uint64_t> rest_first;  // where each of these batches starts, counted from the first row of all
 };
 
 // Collects what the last stage of a shared part hands over. The rows stay in memory until they take much of it. Then
