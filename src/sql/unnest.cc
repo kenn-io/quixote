@@ -422,6 +422,9 @@ const ColumnRef* NamedColumn(const std::vector<ColumnRef>& cols, const ExprAst& 
 std::vector<ExprAst> ConditionsOn(PlannerState& st, const std::vector<ColumnRef>& cols, const WhereConjuncts& where) {
   std::vector<ExprAst> out;
   if (st.inferred_params) return out;  // binding records the types of parameters
+  // In a chain of LATERAL, `where` comes back here once for each join, on top of the functions that plan them. If
+  // that is too deep, the call above this one goes on without conditions.
+  detail::CheckStack();
   try {
     for (auto& p : where(cols)) {
       bool some = false, all = !ContainsSubquery(p);
