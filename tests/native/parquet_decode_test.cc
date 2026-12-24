@@ -13,12 +13,34 @@
 #include "parquet/block_codec.h"
 #include "parquet/gzip_codec.h"
 #include "parquet/column.h"
-#include "parquet/delta.h"
 #include "parquet/dremel.h"
+#include "parquet/delta.h"
 #include "quixote/error.h"
 
 using namespace quixote;
 using quixote::detail::parquet_scan::RleDecoder;
+
+// Types share their children by reference. Here every struct has the same child twice, so eight of them, one in
+// the other, have 256 leaves. A schema that grows past its limits is refused before it is built.
+void SharedTypesCannotGrowASchemaWithoutLimit() {
+  using namespace quixote::detail;
+  Type shared = Type::Int64;
+  for (int i = 0; i < 8; ++i) shared = Type::Struct({{"a", shared, false, {}}, {"b", shared, false, {}}});
+  const Schema schema{{{"c", shared, false, {}}}};
+  const auto refused = [&](ParquetSchema::Paths paths, ParquetSchemaLimits limits) {
+    try { ParquetSchema(schema, paths, limits); }
+    catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit; }
+    return false;
+  };
+  constexpr auto kCopy = ParquetSchema::Paths::Copy, kNone = ParquetSchema::Paths::None;
+  // 256 leaves and the 255 structs above them, and for each leaf a path of nine names with one letter.
+  constexpr size_t kPaths = 256 * 9 * (sizeof(std::string) + 1);
+  CHECK(ParquetSchema(schema).leaves.size() == 256 && ParquetSchema(schema).leaves[1].path.size() == 9);
+  CHECK(!refused(kCopy, {.nodes = 511, .path_bytes = kPaths}));
+  CHECK(refused(kCopy, {.nodes = 510}) && refused(kNone, {.nodes = 510}));
+  CHECK(refused(kCopy, {.path_bytes = kPaths - 1}));
+  CHECK(!refused(kNone, {.path_bytes = 0}));
+}
 
 void DeltaInputs() {
   using quixote::detail::parquet_scan::DeltaDecoder;
@@ -493,28 +515,8 @@ void BooleanPages() {
   }
 }
 
-// A Parquet schema shares its nested types by reference and caps only depth, so
-// a short COPY type or a small footer can describe a schema with far more leaves
-// than the input. ParquetSchema must stop instead of materializing it: here a
-// depth-26 type whose every struct reuses one child subtype would expand to 2^26
-// leaves, and a normal schema still builds.
-void ParquetSchemaExpansionIsBounded() {
-  using namespace quixote::detail;
-  const Type ok = Type::Struct({{"a", Type::Int64, false, {}}, {"b", Type::Utf8, true, {}}});
-  CHECK(ParquetSchema(Schema{{{"c", ok, false, {}}}}).leaves.size() == 2);
-
-  Type shared = Type::Int64;
-  for (int i = 0; i < 26; ++i)
-    shared = Type::Struct({{"a", shared, false, {}}, {"b", shared, false, {}}});
-  bool rejected = false;
-  try {
-    ParquetSchema(Schema{{{"c", shared, false, {}}}});
-  } catch (const EngineError& error) { rejected = error.code() == ErrorCode::ResourceLimit; }
-  CHECK(rejected);
-}
-
 int main() {
-  ParquetSchemaExpansionIsBounded();
+  SharedTypesCannotGrowASchemaWithoutLimit();
   BooleanPages();
   BlockCodecs();
   GzipPages();

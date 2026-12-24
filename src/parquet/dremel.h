@@ -8,7 +8,7 @@ namespace quixote::detail {
 struct ParquetLeaf {
   size_t root;
   std::vector<size_t> children;
-  std::vector<std::string> path;
+  std::vector<std::string> path;  // Only a writer needs it.
   Type type;
   int16_t definition, repetition;
 };
@@ -19,8 +19,20 @@ struct ParquetNode {
   int children;
 };
 
+// How far a schema may grow. Types share their children by reference, so a short COPY can describe far more
+// leaves than it holds, each with a copy of every name above it. No real schema comes near these limits: 100,000
+// columns take about 8 MiB for their paths.
+struct ParquetSchemaLimits {
+  size_t nodes = 1u << 20;
+  size_t path_bytes = 64u << 20;  // With the string objects.
+};
+
 struct ParquetSchema {
-  explicit ParquetSchema(const Schema& schema) {
+  // The paths are for the footer of a new file. A reader leaves them out: a name of 1 MiB above 10,000 leaves
+  // would take 10 GiB, and none of it counts toward a memory limit.
+  enum class Paths { None, Copy };
+  explicit ParquetSchema(const Schema& schema, Paths paths = Paths::Copy, ParquetSchemaLimits limits = {})
+      : paths_(paths), limits_(limits) {
     for (size_t i = 0; i < schema.fields.size(); ++i) {
       ParquetLeaf leaf{i};
       Visit(schema.fields[i], leaf, false);
@@ -29,26 +41,24 @@ struct ParquetSchema {
   std::vector<ParquetLeaf> leaves;
   std::vector<ParquetNode> nodes;
  private:
-  // A schema shares its nested types by reference and limits only their depth,
-  // so a small footer or a short COPY type can describe a schema with far more
-  // leaves than the input, each leaf holding a copy of every ancestor name.
-  // Stop expanding once the materialized schema would be far larger than any
-  // real Parquet schema, rather than exhausting memory that no budget counts.
-  static constexpr size_t kMaxNodes = 1u << 20;
-  static constexpr size_t kMaxPathBytes = 256u << 20;
+  [[noreturn]] static void TooLarge() { throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large"); }
+  void Append(ParquetLeaf& leaf, const std::string& name) const {
+    if (paths_ == Paths::Copy) leaf.path.push_back(name);
+  }
+
+  Paths paths_;
+  ParquetSchemaLimits limits_;
   size_t path_bytes_ = 0;
   void Visit(const Field& field, ParquetLeaf leaf, bool repeated) {
     const auto& type = field.type;
     leaf.definition += field.nullable || repeated;
     leaf.repetition += repeated;
-    leaf.path.push_back(field.name);
-    if (nodes.size() >= kMaxNodes)
-      throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
+    Append(leaf, field.name);
+    if (nodes.size() >= limits_.nodes) TooLarge();
     nodes.push_back({field, repeated, static_cast<int>(type.fields().size())});
     if (!type.is_nested()) {
-      for (const auto& part : leaf.path) path_bytes_ += part.size();
-      if (path_bytes_ > kMaxPathBytes)
-        throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
+      for (const auto& part : leaf.path) path_bytes_ += sizeof(part) + part.size();
+      if (path_bytes_ > limits_.path_bytes) TooLarge();
       // The writer encodes timestamps as microseconds (naive or UTC); refuse other
       // temporal layouts rather than write values with the wrong meaning.
       if ((type.id() == TypeId::Timestamp &&
@@ -66,7 +76,7 @@ struct ParquetSchema {
         Visit(entries, std::move(leaf), true);
       } else {
         nodes.push_back({{"list", Type::Int64, false}, true, 1});
-        leaf.path.push_back("list");
+        Append(leaf, "list");
         ++leaf.definition;
         ++leaf.repetition;
         auto element = type.value_field();
