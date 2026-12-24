@@ -28,6 +28,7 @@
 #include <optional>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include "test_platform.h"
 
 using namespace quixote;
@@ -2304,6 +2305,57 @@ void RowsOfNewGroupsWaitInAnyOrder() {
   CHECK(grouped(radix) == keys);
 }
 
+// Whether the rows of all partitions wait depends on a sample of one. If the context that groups the sample loses its
+// processor, here because it may not drain anything, its rows go on arriving. The other partitions must then find out
+// for themselves that their rows repeat few keys. The minimum keeps rows with the same key apart until they are
+// grouped.
+void RowsDoNotWaitForALateSample() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  constexpr size_t partitions = 16, chunk_rows = 64, batch_rows = 4096, batches = 64, few = 4000;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  auto feed = [&](RadixGroupState& radix, size_t worker, const std::vector<Cell>& rows, size_t drain_rows) {
+    const auto input = FixtureBatch(schema, {rows, rows});
+    CHECK(radix.ScatterBatch(worker, scratch, Columns(input), 0, rows.size(), {}, drain_rows).empty());
+  };
+  auto finish = [&](RadixGroupState& radix) {
+    for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+    for (size_t p = 0; p < partitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    return groups;
+  };
+  for (const bool repeat : {false, true}) {
+    const size_t keys = repeat ? few : batches * batch_rows;
+    std::vector<Cell> all;
+    for (size_t i = 0; i < keys; ++i) all.push_back(int64_t(i * 7919));
+    RadixGroupState usual(&resource, &resource, budget, plan, 2, partitions, chunk_rows, 64 << 10);
+    feed(usual, 0, all, SIZE_MAX);
+    CHECK(finish(usual) == keys);
+    std::unordered_set<int64_t> sampled;
+    for (size_t i = 0; i < usual.targets()[0].state->size(); ++i) sampled.insert(usual.targets()[0].state->Key(i)[0]);
+
+    RadixGroupState radix(&resource, &resource, budget, plan, 2, partitions, chunk_rows, 64 << 10);
+    radix.Defer();
+    for (size_t batch = 0; batch < batches; ++batch) {
+      std::vector<Cell> late, others;
+      for (size_t i = 0; i < batch_rows; ++i) {
+        const auto key = int64_t((batch * batch_rows + i) % keys * 7919);
+        (sampled.contains(key) ? late : others).push_back(key);
+      }
+      feed(radix, 0, late, 0);
+      feed(radix, 1, others, 4 * others.size());
+    }
+    const size_t bytes = batches * batch_rows * radix.layout().row_stride;
+    if (repeat) CHECK(radix.queued_bytes() < bytes / 4);
+    else CHECK(radix.queued_bytes() > bytes / 4);
+    CHECK(finish(radix) == keys);
+  }
+}
+
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
@@ -4149,6 +4201,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      RowsDoNotWaitForALateSample();
       RowsOfNewGroupsWaitInAnyOrder();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       GrowthBytesCoverTheNextBatch();
