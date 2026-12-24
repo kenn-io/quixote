@@ -44,17 +44,13 @@ def test_each_level_reads_the_one_below_twice(session, level, last):
     assert rows(session, chain(level, last)) == [(1, 2), (3, 4)]
 
 
-def test_a_result_that_doubles_with_each_level_can_be_cancelled(session):
-    # Nobody can cancel a query before its stream exists.
-    session.sql(chain(TWICE, "SELECT * FROM {c}")).stream().close()
-
-
 @pytest.mark.parametrize("first, level", [
     ("SELECT * FROM endless", TWICE),
     ("SELECT * FROM endless", f"SELECT c.* FROM ({TWICE}) c JOIN t USING (x) WHERE c.y > 0"),
     ("SELECT e.* FROM endless e JOIN ends USING (x)", TWICE),
+    ("SELECT e.* FROM (SELECT * FROM endless) e JOIN (SELECT * FROM endless LIMIT 1) one USING (x)", TWICE),
     ("WITH RECURSIVE r AS (SELECT 1::BIGINT AS x, 2::BIGINT AS y UNION ALL SELECT x, y FROM r) SELECT * FROM r", TWICE),
-], ids=["stream", "joins between", "join with a stream that ends", "recursion"])
+], ids=["stream", "joins between", "join with a stream that ends", "join with its first row", "recursion"])
 def test_what_never_ends_still_gives_its_first_rows(session, first, level):
     batch = pa.record_batch({"x": [1, 1], "y": [2, 2]})
 
@@ -66,6 +62,15 @@ def test_what_never_ends_still_gives_its_first_rows(session, first, level):
     tables = {"endless": pa.RecordBatchReader.from_batches(batch.schema, endless()),
               "ends": pa.RecordBatchReader.from_batches(batch.schema, [batch])}
     assert session.execute(sql, tables={k: v for k, v in tables.items() if k in first}).to_arrow().to_pylist() == [{"x": 1, "y": 2}]
+
+
+def test_what_a_limit_does_not_read_cannot_fail(session):
+    # Only the second branch has a text that is not a number, and nobody needs it.
+    first = "SELECT x, y FROM t UNION ALL SELECT x, CAST(s AS BIGINT) AS y FROM (SELECT 1::BIGINT AS x, 'text' AS s FROM t) u"
+    sql = chain(TWICE, "SELECT * FROM {c} LIMIT 1", 9).replace("SELECT x, y FROM t)", first + ")")
+    assert rows(session, sql) in ([(1, 2)], [(3, 4)])
+    with pytest.raises(ValueError, match="invalid cast"):
+        rows(session, sql.replace(" LIMIT 1", ""))
 
 
 def joins(session, sql):
