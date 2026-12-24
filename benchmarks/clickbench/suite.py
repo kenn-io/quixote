@@ -31,7 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import prepare_vortex
+from benchmarks import kept_queries, prepare_vortex
 from benchmarks.clickbench import harness
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
@@ -431,7 +431,9 @@ def main() -> None:
             if args.max_background_cpus is not None and not args.lock:
                 wait_until_quiet(mon_cpus, args.max_background_cpus, args.settle_timeout)
 
-            env = {**runner_environment(), **extra_env}
+            kept = kept_queries.of_suite(out, engine) if args.condition == WARM_SESSION else None
+            resumed = bool(kept) and kept.exists()
+            env = {**runner_environment(), **extra_env, **({kept_queries.VARIABLE: str(kept)} if kept else {})}
             env.pop("VIRTUAL_ENV", None)
             busy_before = busy_cpu_seconds(mon_cpus)
             child_before, read_before = children_cpu_seconds(), disk_bytes_read()
@@ -444,6 +446,8 @@ def main() -> None:
                     completed = run_engine(cmd, {**env, **turn_env}, args.run_timeout, lock_fd)
                 except subprocess.CalledProcessError as exc:
                     completed, error = False, exc.stderr
+            if kept:
+                kept.unlink(missing_ok=True)  # Only a suite that was stopped leaves it.
             elapsed = time.monotonic() - t0
             busy_after = busy_cpu_seconds(mon_cpus)
             child_after = children_cpu_seconds()
@@ -460,7 +464,8 @@ def main() -> None:
                 "started_utc": started_utc,
                 "elapsed_s": round(elapsed, 2),
                 "other_busy_cpus": other_cpu,
-                "disk_read_bytes": disk_bytes_read(read_before),
+                # Nobody knows what a run read that was stopped before.
+                "disk_read_bytes": None if resumed else disk_bytes_read(read_before),
                 "watched": "socket",
                 "pinned_cpus": pinned,
                 "host_env": host_environment(),

@@ -42,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import bench_client, file_reads, prepare_vortex
+from benchmarks import bench_client, file_reads, kept_queries, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS, ran_as_configured
 from benchmarks.first_run import disk_bytes_read
@@ -613,6 +613,9 @@ def main() -> None:
             tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
             tmp_out.unlink(missing_ok=True)
             cmd, extra_env = engine_command(engine, args, threads, tmp_out)
+            kept = kept_queries.of_suite(out, engine) if args.condition == WARM_SESSION else None
+            resumed = bool(kept) and kept.exists()
+            keep = {kept_queries.VARIABLE: str(kept)} if kept else {}  # Not in the record: it is a path of this machine.
             pinned = cores[:threads] if args.pin == "physical" else []
             if pinned:
                 cpus = ",".join(str(c) for c in pinned)
@@ -648,8 +651,10 @@ def main() -> None:
                 with shared_machine(args.lock, args.max_background_cpus, args.settle_timeout) as (turn_env, lock_fd):
                     if engine in QUIXOTE_ENGINES and args.condition == FIRST_RUN:
                         audit = check_quixote(args, engine)
-                    completed = run_engine(cmd, {**runner_environment(), **extra_env, **turn_env}, args.run_timeout,
+                    completed = run_engine(cmd, {**runner_environment(), **extra_env, **turn_env, **keep}, args.run_timeout,
                                            lock_fd)
+                if kept:
+                    kept.unlink(missing_ok=True)  # Only a suite that was stopped leaves it.
                 if not completed:
                     tmp_out.unlink(missing_ok=True)
                     print(f"{engine} {threads}t timed out after {args.run_timeout:g} s", flush=True)
@@ -670,6 +675,8 @@ def main() -> None:
                     save_manifest()
                     continue
             except subprocess.CalledProcessError as exc:
+                if kept:
+                    kept.unlink(missing_ok=True)
                 # One engine that cannot run a query says nothing about the others.
                 if tmp_out.exists():
                     tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
@@ -687,7 +694,8 @@ def main() -> None:
                 result=out.name,
                 sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
                 wall_s=round(wall, 1),
-                disk_read_bytes=disk_bytes_read(read_before),
+                # Nobody knows what a run read that was stopped before.
+                disk_read_bytes=None if resumed else disk_bytes_read(read_before),
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )

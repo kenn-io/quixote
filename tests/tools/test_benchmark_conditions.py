@@ -18,7 +18,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import conditions, first_run
+from benchmarks import conditions, first_run, kept_queries
 from benchmarks.tpch import cpus
 
 FIRST, WARM = conditions.FIRST_RUN, conditions.WARM_SESSION
@@ -249,6 +249,73 @@ def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: 
         warm, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
         assert "benchmarks/first_run.py" not in warm and ("--one-runtime" in warm) == (engine != "duckdb")
         args.condition = FIRST
+
+
+@pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])
+def test_a_stopped_run_of_clickhouse_goes_on_with_the_next_query(benchmark: str, tmp_path: Path, monkeypatch):
+    import importlib
+
+    harness = importlib.import_module(f"benchmarks.{benchmark}.harness")
+    answer, ran = pa.table({"x": [1]}), []
+    monkeypatch.setenv(kept_queries.VARIABLE, str(tmp_path / "clickhouse-local-12t-warm-session.kept"))
+    if benchmark == "tpch":
+        monkeypatch.setattr(harness.pq, "read_table", lambda path: answer)
+        monkeypatch.setattr(harness, "compare_tables", lambda *args, **kwargs: argparse.Namespace(ok=True))
+    else:
+        monkeypatch.setattr(harness, "load_manifest", lambda data_dir: {})
+        monkeypatch.setattr(harness, "verify_query", lambda *args, **kwargs: None)
+
+    def run(stop_at: int | None = None) -> list[dict]:
+        def measure(qid: int, runs: int) -> tuple[pa.Table, list[float]]:
+            ran.append(qid)
+            if qid == stop_at:
+                raise SystemExit("stopped")
+            return answer, [float(len(ran))] * runs
+        return harness.time_queries(tmp_path, measure=measure, runs=3, queries=[4, 5, 6, 7])
+
+    for stop_at in (5, 7):
+        with pytest.raises(SystemExit):
+            run(stop_at)
+    records = run()
+    # Only the query that was stopped ran again. All others kept the times of the process that measured them.
+    assert ran == [4, 5, 5, 6, 7, 7]
+    assert [(r["query"], r["samples_ms"]) for r in records] == [("Q04", [1.0] * 3), ("Q05", [3.0] * 3), ("Q06", [4.0] * 3), ("Q07", [6.0] * 3)]
+
+
+@pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])
+def test_only_a_stopped_suite_keeps_queries_and_only_of_clickhouse(benchmark: str, tmp_path: Path, monkeypatch):
+    import importlib
+
+    suite = importlib.import_module(f"benchmarks.{benchmark}.suite")
+    data, out, seen = tmp_path / "data", tmp_path / "out", []
+    data.mkdir()
+    (data / "manifest.json").write_text(json.dumps({"scale": "small", "dataset": "small", "rows": 1, "partitions": 1, "queries": {},
+                                                    "tables": {"lineitem": {"file": "tables/lineitem.parquet", "sha256": "0"}}}))
+    monkeypatch.setattr(suite, "source_revision", lambda: {"commit": "0" * 40, "dirty": False})
+
+    def start(engine: str, condition: str, ends: BaseException) -> None:
+        def run(cmd, env, timeout, lock_fd=()):
+            path = Path(env[kept_queries.VARIABLE]) if kept_queries.VARIABLE in env else None
+            seen.append(path and path.exists())
+            if path:
+                path.write_text("[]")
+            raise ends
+        monkeypatch.setattr(suite, "run_engine", run)
+        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", condition, "--data-dir", str(data), "--out-dir", str(out / condition),
+                                          "--engines", engine, "--threads", "1", "--runs", "3", "--pin", "none"])
+        with pytest.raises(SystemExit):
+            suite.main()
+
+    stopped, crash = SystemExit("stopped"), subprocess.CalledProcessError(1, "clickhouse", stderr="Query Q05 failed.")
+    for ends in (stopped, crash, stopped):
+        start("clickhouse-local", WARM, ends)
+    # It went on after the stop. After the failure it began again, or nobody could repeat the failure.
+    assert seen == [False, True, False]
+    # The file has a path of this machine, which has no place in published results.
+    assert ".kept" not in (out / WARM / "suite.json").read_text()
+    start("clickhouse-local", FIRST, stopped)
+    start("chdb", WARM, stopped)
+    assert seen[3:] == [None, None]
 
 
 def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):
