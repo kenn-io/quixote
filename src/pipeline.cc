@@ -3024,6 +3024,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (type.has_byte_offsets()) byte_keys[num_byte_keys++] = {c, type.offset_width() == 8, 0};
     }
     if (num_byte_keys == 0) return count;
+    // Mostly even the longest string would fit in every row.
+    if (groups.strings.longest() * num_byte_keys <= std::min<uint64_t>(byte_target, INT32_MAX) / count) return count;
     uint64_t total_bytes = 0;
     for (size_t r = 0; r < count; ++r) {
       const auto id = begin + r;

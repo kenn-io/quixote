@@ -61,6 +61,7 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
     if (size_) page.reserve(kPageSize);
   }
   pages_.back().push_back(Copy(text, hash));
+  if (text.size() > longest_) longest_ = text.size();
   return static_cast<int64_t>(size_++);
 }
 
