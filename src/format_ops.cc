@@ -6,10 +6,10 @@
 #include <string_view>
 
 #include "cast_text.h"
+#include "date_lanes.h"
 #include "digits.h"
 #include "kernels_ext.h"
 #include "lane_status.h"
-#include "month_table.h"
 #include "temporal.h"
 #include "time_format.h"
 
@@ -49,7 +49,7 @@ inline char* PutFraction(char* at, uint64_t nanos) {
 class Texts {
  public:
   Texts(const BoundExpr& expr, const Vector& from, LaneStatus& status, KernelScratch::Slot& out)
-      : expr_(expr), type_(expr.left->type), from_(from), status_(status), out_(out), days_of_(type_) {}
+      : expr_(expr), type_(expr.left->type), from_(from), status_(status), out_(out), splitter_(type_) {}
 
   void Block(const LaneRows& rows) {
     if (type_ == Type::Boolean) {
@@ -58,17 +58,15 @@ class Texts {
       });
     }
     if (expr_.op == Op::FormatDecimal) return Decimals(rows);
+    if (expr_.op == Op::FormatTemporal || expr_.op == Op::Strftime) return Dates(rows);
     LoadLanes(from_, rows, lanes_);
     if (expr_.op == Op::FormatFloat32) {
       if (type_ == Type::Float32) return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return at + FormatFloat(Float32Value(lanes_[i]), at); });
       return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return at + FormatFloat(std::bit_cast<double>(lanes_[i]), at); });
     }
-    if (expr_.op == Op::FormatInteger) {
-      // Up to 20 characters.
-      if (type_.is_unsigned_integer()) return Write(rows, 20, [&](char* at, uint64_t i) { return PutNumber(at, static_cast<uint64_t>(lanes_[i])); });
-      return Write(rows, 20, [&](char* at, uint64_t i) { return PutNumber(PutSign(at, lanes_[i]), Magnitude(lanes_[i])); });
-    }
-    Dates(rows);
+    // Up to 20 characters.
+    if (type_.is_unsigned_integer()) return Write(rows, 20, [&](char* at, uint64_t i) { return PutNumber(at, static_cast<uint64_t>(lanes_[i])); });
+    Write(rows, 20, [&](char* at, uint64_t i) { return PutNumber(PutSign(at, lanes_[i]), Magnitude(lanes_[i])); });
   }
 
  private:
@@ -82,24 +80,32 @@ class Texts {
   // kDigitSlack more can change.
   template <class Put>
   void Write(const LaneRows& rows, size_t most, const Put& put) {
-    auto texts = rows.count;
-    if (!status_.NeedsAll()) {
-      texts = 0;
-      ForAll(rows.count, [&](uint64_t i) { texts += status_.Needs(rows[i]); });
+    // Fewer rows at once for a time format that can be long, so that they reserve little more than they need.
+    constexpr size_t kMostRoom = 1 << 16;
+    const auto step = std::clamp<uint64_t>(kMostRoom / most, 1, kLaneBlock);
+    for (uint64_t from = 0; from < rows.count; from += step) {
+      const auto to = std::min(rows.count, from + step);
+      if (status_.NeedsAll()) {
+        WriteRows(rows, from, to, to - from, most, put, [](uint64_t) { return true; });
+        continue;
+      }
+      const auto needs = [&](uint64_t i) { return status_.Needs(rows[i]); };
+      uint64_t texts = 0;
+      for (auto i = from; i < to; ++i) texts += needs(i);
+      WriteRows(rows, from, to, texts, most, put, needs);
     }
+  }
+  template <class Put, class Needs>
+  void WriteRows(const LaneRows& rows, uint64_t from, uint64_t to, uint64_t texts, size_t most, const Put& put, const Needs& needs) {
     const auto room = texts * most + kDigitSlack;
     char* const begin = out_.built.Allocate(room);
     auto* at = begin;
-    const auto each = [&](const auto& needs) {
-      ForAll(rows.count, [&](uint64_t i) {
-        // A null has any number in storage, and leaves no text.
-        const auto size = needs(i) ? static_cast<size_t>(put(at, i) - at) : 0;
-        out_.strings[rows[i]] = {at, size};
-        at += size;
-      });
-    };
-    if (status_.NeedsAll()) each([](uint64_t) { return true; });
-    else each([&](uint64_t i) { return status_.Needs(rows[i]); });
+    for (auto i = from; i < to; ++i) {
+      // A null has any number in storage, and leaves no text.
+      const auto size = needs(i) ? static_cast<size_t>(put(at, i) - at) : 0;
+      out_.strings[rows[i]] = {at, size};
+      at += size;
+    }
     out_.built.Return(static_cast<size_t>(begin + room - at));
   }
 
@@ -120,65 +126,63 @@ class Texts {
   }
 
   void Dates(const LaneRows& rows) {
-    const bool formatted = expr_.op == Op::Strftime;
     const bool date = type_.is_date();
     const auto second = type_ == Type::Date32 ? 0 : date ? 1000 : TicksPerSecond(type_.unit());
     const Reciprocal seconds(static_cast<uint64_t>(std::max<int64_t>(second, 2)));
     // Splits the ticks since midnight.
-    const auto split = [&](uint64_t ticks) {
+    const auto time_of = [&](uint64_t ticks) {
       const auto whole = second > 1 ? seconds.Quotient(ticks) : ticks;
       const auto nanos = second > 1 ? (ticks - whole * seconds.divisor) * (1'000'000'000 / seconds.divisor) : 0;
       return std::pair{whole, nanos};
     };
     if (type_.is_time()) {
+      LoadLanes(from_, rows, lanes_);
       const auto day = TicksPerDay(type_);
       return Write(rows, kMostBytes, [&](char* at, uint64_t i) {
         const auto ticks = static_cast<uint64_t>(lanes_[i]);
         if (ticks >= static_cast<uint64_t>(day)) return at + FormatTemporal(lanes_[i], type_, at);
-        const auto [whole, nanos] = split(ticks);
+        const auto [whole, nanos] = time_of(ticks);
         return PutFraction(PutTime(at, whole), nanos);
       });
     }
-    const auto& since_1970 = days_of_(lanes_, rows.count, space_);
-    // The first midnight can be out of range, but not the distance to it.
-    const auto since_midnight = [&, day = static_cast<uint64_t>(days_of_.ticks())](uint64_t i) {
-      return static_cast<uint64_t>(lanes_[i]) - static_cast<uint64_t>(since_1970[i]) * day;
-    };
-    const bool in_table = FindDays(since_1970, rows.count, days_);
-    if (formatted) {
+    const bool in_lanes = splitter_.Load(from_, rows, days_, lanes_);
+    if (in_lanes) {
+      DateParts(DatePart::Year, days_, rows.count, years_);
+      DateParts(DatePart::Month, days_, rows.count, months_);
+      DateParts(DatePart::Day, days_, rows.count, numbers_);
+    } else {
+      LoadLanes(from_, rows, lanes_);
+    }
+    if (expr_.op == Op::Strftime) {
       const auto& format = *expr_.time_format;
       const bool with_zone = !type_.timezone().empty();
       return Write(rows, format.most_bytes(), [&](char* at, uint64_t i) {
-        Moment moment{since_1970[i], 0, 0, 0, 0, 0};
-        if (in_table) {
-          const auto month = MonthOf(days_[i]);
-          moment.year = kTableYear + month / 12;
-          moment.month = static_cast<int>(month % 12 + 1);
-          moment.day = static_cast<int>(days_[i] - kMonthTable.start[month] + 1);
+        Moment moment{};
+        // A DATE has none, and leaves the lanes without values.
+        auto ticks = second ? static_cast<uint64_t>(lanes_[i]) : 0;
+        if (in_lanes) {
+          moment = {days_[i] + kLaneDay, years_[i], static_cast<int>(months_[i]), static_cast<int>(numbers_[i]), 0, 0};
         } else {
-          const auto [year, month, day] = GregorianDate(since_1970[i]);
-          moment.year = year;
-          moment.month = static_cast<int>(month);
-          moment.day = static_cast<int>(day);
+          const auto days = splitter_.DayOf(lanes_[i]);
+          const auto [year, month, day] = GregorianDate(days);
+          moment = {days, year, static_cast<int>(month), static_cast<int>(day), 0, 0};
+          // The first midnight can be out of range, but not the distance to it.
+          ticks -= static_cast<uint64_t>(days) * static_cast<uint64_t>(splitter_.ticks_per_day());
         }
         if (second) {
-          const auto [whole, nanos] = split(since_midnight(i));
+          const auto [whole, nanos] = time_of(ticks);
           moment.second = static_cast<int64_t>(whole);
           moment.nanos = static_cast<int64_t>(nanos);
         }
         return format.Format(moment, with_zone, at);
       });
     }
-    if (!in_table) return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return at + FormatTemporal(lanes_[i], type_, at); });
-    const auto put_date = [&](char* at, uint64_t i) {
-      const auto month = MonthOf(days_[i]);
-      return PutDate(at, kTableYear + month / 12, month % 12 + 1, days_[i] - kMonthTable.start[month] + 1);
-    };
-    if (date) return Write(rows, 10, put_date);
+    if (!in_lanes) return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return at + FormatTemporal(lanes_[i], type_, at); });
+    if (date) return Write(rows, 10, [&](char* at, uint64_t i) { return PutDate(at, years_[i], months_[i], numbers_[i]); });
     const bool zone = !type_.timezone().empty();
     Write(rows, 32, [&](char* at, uint64_t i) {
-      const auto [whole, nanos] = split(since_midnight(i));
-      at = put_date(at, i);
+      const auto [whole, nanos] = time_of(static_cast<uint64_t>(lanes_[i]));
+      at = PutDate(at, years_[i], months_[i], numbers_[i]);
       *at++ = ' ';
       at = PutFraction(PutTime(at, whole), nanos);
       if (zone) std::memcpy(at, "+00", 3);
@@ -191,9 +195,9 @@ class Texts {
   const Vector& from_;
   LaneStatus& status_;
   KernelScratch::Slot& out_;
-  const DaysOf days_of_;
-  LaneBlock lanes_, space_;
-  Days days_;
+  const DaySplitter splitter_;
+  LaneBlock lanes_;
+  Days days_, years_, months_, numbers_;
 };
 }  // namespace
 

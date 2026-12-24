@@ -114,7 +114,8 @@ def test_nanoseconds():
 
 def test_time_formats(session):
     fields = {"%a": "%a", "%A": "%A", "%w": "%w", "%u": "%u", "%d": "%d", "%b": "%b", "%h": "%b", "%B": "%B", "%m": "%m", "%y": "%y", "%H": "%H", "%I": "%I", "%p": "%p", "%M": "%M", "%S": "%S", "%f": "%f",
-              "%j": "%j", "%U": "%U", "%W": "%W", "%V": "%V", "%X": "%H:%M:%S", "%-d": "%-d", "%-m": "%-m", "%-H": "%-H", "%-I": "%-I", "%-M": "%-M", "%-S": "%-S", "%-j": "%-j", "%%": "%%"}
+              "%j": "%j", "%U": "%U", "%W": "%W", "%V": "%V", "%X": "%H:%M:%S", "%%": "%%"}
+    unpadded = ["%d", "%m", "%y", "%H", "%I", "%M", "%S", "%j"]
     year = lambda m: f"{m.year:04}"
     iso_year = lambda m: f"{m.isocalendar().year:04}"
     for column in ("d", "tn"):
@@ -124,4 +125,8 @@ def test_time_formats(session):
         check(session, "t", column, f"strftime({column}, '%Y-%m')", lambda m: f"{year(m)}-{m.month:02}")
         check(session, "t", column, f"strftime({column}, '%G, week %V%z%Z')", lambda m: f"{iso_year(m)}, week {m.isocalendar().week:02}+00")
         check(session, "t", column, f"strftime({column}, '%g %n %x %c')", lambda m: f"{at(m).microsecond // 1000:03} {at(m).microsecond * 1000:09} {iso(m)[:10]} {at(m).replace(microsecond=0)}")
+        # Python has no such fields on every system.
+        check(session, "t", column, f"strftime({column}, '{' '.join(unpadded).replace('%', '%-')}')", lambda m: " ".join(str(int(at(m).strftime(field))) for field in unpadded))
+        # Far longer than what is reserved for a block of rows, and with fields that may leave no text.
+        check(session, "t", column, f"strftime({column}, '%d{'%Z' * 3000}{'long ' * 300}%m')", lambda m: f"{m.day:02}{'long ' * 300}{m.month:02}")
     check(session, "t", "z", "strftime(z, '%Z%z')", lambda m: "UTC+00")

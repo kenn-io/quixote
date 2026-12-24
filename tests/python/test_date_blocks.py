@@ -19,7 +19,7 @@ MONTHS = {"year": 12, "quarter": 3, "month": 1}
 SECONDS = {"week": 7 * 86400, "day": 86400, "hour": 3600, "minute": 60, "second": 1}
 date = datetime.date
 EPOCH = date(1970, 1, 1)
-# Around the ends of a month, a year, a leap year, and of the two centuries that a table has.
+# Around the ends of a month, a year, a leap year, and of the two centuries with a shorter way.
 EDGES = [date(1900, 1, 1), date(2099, 12, 31), date(1900, 2, 28), date(1900, 3, 1), date(2000, 2, 29), date(2000, 12, 31), date(2004, 12, 31), date(2021, 1, 3), date(2024, 1, 31), date(1970, 1, 1), date(1969, 12, 31), date(1999, 12, 31)]
 OUTSIDE = [date(1899, 12, 31), date(2100, 1, 1), date(2100, 2, 28), date(1700, 3, 1), date(2250, 6, 30)]
 

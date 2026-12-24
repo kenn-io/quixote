@@ -86,7 +86,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/integer_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
-  src/iterate.cc src/date_ops.cc src/format_ops.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
+  src/iterate.cc src/date_ops.cc src/date_lanes.cc src/format_ops.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
@@ -136,6 +136,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   target_sources(quixote_core PRIVATE src/simd_filter_avx2.cc)
   set_source_files_properties(src/simd_filter_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/simd_filter.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_RANGE_AVX2=1)
+  target_sources(quixote_core PRIVATE src/date_lanes_avx2.cc)
+  set_source_files_properties(src/date_lanes_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/date_lanes.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_DATE_AVX2=1)
   target_sources(quixote_core PRIVATE src/join_lookup_avx2.cc)
   set_source_files_properties(src/join_lookup_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/join_lookup.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_JOIN_AVX2=1)
