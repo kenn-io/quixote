@@ -141,7 +141,7 @@ bool RunsByRow(const BoundFrame& frame, Op function, Type input) {
     case Op::Max: return !input.is_nested() && !input.has_byte_offsets();
     // SimplifyFrame() leaves those that pass over nulls.
     case Op::FirstValue:
-    case Op::LastValue: return !input.is_nested() && !input.has_byte_offsets();
+    case Op::LastValue: return true;
     default: return false;
   }
 }

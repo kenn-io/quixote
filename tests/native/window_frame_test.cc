@@ -57,6 +57,14 @@ void FramesFromCpp() {
   CHECK(run(Col("v").FirstValue(), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, {}, 40, 50, {}}));
   CHECK(run(Col("v").FirstValue(true), {Unit::Rows, 1, 2}) == (std::vector<Cell>{20, 40, 40, 50, {}}));
   CHECK(run(Col("v").LastValue(), {}) == (std::vector<Cell>{10, {}, {}, 40, 50}));
+  // Frames that begin with the first row or end with the current one, but do not always have it.
+  CHECK(run(Col("v").FirstValue(), {Unit::Rows, {}, -1}) == (std::vector<Cell>{{}, 10, 10, 10, 10}));
+  CHECK(run(Col("v").FirstValue(), {Unit::Groups, {}, -1}) == (std::vector<Cell>{{}, 10, 10, 10, 10}));
+  CHECK(run(Col("v").FirstValue(), {Unit::Rows, {}, 0, Exclude::CurrentRow}) == (std::vector<Cell>{{}, 10, 10, 10, 10}));
+  CHECK(run(Col("v").FirstValue(true), {Unit::Rows, {}, 1, Exclude::Group}) == (std::vector<Cell>{20, 10, 10, 10, 10}));
+  CHECK(run(Col("v").LastValue(), {Unit::Rows, {}, 0, Exclude::CurrentRow}) == (std::vector<Cell>{{}, 10, 20, {}, 40}));
+  CHECK(run(Col("v").LastValue(), {Unit::Rows, 1, 0}) == (std::vector<Cell>{{}, {}, {}, {}, {}}));
+  CHECK(run(Col("v").LastValue(), {Unit::Rows, -1, 0}) == (std::vector<Cell>{10, 20, {}, 40, 50}));
   CHECK(run(Col("v").NthValue(2, true), {}) == (std::vector<Cell>{{}, 20, 20, 20, 20}));
   CHECK(run(Col("v").Lag(1, Lit(int64_t{-1}), true), {}) == (std::vector<Cell>{-1, 10, 20, 20, 40}));
 
@@ -315,7 +323,7 @@ void FirstAndLastValuesAcrossRowRanges() {
   const auto v = Col("v");
   using Columns = std::vector<std::vector<Cell>>;
   for (const auto& [group, first, step] : std::vector<std::array<size_t, 3>>{
-           {1, 0, 1}, {1, 7, 3}, {3, 0, 2}, {3, 13, 11}, {8, 1, 9}, {41, 2, 40}, {1, 99, 1}}) {
+           {1, 0, 1}, {1, 7, 3}, {3, 0, 2}, {3, 13, 11}, {8, 1, 9}, {8, 5, 1}, {41, 2, 40}, {1, 99, 1}}) {
     // Every `group` rows share a key. From row `first` on, one of `step` rows has a value.
     constexpr size_t rows = 41;
     std::vector<Cell> keys, values;
