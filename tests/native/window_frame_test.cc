@@ -5,12 +5,14 @@
 #include "quixote/query.h"
 #include "runtime_factory.h"
 #include "sort.h"
+#include "test_platform.h"
 #include "utf8.h"
 #include "window_frame.h"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <set>
 #include <utility>
@@ -468,6 +470,63 @@ void TotalsOfAllRowsAcrossRowRanges() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// The same behind a sort that writes several runs to disk. It takes in no more rows at once than fit
+// its index, so it also splits each batch, and has to add up every part of it once.
+void TotalsOfAllRowsBehindASpillingSort() {
+  using namespace quixote::detail;
+  const auto spill_dir = MakeTestDirectory("quixote-window-totals-spill");
+  {
+    constexpr uint64_t kLimit = 1 << 20;
+    constexpr int64_t kBatch = 3 * kLimit / (8 * sizeof(SortRow)), kRows = 2 * kBatch;
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+    std::vector<Cell> values(kRows);
+    std::vector<Batch> batches;
+    for (int64_t from = 0; from < kRows; from += kBatch) {
+      std::vector<Cell> k, v;
+      for (int64_t i = from; i < from + kBatch; ++i) {
+        k.push_back(i * 7919 % kRows);  // Each key once, in an order that is far from sorted.
+        v.push_back(i % 5 ? Cell{i % 1000 - 300} : Cell{});
+        values[size_t(*k.back())] = v.back();
+      }
+      batches.push_back(FixtureBatch(schema, {k, v}));
+    }
+    // From the last row back, what is left there.
+    std::vector<Cell> count(kRows), sum(kRows), rows(kRows);
+    int64_t present = 0, total = 0;
+    for (auto row = kRows; row-- > 0;) {
+      present += values[size_t(row)].has_value();
+      total += values[size_t(row)].value_or(0);
+      count[size_t(row)] = present;
+      sum[size_t(row)] = present ? Cell{total} : Cell{};
+      rows[size_t(row)] = kRows - row;
+    }
+    auto runtime = MakeTestRuntime({4, 1, 512 << 20, spill_dir});
+    Session session(runtime, kLimit);
+    const auto input = Table::FromBatches(schema, std::move(batches));
+    const auto v = Col("v");
+    for (const bool all : {false, true}) {
+      WindowFrame frame{WindowFrame::Unit::Rows, 0, {}};
+      if (all) frame.start = {};
+      auto stream = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({}, {{"k"}}, {v.Count().Alias("n"), v.Sum().Alias("s"), CountRows().Alias("rows")}, frame)
+          .Select({Col("k"), Col("n"), Col("s").Cast(Type::Int64).Alias("s"), Col("rows")}).Stream();
+      size_t row = 0;
+      while (const auto batch = stream.Next()) {
+        const auto table = Table::FromBatches(stream.schema(), {*batch});
+        const std::array columns{Values(table, 0), Values(table, 1), Values(table, 2), Values(table, 3)};
+        for (size_t i = 0; i < columns[0].size(); ++i, ++row) {
+          const auto from = all ? 0 : row;
+          CHECK(columns[0][i] == int64_t(row) && columns[1][i] == count[from]);
+          CHECK(columns[2][i] == sum[from] && columns[3][i] == rows[from]);
+        }
+      }
+      CHECK(row == size_t(kRows));
+    }
+    CHECK(runtime->stats().total_spilled_bytes > 0);
+  }
+  std::filesystem::remove_all(spill_dir);
+}
+
 // Text as a key, as a column that passes through and as a result, on ranges of five rows. A
 // function that can write one long string in every row must not do so on all contexts at once.
 void TextAcrossRanges() {
@@ -684,6 +743,7 @@ int main() {
   RunningTotalsAcrossRowRanges();
   FirstAndLastValuesAcrossRowRanges();
   TotalsOfAllRowsAcrossRowRanges();
+  TotalsOfAllRowsBehindASpillingSort();
   TextAcrossRanges();
   RowRangesKeepFloatingPointBits();
   DistinctFrameExceedsBudget();
