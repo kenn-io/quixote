@@ -17,6 +17,7 @@ namespace quixote::detail::parquet_scan {
 // of its own, which only moves forward.
 class HiddenRows {
  public:
+  explicit HiddenRows(size_t ranges) { ranges_.reserve(ranges); }
   // Adds those of the next file, whose rows start at `first`. Files come in the order of the scan.
   void Add(std::span<const RowRange> hidden, uint64_t first, uint64_t rows, std::string_view file) {
     const auto fail = [&](const std::string& what) {

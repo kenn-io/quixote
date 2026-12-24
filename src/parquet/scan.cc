@@ -2936,10 +2936,12 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
   const auto& [path, file, _] = files.front();
   const auto plan = files.size() > 1 ? std::make_shared<Plan>(files, ledger, std::move(columns), share) :
       std::make_shared<Plan>(file ? file : detail::parquet_scan::OpenFile(path), ledger, columns, share);
-  if (std::ranges::any_of(files, [](const auto& f) { return !f.hidden.empty(); })) {
+  size_t ranges = 0;
+  for (const auto& f : files) ranges += f.hidden.size();
+  if (ranges) {
     std::vector<uint64_t> rows(files.size());
     for (const auto& group : plan->metadata.groups) rows[group.file_index] += group.rows;
-    auto hidden = std::make_shared<detail::parquet_scan::HiddenRows>();
+    auto hidden = std::make_shared<detail::parquet_scan::HiddenRows>(ranges);
     uint64_t first = 0;
     for (size_t f = 0; f < files.size(); first += rows[f++])
       hidden->Add(files[f].hidden, first, rows[f], files[f].file ? files[f].file->path() : std::string_view(files[f].path));
