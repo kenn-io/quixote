@@ -10,6 +10,7 @@
 
 #include "memory.h"
 #include "executor.h"
+#include "regex_engine.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
@@ -57,6 +58,9 @@ class QueryState {
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
+  // The table of states for a regular expression, which all contexts of this query share. Only for a
+  // context that runs.
+  RegexTable* TableOf(const std::shared_ptr<const RegexProgram>& program) const { return regexes_.Find(program, budget_); }
   void Cancel() noexcept;
   // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
   // running a cancel hook in the code of the host that destroys the stream.
@@ -86,6 +90,7 @@ class QueryState {
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<BudgetResource> context_resource_;
   std::optional<std::pmr::vector<ExecutionContext>> contexts_;
+  mutable RegexTables regexes_;
   std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
   std::exception_ptr error_;
   std::size_t pending_ = 0;

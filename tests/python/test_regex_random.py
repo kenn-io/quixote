@@ -44,7 +44,7 @@ def _pattern(state, depth=2):
 
 @pytest.mark.parametrize("seed", range(4))
 def test_many_texts_match_duckdb(seed):
-    # After some text the matcher goes on with a table of states, for each batch anew.
+    # After some text the matcher goes on with a table of states.
     state = random.Random(100 + seed)
     fixed = ["", "abc", "^abc", "x$", "^$", "é", "a\nb", "ab|cx", "[a-c]+x", ".*a.*b", "(?s).*a.*b$", "(?i)sk", "(?i)s+k", "(?m)^a", "(?m)b$",
              "(?m)^$", "(?m)$\n^a", "(?m)$^", "(?m)b\n$^", "a$|^b", "[ab]*a[ab]{12}", r"\d+ ", "и+[^a]", "(?i)^k|s$"]
@@ -79,6 +79,24 @@ def test_a_pattern_with_too_many_states():
             source = session.from_arrow(pa.record_batch({"s": values}))
             result = source.select(qe.col("s").regexp_like(pattern).alias("r")).collect(memory_limit=limit)
             assert pa.table(result)["r"].to_pylist() == expected, limit
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("pattern", ["[a-c]+x|K$", "(?i)(sk|ab|[xé]7)+", "(?m)^a.*b$", "[ab]*a[ab]{9}", r"\w+ \d", "и|😀.*a"])
+def test_threads_share_a_table(pattern):
+    state = random.Random(17)
+    values = ["".join(state.choices(LETTERS if i % 2 else ["a", "b"], k=state.randint(0, 40))) for i in range(500)]
+    chunks, matches = 64, [re.search(pattern, value) is not None for value in values]
+    table = pa.table({"id": range(500 * chunks), "s": pa.chunked_array([pa.array(values, pa.string())] * chunks)})
+    with qe.Runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        session.register("t", table)
+        for _ in range(3):  # Each execution fills a table of its own.
+            where = f"regexp_matches(s, '{pattern}')"
+            counted = pa.table(session.sql(f"SELECT count(*) AS n FROM t WHERE {where}").collect())
+            assert counted["n"].to_pylist() == [chunks * sum(matches)]
+            found = pa.table(session.sql(f"SELECT id FROM t WHERE {where} ORDER BY id").collect())["id"].to_pylist()
+            assert found == [i for i in range(500 * chunks) if matches[i % 500]]
+        assert rt.stats()["working_live_bytes"] == 0
 
 
 @pytest.mark.parametrize("seed", range(4))

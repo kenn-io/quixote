@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "regex_engine.h"
 #include "quixote/error.h"
+#include "memory.h"
 #include "string_ops.h"
 #include <algorithm>
 #include <bit>
@@ -784,9 +785,9 @@ RegexViewRewrite BorrowedRewrite(const RegexProgram& program) {
   };
 }
 
-RegexMatcher::RegexMatcher(const RegexProgram& program, std::pmr::memory_resource* r)
+RegexMatcher::RegexMatcher(const RegexProgram& program, std::pmr::memory_resource* r, RegexTable* table)
     : program_(program), current_(r), next_(r), pending_(r), seen_(program.code.size(), 0, r),
-      checkpoints_(r), resource_(r) {}
+      table_(table), checkpoints_(r), resource_(r) {}
 
 // Ordered epsilon closure. The first path to an instruction at this position
 // wins, including its captures. Save and Split never recurse on the C++ stack.
@@ -1000,15 +1001,20 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
   }
 }
 
+size_t RegexStates::Bytes(const RegexProgram& program) {
+  const size_t width = program.classes->count + 2;
+  return std::min<size_t>(1024 * width, 1 << 16) * sizeof(uint32_t);
+}
+
 RegexStates::RegexStates(const RegexProgram& program, std::pmr::memory_resource* r)
-    : program_(program), width_(program.classes->count + 2), steps_(r), states_(r), sets_(r),
-      waiting_(r), next_(r), stack_(r), seen_(program.code.size(), 0, r) {
+    : program_(program), width_(program.classes->count + 2), steps_(Bytes(program) / sizeof(uint32_t), r), states_(r),
+      sets_(r), waiting_(r), next_(r), stack_(r), seen_(program.code.size(), 0, r) {
   ++generation_;
   next_.assign(1, 3);
   Close(program.start, true, true, false, false, false, next_);
   initial_ = matched_ ? kMatch : Intern(next_);
   // Without an anchor for a beginning, the first state is that of all places without a partial match.
-  if (initial_ == kFirst && !program.has_begin && (program.first_byte || program.first_bytes)) pause_ = kFirst;
+  can_skip_ = initial_ == kFirst && !program.has_begin && (program.first_byte || program.first_bytes);
 }
 
 size_t RegexStates::Skip(std::string_view text, size_t pos) const {
@@ -1026,6 +1032,7 @@ size_t RegexStates::Skip(std::string_view text, size_t pos) const {
 void RegexStates::Close(int pc, bool begin, bool line_begin, bool end, bool line_end, bool ahead, Set& set) {
   stack_.assign(1, pc);
   while (!stack_.empty()) {
+    ++work_;
     pc = stack_.back();
     stack_.pop_back();
     if (std::exchange(seen_[pc], generation_) == generation_) continue;
@@ -1053,16 +1060,35 @@ uint32_t RegexStates::Intern(Set& set) {
   if (std::ranges::none_of(std::span(set).subspan(1), [&](int pc) { return program_.code[pc].code == Code::End; })) set[0] = 0;
   std::sort(set.begin() + 1, set.end());
   if (const auto found = states_.find(set); found != states_.end()) return found->second;
-  // A full table takes about half a megabyte.
-  if (steps_.size() > (size_t{1} << 16) || set_items_ > (size_t{1} << 16)) return kUnknown;
+  if (steps_.size() - used_ < width_ || set_items_ > (size_t{1} << 16)) return kUnknown;
   set_items_ += set.size();
-  const auto state = static_cast<uint32_t>(steps_.size()) + kFirst;
-  steps_.resize(steps_.size() + width_, kUnknown);
+  const auto state = static_cast<uint32_t>(used_) + kFirst;
   sets_.push_back(&states_.emplace(set, state).first->first);
+  used_ += width_;
   return state;
 }
 
 uint32_t RegexStates::Step(uint32_t state, uint32_t symbol_class) {
+  if (full()) return kUnknown;
+  // Whoever finds another thread here matches this text without the table.
+  std::unique_lock lock(adding_, std::try_to_lock);
+  if (!lock) return kUnknown;
+  auto& step = steps_[state - kFirst + symbol_class];
+  auto to = step.load(std::memory_order_relaxed);
+  if (to != kUnknown) return to;
+  // Patterns come from users. The work for all steps together stays below some tens of milliseconds.
+  try {
+    if (work_ < (size_t{1} << 22)) to = AddStep(state, symbol_class);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+  if (to == kUnknown) full_.store(true, std::memory_order_relaxed);
+  // The steps of a new state are unknown to all until it is reached, so nothing else has to be seen before this.
+  else step.store(to, std::memory_order_relaxed);
+  return to;
+}
+
+uint32_t RegexStates::AddStep(uint32_t state, uint32_t symbol_class) {
   const auto& classes = *program_.classes;
   const auto& set = *sets_[(state - kFirst) / width_];
   const bool end = symbol_class == uint32_t(classes.count), newline = symbol_class == uint32_t(classes.newline);
@@ -1070,6 +1096,7 @@ uint32_t RegexStates::Step(uint32_t state, uint32_t symbol_class) {
   ++generation_;
   matched_ = false;
   waiting_.clear();
+  work_ += set.size();
   for (size_t i = 1; i < set.size(); ++i) {
     const auto inst = program_.code[set[i]];
     if (inst.code == Code::Consume) {
@@ -1090,32 +1117,35 @@ uint32_t RegexStates::Step(uint32_t state, uint32_t symbol_class) {
     Close(program_.start, false, newline, false, false, false, next_);
     if (!matched_) to = Intern(next_);
   }
-  if (matched_) to = kMatch;
-  steps_[state - kFirst + symbol_class] = to;
-  return to;
+  return matched_ ? kMatch : to;
 }
 
-std::optional<bool> RegexStates::Matches(std::string_view text) {
+std::optional<bool> RegexStates::Matches(std::string_view text, Skipping& skipping) {
   const auto& classes = *program_.classes;
+  const auto* steps = steps_.data();
   auto state = initial_;
+  // The loop over the characters stops at this state and at those that are none.
+  auto pause = can_skip_ && skipping.useful ? kFirst : kMatch;
   for (size_t pos = 0;;) {
     if (state < kFirst) {
       if (state == kUnknown) return {};
       return state == kMatch;
     }
-    if (state == pause_) {
+    if (state == pause) {
       const auto next = Skip(text, pos);
       if (next == missing) return false;
-      ++skips_;
-      skipped_ += next - pos;
+      ++skipping.calls;
+      skipping.bytes += next - pos;
       // If a match can begin nearly everywhere, a look at each character is faster.
-      if (skips_ >= 64 && skipped_ < 4 * skips_) pause_ = kMatch;
+      if (skipping.calls >= 64 && skipping.bytes < 4 * skipping.calls) {
+        skipping.useful = false;
+        pause = kMatch;
+      }
       pos = next;
     }
-    const auto* steps = steps_.data();
     for (; pos < text.size(); ++pos) {
-      const auto to = steps[state - kFirst + classes.bytes[static_cast<unsigned char>(text[pos])]];
-      if (to <= pause_) break;
+      const auto to = steps[state - kFirst + classes.bytes[static_cast<unsigned char>(text[pos])]].load(std::memory_order_relaxed);
+      if (to <= pause) break;
       state = to;
     }
     // One step that is not known yet, or leads to a special state.
@@ -1125,32 +1155,65 @@ std::optional<bool> RegexStates::Matches(std::string_view text) {
       symbol_class = classes.Of(c);
       pos += width;
     }
-    const auto to = steps[state - kFirst + symbol_class];
+    const auto to = steps[state - kFirst + symbol_class].load(std::memory_order_relaxed);
     state = to == kUnknown ? Step(state, symbol_class) : to;
   }
 }
 
-std::optional<bool> RegexMatcher::Exists(std::string_view text) {
-  // The table pays after some text. A pattern that needs too many states goes back to the threads.
+RegexTable::RegexTable(std::shared_ptr<const RegexProgram> program, std::shared_ptr<QueryBudget> budget)
+    : program_(std::move(program)), budget_(std::move(budget)) {}
+RegexTable::~RegexTable() { delete states_.load(std::memory_order_relaxed); }
+
+RegexStates* RegexTable::Get(size_t bytes) {
+  if (auto* states = states_.load(std::memory_order_acquire)) return states;
   constexpr size_t enough = 4096;
-  constexpr int give_up = 16;
-  if (!program_.classes || misses_ == give_up) return {};
-  if (searched_ < enough) {
-    searched_ += text.size() + 16;
-    return {};
+  if (tried_.load(std::memory_order_relaxed) ||
+      searched_.fetch_add(bytes, std::memory_order_relaxed) + bytes < enough ||
+      tried_.exchange(true, std::memory_order_relaxed)) return nullptr;
+  // It only saves time, so it must not take the memory that the query needs.
+  const auto& state = *budget_->state();
+  uint64_t room;
+  {
+    std::lock_guard lock(state.ledger->mutex);
+    room = state.reservation - state.used;
   }
+  if (room / 16 < RegexStates::Bytes(*program_)) return nullptr;
   try {
-    if (!states_) states_.emplace(program_, resource_);
-    const auto match = states_->Matches(text);
-    misses_ += !match;
-    return match;
+    resource_ = std::make_shared<BudgetResource>(budget_);
+    states_.store(new RegexStates(*program_, resource_.get()), std::memory_order_release);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
-    // The threads need hardly any memory.
-    states_.reset();
-    misses_ = give_up;
-    return {};
   }
+  return states_.load(std::memory_order_relaxed);
+}
+
+RegexTable* RegexTables::Find(const std::shared_ptr<const RegexProgram>& program,
+                              const std::shared_ptr<QueryBudget>& budget) {
+  if (!program->classes || !budget) return nullptr;
+  std::unique_ptr<RegexTable> added;
+  auto* first = first_.load(std::memory_order_acquire);
+  for (RegexTable* searched = nullptr;;) {
+    for (auto* table = first; table != searched; table = table->next_)
+      if (table->program_ == program) return table;
+    if (!added) added = std::make_unique<RegexTable>(program, budget);
+    added->next_ = searched = first;
+    // Another thread can have added one meanwhile. Then `first` is new, and only those before `searched` are.
+    if (first_.compare_exchange_weak(first, added.get(), std::memory_order_acq_rel, std::memory_order_acquire)) return added.release();
+  }
+}
+
+void RegexTables::Clear() noexcept {
+  auto* table = first_.exchange(nullptr, std::memory_order_acquire);
+  while (table) delete std::exchange(table, table->next_);
+}
+
+std::optional<bool> RegexMatcher::Exists(std::string_view text) {
+  constexpr int give_up = 16;
+  if (!table_ || misses_ == give_up) return {};
+  if (!states_ && !(states_ = table_->Get(text.size() + 16))) return {};
+  const auto match = states_->Matches(text, skipping_);
+  misses_ += !match && states_->full();
+  return match;
 }
 
 bool RegexMatcher::Like(std::string_view text) {

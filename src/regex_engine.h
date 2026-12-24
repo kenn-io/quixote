@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,11 +29,20 @@ RegexViewRewrite BorrowedRewrite(const RegexProgram& program);
 
 // Tells whether a text has a match, with one step for each character. A state is the set of instructions that
 // wait for the next character. States and the steps between them are added when a text first needs them.
+//
+// All threads of a query share a table. The steps have a fixed place and go from unknown to known once, so
+// reading them needs no lock. Whoever needs a new one adds it under a lock, but nobody waits for that.
 class RegexStates {
  public:
+  // What one matcher has seen of Skip.
+  struct Skipping { size_t calls = 0, bytes = 0; bool useful = true; };
   RegexStates(const RegexProgram& program, std::pmr::memory_resource* resource);
-  // Nothing if the text needs a further state and the table is full.
-  std::optional<bool> Matches(std::string_view text);
+  // The size of the steps. The sets of the states take at most 256 KiB more.
+  static size_t Bytes(const RegexProgram& program);
+  // Nothing if the text needs a step that cannot be added now.
+  std::optional<bool> Matches(std::string_view text, Skipping& skipping);
+  // No further step will be added.
+  bool full() const { return full_.load(std::memory_order_relaxed); }
 
  private:
   using Set = std::pmr::vector<int>;
@@ -40,28 +51,68 @@ class RegexStates {
   void Close(int pc, bool begin, bool line_begin, bool end, bool line_end, bool ahead, Set& set);
   uint32_t Intern(Set& set);
   uint32_t Step(uint32_t state, uint32_t symbol_class);
+  uint32_t AddStep(uint32_t state, uint32_t symbol_class);
   // The next place where a match can begin, or npos. Only without anchors for a beginning.
   size_t Skip(std::string_view text, size_t pos) const;
   const RegexProgram& program_;
   uint32_t width_, initial_ = kUnknown;
-  // Where nothing has matched yet and Skip can help, the state is kFirst. This is kFirst then, and kMatch otherwise.
-  uint32_t pause_ = kMatch;
-  size_t skips_ = 0, skipped_ = 0;
-  bool matched_ = false;
-  size_t generation_ = 0, set_items_ = 0;
+  bool can_skip_ = false;  // Where nothing has matched yet, the state is kFirst, and Skip can help.
   // By state and class of the character. Two more classes are the end of the text, and a byte that is not
   // ASCII. The steps of the latter stay unknown, because the class depends on the whole character.
-  std::pmr::vector<uint32_t> steps_;
+  std::pmr::vector<std::atomic<uint32_t>> steps_;
+  std::atomic<bool> full_{false};
+
+  std::mutex adding_;  // For all that follows.
+  bool matched_ = false;
+  size_t used_ = 0, generation_ = 0, set_items_ = 0, work_ = 0;
   std::pmr::map<Set, uint32_t> states_;
   std::pmr::vector<const Set*> sets_;
   Set waiting_, next_, stack_;
   std::pmr::vector<size_t> seen_;
 };
 
+class QueryBudget;
+class BudgetResource;
+
+// The table for one pattern in one query.
+class RegexTable {
+ public:
+  RegexTable(std::shared_ptr<const RegexProgram> program, std::shared_ptr<QueryBudget> budget);
+  ~RegexTable();
+  // The table, or null while the query has seen little text or if there is no room for one. Counts `bytes`.
+  RegexStates* Get(size_t bytes);
+
+ private:
+  friend class RegexTables;
+  std::shared_ptr<const RegexProgram> program_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<BudgetResource> resource_;
+  std::atomic<size_t> searched_{0};
+  std::atomic<bool> tried_{false};
+  std::atomic<RegexStates*> states_{nullptr};
+  RegexTable* next_ = nullptr;
+};
+
+// The tables of a query. Threads look for one at once, but only add some.
+class RegexTables {
+ public:
+  RegexTables() = default;
+  RegexTables(const RegexTables&) = delete;
+  RegexTables& operator=(const RegexTables&) = delete;
+  ~RegexTables() { Clear(); }
+  // Null if the pattern has too many classes of characters for a table.
+  RegexTable* Find(const std::shared_ptr<const RegexProgram>& program, const std::shared_ptr<QueryBudget>& budget);
+  // When no thread uses them any more.
+  void Clear() noexcept;
+
+ private:
+  std::atomic<RegexTable*> first_{nullptr};
+};
+
 // One evaluator per batch. The immutable program can be shared by concurrent queries.
 class RegexMatcher {
  public:
-  RegexMatcher(const RegexProgram& program, std::pmr::memory_resource* resource);
+  RegexMatcher(const RegexProgram& program, std::pmr::memory_resource* resource, RegexTable* table = nullptr);
   bool Like(std::string_view text);
   std::string_view Extract(std::string_view text, int group);
   bool Replace(std::string_view text, bool all, size_t limit, std::pmr::string& output);
@@ -88,8 +139,9 @@ class RegexMatcher {
   std::pmr::vector<size_t> seen_;
   size_t generation_ = 0, scanned_ = 0;
   std::array<size_t, 20> match_{};
-  std::optional<RegexStates> states_;
-  size_t searched_ = 0;
+  RegexTable* table_;
+  RegexStates* states_ = nullptr;
+  RegexStates::Skipping skipping_;
   int misses_ = 0;
   size_t answered_ = 0, refused_ = 0;
   std::pmr::vector<uint64_t> checkpoints_;

@@ -6,6 +6,7 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
+#include "runtime.h"
 #include "digest.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
@@ -690,7 +691,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     return result;
   }
   std::optional<RegexMatcher> regex;
-  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
+  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource(), query ? query->TableOf(expr.regex) : nullptr);
   const ShortStringSet short_set(expr);
   // Keep the origin and differences wide enough for both signed and unsigned
   // 64-bit keys. Only the final bit index is restricted to the word.
