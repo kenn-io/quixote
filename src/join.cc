@@ -1534,37 +1534,58 @@ class BuildStore {
     return PublishMembership(filters, std::move(bitmap));
   }
 
+  // Passes each value of a build key to `consume`, some of them more than once. Leaves out rows with a null
+  // in any key. Stops early if the query is over.
+  template <class F>
+  void VisitKey(size_t key, const QueryState& query, F consume) const {
+    const auto column = plan_.right_keys[key];
+    const auto type = plan_.right.plan->schema.fields[column].type;
+    if (integer_.enabled) {
+      auto values = integer_.Values(key);
+      while (!values.empty() && !query.IsTerminal()) {
+        const auto chunk = values.first(std::min<size_t>(values.size(), 32768));
+        for (auto value : chunk) consume(value);
+        values = values.subspan(chunk.size());
+      }
+      return;
+    }
+    // Each chain starts with a complete, non-null composite key.
+    size_t i = 0;
+    for (const auto& chain : chains_) {
+      if ((i++ % 32768) == 0 && query.IsTerminal()) return;
+      const auto& row = rows_[chain.first];
+      const auto& col = key_columns_.empty() ? Columns(batches_[row.batch])[column] :
+          key_columns_[size_t(row.batch) * plan_.right_keys.size() + key];
+      consume(static_cast<int64_t>(KeyValue(type, col, row.offset)));
+    }
+  }
+
+  KeyRange FindRange(size_t key, const QueryState& query) const {
+    if (integer_.enabled && !key) return integer_.range();
+    KeyRange range;
+    VisitKey(key, query, [&](int64_t v) { range.Include(v); });
+    return range;
+  }
+
+  // Returns false if the query is over.
+  bool TellSource(const JoinBounds& bounds, const QueryState& query) const {
+    for (const auto& [key, entry] : bounds.keys) {
+      const auto range = FindRange(key, query);
+      if (query.IsTerminal()) return false;
+      if (range.low > range.high) bounds.source->no_rows = true;
+      bounds.source->keys[entry].low = range.low;
+      bounds.source->keys[entry].high = range.high;
+    }
+    return true;
+  }
+
   void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
                    QueryState& query, Lookup& scratch) const {
     // Divide the optional bitmap allowance across keys. Larger ranges use
     // bounded Bloom storage. Descriptor and bitmap allocations charge the query.
     for (auto& binding : filters.keys) {
       const auto key = binding.key;
-      const auto column = plan_.right_keys[key];
-      const auto type = plan_.right.plan->schema.fields[column].type;
-      auto visit = [&](auto consume) {
-        if (integer_.enabled) {
-          auto values = integer_.Values(key);
-          while (!values.empty() && !query.IsTerminal()) {
-            const auto chunk = values.first(std::min<size_t>(values.size(), 32768));
-            for (auto value : chunk) consume(value);
-            values = values.subspan(chunk.size());
-          }
-        } else {
-          // Each chain starts with a complete, non-null composite key.
-          size_t i = 0;
-          for (const auto& chain : chains_) {
-            if ((i++ % 32768) == 0 && query.IsTerminal()) return;
-            const auto& row = rows_[chain.first];
-            const auto& col = key_columns_.empty() ? Columns(batches_[row.batch])[column] :
-                key_columns_[size_t(row.batch) * plan_.right_keys.size() + key];
-            consume(static_cast<int64_t>(KeyValue(type, col, row.offset)));
-          }
-        }
-      };
-      KeyRange range;
-      if (integer_.enabled && !key) range = integer_.range();
-      else visit([&](int64_t v) { range.Include(v); });
+      const auto range = FindRange(key, query);
       if (query.IsTerminal()) return;
       const auto count = integer_.enabled ? integer_.KeyCount() : chains_.size();
       // Bounds still prune outlying groups when the sampled keys all match.
@@ -1574,7 +1595,7 @@ class BuildStore {
       const auto cap = range_only ? 0 : FilterCapacity(count, range, prefer_exact, filters.keys.size(), query);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
           range.low, range.high, count, cap, resource.get(), prefer_exact);
-      if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
+      if (!filter->words().empty()) VisitKey(key, query, [&](int64_t v) { filter->Insert(v); });
       if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
       // nearly complete secondary key in the payload until those rows survive.
@@ -1755,12 +1776,32 @@ class BuildStore {
     return end;
   }
 
+  // Whether a build row takes at least half the bytes of its build batch, in
+  // the columns that the join emits.
+  bool FillsBatch(size_t row) const {
+    const auto ref = rows_[static_cast<uint32_t>(row)];
+    const auto& batch = batches_[ref.batch];
+    const auto nleft = RightOnly(plan_.type) ? 0 : plan_.left.plan->schema.fields.size();
+    uint64_t own = 0, all = 0;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (source < nleft) continue;
+      const auto& type = plan_.schema.fields[out].type;
+      const auto& col = Columns(batch)[source - nleft];
+      own += ColumnRangeBytes(type, col, ref.offset, 1);
+      all += ColumnRangeBytes(type, col, 0, batch.num_rows());
+    }
+    return own >= all / 2;
+  }
+
   // The build rows in [begin, end) that `matched` selects, as one batch. The
   // range may cross retained build batches, so the output does not depend on
-  // how the build arrived.
+  // how the build arrived. With `borrow` the range is one row, and the batch
+  // refers to the build batch instead of holding a copy.
   template <class MatchedFn>
   std::optional<Batch> GatherBuildRange(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
-      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs) const {
+      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs,
+      bool borrow = false) const {
     pairs.clear();
     for (auto row = begin; row < end; ++row)
       if (matched(row) == keep_matched) pairs.push_back({0, static_cast<uint32_t>(row)});
@@ -1774,6 +1815,14 @@ class BuildStore {
     size_t out = 0;
     for (; out < fields.size() && source(out) < nleft; ++out)
       columns.push_back(NullColumn(budget, fields[out].type, pairs.size()));
+    if (borrow) {
+      const auto row = rows_[pairs.front().right];
+      for (; out < fields.size(); ++out) {
+        columns.push_back(Columns(batches_[row.batch])[source(out) - nleft]);
+        columns.back().offset += row.offset;
+      }
+      return MakeSinkBatch(budget, plan_.schema, 1, columns);
+    }
     GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
@@ -2881,15 +2930,21 @@ class GraceJoin {
     uint64_t bytes;
     const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_,
                                      null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
-    // A single row can exceed the share of a context. Then they take turns.
-    if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
+    // A single row can exceed the share of a context. Copies of such rows would
+    // add up in the operators that take the batches, where nothing here can
+    // wait for them. The chunk holds the row anyway, so its batch refers to it.
+    // But that keeps the whole build batch alive. If the row is a small part of
+    // it, contexts take turns with copies.
+    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_);
+    if (borrow) bytes = 0;
+    else if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
     tail_bytes_ += p.tail_bytes = bytes;
     p.tail_begin = tail_;
     p.tail_end = tail_ = end;
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
-        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates);
+        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, borrow);
     // Not before: all executor contexts can share `p`, and another one must
     // not take a range whose gather failed for one without rows.
     p.tail = true;
@@ -2935,7 +2990,7 @@ class GraceJoin {
   bool splitting_build_ = true;
   size_t partition_base_ = 0;
   // Build rows up to tail_ are taken by a context, and up to tail_published_ emitted.
-  // The ranges between them hold tail_bytes_.
+  // The copies between them hold tail_bytes_.
   size_t tail_ = 0, tail_published_ = 0;
   uint64_t tail_bytes_ = 0;
   bool emitting_ = false;
@@ -2969,6 +3024,9 @@ class JoinState {
       sequence_.emplace();
   }
 
+  // A build side that spills tells the source nothing.
+  void SetBounds(const JoinBounds& bounds) { bounds_ = bounds; }
+
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (!built) {
@@ -2976,6 +3034,7 @@ class JoinState {
       // index may consume them.
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
+          if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           store_->FinishBuild();
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
@@ -3698,6 +3757,7 @@ class JoinState {
   std::mutex mutex_;
   bool deferred_keys_ = false;
   bool filter_only_ = false;
+  JoinBounds bounds_;
   std::optional<Batch> current_;
   uint32_t position_ = 0;
   uint64_t assigned_ = 0, publish_ = 0;
@@ -3801,7 +3861,8 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
-    std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters) {
+    std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters,
+    JoinBounds bounds) {
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<JoinState> state;
@@ -3820,10 +3881,12 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
         }
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
             r, query.budget(), *plan, contexts);
+        lazy->spill->SetBounds(bounds);
         return;
       }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts);
+      lazy->state->SetBounds(bounds);
     });
     if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());

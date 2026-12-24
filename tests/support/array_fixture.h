@@ -23,8 +23,9 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
     CHECK(columns[c].size() == rows);
     const auto length = rows + offset;
     const bool eight_bytes = schema.fields[c].type == Type::Int64 || schema.fields[c].type == Type::Float64;
+    const bool four_bytes = schema.fields[c].type == Type::Int32 || schema.fields[c].type == Type::Date32;
     const auto bytes = eight_bytes ? length * 8 :
-                       schema.fields[c].type == Type::Date32 ? length * 4 :
+                       four_bytes ? length * 4 :
                        schema.fields[c].type.id() == TypeId::Decimal128 ? length * 16 : (length + 7) / 8;
     auto data = std::make_shared<std::vector<std::byte>>(bytes + unaligned);
     auto valid = std::make_shared<std::vector<std::byte>>((length + 7) / 8);
@@ -39,10 +40,10 @@ inline quixote::Batch FixtureBatch(const quixote::Schema& schema,
         const __int128_t decimal = value;
         std::memcpy(values + 16 * index, &decimal, 16);
       }
-      else if (schema.fields[c].type == Type::Date32) {
+      else if (four_bytes) {
         CHECK(value >= INT32_MIN && value <= INT32_MAX);
-        const auto days = static_cast<int32_t>(value);
-        std::memcpy(values + 4 * index, &days, 4);
+        const auto number = static_cast<int32_t>(value);
+        std::memcpy(values + 4 * index, &number, 4);
       }
       else if (value != 0) values[index / 8] |= std::byte(1 << (index % 8));
     }

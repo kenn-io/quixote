@@ -789,8 +789,7 @@ void Bind(nb::module_& module) {
         }
       }
       WithoutGil unlock;
-      auto stmt = sql::ParseStatement(statement);
-      return std::make_unique<PyQuery>(sql::PlanStatement(*self.value, stmt, extra, {}, resolver), self.value);
+      return std::make_unique<PyQuery>(sql::PlanText(*self.value, statement, extra, resolver), self.value);
     }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "python_tables"_a = false,
        "Plan one read-only SQL statement as a lazy Query without reading data.\n"
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
@@ -819,13 +818,7 @@ void Bind(nb::module_& module) {
       auto result = [&] {
         Starting starting;
         WithoutGil unlock;
-        auto stmts = sql::ParseScript(script);
-        if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
-        SqlExecutionResult last;
-        for (const auto& stmt : stmts) {
-          last = sql::ExecuteStatement(*self.value, stmt, extra, options, {}, {}, resolver);
-        }
-        return last;
+        return sql::ExecuteScript(*self.value, script, extra, options, resolver);
       }();
       if (!result.table) return nb::none();
       return nb::cast(std::move(*result.table));

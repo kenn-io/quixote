@@ -67,6 +67,11 @@ struct StreamData {
     try { query->Wait(); } catch (...) {}
     FinishProfile();
   }
+  std::function<void()> Canceller() const {
+    return [query = std::weak_ptr(query)] {
+      if (const auto live = query.lock()) live->Cancel();
+    };
+  }
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
@@ -121,6 +126,7 @@ Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions 
   if (!open) throw EngineError(ErrorCode::Invalid, "missing table source");
   auto input = std::make_shared<detail::Input>(std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open)));
   input->estimated_rows = options.estimated_rows;
+  input->allow_join_bounds = options.allow_join_bounds;
   return detail::QueryAccess::Make(*this, std::move(input));
 }
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
@@ -170,6 +176,15 @@ std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stre
 }
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
+}
+Query detail::QueryAccess::Nullable(const Query& query) {
+  if (std::ranges::all_of(query.schema().fields, &Field::nullable)) return query;
+  return Query(QueryData::Derive(query.data_, [](const auto& plan) {
+    auto out = BindInput(plan.schema);
+    for (auto& field : out.schema.fields) field.nullable = true;
+    out.upstream = std::make_shared<BoundPlan>(plan);
+    return out;
+  }));
 }
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;
@@ -501,6 +516,7 @@ SinkExecution::SinkExecution(std::unique_ptr<StreamData> data) : data_(std::move
 SinkExecution::~SinkExecution() = default;
 SinkExecution::SinkExecution(SinkExecution&&) noexcept = default;
 SinkExecution& SinkExecution::operator=(SinkExecution&&) noexcept = default;
+std::function<void()> SinkExecution::Canceller() const { return data_->Canceller(); }
 void SinkExecution::Cancel() {
   if (data_ && !data_->closed && !data_->eof && data_->query) data_->query->Cancel();
 }
@@ -521,6 +537,7 @@ Collection::Collection(std::unique_ptr<StreamData> data) : data_(std::move(data)
 Collection::~Collection() = default;
 Collection::Collection(Collection&&) noexcept = default;
 Collection& Collection::operator=(Collection&&) noexcept = default;
+std::function<void()> Collection::Canceller() const { return data_->Canceller(); }
 void Collection::Cancel() {
   if (data_ && !data_->closed && !data_->eof) data_->cancel->Cancel();
 }

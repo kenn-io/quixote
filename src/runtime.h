@@ -15,6 +15,7 @@
 namespace quixote {
 class Batch;
 namespace detail {
+class ActiveStatements;
 enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
 class QueryProfiler;
 class QueryState;
@@ -49,6 +50,9 @@ class QueryState {
   void RestrictWorkingMemory(uint64_t additional_bytes);
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
+  // Reads the next batch of a stream, which can take forever. The read belongs to no context: one that waited
+  // for it could not hand on the rows that it holds. `body` wakes the query when there is something to do.
+  void StartStreamRead(std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -87,6 +91,12 @@ class QueryState {
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
+  struct StreamRead {
+    std::function<void()> body;
+    ProfileSlot* profile = nullptr;
+  };
+  std::vector<StreamRead> stream_reads_;  // those that have not begun, at most one for each stream
+  std::size_t stream_reads_queued_ = 0;   // how many of these still need an I/O thread
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
   Phase phase_ = Phase::Admission;
@@ -112,6 +122,11 @@ struct SessionBinding {
   std::shared_ptr<SessionState> session;
 };
 struct RuntimeAccess {
+  static ActiveStatements& Statements(const Session& session);
+  static const SessionState* State(const Session& session) noexcept;
+  // Throws if the session or its runtime is closed. The lock of the statements is held.
+  static void CheckOpen(const Session& session);
+  static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));

@@ -1016,7 +1016,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        work = Acquire<spillable>(query, index, remaining, wake_after_lock);
+        work = Acquire<spillable>(query, remaining, wake_after_lock);
         if (!work) {
           if (eof_ && active_ == 0) {
             if (ordered_.empty()) return InvokeResult::Ready;
@@ -1470,6 +1470,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             radix_ = std::allocate_shared<RadixGroupState>(
                 ResourceAllocator<RadixGroupState>(resource_), table_mem, resource_.get(), budget_, *plan_,
                 groups_.size(), cfg->first, cfg->second, max_q);
+            // A spill would write the queued rows too, and with them the groups that the limit drops.
+            if (!spillable && GroupLimit() && g.size() >= seen - seen / 16) radix_->Defer();
             radix_active_.store(true, std::memory_order_release);
           }
         }
@@ -1995,7 +1997,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   template<bool spillable>
-  std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining, bool& wake_producer) {
+  std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
@@ -2008,7 +2010,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           eof_ = true;
         }
       } else if (input_->source_replay) {
-        if (!input_->source_replay->Pull(query, context, input_, current_)) return {};
+        if (!input_->source_replay->Pull(query, input_, current_)) return {};
         eof_ = !current_;
       } else if (input_->channel) {
         auto& channel = *input_->channel;
@@ -2029,7 +2031,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (reading_) return {};
         if (!received_ready_) {
           reading_ = true;
-          query.StartIO(context, [self = shared_from_this(), &query] {
+          query.StartStreamRead([self = shared_from_this(), &query] {
             std::optional<Batch> batch;
             try { batch = self->input_->source->Next(); }
             catch (const EngineError& error) {
@@ -2571,6 +2573,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       pruning = true;
       return InvokeResult::Ready;
     }
+    // The partitions still to come need the memory of the groups that the limit dropped.
+    if (target && GroupLimit()) target->ShrinkToFit();
     pruning = false;
     claim = SIZE_MAX;
     lock.lock();
@@ -4311,40 +4315,67 @@ bool CanFilterProbe(JoinType type) {
          type == JoinType::RightSemi || type == JoinType::RightAnti;
 }
 
-// Follow a probe key through projections and left-side join outputs. Removing
-// a row early must preserve every expression that would have run on that row.
+// Where the rows of a join's probe side come from, and which column there is the key.
+struct ProbeKey {
+  const Input* input;
+  size_t column;
+  bool widened;  // The join compares a larger integer type than that of the column.
+};
+// Follows a probe key through projections and left-side join outputs to the scan or the host's source that
+// gives it. Removing a row early must preserve every expression that would have run on that row.
+std::optional<ProbeKey> FindProbeKey(const JoinPlan& join, size_t key) {
+  const JoinChild* probe = &join.left;
+  auto column = join.left_keys[key];
+  bool widened = false;
+  for (;;) {
+    const auto& plan = *probe->plan;
+    if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) return {};
+    const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
+    if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) return {};
+    const auto* e = plan.values[column].get();
+    if (e->type != Type::Int64 && e->type != Type::Int32 && e->type != Type::Date32) return {};
+    if (e->op == Op::Cast && e->type.integer_bits() && e->left->type.integer_bits() &&
+        (e->left->type.is_unsigned_integer() ? e->left->type.integer_bits() < e->type.integer_bits()
+                                             : e->left->type.integer_bits() <= e->type.integer_bits())) {
+      e = e->left.get();
+      widened = true;
+    }
+    if (e->op != Op::Column) return {};
+    column = e->column;
+    if (probe->input->scan || probe->input->bounds) return {{probe->input.get(), column, widened}};
+    const auto& nested = probe->input->join;
+    if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
+      return {};
+    if (!nested->output_columns.empty()) column = nested->output_columns[column];
+    if (column >= nested->left.plan->schema.fields.size()) return {};
+    probe = &nested->left;
+  }
+}
 std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   if (!CanFilterProbe(join.type)) return {};
   std::shared_ptr<JoinFilters> filters;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const JoinChild* probe = &join.left;
-    auto column = join.left_keys[k];
-    for (;;) {
-      const auto& plan = *probe->plan;
-      if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) break;
-      const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
-      if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) break;
-      const auto& e = *plan.values[column];
-      if (e.op != Op::Column || (e.type != Type::Int64 && e.type != Type::Int32 && e.type != Type::Date32))
-        break;
-      column = e.column;
-      if (probe->input->scan) {
-        if (!filters) {
-          filters = std::make_shared<JoinFilters>();
-          filters->scan = probe->input->scan;
-        }
-        filters->keys.push_back({k, column, {}});
-        break;
-      }
-      const auto& nested = probe->input->join;
-      if (!nested || (nested->type != JoinType::Inner && nested->type != JoinType::LeftSemi) || nested->filter)
-        break;
-      if (!nested->output_columns.empty()) column = nested->output_columns[column];
-      if (column >= nested->left.plan->schema.fields.size()) break;
-      probe = &nested->left;
+    const auto found = FindProbeKey(join, k);
+    if (!found || !found->input->scan || found->widened) continue;
+    if (!filters) {
+      filters = std::make_shared<JoinFilters>();
+      filters->scan = found->input->scan;
     }
+    filters->keys.push_back({k, found->column, {}});
   }
   return filters;
+}
+JoinBounds BindSourceBounds(const JoinPlan& join) {
+  JoinBounds out;
+  if (!CanFilterProbe(join.type)) return out;
+  for (size_t k = 0; k < join.left_keys.size(); ++k) {
+    const auto found = FindProbeKey(join, k);
+    if (!found || !found->input->bounds) continue;
+    out.source = found->input->bounds;
+    out.keys.push_back({k, out.source->keys.size()});
+    out.source->keys.push_back({found->column});
+  }
+  return out;
 }
 
 }  // namespace
@@ -5193,7 +5224,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       Connect(right->op, joined->op);
     }
     left->consumer = right->consumer = stages.size();
-    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
+    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters), BindSourceBounds(*join)),
+                      joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
   }
@@ -5369,10 +5401,6 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
-        // Replay reads belong to all readers and own their state independently.
-        // The next branch can consume cached rows while that read is pending.
-        const auto replay = stage.source_input ? stage.source_input->source_replay : nullptr;
-        if (replay && replay->ReadingOn(index)) release();
         return InvokeResult::Waiting;
       }
       release();
