@@ -215,22 +215,33 @@ def test_parallel_publish_cancellation_releases_spill_and_memory(spill_path):
 
 @pytest.mark.parametrize("spills", [True, False])
 @pytest.mark.parametrize("threads", [1, 2, 8])
-def test_groups_that_share_long_strings(spill_path, threads, spills):
+@pytest.mark.parametrize("shape,n", [("key", 100_000), ("any value", 100_000), ("last of many keys", 40_000)])
+def test_groups_that_share_long_strings(spill_path, shape, n, threads, spills):
     # The table stores each of the four strings once. Written out for every
-    # group, as when a context hands its groups to the partitions, they take
-    # 200 MB. The limit has room for the table and some of the copies.
-    n, size = 100_000, 2000
+    # group they take 80 or 200 MB: when a context hands its groups to the
+    # partitions, and in the result. The limit has room for the table and some of
+    # the copies.
+    size = 2000
     strings = [chr(ord("a") + i) * size for i in range(4)]
     table = pa.table({"k": pa.array(range(n), pa.int64()),
-                      "s": pa.array([strings[i % 4] for i in range(n)], pa.large_string())})
+                      "s": pa.array([strings[i % 4] for i in range(n)], pa.large_string()),
+                      "empty": pa.array([""] * n)})
     table = pa.Table.from_batches(table.to_batches(max_chunksize=1000))
     directory = {"spill_directory": spill_path} if spills else {}
     with qe.Runtime(cpu_threads=threads, io_threads=2, **directory) as rt, qe.Session(rt) as s:
-        query = s.from_arrow(table).group_by("k", "s").agg(qe.count_rows().alias("c")).select("k", "c")
-        keys = [row for batch in query.stream(memory_limit="48 MiB")
-                for row in zip(*(column.to_pylist() for column in pa.record_batch(batch).columns))]
+        source, s_ = s.from_arrow(table), qe.col("s")
+        if shape == "any value":
+            query = source.group_by("k").agg(s_.any_value().alias("s"), qe.count_rows().alias("c"))
+        else:
+            empty = [qe.col("empty").alias(f"e{i}") for i in range(16 if shape != "key" else 0)]
+            query = source.group_by("k", *empty, "s").agg(qe.count_rows().alias("c"))
+        seen = []
+        for batch in query.stream(memory_limit="48 MiB"):
+            batch = pa.record_batch(batch)
+            seen += zip(batch["k"].to_pylist(), batch["c"].to_pylist())
+            assert all(text == strings[k % 4] for k, text in zip(batch["k"].to_pylist(), batch["s"].to_pylist()))
         assert rt.stats()["working_live_bytes"] == 0
-    assert sorted(keys) == [(k, 1) for k in range(n)]
+    assert sorted(seen) == [(k, 1) for k in range(n)]
 
 
 def test_oversized_single_string_key_still_spills_safely(spill_path):

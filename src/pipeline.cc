@@ -3009,37 +3009,44 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return StringBatchRows(groups, begin, GroupBatchRows(groups, begin, end, max_rows), publishers);
   }
 
-  // How many of `count` groups go into one output batch by the strings of
-  // their keys. The table stores a string that many groups share once, but
-  // the batch repeats it for each.
+  // How many of `count` groups go into one output batch by their strings. The
+  // table stores a string that many groups share once, but the batch repeats
+  // it for each.
   size_t StringBatchRows(const GroupState& groups, size_t begin, size_t count, size_t publishers) const {
     if (count <= 1) return count;
-    const auto free = GroupHeadroom();
-    const uint64_t byte_target = std::max<uint64_t>(1u << 20, free / (publishers * 8));
-    struct ByteCol { size_t column; bool wide; uint64_t bytes; };
-    std::array<ByteCol, 16> byte_keys;
-    size_t num_byte_keys = 0;
-    for (size_t c = 0; c < groups.plan.keys.size() && num_byte_keys < byte_keys.size(); ++c) {
-      const auto type = groups.plan.keys[c]->type;
-      if (type.has_byte_offsets()) byte_keys[num_byte_keys++] = {c, type.offset_width() == 8, 0};
+    // All contexts together get a sixteenth of the limit at least.
+    const uint64_t least = std::min<uint64_t>(1u << 20, budget_->state()->limit / (publishers * 16));
+    const uint64_t byte_target = std::max<uint64_t>(least, GroupHeadroom() / (publishers * 8));
+    struct Text { size_t column; uint64_t room; };
+    std::pmr::vector<Text> keys(resource_.get()), values(resource_.get());
+    const auto key_count = groups.plan.keys.size(), value_count = groups.plan.values.size();
+    for (size_t c = 0; c < key_count + value_count; ++c) {
+      const auto type = groups.plan.schema.fields[c].type;
+      if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
+      const uint64_t room = type.has_byte_offsets() && type.offset_width() == 4 ? INT32_MAX : UINT64_MAX;
+      if (c < key_count) keys.push_back({c, room});
+      else values.push_back({c - key_count, room});
     }
-    if (num_byte_keys == 0) return count;
-    // Mostly even the longest string would fit in every row.
-    if (groups.strings.longest() * num_byte_keys <= std::min<uint64_t>(byte_target, INT32_MAX) / count) return count;
-    uint64_t total_bytes = 0;
+    if (keys.empty() && values.empty()) return count;
+    // Mostly even the longest key would fit in every row.
+    if (values.empty() && groups.strings.longest() <= std::min<uint64_t>(byte_target, INT32_MAX) / keys.size() / count)
+      return count;
+    uint64_t total = 0;
     for (size_t r = 0; r < count; ++r) {
       const auto id = begin + r;
-      for (size_t k = 0; k < num_byte_keys; ++k) {
-        auto& col = byte_keys[k];
-        if (!groups.Valid(id)[col.column]) continue;
-        const auto len = groups.strings.Get(groups.Key(id)[col.column]).size();
-        if (!col.wide && len > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - col.bytes)
-          return std::max<size_t>(1, r);
-        if (r > 0 && len > byte_target - std::min(byte_target, total_bytes))
-          return r;
-        col.bytes += len;
-        total_bytes += len;
+      bool fits = true;
+      auto add = [&](Text& text, uint64_t bytes) {
+        fits &= bytes <= text.room;
+        text.room -= std::min(text.room, bytes);
+        total += bytes;
+      };
+      for (auto& key : keys)
+        if (groups.Valid(id)[key.column]) add(key, groups.strings.Get(groups.Key(id)[key.column]).size());
+      for (auto& value : values) {
+        const auto& state = groups.accumulators()[id * value_count + value.column];
+        if (state.count) add(value, groups.aggregate_storage.strings[state.sum].size());
       }
+      if (r && (!fits || total > byte_target)) return r;
     }
     return count;
   }

@@ -254,11 +254,12 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     auto& ids = w.flush_buckets[p];
     if (ids.empty()) continue;
     auto batch = state.EncodeSelectedPartials(budget_, frame_schema, ids);
-    partial_bytes_.fetch_add(EncodedBytes(batch), std::memory_order_relaxed);
+    const auto bytes = EncodedBytes(batch);
     auto& part = partitions_[p];
     {
       std::lock_guard lock(part.mu);
       part.partial_batches.push_back(std::move(batch));
+      partial_bytes_.fetch_add(bytes, std::memory_order_relaxed);
       part.queued_rows.fetch_add(ids.size(), std::memory_order_relaxed);
     }
     ids.clear();

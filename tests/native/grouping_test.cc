@@ -2598,7 +2598,7 @@ void PartialsThatWaitMergeIntoTheirPartitions() {
       const auto waits = radix.PartialBytes();
       CHECK(waits > shared_bytes && waits <= 1 << 20);
       radix.DrainPartials(context, 1);  // One batch at least.
-      CHECK(radix.PartialBytes() < waits);
+      CHECK(radix.PartialBytes() && radix.PartialBytes() < waits);
       radix.DrainPartials(context, SIZE_MAX);
       CHECK(!radix.PartialBytes());
     }
