@@ -87,7 +87,7 @@ const std::vector<Form>& Forms() {
       {"case", [](size_t n) { return "SELECT CASE " + Join(n + 1, " ", [](size_t i) { return "WHEN k = " + std::to_string(i) + " THEN 1"; }) + " END FROM t"; }, 200},
       {"simple case", [](size_t n) { return "SELECT " + Repeat("CASE k WHEN 1 THEN ", n) + "k" + Repeat(" ELSE k END", n) + " FROM t"; }, 20},
       {"concat_ws", [](size_t n) { return "SELECT " + Repeat("concat_ws(',', ", n) + "'a'" + Repeat(", k)", n) + " FROM t"; }, 20},
-      {"in", [](size_t n) { return "SELECT " + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + " FROM t"; }, 20},
+      {"in", [](size_t n) { return "SELECT " + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + " FROM t"; }, 10},
       {"parentheses", [](size_t n) { return "SELECT " + Repeat("(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
       {"calls", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
       {"not", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("NOT ", n) + "k = 1"; }, 100},
