@@ -64,9 +64,10 @@ std::span<std::byte> PageInput::read_buffer() {
 }
 
 // Only widen a fresh header probe. A partially cached prefix has already
-// made progress and follows the ordinary continuation path.
+// made progress and follows the ordinary continuation path. A probe for a
+// dictionary to put off must not bring all of it. The next probe can widen.
 void PageInput::WidenProbe(uint32_t chunk_limit) {
-  if (read_bytes_ != kLookahead || prefix_bytes_ || header_bytes_ ||
+  if (put_off_ || read_bytes_ != kLookahead || prefix_bytes_ || header_bytes_ ||
       remaining_ <= int64_t(kLookahead) || uint64_t(remaining_) > chunk_limit) return;
   pending_ = {};  // A NOWAIT miss can leave an empty destination allocated.
   Request(static_cast<size_t>(remaining_));
@@ -171,6 +172,7 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
       Invalid("negative Parquet page size");
     page_bytes_ = header_bytes_ + static_cast<std::size_t>(header.compressed_page_size);
     if (page_bytes_ > static_cast<uint64_t>(remaining_)) Invalid("Parquet page exceeds column range");
+    const bool put_off = std::exchange(put_off_, false);
     page_ = {};
     page_.type = header.type;
     page_.uncompressed_size = header.uncompressed_page_size;
@@ -180,7 +182,7 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
         page_.num_values = header.dictionary_page_header.num_values;
         page_.encoding = header.dictionary_page_header.encoding;
         // One that came along with its header is not worth another read.
-        if (std::exchange(put_off_, false) && window_.size() < page_bytes_) {
+        if (put_off && window_.size() < page_bytes_) {
           dictionary_ = Position{offset_, page_bytes_, page_, header_bytes_, page_bytes_};
           dictionary_->page.late = true;
           page_.skipped = true;
@@ -211,8 +213,8 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
   // The length was checked against the column range. No decoder uses the
   // opaque index payload, even when it spans several read windows.
   if (page_.type == parquet_format::PageType::INDEX_PAGE) return true;
-  if (page_.type == parquet_format::PageType::DICTIONARY_PAGE && page_.skipped) return true;
   if (trailing) Invalid("extra pages after declared Parquet leaf count");
+  if (page_.type == parquet_format::PageType::DICTIONARY_PAGE && page_.skipped) return true;
   // Flat data pages carry their logical row count in the header. A payload
   // page entirely before the first surviving row needs no body read, nor does
   // one whose indices all point at entries that the filter rejects.

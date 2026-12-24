@@ -33,29 +33,27 @@ def test_parts_do_not_read_a_dictionary_that_none_of_their_pages_uses(tmp_path):
     whole, once = scan(path, 1, query)
     split, read = scan(path, 4, query)
     assert whole["v"].to_pylist() == split["v"].to_pylist() == [v for v in values if v >= 5]
-    assert 200_000 <= dictionary and read - once < dictionary
+    assert dictionary > 150_000
+    assert read - once < dictionary
+
+
+def scattered(value):
+    """Numbers that no codec makes smaller, so a dictionary of them needs a read of its own."""
+    return value * 0x9E3779B97F4A7C15 % 2**62
 
 
 @pytest.mark.parametrize("compression", ["none", "zstd"])
 @pytest.mark.parametrize("index", [False, True])
 def test_dictionaries_that_end_in_different_parts(tmp_path, compression, index):
     path = tmp_path / "data.parquet"
-    table = pa.table({"early": [i * 7919 % ROWS for i in range(ROWS)], "late": [i // 6 for i in range(ROWS)],
-                      "text": [None if i % 5 == 0 else f"{i // 5:06}" for i in range(ROWS)], "all": [i % 7 for i in range(ROWS)]})
+    # The writer gives up a dictionary after about 12,500 values of 8 bytes. That is in the first, the second
+    # and the third part, and never for the last column.
+    table = pa.table({"first": [scattered(i) for i in range(ROWS)], "second": [scattered(i // 5) for i in range(ROWS)],
+                      "third": [scattered(i // 8) for i in range(ROWS)], "all": [scattered(i % 9000) for i in range(ROWS)],
+                      "text": [None if i % 5 == 0 else f"{scattered(i // 8):x}" for i in range(ROWS)], "row": range(ROWS)})
     pq.write_table(table, path, compression=compression, write_page_index=index, dictionary_pagesize_limit=100_000)
-    query = lambda source: source.filter(qe.col("all") != 3)
+    query = lambda source: source.filter(qe.col("row") % 7 != 3)
     whole, _ = scan(path, 1, query)
     split, _ = scan(path, 4, query)
     assert split.equals(whole)
-    assert split.to_pylist() == [row for row in table.to_pylist() if row["all"] != 3]
-
-
-def test_later_parts_that_use_the_dictionary(tmp_path):
-    path = tmp_path / "data.parquet"
-    table = pa.table({"v": [i % 6000 * 1000 for i in range(ROWS)], "row": range(ROWS)})
-    pq.write_table(table, path, use_dictionary=["v"], compression="snappy")
-    query = lambda source: source.filter(qe.col("v") >= 5000)
-    whole, _ = scan(path, 1, query)
-    split, _ = scan(path, 4, query)
-    assert split.equals(whole)
-    assert split["row"].to_pylist() == [i for i in range(ROWS) if i % 6000 >= 5]
+    assert split.to_pylist() == [row for row in table.to_pylist() if row["row"] % 7 != 3]

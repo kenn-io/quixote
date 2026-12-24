@@ -64,6 +64,7 @@ Bytes Chunk(std::initializer_list<Bytes> pages) {
 struct Options {
   bool put_off = true;
   size_t step = SIZE_MAX;      // Bytes that one read returns.
+  bool slow = false;           // Widen the first reads, as the scan does when reads are slow.
   std::optional<int32_t> wanted;  // Skip pages whose entries all differ from it.
   std::vector<PageLocation> index;
   Codec codec = Codec::Uncompressed;
@@ -103,6 +104,7 @@ Result Read(const Bytes& chunk, uint32_t rows, uint32_t begin, const Options& op
     for (uint32_t row = begin; row < rows;) {
       do {
         while (!reader.Prepare(input, quantum)) {
+          if (options.slow) input.WidenProbe(512 << 10);
           while (input.pending()) {
             const auto target = input.read_buffer().first(std::min(options.step, input.read_size()));
             std::memcpy(target.data(), chunk.data() + input.read_offset(), target.size());
@@ -157,9 +159,10 @@ void ReadsOnFirstUse() {
   auto chunk = large;
   for (const auto& page : pages) Append(chunk, page);
   const std::string all = "100 101 102 103; 10 11 12 13; 103 102 101 100; 20 21 22 23; 101 101 102 102";
-  for (size_t step : {size_t(1), size_t(5000), SIZE_MAX}) {
+  struct Reads { size_t step; bool slow; };
+  for (auto [step, slow] : {Reads{1, false}, {5000, false}, {SIZE_MAX, false}, {SIZE_MAX, true}}) {
     for (bool indexed : {false, true}) {
-      Options now{.put_off = false, .step = step}, late{.step = step};
+      Options now{.put_off = false, .step = step, .slow = slow}, late{.step = step, .slow = slow};
       if (indexed) now.index = late.index = Index(large, pages);
       CHECK(Read(chunk, 20, 0, now).values == all);
       CHECK(Read(chunk, 20, 0, late).values == all);
@@ -185,11 +188,16 @@ void ReadsOnFirstUse() {
 }
 
 void SkipsRejectedPages() {
-  const auto chunk = Chunk({DictionaryPage(kEntries), Coded(0, 1, 2, 3), Values(10), Coded(3, 2, 1, 0), Values(20), Coded(1, 1, 2, 2)});
+  const auto large = DictionaryPage(kEntries);
+  const std::vector<Bytes> pages{Coded(0, 1, 2, 3), Values(10), Coded(3, 2, 1, 0), Values(20), Coded(1, 1, 2, 2)};
+  auto chunk = large;
+  for (const auto& page : pages) Append(chunk, page);
   // 12 is no entry, so the pages with indices hold no match. The dictionary says so
   // only once it is read, for the first of them.
-  CHECK(Read(chunk, 20, 5, {.wanted = 12}).values == "11 12 13; skip 4; 20 21 22 23; skip 4");
-  CHECK(Read(chunk, 20, 5, {.wanted = 101}).values == "11 12 13; 103 102 101 100; 20 21 22 23; 101 101 102 102");
+  for (const auto& index : {std::vector<PageLocation>{}, Index(large, pages)}) {
+    CHECK(Read(chunk, 20, 5, {.wanted = 12, .index = index}).values == "11 12 13; skip 4; 20 21 22 23; skip 4");
+    CHECK(Read(chunk, 20, 5, {.wanted = 101, .index = index}).values == "11 12 13; 103 102 101 100; 20 21 22 23; 101 101 102 102");
+  }
 }
 
 // A page that needs a damaged dictionary fails as it does without waiting.
@@ -221,6 +229,24 @@ void DamagedDictionaries() {
     const auto expected = Read(test.chunk, 12, begin, now).values, found = Read(test.chunk, 12, begin, test.options).values;
     CHECK(expected.starts_with(test.error));
     CHECK(found == expected);
+  }
+  // Nor may a dictionary follow the last page.
+  {
+    const auto chunk = Chunk({plain, good});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    PageInput input(budget, 0, chunk.size());
+    input.PutOffDictionary();
+    auto read = [&] {
+      std::memcpy(input.read_buffer().data(), chunk.data() + input.read_offset(), input.read_size());
+      input.CompleteRead();
+    };
+    while (!input.Prepare()) read();
+    input.Take();
+    std::string error;
+    try {
+      while (!input.FinishChunk()) read();
+    } catch (const EngineError& e) { error = e.what(); }
+    CHECK(error == "extra pages after declared Parquet leaf count");
   }
   // The header is checked in any case. Values that no page uses are not.
   CHECK(Read(Chunk({packed, coded, plain}), 8, 5).values == "invalid: invalid Parquet dictionary encoding");
