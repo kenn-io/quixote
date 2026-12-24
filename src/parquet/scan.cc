@@ -302,7 +302,7 @@ struct ColumnCursor {
 };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
-      : decoder(budget), columns(resource), chunks(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource) {}
+      : decoder(budget), columns(resource), chunks(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
   const File* file = nullptr;
@@ -323,6 +323,7 @@ struct Context {
   std::pmr::vector<uint32_t> indices, position_matches;
   std::pmr::vector<uint64_t> mask;
   std::pmr::vector<Column> filters, output;
+  ScanSummary summary;  // Of the last row group that its statistics have answered.
   std::size_t group = 0;
   int64_t begin = 0, end = 0;
   bool split = false;
@@ -399,6 +400,8 @@ class State final : public ScanState {
  private:
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
+  bool HasSummary(const RowGroup&) const;
+  bool Summarize(Context&) const;
   bool ClaimRange(Context&);
   void CheckUnopened(const Context&);
   void CheckEmpty();
@@ -470,6 +473,9 @@ class State final : public ScanState {
   std::pmr::vector<size_t> saved_columns_{&resource_};
   DecodedPages* pages_ = nullptr;
   bool nested_selected_ = false;
+  // What the query needs to know of each output, if that is all it needs.
+  struct Summary { size_t column; SummaryNeed need; };
+  std::pmr::vector<Summary> summaries_{&resource_};
   bool preserve_storage_;
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
@@ -1022,6 +1028,9 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     }
     if (reuse.pages) pages_ = &*reuse.pages;
   }
+  if (!plan.positions && !plan.coverage && !plan.reuse && !projection.filtering && keys.empty())
+    for (size_t i = 0; i < projection.summaries.size(); ++i)
+      summaries_.push_back({projection.outputs[i], projection.summaries[i]});
   if (plan.positions && (!predicates_.empty() || !keys.empty()))
     throw EngineError(ErrorCode::Internal, "position fetch does not accept predicates or runtime filters");
   if (plan.positions) {
@@ -1227,13 +1236,79 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   return true;
 }
 
+// Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
+// if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
+bool State::HasSummary(const RowGroup& group) const {
+  if (summaries_.empty() || !group.rows) return false;
+  const auto& layout = plan_.Layout(group);
+  return std::ranges::all_of(summaries_, [&](const auto& summary) {
+    const auto type = layout.schema.fields[summary.column].type;
+    if (type.is_nested()) return false;
+    const auto stats = group.Column(summary.column);
+    if (summary.need.count && stats.null_count < 0) return false;
+    if (!summary.need.extremes) return true;
+    if (stats.null_count == group.rows) return !stats.lower && !stats.upper;
+    return type.has_byte_offsets() ? ExtremeStrings(stats, type).has_value()
+                                   : ExtremeNumbers(stats, layout.encodings[summary.column], type).has_value();
+  });
+}
+
+bool State::Summarize(Context& context) const {
+  const auto& group = plan_.metadata.groups[context.group];
+  if (context.split || !HasSummary(group)) return false;
+  const auto& layout = plan_.Layout(group);
+  auto& [extremes, present] = context.summary;
+  extremes.clear();
+  present.clear();
+  try {
+    for (const auto& [c, need] : summaries_) {
+      const auto type = layout.schema.fields[c].type;
+      const auto stats = group.Column(c);
+      const bool none = !need.extremes || stats.null_count == group.rows;
+      present.push_back(static_cast<uint64_t>(group.rows - std::max<int64_t>(stats.null_count, 0)));
+      if (type.has_byte_offsets()) {
+        const auto strings = none ? std::nullopt : ExtremeStrings(stats, type);
+        extremes.push_back(MakeStrings(budget_, 2, type.offset_width(), [&](size_t i) -> StringValue {
+          if (!strings) return std::nullopt;
+          return i ? strings->second : strings->first;
+        }));
+        continue;
+      }
+      const size_t width = ValueBitWidth(type) <= 8 ? 1 : ValueBitWidth(type) / 8;
+      auto values = MutableBuffer::Allocate(budget_, 2 * width);
+      std::memset(values.data(), 0, values.size());
+      if (none) {
+        auto validity = MutableBuffer::Allocate(budget_, 1);
+        validity.data()[0] = {};
+        extremes.emplace_back(std::move(values).Freeze(), std::move(validity).Freeze());
+        continue;
+      }
+      const auto numbers = ExtremeNumbers(stats, layout.encodings[c], type);
+      const auto store = [&]<class T>(T) {
+        const T pair[]{static_cast<T>(numbers->first), static_cast<T>(numbers->second)};
+        std::memcpy(values.data(), pair, sizeof(pair));
+      };
+      if (width == 1) store(int8_t{});
+      else if (width == 2) store(int16_t{});
+      else if (width == 4) store(int32_t{});
+      else if (width == 8) store(int64_t{});
+      else store(Int128{});
+      extremes.emplace_back(std::move(values).Freeze());
+    }
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return false;  // Reading it stays within the budget.
+  }
+  return true;
+}
+
 void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
   const auto& groups = plan_.metadata.groups;
   if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty()) return;
   auto survives = [&](const RowGroup& group) {
     const auto& layout = plan_.Layout(group);
     return group.rows && MayMatch(layout, group, selected_, predicates_) &&
-           MatchesKeys(layout, group, selected_, keys);
+           MatchesKeys(layout, group, selected_, keys) && !HasSummary(group);
   };
   // Split only when every survivor can get at least two readers. Keep the
   // original tickets for pruned groups so they still advance source order.
@@ -1636,6 +1711,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     const auto& group = plan_.metadata.groups[context.group];
     const auto& layout = plan_.Layout(group);
     if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
+    if (Summarize(context)) {
+      if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+      ScanResult skipped{ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      skipped.summary = &context.summary;
+      return skipped;
+    }
     if (plan_.positions) {
       const auto& pos = *plan_.positions;
       const auto begin = std::lower_bound(pos.begin(), pos.end(), group.ordinal);
