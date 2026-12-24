@@ -91,6 +91,15 @@ def test_ranges_with_one_unknown_end(ticks):
     assert values(ticks, "t_ms", f"t BETWEEN NULL AND {half}") == [None, None, None, False, False, None]
 
 
+def test_a_value_that_fails_is_not_hidden(ticks):
+    ticks.register("texts", pa.table({"i": [0], "s": ["bad"]}))
+    late = "DATE '9999-12-31'"
+    for unit in ("TIMESTAMP_MS", "TIMESTAMP_NS"):
+        for condition in (f"BETWEEN SYMMETRIC {late} AND NULL", f"NOT BETWEEN SYMMETRIC NULL AND {late}", f"BETWEEN {late} AND NULL", f"< {late}", f"IN ({late}, NULL)"):
+            with pytest.raises(ValueError, match="a string cannot be converted"):
+                values(ticks, "texts", f"CAST(s AS {unit}) {condition}")
+
+
 def test_quoted_dates_beside_typed_ones(ticks):
     late = "DATE '9999-12-31'"
     assert rows(ticks, "t_ns", f"t IN ({late}, '1970-01-01')") == [0]

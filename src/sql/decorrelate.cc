@@ -1276,12 +1276,14 @@ class TickComparison {
   // Between the first constant and the second.
   Expr Between(bool symmetric) const {
     auto low = ticks_[0], high = ticks_[1];
-    // With one unknown end in either order, every value could be in the range.
-    if (symmetric && (!low || !high)) return LitNull(Type::Boolean);
-    if (symmetric && std::pair(high->first, high->last) < std::pair(low->first, low->last)) std::swap(low, high);
-    if ((low && low->first > kMost) || (high && high->last < kLeast) || (low && high && low->first > high->last)) return Never();
-    return detail::ExprAccess::Between(value_, low ? Tick(std::max(low->first, kLeast)) : LitNull(type_),
-                                       high ? Tick(std::min(high->last, kMost)) : LitNull(type_));
+    // With one unknown end in either order, every value could be in the range. The value is still
+    // compared, because computing it can fail.
+    const bool unknown = symmetric && (!low || !high);
+    if (symmetric && !unknown && std::pair(high->first, high->last) < std::pair(low->first, low->last)) std::swap(low, high);
+    if (!unknown && ((low && low->first > kMost) || (high && high->last < kLeast) || (low && high && low->first > high->last)))
+      return Never();
+    return detail::ExprAccess::Between(value_, low ? Tick(std::clamp(low->first, kLeast, kMost)) : LitNull(type_),
+                                       high ? Tick(std::clamp(high->last, kLeast, kMost)) : LitNull(type_), unknown);
   }
 
   // Equal to one of the constants.
