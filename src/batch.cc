@@ -338,7 +338,7 @@ struct BatchData {
   BatchData(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
             uint64_t rows, std::span<const Column> source)
       : resource(std::make_shared<BudgetResource>(budget)),
-        metadata(budget->state()->ledger, Add(sizeof(BatchData), SchemaBytes(schema))),
+        metadata(Borrow(budget->state()->ledger), Add(sizeof(BatchData), SchemaBytes(schema))),
         schema(schema), rows(rows), columns(source.begin(), source.end(), resource.get()) {}
   // The resource must outlive its PMR vector and all owned column handles.
   std::shared_ptr<BudgetResource> resource;
