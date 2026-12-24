@@ -10,6 +10,9 @@ std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<
 // Whether a frame is all rows up to the current one, and the function an aggregate that can add
 // up a row at a time without a change in the last bits of its results.
 bool RunsByRow(const BoundFrame& frame, Op function, Type input);
+// Turns a first_value whose frame always begins with the first row of the partition into one with
+// the default frame, and a last_value that is always the value of the current row into lag(x, 0).
+void SimplifyFrame(WindowFunction& function);
 
 // Rows, peer groups and partitions are numbered through the whole sorted input.
 struct RowRange {
