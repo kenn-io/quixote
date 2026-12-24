@@ -142,8 +142,8 @@ void KeysOrderAndDecode() {
         if (right.valid) CHECK(Sign(StringAt(keys, a)->compare(*StringAt(keys, b))) == Sign(Compare(type, left, right)));
         CHECK(Sign(CompareCells(type, left, right)) == (right.valid ? Sign(Compare(type, left, right)) : -1));
         if (right.valid) {
-          CHECK(Sign(order.Compare(a + 3, b + 3)) == Sign(Compare(type, left, right)));
-          CHECK(order.Equal(a + 3, b + 3) == CellsEqual(type, left, right));
+          CHECK(Sign(order.Compare(vector.offset + a, vector.offset + b)) == Sign(Compare(type, left, right)));
+          CHECK(order.Equal(vector.offset + a, vector.offset + b) == CellsEqual(type, left, right));
         }
       }
     }
