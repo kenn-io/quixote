@@ -3,6 +3,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested_copy.h"
+#include "kernels_ext.h"
 #include <algorithm>
 
 namespace quixote::detail {
@@ -166,6 +167,20 @@ bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   if (type.has_byte_offsets()) return a.text == b.text;
   if (type.is_floating()) return !FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
   return a.number == b.number;
+}
+
+int CompareCells(const Type& type, const CellValue& a, const CellValue& b) {
+  if (!a.valid || !b.valid) return int(b.valid) - int(a.valid);
+  if (type.is_nested()) {
+    const bool list = type.has_list_offsets();
+    const auto n = list ? ListSize(a.nested) : type.fields().size(), m = list ? ListSize(b.nested) : n;
+    for (uint64_t i = 0; i < std::min(n, m); ++i)
+      if (const int order = CompareCells(type.fields()[list ? 0 : i].type, ChildAt(type, a.nested, i), ChildAt(type, b.nested, i))) return order;
+    return (n > m) - (n < m);
+  }
+  if (type.has_byte_offsets()) return a.text.compare(b.text);
+  if (type.is_floating()) return FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
+  return (a.number > b.number) - (a.number < b.number);
 }
 
 // Cells that are rows of columns, as after a filter, a join or a sort, can be copied together. Returns
@@ -577,13 +592,22 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
     bool failed = error(a);
     CellValue value;
-    if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
+    if (ComparesNested(expr)) {
       const bool valid = IsValid(a, row) && IsValid(b, row);
       failed = valid && (error(a) || error(b));
       if (valid && !failed) {
         const auto& type = expr.left->type;
-        const bool equal = CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row));
-        value = {true, expr.op == Op::Equal ? equal : !equal};
+        const auto left = CellAt(type, a, row), right = CellAt(type, b, row);
+        if (expr.op == Op::Less) value = {true, CompareCells(type, left, right) < 0};
+        else if (expr.op == Op::LessEqual) value = {true, CompareCells(type, left, right) <= 0};
+        else value = {true, CellsEqual(type, left, right) == (expr.op == Op::Equal)};
+      }
+    } else if (expr.op == Op::Greatest || expr.op == Op::Least) {
+      failed = error(a) || error(b);
+      if (!failed) {
+        const auto left = CellAt(expr.type, a, row), right = CellAt(expr.type, b, row);
+        const bool first = !right.valid || (left.valid && (CompareCells(expr.type, left, right) < 0) == (expr.op == Op::Least));
+        value = first ? left : right;
       }
     } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
       const auto& arm = expr.op == Op::Coalesce ? (IsValid(a,row) ? a : b) :

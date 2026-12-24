@@ -1062,8 +1062,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op == Op::Between) {
     auto low = Bind(*node.right, input, false, extract);
     auto high = Bind(*node.otherwise, input, false, extract);
-    if (left.field.type.is_nested() || low.field.type.is_nested() || high.field.type.is_nested())
-      throw EngineError(ErrorCode::Type, "between requires scalar operands");
+    const bool nullable = left.field.nullable || low.field.nullable || high.field.nullable;
+    const Field inside{"between(" + left.field.name + ", " + low.field.name + ", " + high.field.name + ")", Type::Boolean, nullable};
+    if (left.field.type.is_nested() && low.field.type.is_nested() && high.field.type.is_nested()) {
+      const auto make = [&](Op op, auto a, auto b) { return std::make_shared<const BoundExpr>(BoundExpr{op, Type::Boolean, nullable, 0, 0, a, b}); };
+      const auto within = [&](const Binding& from, const Binding& to) {
+        NestedCommonType(from.field.type, left.field.type);
+        return make(Op::And, make(Op::LessEqual, from.expr, left.expr), make(Op::LessEqual, left.expr, to.expr));
+      };
+      // The second is for SYMMETRIC.
+      return {node.value ? make(Op::Or, within(low, high), within(high, low)) : within(low, high), inside};
+    }
     auto unify = [&](Binding& a, Binding& b) {
       Promote(a, b, true);
       if (a.field.type != b.field.type &&
@@ -1104,9 +1113,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->otherwise = high.expr;
     result->value = node.value;
     result->type = Type::Boolean;
-    result->nullable = left.field.nullable || low.field.nullable || high.field.nullable;
-    return {result, {"between(" + left.field.name + ", " + low.field.name + ", " + high.field.name + ")",
-                     Type::Boolean, result->nullable}};
+    result->nullable = nullable;
+    return {result, inside};
   }
   if (node.op == Op::InExprs) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     if (node.fields.empty()) {
@@ -1755,13 +1763,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     const bool same_decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
     bool compatible = left.field.type == right.field.type;
-    if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
+    const bool nested = !arithmetic && left.field.type.is_nested();
+    if (!compatible && nested) {
       NestedCommonType(left.field.type, right.field.type);
       compatible = true;
     }
     if (!same_decimals && (!compatible ||
         (arithmetic && !Numeric(left.field.type)) ||
-        (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
+        (!arithmetic && !nested && node.op != Op::Equal && node.op != Op::NotEqual &&
          !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp &&
          !left.field.type.is_date() && !left.field.type.is_time()))) {
       throw EngineError(ErrorCode::Type, "expression operand types do not match");
@@ -1804,11 +1813,9 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   };
   collect(collect, root);
   auto type = terms.front().field.type;
-  if (op != Op::Coalesce && type.is_nested())
-    throw EngineError(ErrorCode::Type, std::string(op_name) + " does not support nested types");
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (op == Op::Coalesce && type.is_nested()) {
+    if (type.is_nested()) {
       for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
     } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
     else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();

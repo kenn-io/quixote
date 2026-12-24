@@ -514,7 +514,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     return result;
   }
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
-      ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
+      ComparesNested(expr))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
   const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {

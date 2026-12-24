@@ -139,6 +139,7 @@ void KeysOrderAndDecode() {
       for (uint64_t b = 0; left.valid && b < kRows; ++b) {
         const auto right = CellAt(type, vector, b);
         if (right.valid) CHECK(Sign(StringAt(keys, a)->compare(*StringAt(keys, b))) == Sign(Compare(type, left, right)));
+        CHECK(Sign(CompareCells(type, left, right)) == (right.valid ? Sign(Compare(type, left, right)) : -1));
       }
     }
     // The values come back, a NaN or a zero as the one that stands for all.

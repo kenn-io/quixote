@@ -100,8 +100,8 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
-Sorts, the keys of a window, `min` and `max` order them element by element, and
-structs field by field. A shorter list goes before a longer one that starts the
+Sorts, the keys of a window, `min` and `max`, and comparisons with `<` or `between`,
+`greatest` and `least` order them element by element, and structs field by field. A shorter list goes before a longer one that starts the
 same, and a map is a list of its entries. A null inside a value is greater than
 anything else, whatever `NULLS FIRST` says about values that are null as a whole.
 `min` and `max` return 0.0 for -0.0 inside such a value.
