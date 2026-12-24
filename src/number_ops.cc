@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Operators on integers and floating-point numbers in blocks. Each block has its operands as 64-bit lanes,
+// Operators on integers, dates and floating-point numbers in blocks. Each block has its operands as 64-bit lanes,
 // whatever their type, so one loop for an operator serves all types of integers, and one FLOAT or DOUBLE. The
 // loops of EvaluateExtended and EvaluateExprOp choose operator and type for each row instead, and take
 // whatever this one leaves.
@@ -146,6 +146,14 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
   }
 }
 
+// The same for the days between two DATE, and for a DATE and a number of days, whose sum may leave the type.
+template <class Run>
+bool VisitDays(const BoundExpr& expr, const Run& run) {
+  if (expr.op == Op::DateDiffDays) return run([](int64_t a, int64_t b) { return a - b; });
+  return run([](uint64_t a, uint64_t b) { return static_cast<int64_t>(a + b); },
+             [](int64_t a, int64_t b) { return b < INT32_MIN - a || b > INT32_MAX - a; });
+}
+
 // The same for operators that read floating-point numbers. Each result is that of one operation, so that no
 // compiler joins two of them.
 template <class Float, class Run>
@@ -216,7 +224,8 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   if (!CanLoad(left) || (expr.right && !CanLoad(right))) return false;
   const auto& type = expr.left->type;
   const auto& other = expr.right ? expr.right->type : type;
-  if (!(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
+  const bool days = type == Type::Date32 && (expr.op == Op::DateDiffDays ? other == Type::Date32 : expr.op == Op::DateAddDays);
+  if (!days && !(HasLanes(type) && HasLanes(other)) && !(type.is_floating() && type == other)) return false;
   const auto valid = [&](uint64_t row) {
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
@@ -259,6 +268,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       }());
     });
   };
+  if (days) return VisitDays(expr, run);
   if (type == Type::Float32) return VisitFloatOperator<float>(expr, run);
   return type == Type::Float64 ? VisitFloatOperator<double>(expr, run) : VisitOperator(expr, run);
 }
