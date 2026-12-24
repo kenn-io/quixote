@@ -306,6 +306,9 @@ ERRORS = {
     "WITH RECURSIVE r(n, l) AS (SELECT 1, NULL UNION ALL SELECT n + 1, (SELECT list(a) FROM e) FROM r WHERE list_contains(l, 1)) SELECT * FROM r":
         (TypeError, "list_contains requires a list. Column 'l' of the recursive query 'r' starts as a NULL without a type. "
                     "If this is about it, write for example CAST\\(NULL AS TIMESTAMP\\)$"),
+    # Only the recursion with the error says it, and not those around it.
+    "WITH RECURSIVE o(k) AS (SELECT NULL UNION ALL (WITH RECURSIVE i(k) AS (SELECT NULL UNION ALL SELECT list_contains(k, 1) FROM i) SELECT k FROM i)) SELECT * FROM o":
+        (TypeError, "requires a list. Column 'k' of the recursive query 'i' starts as a NULL without a type. If this is about it, write for example CAST\\(NULL AS TIMESTAMP\\)$"),
     "WITH RECURSIVE r(n, p, q) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, 2, struct_pack(a := n) FROM r WHERE q.a = 1) SELECT * FROM r":
         (ValueError, "unknown column: q.a. Column 'q' of the recursive query 'r' starts as a NULL without a type."),
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, a FROM r LEFT JOIN e ON a = n AND (b = 1 OR p IN (SELECT n FROM t)) WHERE p > 1) SELECT * FROM r":
@@ -313,7 +316,7 @@ ERRORS = {
     "WITH RECURSIVE r(n, p) AS (SELECT 1, NULL UNION ALL SELECT n + 1, a FROM r, e WHERE n = DATE '2024-01-01') SELECT * FROM r":
         (TypeError, "incompatible SQL types: int64 and date32. Column 'p' of the recursive query 'r' starts as a NULL without a type. If this is about it,"),
     "WITH RECURSIVE r(n, p, q) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, a, a FROM r, e WHERE n = DATE '2024-01-01') SELECT * FROM r":
-        (TypeError, "int64 and date32. Columns 'p', 'q' of the recursive query 'r' start as NULL without a type. If this is about one of them,"),
+        (TypeError, "int64 and date32. Columns 'p', 'q' of the recursive query 'r' start as a NULL without a type. If this is about one of them,"),
     "WITH RECURSIVE r(n, d) AS (SELECT 1, 5 UNION ALL SELECT n, TIMESTAMP '2024-01-01 00:00:00' FROM r) SELECT * FROM r":
         (TypeError, "column 40: column 'd' of the recursive query 'r' is int64 in its first part and cannot be timestamp.* in its last"),
     "WITH RECURSIVE r(n, d) AS (SELECT 1, TIMESTAMP '2024-01-01 00:00:00' UNION ALL SELECT n, 5 FROM r) SELECT * FROM r":

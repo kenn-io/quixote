@@ -3813,24 +3813,31 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
       return found;
     };
     std::optional<std::vector<Type>> types;
+    std::optional<EngineError> error;
     try {
       types = TypesOfNulls(st, nulls.size(), plan);
-    } catch (const EngineError& error) {
+    } catch (const EngineError& e) {
+      error = e;
+    }
+    // Not in the handler, because one recursion can stand inside another. On Windows a handler runs on top of the
+    // function that threw, and what it throws would add to the stack at each level.
+    if (error) {
       // Every type gave this error. It can be about a NULL, such as a list function or a field of a struct, or
       // about something else.
-      const std::string message = error.what(), folded = detail::FoldAscii(message);
+      const std::string message = error->what(), folded = detail::FoldAscii(message);
       const auto field = std::ranges::find_if(nulls, [&](size_t i) {
         return folded.find("unknown column: " + detail::FoldAscii(names[i]) + ".") != std::string::npos;
       });
-      if (field == nulls.end() && error.code() != ErrorCode::Type) throw;
+      const bool said = message.find(" as a NULL without a type") != std::string::npos;  // by a recursion inside this one
+      if (said || (field == nulls.end() && error->code() != ErrorCode::Type)) throw EngineError(*error);
       std::string columns;
       for (const auto i : nulls)
         if (field == nulls.end() || i == *field) columns += (columns.empty() ? "'" : ", '") + names[i] + "'";
       const bool one = field != nulls.end() || nulls.size() == 1;
-      throw EngineError(error.code(), message + (one ? ". Column " : ". Columns ") + columns + " of the recursive query '" + cte.name +
-                                          (one ? "' starts as a NULL without a type. If this is about it," :
-                                                 "' start as NULL without a type. If this is about one of them,") +
-                                          " write for example CAST(NULL AS TIMESTAMP)");
+      throw EngineError(error->code(), message + (one ? ". Column " : ". Columns ") + columns + " of the recursive query '" + cte.name +
+                                           (one ? "' starts as a NULL without a type. If this is about it," :
+                                                  "' start as a NULL without a type. If this is about one of them,") +
+                                           " write for example CAST(NULL AS TIMESTAMP)");
     }
     if (!types)
       Fail(cte.pos, "column '" + names[nulls[0]] + "' of the recursive query '" + cte.name +
