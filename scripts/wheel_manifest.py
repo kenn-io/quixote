@@ -112,6 +112,8 @@ WINDOWS_SKIPS = MACOS_SKIPS | {
      "os.replace cannot replace a file another handle has open on Windows"),
     ("test_parquet", "test_multi_file_descriptor_lifetime",
      "requires a file descriptor directory"),
+    *(("test_parquet_many_files", f"test_one_free_file_handle_is_enough[{free}]", "Windows has no such limit")
+      for free in (1, 3)),
     ("test_ergonomics", "test_fork_after_default_session_runs_cleanly_in_child",
      "requires POSIX fork"),
     *(
