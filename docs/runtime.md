@@ -2,7 +2,7 @@
 type: Reference
 title: "Runtime and scheduling"
 description: "Runtime pools, sessions, admission limits, scheduling, and cancellation contracts."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Runtime and scheduling
@@ -104,6 +104,18 @@ the kernel input. Context-owned column descriptors last until that context's
 next slice, while delivered batches retain immutable buffers independently.
 Predicate and payload CPU phases share the same invocation and do not block on
 another worker.
+
+## Starting the threads
+
+A runtime creates its threads when it is made. Each thread creates two more, so
+several are created at the same time. The constructor returns when all exist, and
+reports the error if one cannot be created.
+
+A new thread then gives up its core again and again until all have started, for
+at most 0.3 ms. If it went to sleep at once, the kernel would put the next one on
+the same core. In the end 32 threads would rest on three cores, and the first
+query of a process would wait for the kernel to spread them. No thread is bound
+to a core.
 
 ## Optional TBB backend
 
