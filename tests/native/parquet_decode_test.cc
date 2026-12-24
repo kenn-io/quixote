@@ -397,13 +397,13 @@ struct SnappyBlock {
 };
 
 // The text, or the error behind a mark. Both buffers end where their memory ends, so ASan sees each step too far.
-std::string DecodeSnappy(std::span<const uint8_t> wire, size_t size, size_t step) {
+std::string DecodeBlock(ParquetCompression codec, std::span<const uint8_t> wire, size_t size, size_t step) {
   const auto input = std::make_unique<std::byte[]>(wire.size());
   if (!wire.empty()) std::memcpy(input.get(), wire.data(), wire.size());
   const auto output = std::make_unique<std::byte[]>(size);
   quixote::detail::parquet_block::Decoder decoder;
   try {
-    decoder.Begin(ParquetCompression::Snappy, {input.get(), wire.size()}, {output.get(), size});
+    decoder.Begin(codec, {input.get(), wire.size()}, {output.get(), size});
     for (bool done = false; !done;) {
       auto quantum = step;
       done = decoder.Advance(quantum);
@@ -413,14 +413,37 @@ std::string DecodeSnappy(std::span<const uint8_t> wire, size_t size, size_t step
   return {reinterpret_cast<const char*>(output.get()), size};
 }
 
+// Every cut, every byte changed, and every output that is too small. The error and the text are those of single
+// steps.
+void DamagedBlocksGiveTheSameError(ParquetCompression codec, const std::vector<uint8_t>& wire, const std::string& text) {
+  const auto decode = [&](std::span<const uint8_t> damaged, size_t size) {
+    const auto expected = DecodeBlock(codec, damaged, size, 63);  // Too little to decode many at once.
+    for (const size_t step : {size_t{64}, size_t{65}, size_t{200}, size_t{1} << 20})
+      CHECK(DecodeBlock(codec, damaged, size, step) == expected);
+    return expected;
+  };
+  const auto same = [&](std::span<const uint8_t> damaged) { return decode(damaged, text.size()); };
+  CHECK(same(wire) == text);
+  for (size_t size = 0; size < text.size(); ++size) CHECK(decode(wire, size).starts_with("error: "));
+  for (size_t n = 0; n < wire.size(); ++n) CHECK(same(std::span(wire).first(n)).starts_with("error: "));
+  size_t refused = 0;
+  for (size_t n = 0; n < wire.size(); ++n)
+    for (const int change : {0x01, 0x02, 0x04, 0x20, 0x80, 0xff}) {
+      auto damaged = wire;
+      damaged[n] ^= static_cast<uint8_t>(change);
+      refused += same(damaged).starts_with("error: ");
+    }
+  CHECK(refused > 100);
+}
+
 // Many tags are decoded at once while there is much room, and one by one near the end or in small steps.
 void SnappyTagsAtOnceAndOneByOne() {
   constexpr size_t whole = 1 << 20;
   size_t blocks = 0;
   const auto check = [&](const SnappyBlock& block) {
     const auto wire = block.Wire();
-    CHECK(DecodeSnappy(wire, block.text.size(), whole) == block.text);
-    CHECK(DecodeSnappy(wire, block.text.size(), 1 + blocks++ % 200) == block.text);
+    CHECK(DecodeBlock(ParquetCompression::Snappy, wire, block.text.size(), whole) == block.text);
+    CHECK(DecodeBlock(ParquetCompression::Snappy, wire, block.text.size(), 1 + blocks++ % 200) == block.text);
   };
   // Every length and tag of a copy, from 1 to 17 bytes back and from the very beginning. What follows decides
   // how near the end the copy is.
@@ -453,7 +476,7 @@ void SnappyTagsAtOnceAndOneByOne() {
       check(block);
     }
 
-  // Damage: every cut, and every byte changed. The error and the text are those of single steps.
+  // Damage to a block with every kind of tag.
   SnappyBlock block;
   for (size_t round = 0; round < 4; ++round) {
     block.Literal(3 + 20 * round);
@@ -463,23 +486,90 @@ void SnappyTagsAtOnceAndOneByOne() {
     block.Copy(11, 200 * round + 60, 1);
     block.Copy(17, block.text.size(), 4);
   }
-  const auto wire = block.Wire();
-  const auto same = [&](std::span<const uint8_t> damaged) {
-    const auto expected = DecodeSnappy(damaged, block.text.size(), 63);  // Too little to decode many at once.
-    for (const size_t step : {size_t{64}, size_t{65}, size_t{200}, whole})
-      CHECK(DecodeSnappy(damaged, block.text.size(), step) == expected);
-    return expected.starts_with("error: ");
-  };
-  CHECK(!same(wire));
-  for (size_t n = 0; n < wire.size(); ++n) CHECK(same(std::span(wire).first(n)));
-  size_t refused = 0;
-  for (size_t n = 0; n < wire.size(); ++n)
-    for (const int change : {0x01, 0x02, 0x04, 0x20, 0x80, 0xff}) {
-      auto damaged = wire;
-      damaged[n] ^= static_cast<uint8_t>(change);
-      refused += same(damaged);
+  DamagedBlocksGiveTheSameError(ParquetCompression::Snappy, block.Wire(), block.text);
+}
+
+// The same for LZ4, where literals and a match come together, and a block ends with literals.
+struct Lz4Block {
+  std::vector<uint8_t> wire;
+  std::string text;
+  // Without a match if `length` is 0, for the end.
+  void Sequence(size_t literals, size_t length, size_t distance) {
+    const auto more = [&](size_t rest) {
+      for (; rest >= 255; rest -= 255) wire.push_back(255);
+      wire.push_back(static_cast<uint8_t>(rest));
+    };
+    const size_t match = length ? length - 4 : 0;
+    wire.push_back(static_cast<uint8_t>(std::min<size_t>(literals, 15) << 4 | std::min<size_t>(match, 15)));
+    if (literals >= 15) more(literals - 15);
+    for (; literals; --literals) {
+      text.push_back(static_cast<char>(text.size() * 7 + text.size() / 251));
+      wire.push_back(static_cast<uint8_t>(text.back()));
     }
-  CHECK(refused > 100);
+    if (!length) return;
+    wire.push_back(static_cast<uint8_t>(distance));
+    wire.push_back(static_cast<uint8_t>(distance >> 8));
+    if (match >= 15) more(match - 15);
+    for (; length; --length) text.push_back(text[text.size() - distance]);
+  }
+};
+
+void Lz4SequencesAtOnceAndOneByOne() {
+  size_t blocks = 0;
+  const auto check = [&](const Lz4Block& block) {
+    CHECK(DecodeBlock(ParquetCompression::Lz4Raw, block.wire, block.text.size(), 1 << 20) == block.text);
+    CHECK(DecodeBlock(ParquetCompression::Lz4Raw, block.wire, block.text.size(), 1 + blocks++ % 200) == block.text);
+  };
+  // Lengths of a match with and without bytes behind the token, from near and far. The last literals decide how
+  // near the end it is. At least 5 must follow a match, and it begins at least 12 bytes before the end.
+  for (const size_t length : {4, 5, 7, 8, 9, 16, 17, 18, 19, 20, 32, 33, 34, 48, 49, 63, 64, 65, 272, 273, 274, 275, 600})
+    for (size_t distance = 1; distance <= 18; ++distance)
+      for (const size_t rest : {12, 40, 60, 61, 62, 63, 64, 65, 66, 80, 130}) {
+        Lz4Block block;
+        block.Sequence(17 + length % 5, 4, 9);
+        block.Sequence(length % 3, length, distance < 18 ? distance : block.text.size() + length % 3);
+        block.Sequence(rest, 0, 0);
+        check(block);
+      }
+  for (const size_t literals : {1, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65, 268, 269, 270, 271, 600})
+    for (const size_t before : {1, 14, 20})
+      for (size_t rest = 5; rest <= 140; rest += rest < 20 ? 1 : 3) {
+        Lz4Block block;
+        block.Sequence(before, 12, 1);
+        block.Sequence(literals, 7, 1 + literals % 13);
+        block.Sequence(rest, 0, 0);
+        check(block);
+      }
+
+  // A distance of 256 has a low byte of 0. Whoever reads the length of the literals wrong takes it for a valid one.
+  for (const size_t literals : {270, 271, 300, 525, 600}) {
+    Lz4Block block;
+    block.Sequence(literals, 7, 256);
+    block.Sequence(100, 0, 0);
+    check(block);
+  }
+  // From one byte before the text.
+  for (size_t literals = 1; literals <= 40; ++literals) {
+    Lz4Block block;
+    block.Sequence(literals, 4, 1);
+    const auto distance = block.wire.size() - 2;
+    block.Sequence(100, 0, 0);
+    block.wire[distance] = static_cast<uint8_t>(literals + 1);
+    for (const size_t step : {size_t{63}, size_t{1} << 20})
+      CHECK(DecodeBlock(ParquetCompression::Lz4Raw, block.wire, block.text.size(), step) == "error: invalid Parquet compression match");
+  }
+
+  Lz4Block block;
+  for (size_t round = 0; round < 4; ++round) {
+    block.Sequence(3 + 6 * round, 5, 3);
+    block.Sequence(round, 18, 1 + 6 * round);
+    block.Sequence(14, 19 + 30 * round, block.text.size());
+    block.Sequence(0, 12, 40 + round);
+  }
+  // One short step after the other, so that an output that is too small ends among them.
+  for (size_t i = 0; i < 8; ++i) block.Sequence(i, 4 + 2 * i, 40);
+  block.Sequence(70, 0, 0);
+  DamagedBlocksGiveTheSameError(ParquetCompression::Lz4Raw, block.wire, block.text);
 }
 
 void GzipPages() {
@@ -745,6 +835,7 @@ int main() {
   BooleanPages();
   BlockCodecs();
   SnappyTagsAtOnceAndOneByOne();
+  Lz4SequencesAtOnceAndOneByOne();
   NamesInAnArrowSchemaAreLimited();
   GzipPages();
   AttachOffsetsAfterReadingAPage();
