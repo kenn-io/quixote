@@ -85,6 +85,9 @@ const std::vector<Form>& Forms() {
       {"or", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " OR ", [](size_t i) { return "k = " + std::to_string(i); }); }, 5000},
       {"and", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " AND ", [](size_t i) { return "k <> " + std::to_string(i + 9); }); }, 900},
       {"case", [](size_t n) { return "SELECT CASE " + Join(n + 1, " ", [](size_t i) { return "WHEN k = " + std::to_string(i) + " THEN 1"; }) + " END FROM t"; }, 200},
+      {"simple case", [](size_t n) { return "SELECT " + Repeat("CASE k WHEN 1 THEN ", n) + "k" + Repeat(" ELSE k END", n) + " FROM t"; }, 20},
+      {"concat_ws", [](size_t n) { return "SELECT " + Repeat("concat_ws(',', ", n) + "'a'" + Repeat(", k)", n) + " FROM t"; }, 20},
+      {"in", [](size_t n) { return "SELECT " + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + " FROM t"; }, 20},
       {"parentheses", [](size_t n) { return "SELECT " + Repeat("(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
       {"calls", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
       {"not", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("NOT ", n) + "k = 1"; }, 100},
@@ -117,9 +120,11 @@ const std::vector<Form>& FailingForms() {
       {"case outside of the groups", [](size_t n) { return "SELECT " + Repeat("CASE WHEN true THEN ", n) + "k" + Repeat(" END", n) + " FROM t GROUP BY k * 2"; }, 0},
       {"having outside of the groups", [](size_t n) { return "SELECT count(*) FROM t GROUP BY k * 2 HAVING " + Repeat("abs(", n) + "k" + Repeat(")", n) + " > 0"; }, 0},
       {"aggregate in an aggregate", [](size_t n) { return "SELECT sum(" + Repeat("abs(", n) + "sum(k)" + Repeat(")", n) + ") FROM t"; }, 0},
+      {"filter of a call", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "nope(k)" + Repeat(") FILTER (WHERE true)", n) + " FROM t"; }, 0},
       {"with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT nope FROM t" + Repeat(") SELECT * FROM a", n); }, 0},
       {"file of a parameter", [](size_t n) { return "SELECT * FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
-      {"file of a parameter beside", [](size_t n) { return "SELECT (SELECT max(k" + Repeat(" + ?", n) + ") FROM t) FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
+      {"file of a parameter beside", [](size_t n) { return "SELECT 1" + Repeat(" + ?", 300) + " FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
+      {"file of a parameter in with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT * FROM read_parquet(?)" + Repeat(") SELECT * FROM a", n); }, 0},
       {"cast of a text", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "CAST('x' AS BIGINT)" + Repeat(")", n) + " FROM t"; }, 0},
   };
   return forms;
@@ -270,6 +275,11 @@ void RunFailing(const char* api, const std::function<std::string(const std::stri
   };
   all(FailingForms(), [](const std::string& sql) { return sql; });
   all(Forms(), WithUnknownColumn);
+  // Here the first part is complete, and is destroyed after the second one has failed.
+  all({{"simple case, else", [](size_t n) { return "SELECT CASE k WHEN 1 THEN " + Repeat("CASE k WHEN 1 THEN ", n) + "k" + Repeat(" ELSE k END", n) + " ELSE nope END FROM t"; }, 0},
+       {"concat_ws, last", [](size_t n) { return "SELECT concat_ws(',', " + Repeat("concat_ws(',', ", n) + "k" + Repeat(", k)", n) + ", nope) FROM t"; }, 0},
+       {"in, last", [](size_t n) { return "SELECT true IN (" + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + ", nope) FROM t"; }, 0}},
+      [](const std::string& sql) { return sql; });
 }
 
 // Runs every form at every size through `run`, which returns the error or an empty string.

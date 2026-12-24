@@ -2165,12 +2165,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   if (ast.kind != ExprKind::Call) return;
+  std::exception_ptr unsupported;  // thrown on after the handler, as in WithCleanup: calls nest
   try {
     std::vector<WindowBinding> windows;
     (void)BindExpr(st, ast, cols, nullptr, &windows);
   } catch (const EngineError& error) {
-    if (error.code() == ErrorCode::NotImplemented) throw;
+    if (error.code() == ErrorCode::NotImplemented) unsupported = std::current_exception();
   }
+  if (unsupported) std::rethrow_exception(std::move(unsupported));
 }
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
