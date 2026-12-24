@@ -859,7 +859,16 @@ std::vector<ExprAst> ExtractCommonOrEqualities(const ExprAst& pred) {
 }
 
 Relation FilterRelation(PlannerState& st, Relation rel, std::vector<ExprAst> preds);
-void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector<ExprAst>& preds);
+
+// Conditions for an outer join that is planned already. They can go below it, so it is planned again with them.
+// That is done once for all of them, as it plans the joins below again too.
+struct WaitingConditions {
+  std::vector<ExprAst> on_it;
+  std::vector<Expr> later;  // for PlaceConditions
+};
+std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves,
+                                                             std::vector<ExprAst>& preds);
+Relation PlanWithConditions(PlannerState& st, const Relation& rel, WaitingConditions conditions);
 
 Expr BindCondition(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& columns) {
   return CoerceTo(st, BindExpr(st, ast, columns, nullptr, nullptr, Type::Boolean), Type::Boolean, ast.pos).expr;
@@ -874,7 +883,11 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     for (auto& p : preds) (ContainsSubquery(p) ? leftover_preds : own).push_back(std::move(p));
     return FilterRelation(st, std::move(leaves[0]), std::move(own));
   }
-  OpenOuterJoins(st, leaves, preds);
+  auto waiting = OpenOuterJoins(st, leaves, preds);
+  const auto plan_with_waiting = [&](size_t leaf) {
+    if (auto conditions = std::exchange(waiting[leaf], std::nullopt))
+      leaves[leaf] = PlanWithConditions(st, leaves[leaf], std::move(*conditions));
+  };
 
   // Pass 1: push single-leaf predicates onto leaf scans; classify multi-leaf predicates.
   std::vector<MultiLeafPred> multi;
@@ -893,10 +906,12 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     CollectLeafDeps(p, leaves, deps);
     if (deps.size() == 1) {
       const size_t idx = *deps.begin();
+      plan_with_waiting(idx);
       auto pb = CoerceTo(st, BindExpr(st, p, leaves[idx].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
       leaves[idx].query = leaves[idx].query.Filter(std::move(pb.expr));
     } else if (deps.empty()) {
       // Constant predicate -> apply to leaf 0.
+      plan_with_waiting(0);
       auto pb = CoerceTo(st, BindExpr(st, p, leaves[0].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
       leaves[0].query = leaves[0].query.Filter(std::move(pb.expr));
     } else {
@@ -923,19 +938,26 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   // disjunction and all other join conditions) is guaranteed non-throwing and the target
   // leaf has no potentially throwing computations that the new filter would run ahead of.
   if (!st.inferred_params && !has_throwing_multi) {
+    std::vector<std::vector<ExprAst>> factors(leaves.size());
     for (const auto& pi : multi) {
       if (pi.synthetic_key_only || pi.ast.kind != ExprKind::Binary || pi.ast.text != "or") continue;
       auto leaf_filters = ExtractOrLeafFilters(st, pi.ast, leaves);
       for (size_t i = 0; i < leaves.size(); ++i) {
-        if (!CanSafelyPushFilterOntoLeaf(leaves[i].query)) continue;
-        for (const auto& f : leaf_filters[i].filters) {
+        for (auto& f : leaf_filters[i].filters) {
           auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
                              Type::Boolean, f.pos);
-          if (IsNonThrowingBound(leaves[i].columns, pb.expr)) leaves[i] = FilterRelation(st, std::move(leaves[i]), {f});
+          if (IsNonThrowingBound(leaves[i].columns, pb.expr)) factors[i].push_back(std::move(f));
         }
       }
     }
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      // The conditions that wait cannot fail, so this holds with them as well.
+      if (factors[i].empty() || !CanSafelyPushFilterOntoLeaf(leaves[i].query)) continue;
+      if (waiting[i]) std::ranges::move(factors[i], std::back_inserter(waiting[i]->on_it));
+      else leaves[i] = FilterRelation(st, std::move(leaves[i]), std::move(factors[i]));
+    }
   }
+  for (size_t i = 0; i < leaves.size(); ++i) plan_with_waiting(i);
 
   // Pass 2: push selective uncorrelated single-leaf positive IN subqueries onto their leaf
   // before join ordering so selective semi-joins shrink large tables before joining.
@@ -1427,12 +1449,19 @@ Relation FilterRelation(PlannerState& st, Relation rel, std::vector<ExprAst> pre
   return rel;
 }
 
-// The outer joins among tables that inner joins connect. Each gets the conditions on it alone. One that
-// turns out to be an inner join gives its tables and conditions to the others.
-void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector<ExprAst>& preds) {
-  if (st.inferred_params) return;
+Relation PlanWithConditions(PlannerState& st, const Relation& rel, WaitingConditions conditions) {
+  return PlanPlaced(st, rel, PlaceConditions(st, rel, std::move(conditions.on_it), conditions.later));
+}
+
+// The outer joins among tables that inner joins connect. Each gets the conditions on it alone, which are
+// returned if they cannot fail. One that turns out to be an inner join gives its tables and conditions
+// to the others.
+std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves,
+                                                             std::vector<ExprAst>& preds) {
+  std::vector<std::optional<WaitingConditions>> waiting;
   for (size_t i = 0; i < leaves.size();) {
-    if (const auto* joins = InputsOf(leaves[i]); !joins || !joins->type) {
+    if (const auto* joins = InputsOf(leaves[i]); st.inferred_params || !joins || !joins->type) {
+      waiting.emplace_back();
       ++i;
       continue;
     }
@@ -1448,10 +1477,17 @@ void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector
       (reads && deps.size() == 1 ? own : rest).push_back(std::move(p));
     }
     preds = std::move(rest);
-    const bool filtered = !own.empty();
-    auto placed = PlaceConditions(st, leaves[i], std::move(own), later);
+    auto placed = PlaceConditions(st, leaves[i], own, later);
     if (placed.source.type || !placed.above.empty()) {
-      if (filtered || placed.source.type != leaves[i].inputs->type) leaves[i] = PlanPlaced(st, leaves[i], std::move(placed));
+      auto& conditions = waiting.emplace_back();
+      if (std::ranges::any_of(own, [&](const ExprAst& p) {
+            return !IsNonThrowingBound(leaves[i].columns, BindCondition(st, p, leaves[i].columns));
+          })) {
+        // A condition that is found later must not hide its error.
+        leaves[i] = PlanPlaced(st, leaves[i], std::move(placed));
+      } else if (!own.empty() || placed.source.type != leaves[i].inputs->type) {
+        conditions = {std::move(own), std::move(later)};
+      }
       ++i;
       continue;
     }
@@ -1462,6 +1498,7 @@ void OpenOuterJoins(PlannerState& st, std::vector<Relation>& leaves, std::vector
     leaves.insert(at, std::make_move_iterator(inputs.begin()), std::make_move_iterator(inputs.end()));
     preds.insert(preds.begin(), std::make_move_iterator(on.begin()), std::make_move_iterator(on.end()));
   }
+  return waiting;
 }
 
 [[noreturn]] void FailUnknownTableFunction(PlannerState& st, const TableRefAst& ref) {

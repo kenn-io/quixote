@@ -194,6 +194,18 @@ def test_a_condition_that_can_fail_sees_no_other_rows(session):
         found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE 10 // a.x > 2")
 
 
+def test_conditions_out_of_or(session):
+    # OR gives a condition on a alone, which the row where x is 0 does not meet. It must not hide the error of that row.
+    sql = "SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON (a.x = 5 AND c.k = 1) OR (a.x = 1 AND c.k = 3) WHERE {} > 1"
+    assert rows(session, sql.format("a.k + a.k")) == [(1,), (1,), (2,)]
+    with pytest.raises(ValueError, match="division by zero"):
+        rows(session, sql.format("10 // a.x"))
+    # It goes below the join also if the condition out of another OR reads both tables and stays above.
+    of_both, of_a = "((a.x > b.y AND c.k = 1) OR (a.k = b.y AND c.k = 3))", "((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3))"
+    for on in (f"{of_both} AND {of_a}", f"{of_a} AND {of_both}"):
+        assert rows(session, f"SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 JOIN c ON {on}") == [(1,)]
+
+
 def test_long_chains_are_planned_in_reasonable_time(session):
     # Planning the inputs of each join more than once would double the work with each of them.
     left = "p t0" + "".join(f" LEFT JOIN p t{i} ON t{i}.id = t{i - 1}.id" for i in range(1, 40))
@@ -203,3 +215,7 @@ def test_long_chains_are_planned_in_reasonable_time(session):
     for tables in (left, right):
         for condition, expected in (("t0.x > 1", 3), ("t39.x > 1", 3), ("t20.x > 1 AND t39.x IS NULL", 0)):
             assert session.sql(f"SELECT t0.id FROM {tables} WHERE {condition}").collect().num_rows == expected
+    # So would planning a join again for the conditions of WHERE and once more for the one that OR gives.
+    pairs = "p t0" + "".join(f" JOIN c c{i} ON (t0.id = 1 AND c{i}.k = 1) OR (t0.id = 5 AND c{i}.k = 9)"
+                             f" LEFT JOIN b b{i} ON b{i}.k = t0.id" for i in range(24))
+    assert rows(session, f"SELECT t0.id, b23.y FROM {pairs} WHERE t0.x > 1") == [(1, 0), (5, 2)]
