@@ -65,6 +65,7 @@ def duck():
         "SELECT 1 AS a, s.* EXCLUDE (n), count(*) AS c FROM t GROUP BY s.a, s.b HAVING a = 1 ORDER BY s.a",
         "SELECT 1 AS a, s.* EXCLUDE (a), row_number() OVER (ORDER BY id) AS r FROM t QUALIFY a = r",
         "SELECT id FROM u WHERE EXISTS (SELECT s.* FROM t WHERE t.id = u.id) ORDER BY id",
+        "SELECT id, z FROM t, LATERAL (SELECT s.* FROM u WHERE u.id = t.id) ORDER BY id",
         # A table goes before a column of the same name.
         "SELECT s.* FROM t, (SELECT 1 AS k) AS s",
         "SELECT t.* FROM (SELECT id, struct_pack(x := 1) AS t FROM t) AS t ORDER BY id",
@@ -87,6 +88,13 @@ def test_order_by_a_field_of_the_star(session):
     # DuckDB does not find these names.
     result = pa.table(session.sql("SELECT s.* EXCLUDE (n) FROM t ORDER BY a DESC NULLS LAST, b").collect())
     assert result.to_pylist() == [{"a": 2, "b": None}, {"a": 1, "b": "x"}, {"a": 1, "b": "x"}, {"a": None, "b": None}]
+    for order in ("a", "b DESC, a"):
+        for query in (f"SELECT id FROM u WHERE EXISTS (SELECT s.* FROM t WHERE t.id = u.id ORDER BY {order}) ORDER BY id",
+                      f"SELECT id FROM u WHERE EXISTS (SELECT s.* FROM t ORDER BY {order}) ORDER BY id"):
+            assert pa.table(session.sql(query).collect())["id"].to_pylist() == [1, 3]
+    for query in ("SELECT s.* FROM t ORDER BY a + 1", "SELECT id FROM u WHERE EXISTS (SELECT s.* FROM t WHERE t.id = u.id ORDER BY a + 1)"):
+        with pytest.raises(ValueError, match="unknown column: a"):
+            session.sql(query)
 
 
 @pytest.mark.parametrize(
@@ -117,10 +125,6 @@ def test_errors(session, query, message):
 def test_fields_that_differ_only_in_case(session):
     # DuckDB gives the first of them twice.
     kind = pa.struct([("a", pa.int32()), ("A", pa.string())])
-    session.register("both", pa.table({"s": pa.array([{"a": 1, "A": "x"}, {"a": 1, "A": "y"}], kind)}))
-    star = pa.table(session.sql("SELECT s.* FROM both").collect())
-    assert star.schema.types == [pa.int32(), pa.string()] and star[1].to_pylist() == ["x", "y"]
-    grouped = pa.table(session.sql('SELECT s."A" AS k, count(*) AS c FROM both GROUP BY s."A" ORDER BY k').collect())
-    assert grouped.to_pylist() == [{"k": "x", "c": 1}, {"k": "y", "c": 1}]
-    with pytest.raises(ValueError, match="must appear in the GROUP BY clause"):
-        session.sql('SELECT s."A" FROM both GROUP BY s.a')
+    session.register("both", pa.table({"s": pa.array([{"a": 1, "A": "x"}], kind)}))
+    with pytest.raises(NotImplementedError, match=r"s\.\* is not supported for a struct with the fields 'a' and 'A', which differ only in case"):
+        session.sql("SELECT s.* FROM both")

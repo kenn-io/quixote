@@ -153,14 +153,6 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   return q.Select(std::move(proj));
 }
 
-const Field* FindField(const Type& type, const std::string& name) {
-  const auto& fields = type.fields();
-  auto found = std::ranges::find(fields, name, &Field::name);
-  if (found == fields.end())
-    found = std::ranges::find(fields, detail::FoldAscii(name), [](const Field& f) { return detail::FoldAscii(f.name); });
-  return found == fields.end() ? nullptr : &*found;
-}
-
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
   ExprAst value, name, access;
   value.kind = ExprKind::Column;
@@ -1668,8 +1660,14 @@ static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const Ex
     Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
                        column->type.ToString(), ErrorCode::Type);
   std::vector<ColumnRef> fields;
-  for (const auto& f : column->type.fields())
-    fields.push_back({column->name, folded, f.name, detail::FoldAscii(f.name), column->physical, f.type});
+  for (const auto& f : column->type.fields()) {
+    auto name = detail::FoldAscii(f.name);
+    // s.a and s."A" read the same field, so there is no way to name the other one.
+    if (const auto same = std::ranges::find(fields, name, &ColumnRef::folded_name); same != fields.end())
+      Fail(star.pos, star.qualifier + ".* is not supported for a struct with the fields '" + same->name + "' and '" + f.name +
+                         "', which differ only in case", ErrorCode::NotImplemented);
+    fields.push_back({column->name, folded, f.name, std::move(name), column->physical, f.type});
+  }
   return {column, std::move(fields)};
 }
 

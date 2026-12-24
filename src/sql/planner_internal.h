@@ -385,8 +385,6 @@ std::string TooManyNames(size_t names, size_t columns);
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
 
-// The field with this name, or else with this name in another case. Null if there is none.
-const Field* FindField(const Type& type, const std::string& name);
 // The field of a struct column.
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos);
 
