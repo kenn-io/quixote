@@ -2136,10 +2136,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<Batch> KeepGroups(Batch groups) const {
     return choice_ ? choice_->Keep(budget_, std::move(groups)) : std::optional(std::move(groups));
   }
+  // Whether these groups are tuples that this stage still has to count for each prefix.
+  bool CountsPrefixes(const BoundPlan& groups) const { return prefix_ && &groups == plan_.get(); }
+
   // Finishes `count` groups. Returns nothing if the next stage needs none.
   std::optional<Batch> FinishRows(const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
     if (SumPredicate()) return SumPredicate()->Reduce(budget_, resource_.get(), groups, begin, count);
-    if (prefix_ && &groups.plan == plan_.get())
+    if (CountsPrefixes(groups.plan))
       return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count));
     return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count));
   }
@@ -3020,11 +3023,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     struct Text { size_t column; uint64_t room; };
     // Not from the budget: a spill publishes its groups when nothing is left of it.
     std::vector<Text> keys, values;
-    const auto key_count = groups.plan.keys.size(), value_count = groups.plan.values.size();
+    // Tuples that are counted for each prefix leave only the prefix and the counts.
+    const bool counts = CountsPrefixes(groups.plan);
+    const auto key_count = counts ? prefix_->keys.size() : groups.plan.keys.size();
+    const auto value_count = counts ? 0 : groups.plan.values.size();
     for (size_t c = 0; c < key_count + value_count; ++c) {
       const auto type = groups.plan.schema.fields[c].type;
       if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
-      const uint64_t room = type.has_byte_offsets() && type.offset_width() == 4 ? INT32_MAX : UINT64_MAX;
+      // A nested type can hold a column with 32-bit offsets.
+      const uint64_t room = type.has_byte_offsets() && type.offset_width() == 8 ? UINT64_MAX : INT32_MAX;
       if (c < key_count) keys.push_back({c, room});
       else values.push_back({c - key_count, room});
     }

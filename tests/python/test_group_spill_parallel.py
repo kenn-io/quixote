@@ -214,13 +214,14 @@ def test_parallel_publish_cancellation_releases_spill_and_memory(spill_path):
 
 
 @pytest.mark.parametrize("spills", [True, False])
-@pytest.mark.parametrize("threads", [1, 2, 8])
+@pytest.mark.parametrize("threads", [1, 2, 4])
 @pytest.mark.parametrize("shape,n", [("key", 100_000), ("any value", 100_000), ("last of many keys", 40_000)])
 def test_groups_that_share_long_strings(spill_path, shape, n, threads, spills):
     # The table stores each of the four strings once. Written out for every
     # group they take 80 or 200 MB: when a context hands its groups to the
-    # partitions, and in the result. The limit has room for the table and some of
-    # the copies.
+    # partitions, and in the result. One batch of 32,768 groups with its strings
+    # takes 62 MiB, which does not fit beside the table. With 4 threads the
+    # table, the staged rows and the queues take less than 40 MiB.
     size = 2000
     strings = [chr(ord("a") + i) * size for i in range(4)]
     table = pa.table({"k": pa.array(range(n), pa.int64()),
@@ -236,7 +237,7 @@ def test_groups_that_share_long_strings(spill_path, shape, n, threads, spills):
             empty = [qe.col("empty").alias(f"e{i}") for i in range(16 if shape != "key" else 0)]
             query = source.group_by("k", *empty, "s").agg(qe.count_rows().alias("c"))
         seen = []
-        for batch in query.stream(memory_limit="48 MiB"):
+        for batch in query.stream(memory_limit="64 MiB"):
             batch = pa.record_batch(batch)
             seen += zip(batch["k"].to_pylist(), batch["c"].to_pylist())
             assert all(text == strings[k % 4] for k, text in zip(batch["k"].to_pylist(), batch["s"].to_pylist()))

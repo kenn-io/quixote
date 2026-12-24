@@ -3478,54 +3478,64 @@ void PartitionedSingleTextKeyHandoverAndSpill() {
   PartitionedGroupingActivationGroups().store(saved);
 }
 
-// Four contexts hold at least 3,000 groups each when they hand them to the
-// partitions. The groups share three strings, but written out they take over 48
-// MB, twice the limit. So the contexts merge what waits while the others hand
-// over more. The results repeat the strings too: a partition has more than fits
-// a batch, and a context gives the rest back.
+// All groups share one string of 70,000 bytes. A table stores it once, but the
+// 800 groups that a context holds at least when it hands them to the partitions
+// take 56 MB written out, more than the limit. So the contexts merge what waits
+// while others hand over more. The results repeat the string too: a partition
+// has about 100 groups, more than fit a batch, and a context gives the rest
+// back. What may wait takes a third of the limit at most, the queues, the
+// batches and the last steps an eighth each.
 void PartitionedGroupsThatShareLongStrings() {
   using namespace quixote::detail;
-  constexpr int64_t groups = 20000, rows = 500;
+  constexpr int64_t groups = 3400, rows = 20;
+  constexpr size_t limit = 48 << 20, string_bytes = 70000;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
-  const std::array<std::string, 3> strings{std::string(4000, 'a'), std::string(4001, 'b'), std::string(4002, 'c')};
-  auto source_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  const std::string shared(string_bytes, 's');
+  auto source_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const auto text = MakeStrings(source_budget, rows, 4, [&](size_t) -> StringValue { return shared; });
   std::vector<Batch> batches;
+  // Every group comes twice. One context gets a quarter of the first 3,400 rows at least.
   for (int64_t first = 0; first < 2 * groups; first += rows) {
     auto keys = MutableBuffer::Allocate(source_budget, rows * 8);
     for (int64_t i = 0; i < rows; ++i) {
       const int64_t key = (first + i) % groups;
       std::memcpy(keys.data() + i * 8, &key, 8);
     }
-    auto text = MakeStrings(source_budget, rows, 4, [&](size_t i) -> StringValue {
-      return strings[(first + i) % groups % strings.size()];
-    });
-    batches.push_back(MakeBatch(source_budget, schema, rows, std::vector<Column>{{std::move(keys).Freeze()}, std::move(text)}));
+    batches.push_back(MakeBatch(source_budget, schema, rows, std::vector<Column>{{std::move(keys).Freeze()}, text}));
   }
   const auto table = Table::FromBatches(schema, std::move(batches));
-  const size_t saved = PartitionedGroupingActivationGroups().exchange(3000);
+  struct Activation {
+    size_t saved = PartitionedGroupingActivationGroups().exchange(800);
+    ~Activation() { PartitionedGroupingActivationGroups().store(saved); }
+  } activation;
   for (const bool spill : {false, true}) {
     const auto directory = spill ? MakeTestDirectory("quixote-shared-strings") : std::filesystem::path{};
     auto runtime = MakeTestRuntime({4, 1, 64 << 20, directory});
     Session session(runtime, 64 << 20);
-    auto stream = session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy({Col("k"), Col("s")}, {CountRows().Alias("n")})
-        .Stream({.memory_limit = 24 << 20, .max_contexts = 4});
-    std::vector<uint8_t> seen(groups);
-    while (const auto batch = stream.Next()) {
-      const auto& columns = Columns(*batch);
-      for (uint64_t i = 0; i < batch->num_rows(); ++i) {
-        int64_t key, count;
-        std::memcpy(&key, columns[0].values.data() + (columns[0].offset + i) * 8, 8);
-        std::memcpy(&count, columns[2].values.data() + (columns[2].offset + i) * 8, 8);
-        CHECK(key >= 0 && key < groups && !seen[key]++ && count == 2);
-        const auto begin = StringOffset(columns[1], columns[1].offset + i), end = StringOffset(columns[1], columns[1].offset + i + 1);
-        const std::string_view text(reinterpret_cast<const char*>(columns[1].values.data()) + begin, end - begin);
-        CHECK(text == strings[key % strings.size()]);
+    {
+      auto stream = session.FromSource(std::make_shared<BatchesSource>(table))
+          .GroupBy({Col("k"), Col("s")}, {CountRows().Alias("n")})
+          .Stream({.memory_limit = limit, .max_contexts = 4, .profile = true});
+      std::vector<uint8_t> seen(groups);
+      while (const auto batch = stream.Next()) {
+        const auto& columns = Columns(*batch);
+        CHECK(columns[1].values.size() <= limit / 16);
+        for (uint64_t i = 0; i < batch->num_rows(); ++i) {
+          int64_t key, count;
+          std::memcpy(&key, columns[0].values.data() + (columns[0].offset + i) * 8, 8);
+          std::memcpy(&count, columns[2].values.data() + (columns[2].offset + i) * 8, 8);
+          CHECK(key >= 0 && key < groups && !seen[key]++ && count == 2);
+          const auto row = columns[1].offset + i;
+          const auto begin = StringOffset(columns[1], row), end = StringOffset(columns[1], row + 1);
+          CHECK(std::string_view(reinterpret_cast<const char*>(columns[1].values.data()) + begin, end - begin) == shared);
+        }
       }
+      CHECK(std::ranges::count(seen, 1) == groups);
+      CHECK(!kPartitionedGrouping || HasSpan(stream.profile(), "GroupBy.RadixBuild"));
     }
-    CHECK(std::ranges::count(seen, 1) == groups);
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().spilled_bytes == 0);
     if (spill) std::filesystem::remove_all(directory);
   }
-  PartitionedGroupingActivationGroups().store(saved);
 }
 
 // Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
