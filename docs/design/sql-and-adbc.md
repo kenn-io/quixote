@@ -279,7 +279,14 @@ Parquet helpers in `include/quixote/parquet.h`:
   - Window functions support `PARTITION BY` and `ORDER BY` with Quixote's
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
-  - `WITH RECURSIVE` rejects at bind time with `ErrorCode::NotImplemented`.
+  - `WITH RECURSIVE` plans the part after the last `UNION` once, with the name of
+    the expression bound to the working table (`PlanRecursiveCte`). If the plan of
+    that part reads the working table, `QueryAccess::Iterate` runs it in rounds. If
+    not, the two parts combine like any other set operation. Everywhere else the
+    name resolves as if the expression did not exist, as in DuckDB, so no syntax
+    check decides whether a query is recursive. If a column of the first part is a
+    bare `NULL`, that part is planned for guessed types until it returns the types
+    that it was given (`TypesOfNulls`).
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 

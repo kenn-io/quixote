@@ -361,9 +361,32 @@ void AccumulateStringExtremum(const Column& col, size_t local, size_t count, Agg
   state.acc.count += valid;
 }
 
-void AccumulateSlice(Op op, Type type, const Column& col, const Vector& view,
+// Takes the first or the last value of some rows that follow the others, or the first or last one
+// that is not null. The count tells whether there is one.
+void AccumulateValue(const WindowFunction& function, Type type, const Column& col, const Vector& view, size_t local,
+                     size_t count, AggregateState& state) {
+  const bool first = function.op == Op::FirstValue;
+  if (first && state.acc.count) return;
+  size_t row = first ? 0 : count - 1;
+  if (function.ignore_nulls && view.validity) {
+    // Goes past the end in either direction if all of them are null.
+    while (row < count && !bits::GetBit(view.validity, view.offset + local + row)) row += first ? 1 : -1;
+    if (row >= count) return;
+  }
+  state.acc.count = 1;
+  if (type.is_nested() || type.has_byte_offsets()) {
+    state.extremum = Read(type, col, local + row);
+    return;
+  }
+  // This can run for every row, so it uses the view that is there and writes no more than the number.
+  state.extremum.valid = !view.validity || bits::GetBit(view.validity, view.offset + local + row);
+  if (state.extremum.valid) state.extremum.value = ReadLane(view, local + row);
+}
+
+void AccumulateSlice(const WindowFunction& function, Type type, const Column& col, const Vector& view,
                      size_t local, size_t count, AggregateState& state) {
   if (!count) return;
+  const auto op = function.op;
   if (op == Op::Count) {
     state.acc.count += view.validity ? CountValidBits(view.validity, view.offset + local, count) : count;
     return;
@@ -417,6 +440,8 @@ void AccumulateSlice(Op op, Type type, const Column& col, const Vector& view,
       default: break;
     }
   }
+  if (op == Op::FirstValue || op == Op::LastValue)
+    return AccumulateValue(function, type, col, view, local, count, state);
   if (op == Op::Min || op == Op::Max) {
     const bool is_max = op == Op::Max;
     if (type.has_byte_offsets()) {
@@ -489,12 +514,19 @@ bool RepeatsText(const Schema& input, const WindowFunction& function) {
   }
 }
 
-// Whether the function adds up all rows from the start of its partition on.
+// Whether the function goes on, row by row, from what all rows before in its partition gave.
 bool Accumulates(const WindowFunction& function) {
   switch (function.op) {
-    case Op::Count: case Op::Sum: case Op::Avg: case Op::Min: case Op::Max: return !function.frame;
+    case Op::Count: case Op::Sum: case Op::Avg: case Op::Min: case Op::Max: case Op::FirstValue: return !function.frame;
+    // The last row of a group of peers needs no others.
+    case Op::LastValue: return !function.frame && function.ignore_nulls;
     default: return false;
   }
+}
+
+// Whether the function gives the first row of the partition.
+bool TakesFirstRow(const WindowFunction& function) {
+  return function.op == Op::FirstValue && !function.frame && !function.ignore_nulls;
 }
 
 // What a number of rows add up to, for each function that accumulates, and their peer groups.
@@ -509,6 +541,10 @@ struct RowTotals {
       if (!Accumulates(function)) continue;
       auto& state = states[f];
       const auto& other = next.states[f];
+      if (function.op == Op::FirstValue || function.op == Op::LastValue) {
+        if (other.acc.count && (function.op == Op::LastValue || !state.acc.count)) state = other;
+        continue;
+      }
       state.acc.count += other.acc.count;
       state.wide.Merge(other.wide);
       if (!other.extremum.valid) continue;
@@ -691,7 +727,7 @@ class WindowState {
       if (!Accumulates(function)) continue;
       const auto type = TypeOf(input_.schema, function);
       const auto& column = columns[function.column];
-      AccumulateSlice(function.op, type, column, ColumnVector(type, column), local, count, totals.states[f]);
+      AccumulateSlice(function, type, column, ColumnVector(type, column), local, count, totals.states[f]);
     }
     measured_ += count;
     if (measured_ < stop_) return false;
@@ -835,13 +871,13 @@ class WindowState {
     if (state.consumed >= cur_batch_start && end <= cur_batch_end) {
       const size_t need = end - state.consumed;
       if (need <= remaining) {
-        AccumulateSlice(fn.op, type, cur_col, cur_view, state.consumed - cur_batch_start, need, state);
+        AccumulateSlice(fn, type, cur_col, cur_view, state.consumed - cur_batch_start, need, state);
         state.consumed = end;
         remaining -= need;
         return true;
       }
       if (!remaining) return false;
-      AccumulateSlice(fn.op, type, cur_col, cur_view, state.consumed - cur_batch_start, remaining, state);
+      AccumulateSlice(fn, type, cur_col, cur_view, state.consumed - cur_batch_start, remaining, state);
       state.consumed += remaining;
       remaining = 0;
       return false;
@@ -855,7 +891,7 @@ class WindowState {
       const auto local = state.consumed - starts_[b];
       const auto count = std::min({remaining, end - state.consumed, size_t(batch.num_rows() - local)});
       const auto view = (b == cur_batch) ? cur_view : ColumnVector(type, col);
-      AccumulateSlice(fn.op, type, col, view, local, count, state);
+      AccumulateSlice(fn, type, col, view, local, count, state);
       state.consumed += count;
       remaining -= count;
       if (local + count == batch.num_rows()) ++b;
@@ -865,7 +901,8 @@ class WindowState {
 
   Cell FrameValue(const WindowFunction& fn, Type output, const AggregateState& state) const {
     if (fn.op == Op::Count) return {state.acc.count};
-    if (fn.op == Op::Min || fn.op == Op::Max) return state.extremum;
+    if (fn.op == Op::Min || fn.op == Op::Max || fn.op == Op::FirstValue || fn.op == Op::LastValue)
+      return state.extremum;
     if (!state.acc.count) return {.valid = false};
     if (fn.op == Op::Avg || output == Type::Float64)
       return {FinishExtended(*fn.aggregate, state.acc, &state.wide, {})};
@@ -1227,13 +1264,18 @@ class WindowState {
       const auto cur_view = ColumnVector(in_type, cur_col);
       const size_t cur_batch_start = starts_[b];
       const size_t cur_batch_end = cur_batch_start + batch.num_rows();
+      const bool first_row = TakesFirstRow(fn);
       while (next_cell_ < count) {
         const size_t row = position_ + next_cell_;
         if (row == peers_[peer + 1]) ++peer;
         if (peer_base_ + peer == partitions_[partition + 1]) ++partition;
         const size_t start = peers_[partitions_[partition] - peer_base_];
-        const size_t end = fn.by_row ? row + 1 : peers_[peer + 1];
-        if (!AccumulateFrame(fn, in_type, state, start, end, remaining,
+        size_t end = fn.by_row ? row + 1 : peers_[peer + 1];
+        if (first_row) {  // One value for all rows of the partition.
+          peer = partitions_[partition + 1] - peer_base_ - 1;
+          end = peers_[peer + 1];
+        }
+        if (!AccumulateFrame(fn, in_type, state, start, first_row ? start + 1 : end, remaining,
                              b, cur_batch_start, cur_batch_end, cur_col, cur_view)) {
           in_frame_ = true;
           return {};
@@ -1677,7 +1719,9 @@ class RowWindows : public WindowRanges {
         // The order of additions decides the last bits of a floating-point sum.
         if (type.is_floating() && (function.op == Op::Sum || function.op == Op::Avg)) return {};
         all.totals = true;
-        all.peers |= !function.by_row;
+        all.peers |= !function.by_row && !TakesFirstRow(function);
+      } else if (function.op == Op::LastValue && !function.frame) {
+        all.peers = true;
       } else {
         const auto reach = WindowFrames::Reach(function, type, limit);
         if (!reach) return {};

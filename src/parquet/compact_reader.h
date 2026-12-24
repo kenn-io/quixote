@@ -29,6 +29,7 @@ class CompactReader {
 
   CompactReader(const uint8_t* begin, const uint8_t* end) : p_(begin), end_(end) {}
   const uint8_t* position() const { return p_; }
+  const uint8_t* end() const { return end_; }
   size_t remaining() const { return static_cast<size_t>(end_ - p_); }
 
   // Reads a field header. `id` holds the preceding field's ID, or zero at

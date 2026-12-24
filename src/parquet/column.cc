@@ -269,6 +269,11 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     if (!input.Prepare(skip_rows + prefix_, entries_rejected_)) return false;
     page_offset_ = input.page_offset();
     auto page = input.Take();
+    if (page.type == format::PageType::DICTIONARY_PAGE && page.skipped) {
+      CheckDictionary(page);
+      late_dictionary_ = true;
+      continue;
+    }
     skipped_page_ = page.skipped;
     rejected_page_ = entries_rejected_ && page.skipped &&
         (page.encoding == format::Encoding::RLE_DICTIONARY || page.encoding == format::Encoding::PLAIN_DICTIONARY);
@@ -286,20 +291,23 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
   return true;
 }
 
+void ColumnReader::CheckDictionary(const Page& page) const {
+  if (page.num_values < 0) Invalid("Parquet page exceeds its declared row count");
+  if (type_ == Type::Boolean)
+    throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet Boolean dictionary");
+  if (!page.late && (seen_dictionary_ || seen_data_ || late_dictionary_)) Invalid("invalid Parquet dictionary page order");
+  if (page.encoding != format::Encoding::PLAIN &&
+      page.encoding != format::Encoding::PLAIN_DICTIONARY)
+    Invalid("invalid Parquet dictionary encoding");
+}
+
 void ColumnReader::LoadPage(Page page) {
   const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
   const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
   if (!dictionary && !v2 && page.type != format::PageType::DATA_PAGE) return;
-  if (page.num_values < 0 || (!dictionary && page.num_values > rows_left_))
+  if (dictionary) CheckDictionary(page);
+  else if (page.num_values < 0 || page.num_values > rows_left_)
     Invalid("Parquet page exceeds its declared row count");
-  if (dictionary) {
-    if (type_ == Type::Boolean)
-      throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet Boolean dictionary");
-    if (seen_dictionary_ || seen_data_) Invalid("invalid Parquet dictionary page order");
-    if (page.encoding != format::Encoding::PLAIN &&
-        page.encoding != format::Encoding::PLAIN_DICTIONARY)
-      Invalid("invalid Parquet dictionary encoding");
-  }
   int32_t levels_bytes = 0;
   if (v2) {
     if (page.repetition_bytes < 0 || page.definition_bytes < 0 ||
@@ -528,6 +536,9 @@ void ColumnReader::FinishPage(Page page) {
   }
   plain_ = nullptr;
   delta_active_ = false;
+  // Clear any run left from the previous page, so a page whose own encoding
+  // sets no indices cannot read through the last page's dictionary stream.
+  indices_.Reset({}, 0);
   dictionary_indices_ = page.encoding == format::Encoding::RLE_DICTIONARY ||
                         page.encoding == format::Encoding::PLAIN_DICTIONARY;
   encoding_ = dictionary_indices_ && narrow_dictionary_ ? ValueEncoding{4, false} : physical_;

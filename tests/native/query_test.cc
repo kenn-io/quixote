@@ -2462,6 +2462,51 @@ void StringSearchParity() {
   }
 }
 
+// Walked as a tree, this expression has 2^60 nodes.
+void RemappedColumnsKeepSharedParts() {
+  using namespace quixote::detail;
+  std::shared_ptr<const BoundExpr> expr = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false, 7});
+  constexpr int levels = 60;
+  for (int level = 0; level < levels; ++level)
+    expr = std::make_shared<BoundExpr>(BoundExpr{Op::Add, Type::Int64, false, 0, 0, expr, expr});
+  const auto copy = RemapColumns(expr, [](size_t column) { return column + 1; });
+  const auto* node = copy.get();
+  for (int level = 0; level < levels; ++level, node = node->left.get()) CHECK(node->left == node->right);
+  CHECK(node->op == Op::Column && node->column == 8);
+}
+
+// One row of an expression with 2^13 nodes. Without the check a cancelled query computes it all.
+void CancelEndsALongExpression() {
+  using namespace quixote::detail;
+  Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
+  std::shared_ptr<const BoundExpr> expr = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false});
+  for (int level = 0; level < 12; ++level)
+    expr = std::make_shared<BoundExpr>(BoundExpr{Op::Add, Type::Int64, false, 0, 0, expr, expr});
+  BoundPlan plan{Schema{{{"n", Type::Int64, false}}}, {expr}};
+  std::optional<int64_t> before;
+  bool cancelled = false;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    const auto budget = state.budget();
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    scratch.query = &state;
+    const std::array<int64_t, 1> one{1};
+    const std::array<Column, 1> input{Column{Buffer::Copy(budget, std::as_bytes(std::span(one)))}};
+    const auto evaluate = [&] { return Project(budget, &resource, scratch, plan, input, 0, 1, {}); };
+    int64_t value;
+    std::memcpy(&value, Columns(evaluate())[0].values.data(), sizeof(value));
+    before = value;
+    state.Cancel();
+    try { evaluate(); }
+    catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+    return InvokeResult::Finished;
+  });
+  try { query->Wait(); }
+  catch (const EngineError& e) { if (e.code() != ErrorCode::Cancelled) throw; }
+  CHECK(before == 4096);
+  CHECK(cancelled);
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -3301,6 +3346,8 @@ int main() {
     SetOperationOffsetLimits();
     SetOperationSpill();
     NonfiniteStatisticalPartials();
+    RemappedColumnsKeepSharedParts();
+    CancelEndsALongExpression();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();

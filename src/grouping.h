@@ -329,6 +329,9 @@ class GroupState {
                        size_t byte_target, size_t prefix = 0) const;
   Batch EncodeSelectedPartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema,
                                std::span<const uint32_t> rows) const;
+  // The end of the longest range of groups from `begin` that EncodeSelectedPartials
+  // encodes in at most `max_bytes`: at least one group, and none from `end` on.
+  size_t FitPartials(size_t begin, size_t end, size_t max_bytes) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
   // Makes room for the keys and aggregates of this many groups.
   void Reserve(size_t groups);
@@ -379,6 +382,10 @@ class GroupState {
   DecimalSum& Decimal(std::size_t id, std::size_t aggregate) {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
+  // The slot of the first group, and how many lie between two groups.
+  std::pair<DecimalSum*, std::size_t> DecimalSlots(std::size_t aggregate) {
+    return {decimal_sums_.data() + decimal_indices_[aggregate], decimal_count_};
+  }
   const DecimalSum& Decimal(std::size_t id, std::size_t aggregate) const {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
@@ -388,6 +395,7 @@ class GroupState {
   KeptStrings kept_strings;  // of aggregate_storage
   const BoundPlan& plan;
  private:
+  size_t EncodePartial(size_t row, std::byte* destination, uint8_t width, bool brief) const;
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   struct Lookup {
     explicit Lookup(std::pmr::memory_resource* resource)
@@ -511,7 +519,9 @@ struct GroupContext {
   std::optional<GroupState> state;
   std::optional<size_t> range_begin;
   size_t readers = 0;
-  bool last_slice_claimed = false;
+  // The groups, or words of a bitmap, that no output batch has yet. The
+  // context that publishes the last of them frees the state.
+  size_t unpublished = 0;
   // Set when these groups were merged into another context's and wait to be
   // freed: dense counts, or the input of a parallel merge.
   bool release = false;
