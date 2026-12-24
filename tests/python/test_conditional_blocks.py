@@ -25,8 +25,9 @@ VALUES = {
     "b": (pa.bool_(), lambda k: k * k % 5 < 2), "s": (pa.string(), lambda k: ["", "a", "ab", "b", "a text of more than twelve bytes"][k * 3 % 5]),
     "t": (pa.date32(), lambda k: datetime.date(2024, 1, 1 + k * 11 % 28)), "ts": (pa.timestamp("us"), lambda k: datetime.datetime(2024, 1, 1 + k * 5 % 28, k % 24)),
 }
-# Each type has a column without nulls and one with some, whose name ends with n.
-T = pa.table({name + n: pa.array([None if n and k * 7 % 10 < 3 else value(k) for k in range(N)], type_)
+# Each type has a column without nulls and one with some, whose name ends with n. In a row they have smaller,
+# equal and greater values, and unsigned ones on both sides of the greatest signed one.
+T = pa.table({name + n: pa.array([None if n and k * 7 % 10 < 3 else value(k * 3 + 1 if n and k % 7 else k) for k in range(N)], type_)
               for name, (type_, value) in VALUES.items() for n in ("", "n")} | {"k": range(N)})
 
 
@@ -150,3 +151,11 @@ def test_failing_rows_in_every_batch_on_many_threads():
         for sql, message in [("SELECT sum(CASE WHEN d < 5 THEN 100 // d ELSE 0 END) AS a FROM t", "division"), ("SELECT sum(CASE WHEN d >= 0 THEN CAST(s AS INTEGER) END) AS a FROM t", "a string cannot be converted")]:
             with pytest.raises(ValueError, match=message):
                 run(sql)
+
+
+@pytest.mark.parametrize("name", VALUES)
+def test_the_table_has_every_order_of_two_values(name):
+    pairs = [(a, b) for a, b in zip(T[name].to_pylist(), T[name + "n"].to_pylist()) if b is not None and a == a and b == b]
+    assert {(a > b) - (a < b) for a, b in pairs} == {-1, 0, 1}
+    if name == "u8":
+        assert {(a >= 2**63, b >= 2**63) for a, b in pairs} == {(False, False), (False, True), (True, False), (True, True)}
