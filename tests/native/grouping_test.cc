@@ -5,6 +5,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "utf8.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
 #include "quixote/error.h"
@@ -613,6 +614,7 @@ void NativePartitionedCountDistinct() {
 // 20,011 distinct values in this batch can contribute to the result.
 void CancelDuringDistinctReduction(const Batch& input) {
   using namespace quixote::detail;
+  const GiveWayAtOnce at_once;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session large(runtime, 8 << 20), small(runtime, 1 << 20);
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(input.schema()), {},
@@ -1316,6 +1318,7 @@ void SpillAtGroupMerge() {
 
 void MergeYieldsAndCancels(bool cancel) {
   using namespace quixote::detail;
+  const GiveWayAtOnce at_once;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys;
   for (int64_t i = 0; i < 98304; ++i) keys.push_back(i);

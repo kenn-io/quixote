@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "check.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "controlled_source.h"
 #include "host_defaults.h"
@@ -1867,6 +1868,7 @@ void HostDefaultsAndCgroupParsing() {
 }
 
 int main() {
+  const GiveWayAtOnce at_once;  // time_slice_test looks at when a context gives way
   try {
     HostDefaultsAndCgroupParsing();
     InitialGrantSafety();

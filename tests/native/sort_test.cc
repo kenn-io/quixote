@@ -2,6 +2,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "quixote/query.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "kernels_ext.h"
 #include "pipeline.h"
@@ -232,6 +233,7 @@ void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_st
   ScopedSortSteps steps({.order = 20});
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session large(runtime, 32 << 20), small(runtime, 1 << 20);
+  const GiveWayAtOnce at_once;
   const Schema schema{{{"x", long_ties ? Type::Utf8 : Type::Int64, false, {}}}, {}};
   std::vector<Cell> values;
   for (int i = 10; i > 0; --i) values.push_back(257 * i);
@@ -1580,6 +1582,7 @@ void SmallWindowBudgetWithManyContexts() {
 
 void ShortQueryRunsDuringWindowReduction(bool ordered) {
   using namespace quixote::detail;
+  const GiveWayAtOnce at_once;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session large(runtime, 8 << 20), small(runtime, 1 << 20);
   constexpr size_t rows = 32768;
