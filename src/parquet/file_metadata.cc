@@ -786,6 +786,12 @@ bool ContradictoryRanges(const ScanProjection& projection) {
   return false;
 }
 
+Int128 ValueWithinBounds(const ColumnRange& stats, ValueEncoding encoding) {
+  for (const auto& bound : {stats.lower, stats.upper})
+    if (bound && bound->size() == encoding.bytes) return DecodeBound(*bound, encoding.big_endian);
+  return 0;
+}
+
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates) {
   const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };

@@ -165,6 +165,8 @@ bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> col
 // The first condition that excludes every row, according to the statistics.
 const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
                            std::span<const std::shared_ptr<const BoundExpr>> predicates);
+// A value of an integer, date, timestamp or decimal column between its bounds, or zero if it has none.
+Int128 ValueWithinBounds(const ColumnRange&, ValueEncoding);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
                           const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {});
 }  // namespace quixote::detail::parquet_scan

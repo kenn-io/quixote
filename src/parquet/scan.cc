@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cstring>
 #include <chrono>
+#include <deque>
 #if defined(__APPLE__)
 #include <numeric>
 #endif
@@ -463,6 +464,21 @@ class State final : public ScanState {
     return std::ranges::any_of(entry_filters_, [&](const auto& f) { return f.column == slot; });
   }
   size_t ApplyKnownAnswers(Context&, uint32_t count);
+  // A column that only filters read, each of them no other column. In a row group whose statistics prove all
+  // of these filters, the scan does not read it, but delivers a value that passes them for every row. To all
+  // that follows, such a row group is like any other.
+  struct SettledColumn {
+    size_t slot;
+    std::vector<std::shared_ptr<const BoundExpr>> negations;  // No row may meet one of these.
+    std::once_flag made;
+    uint8_t width = 0;
+    Buffer values{};
+  };
+  void BindSettledColumns(std::span<const ScanKeyFilter> keys);
+  // Null if the column has to be read.
+  const Buffer* SettledValues(const FileLayout&, const RowGroup&, size_t slot);
+  std::deque<SettledColumn> settled_;
+  uint32_t settled_rows_ = 0;  // The largest batch.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
   std::pmr::vector<Context> contexts_;
   SelectedRows* saving_ = nullptr;
@@ -1144,6 +1160,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         std::ranges::any_of(string_filters_, [](const auto& p) { return p.search && !p.negate; });
   }
   if (!plan.positions && !replay_ && !nested_selected_) BindDictionaryTests();
+  if (!plan.positions && !plan.coverage && !plan.reuse && !cutoff_ && !nested_selected_) BindSettledColumns(keys);
   // A comparison between required columns has no literal bound or null
   // page to test. Preserve the normal coalesced reads for that scan.
   auto uses_bounds = [&](auto&& self, const BoundExpr& expr) -> bool {
@@ -1245,6 +1262,64 @@ void State::BindDictionaryTests() {
     filter.simple &= ComparesLiterals(*predicate);
     filter.plan.predicates.push_back(std::move(test.predicates.front()));
   }
+}
+
+void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
+  for (size_t slot = 0; slot < EarlyColumns(); ++slot) {
+    const auto type = plan_.schema().fields[selected_[slot]].type;
+    // The reader widens smaller integers in a step of its own. A bound of a floating-point column can be NaN.
+    const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64() ||
+        type.id() == TypeId::Timestamp || type.id() == TypeId::kTime64 || type.id() == TypeId::Decimal128;
+    if (!plain || std::ranges::find(output_columns_, slot) != output_columns_.end() ||
+        std::ranges::any_of(keys, [&](const auto& key) { return key.column == slot; })) continue;
+    std::vector<std::shared_ptr<const BoundExpr>> negations;
+    const bool usable = std::ranges::all_of(predicates_, [&](const auto& predicate) {
+      bool reads = false, others = false;
+      VisitColumnRefs(*predicate, [&](size_t c) { (c == slot ? reads : others) = true; });
+      if (!reads) return true;
+      // Two row groups can prove a filter over two columns by one of them each. Their values need not fit together.
+      if (others) return false;
+      return (negations.emplace_back(Negation(predicate))) != nullptr;
+    });
+    if (!usable || negations.empty()) continue;
+    auto& column = settled_.emplace_back();
+    column.slot = slot;
+    column.negations = std::move(negations);
+  }
+  if (settled_.empty()) return;
+  for (const auto& group : plan_.metadata.groups)
+    settled_rows_ = std::max(settled_rows_, static_cast<uint32_t>(std::clamp<int64_t>(group.rows, 0, 32768)));
+}
+
+const Buffer* State::SettledValues(const FileLayout& layout, const RowGroup& group, size_t slot) {
+  const auto found = std::ranges::find(settled_, slot, &SettledColumn::slot);
+  if (found == settled_.end()) return nullptr;
+  auto& column = *found;
+  for (const auto& negation : column.negations)
+    if (!NoneMatches(layout, group, selected_, *negation)) return nullptr;
+  const auto encoding = layout.encodings[selected_[slot]];
+  const uint8_t width = encoding.bytes <= 4 ? 4 : encoding.bytes <= 8 ? 8 : 16;
+  try {
+    // A value that passes the filters here passes them in every row group.
+    std::call_once(column.made, [&] {
+      auto values = MutableBuffer::Allocate(budget_, settled_rows_ * size_t{width});
+      const auto value = ValueWithinBounds(group.Column(selected_[slot]), encoding);
+      const auto fill = [&]<class Word>(Word word) {
+        auto* out = values.data();
+        for (uint32_t i = 0; i < settled_rows_; ++i) std::memcpy(out + i * sizeof(Word), &word, sizeof(Word));
+      };
+      if (width == 4) fill(static_cast<int32_t>(value));
+      else if (width == 8) fill(static_cast<int64_t>(value));
+      else fill(value);
+      column.width = width;
+      column.values = std::move(values).Freeze();
+    });
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return nullptr;
+  }
+  // Another file can store the column in another width.
+  return column.width == width ? &column.values : nullptr;
 }
 
 bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<const size_t> selected,
@@ -1753,6 +1828,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         continue;
       }
       column.Validate(group.rows, layout.footer_start);
+      if (const auto* values = SettledValues(layout, group, context.columns.size())) {
+        ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, column.codec, layout.encodings[c]);
+        reader.SetConstant(*values);
+        if (context.begin) reader.StartAt(context.begin);
+        context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
+        continue;
+      }
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
       // Only the first columns to be read are sure to be needed whole.
       const bool early = cutoff_ && context.cutoff.active() && !context.key_pause ? context.columns.size() == KeySlot()
@@ -1792,7 +1874,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.active = true;
     const bool use_bounds = !nested_selected_ && group.indexed &&
         (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
-        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
+        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](const size_t& c) {
+          if (context.columns[&c - selected_.data()].reader.constant()) return false;
           const auto& indexes = group.Indexes(c);
           return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
         });
@@ -1832,7 +1915,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         for (size_t i = 0; i < selected_.size(); ++i) {
           auto& cursor = context.columns[i];
           const auto& pages = selection.locations[i];
-          if (pages.empty()) continue;
+          if (pages.empty() || cursor.reader.constant()) continue;
           if (context.split)
             cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
           else cursor.input.UseLocations(pages);
