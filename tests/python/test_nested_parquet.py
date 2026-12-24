@@ -44,6 +44,22 @@ def test_pyarrow_nested_pages(tmp_path, version, codec, dictionary):
         assert pa.table(q.collect())["n"].to_pylist() == [2] * 7
 
 
+def test_a_null_struct_has_no_null_in_a_required_field(tmp_path):
+    inner = pa.struct([pa.field("x", pa.int8(), nullable=False), ("y", pa.int8())])
+    kind = pa.struct([pa.field("a", pa.int32(), nullable=False), pa.field("s", inner, nullable=False),
+                      pa.field("l", pa.list_(pa.field("item", pa.int32(), nullable=False)), nullable=False)])
+    values = [{"a": 1, "s": {"x": 1, "y": None}, "l": [1, 2]}, None, {"a": 2, "s": {"x": 2, "y": 3}, "l": []}]
+    data = pa.table({"v": pa.array(values, kind)})
+    path, again = tmp_path / "required.parquet", tmp_path / "again.parquet"
+    pq.write_table(data, path)
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        got = pa.table(s.scan_parquet(path).collect())
+    assert got["v"].type == kind and got["v"].to_pylist() == values
+    # PyArrow writes a null in such a field for an error, even below a NULL struct.
+    pq.write_table(got, again)
+    assert pq.read_table(again).equals(data)
+
+
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "lz4", "gzip", "zstd"])
 def test_quixote_nested_sink(tmp_path, codec):
     data = nested_table().slice(2, 31)

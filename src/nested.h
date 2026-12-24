@@ -34,8 +34,9 @@ bool BoundEncodedWinner(WorkingBound&, const BoundExpr&, std::span<const Column>
 void AppendCell(std::pmr::string&, const Type&, const CellValue&);
 CellValue DecodeCell(const Type&, std::string_view);
 bool CellsEqual(const Type&, const CellValue&, const CellValue&);
+// `query` as in CopyRuns.
 Column PackCells(const std::shared_ptr<QueryBudget>&, const Type&, size_t count,
-                 const std::function<CellValue(size_t)>&);
+                 const std::function<CellValue(size_t)>&, const QueryState* query = nullptr);
 Vector EvaluateNested(KernelScratch&, size_t slot, const BoundExpr&, std::span<const Column>,
                       uint64_t begin, uint64_t count, Selection);
 uint64_t ColumnRangeBytes(const Type&, const Column&, uint64_t start, uint64_t count);

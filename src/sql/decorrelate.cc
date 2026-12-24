@@ -2165,12 +2165,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   if (ast.kind != ExprKind::Call) return;
+  std::exception_ptr unsupported;  // thrown on after the handler, as in WithCleanup: calls nest
   try {
     std::vector<WindowBinding> windows;
     (void)BindExpr(st, ast, cols, nullptr, &windows);
   } catch (const EngineError& error) {
-    if (error.code() == ErrorCode::NotImplemented) throw;
+    if (error.code() == ErrorCode::NotImplemented) unsupported = std::current_exception();
   }
+  if (unsupported) std::rethrow_exception(std::move(unsupported));
 }
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -4149,8 +4151,10 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // average the quantity of every part to answer for the few parts of one brand).
     // This reads the outer relation a second time, for its keys. The engine evaluates a
     // relation that one query reads twice only once when a second read could differ.
-    const bool only_demanded =
-        !st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
+    // Whatever the sizes are, a row that nobody asks for must not fail the query.
+    const bool only_demanded = !st.inferred_params &&
+        (EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner) ||
+         detail::GroupingCanFail(detail::BindGroupBy(detail::BindInput(inner.query.schema()), gb_keys, gb_aggs)));
     if (only_demanded) {
       if (outer_rows) {
         // The outer rows are the rows the subquery reads: group them, under the

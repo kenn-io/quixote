@@ -1197,12 +1197,12 @@ class WindowState {
     FillFixedScalar(pending_.values.data(), width, pos, n, val.value);
   }
 
-  Column FinishPending(Type type) {
+  Column FinishPending(Type type, const QueryState& query) {
     Column result;
     if (type.is_nested()) {
       result = PackCells(budget_, type, pending_.count, [&](size_t i) {
         return CellValue{.valid = pending_.cells[i].valid, .nested = pending_.cells[i].nested};
-      });
+      }, &query);
     } else if (type.has_byte_offsets()) {
       result = MakeStrings(budget_, pending_.count, type.offset_width(), [&](size_t i) -> StringValue {
         return pending_.strings[i];
@@ -1284,7 +1284,7 @@ class WindowState {
         FillPending(type, next_cell_, same_frame, FrameValue(fn, type, state));
         next_cell_ += same_frame;
       }
-      columns_.push_back(FinishPending(type));
+      columns_.push_back(FinishPending(type, query));
       next_cell_ = 0;
     }
     return Finish(count);
