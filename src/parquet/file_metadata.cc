@@ -415,7 +415,11 @@ std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats
     high &= mask;
   }
   if (low > high) return {};
-  // The reader reports a value that is too large for a narrow type.
+  // The reader reports a value that is too large for its type.
+  if (type.id() == TypeId::Decimal128) {
+    const auto limit = DecimalPower(type.precision());
+    if (high >= limit || low <= -limit) return {};
+  }
   if (const int bits = type.integer_bits(); bits && bits < 8 * encoding.bytes) {
     const auto limit = Int128{1} << (type.is_unsigned_integer() ? bits : bits - 1);
     if (high >= limit || low < (type.is_unsigned_integer() ? Int128{0} : -limit)) return {};
