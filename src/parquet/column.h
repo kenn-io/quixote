@@ -51,6 +51,10 @@ class ZstdDecoder {
 struct PageLevels {
   PageLevels(std::pmr::memory_resource* resource, const ParquetLeaf& leaf)
       : definitions(resource), repetitions(resource), max_def(leaf.definition), max_rep(leaf.repetition) {}
+  virtual ~PageLevels() = default;
+  // Use the levels of a new page, and keep only the definitions of the events
+  // to read a row for. Without lists around the leaf these are all events.
+  virtual void Take() {}
   std::pmr::vector<int16_t> definitions, repetitions;
   int16_t max_def, max_rep;
   int32_t Decode(const Page&, std::span<const uint8_t> bytes, bool v2);
@@ -138,6 +142,7 @@ class ColumnReader {
   void SkipFilterRows(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   void Skip(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t PageRowsLeft() const { return page_left_; }
+  int64_t RowsLeft() const { return rows_left_; }
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
   bool CanBorrow(uint32_t count) const;
   bool ContainsConsecutiveKeys(int64_t first, uint32_t rows) const;
@@ -146,6 +151,8 @@ class ColumnReader {
   bool AdvanceDecoder(size_t& quantum);
   void CheckDictionary(const Page&) const;
   void LoadPage(Page);
+  void CheckPageEnd() const;
+  void CheckBooleansEnd() const;
   void FinishPage(Page);
   uint32_t CountPresent(uint32_t rows) const;
   template <class Word> void ReadValues(Word* out, int count);

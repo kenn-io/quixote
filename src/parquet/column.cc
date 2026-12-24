@@ -254,6 +254,11 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     return true;
   }
   while (!page_left_) {
+    if (page_levels_ && seen_data_) {
+      // All events of a page can lack a value. Then nothing reads the page.
+      CheckPageEnd();
+      if (!rows_left_) return true;
+    }
     if (decoding_) {
       if (!AdvanceDecoder(decode_bytes)) return false;
       auto decoded = std::move(decoded_).Freeze();
@@ -518,8 +523,12 @@ void ColumnReader::FinishPage(Page page) {
   page_left_ = page.num_values;
   legacy_levels_ = nullptr;
   legacy_offset_ = 0;
-  if (page_levels_) levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
-  else if (nullable_) {
+  if (page_levels_) {
+    levels_bytes = page_levels_->Decode(page, {data, page_.size()}, v2);
+    page_levels_->Take();
+    page_left_ = page_levels_->definitions.size();
+    rows_left_ -= page.num_values - page_left_;
+  } else if (nullable_) {
     if (v2) definitions_.Reset({data + page.repetition_bytes, std::size_t(page.definition_bytes)}, 1);
     else if (page.definition_encoding == format::Encoding::RLE) {
       if (bytes < 4) Invalid("truncated Parquet definition length");
@@ -884,13 +893,28 @@ Column ColumnReader::ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& lev
     begin += n;
   }
   rows_left_ -= count;
-  if (!page_left_) {
-    if (expected_booleans_ >= 0 && boolean_offset_ != uint32_t(expected_booleans_))
-      Invalid("Parquet Boolean count disagrees with V2 null count");
-    if (boolean_rle_ ? !indices_.finished() : (boolean_offset_ + 7) / 8 != uint32_t(plain_bytes_))
-      Invalid("excess Parquet Boolean values");
-  }
+  if (!page_left_) CheckBooleansEnd();
   return {std::move(values).Freeze(), std::move(validity).Freeze()};
+}
+
+void ColumnReader::CheckBooleansEnd() const {
+  if (expected_booleans_ >= 0 && boolean_offset_ != uint32_t(expected_booleans_))
+    Invalid("Parquet Boolean count disagrees with V2 null count");
+  if (boolean_rle_ ? !indices_.finished() : (boolean_offset_ + 7) / 8 != uint32_t(plain_bytes_))
+    Invalid("excess Parquet Boolean values");
+}
+
+void ColumnReader::CheckPageEnd() const {
+  if (type_ == Type::Boolean) return CheckBooleansEnd();
+  if (delta_active_ && delta_.remaining()) Invalid("Parquet delta count disagrees with definition levels");
+  if (!type_.has_byte_offsets() || dictionary_indices_) return;
+  if (plain_strings_) {
+    if (!plain_strings_->empty()) Invalid("trailing PLAIN string data");
+  } else if (delta_strings_) {
+    FinishStringPage(0);
+  } else if (string_index_ != string_count_) {
+    Invalid("Parquet string count disagrees with definition levels");
+  }
 }
 
 template <class Word>
