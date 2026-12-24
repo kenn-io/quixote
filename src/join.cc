@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "join.h"
 #include "nested.h"
+#include "nested_copy.h"
 #include "join_lookup.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -69,6 +70,60 @@ class MatchedBits {
   size_t size_ = 0;
   mutable std::pmr::vector<uint64_t> words_;
 };
+
+// The most bytes NullColumn takes for one row of a long column.
+uint64_t NullBytes(const Type& type) {
+  if (type.has_byte_offsets() || type.has_list_offsets()) return 1 + type.offset_width();
+  if (!type.is_nested()) return 1 + (ValueBitWidth(type) + 7) / 8;
+  uint64_t width = 1;
+  for (const auto& field : type.fields()) width += NullBytes(field.type);
+  return width;
+}
+
+// The bytes of `count` rows in these columns.
+uint64_t BatchBytes(const Batch& batch, std::span<const uint32_t> columns, uint64_t begin, uint64_t count) {
+  uint64_t bytes = 0;
+  for (auto c : columns) bytes += ColumnRangeBytes(batch.schema().fields[c].type, Columns(batch)[c], begin, count);
+  return bytes;
+}
+
+// The bytes of these columns in the largest row of a batch.
+uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns) {
+  uint64_t width = 0;
+  for (auto c : columns) {
+    const auto& type = batch.schema().fields[c].type;
+    const auto& col = Columns(batch)[c];
+    uint64_t largest = 0;
+    if (type.has_byte_offsets()) {
+      // Other threads of the join can wait for this loop, so it makes no calls.
+      auto longest = [&, rows = batch.num_rows()]<class Offset>() {
+        const auto* offsets = col.offsets.data();
+        Offset most = 0;
+        for (uint64_t i = col.offset; i < col.offset + rows; ++i)
+          most = std::max<Offset>(most, LoadOffset<Offset>(offsets, i + 1) - LoadOffset<Offset>(offsets, i));
+        return static_cast<uint64_t>(most);
+      };
+      largest = col.offset_width == 8 ? longest.template operator()<int64_t>() : longest.template operator()<int32_t>();
+      largest += 1 + col.offset_width;
+    } else {
+      for (uint64_t i = 0; i < batch.num_rows(); ++i) largest = std::max(largest, ColumnRangeBytes(type, col, i, 1));
+    }
+    width += largest;
+  }
+  return width;
+}
+
+// The largest count up to `most` for which `size(count)` is at most `bytes`, or 0.
+template <class Size>
+uint64_t LongestFit(uint64_t most, uint64_t bytes, Size&& size) {
+  if (size(most) <= bytes) return most;
+  uint64_t fits = 0, exceeds = most;
+  while (exceeds - fits > 1) {
+    const auto count = fits + (exceeds - fits) / 2;
+    (size(count) <= bytes ? fits : exceeds) = count;
+  }
+  return fits;
+}
 
 Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t count) {
   const auto bitmap = (count + 7) / 8;
@@ -1534,37 +1589,58 @@ class BuildStore {
     return PublishMembership(filters, std::move(bitmap));
   }
 
+  // Passes each value of a build key to `consume`, some of them more than once. Leaves out rows with a null
+  // in any key. Stops early if the query is over.
+  template <class F>
+  void VisitKey(size_t key, const QueryState& query, F consume) const {
+    const auto column = plan_.right_keys[key];
+    const auto type = plan_.right.plan->schema.fields[column].type;
+    if (integer_.enabled) {
+      auto values = integer_.Values(key);
+      while (!values.empty() && !query.IsTerminal()) {
+        const auto chunk = values.first(std::min<size_t>(values.size(), 32768));
+        for (auto value : chunk) consume(value);
+        values = values.subspan(chunk.size());
+      }
+      return;
+    }
+    // Each chain starts with a complete, non-null composite key.
+    size_t i = 0;
+    for (const auto& chain : chains_) {
+      if ((i++ % 32768) == 0 && query.IsTerminal()) return;
+      const auto& row = rows_[chain.first];
+      const auto& col = key_columns_.empty() ? Columns(batches_[row.batch])[column] :
+          key_columns_[size_t(row.batch) * plan_.right_keys.size() + key];
+      consume(static_cast<int64_t>(KeyValue(type, col, row.offset)));
+    }
+  }
+
+  KeyRange FindRange(size_t key, const QueryState& query) const {
+    if (integer_.enabled && !key) return integer_.range();
+    KeyRange range;
+    VisitKey(key, query, [&](int64_t v) { range.Include(v); });
+    return range;
+  }
+
+  // Returns false if the query is over.
+  bool TellSource(const JoinBounds& bounds, const QueryState& query) const {
+    for (const auto& [key, entry] : bounds.keys) {
+      const auto range = FindRange(key, query);
+      if (query.IsTerminal()) return false;
+      if (range.low > range.high) bounds.source->no_rows = true;
+      bounds.source->keys[entry].low = range.low;
+      bounds.source->keys[entry].high = range.high;
+    }
+    return true;
+  }
+
   void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
                    QueryState& query, Lookup& scratch) const {
     // Divide the optional bitmap allowance across keys. Larger ranges use
     // bounded Bloom storage. Descriptor and bitmap allocations charge the query.
     for (auto& binding : filters.keys) {
       const auto key = binding.key;
-      const auto column = plan_.right_keys[key];
-      const auto type = plan_.right.plan->schema.fields[column].type;
-      auto visit = [&](auto consume) {
-        if (integer_.enabled) {
-          auto values = integer_.Values(key);
-          while (!values.empty() && !query.IsTerminal()) {
-            const auto chunk = values.first(std::min<size_t>(values.size(), 32768));
-            for (auto value : chunk) consume(value);
-            values = values.subspan(chunk.size());
-          }
-        } else {
-          // Each chain starts with a complete, non-null composite key.
-          size_t i = 0;
-          for (const auto& chain : chains_) {
-            if ((i++ % 32768) == 0 && query.IsTerminal()) return;
-            const auto& row = rows_[chain.first];
-            const auto& col = key_columns_.empty() ? Columns(batches_[row.batch])[column] :
-                key_columns_[size_t(row.batch) * plan_.right_keys.size() + key];
-            consume(static_cast<int64_t>(KeyValue(type, col, row.offset)));
-          }
-        }
-      };
-      KeyRange range;
-      if (integer_.enabled && !key) range = integer_.range();
-      else visit([&](int64_t v) { range.Include(v); });
+      const auto range = FindRange(key, query);
       if (query.IsTerminal()) return;
       const auto count = integer_.enabled ? integer_.KeyCount() : chains_.size();
       // Bounds still prune outlying groups when the sampled keys all match.
@@ -1574,7 +1650,7 @@ class BuildStore {
       const auto cap = range_only ? 0 : FilterCapacity(count, range, prefer_exact, filters.keys.size(), query);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
           range.low, range.high, count, cap, resource.get(), prefer_exact);
-      if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
+      if (!filter->words().empty()) VisitKey(key, query, [&](int64_t v) { filter->Insert(v); });
       if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
       // nearly complete secondary key in the payload until those rows survive.
@@ -1720,42 +1796,71 @@ class BuildStore {
 
   size_t row_count() const { return rows_.size(); }
 
-  // Read at most one quantum from one retained build batch per invocation.
-  template <class MatchedFn>
-  std::optional<Batch> GatherBuildRows(const std::shared_ptr<QueryBudget>& budget,
-      MatchedFn&& matched, bool keep_matched, size_t& position,
-      std::pmr::vector<uint32_t>& offsets) const {
-    const auto ref = rows_[position];
-    const auto& batch = batches_[ref.batch];
-    const auto count = std::min<uint64_t>(kPairs, batch.num_rows() - ref.offset);
-    offsets.clear();
-    for (uint32_t i = 0; i < count; ++i)
-      if (matched(position + i) == keep_matched) offsets.push_back(ref.offset + i);
-    position += count;
-    if (offsets.empty()) return {};
+  // The end of a run of build rows from `begin`, with at most `most` rows and
+  // at most `bytes` bytes unless it is a single row. Each row counts these
+  // columns and `extra` bytes. `used` receives the bytes of the run.
+  size_t FitRows(size_t begin, size_t most, uint64_t bytes, std::span<const uint32_t> columns, uint64_t extra,
+                 uint64_t& used) const {
+    const auto stop = std::min<size_t>(rows_.size(), begin + most);
+    auto end = begin;
+    used = 0;
+    while (end < stop) {
+      const auto ref = rows_[static_cast<uint32_t>(end)];
+      const auto& batch = batches_[ref.batch];
+      const auto size = [&](uint64_t count) {
+        return used + count * extra + BatchBytes(batch, columns, ref.offset, count);
+      };
+      const auto whole = std::min<uint64_t>(stop - end, batch.num_rows() - ref.offset);
+      auto count = LongestFit(whole, bytes, size);
+      if (end == begin) count = std::max<uint64_t>(count, 1);
+      used = size(count);
+      end += count;
+      if (count < whole || used >= bytes) break;
+    }
+    return end;
+  }
 
-    std::pmr::vector<Column> columns(offsets.get_allocator().resource());
-    const bool right_only = RightOnly(plan_.type);
-    const auto nleft = plan_.left.plan->schema.fields.size();
-    for (size_t i = 0; i < plan_.schema.fields.size(); ++i) {
-      const auto source = plan_.output_columns.empty() ? i : plan_.output_columns[i];
-      const auto& field = plan_.schema.fields[i];
-      if (right_only) {
-        columns.push_back(GatherColumn(budget, field, Columns(batch)[source], offsets, true));
-      } else {
-        columns.push_back(source < nleft ? NullColumn(budget, field.type, offsets.size())
-            : GatherColumn(budget, field, Columns(batch)[source - nleft], offsets, true));
+  // Whether a build row takes at least half the bytes of its build batch, in
+  // these columns.
+  bool FillsBatch(size_t row, std::span<const uint32_t> columns) const {
+    const auto ref = rows_[static_cast<uint32_t>(row)];
+    const auto& batch = batches_[ref.batch];
+    return BatchBytes(batch, columns, ref.offset, 1) >= BatchBytes(batch, columns, 0, batch.num_rows()) / 2;
+  }
+
+  // The bytes of these columns in the build rows of `pairs`.
+  uint64_t PairBytes(std::span<const Pair> pairs, std::span<const uint32_t> columns) const {
+    const auto& fields = plan_.right.plan->schema.fields;
+    uint64_t bytes = 0;
+    for (auto c : columns) {
+      const auto& type = fields[c].type;
+      if (type.has_byte_offsets()) {
+        const auto width = type.offset_width();
+        bytes += pairs.size() * (1 + width);
+        for (auto pair : pairs) {
+          const auto ref = rows_[pair.right];
+          const auto& col = views_[size_t(ref.batch) * fields.size() + c];
+          const auto row = col.offset + ref.offset;
+          bytes += StringOffset(col.offsets, row + 1, width) - StringOffset(col.offsets, row, width);
+        }
+        continue;
+      }
+      for (auto pair : pairs) {
+        const auto ref = rows_[pair.right];
+        bytes += ColumnRangeBytes(type, Columns(batches_[ref.batch])[c], ref.offset, 1);
       }
     }
-    return MakeSinkBatch(budget, plan_.schema, offsets.size(), columns);
+    return bytes;
   }
 
   // The build rows in [begin, end) that `matched` selects, as one batch. The
   // range may cross retained build batches, so the output does not depend on
-  // how the build arrived.
+  // how the build arrived. With `borrow` the range is one row, and the batch
+  // refers to the build batch instead of holding a copy.
   template <class MatchedFn>
   std::optional<Batch> GatherBuildRange(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
-      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs) const {
+      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs,
+      const QueryState& query, bool borrow = false) const {
     pairs.clear();
     for (auto row = begin; row < end; ++row)
       if (matched(row) == keep_matched) pairs.push_back({0, static_cast<uint32_t>(row)});
@@ -1769,7 +1874,15 @@ class BuildStore {
     size_t out = 0;
     for (; out < fields.size() && source(out) < nleft; ++out)
       columns.push_back(NullColumn(budget, fields[out].type, pairs.size()));
-    GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
+    if (borrow) {
+      const auto row = rows_[pairs.front().right];
+      for (; out < fields.size(); ++out) {
+        columns.push_back(Columns(batches_[row.batch])[source(out) - nleft]);
+        columns.back().offset += row.offset;
+      }
+      return MakeSinkBatch(budget, plan_.schema, 1, columns);
+    }
+    GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query);
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
 
@@ -1781,7 +1894,7 @@ class BuildStore {
 
   Batch Gather(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
                const Schema& schema, const Batch& left, std::span<const Pair> pairs,
-               bool use_projected = true) const {
+               const QueryState& query, bool use_projected = true) const {
     std::pmr::vector<Column> columns(&resource);
     const auto nleft = left.schema().fields.size();
     columns.reserve(schema.fields.size());
@@ -1794,16 +1907,17 @@ class BuildStore {
     auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
     for (; out < schema.fields.size() && source(out) < nleft; ++out)
-      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], offsets, consecutive));
-    GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
+      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], offsets, consecutive, &query));
+    GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query);
     return MakeSinkBatch(budget, schema, pairs.size(), columns);
   }
 
  private:
   // Join output stays private until the consumer projects its public result.
   static Column GatherRows(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& col,
-                           std::span<const uint32_t> offsets, bool contiguous) {
-    if (contiguous && !col.validity.size() && field.type != Type::Boolean && !field.type.is_nested()) {
+                           std::span<const uint32_t> offsets, bool contiguous, const QueryState* query) {
+    if (field.type.is_nested()) return GatherNested(budget, field.type, col, offsets, query);
+    if (contiguous && !col.validity.size() && field.type != Type::Boolean) {
       if (field.type.has_byte_offsets()) return CopyStringRun(budget, col, offsets.front(), offsets.size());
       const auto width = col.value_width ? col.value_width : ValueBitWidth(field.type) / 8;
       const auto* data = col.values.data() + (col.offset + offsets.front()) * width;
@@ -1818,7 +1932,8 @@ class BuildStore {
   template <class BuildColumn>
   void GatherBuildColumns(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                           std::span<const Pair> pairs, size_t out, BuildColumn&& build_column,
-                          std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns) const {
+                          std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns,
+                          const QueryState* query) const {
     if (out == schema.fields.size()) return;
     const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
     bool same_batch = first_batch != missing;
@@ -1835,7 +1950,7 @@ class BuildStore {
       const bool run = std::adjacent_find(offsets.begin(), offsets.end(),
           [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
       for (; out < schema.fields.size(); ++out)
-        columns.push_back(GatherRows(budget, schema.fields[out], data[build_column(out)], offsets, run));
+        columns.push_back(GatherRows(budget, schema.fields[out], data[build_column(out)], offsets, run, query));
       return;
     }
     const auto nright = plan_.right.plan->schema.fields.size();
@@ -1858,7 +1973,7 @@ class BuildStore {
           if (id == missing) return CellValue{};
           const auto ref = rows_[id];
           return CellAt(field.type, Columns(batches_[ref.batch])[c], ref.offset);
-        }));
+        }, query));
         continue;
       }
       if (field.type.has_byte_offsets()) {
@@ -2064,6 +2179,7 @@ struct ProbeContext {
   // of `left`, and emits the rows of it that the join keeps.
   bool tail = false;
   size_t tail_begin = 0, tail_end = 0;
+  uint64_t tail_bytes = 0;
 };
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
@@ -2071,6 +2187,7 @@ struct ProbeContext {
 // in a sequential side file, so a hot key never needs an unbounded bitmap.
 class GraceJoin {
   static constexpr size_t kPartitions = 16;
+  static constexpr uint32_t kEmitRows = 4 * kPairs;
   struct SpillRow { uint32_t frame, row; };
   // The rows of one frame, grouped by bucket and in input order within each.
   struct FrameRows {
@@ -2099,7 +2216,38 @@ class GraceJoin {
       : plan_(plan), budget_(budget), r_(r),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
-        buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
+        buffer_(r), flush_(r), matches_(r), others_(r), emitted_(r), parts_(r),
+        left_hits_(r), read_hits_(r), right_hits_(r) {
+    const auto nleft = plan.left.plan->schema.fields.size();
+    const auto copy = [](Copied& batch, std::pmr::vector<uint32_t>& side, uint32_t column, const Type& type) {
+      if (type.has_byte_offsets() || type.is_nested()) side.push_back(column);
+      else batch.fixed += NullBytes(type);
+    };
+    if (plan.filter) {
+      // The filter reads a batch of all columns. What passes is smaller.
+      for (uint32_t c = 0; c < nleft; ++c) copy(matches_, matches_.left, c, plan.left.plan->schema.fields[c].type);
+      const auto& build = plan.right.plan->schema.fields;
+      for (uint32_t c = 0; c < build.size(); ++c) copy(matches_, matches_.right, c, build[c].type);
+    }
+    for (size_t out = 0; out < plan.schema.fields.size(); ++out) {
+      const auto& type = plan.schema.fields[out].type;
+      const auto source = static_cast<uint32_t>(plan.output_columns.empty() ? out : plan.output_columns[out]);
+      if (RightOnly(plan.type)) {
+        emitted_.push_back(source);
+        continue;
+      }
+      const bool left = source < nleft;
+      const auto column = static_cast<uint32_t>(left ? source : source - nleft);
+      if (!plan.filter && !LeftOnly(plan.type)) copy(matches_, left ? matches_.left : matches_.right, column, type);
+      if (left) {
+        copy(others_, others_.left, column, type);
+        null_width_ += NullBytes(type);
+      } else {
+        others_.fixed += NullBytes(type);
+        emitted_.push_back(column);
+      }
+    }
+  }
 
   bool spilled() const { return spilled_; }
   bool settled() const { return settled_; }
@@ -2210,6 +2358,7 @@ class GraceJoin {
       return InvokeResult::Ready;
     }
     if (probing_) return ProbeRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
+    if (emitting_) return EmitRange(q, local(contexts_ == 1 ? 0 : index), out, lock);
     if (JoinFlush(q, index)) return InvokeResult::Ready;
     if (io_ || (writing_ && (probe_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
     if (flush_due_) return Flush(q, index);
@@ -2257,7 +2406,7 @@ class GraceJoin {
     auto& part = parts_.back();
     if (part.null_keys) return EmitNullKeys(q, index, part, p);
     if (!chunk_ && part.depth < 3 && part.different_hashes &&
-        Pressure(part.build_rows * index_row_bytes_ + part.build->size())) {
+        Full(part.build_rows * index_row_bytes_ + part.build->size())) {
       split_.emplace(std::move(part));
       parts_.pop_back();
       AddPartitions(split_->depth + 1);
@@ -2269,14 +2418,20 @@ class GraceJoin {
       // Publish outer and membership rows only after all matches for this
       // frame, and only once all build chunks have contributed their hits.
       if (!part.build_rows && TrackMatchedLeft(plan_.type)) {
+        if (!unmatched_) SizePairs(others_);
         p.result.clear();
-        while (unmatched_ < left_hits_.size() && p.result.size() < max_pairs_) {
-          const auto row = unmatched_++;
+        auto next = unmatched_;
+        while (next < left_hits_.size() && p.result.size() < others_.pairs) {
+          const auto row = next++;
           if ((left_hits_[row] != std::byte{}) == (plan_.type == JoinType::LeftSemi))
             p.result.push_back({row, missing});
         }
         if (!p.result.empty()) {
-          p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result);
+          const auto count = FitPairs(others_, *probe_frame_, p.result);
+          if (count < p.result.size()) next = p.result[count].left;
+          p.result.resize(count);
+          p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result, q);
+          unmatched_ = next;
           return InvokeResult::Ready;
         }
       }
@@ -2287,8 +2442,7 @@ class GraceJoin {
       probe_frame_.swap(read_frame_);
       left_hits_.swap(read_hits_);
       position_ = published_ = unmatched_ = 0;
-      const auto width = build_width_ + MaxRowBytes(*probe_frame_) + sizeof(Pair);
-      max_pairs_ = std::clamp<uint64_t>(budget_->state()->limit / 16 / contexts_ / width, 1, kPairs);
+      SizePairs(matches_);
       probing_ = true;
       q.Wake();
       if (contexts_ > 1 && !Pressure(0)) return ReadProbe(q, index, part);
@@ -2296,13 +2450,13 @@ class GraceJoin {
     }
     if (!probe_done_ && part.probe) return ReadProbe(q, index, part);
     if (tail_ < right_hits_.size()) {
-      p.pending = chunk_->GatherBuildRows(
-          budget_, [&](size_t i) { return right_hits_[i]; }, plan_.type == JoinType::RightSemi, tail_, p.selection);
+      emitting_ = true;
+      q.Wake();
       return InvokeResult::Ready;
     }
     chunk_.reset();
     chunk_ready_ = probe_done_ = false;
-    tail_ = hit_offset_ = 0;
+    tail_ = tail_published_ = hit_offset_ = 0;
     probe_reader_ = {};
     previous_hits_.reset();
     if (next_hits_) {
@@ -2398,6 +2552,19 @@ class GraceJoin {
     return state.used >= state.limit / 2 || estimate >= (state.limit - state.used) / 2;
   }
 
+  // Whether something that holds `held` bytes and needs `estimate` more has to
+  // be split, or to stop growing. Others, such as a collected result, can hold
+  // half of the limit until the query ends. Going by Pressure() then splits
+  // every partition down to a few rows and makes a chunk of each frame, which
+  // reads all of its probe rows again. So take a share of what others leave.
+  bool Full(uint64_t estimate, uint64_t held = 0) const {
+    const auto& state = *budget_->state();
+    const auto used = state.used.load(std::memory_order_relaxed);
+    const auto free = state.limit > used ? state.limit - used : 0;
+    if (used < state.limit / 2) return estimate >= free / 2;
+    return held + estimate >= free / 4;
+  }
+
   template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
     io_ = true;
     q.StartIO(index, [this, &q, work = std::move(work)]() mutable {
@@ -2452,8 +2619,10 @@ class GraceJoin {
     buffered_bytes_ += bytes;
     // Limit both the gathers and the lifetime of large backing allocations
     // held by short slices. Flush all buckets together to release every input.
+    // The frames of a partition that is split hold no more than their rows.
     const auto target = std::min<uint64_t>(8 << 20, budget_->state()->limit / 64);
-    if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 || Pressure(buffered_bytes_)) flush_due_ = true;
+    if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 ||
+        (split_ ? Full(buffered_bytes_) : Pressure(buffered_bytes_))) flush_due_ = true;
     const auto depth = parts_.back().depth;
     auto* filter = build && !split_ ? filter_.get() : nullptr;
     ++assigning_;
@@ -2679,42 +2848,86 @@ class GraceJoin {
     }
   }
 
-  static uint64_t MaxRowBytes(const Batch& batch) {
-    uint64_t width = 0;
-    for (size_t c = 0; c < Columns(batch).size(); ++c) {
-      const auto type = batch.schema().fields[c].type;
-      if (type.has_byte_offsets()) {
-        const auto& col = Columns(batch)[c];
-        int64_t largest = 0;
-        for (uint64_t i = col.offset; i < col.offset + batch.num_rows(); ++i)
-          largest = std::max(largest, StringOffset(col, i + 1) - StringOffset(col, i));
-        width += 1 + col.offset_width + uint64_t(largest);
-      } else if (type.is_nested()) {
-        uint64_t largest = 0;
-        for (uint64_t i = 0; i < batch.num_rows(); ++i)
-          largest = std::max(largest, ColumnRangeBytes(type, Columns(batch)[c], i, 1));
-        width += largest;
-      } else width += 1 + (ValueBitWidth(type) + 7) / 8;
+  // What one kind of batch copies. The rows of the columns in `left` and
+  // `right` differ in size. All else takes `fixed` bytes for each pair.
+  struct Copied {
+    explicit Copied(BudgetResource* r) : left(r), right(r) {}
+    std::pmr::vector<uint32_t> left, right;
+    uint64_t fixed = sizeof(Pair);
+    uint64_t build_largest = 0, build_bytes = 0;  // of the build chunk
+    uint64_t largest = 0, pairs = kPairs;  // the largest pair, and how many usually fit
+  };
+
+  // Every context can hold a batch, so bound them together by the limit.
+  uint64_t PairShare() const { return budget_->state()->limit / 16 / contexts_; }
+
+  void SizePairs(Copied& batch) {
+    const auto rows = probe_frame_->num_rows();
+    batch.largest = batch.fixed + batch.build_largest + MaxRowBytes(*probe_frame_, batch.left);
+    const auto typical = batch.fixed + BatchBytes(*probe_frame_, batch.left, 0, rows) / rows +
+                         batch.build_bytes / std::max<uint64_t>(chunk_->row_count(), 1);
+    // Leave some room, or half of the batches would hand a few pairs over to another one.
+    batch.pairs = std::clamp<uint64_t>(PairShare() / 16 * 15 / typical, 1, kPairs);
+  }
+
+  // How many of `pairs` to gather as one batch, at least one. Go by the bytes
+  // of these pairs: one long value must not split up all the others.
+  size_t FitPairs(const Copied& batch, const Batch& left, std::span<const Pair> pairs) const {
+    const auto share = PairShare();
+    if (pairs.size() * batch.largest <= share) return pairs.size();
+    const auto size = [&](std::span<const Pair> part) {
+      auto bytes = part.size() * batch.fixed + chunk_->PairBytes(part, batch.right);
+      for (auto c : batch.left) {
+        const auto& type = left.schema().fields[c].type;
+        const auto& col = Columns(left)[c];
+        if (type.has_byte_offsets()) {
+          bytes += part.size() * (1 + col.offset_width);
+          for (auto pair : part)
+            bytes += StringOffset(col, col.offset + pair.left + 1) - StringOffset(col, col.offset + pair.left);
+        } else {
+          for (auto pair : part) bytes += ColumnRangeBytes(type, col, pair.left, 1);
+        }
+      }
+      return bytes;
+    };
+    // Take steps that double until one does not fit, and then halve. So the
+    // work follows the pairs that fit, not all that wait.
+    size_t count = 0;
+    uint64_t used = 0;
+    bool grow = true;
+    for (size_t step = 16; step && count < pairs.size();) {
+      const auto part = pairs.subspan(count, std::min(step, pairs.size() - count));
+      const auto bytes = size(part);
+      if (used + bytes <= share) {
+        used += bytes;
+        count += part.size();
+        if (grow) step *= 2;
+      } else {
+        grow = false;
+        step = part.size() / 2;
+      }
     }
-    return width;
+    return std::max<size_t>(count, 1);
   }
 
   InvokeResult BuildChunk(QueryState& q, size_t index, Partition& part, ProbeContext& p, ProfileSlot* op) {
     ProfileScope build(op, "HashJoin.Build", ProfilePhase::Build);
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
+      chunk_begin_ = build_reader_.offset();
       chunk_.emplace(plan_, r_);
-      build_width_ = 0;
+      matches_.build_largest = matches_.build_bytes = 0;
     }
     if (frame_) {
       if (op) build.rows = frame_->num_rows();
-      build_width_ = std::max(build_width_, MaxRowBytes(*frame_));
+      matches_.build_largest = std::max(matches_.build_largest, MaxRowBytes(*frame_, matches_.right));
+      matches_.build_bytes += BatchBytes(*frame_, matches_.right, 0, frame_->num_rows());
       chunk_->Append(*frame_, p.lookup, q);
       part.build_rows -= frame_->num_rows();
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
     }
-    if (part.build_rows && (!chunk_rows_ || !Pressure(chunk_rows_ * index_row_bytes_))) {
+    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * index_row_bytes_, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
@@ -2725,7 +2938,7 @@ class GraceJoin {
     if (count == 1) chunk_->Build(0, p.lookup, q);
     else building_ = count;
     if (building_) q.Wake();
-    if (TrackMatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
+    if (TrackMatchedRight(plan_.type)) right_hits_.Resize(chunk_->row_count());
     if (part.build_rows && TrackMatchedLeft(plan_.type))
       next_hits_.emplace(r_->ledger());
     chunk_rows_ = probed_rows_ = probed_pairs_ = 0;
@@ -2750,13 +2963,13 @@ class GraceJoin {
   // the matches of the ranges already published from this build chunk.
   uint32_t ProbeRows() const {
     if (!probed_rows_) return kLookup;
-    const auto rows = max_pairs_ * probed_rows_ / std::max(probed_pairs_, probed_rows_);
+    const auto rows = matches_.pairs * probed_rows_ / std::max(probed_pairs_, probed_rows_);
     return std::max<uint64_t>(rows / kLookup, 1) * kLookup;
   }
 
   InvokeResult ProbeRange(QueryState& q, ProbeContext& p, OutputState& out,
                           std::unique_lock<std::mutex>& lock) {
-    if (p.left && (p.pending || p.lane == p.count)) {
+    if (p.left && (p.pending || (p.lane == p.count && p.candidates.empty()))) {
       if (p.begin != published_) return InvokeResult::OutputBlocked;
       if (p.pending) {
         std::lock_guard output(out.mutex);
@@ -2765,7 +2978,7 @@ class GraceJoin {
         out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
-      if (p.lane == p.count) {
+      if (p.lane == p.count && p.candidates.empty()) {
         published_ += p.count;
         probed_rows_ += p.count;
         probed_pairs_ += p.pairs;
@@ -2785,14 +2998,15 @@ class GraceJoin {
       p.lane = p.probed = 0;
       p.pairs = 0;
       p.next = missing;
+      p.candidates.clear();
     }
     // Each range owns its lookup scratch and left-hit bytes through publication.
     // With one scratch context, any executor context may drive it under the lock.
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (fresh && out.op) probe.rows = p.count;
-    p.candidates.clear();
-    while (p.lane < p.count && p.candidates.size() < max_pairs_) {
+    const auto kept = p.candidates.size();  // Pairs that the last batch had no room for.
+    while (p.lane < p.count && p.candidates.size() < matches_.pairs) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
         chunk_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
@@ -2810,11 +3024,14 @@ class GraceJoin {
       }
       if (p.next == missing && ++p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
-    p.pairs += p.candidates.size();
+    p.pairs += p.candidates.size() - kept;
     if (p.candidates.empty()) return InvokeResult::Ready;
+    const bool emits = !LeftOnly(plan_.type) && !RightOnly(plan_.type);
     std::span<const Pair> pairs = p.candidates;
+    if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *p.left, pairs));
+    const auto taken = pairs.size();
     if (plan_.filter) {
-      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, false);
+      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, q, false);
       auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection, nullptr);
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
@@ -2822,12 +3039,63 @@ class GraceJoin {
     }
     if (!left_hits_.empty())
       for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
-    if (!pairs.empty() && !LeftOnly(plan_.type) && !RightOnly(plan_.type))
-      p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs);
-    if (!right_hits_.empty()) {
-      if (!lock.owns_lock()) lock.lock();
-      for (auto pair : pairs) right_hits_[pair.right] = true;
+    if (!pairs.empty() && emits)
+      p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs, q);
+    if (!right_hits_.empty())
+      for (auto pair : pairs) right_hits_.Set(pair.right);
+    p.candidates.erase(p.candidates.begin(), p.candidates.begin() + taken);
+    if (LeftOnly(plan_.type))
+      std::erase_if(p.candidates, [&](Pair pair) { return left_hits_[pair.left] != std::byte{}; });
+    return InvokeResult::Ready;
+  }
+
+  // Emit the build rows of a chunk that the join keeps, once every probe range
+  // has published. Ranges publish in order, which keeps the build's row order.
+  InvokeResult EmitRange(QueryState& q, ProbeContext& p, OutputState& out, std::unique_lock<std::mutex>& lock) {
+    if (p.tail) {
+      if (p.tail_begin != tail_published_) return InvokeResult::OutputBlocked;
+      if (p.pending) {
+        std::lock_guard output(out.mutex);
+        if (out.batch) return out.BlockProducer();
+        out.batch.swap(p.pending);
+        out.CountOutput(out.batch->num_rows());
+        out.Notify();
+      }
+      p.tail = false;
+      tail_bytes_ -= p.tail_bytes;
+      tail_published_ = p.tail_end;
+      if (tail_published_ == right_hits_.size()) emitting_ = false;
+      q.Wake();
+      return InvokeResult::Ready;
     }
+    if (tail_ == right_hits_.size()) return InvokeResult::Waiting;
+    // Gathering a few thousand narrow rows costs less than handing them over.
+    // Every context can hold a range, so bound them by the limit. A row takes
+    // its build columns, a null for each left column, and gathering scratch.
+    // Go by the bytes of these rows: one long value must not shorten the
+    // ranges of all the others.
+    const auto limit = budget_->state()->limit / 16;
+    uint64_t bytes;
+    const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_, emitted_,
+                                     null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
+    // A single row can exceed the share of a context. Copies of such rows would
+    // add up in the operators that take the batches, where nothing here can
+    // wait for them. The chunk holds the row anyway, so its batch refers to it.
+    // But that keeps the whole build batch alive. If the row is a small part of
+    // it, contexts take turns with copies.
+    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_, emitted_);
+    if (borrow) bytes = null_width_;
+    if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
+    tail_bytes_ += p.tail_bytes = bytes;
+    p.tail_begin = tail_;
+    p.tail_end = tail_ = end;
+    if (contexts_ > 1) lock.unlock();
+    ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
+    p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
+        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, q, borrow);
+    // Not before: all executor contexts can share `p`, and another one must
+    // not take a range whose gather failed for one without rows.
+    p.tail = true;
     return InvokeResult::Ready;
   }
 
@@ -2854,13 +3122,16 @@ class GraceJoin {
   size_t filter_key_ = 0;
   std::shared_ptr<RuntimeFilter> filter_;
   static constexpr size_t index_row_bytes_ = 56;
-  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, hit_offset_ = 0;
+  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
   bool owned_ = true, may_settle_ = false, settled_ = false;
   uint64_t staged_bytes_ = 0;
   KeyRange range_;  // of the first ranged_ staged batches, which have keys_ keys
   size_t ranged_ = 0, keys_ = 0;
-  uint64_t build_width_ = 0, max_pairs_ = kPairs;
+  Copied matches_;  // pairs, as the filter reads them if there is one
+  Copied others_;   // probe rows without a build row
+  std::pmr::vector<uint32_t> emitted_;  // The build columns of the output.
+  uint64_t null_width_ = 0;             // of the probe columns beside them
   bool chunk_ready_ = false, probe_done_ = false;
   std::atomic<bool> io_{false};
   // Pop in bucket order. At most one fan-out per recursion level is live.
@@ -2868,12 +3139,17 @@ class GraceJoin {
   std::optional<Partition> split_;
   SpillReader split_reader_;
   bool splitting_build_ = true;
-  size_t partition_base_ = 0, tail_ = 0;
+  size_t partition_base_ = 0;
+  // Build rows up to tail_ are taken by a context, and up to tail_published_ emitted.
+  // The copies between them hold tail_bytes_.
+  size_t tail_ = 0, tail_published_ = 0;
+  uint64_t tail_bytes_ = 0;
+  bool emitting_ = false;
   std::optional<BuildStore> chunk_;
   std::optional<Batch> frame_;
   SpillReader build_reader_, probe_reader_;
   std::pmr::vector<std::byte> left_hits_, read_hits_;
-  std::pmr::vector<bool> right_hits_;
+  MatchedBits right_hits_;
   std::optional<SpillFile> previous_hits_, next_hits_;
 };
 
@@ -2899,6 +3175,9 @@ class JoinState {
       sequence_.emplace();
   }
 
+  // A build side that spills tells the source nothing.
+  void SetBounds(const JoinBounds& bounds) { bounds_ = bounds; }
+
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (!built) {
@@ -2906,6 +3185,7 @@ class JoinState {
       // index may consume them.
       auto complete_publish = [&] {
         if (!query.IsTerminal()) {
+          if (bounds_.source && !store_->TellSource(bounds_, query)) return;
           store_->FinishBuild();
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
@@ -3340,19 +3620,19 @@ class JoinState {
     if (local.tail) {
       local.pending = store_->GatherBuildRange(
           budget_, *resource_, [&](size_t row) { return matched_build_.Test(row); },
-          plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result);
+          plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result, query);
       return InvokeResult::Ready;
     }
     if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
-      ExpandUnfiltered(local);
+      ExpandUnfiltered(local, query);
       return InvokeResult::Ready;
     }
     if (local.count && local.lane == 0 && local.next == missing) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
     }
-    Expand(local);
+    Expand(local, query);
     return InvokeResult::Ready;
   }
 
@@ -3513,7 +3793,7 @@ class JoinState {
       if (pair.right != missing) matched_build_.Set(pair.right);
   }
 
-  void ExpandUnfiltered(ProbeContext& p) {
+  void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return ProbeRightMembership(p);
     p.result.clear();
@@ -3538,10 +3818,10 @@ class JoinState {
     }
     if (p.result.empty()) return;
     MarkMatched(p.result);
-    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result, query);
   }
 
-  void Expand(ProbeContext& p) {
+  void Expand(ProbeContext& p, const QueryState& query) {
     auto& candidates = p.candidates;
     candidates.clear();
     p.result.clear();
@@ -3566,7 +3846,7 @@ class JoinState {
     }
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
-      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates, false);
+      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates, query, false);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
     }
     if (right_only) {
@@ -3597,7 +3877,7 @@ class JoinState {
     }
     if (p.result.empty()) return;
     MarkMatched(p.result);
-    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result, query);
   }
 
   std::shared_ptr<BudgetResource> resource_;
@@ -3628,6 +3908,7 @@ class JoinState {
   std::mutex mutex_;
   bool deferred_keys_ = false;
   bool filter_only_ = false;
+  JoinBounds bounds_;
   std::optional<Batch> current_;
   uint32_t position_ = 0;
   uint64_t assigned_ = 0, publish_ = 0;
@@ -3731,7 +4012,8 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
-    std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters) {
+    std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters,
+    JoinBounds bounds) {
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<JoinState> state;
@@ -3750,10 +4032,12 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
         }
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
             r, query.budget(), *plan, contexts);
+        lazy->spill->SetBounds(bounds);
         return;
       }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts);
+      lazy->state->SetBounds(bounds);
     });
     if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());

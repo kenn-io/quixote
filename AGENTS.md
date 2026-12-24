@@ -39,14 +39,17 @@ and ADBC APIs, installed-artifact checks and the short user guide in
 ## Check documentation before committing
 
 Follow [Kit's OKF profile](https://github.com/kenn-io/kit/blob/main/docs/adopting-docs.md).
-Keep existing site metadata and navigation. Update `generated.by` and advance
-`generated.at` in UTC for meaningful edits. Leave the release bundle README
-source and the hashed numeric Parquet fixture unchanged.
+Keep existing site metadata and navigation. In `generated.by`, name who wrote
+the last meaningful change; leave the `generated` line alone if that is the
+same. Do not advance `generated.at` on edits (set it only when adding a new
+page, since `kennlint` still requires the field). Leave the release bundle
+README source and the hashed numeric Parquet fixture unchanged.
 
 Stage new and edited pages, then run `scripts/check-frontmatter.sh` from the
-repository root with Bash and Go 1.27.5. It checks staged Markdown against
-HEAD without building the engine. To run it as a local pre-commit hook, call
-`scripts/check-frontmatter.sh || exit 1` from your existing shell hook.
+repository root with Bash and Go 1.27.5. It checks the frontmatter format of
+staged Markdown without building the engine. To run it as a local pre-commit
+hook, call `scripts/check-frontmatter.sh || exit 1` from your existing shell
+hook.
 
 ## Working rules
 

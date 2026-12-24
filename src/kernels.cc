@@ -2,6 +2,7 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "runtime.h"
 
 namespace quixote::detail {
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
@@ -61,6 +62,7 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
     if (size_) page.reserve(kPageSize);
   }
   pages_.back().push_back(Copy(text, hash));
+  if (text.size() > longest_) longest_ = text.size();
   return static_cast<int64_t>(size_++);
 }
 
@@ -255,6 +257,8 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   if (expr.op == Op::CastPart) return scratch.parts[expr.column];
+  if (++scratch.evaluated % 1024 == 0 && scratch.query && scratch.query->IsTerminal())
+    throw EngineError(ErrorCode::Cancelled, "query cancelled");
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   if (expr.op == Op::TypedNull) {

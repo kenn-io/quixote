@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:36:10Z" }
 ---
 
 # Behavior and limits
@@ -116,7 +116,8 @@ Integer casts check the destination range. Cast to Utf8 for base-ten text.
 
 Two Float32 operands produce Float32 for addition, subtraction, multiplication and
 division. Combining Float32 with another numeric type uses Float64. All other
-divisions, floating-point sums and averages return Float64. Decimal sum uses precision 38 and keeps
+divisions, floating-point sums and averages return Float64. A decimal becomes the nearest
+Float64, in a cast, a comparison, a division and an average. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
 between numeric types; reducing a decimal's scale truncates toward zero. Use
@@ -409,7 +410,9 @@ starts at the first row, and the last digits with it.
 Partitions run on several threads. Without partitions these do as well:
 `row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
 without `DISTINCT` over a frame with a fixed number of rows, and running
-`count`, `min`, `max` and integer or decimal `sum` and `avg`. A running total of
+`count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
+`first_value()` and `last_value()` of all rows so far, unless they return text,
+because one long string could go into every row. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one
@@ -481,6 +484,32 @@ With a `filter`, a join of any kind can leave out its keys, as in
 tests every pair of rows, so its time grows with the product of the two row
 counts, and it keeps its right input in memory as a cross join does. Give at
 least one key where you can.
+
+### The latest row at a time
+
+`trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
+its symbol at or before the trade's time. It keeps every left row once, in its
+order, and the right columns are null where there is no such row. Like a left
+join it also keeps the right key and time, with the suffix, so that you can tell
+how old the match is.
+
+- `within=timedelta(seconds=5)` leaves out matches that lie further away. A
+  distance of exactly five seconds still counts. For an integer time, pass an integer.
+  A distance is a whole number of microseconds, also for times in nanoseconds.
+- `strict=True` leaves out right rows with exactly the same time.
+- `direction="forward"` takes the first row at or after the time instead.
+- Leave out `by` for a single series, or list several columns. Use `left_on`,
+  `right_on`, `left_by` and `right_by` where the names differ.
+
+Neither input has to be sorted. If several right rows share the nearest time, the
+last one in the order of the input counts, or the first one with
+`direction="forward"`. A null in a key or a time matches nothing. The time must be
+a timestamp, date, time of day or integer of the same type on both sides. Keys can
+be integers, strings, bytes, booleans, dates, timestamps and times, but not
+floating-point numbers or decimals.
+
+The right input is held in memory and cannot spill to disk. It is fastest if the
+rows of each series lie together in the order of time, because it is then not sorted.
 
 ## Execution and lifetimes
 

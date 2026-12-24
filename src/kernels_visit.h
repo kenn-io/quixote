@@ -169,10 +169,6 @@ inline bool IsBooleanOperator(Op op) noexcept {
          op == Op::IsNull || op == Op::IsNotNull;
 }
 
-inline bool IsValid(const Vector& value, uint64_t row) noexcept {
-  return !value.validity || bits::GetBit(value.validity, value.offset + row);
-}
-
 // The first row whose value failed. With `strict`, a row where either side is null does not count.
 std::optional<uint64_t> FirstError(const Vector& left, const Vector& right, uint64_t count, Selection selection,
                                    bool strict);

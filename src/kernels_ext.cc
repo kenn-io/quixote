@@ -12,8 +12,7 @@
 namespace quixote::detail {
 namespace {
 double Number(Int128 v, Type t) {
-  if (t.is_floating()) return FloatValue(v, t);
-  return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
+  return t.is_floating() ? FloatValue(v, t) : DecimalToFloat64(v, t.scale());
 }
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
@@ -328,7 +327,20 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
+  if (EvaluateIntegers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
+  if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {
+    // This cast always works, so a row needs nothing but its number.
+    const int scale = type.scale();
+    for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
+      const auto i = selected ? (*selected)[j] : j;
+      const bool valid = !left.validity || bits::GetBit(left.validity, left.offset + i);
+      if (validity) bits::SetBitTo(validity, i, valid);
+      if (valid && !(left.errors && bits::GetBit(left.errors, i)))
+        out.values[i] = std::bit_cast<int64_t>(DecimalToFloat64(ReadLane(left, i), scale));
+    }
+    return;
+  }
   for (uint64_t j = 0; j < (selected ? selected->size() : count); ++j) {
     const auto i = selected ? (*selected)[j] : j;
     const bool valid = (!left.validity || bits::GetBit(left.validity, left.offset + i)) &&
@@ -428,6 +440,10 @@ void MergeCollected(const BoundExpr& e, Accumulator& state, AggregateStorage& st
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
                         DecimalSum* wide, AggregateStorage& aggregate_storage, KeptStrings* kept) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
+  if (e.op == Op::KeepNumber) {
+    if (RankedNumber next; RankedNumbers(e, v).Read(row, next)) KeepNumber(a, *wide, next);
+    return;
+  }
   if (StoresBytes(e.op)) {
     if (!Collects(v, row)) return;
     // Count the value last: growing the storage can exceed the budget.
@@ -479,6 +495,8 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, Aggrega
                    const Accumulator& b, const DecimalSum* other, const AggregateStorage& source, KeptStrings* kept) {
   if (!b.count) return;
   if (StoresBytes(e.op)) return MergeCollected(e, a, aggregate_storage, source.strings[b.sum], b.count);
+  if (e.op == Op::KeepNumber)
+    return KeepNumber(a, *wide, {other->high, static_cast<Int128>(other->low), b.sum != 0}, b.count);
   if (e.type.has_byte_offsets() || e.type.is_nested()) {
     UpdateStringExtremum(e, source.strings[b.sum], a, aggregate_storage, kept);
   } else if (IsVariance(e.op)) {
@@ -517,20 +535,11 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
     }
     return std::bit_cast<int64_t>(variance);
   }
+  if (e.op == Op::KeepNumber) return static_cast<Int128>(wide->low);
   if (e.op != Op::Avg) return Stored(e, a, wide);
-  double sum = std::bit_cast<double>(a.sum);
-  if (!e.left->type.is_floating() && !wide) {
-    sum = static_cast<double>(AverageTotal(a, *storage, e.left->type));
-  } else if (!e.left->type.is_floating()) {
-    const bool negative = (wide->high >> 127) != 0;
-    UInt128 lo = wide->low, hi = wide->high;
-    if (negative) {
-      lo = -lo;
-      hi = ~hi + (lo == 0);
-    }
-    sum = (negative ? -1. : 1.) * (std::ldexp(static_cast<double>(hi), 128) + static_cast<double>(lo));
-    sum /= static_cast<double>(DecimalPower(e.left->type.scale()));
-  }
-  return std::bit_cast<int64_t>(sum / a.count);
+  if (e.left->type.is_floating()) return std::bit_cast<int64_t>(std::bit_cast<double>(a.sum) / a.count);
+  DecimalSum sum;
+  if (!wide) sum.Add(AverageTotal(a, *storage, e.left->type));
+  return std::bit_cast<int64_t>((wide ? *wide : sum).Average(a.count, e.left->type.scale()));
 }
 }  // namespace quixote::detail

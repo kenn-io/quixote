@@ -495,11 +495,20 @@ std::optional<Expr> EvaluateConstant(const Session& session, Expr expr, Type tar
   if (node.op == detail::Op::Literal && node.type == target_type) return expr;
   auto plan = detail::BindSelect(detail::BindInput({}), {expr.Cast(target_type)});
   const auto session_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
-  const auto limit = max_string_bytes ? std::min<uint64_t>(session_limit, kMaxFoldBudgetBytes) : session_limit;
+  // Planning takes this memory outside of the runtime's limit, so there is a small one for each constant.
+  const auto limit = std::min<uint64_t>(session_limit, kMaxFoldBudgetBytes);
   auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), limit);
   detail::BudgetResource resource(budget);
   detail::KernelScratch scratch(&resource);
-  auto batch = detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
+  const auto batch = [&] {
+    try {
+      return detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit || session_limit <= limit) throw;
+      throw EngineError(ErrorCode::ResourceLimit, "a constant takes more than " + std::to_string(limit >> 20) +
+                        " MiB to compute while the statement is planned");
+    }
+  }();
   const auto col = detail::Columns(batch).front();
   const auto vec = detail::ColumnVector(target_type, col);
   if (vec.validity && !(vec.validity[0] & 1)) {

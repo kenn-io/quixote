@@ -441,6 +441,12 @@ class Query:
              left_on: str | Sequence[str] | None = None, right_on: str | Sequence[str] | None = None,
              how: Literal["inner", "left", "right", "full", "semi", "anti", "right_semi", "right_anti", "cross"] = "inner",
              filter: Expr | None = None, suffix: str = "_right") -> Query: ...
+    def asof_join(self, other: Query, on: str | None = None, *, by: str | Sequence[str] | None = None,
+                  left_on: str | None = None, right_on: str | None = None,
+                  left_by: str | Sequence[str] | None = None, right_by: str | Sequence[str] | None = None,
+                  direction: Literal["backward", "forward"] = "backward",
+                  within: int | _timedelta | tuple[int, str] | None = None, strict: bool = False,
+                  suffix: str = "_right") -> Query: ...
     @overload
     def limit(self, rows: int, offset: int = 0) -> Query: ...
     @overload

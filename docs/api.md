@@ -2,7 +2,7 @@
 type: Reference
 title: "Queries"
 description: "Query nullable columns with filters, projections and scalar or grouped aggregates."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T15:10:18Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:19:44Z" }
 ---
 
 # Queries
@@ -154,6 +154,15 @@ the leaf's filter: ranges with `BindIntegerRange`, equal and unequal texts with
 error, since a skipped row would hide it. Conditions that contradict each other are left
 out down to one that is true of every row that passes. It sends none when the readers have different
 filter stages. The plan keeps its filter.
+
+With `SourceOptions::allow_join_bounds`, a join also gives the range of its keys. A join
+builds its right side before the left one starts. If a key comes straight from a column of
+the host's table (`FindProbeKey`), the join writes its smallest and largest value into the
+`SourceBounds` of this execution, before it opens the gate for that side. The source adds
+them to the filters when it opens, or does not open if no row can match. `PruneColumns`
+makes `SourceBounds` only if the table has a single reader: another one may need the rows
+that find no match. Parquet scans use the same path through `JoinFilters`, which hold more
+than a range.
 
 Failure discards unpublished output and drains accepted work before surfacing
 the first exception. Already handed-off batches remain valid. Foreign callbacks

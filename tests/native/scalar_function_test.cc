@@ -6,6 +6,7 @@
 // with either, and a refused one must be valid with abs(), or its error proves nothing.
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -47,6 +48,7 @@ const Schema kInput{{{"id", Type::Int64, false, {}}, {"x", Type::Int64, true, {}
 const Schema kResult{{{"result", Type::Int64, true, {}}}, {}};
 // What the host gets when it sees column x of every row of the table t, sorted.
 const Cells kEveryX{{}, -5, -2, 0, 3, 3};
+const Schema kStepInput{{{"x", Type::Int64, true, {}}}, {}};
 
 // The host's side: what it was asked, over all executions.
 struct Host {
@@ -563,12 +565,100 @@ void ACancelDuringOpenPreventsTheCall() {
   CHECK(code == ErrorCode::Cancelled && calls == 0);
 }
 
-// A cancel hook that the next thread to wake the runtime runs, whatever that thread is doing:
-// another thread cancels two queries, and the hook of the first one keeps it busy.
+// Gives one batch. What happens then and at a cancel is up to the test.
+class OneBatchSource : public BatchSource {
+ public:
+  OneBatchSource(Batch batch, std::function<void()> at_end, std::function<void()> on_cancel)
+      : schema_(batch.schema()), batch_(std::move(batch)), at_end_(std::move(at_end)), on_cancel_(std::move(on_cancel)) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (!batch_) at_end_();
+    return std::exchange(batch_, std::nullopt);
+  }
+  void RequestCancel() noexcept override { on_cancel_(); }
+
+ private:
+  Schema schema_;
+  std::optional<Batch> batch_;
+  std::function<void()> at_end_, on_cancel_;
+};
+
+void ALateCancelPreventsTheCall() {
+  // A cancel marks the query and then tells its sources and calls, one after the other. Here the
+  // source holds it up until the open has ended.
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20), other(runtime, 16 << 20);
+  const Batch row = FixtureBatch(kStepInput, {{1}});
+  std::latch opening{1}, release{1}, telling{1}, ended{1};
+  std::atomic<int> calls{0};
+  session.RegisterQuery("t", session.FromSource(std::make_shared<OneBatchSource>(
+      row, [] {}, [&] { telling.count_down(); ended.wait(); })));
+  session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
+    opening.count_down();
+    release.wait();
+    return std::make_shared<Scripted>([&](const Batch& arguments) {
+      ++calls;
+      return arguments;
+    });
+  });
+  other.RegisterTable("t", Table::FromBatches(kStepInput, {row}));
+  other.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [] {
+    return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
+  });
+  auto query = session.Sql("SELECT acme_slow(x) FROM t");
+  std::optional<ErrorCode> code;
+  std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
+  opening.wait();
+  std::thread canceller([&] { session.Cancel(); });
+  telling.wait();
+  release.count_down();
+  // The only I/O thread makes this call when it is done with the first query.
+  CHECK(other.Sql("SELECT acme_same(x) FROM t").Collect().num_rows() == 1);
+  ended.count_down();
+  canceller.join();
+  reader.join();
+  CHECK(code == ErrorCode::Cancelled && calls == 0);
+}
+
+void AWaitingSourceLeavesTheThreadToTheCalls() {
+  // One thread makes the calls and reads the source, which waits after its first row. That row is
+  // enough, so the source must not be read again before both calls are made.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  const auto open = [](const ScanRequest&) {
+    const auto cancelled = std::make_shared<std::latch>(1);
+    return std::make_unique<OneBatchSource>(FixtureBatch(kStepInput, {{1}}), [cancelled] { cancelled->wait(); },
+                                            [cancelled] { cancelled->count_down(); });
+  };
+  session.RegisterQuery("t", session.FromSource(kStepInput, open));
+  session.RegisterQuery("u", session.FromSource(kStepInput, open));
+  for (const char* name : {"acme_first", "acme_second"}) {
+    session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] {
+      return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
+    });
+  }
+  for (const char* sql : {"SELECT y FROM (SELECT acme_second(acme_first(x)) AS y FROM t) WHERE y > 0 LIMIT 1",
+                          "SELECT acme_second(acme_first(x)) FROM t UNION ALL SELECT x FROM u LIMIT 1"})
+    CHECK(session.Sql(sql).Collect().num_rows() == 1);
+}
+
+// A cancel hook that waits for the next CPU task to end: another thread cancels two queries, and the hook of
+// the first one keeps it busy. All workers must be busy too, or one of them runs the second hook at once.
+// With `take_io`, this takes the only I/O worker.
 class HookInLine {
  public:
-  HookInLine(const std::shared_ptr<Runtime>& runtime, std::function<void()> hook)
-      : session_(runtime, 8 << 20), hook_(std::move(hook)) {
+  HookInLine(const std::shared_ptr<Runtime>& runtime, bool take_io, std::function<void()> hook)
+      : session_(runtime, 8 << 20), reading_(runtime, 1 << 20), hook_(std::move(hook)) {
+    if (take_io) {
+      std::latch read{1};
+      reader_ = detail::RuntimeAccess::Start(reading_, [&, this, started = false](
+                                                           detail::QueryState& state, std::size_t context) mutable {
+        if (std::exchange(started, true)) return detail::InvokeResult::Finished;
+        state.StartIO(context, [&read, this] { read.count_down(); release_.wait(); });
+        return detail::InvokeResult::Waiting;
+      });
+      read.wait();
+    }
     queries_.push_back(Start([this] { busy_.count_down(); release_.wait(); }));
     queries_.push_back(Start([this] {
       hook_();
@@ -576,6 +666,8 @@ class HookInLine {
       ran_.count_down();
     }));
   }
+  // The read needs a CPU worker to end, so the test has to let one go before.
+  ~HookInLine() { if (reader_) (void)Result(*reader_); }
   void Cancel() {
     canceller_ = std::thread([this] { session_.Cancel(); });
     busy_.wait();
@@ -601,15 +693,15 @@ class HookInLine {
     }, {}, std::move(hook));
   }
 
-  Session session_;
+  Session session_, reading_;
   std::function<void()> hook_;
   std::latch busy_{1}, ran_{1}, release_{1};
+  std::shared_ptr<detail::QueryState> reader_;
   std::thread::id thread_;
   std::thread canceller_;
   std::vector<std::shared_ptr<detail::QueryState>> queries_;
 };
 
-const Schema kStepInput{{{"x", Type::Int64, true, {}}}, {}};
 // A step of its own, with a channel in front of it.
 struct LoneStep {
   explicit LoneStep(std::function<Batch(const Batch&)> evaluate) {
@@ -618,7 +710,7 @@ struct LoneStep {
         "acme_same", {Type::Int64}, Type::Int64,
         [evaluate = std::move(evaluate)] { return std::make_shared<Scripted>(evaluate); }});
     const auto bound = detail::BindCall(detail::BindInput(kStepInput), function, {Col("x")}, "y");
-    step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 8 << 20);
+    step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 2, 8 << 20);
   }
   std::shared_ptr<detail::OutputState> channel = std::make_shared<detail::OutputState>(),
                                        output = std::make_shared<detail::OutputState>();
@@ -626,8 +718,9 @@ struct LoneStep {
 };
 
 void AStepWakesOthersWithoutItsLocks() {
-  // A thread that wakes a query can have to run the cancel hook of any query that is ending, and
-  // the hook can lead to the step that wakes.
+  // The end of the task that wakes a query can have to run the cancel hook of any query that is
+  // ending, and the hook can lead to the step that woke. A wake itself runs no hook, so a lock held
+  // there would not show. This checks that the hook runs after the step and that the queries end.
   for (const bool ended : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
@@ -636,22 +729,22 @@ void AStepWakesOthersWithoutItsLocks() {
     if (ended) lone.channel->finished = true;
     else lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
     lone.channel->producer_blocked = !ended;
-    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
+    HookInLine hook(runtime, true, [&] { lone.step.cancel_sources(); });
 
     std::latch parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
     std::thread::id stepped;
     std::atomic<bool> done{false};
     auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+      if (done) return lone.step.invoke(state, context);
       if (context) {
-        if (!done) parked.count_down();
-        return done ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+        parked.count_down();
+        return detail::InvokeResult::Waiting;
       }
-      if (done) return detail::InvokeResult::Finished;
       stepping.count_down();
       go.wait();
       stepped = std::this_thread::get_id();
       done = true;
-      return lone.step.invoke(state, context);  // The hook hangs if this wakes with a lock it needs.
+      return lone.step.invoke(state, context);
     }, {}, {}, 2);
     parked.wait();
     // Takes the other worker. Then the context above is parked, and nobody else can meet the hook.
@@ -676,7 +769,8 @@ void AStepWakesOthersWithoutItsLocks() {
 
 void AStepFreesBatchesWithoutItsLocks() {
   // Freeing memory that a query gave to its caller wakes the runtime too. A source can pass such
-  // batches on, here one with rows for a call or one without any.
+  // batches on, here one with rows for a call or one without any. As above, a lock held there would
+  // not show. This checks that the hook runs after it, and that the step goes on after both batches.
   for (const bool empty : {false, true}) {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
@@ -691,7 +785,8 @@ void AStepFreesBatchesWithoutItsLocks() {
       freed = std::this_thread::get_id();
       return FixtureBatch(kStepInput, {{1, 2}});
     });
-    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
+    // The call takes the I/O worker, if there is one to make.
+    HookInLine hook(runtime, empty, [&] { lone.step.cancel_sources(); });
     bool done = false;
     auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
       if (std::exchange(done, true)) return detail::InvokeResult::Finished;
@@ -702,7 +797,7 @@ void AStepFreesBatchesWithoutItsLocks() {
         go.wait();
         freed = std::this_thread::get_id();
       }
-      return lone.step.invoke(state, context);  // The hook hangs if this frees with a lock it needs.
+      return lone.step.invoke(state, context);
     });
     ready.wait();
     // Takes every worker that is not in the step. Then nobody else can meet the hook.
@@ -719,6 +814,113 @@ void AStepFreesBatchesWithoutItsLocks() {
     CHECK(!HookInLine::Result(*query) && !HookInLine::Result(*others));
     CHECK(hooked == freed);
   }
+}
+
+void AStepLeavesItsContextFree() {
+  // A call can take forever, and the context that starts it can hold rows for another stage. Here
+  // the call even waits until the only context has had another turn.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 8 << 20);
+  std::latch another_turn{1};
+  LoneStep lone([&](const Batch& arguments) {
+    another_turn.wait();
+    return arguments;
+  });
+  lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
+  int turns = 0;
+  auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+    if (++turns == 1) {
+      (void)lone.step.invoke(state, context);
+      return detail::InvokeResult::Ready;
+    }
+    if (turns == 2) another_turn.count_down();
+    (void)lone.step.invoke(state, context);
+    return lone.output->batch ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+  });
+  CHECK(!HookInLine::Result(*query));
+  CHECK(lone.output->batch && lone.output->batch->num_rows() == 1);
+}
+
+// Its first call waits for Go(), the next ones return, and after `returned` calls one never does.
+// A cancel ends each of these waits.
+class SilentHost {
+ public:
+  explicit SilentHost(int returned) : left_(returned) {}
+  Batch Call(const Batch& arguments) {
+    std::unique_lock lock(mutex_);
+    begun_ = true;
+    changed_.wait(lock, [&] { return go_ || cancelled_; });
+    if (!cancelled_ && left_-- > 0) return arguments;
+    settled_ = true;
+    changed_.notify_all();
+    changed_.wait(lock, [&] { return cancelled_; });
+    throw EngineError(ErrorCode::Cancelled, "stopped");
+  }
+  void Cancel() { Set(cancelled_); }
+  void Go() { Set(go_); }
+  bool begun() { std::lock_guard lock(mutex_); return begun_; }
+  // Until a call that never returns has begun, or the query needs none any more.
+  void WaitUntilSettled() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return settled_ || cancelled_; });
+  }
+
+ private:
+  void Set(bool& flag) {
+    std::lock_guard lock(mutex_);
+    flag = true;
+    changed_.notify_all();
+  }
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  int left_;
+  bool begun_ = false, go_ = false, settled_ = false, cancelled_ = false;
+};
+class SilentEvaluator : public FunctionEvaluator {
+ public:
+  explicit SilentEvaluator(SilentHost& host) : host_(host) {}
+  // An evaluator between two calls is given back without a cancel.
+  ~SilentEvaluator() override { host_.Cancel(); }
+  Batch Evaluate(const Batch& arguments) override { return host_.Call(arguments); }
+  void RequestCancel() noexcept override { host_.Cancel(); }
+
+ private:
+  SilentHost& host_;
+};
+
+void RowsDoNotWaitForACall() {
+  // The rows of the first input are all that the limit needs. The second input reads the calls
+  // twice, so they run once, in front of the query, and one of them never returns. It must not keep
+  // rows of the first input back. AStepLeavesItsContextFree checks the same in one step alone. Here
+  // it depends on the worker that starts the call: without the rule, about every second run hung.
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const Batch pair = FixtureBatch(schema, {{2, 3}});
+  constexpr uint64_t kRows = 6 * 4096;  // six batches of the join, so that some wait for the reader
+  auto runtime = MakeTestRuntime({2, 2, 128 << 20});
+  Session session(runtime, 32 << 20);
+  const auto table = [&](std::vector<Batch> batches) { return session.FromTable(Table::FromBatches(schema, std::move(batches))); };
+  const auto many = table({FixtureBatch(schema, {std::vector<Cell>(kRows, Cell{2})})});
+  session.RegisterQuery("calls", table(std::vector<Batch>(12, pair)));
+  detail::host_call_rows = 2;
+  for (int run = 0; run < 12; ++run) {
+    SilentHost host(4 + run % 3);
+    session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] { return std::make_shared<SilentEvaluator>(host); });
+    const auto calls = session.Sql("WITH c AS (SELECT acme_wait(x) AS x FROM calls) SELECT x FROM c");
+    const auto matching = [&](const Query& rows) { return rows.Join(calls, {"x"}, {"x"}, JoinType::LeftSemi); };
+    auto stream = table({pair}).UnionAll(matching(matching(table({pair})))).Join(many, {"x"}, {"x"}, JoinType::Inner)
+                      .Limit(kRows).Stream();
+    // Leaves the rows alone from the first call to the one that never returns, so that the workers
+    // have finished rows in hand when it begins.
+    uint64_t rows = 0;
+    std::optional<Batch> batch;
+    while (!host.begun() && (batch = stream.Next())) rows += batch->num_rows();
+    host.Go();
+    if (host.begun()) host.WaitUntilSettled();
+    while ((batch = stream.Next())) rows += batch->num_rows();
+    CHECK(rows == kRows);
+    session.UnregisterFunction("acme_wait");
+  }
+  detail::host_call_rows = 32768;
 }
 
 void ALimitStopsACallItDoesNotNeed() {
@@ -1057,11 +1259,13 @@ int main() {
       {"lists", ListsOfAGroupReachTheHost},
       {"batches", BatchesStaySmall},                     {"errors", ErrorsFromTheHostReachTheCaller},
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
+      {"late cancel", ALateCancelPreventsTheCall},       {"waiting source", AWaitingSourceLeavesTheThreadToTheCalls},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
       {"wake", AStepWakesOthersWithoutItsLocks},
       {"free", AStepFreesBatchesWithoutItsLocks},
+      {"context", AStepLeavesItsContextFree},          {"finished rows", RowsDoNotWaitForACall},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},
 #endif

@@ -689,12 +689,14 @@ class Parser {
     DepthGuard guard(depth_, Peek().pos);
     std::vector<CteAst> ctes;
     if (MatchKw("with")) {
-      if (MatchKw("recursive")) Fail(Peek().pos, "WITH RECURSIVE is not supported", ErrorCode::NotImplemented);
+      const bool recursive = MatchKw("recursive");
       do {
         CteAst cte;
+        cte.recursive = recursive;
         cte.pos = Peek().pos;
         cte.name = ParseIdent();
         if (AtSym("(")) cte.column_aliases = ParseColumnAliasList();
+        if (recursive && AtKw("using")) Fail(Peek().pos, "USING KEY is not supported", ErrorCode::NotImplemented);
         ExpectKw("as");
         if (MatchKw("materialized") || (MatchKw("not") && MatchKw("materialized"))) {}
         ExpectSym("(");
@@ -772,6 +774,22 @@ class Parser {
     return left;
   }
 
+  // SELECT * FROM `from`, which has `depth`.
+  QueryAst SelectAll(std::shared_ptr<TableRefAst> from, uint32_t depth, Position pos) {
+    SelectAst sel;
+    sel.pos = pos;
+    SelectItemAst star;
+    star.expr.kind = ExprKind::Star;
+    star.expr.pos = pos;
+    sel.items.push_back(std::move(star));
+    sel.from = std::move(from);
+    QueryAst query;
+    query.pos = pos;
+    query.body = std::move(sel);
+    FinalizeQuery(query, depth, 0);
+    return query;
+  }
+
   QueryAst ParseQueryTerm() {
     if (MatchSym("(")) {
       const Position p = Peek().pos;
@@ -788,18 +806,7 @@ class Parser {
       from->parenthesized = true;
       from->subquery = std::make_shared<QueryAst>(std::move(inner));
       SetNesting(*from);
-      SelectAst sel;
-      sel.pos = p;
-      SelectItemAst star;
-      star.expr.kind = ExprKind::Star;
-      star.expr.pos = p;
-      sel.items.push_back(std::move(star));
-      sel.from = std::move(from);
-      QueryAst wrapped;
-      wrapped.pos = p;
-      wrapped.body = std::move(sel);
-      FinalizeQuery(wrapped, inner_depth, 0);
-      return wrapped;
+      return SelectAll(std::move(from), inner_depth, p);
     }
     if (AtKw("values")) return ParseValues();
     if (AtKw("table")) return ParseTableStatement();
@@ -1289,7 +1296,19 @@ class Parser {
       // Parenthesized join tree: FROM (a JOIN b ON ...) or FROM ((SELECT ...) a JOIN b ON ...)
       auto inner = ParseFromClause();
       ExpectSym(")");
-      return inner;
+      if (inner->kind != TableRefKind::Join || inner->comma_join) return inner;
+      auto alias = ParseOptionalTableAlias();
+      if (alias.empty()) return inner;
+      // With an alias the join is one table: (a JOIN b ON ...) AS q is (SELECT * FROM a JOIN b ON ...) AS q.
+      const auto depth = inner->ast_depth;
+      auto ref = std::make_shared<TableRefAst>();
+      ref->kind = TableRefKind::Subquery;
+      ref->pos = p;
+      ref->subquery = std::make_shared<QueryAst>(SelectAll(std::move(inner), depth, p));
+      SetNesting(*ref);
+      ref->alias = std::move(alias);
+      if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+      return ref;
     }
     // DuckDB-style Parquet file, directory, or glob literal: FROM 'data/*.parquet' [AS alias]
     if (Peek().kind == TokKind::String) {
@@ -1922,6 +1941,8 @@ class Parser {
         expr = ParseTypeRef(Peek().pos, std::move(expr));
       } else if (MatchSym("[")) {
         expr = ParseSubscript(std::move(expr));
+      } else if (MatchSym(".")) {
+        expr = ParseFieldAccess(std::move(expr));
       } else {
         break;
       }
@@ -1960,6 +1981,29 @@ class Parser {
     ExpectSym("}");
     FinalizeExpr(fields);
     return fields;
+  }
+
+  // value.name, after the dot.
+  QUIXOTE_OWN_FRAME ExprAst ParseFieldAccess(ExprAst&& value) {
+    const Position p = Peek().pos;
+    if (AtSym("*")) Fail(p, "a value has no '.*'; name the fields, as in (value).a, (value).b");
+    std::string name = ParseIdent();
+    if (AtSym("(")) Fail(p, "a function is not called with a dot; write " + name + "(value)");
+    return FieldAst(std::move(value), std::move(name), p);
+  }
+
+  QUIXOTE_OWN_FRAME ExprAst FieldAst(ExprAst value, std::string name, Position p) {
+    ExprAst field;
+    field.kind = ExprKind::String;
+    field.pos = p;
+    field.text = std::move(name);
+    ExprAst access;
+    access.kind = ExprKind::Call;
+    access.pos = value.pos;
+    access.text = "struct_field";
+    SetArgs(access, std::move(value), std::move(field));
+    FinalizeExpr(access);
+    return access;
   }
 
   // value[a], or value[a:b] where either end can be left out, after the bracket.
@@ -2359,19 +2403,10 @@ class Parser {
         // Handle deeper dot chains (e.g. t.struct_col.field) as struct_field calls
         size_t dot_links = 0;
         while (MatchSym(".")) {
-          CountChain(dot_links, Peek().pos);
+          const Position at = Peek().pos;
+          CountChain(dot_links, at);
           std::string field = ParseIdent();
-          ExprAst access;
-          access.kind = ExprKind::Call;
-          access.pos = p;
-          access.text = "struct_field";
-          ExprAst fname;
-          fname.kind = ExprKind::String;
-          fname.pos = p;
-          fname.text = std::move(field);
-          SetArgs(access, std::move(col), std::move(fname));
-          FinalizeExpr(access);
-          col = std::move(access);
+          col = FieldAst(std::move(col), std::move(field), at);
         }
         return col;
       }

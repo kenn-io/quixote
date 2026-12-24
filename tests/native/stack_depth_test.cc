@@ -2,6 +2,7 @@
 // SQL that nests deeply either runs or fails with an error, also on a thread with a small
 // stack. A crash of this program is the failure it looks for.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <functional>
 #include <iterator>
@@ -84,6 +85,9 @@ const std::vector<Form>& Forms() {
       {"or", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " OR ", [](size_t i) { return "k = " + std::to_string(i); }); }, 5000},
       {"and", [](size_t n) { return "SELECT k FROM t WHERE " + Join(n + 1, " AND ", [](size_t i) { return "k <> " + std::to_string(i + 9); }); }, 900},
       {"case", [](size_t n) { return "SELECT CASE " + Join(n + 1, " ", [](size_t i) { return "WHEN k = " + std::to_string(i) + " THEN 1"; }) + " END FROM t"; }, 200},
+      {"simple case", [](size_t n) { return "SELECT " + Repeat("CASE k WHEN 1 THEN ", n) + "k" + Repeat(" ELSE k END", n) + " FROM t"; }, 20},
+      {"concat_ws", [](size_t n) { return "SELECT " + Repeat("concat_ws(',', ", n) + "'a'" + Repeat(", k)", n) + " FROM t"; }, 20},
+      {"in", [](size_t n) { return "SELECT " + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + " FROM t"; }, 10},
       {"parentheses", [](size_t n) { return "SELECT " + Repeat("(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
       {"calls", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t"; }, 20},
       {"not", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("NOT ", n) + "k = 1"; }, 100},
@@ -91,6 +95,8 @@ const std::vector<Form>& Forms() {
       {"exists", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("EXISTS (SELECT 1 FROM t WHERE ", n) + "k = 1" + Repeat(")", n); }, 8},
       {"lateral", [](size_t n) { return "SELECT z.k FROM t a, LATERAL (SELECT a.k" + Repeat(" + 1", n) + " AS k) z"; }, 100},
       {"lateral after joins", [](size_t n) { return "SELECT z.k FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }) + ", LATERAL (SELECT b.k FROM t b WHERE b.k < a.k) z"; }, 20, 100},
+      {"lateral after lateral", [](size_t n) { return "SELECT t.k FROM t" + Join(n, "", [](size_t i) { return ", LATERAL (SELECT 1 AS x) a" + std::to_string(i); }) + " WHERE t.k > 0"; }, 10, 60},
+      {"case with many branches", [](size_t n) { return "SELECT " + Join(n / 100 + 1, "", [n](size_t) { return "CASE" + Repeat(" WHEN false THEN 1", std::min<size_t>(n, 100)) + " ELSE "; }) + "1 % 0" + Repeat(" END", n / 100 + 1) + " FROM t WHERE k < 0"; }, 90},
       {"correlated comparison", [](size_t n) { return "SELECT k FROM t a WHERE a.k > (SELECT min(b.k) FROM t b WHERE b.k <> a.k" + Repeat(" + 1", n) + ")"; }, 100},
       {"conditions of an outer join", [](size_t n) { return "SELECT a.k FROM t a LEFT JOIN t b ON a.k < b.k" + Join(n, "", [](size_t i) { return " AND a.k + b.k <> " + std::to_string(i + 9); }); }, 1500},
       {"ordered aggregates", [](size_t n) { return "SELECT list(k ORDER BY k" + Repeat(" + 1", n) + ") FILTER (WHERE k" + Repeat(" + 1", n) + " > 0), median(k" + Repeat(" + 1", n) + ") FROM t"; }, 100},
@@ -102,9 +108,45 @@ const std::vector<Form>& Forms() {
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
       {"cube", [](size_t n) { return "SELECT count(*) FROM t GROUP BY CUBE(" + Join(n, ", ", [](size_t i) { return "k + " + std::to_string(i); }) + ")"; }, 10, 10},
       {"tables that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT coalesce(k, 1) AS k FROM c" + std::to_string(i) + ")"; }) + " SELECT k FROM c" + std::to_string(n); }, 2000},
+      {"recursions that read one another", [](size_t n) { return "WITH RECURSIVE c0(k) AS (SELECT 1 UNION SELECT k + 1 FROM c0 WHERE k < 3)" + Join(n, "", [](size_t i) { const auto x = "c" + std::to_string(i + 1); return ", " + x + "(k) AS (SELECT k FROM c" + std::to_string(i) + " UNION SELECT k + 1 FROM " + x + " WHERE k < 3)"; }) + " SELECT k FROM c" + std::to_string(n); }, 15, 100},
+      {"recursions in each other's last part", [](size_t n) { return "SELECT k FROM (" + Join(n, "", [](size_t i) { const auto x = "r" + std::to_string(i); return "WITH RECURSIVE " + x + "(k) AS (SELECT 1 UNION SELECT k + 1 FROM " + x + " WHERE k < 3 AND k < ("; }) + "SELECT 4" + Join(n, "", [&](size_t i) { return ")) SELECT max(k) + 1 AS k FROM r" + std::to_string(n - 1 - i); }) + ") q"; }, 5, 30},
       {"limits that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT k FROM c" + std::to_string(i) + " LIMIT 9)"; }) + " SELECT k FROM c" + std::to_string(n); }, 300, 300},
   };
   return forms;
+}
+
+// Forms that fail at their innermost level, so that the error passes through all the others. On Windows a handler
+// runs on top of the function that threw.
+const std::vector<Form>& FailingForms() {
+  static const std::vector<Form> forms = {
+      {"call outside of the groups", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "k" + Repeat(")", n) + " FROM t GROUP BY k * 2"; }, 0},
+      {"add outside of the groups", [](size_t n) { return "SELECT k" + Repeat(" + 1", n) + " FROM t GROUP BY k * 2"; }, 0},
+      {"case outside of the groups", [](size_t n) { return "SELECT " + Repeat("CASE WHEN true THEN ", n) + "k" + Repeat(" END", n) + " FROM t GROUP BY k * 2"; }, 0},
+      {"having outside of the groups", [](size_t n) { return "SELECT count(*) FROM t GROUP BY k * 2 HAVING " + Repeat("abs(", n) + "k" + Repeat(")", n) + " > 0"; }, 0},
+      {"aggregate in an aggregate", [](size_t n) { return "SELECT sum(" + Repeat("abs(", n) + "sum(k)" + Repeat(")", n) + ") FROM t"; }, 0},
+      {"filter of a call", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "nope(k)" + Repeat(") FILTER (WHERE true)", n) + " FROM t"; }, 0},
+      {"with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT nope FROM t" + Repeat(") SELECT * FROM a", n); }, 0},
+      {"recursive with, first part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (", n) + "SELECT nope FROM t" + Repeat(" UNION ALL SELECT k + 1 FROM a WHERE k < 3) SELECT * FROM a", n); }, 0},
+      {"recursive with, last part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT 1 UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0},
+      // The type of the NULL is guessed at each level, so the statement is planned many times.
+      {"recursive with, untyped NULL", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT NULL UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0, 20},
+      {"file of a parameter", [](size_t n) { return "SELECT * FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
+      {"file of a parameter beside", [](size_t n) { return "SELECT 1" + Repeat(" + ?", 300) + " FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
+      {"file of a parameter in with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT * FROM read_parquet(?)" + Repeat(") SELECT * FROM a", n); }, 0},
+      {"cast of a text", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "CAST('x' AS BIGINT)" + Repeat(")", n) + " FROM t"; }, 0},
+  };
+  return forms;
+}
+
+// `sql` with a column that does not exist in the place of k.
+std::string WithUnknownColumn(const std::string& sql) {
+  const auto letter = [&](size_t i) { return i < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_'); };
+  std::string out;
+  for (size_t i = 0; i < sql.size(); ++i) {
+    if (sql[i] == 'k' && !letter(i + 1) && (i == 0 || !letter(i - 1))) out += "nope";
+    else out += sql[i];
+  }
+  return out;
 }
 
 // The same with calls of the host function same(), each of which becomes a step of the plan.
@@ -224,9 +266,34 @@ bool IsDepthError(std::string_view text) {
   return false;
 }
 
+// Runs every form at every size with an error at the innermost level. All that matters is that `run` returns.
+void RunFailing(const char* api, const std::function<std::string(const std::string&)>& run) {
+  const auto all = [&](const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& change) {
+    for (const auto& form : forms) {
+      std::fprintf(stderr, "%s, failing %s:", api, form.name);
+      size_t failed = 0;
+      for (size_t size : kSizes) {
+        if (size > form.most || (kSanitized && size > 150)) break;
+        std::fprintf(stderr, " %zu", size);
+        std::fflush(stderr);
+        failed += !run(change(form.sql(size))).empty();
+      }
+      std::fprintf(stderr, ", %zu failed\n", failed);
+    }
+  };
+  all(FailingForms(), [](const std::string& sql) { return sql; });
+  all(Forms(), WithUnknownColumn);
+  // Here the first part is complete, and is destroyed after the second one has failed.
+  all({{"simple case, else", [](size_t n) { return "SELECT CASE k WHEN 1 THEN " + Repeat("CASE k WHEN 1 THEN ", n) + "k" + Repeat(" ELSE k END", n) + " ELSE nope END FROM t"; }, 0},
+       {"concat_ws, last", [](size_t n) { return "SELECT concat_ws(',', " + Repeat("concat_ws(',', ", n) + "k" + Repeat(", k)", n) + ", nope) FROM t"; }, 0},
+       {"in, last", [](size_t n) { return "SELECT true IN (" + Repeat("(true IN (", n) + "k = 1" + Repeat(", k = 2))", n) + ", nope) FROM t"; }, 0}},
+      [](const std::string& sql) { return sql; });
+}
+
 // Runs every form at every size through `run`, which returns the error or an empty string.
 void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run) {
   for (const auto& form : forms) {
+    std::fprintf(stderr, "%s, %s\n", api, form.name);
     for (size_t size : kSizes) {
       if (size > form.most || (kSanitized && size > 150)) break;
       const auto error = run(form.sql(size));
@@ -281,7 +348,45 @@ void SessionTest() {
   };
   RunForms("session", Forms(), run);
   RunForms("session", HostForms(), run);
+  RunFailing("session", [&](const std::string& sql) -> std::string {
+    try { (void)session.Sql(sql); } catch (const EngineError& e) { return e.what(); }
+    return {};
+  });
   RunMixed("session", run);
+}
+
+// The conditions of WHERE go down through a chain of LATERAL by a second recursion, on top of the first. A small stack
+// ends the first one before the second can overflow, so this takes a larger one, and all sizes around its limit.
+void LateralChainTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  (void)session.Execute("CREATE TABLE t (k BIGINT)");
+  size_t planned = 0, refused = 0;
+  for (size_t size = 20; size < 700; size += size < 100 ? 40 : 7) {
+    std::string sql = "SELECT t.k FROM t";
+    for (size_t i = 0; i < size; ++i) sql += ", LATERAL (SELECT 1 AS x) a" + std::to_string(i);
+    try {
+      (void)session.Sql(sql + " WHERE t.k > 0");
+      ++planned;
+    } catch (const EngineError& e) {
+      CHECK(IsDepthError(e.what()));
+      ++refused;
+    }
+  }
+  CHECK(planned && refused);
+}
+
+// A program can put selects on top of each other in a loop. The question what a chain of casts can
+// be must not take stack for each of them.
+void CastChainTest() {
+  const auto runtime = Runtime::Make({.cpu_threads = 1});
+  Session session(runtime);
+  (void)session.Execute("CREATE TABLE t (k BIGINT)");
+  auto query = session.Sql("SELECT k FROM t");
+  for (int i = 0; i < 20'000; ++i) query = query.Select({Col("k").Cast(i % 2 ? Type::Int64 : Type::Int32).Alias("k")});
+  std::string error;
+  try { (void)query.Select({Col("k").Modulo(Col("k").Add(Col("k"))).Alias("k")}); }
+  catch (const EngineError& e) { error = e.what(); }
+  CHECK(error.empty() || IsDepthError(error));
 }
 
 void AdbcTest() {
@@ -326,6 +431,7 @@ void AdbcTest() {
   CHECK(run("CREATE TABLE t (k BIGINT)", false).empty() && run("INSERT INTO t VALUES (1), (2), (3)", false).empty());
   RunForms("adbc", Forms(), [&](const std::string& sql) { return run(sql, true); });
   RunMixed("adbc", [&](const std::string& sql) { return run(sql, true); });
+  RunFailing("adbc", [&](const std::string& sql) { return run(sql, true); });
   CHECK(driver.ConnectionRelease(&connection, &error) == ADBC_STATUS_OK);
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);
   if (driver.release) CHECK(driver.release(&driver, &error) == ADBC_STATUS_OK);
@@ -440,6 +546,8 @@ int main() {
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
+  OnSmallStack(LateralChainTest, 2 * kSmallStack);
+  OnSmallStack(CastChainTest);
   OnSmallStack(AdbcTest);
   return 0;
 }

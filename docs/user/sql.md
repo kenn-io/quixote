@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:35:57Z" }
 ---
 
 # SQL
@@ -134,6 +134,9 @@ each statement takes effect when it finishes; a later failure does not undo it.
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
+
+Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
+from a `NOT NULL` column.
 
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
 scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
@@ -393,6 +396,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - A `SELECT` item can use the alias of an earlier one, and `WHERE`, `HAVING`,
   `QUALIFY` and expressions in `ORDER BY` or `DISTINCT ON` can use any of them:
   `SELECT price * qty AS total, total * 0.2 AS tax FROM sales WHERE total > 10`.
+- A list of column names after an alias can be shorter than the columns. In
+  `FROM sales AS s(day)` the other columns keep their names. The same holds for
+  `WITH s(day) AS (...)` and `CREATE VIEW s(day) AS ...`.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
@@ -416,6 +422,9 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 
 - For a struct column `s`, `s.f` reads its field `f`. It is an error if two joined
   tables have a column `s`, even if only one of the two has fields. Write `t.s.f`.
+- Any other struct value goes in brackets: `(coalesce(s, r)).f`. A list element needs
+  none, as in `items[1].f`. `s['f']` reads the field too. In a map with text keys,
+  `(m).k` is `m['k']`.
 
 Not supported yet: an outer query's alias inside a subquery, as in
 `SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`, and the name of a
@@ -553,6 +562,9 @@ is refused too.
   `FROM t, a JOIN b ON a.k = t.k`. A subquery in `ON` cannot name such a table, as
   in PostgreSQL. Move the condition to the `ON` of the join with that table, or to
   `WHERE` if no outer join is around it.
+- An alias after a join in parentheses makes one table of it:
+  `SELECT q.day FROM (sales JOIN shops USING (shop)) AS q`. The names `sales` and
+  `shops` do not reach outside. If both have a column `id`, the second is `q.id_1`.
 - `NATURAL JOIN` joins on every column name the two tables share. When they share
   none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
   the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
@@ -566,10 +578,50 @@ is refused too.
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
 
-Not supported yet: `WITH RECURSIVE`, `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
+Not supported yet: `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
 the `ON` of an outer join, and an equality between two lists or structs in `ON`.
 `LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
 after a comma.
+
+### Recursive queries
+
+`WITH RECURSIVE` follows a hierarchy or a graph. The part before the last `UNION`
+runs once. The part after it runs in rounds. In each round the name of the
+expression stands for the rows that the round before added, and the query ends
+when a round adds none.
+
+Run `examples/sql_recursive.py` to list everyone below a manager and to follow
+links that go round in a circle:
+
+```python
+--8<-- "examples/sql_recursive.py"
+```
+
+- `UNION` drops a row that is there already, so it ends on data with circles.
+  `UNION ALL` keeps every row and never ends on such data. It stops at a `LIMIT`,
+  or when you cancel it, or at the memory limit.
+- A `LIMIT` after the last part, as in `... UNION ALL SELECT n + 1 FROM r LIMIT 100`,
+  counts all rows, with those of the first part, and ends the recursion. SQLite
+  does the same. DuckDB and PostgreSQL refuse it. `LIMIT` on the query that reads
+  the expression ends it too. Put the last part in parentheses to limit each round.
+- The first part decides on the names and types of the columns, and the values of
+  the last part are cast to them, as in DuckDB. After `SELECT 1`, a column takes
+  `2.5` as 3. Write `SELECT 1::DOUBLE` to keep the fraction. PostgreSQL raises an
+  error instead. A `NULL` in the first part, as in `SELECT id, NULL AS parent`,
+  takes the type of the last part.
+- A part of the query that does not read the expression, such as a filtered or
+  grouped table, runs once, and its rows stay in memory until the end. The rows
+  of a round are still joined to all of them, and a Parquet file without a filter
+  is read again, so each round costs at least one pass over the tables it reads.
+- `UNION` keeps every distinct row in memory. This does not spill to disk.
+- A round takes up to a third of a millisecond on many cores, even for one row. Use
+  `range()` for a series of numbers, and not a recursion that counts one by one.
+- Anywhere but after the last `UNION`, the name means a table or an expression
+  defined before, as in DuckDB.
+
+Not supported yet: `ORDER BY` for all rows of the expression itself, `UNION` with a
+list, struct or map column, `USING KEY`, two expressions that read each other, and a
+recursive query that reads the query around it.
 
 ## Query optimizer
 
@@ -616,6 +668,10 @@ for the per-query numbers and 1 to 64 core scaling.
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
   [Contribute with your agent](contribute.md)).
+- **Large constants.** An argument of `range` or `generate_series` and the
+  default of `lag` or `lead` are computed while SQL plans the statement. That can
+  take up to 16 MiB for each of them, enough for a text of about 3 million
+  characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
   limits are 1,000 levels for a chain of one operator, such as `a + b + c`, just
   under 1,000 `WHEN` branches in a `CASE`, about 125 levels for parentheses and
@@ -626,6 +682,14 @@ for the per-query numbers and 1 to 64 core scaling.
   nested parentheses or 15 nested subqueries. Windows gives a thread 1 MiB. To
   run deeper statements there, start the thread with a larger stack. Python's own
   threads on macOS already have one.
+- **Columns computed from each other.** If each of some 15 nested subqueries or
+  common table expressions uses a computed column of the one before it twice, the
+  query raises an error. With more uses it takes fewer levels, and with fewer
+  levels the query can be slow. This holds only for a column that can fail on a
+  row, such as `a % b`, decimal arithmetic with 38 digits or a cast that can
+  overflow, and for text and structs. `a % 10`, `a // 10` and `a % nullif(b, 0)`
+  are fine. Store the result of an inner query in a table first, and go on from
+  there.
 
 SQL handles large multi-join workloads inside tight memory budgets. Drop down
 to the [Python](python.md) or [C++](cpp.md) plan API when you want manual
