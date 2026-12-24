@@ -139,7 +139,27 @@ bool RunsByRow(const BoundFrame& frame, Op function, Type input) {
     case Op::Avg: return !input.is_floating();
     case Op::Min:
     case Op::Max: return !input.is_nested() && !input.has_byte_offsets();
+    // SimplifyFrame() leaves those that pass over nulls.
+    case Op::FirstValue:
+    case Op::LastValue: return !input.is_nested() && !input.has_byte_offsets();
     default: return false;
+  }
+}
+
+void SimplifyFrame(WindowFunction& function) {
+  const auto* frame = function.frame.get();
+  if (!frame || frame->exclude != WindowFrame::Exclude::None || function.ignore_nulls) return;
+  const bool rows = frame->unit == WindowFrame::Unit::Rows;
+  if (function.op == Op::FirstValue) {
+    // The first row of the partition, if the frame ends at the current row or after it.
+    const bool ends_after = frame->end.kind != FrameEdge::Offset || (rows && frame->end.distance >= 0);
+    if (frame->start.kind == FrameEdge::Unbounded && ends_after) function.frame.reset();
+  } else if (function.op == Op::LastValue && rows && frame->end.kind == FrameEdge::CurrentRow) {
+    // The current row, if the frame does not start after it.
+    if (frame->start.kind == FrameEdge::Offset && frame->start.distance > 0) return;
+    function.op = Op::Lag;
+    function.offset = 0;
+    function.frame.reset();
   }
 }
 
@@ -1138,6 +1158,8 @@ bool WindowFrames::Handles(const WindowFunction& function) {
     case Op::DenseRank: return false;
     case Op::Lag:
     case Op::Lead: return function.ignore_nulls;
+    case Op::LastValue: return function.frame || !function.ignore_nulls;
+    case Op::FirstValue:
     case Op::CountRows:
     case Op::Count:
     case Op::Sum:

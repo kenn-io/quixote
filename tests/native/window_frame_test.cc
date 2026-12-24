@@ -304,6 +304,70 @@ void RunningTotalsAcrossRowRanges() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// The first and the last value of all rows so far, on ranges of five rows. Passing over nulls, a
+// value can come from any range before, and there is none until the first row that has one.
+void FirstAndLastValuesAcrossRowRanges() {
+  using namespace quixote::detail;
+  Scoped steps(sort_step_rows, SortStepRows{.output = 5});
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
+  Session session(runtime, 384 << 20);
+  const auto v = Col("v");
+  using Columns = std::vector<std::vector<Cell>>;
+  for (const auto& [group, first, step] : std::vector<std::array<size_t, 3>>{
+           {1, 0, 1}, {1, 7, 3}, {3, 0, 2}, {3, 13, 11}, {8, 1, 9}, {41, 2, 40}, {1, 99, 1}}) {
+    // Every `group` rows share a key. From row `first` on, one of `step` rows has a value.
+    constexpr size_t rows = 41;
+    std::vector<Cell> keys, values;
+    for (size_t row = 0; row < rows; ++row) {
+      keys.push_back(int64_t(row / group));
+      values.push_back(row >= first && (row - first) % step == 0 ? Cell{int64_t(1000 + row)} : Cell{});
+    }
+    const auto scan = [&](bool last, bool ignore_nulls, bool by_row) {
+      std::vector<Cell> out;
+      for (size_t row = 0; row < rows; ++row) {
+        const auto end = by_row ? row + 1 : std::min(rows, (row / group + 1) * group);
+        Cell found;
+        bool any = false;
+        for (size_t other = 0; other < end; ++other) {
+          if ((ignore_nulls && !values[other]) || (any && !last)) continue;
+          found = values[other];
+          any = true;
+        }
+        out.push_back(found);
+      }
+      return out;
+    };
+    const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {keys, values}, 3, true)});
+    const auto run = [&](std::vector<Expr> functions, WindowFrame frame) {
+      std::vector<Expr> named;
+      for (size_t f = 0; f < functions.size(); ++f) named.push_back(functions[f].Alias("f" + std::to_string(f)));
+      const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({}, {{"k"}}, std::move(named), std::move(frame)).Collect({.profile = true});
+      CHECK(EvaluatedByRows(result.profile()));
+      CHECK(Values(result, 0) == keys && Values(result, 1) == values);
+      Columns out;
+      for (size_t f = 0; f < functions.size(); ++f) out.push_back(Values(result, 2 + f));
+      return out;
+    };
+    const std::vector<Expr> all{v.FirstValue(), v.LastValue(), v.FirstValue(true), v.LastValue(true), v.AnyValue()};
+    const Columns peers{scan(false, false, false), scan(true, false, false), scan(false, true, false),
+                        scan(true, true, false), scan(false, true, false)};
+    const Columns by_row{scan(false, false, true), scan(true, false, true), scan(false, true, true),
+                         scan(true, true, true), scan(false, true, true)};
+    CHECK(run(all, {}) == peers);
+    CHECK(run(all, {WindowFrame::Unit::Rows, {}, 0}) == by_row);
+    for (size_t f = 0; f < all.size(); ++f) {
+      CHECK(run({all[f]}, {}) == Columns{peers[f]});
+      CHECK(run({all[f]}, {WindowFrame::Unit::Rows, {}, 0}) == Columns{by_row[f]});
+    }
+    // The first value is the same wherever the frame ends, if that is not before the current row.
+    CHECK(run({v.FirstValue()}, {WindowFrame::Unit::Rows, {}, 3}) == Columns{by_row[0]});
+    CHECK(run({v.FirstValue()}, {WindowFrame::Unit::Range, {}, {}}) == Columns{by_row[0]});
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // Text as a key, as a column that passes through and as a result, on ranges of five rows. A
 // function that can write one long string in every row must not do so on all contexts at once.
 void TextAcrossRanges() {
@@ -397,6 +461,16 @@ void TextAcrossRanges() {
     std::vector<Text> before{values[0]};
     before.insert(before.end(), values.begin(), values.end() - 1);
     CHECK(texts(two, 3) == before);
+
+    // The first string can go into every row too. The last one up to a row is that of the row itself.
+    const auto so_far = [&](const Expr& function) {
+      return session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({}, {{"o"}}, {function.Alias("out")}, {WindowFrame::Unit::Rows, {}, 0}).Collect({.profile = true});
+    };
+    const auto same = so_far(t.FirstValue()), own = so_far(t.LastValue());
+    CHECK(!EvaluatedByRows(same.profile()) && EvaluatedByRows(own.profile()));
+    CHECK(texts(same, 3) == std::vector<Text>(rows, values[0]));
+    CHECK(texts(own, 3) == values);
   }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
@@ -508,6 +582,7 @@ int main() {
   FramesAcrossPartitionRanges();
   FramesAcrossRowRanges();
   RunningTotalsAcrossRowRanges();
+  FirstAndLastValuesAcrossRowRanges();
   TextAcrossRanges();
   RowRangesKeepFloatingPointBits();
   DistinctFrameExceedsBudget();
