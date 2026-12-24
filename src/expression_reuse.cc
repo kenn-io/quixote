@@ -71,16 +71,22 @@ class Numbering {
            a.value == b.value && a.decimal == b.decimal && a.text == b.text && a.length == b.length &&
            (a.membership == b.membership || (a.membership && b.membership && *a.membership == *b.membership));
   }
-  // Of the ends of the sorted list, as it can be very long.
-  static uint64_t HashOf(const InList& list) {
-    uint64_t hash = list.integers.size() * 31 + list.strings.size();
-    if (!list.integers.empty())
-      hash = hash * 31 + static_cast<uint64_t>(list.integers.front()) * 7 + static_cast<uint64_t>(list.integers.back());
-    if (!list.strings.empty())
-      hash = hash * 31 + std::hash<std::string>{}(list.strings.front()) * 7 + std::hash<std::string>{}(list.strings.back());
+  // Of all values, or lists that differ in one value would all be compared with each other. The copies of an
+  // expression share a list, which can be very long, so it is read once.
+  uint64_t HashOf(const InList& list) {
+    const auto [known, added] = list_hashes_.try_emplace(&list, list.integers.size() * 31 + list.strings.size());
+    auto& hash = known->second;
+    if (!added) return hash;
+    const auto mix = [&](uint64_t value) { hash = (hash ^ value) * 0x9e3779b97f4a7c15ULL; hash ^= hash >> 29; };
+    for (const auto value : list.integers) {
+      mix(static_cast<uint64_t>(value));
+      mix(static_cast<uint64_t>(value >> 64));
+    }
+    for (const auto& value : list.strings) mix(std::hash<std::string>{}(value));
     return hash;
   }
   std::unordered_map<size_t, uint32_t> by_hash_;
+  std::unordered_map<const InList*, uint64_t> list_hashes_;
 };
 }  // namespace
 
