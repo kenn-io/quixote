@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+#include "array_fixture.h"
+#include "query.h"
+#include "runtime_factory.h"
+#include "spill.h"
+#include "utf8.h"
+#include <filesystem>
+#include <numeric>
+
+using namespace quixote;
+using namespace quixote::detail;
+
+namespace {
+constexpr int64_t kRows = 40'000;
+const Schema schema{{{"x", Type::Int64, false}}};
+
+struct Directory {
+  Directory() : path((std::filesystem::temp_directory_path() / "quixote-shared-XXXXXX").string()) {
+    CHECK(mkdtemp(path.data()));
+    path = std::filesystem::canonical(path).string();
+  }
+  ~Directory() { std::filesystem::remove(path); }
+  std::string path;
+};
+
+Query Numbers(const Session& session) {
+  std::vector<Batch> batches;
+  for (int64_t first = 0; first < kRows; first += 1000) {
+    std::vector<Cell> values(1000);
+    std::iota(values.begin(), values.end(), first);
+    batches.push_back(FixtureBatch(schema, {values}));
+  }
+  return session.FromTable(Table::FromBatches(schema, batches));
+}
+// Its rows have to be the same for all readers, so it is evaluated once. They take 640 kB.
+Query Part(const Query& numbers) {
+  return numbers.Window({}, {{"x", true}}, {RowNumber().Alias("n")});
+}
+std::vector<Cell> Range(int64_t first, int64_t end) {
+  std::vector<Cell> values(end - first);
+  std::iota(values.begin(), values.end(), first);
+  return values;
+}
+
+// One reader takes all rows and the other one a few.
+Query TwoReaders(const Query& part) {
+  const auto few = part.Filter(Col("n").Less(Lit(int64_t{100}))).Select({Col("n").Alias("n"), Col("x").Alias("y")});
+  // The join makes a table of the few.
+  return part.Select({Col("x"), Col("n").Alias("m")}).Join(few, {"m"}, {"n"}).Select({Col("x"), Col("y")}).Sort({{"x"}});
+}
+
+void RowsGoToDisk() {
+  const Directory directory;
+  for (const size_t workers : {1, 4}) {
+    // Without a directory the rows do not fit.
+    for (const bool spill : {false, true}) {
+      auto runtime = MakeTestRuntime({workers, 2, 64 << 20, spill ? directory.path : ""});
+      Session session(runtime, 900 << 10);
+      bool failed = false;
+      try {
+        const auto rows = TwoReaders(Part(Numbers(session))).Collect();
+        CHECK(Values(rows, 0) == Range(kRows - 99, kRows) && Values(rows, 1) == Range(kRows - 99, kRows));
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+        failed = true;
+      }
+      CHECK(failed == !spill);
+      const auto stats = runtime->stats();
+      CHECK(!stats.working_live_bytes && !stats.spilled_bytes && (stats.total_spilled_bytes > 0) == spill);
+    }
+    CHECK(std::filesystem::is_empty(directory.path));
+  }
+}
+
+// The same rows without a sort, which would need the disk as well. A limit has to be shared too.
+Query Computed(const Session& session) {
+  return Numbers(session).Select({Lit(kRows - 1).Subtract(Col("x")).Alias("x"), Col("x").Add(Lit(int64_t{1})).Alias("n")}).Limit(kRows);
+}
+
+// There is room for some of the rows, or for none. The others stay in memory, which has enough for them here.
+void AFullDiskIsNoError() {
+  const Directory directory;
+  bool nothing = false, everything = false;
+  for (uint64_t limit = 20 << 10; limit <= 3 << 20; limit += limit / 2) {
+    auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path, limit});
+    Session session(runtime, 2 << 20);
+    const auto rows = TwoReaders(Computed(session)).Collect();
+    CHECK(Values(rows, 0) == Range(kRows - 99, kRows));
+    const auto stats = runtime->stats();
+    CHECK(!stats.working_live_bytes && !stats.spilled_bytes);
+    // It leaves half of the room to others. A frame has a few bytes more than its rows.
+    CHECK(stats.peak_spilled_bytes <= limit / 2 + 1000);
+    nothing = nothing || stats.total_spilled_bytes < 10'000;  // The sort of the result can write its 99 rows.
+    everything = everything || stats.total_spilled_bytes > kRows * 16;
+  }
+  CHECK(nothing && everything);
+}
+
+// A write that fails leaves the frames before it, and the file goes on after them.
+void AFailedWriteKeepsTheFile() {
+  const Directory directory;
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->spill = std::make_shared<SpillDirectory>(directory.path);
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto small = FixtureBatch(schema, {Range(0, 100)}), large = FixtureBatch(schema, {Range(0, 5000)});
+  {
+    SpillFile file(ledger);
+    CHECK(SpillWriter::TryWrite(file, small, budget));
+    const auto size = file.size();
+    ledger->max_spill_bytes = 20'000;
+    CHECK(!SpillWriter::TryWrite(file, large, budget));
+    CHECK(file.size() == size && file.rows() == 100 && ledger->stats().spilled_bytes == size);
+    CHECK(SpillWriter::TryWrite(file, small, budget));
+    SpillReader reader;
+    for (int i = 0; i < 2; ++i) {
+      const auto batch = reader.Next(file, schema, budget);
+      CHECK(batch && Values(Table::FromBatches(schema, {*batch})) == Range(0, 100));
+    }
+    CHECK(!reader.Next(file, schema, budget));
+    // From the second frame on.
+    SpillReader second(size);
+    CHECK(second.Next(file, schema, budget) && !second.Next(file, schema, budget));
+  }
+  CHECK(!ledger->stats().spilled_bytes);
+}
+
+void CancelledAtAnyTime() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  const auto query = TwoReaders(Part(Numbers(session)));
+  for (int wait = 0; wait < 200; ++wait) {
+    auto stream = query.Stream();
+    for (volatile int i = 0; i < wait * 3000; ++i) {}
+    session.Cancel();
+  }
+  CHECK(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes);
+  CHECK(std::filesystem::is_empty(directory.path));
+  CHECK(Values(query.Collect(), 0) == Range(kRows - 99, kRows));
+}
+
+// The first reader ends after a few rows. The other one still gets all of them.
+void AReaderCanStopEarly() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  const auto part = Part(Numbers(session));
+  const auto rows = part.Limit(3).Select({Col("x")}).UnionAll(part.Select({Col("n").Sum().Alias("x")})).Collect();
+  CHECK(Values(rows) == (std::vector<Cell>{kRows - 1, kRows - 2, kRows - 3, kRows * (kRows + 1) / 2}));
+  CHECK(runtime->stats().total_spilled_bytes);
+}
+}  // namespace
+
+int main() {
+  AFailedWriteKeepsTheFile();
+  RowsGoToDisk();
+  AFullDiskIsNoError();
+  CancelledAtAnyTime();
+  AReaderCanStopEarly();
+}

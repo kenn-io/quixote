@@ -200,7 +200,7 @@ all frames. Chain another `window()` to change the partition, ordering or frame.
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
+Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates, set operations and parts of a query that are read several times write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries. No part of the path may be a symbolic link, so on macOS, where the temporary directory lies behind one, pass `os.path.realpath(tempfile.gettempdir())`.
 
 ## Compare two query results
 

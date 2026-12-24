@@ -193,11 +193,23 @@ void SpillFile::Discard() noexcept {
   }
 }
 
+void SpillFile::Truncate(uint64_t size, uint64_t rows) {
+  if (fd_ < 0 || size >= size_) return;
+#if !defined(_WIN32)  // There, each write says where it goes.
+  if (ftruncate(fd_, size) < 0 || lseek(fd_, size, SEEK_SET) < 0) IoError("truncate");
+#endif
+  ledger_->ReleaseSpill(size_ - size, profile_);
+  size_ = size;
+  rows_ = rows;
+}
+
 void SpillFile::Append(std::span<const std::byte> bytes) {
   if (bytes.empty()) return;
   ProfileScope io(profile_, nullptr, ProfilePhase::Spill);
   const auto reserved = bytes.size();
+  no_room_ = true;
   ledger_->ReserveSpill(reserved);
+  no_room_ = false;
   while (!bytes.empty()) {
 #if defined(_WIN32)
     DWORD n = 0;
@@ -205,13 +217,17 @@ void SpillFile::Append(std::span<const std::byte> bytes) {
                            win32::Chunk(bytes.size()), &n) || !n) {
       const auto error = GetLastError();
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
+      no_room_ = error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL;
       WinError("write", error);
     }
 #else
     const auto n = write(fd_, bytes.data(), bytes.size());
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
+      no_room_ = n < 0 && (errno == ENOSPC || errno == EDQUOT);
+      const auto error = errno;
       ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
+      errno = error;
       IoError("write");
     }
 #endif
@@ -252,6 +268,26 @@ void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
 }
 
 void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {
+  WriteFrame(file, batch, budget);
+} catch (...) {
+  file.Discard();
+  throw;
+}
+
+bool SpillWriter::TryWrite(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
+  const auto size = file.size_, rows = file.rows_;
+  file.no_room_ = false;
+  try {
+    WriteFrame(file, batch, budget);
+    return true;
+  } catch (const EngineError&) {
+    file.Truncate(size, rows);
+    if (!file.no_room_) throw;
+    return false;
+  }
+}
+
+void SpillWriter::WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) {
   FrameHash hash;
   auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 32 + 1));
   size_t used = 0;
@@ -331,9 +367,6 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
   put(std::as_bytes(std::span(&checksum, 1)));
   flush();
   file.rows_ += rows;
-} catch (...) {
-  file.Discard();
-  throw;
 }
 
 // One staged read can hold several small frames; consecutive frames share it.

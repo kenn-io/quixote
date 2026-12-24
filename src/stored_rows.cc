@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: MIT
+#include "stored_rows.h"
+
+#include <algorithm>
+#include <deque>
+#include <optional>
+
+#include "nested.h"
+#include "profile.h"
+#include "runtime.h"
+
+namespace quixote::detail {
+namespace {
+uint64_t RangeBytes(const Batch& batch, uint64_t first, uint64_t rows) {
+  uint64_t bytes = 0;
+  for (size_t c = 0; c < Columns(batch).size(); ++c)
+    bytes += ColumnRangeBytes(batch.schema().fields[c].type, Columns(batch)[c], first, rows);
+  return bytes;
+}
+
+// What writing a batch would free. A column of a table that the caller holds takes no memory of the query.
+uint64_t OwnedBytes(const Batch& batch, const QueryBudget& budget) {
+  uint64_t bytes = 0;
+  for (size_t c = 0; c < Columns(batch).size(); ++c)
+    if (const auto& column = Columns(batch)[c]; column.ChargedTo(budget))
+      bytes += ColumnRangeBytes(batch.schema().fields[c].type, column, 0, batch.num_rows());
+  return bytes;
+}
+
+Batch Slice(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const Batch& batch, uint64_t first,
+            uint64_t rows) {
+  if (!first && rows == batch.num_rows()) return batch;
+  const auto source = Columns(batch);
+  std::pmr::vector<Column> columns(source.begin(), source.end(), resource);
+  for (auto& column : columns) column.offset += first;
+  return MakeSinkBatch(budget, batch.schema(), rows, columns);
+}
+
+// Whether there is much room left on disk with so many more bytes. These rows can stay in memory, but a sort or a
+// join that needs the disk later may have no other way.
+bool LeavesRoom(MemoryLedger& ledger, uint64_t bytes) {
+  if (!ledger.max_spill_bytes) return true;
+  std::lock_guard lock(ledger.mutex);
+  return ledger.counters.spilled_bytes + ledger.reserved_spill_bytes + bytes <= ledger.max_spill_bytes / 2;
+}
+
+class RowStore {
+ public:
+  RowStore(std::shared_ptr<OutputState> from, std::shared_ptr<SharedResult> part, Schema schema)
+      : from_(std::move(from)), part_(std::move(part)), schema_(std::move(schema)) {}
+
+  InvokeResult Invoke(QueryState& query, size_t index) {
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock || done_) return InvokeResult::Waiting;
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    ProfileScope scope(part_->output->op);
+    const auto budget = query.budget();
+    if (!resource_) {
+      resource_ = std::make_shared<BudgetResource>(budget);
+      batches_.emplace(resource_.get());
+      Reserve(budget);
+    }
+    const uint64_t frame_bytes = std::min<uint64_t>(kFrameBytes, budget->state()->limit / 32);
+    bool wake_producer = false, took = false;
+    // While a write runs, only as much more as the next one takes.
+    while (!eof_ && (!writing_ || waiting_bytes_ < 2 * frame_bytes)) {
+      std::optional<Batch> batch;
+      {
+        std::lock_guard from_lock(from_->mutex);
+        batch = from_->TakeBatch(&wake_producer);
+        if (!batch) eof_ = from_->finished;
+      }
+      if (!batch) break;
+      took = true;
+      if (!batch->num_rows()) continue;
+      owned_bytes_ += OwnedBytes(*batch, *budget);
+      waiting_bytes_ += RangeBytes(*batch, 0, batch->num_rows());
+      batches_->push_back(std::move(*batch));
+      // The memory that is free now, since other parts of the query grow at the same time.
+      to_disk_ = to_disk_ || owned_bytes_ > budget->state()->Available() / 4;
+      if (to_disk_ && !no_room_ && waiting_bytes_ >= frame_bytes) break;
+    }
+    if (wake_producer) query.Wake();
+    if (to_disk_ && !no_room_ && !writing_ && !batches_->empty() && (eof_ || waiting_bytes_ >= frame_bytes)) {
+      StartWrite(query, index, frame_bytes);
+      return InvokeResult::Ready;
+    }
+    if (eof_ && !writing_ && (!to_disk_ || no_room_ || batches_->empty())) {
+      Finish(budget);
+      return InvokeResult::Finished;
+    }
+    return took ? InvokeResult::Ready : InvokeResult::Waiting;
+  }
+
+ private:
+  static constexpr uint64_t kFrameBytes = 1 << 20, kFrameRows = 32768;
+
+  // Writing a frame needs some memory, just when there is little of it.
+  void Reserve(const std::shared_ptr<QueryBudget>& budget) {
+    try {
+      reserve_ = MutableBuffer::Allocate(budget, std::min<uint64_t>(256 << 10, budget->state()->limit / 64));
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+  }
+
+  // Writes the first rows, about as many as fit into a frame. The batches stay until they are on disk.
+  void StartWrite(QueryState& query, size_t index, uint64_t frame_bytes) {
+    const auto budget = query.budget();
+    writing_ = true;
+    query.StartIO(index, [this, &query, budget, frame_bytes] {
+      reserve_ = {};
+      if (!stored_) stored_ = std::make_shared<StoredRows>(resource_, SpillFile(budget->state()->ledger));
+      auto& file = stored_->file;
+      const auto begin = file.size(), first_row = file.rows();
+      bool room = true;
+      while (room && file.size() - begin < frame_bytes) {
+        std::optional<Batch> frame;
+        uint64_t bytes = 0;
+        {
+          std::lock_guard lock(mutex_);
+          if (batches_->empty()) break;
+          const auto& batch = batches_->front();
+          auto rows = std::min(kFrameRows, batch.num_rows() - first_);
+          while (rows > 1 && (bytes = RangeBytes(batch, first_, rows)) > frame_bytes) rows /= 2;
+          bytes = RangeBytes(batch, first_, rows);
+          frame = Slice(budget, resource_.get(), batch, first_, rows);
+        }
+        room = LeavesRoom(*budget->state()->ledger, bytes) && SpillWriter::TryWrite(file, *frame, budget);
+        if (!room) break;
+        std::optional<Batch> written;  // freed after the lock
+        std::lock_guard lock(mutex_);
+        waiting_bytes_ -= std::min(waiting_bytes_, bytes);
+        first_ += frame->num_rows();
+        if (first_ == batches_->front().num_rows()) {
+          written = std::move(batches_->front());
+          owned_bytes_ -= std::min(owned_bytes_, OwnedBytes(*written, *budget));
+          batches_->pop_front();
+          first_ = 0;
+        }
+      }
+      if (file.size() > begin) stored_->pieces.push_back({begin, file.size() - begin, first_row});
+      Reserve(budget);
+      {
+        std::lock_guard lock(mutex_);
+        no_room_ = !room;
+        writing_ = false;
+      }
+      query.Wake();
+    });
+  }
+
+  void Finish(const std::shared_ptr<QueryBudget>& budget) {
+    done_ = true;
+    reserve_ = {};
+    std::pmr::vector<Batch> rest(resource_.get());
+    rest.reserve(batches_->size());
+    for (auto& batch : *batches_) {
+      rest.push_back(first_ ? Slice(budget, resource_.get(), batch, first_, batch.num_rows() - first_) : std::move(batch));
+      first_ = 0;
+    }
+    batches_.reset();
+    std::lock_guard lock(part_->output->mutex);
+    if (stored_) {
+      stored_->rest = std::move(rest);
+      part_->stored = std::move(stored_);
+    } else {
+      part_->output->table = MakeTable(schema_, resource_, std::move(rest));
+    }
+  }
+
+  std::mutex mutex_;
+  const std::shared_ptr<OutputState> from_;
+  const std::shared_ptr<SharedResult> part_;
+  const Schema schema_;
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<StoredRows> stored_;            // once a row goes to disk
+  std::optional<std::pmr::deque<Batch>> batches_;  // the rows that are not there
+  uint64_t first_ = 0;                             // of the first batch that is not on disk
+  uint64_t owned_bytes_ = 0, waiting_bytes_ = 0;   // of `batches_`, what they take, and what there is to write
+  MutableBuffer reserve_;
+  bool eof_ = false, to_disk_ = false, writing_ = false, no_room_ = false, done_ = false;
+};
+
+class State final : public ScanState {
+ public:
+  State(const Schema& schema, std::shared_ptr<const StoredRows> rows, std::shared_ptr<QueryBudget> budget,
+        const ScanProjection& projection, size_t contexts)
+      : schema_(schema), rows_(std::move(rows)), budget_(std::move(budget)), resource_(budget_),
+        outputs_(projection.outputs), first_(projection.filtering ? projection.filters : projection.outputs) {
+    // Each context holds the piece that it works on. With little memory, fewer of them read.
+    uint64_t largest = 1;
+    for (const auto& piece : rows_->pieces) largest = std::max(largest, piece.bytes);
+    const auto readers = std::clamp<uint64_t>(budget_->state()->Available() / 4 / largest, 1, contexts);
+    contexts_.reserve(readers);
+    while (contexts_.size() < readers) contexts_.push_back(std::make_unique<Context>(&resource_));
+  }
+
+  ScanResult Next(QueryState& query, size_t index, uint64_t max_rows, ScanWork&) override {
+    if (index >= contexts_.size()) return {ScanStatus::Finished, {}, 0, 0};
+    auto& c = *contexts_[index];
+    if (c.frame == c.frames.size()) {
+      c.frames.clear();
+      c.frame = 0;
+      if (c.reader.offset() == c.end) {
+        const auto piece = next_.fetch_add(1, std::memory_order_relaxed);
+        const auto on_disk = rows_->pieces.size();
+        if (piece >= on_disk + rows_->rest.size()) {
+          // No other context looks at the rows after its own end.
+          if (ended_.fetch_add(1, std::memory_order_acq_rel) + 1 == contexts_.size()) rows_.reset();
+          return {ScanStatus::Finished, {}, 0, 0};
+        }
+        if (piece >= on_disk) {
+          c.frames.push_back(rows_->rest[piece - on_disk]);
+          c.row = rows_->file.rows();
+          for (size_t i = 0; i < piece - on_disk; ++i) c.row += rows_->rest[i].num_rows();
+        } else {
+          const auto& [offset, bytes, first_row] = rows_->pieces[piece];
+          c.reader = SpillReader(offset);
+          c.end = offset + bytes;
+          c.row = first_row;
+        }
+      }
+      if (c.frames.empty()) {
+        // With little memory it reads fewer frames than are left, but at least one.
+        query.StartIO(index, [this, &c] {
+          c.reader.Next(rows_->file, schema_, budget_, c.end - c.reader.offset(), c.frames);
+        });
+        return {ScanStatus::Waiting, {}, 0, 0};
+      }
+    }
+    const auto& batch = c.frames[c.frame];
+    const auto count = std::min(max_rows, batch.num_rows() - c.begin);
+    const auto take = [&](const std::vector<size_t>& from, std::vector<Column>& to) {
+      to.clear();
+      for (const auto column : from) {
+        to.push_back(Columns(batch)[column]);
+        to.back().offset += c.begin;
+      }
+    };
+    take(first_, c.first);
+    take(outputs_, c.outputs);
+    const auto row = c.row;
+    c.row += count;
+    c.begin += count;
+    if (c.begin == batch.num_rows()) {
+      c.begin = 0;
+      ++c.frame;
+    }
+    return {ScanStatus::Ready, c.first, count, row};
+  }
+
+  std::optional<std::span<const Column>> BorrowOutput(size_t index, uint32_t) override { return contexts_[index]->outputs; }
+  ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
+    return {contexts_[index]->outputs, selection.size() == rows};
+  }
+
+ private:
+  struct alignas(64) Context {
+    explicit Context(std::pmr::memory_resource* r) : frames(r) {}
+    SpillReader reader;
+    uint64_t end = 0;                // of its piece in the file
+    std::pmr::vector<Batch> frames;  // that it has read
+    size_t frame = 0;                // where it is: the frame, and the row in it
+    uint64_t begin = 0;
+    uint64_t row = 0;  // the same row, counted from the first one of all
+    std::vector<Column> first, outputs;
+  };
+  const Schema& schema_;  // the plan's, which outlives the scan
+  std::shared_ptr<const StoredRows> rows_;
+  const std::shared_ptr<QueryBudget> budget_;
+  BudgetResource resource_;
+  const std::vector<size_t> outputs_;
+  const std::vector<size_t> first_;  // the columns that Next returns: the filter's, or the outputs without one
+  std::atomic<size_t> next_{0}, ended_{0};
+  std::vector<std::unique_ptr<Context>> contexts_;
+};
+
+class Plan final : public ScanPlan {
+ public:
+  Plan(Schema schema, std::shared_ptr<const StoredRows> rows) : schema_(std::move(schema)), rows_(std::move(rows)) {}
+  const Schema& schema() const override { return schema_; }
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, size_t contexts,
+                                  std::span<const ScanKeyFilter>) const override {
+    return std::make_unique<State>(schema_, rows_, std::move(budget), projection, contexts);
+  }
+
+ private:
+  const Schema schema_;
+  const std::shared_ptr<const StoredRows> rows_;
+};
+}  // namespace
+
+Invocation StoreRows(std::shared_ptr<OutputState> from, std::shared_ptr<SharedResult> part, Schema schema) {
+  auto store = std::make_shared<RowStore>(std::move(from), std::move(part), std::move(schema));
+  return [store = std::move(store)](QueryState& query, size_t index) { return store->Invoke(query, index); };
+}
+
+std::shared_ptr<ScanPlan> ScanStoredRows(Schema schema, std::shared_ptr<const StoredRows> rows) {
+  return std::make_shared<Plan>(std::move(schema), std::move(rows));
+}
+}  // namespace quixote::detail

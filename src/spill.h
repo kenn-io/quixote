@@ -44,22 +44,31 @@ class SpillFile {
  private:
   friend class SpillWriter;
   void Discard() noexcept;
+  // Drops what was appended after the file had this size.
+  void Truncate(uint64_t size, uint64_t rows);
   std::shared_ptr<MemoryLedger> ledger_;
   SpillHandle fd_;
   struct ProfileSlot* profile_;
   uint64_t size_ = 0;
   uint64_t rows_ = 0;
+  bool no_room_ = false;  // Whether the last append failed because the disk or the limit is reached.
 };
 
 // Frames are private to a query. The caller supplies its bound schema on read.
 // Each frame normalizes slices and checksums the row count, lengths and data.
 class SpillWriter {
  public:
+  // A failure loses the whole file.
   static void Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget);
+  // A failure loses only this batch. False if there is no more room, on the disk or within `max_spill_bytes`.
+  static bool TryWrite(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget);
+ private:
+  static void WriteFrame(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget);
 };
 
 class SpillReader {
  public:
+  explicit SpillReader(uint64_t offset = 0) : offset_(offset) {}
   std::optional<Batch> Next(const SpillFile& file, const Schema& schema,
                             const std::shared_ptr<QueryBudget>& budget);
   uint64_t offset() const noexcept { return offset_; }

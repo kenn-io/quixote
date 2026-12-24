@@ -3,6 +3,7 @@
 #include "window.h"
 #include "host_function.h"
 #include "sort.h"
+#include "stored_rows.h"
 #include "timeseries/asof_join.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
@@ -4209,6 +4210,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
       if (!lazy->value) {
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_owner);)
         std::optional<Table> replay;
+        std::shared_ptr<const StoredRows> stored;
         if (auto shared = input->shared) {
           std::lock_guard ready(shared->output->mutex);
           if (!shared->output->finished) {
@@ -4216,14 +4218,26 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
             return InvokeResult::Waiting;
           }
           replay = shared->output->table;
+          stored = shared->stored;
+        }
+        auto source = input;
+        auto stage = plan;
+        if (stored) {
+          // Only now it is known that the rows are on disk.
+          auto bound = std::make_shared<BoundPlan>(*plan);
+          SplitScanConjunctions(*bound);
+          lazy->projection = PruneInput(*bound);
+          lazy->projection.preserve_storage = output->internal_sink;
+          stage = std::move(bound);
+          source = std::make_shared<Input>(ScanStoredRows(input->schema, std::move(stored)));
         }
         ProfileScope init(output->op);
         auto budget = query.budget();
         auto resource = std::make_shared<BudgetResource>(budget);
         auto created = std::allocate_shared<Pipeline>(
             ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
-            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection,
-            filters.get(), group_output, std::move(replay));
+            resource, std::move(budget), std::move(source), std::move(stage), output, collect, contexts,
+            lazy->projection, filters.get(), group_output, std::move(replay));
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
@@ -5380,10 +5394,23 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   }
   auto stages = std::make_shared<std::vector<Stage>>();
   for (const auto& producer : producers) {
-    producer.result->output->profiler = output->profiler;
-    AppendStages(*stages, producer.input, producer.plan, producer.result->output, true, contexts, limit, {},
-                 spill_enabled);
-    stages->back().producer = producer.result;
+    const auto& part = producer.result;
+    part->output->profiler = output->profiler;
+    if (spill_enabled && !round && !part->in_memory) {
+      auto rows = Channel(output->profiler);
+      if (contexts > 1 && limit / contexts >= (64U << 20)) {
+        rows->max_buffered = std::min<size_t>(contexts, 32);
+        rows->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+      }
+      const auto begin = stages->size();
+      AppendStages(*stages, producer.input, producer.plan, rows, false, contexts, limit, {}, spill_enabled);
+      part->output->op = rows->op;
+      rows->consumer = stages->size();
+      stages->push_back({StoreRows(rows, part, producer.plan->schema), part->output, begin});
+    } else {
+      AppendStages(*stages, producer.input, producer.plan, part->output, true, contexts, limit, {}, spill_enabled);
+    }
+    stages->back().producer = part;
   }
   AppendStages(*stages, input, plan, output, collect, contexts, limit, {}, spill_enabled);
   if (std::ranges::any_of(*stages, [](const Stage& stage) { return !stage.branches.empty(); })) {

@@ -151,8 +151,11 @@ struct OutputState {
 };
 
 // Per execution. The output mutex guards publication and the readers.
+struct StoredRows;
 struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
+  // The rows if they are on disk. Otherwise `output` has them as a table.
+  std::shared_ptr<const StoredRows> stored;
   std::atomic<bool> requested{false};
   // An entry for each reader that has yet to take the rows: the output of its stage, or null if a stage
   // around it has an entry for as long. When a limit has stopped all of these stages, this one stops too.
@@ -160,6 +163,8 @@ struct SharedResult {
   static constexpr uint32_t kReplayRows = 32768;
   // Set during planning, finalized before any reader acquires the table.
   bool coalesce = false;
+  // A recursion reads the rows in each round, and only knows tables.
+  bool in_memory = false;
   InvokeResult Publish(QueryState& query, InvokeResult result);
 
  private:
