@@ -88,6 +88,7 @@ class TableInfo:
     time_key: str | None = None  # The group key that is the time.
     keep_all: set[str] = field(default_factory=set)  # Columns that came by `hindsight keep all`.
     definitions: dict[str, Definition] = field(default_factory=dict)
+    uses: list[TableInfo] = field(default_factory=list)  # All tables that it reads.
 
     def __repr__(self) -> str:
         return f"<{self.name} {id(self):x}>"

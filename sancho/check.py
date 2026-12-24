@@ -821,11 +821,13 @@ class TableMaker:
                 if name not in table.columns:
                     self.fail(f"there is no column {name!r} in this table", self.first_node, self.similar(name, table.columns))
         for value in [*table.where, *(e for _, e in table.keys), table.split, *(e for _, _, e, _ in table.roles), *(e for _, e in table.equations),
-                      *table.having, *(e for e, _ in table.sort)]:
+                      *table.having, *(e for e, _ in table.sort), *(e for e, _ in table.expects),
+                      *((table.grid.begin, table.grid.stop) if table.grid else ())]:
             for part in walk(value) if value is not None else ():
                 line = part.line if isinstance(part, Aggregate) else part.picked.line if isinstance(part, (Pick, IsThere)) else None
                 if isinstance(line, Rows):
                     self.used.append(line.table)
+        table.uses = list(dict.fromkeys(self.used))
         if table.clock and not table.hindsight:
             stated = self.checker.delay(self.stated, table.time) if self.stated is not None else None
             settle(known, table, stated, self.lines, self.time_line, self.stated_line)
