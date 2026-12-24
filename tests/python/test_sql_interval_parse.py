@@ -30,3 +30,13 @@ def test_a_long_interval_literal_sums_its_parts():
         f"SELECT (d + INTERVAL '{'1 second ' * 5000}') AS r FROM ({D}) t"
     ).to_arrow().column("r")[0].as_py()
     assert total == dt.datetime(2020, 6, 15) + dt.timedelta(seconds=5000)
+
+
+def test_long_literal_with_many_trailing_spaces_is_linear():
+    # Trailing spaces are dropped once, not rescanned from the end per element,
+    # so a run of elements followed by an equally long run of spaces is linear.
+    literal = "1 second " * 5000 + " " * 20000
+    total = qe.sql(
+        f"SELECT (d + INTERVAL '{literal}') AS r FROM ({D}) t"
+    ).to_arrow().column("r")[0].as_py()
+    assert total == dt.datetime(2020, 6, 15) + dt.timedelta(seconds=5000)
