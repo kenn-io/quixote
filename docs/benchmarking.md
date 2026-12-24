@@ -206,7 +206,8 @@ engine's client or the check of an answer is missing, there is no page. A result
 condition does not count, and no table of times shows both conditions.
 
 A page can start with one machine. It is complete for that machine, and the script writes on
-the page which others are not ready yet.
+the page which others are not ready yet. The engines' own clients run only on our Linux machines,
+so a comparison with them may come from a machine whose times are not on the page yet.
 
 The tools refuse what breaks these rules, so that nobody has to remember them:
 

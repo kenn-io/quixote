@@ -12,7 +12,9 @@ that a reader could not trust. It then writes them between markers in the pages:
 release and the commit of Quixote that they compare. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
 says what a set needs, and here an incomplete one is an error. A set has all machines, unless
-`machines` in that file names those whose results are ready.
+`machines` in that file names those whose results are ready. An engine's own client runs only on
+our Linux machines, so `comparisons` can name suites of a machine that is not ready yet. Only
+their comparisons with the clients count, and not their times.
 
 A marker in a page names one of the functions of `Pages` below and its arguments:
 
@@ -181,6 +183,23 @@ def _machines(spec: dict) -> list[Machine]:
     return [machine for name, machine in known.items() if name in named]
 
 
+def _recorded(field: str, loaded: dict) -> list[tuple[str, dict]]:
+    """What a suite recorded beside a result counts only if the result does."""
+    return [(engine, entry) for engine, entry in loaded["suite"].get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
+
+
+def _add_comparisons(clients: dict, name: str, loaded: dict) -> None:
+    """How long our script and the engine's own client took in this suite."""
+    benchmark, machine, *_ = loaded["table"].split("/")
+    for engine, check in _recorded("client_checks", loaded):
+        if not check["ok"]:
+            raise ValueError(f"{name}: our script made {engine} slower than its own client did")
+        if "question" in check:
+            raise ValueError(f"{name}: our script is much faster than {engine}'s own client, and nobody has explained it: {check['question']}")
+        clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
+            {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
+
+
 def _missing(tables: dict, clients: dict, release: str, machines: list[Machine]) -> list[str]:
     """What the set lacks to be complete, on any of these machines."""
     found = []
@@ -227,6 +246,13 @@ def collect(data: Path) -> dict:
     cores: dict[tuple[str, int], list[int]] = {}
     versions: dict[str, str] = {}
     copies: dict[str, str] = {}
+    for name in spec.get("comparisons", []):
+        loaded = _load(data / name, older)
+        if loaded["table"].split("/")[1] in (m.name for m in machines):
+            raise ValueError(f"{name} is from a machine whose times are on the page, so it belongs to the rounds")
+        if not _recorded("client_checks", loaded):
+            raise ValueError(f"{name} compares no engine with its own client")
+        _add_comparisons(clients, name, loaded)
     failures = spec.get("failure", [])
     failed: dict[tuple[str, str, int], list[dict]] = {}
     for directory in directories:
@@ -250,18 +276,8 @@ def collect(data: Path) -> dict:
         for threads, cpus in loaded["placements"].items():
             if cores.setdefault((f"{benchmark}/{machine}", threads), cpus) != cpus:
                 raise ValueError(f"{name} used other cores at {threads} threads than the rounds before it")
-        # What a suite recorded beside a result counts only if the result does.
-        def recorded(field: str) -> list[tuple[str, dict]]:
-            return [(engine, entry) for engine, entry in suite.get(field, {}).items() if entry["threads"] in loaded["reports"].get(engine, {})]
-
-        for engine, check in recorded("client_checks"):
-            if not check["ok"]:
-                raise ValueError(f"{name}: our script made {engine} slower than its own client did")
-            if "question" in check:
-                raise ValueError(f"{name}: our script is much faster than {engine}'s own client, and nobody has explained it: {check['question']}")
-            clients.setdefault(benchmark, {}).setdefault(engine, {}).setdefault(check["version"], []).append(
-                {"machine": machine, **{k: check[k] for k in ("threads", "script_ms", "client_ms", "explained") if k in check}})
-        for engine, count in recorded("file_reads"):
+        _add_comparisons(clients, name, loaded)
+        for engine, count in _recorded("file_reads", loaded):
             reads.setdefault(f"{benchmark}/{condition}", {}).setdefault(_name(engine, loaded["commits"][engine], spec), count["most_footers"])
         for run in loaded["failed"]:
             # It has no result to compare. But no machine starts the same run twice at one time.

@@ -249,6 +249,29 @@ def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
         publish.collect(data)
 
 
+def test_a_machine_that_is_not_ready_can_lend_its_comparisons_with_the_clients(data: Path, monkeypatch):
+    # The second machine stands for a laptop, on which nobody can run the clients.
+    monkeypatch.setattr(publish, "MACHINES", {("AMD EPYC 7763 64-Core Processor", 256): SMALL,
+                                              ("lender", 24): dataclasses.replace(SMALL, name="ryzen-ai-9-hx-370")})
+    for files in ("v1", "v2"):
+        for number in (1, 2, 3):
+            change(round_of(data, name=f"tpch-100-{files}", number=number), lambda suite: suite["client_checks"].pop(CACHED))
+    write_suite(data / "lent", {(CACHED, 64): 700.0, ("polars", 64): 700.0}, host={**HOST, "cpu_model": "lender", "visible_cpus": 24})
+    describe(data, extra='machines = ["epyc-7763"]\n')
+    with pytest.raises(ValueError, match=f"nobody compared {CACHED} 1.0 with its own client on tpch-100"):
+        publish.collect(data)
+    describe(data, extra='machines = ["epyc-7763"]\ncomparisons = ["lent"]\n')
+    summary = publish.collect(data)
+    assert summary["clients"]["tpch-100"][CACHED]["1.0"] == [{"machine": "ryzen-ai-9-hx-370", "threads": 64, "script_ms": 3300.0, "client_ms": 3000.0}]
+    # Its times stay out.
+    assert {table.split("/")[1] for table in summary["tables"]} == {"epyc-7763"}
+    for name, message in (("set/warm-session/tpch-100-v1/others-round-2", "belongs to the rounds"), ("nothing", "compares no engine")):
+        write_suite(data / "nothing", {("polars", 64): 700.0}, host={**HOST, "cpu_model": "lender", "visible_cpus": 24})
+        describe(data, extra=f'machines = ["epyc-7763"]\ncomparisons = ["{name}"]\n')
+        with pytest.raises(ValueError, match=message):
+            publish.collect(data)
+
+
 @pytest.mark.parametrize("machines, message", [
     ('["ryzen-ai-9-hx-370"]', "set/first-run/clickbench-v1/main-round-1 is from epyc-7763, which machines in published.toml does not name"),
     ('["epyc"]', "has to name some of epyc-7763, ryzen-ai-9-hx-370: ..epyc.."),
