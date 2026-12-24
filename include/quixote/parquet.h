@@ -32,8 +32,8 @@ QUIXOTE_EXPORT std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std:
 struct RowRange { uint64_t begin, end; };
 // A file to scan: either a path or a file object.
 struct ParquetFile {
-  std::string path;  // One file, taken as it is written here: no directory and no pattern.
-  std::shared_ptr<RandomAccessFile> file;
+  std::string path = {};  // One file, taken as it is written here: no directory and no pattern.
+  std::shared_ptr<RandomAccessFile> file = {};
   // Rows that no query sees, such as those that a table format has marked as deleted. The ranges are in
   // order, not empty, and do not overlap. No condition or expression is evaluated for such a row, and no
   // row count of a profile includes it.
