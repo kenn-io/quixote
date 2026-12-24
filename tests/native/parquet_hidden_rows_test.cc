@@ -83,6 +83,10 @@ std::string Data(std::string_view hidden, int64_t first, int64_t last, bool with
 const char* const kQueries[] = {
     // Without a filter.
     "SELECT count(*) FROM t",
+    // The footer could answer these, but its counts and bounds include hidden rows.
+    "SELECT count(*), count(k), min(k), max(id), min(id), max(s) FROM t",
+    "SELECT min(s), count(o) FROM t",
+    "SELECT CAST(max(p) AS DOUBLE), count(w) FROM t",
     "SELECT count(*), sum(id), sum(k), count(k), min(k), max(id), min(d) FROM t",
     "SELECT CAST(sum(p) AS DOUBLE), CAST(sum(p * q) AS DOUBLE), max(w), max(s), min(s) FROM t",
     "SELECT sum(length(w)), sum(length(s)), max(length(y)) FROM t",

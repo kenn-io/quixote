@@ -1031,6 +1031,8 @@ class Plan final : public ScanPlan {
   std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
+  // Its row counts and statistics include hidden rows. They can rule rows out, but they can answer a
+  // question only for a row group without hidden rows, where VisibleRows(group) == group.rows.
   const FileMetadata& metadata;
   std::shared_ptr<PageReuse> reuse;
   std::shared_ptr<CoveringRange> coverage;
