@@ -9,6 +9,7 @@
 #include "query.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "sql/planner_internal.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
 #include "parquet/file.h"
@@ -3177,9 +3178,24 @@ void IntervalsAndDateDiffSqlTests() {
   CHECK(threw_not_impl);
 }
 
+// DESCRIBE, SHOW TABLES and EXPLAIN build a Utf8 result through MakeUtf8Table.
+// Utf8 offsets are 32-bit, so a single column of more than 2 GiB of text once
+// wrapped a signed cursor and wrote before the values buffer. A column over the
+// limit must be refused instead. The cap is lowered here to avoid a 2 GiB test.
+void Utf8ResultColumnFitsInt32Offsets() {
+  auto ok = sql::MakeUtf8Table({"c"}, {{"abc"}, {"de"}}, /*max_column_bytes=*/8);
+  CHECK(ok.num_rows() == 2);
+  bool rejected = false;
+  try {
+    sql::MakeUtf8Table({"c"}, {{"abcdef"}, {"ghijk"}}, /*max_column_bytes=*/8);
+  } catch (const EngineError& error) { rejected = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(rejected);
+}
+
 }  // namespace
 
 int main() {
+  Utf8ResultColumnFitsInt32Offsets();
   IntervalsAndDateDiffSqlTests();
   DeclaredPrimaryKeyTests();
   TemporalCastAndComparisonTests();

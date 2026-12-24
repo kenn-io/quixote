@@ -381,6 +381,10 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       auto v = Evaluate(scratch,*expr.left,input,begin,count,selection);
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      if (expr.op == Op::KeepNumber) {
+        KeepNumbers(expr, v, rows, selection, {ids, rows}, state + c, aggregates, groups.DecimalSlots(c));
+        continue;
+      }
       const bool wide = WideAggregate(expr);
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {

@@ -101,7 +101,7 @@ std::string EncodeArrowSchema(const Schema& schema) {
   return Base64(frame);
 }
 
-std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
+std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded, size_t max_name_bytes) {
   const auto frame = Unbase64(encoded);
   if (frame.size() < 8) Invalid();
   auto word = [&](size_t i) { return fb::ReadScalar<uint32_t>(frame.data() + i); };
@@ -113,7 +113,12 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
   if (!ipc::VerifyMessageBuffer(verifier)) Invalid();
   const auto* arrow = ipc::GetMessage(data)->header_as_Schema();
   if (!arrow || !arrow->fields()) Invalid();
+  // The verifier bounds the depth and the number of tables. But several fields can refer to one table or one
+  // name in the buffer, and each hint has a copy of its name. So a few kilobytes can stand for gigabytes.
+  size_t name_bytes = 0;
   auto read = [&](auto& self, const ipc::Field& f) -> ArrowFieldHint {
+    name_bytes += f.name() ? f.name()->size() : 0;
+    if (name_bytes > max_name_bytes) Invalid();
     ArrowFieldHint hint{f.name() ? f.name()->str() : ""};
     switch (f.type_type()) {
       case ipc::Type_LargeUtf8: hint.kind = TypeId::kLargeUtf8; break;

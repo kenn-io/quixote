@@ -1223,6 +1223,62 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
   runtime->PumpTasks();
   return query;
 }
+
+namespace {
+// Lets helpers in until the caller has done its part. The executor can start a helper at any
+// later time. It then finds the gate closed and touches nothing of the caller.
+class HelperGate {
+ public:
+  explicit HelperGate(const std::function<void()>& work) : work_(&work) {}
+  void Help() noexcept {
+    const std::function<void()>* work;
+    {
+      std::lock_guard lock(mutex_);
+      if (!(work = work_)) return;
+      ++inside_;
+    }
+    (*work)();
+    std::lock_guard lock(mutex_);
+    if (!--inside_) empty_.notify_one();
+  }
+  void Close() {
+    std::unique_lock lock(mutex_);
+    work_ = nullptr;
+    empty_.wait(lock, [&] { return !inside_; });
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable empty_;
+  const std::function<void()>* work_;
+  std::size_t inside_ = 0;
+};
+}  // namespace
+
+void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work) {
+  // A child process that closed the runtime after a fork has no executor.
+  const auto* cpu = binding.runtime->state_->cpu.get();
+  helpers = cpu ? std::min(helpers, cpu->capacity() - 1) : 0;
+  if (!helpers) return work();
+  const auto gate = std::make_shared<HelperGate>(work);
+  struct Leave {
+    HelperGate& gate;
+    std::shared_ptr<QueryState> query;
+    ~Leave() {
+      gate.Close();
+      // Ends the helpers that have not started. The caller can hold a lock of the host, so a worker runs the
+      // cancel hooks and cleanups that are due.
+      if (query) query->Drop();
+    }
+  } leave{*gate, {}};
+  // Only the contexts need memory.
+  const auto grant = CheckedSize(helpers + 1, sizeof(ExecutionContext));
+  try {
+    leave.query = Start(binding, [gate](QueryState&, std::size_t) { gate->Help(); return InvokeResult::Finished; },
+                        grant, {}, helpers, grant);
+  } catch (...) {}  // A closed session, for example. The caller works alone.
+  work();
+}
 }  // namespace quixote::detail
 
 namespace quixote {

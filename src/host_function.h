@@ -35,5 +35,5 @@ BoundPlan BindCall(const BoundPlan& input, std::shared_ptr<const HostFunction> f
 // The most rows in one call. Tests lower it on the thread that starts a query.
 inline thread_local uint64_t host_call_rows = 32768;
 PreparedPipeline MakeCallPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-                                  std::shared_ptr<OutputState> output, uint64_t limit);
+                                  std::shared_ptr<OutputState> output, std::size_t contexts, uint64_t limit);
 }  // namespace quixote::detail

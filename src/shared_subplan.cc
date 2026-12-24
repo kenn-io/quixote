@@ -652,25 +652,39 @@ PreparedPipeline PrepareRound(const QueryPlan& plan, const WorkingTable& working
                       spill_enabled, true);
 }
 
+namespace {
+// Finds the parts of a plan that read an input.
+class Readers {
+ public:
+  explicit Readers(const Input& input) : input_(input) {}
+  bool Contain(const QueryData& node) {
+    CheckStack();
+    if (const auto it = found_.find(&node); it != found_.end()) return it->second;
+    bool result = node.input.get() == &input_;
+    ForEachInput(node, [&](const QueryData& input) { result = Contain(input) || result; });
+    // The step of a recursion can read it directly, too.
+    if (node.IsRecursion()) result = Contain(*node.input->iterate->step) || result;
+    return found_[&node] = result;
+  }
+
+ private:
+  const Input& input_;
+  std::unordered_map<const QueryData*, bool> found_;
+};
+}  // namespace
+
+bool ReadsInput(const QueryData& query, const Input& input) { return Readers(input).Contain(query); }
+
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
                                                         const Input& working) {
-  std::unordered_map<const QueryData*, bool> changes;
-  const auto changing = [&](auto& self, const QueryData& node) -> bool {
-    CheckStack();
-    if (const auto it = changes.find(&node); it != changes.end()) return it->second;
-    bool result = node.input.get() == &working;
-    ForEachInput(node, [&](const QueryData& input) { result = self(self, input) || result; });
-    // The step of a recursion inside this one can read the rows of this one directly.
-    if (node.IsRecursion()) result = self(self, *node.input->iterate->step) || result;
-    return changes[&node] = result;
-  };
+  Readers changing(working);
   // A LIMIT in the step can end a round before it needs a part, or before the part has run in full. Then
   // only what can be read once is kept, as SharedPlanner does for the shared parts of a query.
   bool limited = false;
   std::unordered_set<const QueryData*> seen;
   const auto find_limit = [&](auto& self, const QueryData& node) -> void {
     CheckStack();
-    if (!seen.insert(&node).second || !changing(changing, node)) return;
+    if (!seen.insert(&node).second || !changing.Contain(node)) return;
     limited = limited || StopsItsInput(node);
     ForEachInput(node, [&](const QueryData& input) { self(self, input); });
   };
@@ -680,7 +694,7 @@ std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<co
   const auto visit = [&](auto& self, const std::shared_ptr<const QueryData>& node) -> void {
     CheckStack();
     if (!seen.insert(node.get()).second) return;
-    if (!changing(changing, *node) && (EvaluatesOnce(*node) || (!limited && HasSharedWork(*node)))) {
+    if (!changing.Contain(*node) && (EvaluatesOnce(*node) || (!limited && HasSharedWork(*node)))) {
       kept.push_back(node);
       return;
     }
