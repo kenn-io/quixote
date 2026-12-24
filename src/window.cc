@@ -1545,7 +1545,8 @@ class WindowRanges {
 
 // A sorted batch can end partway through a partition. Keep that suffix
 // for the next range. Every other partition in the range is complete, so
-// the usual evaluator can run independently, even for lag and lead.
+// the usual evaluator can run independently, even for lag and lead. A
+// partition that fills several batches makes a large range.
 class PartitionWindows : public WindowRanges {
  public:
   PartitionWindows(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const Input& input,
@@ -1553,7 +1554,8 @@ class PartitionWindows : public WindowRanges {
       : WindowRanges(std::move(resource), std::move(budget), input, plan, contexts, chunk, frame_block_bits, range_bytes,
                      "Window.Partition"),
         tail_(resource_.get()), row_bytes_(RowBytes(plan)),
-        repeats_(std::ranges::any_of(plan.window->functions, [&](const auto& f) { return RepeatsText(input.schema, f); })) {}
+        repeats_(std::ranges::any_of(plan.window->functions,
+                                     [&](const auto& function) { return RepeatsText(input.schema, function); })) {}
 
   // Whether the ranges of all contexts fit. Nothing is allocated before that is known. A query
   // that can spill has other operators that take memory until little is left, so the ranges may
@@ -1641,8 +1643,8 @@ class PartitionWindows : public WindowRanges {
       const bool more = tail_rows_ + last < std::max<size_t>(1, chunk_ / 4) ||
           (!last && GoesOn(tail_.back(), *batch));
       if (!promise || (more && repeats_ && !tail_.empty())) {
-        // The other functions can write a long string for each row, so nobody knows what more rows
-        // need. That, or too little memory, hands this and all remaining input to one context.
+        // If a function can write a long string for each row, nobody knows what more rows need.
+        // That, or too little memory, hands this and all remaining input to one context.
         job.serial = issued = true;
         Collect(std::move(*batch));
         TakeTail(job);
