@@ -479,6 +479,12 @@ void CyclesAreReported() {
   };
   f.session.RegisterCatalog("renewed", renewing);
   FAILS_WITH("cyclic", f.session.Sql("SELECT * FROM renewed.s.t"));
+  // A catalog that always needs another table does not overflow the stack, neither on the way in nor when the
+  // error passes through all the lookups.
+  f.session.RegisterCatalog("endless", [&](const auto& context, auto, std::string_view table) -> std::optional<Query> {
+    return context.session().Sql("SELECT * FROM endless.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
+  });
+  FAILS_WITH("nest", f.session.Sql("SELECT * FROM endless.s.t0"));
   // The same name in another session is another table.
   Session other(f.runtime, 16 << 20);
   other.RegisterCatalog("feedback", [&](const auto&, auto, auto) { return other.FromTable(Reviews({1, 2}, {1, 2})); });

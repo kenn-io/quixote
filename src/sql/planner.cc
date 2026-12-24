@@ -3137,11 +3137,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
         FailUngrouped(st, ast, pre_cols);
       }
+      std::exception_ptr error;
       try {
         for (const auto& a : ast.args) self(self, a);
       } catch (const EngineError&) {
+        error = std::current_exception();
+      }
+      if (error) {  // not in the handler, as in WithCleanup
         RefuseUnsupportedCall(st, ast, pre_cols);
-        throw;
+        std::rethrow_exception(std::move(error));
       }
       if (ast.filter) self(self, *ast.filter);
       if (ast.window) {
@@ -3645,7 +3649,7 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
   if (ctes.empty()) return;
   st.cte_stack.push_back({});
   pushed_ = true;
-  try {
+  detail::WithCleanup([&] {
     for (const auto& cte : ctes) {
       const std::string folded = detail::FoldAscii(cte.name);
       for (const auto& existing : st.cte_stack.back()) {
@@ -3666,10 +3670,7 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
       st.cte_stack.back().push_back(
           {folded, std::move(r.query), std::move(names), std::move(untyped), std::move(untyped_param_lists)});
     }
-  } catch (...) {
-    st.cte_stack.pop_back();
-    throw;
-  }
+  }, [&] { st.cte_stack.pop_back(); });
 }
 
 CteScope::~CteScope() {
@@ -4607,17 +4608,16 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
   bool query_runs = false;
-  try {
+  return detail::WithCleanup([&] {
     auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_runs);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
     return result;
-  } catch (...) {
+  }, [&] {
     // A query says itself whether it was cancelled before it failed. Any other error can have come from the
     // cancel, for example because Close() has dropped a catalog.
     if (!query_runs) statement.Check();
-    throw;
-  }
+  });
 }
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
@@ -4825,6 +4825,7 @@ InferencePassResult RunInferencePass(const detail::ActiveStatement& statement, c
     st.placeholder_type = placeholder_type;
     st.known_params = known_params;
   }
+  bool unbound = false;
   try {
     if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
       (void)PlanQuery(st, *q);
@@ -4852,8 +4853,10 @@ InferencePassResult RunInferencePass(const detail::ActiveStatement& statement, c
       if (desc->query) (void)PlanQuery(st, *desc->query);
     }
   } catch (const UnboundTableParam&) {
-    CollectUnboundStatementConstraints(st, stmt);
+    unbound = true;
   }
+  // Not in the handler: this walks the whole statement again, and on Windows the stack is free only after it.
+  if (unbound) CollectUnboundStatementConstraints(st, stmt);
   out.insert_types = std::move(st.inferred_insert_types);
   out.defaults = std::move(st.inferred_param_defaults);
   return out;
