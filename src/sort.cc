@@ -485,7 +485,6 @@ class SortState {
               buffered_ordinals_.swap(batch_numbers_);
               buffered_.push_back(*batch);
               buffered_ordinals_.push_back(batch_ordinal);
-              query.Wake();
               return InvokeResult::Ready;
             }
           }
@@ -495,7 +494,6 @@ class SortState {
           pending_.swap(batch);
           KeepBest();
           MaybeFlush();
-          query.Wake();
           return InvokeResult::Ready;
         }
         const auto index = batches_.size();
@@ -510,7 +508,6 @@ class SortState {
           indexed_batches_ = batches_.size();
         }
         MaybeFlush();
-        query.Wake();
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
