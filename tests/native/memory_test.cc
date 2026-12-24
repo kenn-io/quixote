@@ -387,6 +387,28 @@ void OwnerOutlivesRuntime() {
   CHECK(observer.expired());
 }
 
+// A query can end while a batch still waits in its output, and its caller can drop everything else.
+void WaitingBufferOutlivesItsQuery() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  std::weak_ptr<MemoryLedger> observer = ledger;
+  auto upstream = std::make_shared<FailingResource>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64);
+  auto writable = MutableBuffer::Allocate(budget, 64, 64, upstream);
+  writable.data()[5] = std::byte{91};
+  auto waiting = std::move(writable).Freeze();
+  budget.reset();
+  ledger.reset();
+  CHECK(waiting.data()[5] == std::byte{91});
+  CHECK(observer.lock()->stats().working_live_bytes == 64);
+  auto delivered = waiting.Slice(0, 8);
+  delivered.Export();
+  CHECK(observer.lock()->stats().working_live_bytes == 0 && observer.lock()->stats().held_bytes == 64);
+  waiting = {};
+  CHECK(delivered.data()[5] == std::byte{91});
+  delivered = {};
+  CHECK(upstream->live_bytes == 0 && observer.expired());
+}
+
 void ReclaimExclusiveAllocation() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto budget = std::make_shared<QueryBudget>(ledger, 128);
@@ -768,6 +790,7 @@ int main() {
     VectorFailureAndRollback();
     SharedAllocationHandoff();
     OwnerOutlivesRuntime();
+    WaitingBufferOutlivesItsQuery();
     ReclaimExclusiveAllocation();
     CopyMutableScratch();
     ResourceHandoff();
