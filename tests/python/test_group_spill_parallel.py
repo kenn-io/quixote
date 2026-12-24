@@ -213,6 +213,26 @@ def test_parallel_publish_cancellation_releases_spill_and_memory(spill_path):
     assert list(spill_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("spills", [True, False])
+@pytest.mark.parametrize("threads", [1, 2, 8])
+def test_groups_that_share_long_strings(spill_path, threads, spills):
+    # The table stores each of the four strings once. Written out for every
+    # group, as when a context hands its groups to the partitions, they take
+    # 200 MB. The limit has room for the table and some of the copies.
+    n, size = 100_000, 2000
+    strings = [chr(ord("a") + i) * size for i in range(4)]
+    table = pa.table({"k": pa.array(range(n), pa.int64()),
+                      "s": pa.array([strings[i % 4] for i in range(n)], pa.large_string())})
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=1000))
+    directory = {"spill_directory": spill_path} if spills else {}
+    with qe.Runtime(cpu_threads=threads, io_threads=2, **directory) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(table).group_by("k", "s").agg(qe.count_rows().alias("c")).select("k", "c")
+        keys = [row for batch in query.stream(memory_limit="48 MiB")
+                for row in zip(*(column.to_pylist() for column in pa.record_batch(batch).columns))]
+        assert rt.stats()["working_live_bytes"] == 0
+    assert sorted(keys) == [(k, 1) for k in range(n)]
+
+
 def test_oversized_single_string_key_still_spills_safely(spill_path):
     # Under 256 MiB across 2 contexts (128 MiB/context, parallel_key_bytes = 1 MiB)
     # with parallel multi-batch input, a genuine single key exceeding 1 MiB must

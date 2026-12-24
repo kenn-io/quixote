@@ -2497,7 +2497,7 @@ void WorkerHalfHandedOverSpillsTheRest() {
   for (size_t position = radix.LocalFlushPosition(0); position < own.state->SpillExtent();)
     written.MergePartials(own.state->EncodePartials(budget, frame, position, 1000, 1 << 20));
   for (size_t p = 0; p < partitions; ++p) {
-    while (auto batch = radix.PopSpillPartialBatch(p)) written.MergePartials(*batch);
+    while (auto batch = radix.PopPartials(p)) written.MergePartials(*batch);
   }
   CHECK(written.size() == expected.size());
   for (size_t id = 0; id < written.size(); ++id) {
@@ -2510,7 +2510,9 @@ void WorkerHalfHandedOverSpillsTheRest() {
 
 // A partial repeats every string of its group. With long keys the groups of
 // one step would take far more memory encoded than a step may use, so a step
-// that is given a byte limit hands over fewer groups.
+// that is given a byte limit hands over fewer groups. The keys of the first
+// groups are the longest, and later long and short ones alternate, so no step
+// can go by the size of the groups before it.
 void HandoverStepsAreBoundedByBytes() {
   using namespace quixote::detail;
   const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
@@ -2518,36 +2520,101 @@ void HandoverStepsAreBoundedByBytes() {
   const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget);
-  constexpr size_t partitions = 16, rows = 2048, key_bytes = 4096, step_bytes = 256 << 10;
+  constexpr size_t partitions = 16, rows = 2048, key_bytes = 32 << 10, step_bytes = 256 << 10;
   RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 64 << 10);
   KernelScratch scratch(&resource);
   GroupContext own;
   own.Init(&resource, plan);
   std::vector<Cell> values(rows, Cell{1});
   std::vector<std::string> keys;
-  for (size_t i = 0; i < rows; ++i) keys.push_back(std::string(key_bytes, 'k') + std::to_string(i));
+  size_t bytes = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    keys.push_back(std::string(i < 64 || i / 200 % 2 ? key_bytes : 8, 'k') + std::to_string(i));
+    bytes += keys.back().size();
+  }
   const auto fixed = FixtureBatch(numbers, {values});
   const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
   std::array columns{text, Columns(fixed)[0]};
   AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
-  // All 2,048 groups are within the row limit and encode to over 8 MiB.
-  size_t steps = 0, handed = 0, largest_step = 0;
+  // All 2,048 groups are within the row limit and encode to over 30 MiB.
+  size_t steps = 0, handed = 0;
   for (bool done = false; !done; ++steps) {
     done = radix.FlushLocalGroupState(0, own, 32768, step_bytes);
     size_t step = 0, encoded = 0;
     for (size_t p = 0; p < partitions; ++p) {
-      while (auto batch = radix.PopSpillPartialBatch(p)) {
+      while (auto batch = radix.PopPartials(p)) {
         step += batch->num_rows();
         encoded += Columns(*batch)[0].values.size();
       }
     }
-    // The first step is a few groups, taken before any size is known.
-    CHECK(encoded <= step_bytes + key_bytes + 64);
-    largest_step = std::max(largest_step, step);
+    CHECK(step && encoded <= step_bytes);
+    // A step is only smaller if the next group would not fit.
+    CHECK(done || encoded + key_bytes + 64 > step_bytes);
     handed += step;
   }
-  CHECK(handed == rows);
-  CHECK(steps > rows * key_bytes / step_bytes && largest_step >= step_bytes / (key_bytes + 64) - 1);
+  CHECK(handed == rows && steps > bytes / step_bytes);
+  CHECK(!radix.PartialBytes());
+
+  // A group that is larger than a step goes alone.
+  own.Init(&resource, plan);
+  AccumulateGroups(scratch, plan, columns, 0, 3, {}, *own.state);
+  for (size_t group = 0; group < 3; ++group) {
+    CHECK(radix.FlushLocalGroupState(0, own, 32768, 100) == (group == 2));
+    CHECK(radix.PartialBytes() > key_bytes);
+    size_t groups = 0;
+    for (size_t p = 0; p < partitions; ++p)
+      while (auto batch = radix.PopPartials(p)) groups += batch->num_rows();
+    CHECK(groups == 1);
+  }
+}
+
+// Groups that share a string take little memory in a table and much more once
+// they are encoded. Merged into their partitions they share it again. The
+// bytes that wait are counted, a call merges about as many as it is asked for,
+// and nothing is lost or counted twice.
+void PartialsThatWaitMergeIntoTheirPartitions() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  const Schema numbers{{{"k", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("s")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, contexts = 2, rows = 1000, shared_bytes = 20 << 10;
+  RadixGroupState radix(&resource, &resource, budget, plan, contexts, partitions, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  const std::string shared(shared_bytes, 's');
+  // Both contexts have the same groups, which would take 40 MB encoded.
+  for (size_t context = 0; context < contexts; ++context) {
+    GroupContext own;
+    own.Init(&resource, plan);
+    std::vector<Cell> keys;
+    for (size_t i = 0; i < rows; ++i) keys.push_back(int64_t(i));
+    const auto fixed = FixtureBatch(numbers, {keys});
+    const auto text = MakeStrings(budget, rows, 4, [&](size_t) -> StringValue { return shared; });
+    std::array columns{Columns(fixed)[0], text};
+    AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
+    for (bool done = false; !done;) {
+      done = radix.FlushLocalGroupState(context, own, 32768, 1 << 20);
+      const auto waits = radix.PartialBytes();
+      CHECK(waits > shared_bytes && waits <= 1 << 20);
+      radix.DrainPartials(context, 1);  // One batch at least.
+      CHECK(radix.PartialBytes() < waits);
+      radix.DrainPartials(context, SIZE_MAX);
+      CHECK(!radix.PartialBytes());
+    }
+  }
+  size_t groups = 0;
+  for (size_t p = 0; p < partitions; ++p) {
+    CHECK(radix.DrainPartitionFinal(p));
+    const auto& target = radix.targets()[p].state;
+    if (!target) continue;
+    groups += target->size();
+    for (size_t id = 0; id < target->size(); ++id) {
+      CHECK(target->accumulators()[id].count == contexts);
+      CHECK(target->strings.Get(target->Key(id)[1]) == shared);
+    }
+  }
+  CHECK(groups == rows);
 }
 
 // Single-text-key handover merges directly into the partition without building
@@ -3914,6 +3981,7 @@ int main(int argc, char** argv) {
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();
+      PartialsThatWaitMergeIntoTheirPartitions();
       DirectTextKeyHandoverMergesNullAndExtendedAggregates();
       return 0;
     }

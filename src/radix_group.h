@@ -110,7 +110,6 @@ class RadixGroupState {
   static constexpr size_t kRecentSlots = 4096;
   static constexpr size_t kDrainThresholdRows = 4096;
   static constexpr size_t kMaxQueuedRows = 65536;
-  static constexpr size_t kFirstHandoverRows = 64;
   // Each worker keeps a chunk per partition. Oversized rows travel alone.
   static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
@@ -172,13 +171,19 @@ class RadixGroupState {
   // `max_rows` groups and returns false while groups remain; the next call
   // for the worker goes on from there, and the state must not change between.
   //
-  // With `max_bytes` a call also aims to encode no more than that many bytes.
-  // A partial repeats every string of its group, also one that many groups
-  // share and the table stores once, so the groups of a call can take far
-  // more memory encoded than in the table. The first call encodes a few
-  // groups; each later call takes as many as fit by the size of the last.
+  // With `max_bytes` a call also encodes no more than that many bytes, unless
+  // a single group takes more. A partial repeats every string of its group,
+  // also one that many groups share and the table stores once, so the groups
+  // of a call can take far more memory encoded than in the table.
   bool FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows = SIZE_MAX,
                             size_t max_bytes = SIZE_MAX);
+
+  // The bytes of the partials that wait in the partitions.
+  size_t PartialBytes() const { return partial_bytes_.load(std::memory_order_relaxed); }
+  // Merges partials that wait into their partitions, which store a shared
+  // string once, until about `max_bytes` are merged. Leaves out a partition
+  // that another context drains, so it never waits.
+  void DrainPartials(size_t worker, size_t max_bytes);
 
   // Evaluates keys and aggregate inputs in L1-friendly 1,024-row tiles,
   // scatters rows into per-partition staged chunks, and triggers non-blocking
@@ -231,7 +236,7 @@ class RadixGroupState {
   size_t& FinalClaim(size_t context) { return workers_[context].final_claim; }
 
   // Spill-flush helpers (called with no active workers, monotonically freeing memory).
-  std::optional<Batch> PopSpillPartialBatch(size_t p);
+  std::optional<Batch> PopPartials(size_t p);
   void DropPartitionLookup(size_t p);
   bool DrainSpillSlice(size_t p, size_t max_rows);
 
@@ -302,8 +307,6 @@ class RadixGroupState {
     // range for each partition.
     GroupState::Buckets flush_buckets;
     size_t flush_pos = 0;
-    // The encoded bytes of a group in the last range, or 0 before the first.
-    size_t flush_group_bytes = 0;
     size_t final_claim = SIZE_MAX;
     SpillPosition spill_cursor;
     bool local_flushed = false;
@@ -388,7 +391,8 @@ class RadixGroupState {
   size_t max_queued_bytes_;
   size_t max_queued_rows_;
   size_t max_recycled_chunks_;
-  std::atomic<size_t> queued_bytes_{0};
+  std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
+  std::atomic<size_t> partial_bytes_{0};
   std::atomic<bool> deferring_{false};
   size_t block_bytes_ = 0;
   std::atomic<size_t> sampled_input_rows_{0};
