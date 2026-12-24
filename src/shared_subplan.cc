@@ -6,7 +6,9 @@
 #include "scan_predicate.h"
 #include "sort.h"
 #include <algorithm>
+#include <iterator>
 #include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -409,7 +411,6 @@ class SharedPlanner {
     has_recursion = has_recursion || node.IsRecursion();
     streaming_limit = streaming_limit || StopsItsInput(node);
     ForEachInput(node, [&](const QueryData& input) { Visit(input); });
-    uses_.at(&node).gives_early = GivesEarly(node);
     if (node.input->join && node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
         node.input->join->type == JoinType::LeftSemi || node.input->join->type == JoinType::RightSemi ||
@@ -428,9 +429,8 @@ class SharedPlanner {
   // readers replay it batch by batch, which also serves an unbounded stream under a LIMIT.
   // Where sharing is not `optional`, a query can stop early without it, or give its first rows
   // sooner, or hold fewer of them. So each reader evaluates a node again there. But if every
-  // level of a query reads the one below twice, the work doubles with each of them. That ends
-  // at the fourth node in a row that has several readers, one node inside the other. A node that
-  // can give rows before its source ends is not shared for that: the source may never end.
+  // level of a query reads the one below twice, the work doubles with each of them; see
+  // EndsRepetition.
   JoinChild Build(bool optional, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
@@ -444,7 +444,7 @@ class SharedPlanner {
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
-                         (use.repeated > 3 && !use.gives_early && use.needs_values))));
+                         EndsRepetition(node, use))));
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
@@ -526,20 +526,6 @@ class SharedPlanner {
   bool streaming_limit = false, has_repeated_node = false, has_recursion = false;
   std::vector<SharedProducer> producers;
  private:
-  // Whether rows of the node can come while a source that is read once, or belongs to the host, still goes on.
-  // Its inputs are visited already.
-  bool GivesEarly(const QueryData& node) const {
-    if (!node.left) return node.input->source || node.input->open;
-    const bool left = uses_.at(node.left.get()).gives_early;
-    if (node.right) {
-      const bool right = uses_.at(node.right.get()).gives_early;
-      // A join gives nothing before its right side ends, and neither do INTERSECT and EXCEPT.
-      return node.input->join ? left && !right : node.input->set_op->kind == SetKind::UnionAll && (left || right);
-    }
-    const auto& plan = *node.plan;
-    const bool reads_all = (plan.aggregate && plan.distinct == BoundPlan::Distinct::None) || !plan.order.empty();
-    return left && !reads_all && !plan.row_limit && !node.IsRecursion();
-  }
   struct Use {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
@@ -547,9 +533,52 @@ class SharedPlanner {
     // How many nodes read it, and how many nodes with several readers there are in a row, one
     // inside the other, from the last shared one down to this one.
     size_t reads = 0, repeated = 0;
-    bool gives_early = false;
     JoinChild result;
   };
+  // Shares the fourth node in a row that has several readers, one node inside the other. If the
+  // node gives rows before it has read everything, a LIMIT may need no more than those, so it is
+  // only the eighth. A stream, a table of the host or a recursion may never end. If the node
+  // gives rows before that, it is not shared at all.
+  bool EndsRepetition(const QueryData& node, const Use& use) {
+    if (use.repeated < 4 || !use.needs_values) return false;
+    const auto& unread = LeavesOf(node).unread;
+    return unread.empty() || (use.repeated >= 8 && std::ranges::none_of(unread, [](const Input* leaf) {
+      return leaf->source || leaf->open || leaf->iterate;
+    }));
+  }
+  // The tables, files and streams that a node reads, and the recursions. `unread` has those that need not
+  // be read to their end before the node gives its first row.
+  struct Leaves {
+    std::set<const Input*> all, unread;
+  };
+  const Leaves& LeavesOf(const QueryData& node) {
+    CheckStack();
+    if (const auto known = leaves_.find(&node); known != leaves_.end()) return known->second;
+    Leaves leaves;
+    // What a recursion keeps from round to round is there already.
+    if (kept_.contains(&node)) return leaves_[&node];
+    ForEachInput(node, [&](const QueryData& input) {
+      const auto& below = LeavesOf(input).all;
+      leaves.all.insert(below.begin(), below.end());
+    });
+    if (!node.left || node.IsRecursion()) {
+      leaves.all.insert(node.input.get());
+      leaves.unread = leaves.all;
+    } else if (node.right) {
+      const auto& left = LeavesOf(*node.left).unread;
+      const auto& right = LeavesOf(*node.right).all;
+      if (node.input->join) {
+        // The right side is read first.
+        std::ranges::set_difference(left, right, std::inserter(leaves.unread, leaves.unread.end()));
+      } else if (node.input->set_op->kind == SetKind::UnionAll) {
+        std::ranges::set_union(left, right, std::inserter(leaves.unread, leaves.unread.end()));
+      }
+    } else if ((!node.plan->aggregate || node.plan->distinct != BoundPlan::Distinct::None) && node.plan->order.empty()) {
+      leaves.unread = LeavesOf(*node.left).unread;
+    }
+    return leaves_.emplace(&node, std::move(leaves)).first->second;
+  }
+  std::unordered_map<const QueryData*, Leaves> leaves_;
   const Kept& kept_;
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;

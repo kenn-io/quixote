@@ -23,6 +23,7 @@ def chain(level, last, levels=40):
 
 
 JOIN = "SELECT a.x, b.y FROM {c} a JOIN {c} b USING (x)"
+TWICE = "SELECT * FROM {c} UNION ALL SELECT * FROM {c}"
 
 
 # Each level reads the one below twice. If each reader evaluated it again, these would not end.
@@ -45,24 +46,26 @@ def test_each_level_reads_the_one_below_twice(session, level, last):
 
 def test_a_result_that_doubles_with_each_level_can_be_cancelled(session):
     # Nobody can cancel a query before its stream exists.
-    twice = "SELECT * FROM {c} UNION ALL SELECT * FROM {c}"
-    session.sql(chain(twice, "SELECT * FROM {c}")).stream().close()
+    session.sql(chain(TWICE, "SELECT * FROM {c}")).stream().close()
 
 
-@pytest.mark.parametrize("level", [
-    "SELECT * FROM {c} UNION ALL SELECT * FROM {c}",
-    "SELECT c.* FROM (SELECT * FROM {c} UNION ALL SELECT * FROM {c}) c JOIN t USING (x) WHERE c.y > 0",
-], ids=["union", "join"])
-def test_a_stream_that_never_ends_still_gives_its_first_rows(session, level):
-    batch = pa.record_batch({"x": [1, 3], "y": [2, 4]})
+@pytest.mark.parametrize("first, level", [
+    ("SELECT * FROM endless", TWICE),
+    ("SELECT * FROM endless", f"SELECT c.* FROM ({TWICE}) c JOIN t USING (x) WHERE c.y > 0"),
+    ("SELECT e.* FROM endless e JOIN ends USING (x)", TWICE),
+    ("WITH RECURSIVE r AS (SELECT 1::BIGINT AS x, 2::BIGINT AS y UNION ALL SELECT x, y FROM r) SELECT * FROM r", TWICE),
+], ids=["stream", "joins between", "join with a stream that ends", "recursion"])
+def test_what_never_ends_still_gives_its_first_rows(session, first, level):
+    batch = pa.record_batch({"x": [1, 1], "y": [2, 2]})
 
     def endless():
         while True:
             yield batch
 
-    sql = chain(level, "SELECT * FROM {c} LIMIT 1", 6).replace("SELECT x, y FROM t)", "SELECT x, y FROM s)")
-    result = session.execute(sql, tables={"s": pa.RecordBatchReader.from_batches(batch.schema, endless())})
-    assert result.to_arrow().to_pylist() in ([{"x": 1, "y": 2}], [{"x": 3, "y": 4}])
+    sql = chain(level, "SELECT * FROM {c} LIMIT 1", 9).replace("SELECT x, y FROM t)", first + ")")
+    tables = {"endless": pa.RecordBatchReader.from_batches(batch.schema, endless()),
+              "ends": pa.RecordBatchReader.from_batches(batch.schema, [batch])}
+    assert session.execute(sql, tables={k: v for k, v in tables.items() if k in first}).to_arrow().to_pylist() == [{"x": 1, "y": 2}]
 
 
 def joins(session, sql):
@@ -75,5 +78,4 @@ def test_a_part_is_not_held_without_need(session):
     branches = " UNION ALL ".join(f"SELECT {i} AS n, sum(y) AS y FROM c WHERE x > {i}" for i in range(4))
     assert joins(session, f"{part}{branches} ORDER BY n") == 4
     # The first rows are enough here, so nothing is evaluated for the others.
-    twice = "SELECT * FROM {c} UNION ALL SELECT * FROM {c}"
-    assert joins(session, chain(twice, "SELECT * FROM {c} LIMIT 1", 3).replace("FROM t)", "FROM t JOIN t u USING (x, y))")) == 8
+    assert joins(session, chain(TWICE, "SELECT * FROM {c} LIMIT 1", 6).replace("FROM t)", "FROM t JOIN t u USING (x, y))")) == 64
