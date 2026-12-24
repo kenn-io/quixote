@@ -994,7 +994,7 @@ class Frame:
         left_on, right_on, query = self.key_columns(found)
         columns = [*self.columns, *other.columns]
         # Rows that nothing was done to are the same query for every look into this table, and the engine reads them once.
-        same = other.untouched is not None and other.query is other.untouched
+        same = other.untouched is not None and query is other.untouched
         if same:
             query, once = rows_once(self.compiler, table)
             right = {new: once[name] for name, new in names.items()}
