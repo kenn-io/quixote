@@ -3341,7 +3341,8 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21). "
         "Base then also runs untimed before the rounds of ClickBench, and before those of each further pair of builds: if the "
-        "files of both suites do not fit into memory together, the first run of a suite reads them again, and base would pay for it.",
+        "files of both suites do not fit into memory together, the first run of a suite reads them again, and base would pay for it. "
+        "Name all queries then, as the first round of TPC-H is warmed up only with these.",
     )
     parser.add_argument("--preheat-runs", type=int, default=DEFAULT_PREHEAT_RUNS)
     parser.add_argument(
