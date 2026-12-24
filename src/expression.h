@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <optional>
+#include <unordered_map>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
 #include "quixote/query.h"
@@ -116,6 +117,7 @@ enum class Op {
   Minute,
   Second,
   DateTrunc,
+  TimeBucket,  // of `value` ticks, or days for a Date32
   DayOfWeek,
   IsoDayOfWeek,
   DayOfYear,
@@ -156,6 +158,7 @@ enum class Op {
   Collect,
   // The one row of a group that comes first in an order, and its value.
   KeepFirst,
+  KeepNumber,
   FirstKept,
   // Means and sums of products of a group's number pairs, and the statistics they give.
   CoMoments,
@@ -245,6 +248,7 @@ inline bool CanFailOnARow(Op op) {
     case Op::DecodeUtf8:
     case Op::DateAddDays:
     case Op::DateTrunc:
+    case Op::TimeBucket:
     case Op::DateAddInterval:
     case Op::DateDiff:
     case Op::Strptime:
@@ -302,11 +306,13 @@ struct ExprAccess {
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
+  static Expr TimeBucket(Expr value, int64_t width);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
-  // An aggregate that stores bytes. `order` is that of the keys KeepFirst compares.
-  static Expr Store(Op op, Expr operand, Int128 order);
+  // An aggregate of collected.h over the struct that it stores. `order` is that of the keys KeepFirst and
+  // KeepNumber compare, and `required` how many fields of a KeepNumber must not be null.
+  static Expr Store(Op op, Expr operand, Int128 order, int64_t required = 0);
   struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
   // string_agg, list or the first `value` over the rows where `condition`, if any, is true. `option` is
   // whether to take each value once, or for FirstKept how many of the value and keys must not be null.
@@ -349,17 +355,29 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
   if (expr.otherwise) VisitColumnRefs(*expr.otherwise, visit);
   for (const auto& field : expr.fields) VisitColumnRefs(*field, visit);
 }
+// What a column of a subquery is computed from can occur many times in an expression that uses the
+// column. These are one node, and stay one in the copy: `copies` has those that anybody else holds.
+using ExprCopies = std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>>;
 template <typename Map>
-std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map,
+                                              ExprCopies& copies) {
   CheckStack();
   if (!expr) return {};
+  const bool shared = expr.use_count() > 1;
+  if (shared) if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
   auto copy = std::make_shared<BoundExpr>(*expr);
   if (expr->op == Op::Column) copy->column = map(expr->column);
-  copy->left = RemapColumns(expr->left, map);
-  copy->right = RemapColumns(expr->right, map);
-  copy->otherwise = RemapColumns(expr->otherwise, map);
-  for (auto& field : copy->fields) field = RemapColumns(field, map);
+  copy->left = RemapColumns(expr->left, map, copies);
+  copy->right = RemapColumns(expr->right, map, copies);
+  copy->otherwise = RemapColumns(expr->otherwise, map, copies);
+  for (auto& field : copy->fields) field = RemapColumns(field, map, copies);
+  if (shared) copies.emplace(expr.get(), copy);
   return copy;
+}
+template <typename Map>
+std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map) {
+  ExprCopies copies;
+  return RemapColumns(expr, map, copies);
 }
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;

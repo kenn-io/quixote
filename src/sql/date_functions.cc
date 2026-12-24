@@ -3,6 +3,7 @@
 #include "expression.h"
 #include "sql/interval.h"
 #include "sql/planner_internal.h"
+#include "temporal.h"
 
 namespace quixote::sql {
 namespace {
@@ -185,13 +186,10 @@ class DateFunctionBinder {
     return Value(v.expr.DateDiff("millisecond", std::move(epoch)), Type::Int64);
   }
 
-  // How far `value` lies above the last multiple of `width`, counted from `origin`. The width is
-  // at most a third of the largest number.
-  static Expr Above(const Expr& value, int64_t width, int64_t origin = 0) {
-    const int64_t shift = 2 * width - (origin % width + width) % width;
-    return value.Modulo(Lit(width)).Add(Lit(shift)).Modulo(Lit(width));
+  // The last multiple of `width` up to `value`. The width is at most a third of the largest number.
+  static Expr Floor(const Expr& value, int64_t width) {
+    return value.Subtract(value.Modulo(Lit(width)).Add(Lit(width)).Modulo(Lit(width)));
   }
-  static Expr Floor(const Expr& value, int64_t width) { return value.Subtract(Above(value, width)); }
 
   // Buckets of months start from January 2000 and all others from Monday, 3 January 2000,
   // as in DuckDB, so that weeks start on a Monday.
@@ -206,16 +204,15 @@ class DateFunctionBinder {
     if (months < 0 || micros < 0 || months + micros == 0) Fail(width.pos, "time_bucket requires a positive interval");
     if (months > INT32_MAX || micros > INT64_MAX / 3) Fail(width.pos, "time_bucket interval is out of range");
 
-    Type type = v.type.is_date() ? Type::Date32 : v.type;
+    const Type source = v.type.is_date() ? Type::Date32 : v.type;
+    Type type = source;
     const Expr value = v.type.is_date() ? AsDate(std::move(v)) : std::move(v.expr);
     // Midnight starts a bucket if the width divides a day.
     if (type.is_date() && micros && kDay % micros == 0) return Value(value, type);
-    // One of these units is what date_trunc computes, faster.
-    for (const auto& [unit, size_months, size_micros] : kTruncated) {
-      if (months == size_months && micros == size_micros)
-        return Value(value.DateTrunc(std::string(unit)), type);
-    }
     if (months) {
+      // One of these units is what date_trunc computes, faster.
+      if (const char* unit = months == 12 ? "year" : months == 3 ? "quarter" : months == 1 ? "month" : nullptr)
+        return Value(value.DateTrunc(unit), type);
       const auto index = value.Year().Subtract(Lit(int64_t{2000})).Multiply(Lit(int64_t{12}))
                              .Add(value.Month().Cast(Type::Int64)).Subtract(Lit(int64_t{1}));
       const auto origin = Lit(kJanuary2000);
@@ -225,35 +222,22 @@ class DateFunctionBinder {
     if (const auto unit = type.is_date() ? TimeUnit::Micro : type.unit();
         (unit == TimeUnit::Second && micros % 1'000'000) || (unit == TimeUnit::Milli && micros % 1000))
       type = Type::Timestamp(TimeUnit::Micro, type.timezone());
-    const auto monday = kJanuary2000 + std::chrono::days{2};
     if (type.is_date() && micros % kDay == 0)
-      return Value(Lit(monday).DateAddDays(Floor(value.DateDiffDays(Lit(monday)), static_cast<int64_t>(micros / kDay))), type);
-    // Seconds and milliseconds reach every date.
-    const Type stamp = !type.is_date()        ? type
-                       : micros % 1000        ? Type::TimestampUs()
-                       : micros % 1'000'000   ? Type::Timestamp(TimeUnit::Milli)
-                                              : Type::Timestamp(TimeUnit::Second);
-    const Expr point = type.is_date() ? value.Cast(stamp) : value;
-    // Counting in the unit of the timestamp and going down from the value reaches every start that
-    // the type can hold.
-    const auto [unit, size] = stamp.unit() == TimeUnit::Second  ? std::pair{"second", int64_t{1'000'000}}
-                              : stamp.unit() == TimeUnit::Milli ? std::pair{"millisecond", int64_t{1000}}
-                                                                : std::pair{"microsecond", int64_t{1}};
-    const auto epoch = Lit(std::chrono::sys_days{}).Cast(stamp);
-    const auto ticks = point.DateDiff(unit, epoch);
-    const Expr whole = stamp.unit() == TimeUnit::Nano ? epoch.DateAddInterval(unit, ticks) : point;
-    const auto above = Above(ticks, static_cast<int64_t>(micros) / size, monday.time_since_epoch().count() * (kDay / size));
-    auto start = whole.DateAddInterval(unit, above.Negate());
-    return Value(type.is_date() ? SqlCast(std::move(start), stamp, type, ast_.pos) : std::move(start), type);
+      return Value(detail::ExprAccess::TimeBucket(value, static_cast<int64_t>(micros / kDay)), type);
+    // Seconds and milliseconds reach every date. A width that nanoseconds cannot hold is whole microseconds.
+    const Type stamp = type.is_date() ? micros % 1000      ? Type::TimestampUs()
+                                      : micros % 1'000'000 ? Type::Timestamp(TimeUnit::Milli)
+                                                           : Type::Timestamp(TimeUnit::Second)
+                       : type.unit() == TimeUnit::Nano && micros > INT64_MAX / 1000
+                           ? Type::Timestamp(TimeUnit::Micro, type.timezone())
+                           : type;
+    const auto ticks = static_cast<int64_t>(micros * detail::TicksPerSecond(stamp.unit()) / 1'000'000);
+    auto start = detail::ExprAccess::TimeBucket(source == stamp ? value : value.Cast(stamp), ticks);
+    return Value(stamp == type ? std::move(start) : SqlCast(std::move(start), stamp, type, ast_.pos), type);
   }
 
   static constexpr int64_t kDay = 86'400'000'000;
   static constexpr std::chrono::sys_days kJanuary2000{std::chrono::days{10957}};
-  struct Truncated { std::string_view unit; int64_t months, micros; };
-  static constexpr Truncated kTruncated[] = {
-      {"year", 12, 0}, {"quarter", 3, 0}, {"month", 1, 0}, {"week", 0, 7 * kDay}, {"day", 0, kDay},
-      {"hour", 0, 3'600'000'000}, {"minute", 0, 60'000'000}, {"second", 0, 1'000'000},
-  };
 
   PlannerState& st_;
   const std::string& fn_;

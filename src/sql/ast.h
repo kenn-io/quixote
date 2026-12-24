@@ -207,6 +207,7 @@ struct CteAst {
   std::vector<std::string> column_aliases;
   detail::TreePtr<QueryAst> query;
   Position pos{};
+  bool recursive = false;  // after WITH RECURSIVE, whether or not it reads itself
 };
 
 enum class SetOpKind : uint8_t { Union, UnionAll, Intersect, IntersectAll, Except, ExceptAll };

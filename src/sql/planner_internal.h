@@ -251,6 +251,8 @@ struct PlannerState {
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
+  // The common table expressions being planned, the innermost last. None of them can be read yet.
+  std::vector<const CteAst*> planned_ctes;
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
   // here. They tell a column that is out of reach from one that does not exist. `reader` is the
   // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.
@@ -393,7 +395,10 @@ struct PlannedSelect {
 
 // Shared helper functions across planner.cc and decorrelate.cc:
 Table MakeDummyOneRowTable();
-Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows);
+// max_column_bytes bounds the text of one output column; the default is the
+// 32-bit offset limit the Utf8 result can hold, and tests lower it.
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
+                    size_t max_column_bytes = size_t(INT32_MAX));
 // `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
