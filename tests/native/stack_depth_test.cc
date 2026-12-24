@@ -108,6 +108,8 @@ const std::vector<Form>& Forms() {
       {"rows of values", [](size_t n) { return "SELECT count(*) FROM (VALUES " + Join(n + 1, ", ", [](size_t i) { return "(abs(" + std::to_string(i) + "))"; }) + ") v"; }, 3000},
       {"cube", [](size_t n) { return "SELECT count(*) FROM t GROUP BY CUBE(" + Join(n, ", ", [](size_t i) { return "k + " + std::to_string(i); }) + ")"; }, 10, 10},
       {"tables that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT coalesce(k, 1) AS k FROM c" + std::to_string(i) + ")"; }) + " SELECT k FROM c" + std::to_string(n); }, 2000},
+      {"recursions that read one another", [](size_t n) { return "WITH RECURSIVE c0(k) AS (SELECT 1 UNION SELECT k + 1 FROM c0 WHERE k < 3)" + Join(n, "", [](size_t i) { const auto x = "c" + std::to_string(i + 1); return ", " + x + "(k) AS (SELECT k FROM c" + std::to_string(i) + " UNION SELECT k + 1 FROM " + x + " WHERE k < 3)"; }) + " SELECT k FROM c" + std::to_string(n); }, 15, 100},
+      {"recursions in each other's last part", [](size_t n) { return "SELECT k FROM (" + Join(n, "", [](size_t i) { const auto x = "r" + std::to_string(i); return "WITH RECURSIVE " + x + "(k) AS (SELECT 1 UNION SELECT k + 1 FROM " + x + " WHERE k < 3 AND k < ("; }) + "SELECT 4" + Join(n, "", [&](size_t i) { return ")) SELECT max(k) + 1 AS k FROM r" + std::to_string(n - 1 - i); }) + ") q"; }, 5, 30},
       {"limits that read one another", [](size_t n) { return "WITH c0 AS (SELECT k FROM t)" + Join(n, "", [](size_t i) { return ", c" + std::to_string(i + 1) + " AS (SELECT k FROM c" + std::to_string(i) + " LIMIT 9)"; }) + " SELECT k FROM c" + std::to_string(n); }, 300, 300},
   };
   return forms;
@@ -124,6 +126,10 @@ const std::vector<Form>& FailingForms() {
       {"aggregate in an aggregate", [](size_t n) { return "SELECT sum(" + Repeat("abs(", n) + "sum(k)" + Repeat(")", n) + ") FROM t"; }, 0},
       {"filter of a call", [](size_t n) { return "SELECT " + Repeat("abs(", n) + "nope(k)" + Repeat(") FILTER (WHERE true)", n) + " FROM t"; }, 0},
       {"with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT nope FROM t" + Repeat(") SELECT * FROM a", n); }, 0},
+      {"recursive with, first part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (", n) + "SELECT nope FROM t" + Repeat(" UNION ALL SELECT k + 1 FROM a WHERE k < 3) SELECT * FROM a", n); }, 0},
+      {"recursive with, last part", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT 1 UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0},
+      // The type of the NULL is guessed at each level, so the statement is planned many times.
+      {"recursive with, untyped NULL", [](size_t n) { return Repeat("WITH RECURSIVE a(k) AS (SELECT NULL UNION ALL (", n) + "SELECT nope FROM a" + Repeat(")) SELECT * FROM a", n); }, 0, 20},
       {"file of a parameter", [](size_t n) { return "SELECT * FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter beside", [](size_t n) { return "SELECT 1" + Repeat(" + ?", 300) + " FROM " + Repeat("(SELECT * FROM ", n) + "read_parquet(?)" + Repeat(") q", n); }, 0},
       {"file of a parameter in with", [](size_t n) { return Repeat("WITH a AS (", n) + "SELECT * FROM read_parquet(?)" + Repeat(") SELECT * FROM a", n); }, 0},
@@ -369,6 +375,20 @@ void LateralChainTest() {
   CHECK(planned && refused);
 }
 
+// A program can put selects on top of each other in a loop. The question what a chain of casts can
+// be must not take stack for each of them.
+void CastChainTest() {
+  const auto runtime = Runtime::Make({.cpu_threads = 1});
+  Session session(runtime);
+  (void)session.Execute("CREATE TABLE t (k BIGINT)");
+  auto query = session.Sql("SELECT k FROM t");
+  for (int i = 0; i < 20'000; ++i) query = query.Select({Col("k").Cast(i % 2 ? Type::Int64 : Type::Int32).Alias("k")});
+  std::string error;
+  try { (void)query.Select({Col("k").Modulo(Col("k").Add(Col("k"))).Alias("k")}); }
+  catch (const EngineError& e) { error = e.what(); }
+  CHECK(error.empty() || IsDepthError(error));
+}
+
 void AdbcTest() {
   AdbcDriver driver{};
   AdbcError error = ADBC_ERROR_INIT;
@@ -527,6 +547,7 @@ int main() {
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
   OnSmallStack(LateralChainTest, 2 * kSmallStack);
+  OnSmallStack(CastChainTest);
   OnSmallStack(AdbcTest);
   return 0;
 }
