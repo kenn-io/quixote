@@ -12,7 +12,7 @@ namespace quixote::detail {
 // The construction and the constants are those of wyhash (final version 3) by Wang Yi, in the public domain
 // (https://github.com/wangyi-fudan/wyhash). A text of up to 16 bytes needs two reads, which can overlap, and
 // no loop. No read goes beyond the end of the text.
-inline uint64_t HashText(std::string_view text) noexcept {
+inline uint64_t HashText64(std::string_view text) noexcept {
   constexpr uint64_t k0 = UINT64_C(0xa0761d6478bd642f), k1 = UINT64_C(0xe7037ed1a0b428db),
                      k2 = UINT64_C(0x8ebc6af09c88c6e3), k3 = UINT64_C(0x589965cc75374cc3);
   // Each bit of a 128-bit product depends on many bits of both factors.
@@ -64,4 +64,5 @@ inline uint64_t HashText(std::string_view text) noexcept {
   const auto product = static_cast<__uint128_t>(first ^ k1) * (last ^ state);
   return fold(static_cast<uint64_t>(product) ^ k0 ^ size, static_cast<uint64_t>(product >> 64) ^ k1);
 }
+inline std::size_t HashText(std::string_view text) noexcept { return static_cast<std::size_t>(HashText64(text)); }
 }  // namespace quixote::detail
