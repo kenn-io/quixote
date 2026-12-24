@@ -12,7 +12,7 @@
 
 #include "decimal.h"
 #include "kernels_ext.h"
-#include "simd_filter.h"
+#include "lane_status.h"
 
 namespace quixote::detail {
 namespace {
@@ -197,16 +197,6 @@ void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Dou
   else ForAll(rows.count, [&](uint64_t i) { to[i] = static_cast<double>(lanes[i]); });
 }
 
-// The quotient of a number below 2^63 by a power of ten, by the product with its rounded reciprocal.
-struct TenthsOf {
-  explicit TenthsOf(int digits) : divisor(static_cast<uint64_t>(DecimalPower(digits))), shift(std::bit_width(divisor - 1) - 1) {
-    factor = static_cast<uint64_t>(((UInt128{1} << (64 + shift)) + divisor - 1) / divisor);
-  }
-  uint64_t Quotient(uint64_t value) const { return static_cast<uint64_t>(UInt128{value} * factor >> 64) >> shift; }
-  uint64_t divisor, factor;
-  int shift;
-};
-
 // The part of a number from 0 to below 2^52 before the point. A larger number has nothing behind it.
 constexpr double kNoFraction = 0x1p52;
 inline double Whole(double magnitude) {
@@ -294,7 +284,7 @@ void Apply(const BoundExpr& expr, Doubles& values, const Doubles& others, uint64
 // smaller than `bound`. The results are magnitudes, beside the signs in `values`.
 template <Op op>
 bool Round(LaneBlock& values, uint64_t count, int drop, int64_t digits, uint64_t bound, std::array<uint64_t, kLaneBlock>& results) {
-  const TenthsOf tenths(std::max(drop, 1));
+  const Reciprocal tenths(static_cast<uint64_t>(DecimalPower(std::max(drop, 1))));
   const auto back = digits < 0 ? static_cast<uint64_t>(DecimalPower(static_cast<int>(-digits))) : 1;
   uint64_t too_large = 0;
   ForAll(count, [&](uint64_t i) {
@@ -333,18 +323,7 @@ bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right
   const bool decimal = rounds && type.id() == TypeId::Decimal128;
   if (!applies && !decimal && !(rounds && type.is_floating())) return false;
 
-  const auto bytes = (count + 7) / 8;
-  const bool nullable = from.validity || right.validity;
-  if (nullable) {
-    out.validity.assign(bytes, 0);
-    result.validity = out.validity.data();
-  }
-  if (from.errors || right.errors || decimal) out.errors.assign(bytes, 0);
-  const auto fail = [&](uint64_t row) {
-    bits::SetBitTo(out.errors.data(), row, true);
-    if (nullable) bits::SetBitTo(out.validity.data(), row, true);
-    result.errors = out.errors.data();
-  };
+  LaneStatus status(from, right, count, decimal, out, result);
   // Decimals of up to 18 digits stay in 64 bits. They use the storage of other decimals, so that a slot does not
   // keep memory for both.
   const bool wide = decimal && expr.type.precision() > 18;
@@ -364,20 +343,7 @@ bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right
   const auto total = selection ? selection->size() : count;
   for (uint64_t at = 0; at < total; at += kLaneBlock) {
     const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
-    const auto valid = [&](uint64_t i) { return IsValid(from, rows[i]) && IsValid(right, rows[i]); };
-    if (nullable && selection) ForAll(rows.count, [&](uint64_t i) { bits::SetBitTo(out.validity.data(), rows[i], valid(i)); });
-    if (nullable && !selection) for (uint64_t i = 0; i < rows.count; i += 64) {
-      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, rows.count - i));
-      auto word = UINT64_MAX >> (64 - n);
-      for (const auto* side : {&from, &right})
-        if (side->validity) word &= ValidityMask(side->validity, side->offset + at + i, n);
-      std::memcpy(out.validity.data() + (at + i) / 8, &word, (n + 7) / 8);
-    }
-    const auto failed = [&](uint64_t i) {
-      return (from.errors && bits::GetBit(from.errors, rows[i])) || (right.errors && bits::GetBit(right.errors, rows[i]));
-    };
-    // The error of one operand counts for nothing beside the null of the other.
-    if (from.errors || right.errors) ForAll(rows.count, [&](uint64_t i) { if (valid(i) && failed(i)) fail(rows[i]); });
+    status.Begin(rows);
     if (!decimal) {
       LoadDoubles(from, type, rows, doubles);
       if (expr.op == Op::Power || expr.op == Op::Atan2) LoadDoubles(right, expr.right->type, rows, others);
@@ -388,11 +354,10 @@ bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right
       else ForAll(rows.count, [&](uint64_t i) { store(rows[i], doubles[i]); });
       continue;
     }
-    const auto needed = [&](uint64_t i) { return valid(i) && !failed(i); };
     if (drop > 18 || digits < -18 || !LoadDecimals(from, rows, lanes)) {
       ForAll(rows.count, [&](uint64_t i) {
         Int128 value = 0;
-        if (needed(i) && !DecimalMath(expr, ReadLane(from, rows[i]), value)) fail(rows[i]);
+        if (status.Needs(rows[i]) && !DecimalMath(expr, ReadLane(from, rows[i]), value)) status.Fail(rows[i]);
         if (wide) store(rows[i], value);
         else store(rows[i], static_cast<int64_t>(value));
       });
@@ -400,7 +365,7 @@ bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right
     }
     // A null has any value in storage. That it is too large says nothing.
     if (Round(expr.op, lanes, rows.count, static_cast<int>(drop), digits, bound, magnitudes))
-      ForAll(rows.count, [&](uint64_t i) { if (magnitudes[i] >= bound && needed(i)) fail(rows[i]); });
+      ForAll(rows.count, [&](uint64_t i) { if (magnitudes[i] >= bound && status.Needs(rows[i])) status.Fail(rows[i]); });
     const auto with_sign = [&](auto zero) {
       ForAll(rows.count, [&](uint64_t i) {
         const auto sign = expr.op == Op::Abs ? zero : static_cast<decltype(zero)>(lanes[i] >> 63);

@@ -2596,6 +2596,44 @@ void DateAndStringExpressions() {
   CHECK(Values(out, 6) == (std::vector<Cell>{5, 5, 5, 5}));
 }
 
+// A sanitizer build finds overflow here that a result does not show.
+void DatesAtTheEndsOfTheirTypes() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 2 << 20);
+  const auto x = Col("x");
+  struct Case { Type type; int64_t least, greatest; std::vector<Cell> month, day, hour, minute, second; };
+  for (const auto& test : std::vector<Case>{
+           {Type::Date32, INT32_MIN, INT32_MAX, {6, 1, 7}, {23, 1, 11}, {}, {}, {}},
+           {Type::Timestamp(TimeUnit::Second), INT64_MIN, INT64_MAX, {1, 1, 12}, {27, 1, 4}, {8, 0, 15}, {29, 0, 30}, {52, 0, 7}},
+           {Type::Timestamp(TimeUnit::Milli), INT64_MIN, INT64_MAX, {5, 1, 8}, {16, 1, 17}, {16, 0, 7}, {47, 0, 12}, {4, 0, 55}},
+           {Type::Timestamp(TimeUnit::Micro), INT64_MIN, INT64_MAX, {12, 1, 1}, {21, 1, 10}, {19, 0, 4}, {59, 0, 0}, {5, 0, 54}},
+           {Type::Timestamp(TimeUnit::Nano), INT64_MIN, INT64_MAX, {9, 1, 4}, {21, 1, 11}, {0, 0, 23}, {12, 0, 47}, {43, 0, 16}}}) {
+    const Schema schema{{{"x", test.type, false}}};
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{test.least, 0, test.greatest}})}));
+    const auto values = [&](const Expr& expression) { return Values(rows.Select({expression.Cast(Type::Int64)}).Collect()); };
+    const auto fails = [&](const Expr& expression) {
+      try { rows.Select({expression}).Collect(); }
+      catch (const EngineError& error) { return std::string_view(error.what()) == "expression overflow"; }
+      return false;
+    };
+    CHECK(values(x.Month()) == test.month);
+    CHECK(values(x.Day()) == test.day);
+    if (!test.hour.empty()) {
+      CHECK(values(x.Hour()) == test.hour);
+      CHECK(values(x.Minute()) == test.minute);
+      CHECK(values(x.Second()) == test.second);
+    }
+    // The other parts exist for every value, too.
+    rows.Select({x.Year(), x.Quarter(), x.Week(), x.DayOfWeek(), x.IsoDayOfWeek(), x.DayOfYear(), x.Epoch()}).Collect();
+    for (const auto* unit : {"year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"}) {
+      CHECK(values(x.DateDiff(unit, x)) == (std::vector<Cell>{0, 0, 0}));
+      CHECK(fails(x.DateAddInterval(unit, Lit(INT64_MAX))) && fails(x.DateAddInterval(unit, Lit(INT64_MIN))));
+    }
+    // The first of these months began before the range of the type.
+    for (const auto* unit : {"year", "quarter", "month"}) CHECK(fails(x.DateTrunc(unit)));
+  }
+}
+
 void FixedWidthIntegers() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 1 << 20);
@@ -3362,6 +3400,7 @@ int main() {
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();
+    DatesAtTheEndsOfTheirTypes();
     StringSearchParity();
     CompletedCollectionDoesNotNeedAnotherWorker();
     FiniteScalarReductionFitsWideBudget();

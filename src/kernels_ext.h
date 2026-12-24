@@ -56,6 +56,12 @@ inline bool FitsInteger(Int128 value, Type type) {
   return value >= minimum && value <= minimum + (Int128{1} << type.integer_bits()) - 1;
 }
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
+// Parts of dates and timestamps, their truncation to years, quarters and months, intervals added to them, and their
+// differences. False for all others.
+bool EvaluateDates(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
+                   Vector& result);
+// The days of a date since 1970, or false if there is no such date or it is out of the range of a Date32.
+bool MakeDate(Int128 year, Int128 month, Int128 day, int64_t& days);
 // ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a
 // DOUBLE. False for all others.
 bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
