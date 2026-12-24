@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -182,16 +183,35 @@ void StopWithTheirQuery() {
   const auto same = [](size_t i) { return uint64_t{i}; };
   const auto keys = EncodeKeys(f.budget, type, vector, 20, same);
   const auto key = [&](size_t i) { return StringAt(keys, i); };
+  // One list, longer than its query has memory for, so a cancel must be noticed within the list.
+  constexpr size_t kLong = 1'000'000;
+  std::vector<Column> elements(1);
+  auto numbers = MutableBuffer::Allocate(f.budget, kLong * sizeof(int32_t));
+  std::memset(numbers.data(), 0, numbers.size());
+  elements[0].values = std::move(numbers).Freeze();
+  Column list;
+  list.children = NestedColumns::Make(f.budget, type, kLong, [&](size_t) { return elements[0]; });
+  const int32_t ends[] = {0, static_cast<int32_t>(kLong)};
+  auto offsets = MutableBuffer::Allocate(f.budget, sizeof(ends));
+  std::memcpy(offsets.data(), ends, sizeof(ends));
+  list.offsets = std::move(offsets).Freeze();
+  const auto long_vector = ColumnVector(type, list);
+  const auto long_keys = EncodeKeys(f.budget, type, long_vector, 1, same);
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
   int stopped = 0;
   auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
     CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
-    query.Cancel();
-    for (const bool encode : {true, false}) {
+    const std::function<void()> calls[]{
+        // The cancel comes when the key is read.
+        [&] { DecodeKeys(query.budget(), type, 1, [&](size_t i) { query.Cancel(); return StringAt(long_keys, i); }, &query); },
+        [&] { EncodeKeys(query.budget(), type, vector, 20, same, &query); },
+        [&] { DecodeKeys(query.budget(), type, 20, key, &query); },
+        [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
+    };
+    for (const auto& call : calls) {
       try {
-        if (encode) EncodeKeys(query.budget(), type, vector, 20, same, &query);
-        else DecodeKeys(query.budget(), type, 20, key, &query);
+        call();
       } catch (const EngineError& error) {
         stopped += error.code() == ErrorCode::Cancelled;
       }
@@ -203,7 +223,7 @@ void StopWithTheirQuery() {
   } catch (const EngineError& error) {
     stopped += error.code() == ErrorCode::Cancelled;
   }
-  CHECK(stopped == 3);
+  CHECK(stopped == 5);
 }
 }  // namespace
 

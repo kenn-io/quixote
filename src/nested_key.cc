@@ -65,9 +65,15 @@ T Unordered(T bits, Order order) {
   return order == Order::Float && !(bits & kSign<T>) ? static_cast<T>(~bits) : static_cast<T>(bits ^ kSign<T>);
 }
 
+// One batch, or one list, can have gigabytes of keys. This is how much is made or read between two checks.
+constexpr size_t kCheckBytes = 1 << 20;
+void CheckCancelled(const QueryState* query) {
+  if (query && query->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "making keys cancelled");
+}
+
 class Writer {
  public:
-  explicit Writer(std::pmr::memory_resource* resource) : out_(resource) {}
+  Writer(std::pmr::memory_resource* resource, const QueryState* query) : out_(resource), query_(query) {}
   std::string_view bytes() const { return {out_.data(), size_}; }
   void Byte(char byte) {
     *Reserve(1) = byte;
@@ -91,18 +97,22 @@ class Writer {
   }
   // Room for more bytes, of which End takes those before `to`.
   char* Reserve(size_t bytes) {
-    if (out_.size() - size_ < bytes) Grow(bytes);
+    if (room_ - size_ < bytes) MakeRoom(bytes);
     return out_.data() + size_;
   }
   void End(const char* to) { size_ = static_cast<size_t>(to - out_.data()); }
 
  private:
-  void Grow(size_t bytes) {
+  void MakeRoom(size_t bytes) {
+    CheckCancelled(query_);
     if (bytes > out_.max_size() / 2 - size_) throw EngineError(ErrorCode::ResourceLimit, "nested key too large");
-    out_.resize(std::max({size_ + bytes, out_.size() * 2, size_t{64}}));
+    if (out_.size() - size_ < bytes) out_.resize(std::max({size_ + bytes, out_.size() * 2, size_t{64}}));
+    room_ = std::min(out_.size(), size_ + std::max(bytes, kCheckBytes));
   }
   std::pmr::string out_;
+  const QueryState* query_;
   size_t size_ = 0;
+  size_t room_ = 0;  // Up to here Reserve() neither needs memory nor has to look for a cancel.
 };
 
 // Any value that is not null, which can have been computed.
@@ -157,6 +167,8 @@ struct Level {
   // Rows as elements or fields.
   void Rows(Writer& out, uint64_t row, uint64_t end) const {
     if (kind == Kind::Fixed) {
+      constexpr uint64_t kPiece = 1 << 16;  // so that a cancel gets through
+      for (; end - row > kPiece; row += kPiece) Rows(out, row, row + kPiece);
       switch (width) {
         case 1: return Fixed<uint8_t>(out, row, end);
         case 2: return Fixed<uint16_t>(out, row, end);
@@ -226,11 +238,18 @@ struct Built {
 
 class Reader {
  public:
-  explicit Reader(std::string_view bytes) : at_(bytes.data()), end_(at_ + bytes.size()) {}
+  Reader(std::string_view bytes, const QueryState* query)
+      : at_(bytes.data()), end_(at_ + bytes.size()), check_(at_ + std::min(kCheckBytes, bytes.size())), query_(query) {}
   void Value(Built& to) {
     const auto& type = to.type;
     if (type.has_list_offsets()) {
-      while (Peek() != kEnd) Row(to.children.front());
+      while (Peek() != kEnd) {
+        if (at_ >= check_) {
+          CheckCancelled(query_);
+          check_ = at_ + std::min(kCheckBytes, static_cast<size_t>(end_ - at_));
+        }
+        Row(to.children.front());
+      }
       ++at_;
       to.ends.push_back(to.children.front().rows);
     } else if (type.is_nested()) {
@@ -294,6 +313,8 @@ class Reader {
   [[noreturn]] static void Damaged() { throw EngineError(ErrorCode::Internal, "invalid nested key"); }
   const char* at_;
   const char* end_;
+  const char* check_;  // where to look for a cancel next
+  const QueryState* query_;
 };
 
 Buffer Bits(const std::shared_ptr<QueryBudget>& budget, std::span<const uint8_t> bytes) {
@@ -321,7 +342,8 @@ Buffer Offsets(const std::shared_ptr<QueryBudget>& budget, std::span<const uint6
 }
 
 // Frees the storage of each level once it is copied.
-Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level) {
+Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level, const QueryState* query) {
+  CheckCancelled(query);
   const auto& type = level.type;
   Column out;
   if (level.nulls) out.validity = Bits(budget, level.valid);
@@ -336,7 +358,7 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level) {
   if (type.is_nested()) {
     const auto length = type.has_list_offsets() ? level.children.front().rows : level.rows;
     out.children = NestedColumns::Make(budget, type, length, [&](size_t i) {
-      return StoredField(type.fields()[i], Finish(budget, level.children[i]));
+      return StoredField(type.fields()[i], Finish(budget, level.children[i], query));
     });
   } else if (type.id() == TypeId::Boolean) {
     out.values = Bits(budget, {reinterpret_cast<const uint8_t*>(level.values.data()), level.values.size()});
@@ -348,29 +370,10 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level) {
 }
 }  // namespace
 
-namespace {
-// A batch of long lists has gigabytes of keys.
-class StopCheck {
- public:
-  explicit StopCheck(const QueryState* query) : query_(query) {}
-  // `bytes` is the size of all keys so far.
-  void operator()(uint64_t bytes) {
-    if (bytes < next_) return;
-    if (query_ && query_->IsTerminal()) throw EngineError(ErrorCode::Cancelled, "making keys cancelled");
-    next_ = bytes + (8 << 20);
-  }
-
- private:
-  const QueryState* query_;
-  uint64_t next_ = 0;
-};
-}  // namespace
-
 Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Vector& values, size_t rows,
                   const std::function<uint64_t(size_t)>& at, const QueryState* query) {
-  StopCheck stop(query);
   BudgetResource resource(budget);
-  Writer writer(&resource);
+  Writer writer(&resource, query);
   std::optional<Level> column;
   if (values.nested_column) column.emplace(type, *values.nested_column, &resource);
   auto offsets = MutableBuffer::Allocate(budget, CheckedSize(rows + 1, sizeof(int64_t)));
@@ -387,7 +390,6 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
     if (present && column) column->Value(writer, values.offset + row);
     else if (present) WriteCell(writer, type, CellAt(type, values, row));
     ends[i + 1] = static_cast<int64_t>(writer.bytes().size());
-    stop(writer.bytes().size());
   }
   Column out;
   out.offset_width = 8;
@@ -399,21 +401,24 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
 
 Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
                   const std::function<StringValue(size_t)>& get, const QueryState* query) {
-  StopCheck stop(query);
-  uint64_t bytes = 0;
+  uint64_t bytes = 0, check = 0;
   BudgetResource resource(budget);
   Built level(type, &resource);
   for (size_t i = 0; i < rows; ++i) {
+    if (bytes >= check) {
+      CheckCancelled(query);
+      check = bytes + kCheckBytes;
+    }
     const auto key = get(i);
     if (!key) {
       Reader::Null(level);
       continue;
     }
-    Reader reader(*key);
+    bytes += key->size();
+    Reader reader(*key, query);
     reader.Value(level);
     reader.Finish();
-    stop(bytes += key->size());
   }
-  return Finish(budget, level);
+  return Finish(budget, level, query);
 }
 }  // namespace quixote::detail

@@ -3031,10 +3031,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     for (size_t c = 0; c < key_count + value_count; ++c) {
       const auto type = groups.plan.schema.fields[c].type;
       if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
-      // A nested type can hold a column with 32-bit offsets.
-      const uint64_t room = type.has_byte_offsets() && type.offset_width() == 8 ? UINT64_MAX : INT32_MAX;
-      if (c < key_count) keys.push_back({c, room});
-      else values.push_back({c - key_count, room});
+      // Also for 64-bit offsets: a list that becomes a key of such bytes can hold a column with 32-bit ones.
+      if (c < key_count) keys.push_back({c, INT32_MAX});
+      else values.push_back({c - key_count, INT32_MAX});
     }
     if (keys.empty() && values.empty()) return count;
     // Mostly even the longest key would fit in every row.
