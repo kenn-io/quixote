@@ -132,6 +132,45 @@ void SharedWork() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// The caller can hold a lock that the cancel hook of another query needs. So Share leaves a hook
+// that is due to a worker, even if all of them are busy.
+void SharedWorkRunsNoCancelHook() {
+  auto runtime = MakeTestRuntime({2, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  std::latch waiting(1), held(3), release(1);
+  std::atomic<bool> called{false};
+  std::thread::id hook;
+  auto other = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    waiting.count_down();
+    return InvokeResult::Waiting;
+  }, {}, [&] {
+    hook = std::this_thread::get_id();
+    called = true;
+  });
+  waiting.wait();
+  auto reader = RuntimeAccess::Start(session, [&, started = false](QueryState& state, std::size_t index) mutable {
+    if (std::exchange(started, true)) return InvokeResult::Finished;
+    state.StartIO(index, [&] {
+      held.count_down();
+      release.wait();
+    });
+    return InvokeResult::Waiting;
+  });
+  auto busy = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    held.count_down();
+    release.wait();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  held.wait();
+  RuntimeAccess::Share(RuntimeAccess::Bind(session), 1, [&] { other->Drop(); });
+  const bool early = called;
+  release.count_down();
+  CHECK(Failed(other, ErrorCode::Cancelled));
+  reader->Wait();
+  busy->Wait();
+  CHECK(!early && called && hook != std::this_thread::get_id());
+}
+
 #ifdef QUIXOTE_TEST_TBB
 // The executor takes a helper but has no thread for it. The caller must not wait, and the
 // helper must not touch the caller's work when it comes at last.
@@ -1832,6 +1871,7 @@ int main() {
     HostDefaultsAndCgroupParsing();
     InitialGrantSafety();
     SharedWork();
+    SharedWorkRunsNoCancelHook();
 #ifdef QUIXOTE_TEST_TBB
     SharedWorkWithoutAWorker();
     ReadyQueryReturnsTheSharedTbbWorker();

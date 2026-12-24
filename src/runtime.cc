@@ -1266,7 +1266,9 @@ void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, co
     std::shared_ptr<QueryState> query;
     ~Leave() {
       gate.Close();
-      if (query) query->Cancel();  // Drops the helpers that have not started.
+      // Ends the helpers that have not started. The caller can hold a lock of the host, so a worker runs the
+      // cancel hooks and cleanups that are due.
+      if (query) query->Drop();
     }
   } leave{*gate, {}};
   // Only the contexts need memory.
