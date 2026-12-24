@@ -14,6 +14,7 @@
 #include "vortex_fixture.h"
 #include <algorithm>
 #include <iostream>
+#include <numeric>
 #include <thread>
 
 namespace {
@@ -332,6 +333,51 @@ void DecimalSlices() {
         CHECK(IsValid(sparse, i) == expected[selected[i]].has_value());
         CHECK(value == expected[selected[i]].value_or(0));
       }
+    }
+  }
+}
+
+// The low 64 bits of a value that needs more are another number, wherever in the slice it stands.
+void DecimalsBeyond64Bits() {
+  const Field amount{"amount", Type::Decimal128(12, 2), true, {}};
+  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), 4096);
+  using detail::Int128;
+  constexpr size_t rows = 11;
+  const Int128 beyond = Int128{1} << 64;
+  uint32_t identity[rows];
+  std::iota(identity, identity + rows, 0);
+  for (const Int128 value : {beyond, beyond + 5, -beyond, -beyond - 5, Int128{INT64_MAX} + 1, Int128{INT64_MIN} - 1,
+                             Int128{INT64_MAX}, Int128{INT64_MIN}, Int128{-1}}) {
+    const bool fits = value >= INT64_MIN && value <= INT64_MAX;
+    for (size_t place = 0; place < rows; ++place) {
+      std::array<Int128, rows> values{7, -7, 0, 1, -1, 2, -2, 3, -3, 4, -4};
+      values[place] = value;
+      const auto bytes = detail::Buffer::Copy(budget, std::as_bytes(std::span(values)));
+      uint8_t valid[2]{0xff, 0xff};
+      const auto validity = detail::Buffer::Copy(budget, std::as_bytes(std::span(valid)));
+      valid[place / 8] ^= 1 << (place % 8);
+      const auto null = detail::Buffer::Copy(budget, std::as_bytes(std::span(valid)));
+      const auto narrow = [&](const detail::Column& column, std::span<const uint32_t> selection) {
+        const auto count = selection.empty() ? rows : selection.size();
+        const auto out = vx::NarrowDecimal(budget, amount, column, count, selection);
+        for (size_t i = 0; i < count; ++i) {
+          int64_t got;
+          std::memcpy(&got, out.values.data() + i * 8, 8);
+          const auto row = selection.empty() ? i : selection[i];
+          CHECK(got == (IsValid(out, i) ? values[row] : 0));
+        }
+      };
+      for (const auto& column : {detail::Column(bytes), detail::Column(bytes, validity)}) {
+        for (const auto selection : {std::span<const uint32_t>{}, std::span<const uint32_t>(identity)}) {
+          if (fits) narrow(column, selection);
+          else ExpectThrows([&] { narrow(column, selection); }, ErrorCode::Invalid, "\"amount\" has a value with more digits");
+        }
+        // It does no harm in a row that nobody takes.
+        std::vector<uint32_t> others(identity, identity + rows);
+        others.erase(others.begin() + place);
+        narrow(column, others);
+      }
+      narrow(detail::Column(bytes, null), {});
     }
   }
 }
@@ -1162,6 +1208,7 @@ int main() {
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
   DecimalSlices();
+  DecimalsBeyond64Bits();
   GroupedSlices(session, dir);
   DenseGroupReaders(session, dir);
   DenseSelection(session, dir);

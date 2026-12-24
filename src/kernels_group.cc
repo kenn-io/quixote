@@ -29,10 +29,7 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     if (decimal) {
       const Int128 value = ReadLane(v, row);
       if (interned) return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
-      // Two values that differ only above 64 bits must not share a group.
-      const auto lane = static_cast<int64_t>(value);
-      if (lane != value) throw EngineError(ErrorCode::Invalid, "group key overflow");
-      return lane;
+      return Lane64(value, expr.type);
     }
     const auto lane = ReadLane(v, row);
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));

@@ -641,6 +641,20 @@ void ColumnReader::FinishPage(Page page) {
               std::endian::native == std::endian::little;
 }
 
+// A column of up to 18 digits is stored in 64 bits in many places. Only a field of more than eight bytes can
+// hold a value that does not fit there.
+template <class Word>
+void ColumnReader::CheckDecimals(const Word* values, size_t count) const {
+  if constexpr (sizeof(Word) == sizeof(Int128)) {
+    if (type_.id() != TypeId::Decimal128 || type_.precision() > 18) return;
+    bool fit = true;
+    for (size_t i = 0; i < count; ++i) fit &= values[i] == static_cast<int64_t>(values[i]);
+    if (!fit)
+      throw EngineError(ErrorCode::Invalid, "Parquet column \"" + std::string(name_) + "\" has a value with more digits than its type " +
+                                            type_.ToString() + " allows, in file \"" + std::string(file_) + "\"");
+  }
+}
+
 template <class Word>
 void ColumnReader::ReadValues(Word* out, int count) {
   auto gather = [&](auto decode) {
@@ -921,6 +935,7 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
     std::memset(valid, 0, validity.size());
   }
   ReadValues(decoded, present);
+  CheckDecimals(decoded, present);
   if (has_nulls) {
     for (int i = count; i-- > 0;) {
       if (levels[i]) {
@@ -1083,6 +1098,7 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
     delta_.Skip(present - consumed);
     if (page_left_ == count && delta_.remaining()) Invalid("Parquet delta count disagrees with definition levels");
   }
+  CheckDecimals(decoded, selection.size());
   page_left_ -= count;
   rows_left_ -= count;
   return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};

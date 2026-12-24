@@ -149,6 +149,7 @@ class ColumnReader {
   void FinishPage(Page);
   uint32_t CountPresent(uint32_t rows) const;
   template <class Word> void ReadValues(Word* out, int count);
+  template <class Word> void CheckDecimals(const Word* values, size_t count) const;
   template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,
                                          ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
