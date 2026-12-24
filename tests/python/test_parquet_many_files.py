@@ -47,6 +47,10 @@ def shorten(path):
     path.write_bytes(b"PAR1")
 
 
+def nearly_empty(path):
+    path.write_bytes(b"PAR1" + b"PAR1" + b"ab")
+
+
 def damage(path):
     data = bytearray(path.read_bytes())
     length = int.from_bytes(data[-8:-4], "little")
@@ -59,20 +63,28 @@ def other_type(path):
 
 
 def register_error(paths):
-    forget(paths[0])
+    forget(next(path for path in paths if path.exists()))
     with make_runtime() as runtime, qe.Session(runtime) as session:
         with pytest.raises(Exception) as error:
             session.register("t", [str(p) for p in paths])
         return type(error.value), str(error.value)
 
 
+MESSAGES = {remove: "No such file or directory", cut: "invalid Parquet magic", shorten: "Parquet file is too short",
+            nearly_empty: "Parquet file is too short"}
+if sys.platform == "win32":
+    del MESSAGES[remove]  # In the language of the system.
+
+
 @pytest.mark.parametrize("second", [remove, cut, shorten, damage])
-@pytest.mark.parametrize("first", [remove, cut, shorten])
-def test_the_first_bad_file_is_reported(tmp_path, first, second):
+@pytest.mark.parametrize("first", [remove, cut, shorten, nearly_empty])
+@pytest.mark.parametrize("place", [0, 12])
+def test_the_first_bad_file_is_reported(tmp_path, place, first, second):
     paths = write_files(tmp_path)
-    first(paths[12])
+    first(paths[place])
     alone = register_error(paths)
-    for behind in (13, 15, 29):
+    assert MESSAGES.get(first, "") in alone[1]
+    for behind in (place + 1, place + 3, 29):
         second(paths[behind])
         assert register_error(paths) == alone
 
@@ -115,10 +127,19 @@ with qe.Runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as 
         pass
     for handle in held[:{free}]:
         os.close(handle)
+    assert len(held) > 50
+    os.rename(paths[20], paths[20] + "x")
+    try:
+        session.register("t", paths)
+    except Exception as e:
+        print(e)
+    os.rename(paths[20] + "x", paths[20])
     session.register("t", paths)
     for handle in held[{free}:]:
         os.close(handle)
-    print(session.sql("SELECT count(*) AS n FROM t").collect().num_rows, len(paths))
+    print(session.sql("SELECT a FROM t").collect().num_rows)
 """
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
-    assert (done.stdout.split(), done.returncode) == (["1", str(FILES)], 0), done.stderr
+    assert (done.returncode, done.stderr) == (0, "")
+    error, rows = done.stdout.splitlines()
+    assert "No such file or directory" in error and rows == str(2 * FILES)
