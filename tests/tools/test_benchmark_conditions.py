@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -69,6 +72,32 @@ def test_a_first_run_fails_if_python_loads_modules_on_the_clock(tmp_path: Path, 
         first_run.measure("Q14", lambda: None, execute)
     # Now they are loaded, as if the runner had imported them.
     assert first_run.measure("Q14", lambda: None, execute)[1]["median_ms"] >= 0
+
+
+@pytest.mark.parametrize("frontend", ["plans", "sql"])
+def test_a_first_run_of_quixote_fails_if_python_loads_modules_on_the_clock(frontend: str, tmp_path: Path, monkeypatch):
+    evaluate = pytest.importorskip("benchmarks.tpch.eval")
+    if not os.getenv("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    money = pa.decimal128(15, 2)
+    for name in ("tables", "golden"):
+        (tmp_path / name).mkdir()
+    pq.write_table(pa.table({"l_shipdate": [dt.date(1994, 6, 1)], "l_quantity": pa.array([Decimal(1)], money),
+                             "l_extendedprice": pa.array([Decimal(100)], money), "l_discount": pa.array([Decimal("0.06")], money)}),
+                   tmp_path / "tables" / "lineitem.parquet")
+    pq.write_table(pa.table({"revenue": pa.array([Decimal(6)], pa.decimal128(38, 4))}), tmp_path / "golden" / "q06.parquet")
+    (tmp_path / "manifest.json").write_text(json.dumps({"scale": "small", "tables": {"lineitem": {"file": "tables/lineitem.parquet"}},
+                                                        "queries": {"Q06": {"file": "golden/q06.parquet"}}}))
+    # DuckDB would have to download the extension that has the official text.
+    monkeypatch.setattr(evaluate.harness, "load_tpch_sql_queries", lambda: {6: "SELECT sum(l_extendedprice * l_discount) AS revenue FROM lineitem"})
+    (tmp_path / f"loaded_by_{frontend}.py").touch()
+    monkeypatch.syspath_prepend(tmp_path)
+    collect = evaluate.qe.Query.collect
+    monkeypatch.setattr(evaluate.qe.Query, "collect", lambda *args, **kwargs: __import__(f"loaded_by_{frontend}") and collect(*args, **kwargs))
+    # The second run finds the module loaded, as if the runner had imported it.
+    for status, error in (("fail", f"RuntimeError: Q06: the clock saw Python load 1 modules, most of them from loaded_by_{frontend}."), ("pass", None)):
+        (record,) = evaluate.run_eval(tmp_path, mode="benchmark", frontend=frontend, query_ids=[6], threads=1, runs=1, first_run=True)["queries"]
+        assert record["status"] == status and (record["error"] or "").startswith(error or "")
 
 
 def test_a_first_run_with_a_wrong_answer_does_not_count(small_data: Path):
