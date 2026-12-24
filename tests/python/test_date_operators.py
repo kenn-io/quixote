@@ -77,6 +77,46 @@ def test_dates(session, name):
             run(everything, everything, everything, 0)
 
 
+@pytest.mark.parametrize("arrow", [pa.int32(), pa.int64()])
+def test_the_ends_of_the_range(session, arrow):
+    """Sums at the ends, and sums of 64-bit numbers of days that wrap around."""
+    width = 2**32 - 1
+    pairs = [(LEAST, width), (LEAST, width + 1), (GREATEST, -width), (GREATEST, -width - 1), (LEAST, -1), (GREATEST, 1),
+             (LEAST, 0), (GREATEST, 0), (0, GREATEST), (0, LEAST), (LEAST, 2**63 - 1), (LEAST, -(2**63)), (GREATEST, 2**63 - 1),
+             (GREATEST, -(2**63)), (-1, -(2**63)), (1, 2**63 - 1)]  # fmt: skip
+    for day, count in pairs:
+        if arrow == pa.int32() and not LEAST <= count <= GREATEST:
+            continue
+        table = pa.table({"a": column([day] * 300, [True] * 300, pa.date32(), 0), "b": column([count] * 300, [True] * 300, arrow, 0)})
+        plus = session.from_arrow(table).select(qe.col("a").date_add_days(qe.col("b")).alias("x"))
+        if LEAST <= day + count <= GREATEST:
+            assert days(plus.collect()) == [day + count] * 300
+        else:
+            with pytest.raises(ValueError, match="overflow"):
+                plus.collect()
+
+
+def test_a_computed_date_under_a_null_can_be_anything(session):
+    n = 600
+    known = [i % 3 == 0 for i in range(n)]
+    far = [5 if k else (2**63 - 1, -(2**63))[i % 2] for i, k in enumerate(known)]
+    session.register("far", pa.table({"k": range(n), "a": column(list(range(n)), [True] * n, pa.date32(), 0), "n": column(far, known, pa.int64(), 0)}))
+    for expression, value in {
+        "(a + n) + 1": lambda i: i + 6,
+        "(a + n) - DATE '1969-12-31'": lambda i: i + 6,
+        "DATE '1970-01-02' - (a + n)": lambda i: -i - 4,
+        "coalesce(a + n, a) + 1": lambda i: i + 6,
+    }.items():
+        want = [value(i) if k else (i + 1 if "coalesce" in expression else None) for i, k in enumerate(known)]
+        out = pa.table(session.sql(f"SELECT {expression} AS x FROM far ORDER BY k").collect())["x"]
+        assert (out.cast(pa.int32()) if out.type == pa.date32() else out).to_pylist() == want, expression
+    one = pa.table(session.sql("SELECT NULL::DATE + n AS a, NULL::DATE - a AS b, a + NULL::BIGINT AS c FROM far").collect())
+    assert all(column.null_count == n for column in one.columns)
+    # A sum that fails, where CASE does not take it.
+    out = pa.table(session.sql("SELECT CASE WHEN k < 0 THEN a + (k + 3000000000) ELSE a END AS x FROM far ORDER BY k").collect())
+    assert days(out) == list(range(n))
+
+
 def test_in_sql(session):
     rows = [(9_000, 8_000, 5), (0, 0, -7), (None, 3, 4), (12, None, None), (-719_162, 2_932_896, 40)] * 130
     a, b, n = zip(*rows, strict=True)
@@ -103,5 +143,5 @@ def test_in_sql(session):
     total = [x - y for x, y, _ in rows if x is not None and y is not None and x - y > 30]
     out = pa.table(session.sql("SELECT sum(a - b) AS s, count(*) AS c FROM d WHERE a - b > 30").collect())
     assert out.to_pylist() == [{"s": sum(total), "c": len(total)}]
-    with pytest.raises((ValueError, OverflowError)):
+    with pytest.raises(ValueError, match="overflow"):
         session.sql("SELECT DATE '9999-12-31' + (k + 2147483000) AS x FROM d").collect()

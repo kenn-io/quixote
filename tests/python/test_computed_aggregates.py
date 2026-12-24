@@ -64,6 +64,25 @@ def test_dates():
     check("SELECT min(a + 7) AS lo, max(a + 7) AS hi FROM t", table, {"lo": first, "hi": last})
 
 
+def test_filter_clauses_and_other_aggregates():
+    rng = random.Random(2)
+    x = [None if rng.random() < 0.3 else rng.randint(0, 2**31 - 1) for _ in range(ROWS)]
+    table = pa.table({"k": range(ROWS), "x": pa.array(x, pa.int32())})
+    kept = [v for k, v in enumerate(x) if v is not None and k % 2]
+    known = [v for v in x if v is not None]
+    average = float(Fraction(sum(kept), len(kept)))
+    check("SELECT avg(x + 0) FILTER (WHERE k % 2 = 1) AS a, min(x + 0) FILTER (WHERE k % 2 = 1) AS lo, max(x + 0) FILTER (WHERE k < 0) AS none FROM t",
+          table, {"a": average, "lo": min(kept), "none": None})  # fmt: skip
+    # Without an aggregate that needs a wide sum, and with a column that has nulls only in some batches.
+    bits = 0
+    for v in known:
+        bits |= v
+    check("SELECT bit_or(x + 0) AS b, max(x + 0) AS hi FROM t", table, {"b": bits, "hi": max(known)})
+    filled = [7 if v is None else v for v in x]
+    check("SELECT min(coalesce(x, 7)) AS lo, max(coalesce(x, 7)) AS hi, sum(coalesce(x, 7)) AS s FROM t", table,
+          {"lo": min(filled), "hi": max(filled), "s": sum(filled)})  # fmt: skip
+
+
 def test_a_failed_row_is_an_error_only_if_it_counts():
     table = pa.table({"k": pa.array(range(ROWS), pa.int64()), "zero": pa.array([0] * ROWS, pa.int64())})
     check("SELECT max(k // zero) AS x FROM t WHERE zero <> 0", table, {"x": None})

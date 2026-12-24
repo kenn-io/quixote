@@ -144,9 +144,11 @@ bool VisitOperator(const BoundExpr& expr, const Run& run) {
 // The same for the days between two DATE, and for a DATE and a number of days, whose sum may leave the type.
 template <class Run>
 bool VisitDays(const BoundExpr& expr, const Run& run) {
-  if (expr.op == Op::DateDiffDays) return run([](int64_t a, int64_t b) { return a - b; });
-  return run([](uint64_t a, uint64_t b) { return static_cast<int64_t>(a + b); },
-             [](int64_t a, int64_t b) { return b < INT32_MIN - a || b > INT32_MAX - a; });
+  // Without a sign, as a computed DATE under a null can be any 64-bit number. A sum that wraps around lands far
+  // from all dates.
+  if (expr.op == Op::DateDiffDays) return run([](uint64_t a, uint64_t b) { return static_cast<int64_t>(a - b); });
+  const auto sum = [](uint64_t a, uint64_t b) { return static_cast<int64_t>(a + b); };
+  return run(sum, [sum](uint64_t a, uint64_t b) { return sum(a, b) < INT32_MIN || sum(a, b) > INT32_MAX; });
 }
 
 // The same for operators that read floating-point numbers. Each result is that of one operation, so that no
