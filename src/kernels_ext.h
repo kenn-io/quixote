@@ -3,6 +3,7 @@
 #include "kernels.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -95,6 +96,18 @@ inline Int128 ReadLane(const Vector& v, uint64_t i) {
       return LoadLane<int64_t>(v, i);
   }
 }
+// The rows of one block of a batch: `count` from `begin` on, or those in `selected`.
+struct LaneRows {
+  uint64_t begin, count;
+  const uint32_t* selected;
+  uint64_t operator[](uint64_t i) const { return selected ? selected[i] : begin + i; }
+};
+// Small, because blocks lie on the stack, under expressions that can be nested deeply; see stack_guard.h.
+inline constexpr uint64_t kLaneBlock = 256;
+using LaneBlock = std::array<int64_t, kLaneBlock>;
+// Loads what ReadLane has for each row, for a vector that is not a bitmap, a decimal, text or nested. A lane
+// of a UInt64 has its bits.
+void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
@@ -133,6 +146,19 @@ void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& stor
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);
+// The states of the rows of a batch: that of row r is states[ids[r] * stride], and its wide part, for a
+// WideAggregate, wide[ids[r] * wide_stride]. Without `ids`, all rows have the first.
+struct RowStates {
+  const uint32_t* ids;
+  Accumulator* states;
+  size_t stride;
+  DecimalSum* wide;
+  size_t wide_stride;
+  AggregateStorage& storage;
+};
+// AccumulateExtended for all rows of a batch, or of a selection, in one loop for the operator. Returns false,
+// and has done nothing, for an operator or a type that has no such loop.
+bool AccumulateLanes(const BoundExpr&, const Vector&, uint64_t rows, Selection, const RowStates&);
 void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage&, const Accumulator&,
                    const DecimalSum*, const AggregateStorage&, KeptStrings* kept = nullptr);
 inline bool AggregateValid(Op op, const Accumulator& a) {

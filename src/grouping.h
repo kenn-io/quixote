@@ -382,6 +382,8 @@ class GroupState {
   const DecimalSum& Decimal(std::size_t id, std::size_t aggregate) const {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
+  // How many of the aggregates have a sum of their own in Decimal.
+  std::size_t decimal_count() const { return decimal_count_; }
   GroupScratch scratch;
   StringPool strings;
   AggregateStorage aggregate_storage;

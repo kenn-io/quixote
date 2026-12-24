@@ -370,9 +370,10 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       auto v = Evaluate(scratch, *expr.left, input, begin, count, selection);
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      auto* wide = WideAggregate(expr) ? &decimals[c] : nullptr;
+      if (AccumulateLanes(expr, v, rows, selection, {nullptr, &accumulator, 0, wide, 0, scratch.aggregate_storage})) continue;
       for (size_t r = 0; r < rows; ++r)
-        AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
-                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
+        AccumulateExtended(expr, v, selection ? (*selection)[r] : r, accumulator, wide, scratch.aggregate_storage);
       continue;
     }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
