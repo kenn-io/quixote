@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include "date_lanes.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace quixote::detail {
 namespace {
-struct Baseline {};
+#if defined(__aarch64__)
+struct Baseline { using U = uint32x4_t; };
+#else
+struct Baseline { using U = uint32_t __attribute__((vector_size(16))); };
+#endif
 }  // namespace
 
 #if defined(QUIXOTE_HAS_DATE_AVX2)
