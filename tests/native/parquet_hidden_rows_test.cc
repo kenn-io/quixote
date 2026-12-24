@@ -123,6 +123,7 @@ const char* const kQueries[] = {
     "SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY id) * k AS r FROM t)",
     // Joins with hidden keys on either side. `u` has all rows.
     "SELECT count(*), sum(a.id) FROM t a JOIN t b ON a.id = b.id WHERE b.k < 100",
+    "SELECT count(*), sum(a.id), sum(b.g) FROM t a JOIN t b ON a.id = b.id WHERE a.k < 100",
     "SELECT count(*), sum(u.v) FROM t JOIN u ON t.id = u.id",
     "SELECT count(*), count(t.k), sum(u.v) FROM u LEFT JOIN t ON u.id = t.id",
     "SELECT count(*), sum(v) FROM u WHERE id IN (SELECT id FROM t)",
