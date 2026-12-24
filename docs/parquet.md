@@ -19,8 +19,8 @@ C++ uses `quixote::ScanParquet(session, path)` from `<quixote/parquet.h>` and
 links `Quixote::parquet`. File planning, storage reads and column cursors are
 private, with no compatibility promise to Arrow's Parquet reader API. A list of
 `ParquetFile` can mix paths with files in memory. The CPU workers read the pages of
-such a file themselves, and because it never changes, the scan does not compare
-versions of it.
+such a file themselves. Its page index is read on an I/O thread, as for other
+files. Because the file never changes, the scan does not compare versions of it.
 
 Select a subset at scan construction when the file has other flat types:
 

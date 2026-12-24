@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -56,10 +57,11 @@ void RegisterParquetAt(Session&, std::string name, std::vector<std::string> path
 }  // namespace quixote::detail::parquet_scan
 
 namespace quixote {
-// Closed until an application can write one of its own.
+// Closed until an application can write one of its own. What MemoryFile() was given.
 class RandomAccessFile {
  public:
-  explicit RandomAccessFile(std::shared_ptr<detail::parquet_scan::File> value) : file(std::move(value)) {}
-  const std::shared_ptr<detail::parquet_scan::File> file;
+  std::span<const std::byte> bytes;
+  std::shared_ptr<const void> owner;
+  std::string name;
 };
 }  // namespace quixote
