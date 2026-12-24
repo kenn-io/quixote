@@ -81,14 +81,92 @@ struct StreamData {
   std::shared_ptr<CancelTarget> cancel = std::make_shared<CancelTarget>();
 };
 
+namespace {
+uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+uint64_t Times(uint64_t a, uint64_t b) {
+  uint64_t product;
+  return __builtin_mul_overflow(a, b, &product) ? UINT64_MAX : product;
+}
+
+// Counts how many rows a query over tables can have at most.
+class RowLimits {
+ public:
+  struct Limits {
+    uint64_t rows, most;  // that a part gives, and that any step inside it gives or tests
+  };
+  // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
+  // not known here, and a function of the host may wait, so that other threads have to go on.
+  std::optional<Limits> Of(const Input& input, const BoundPlan& plan) {
+    CheckStack();
+    // A plan can read one part many times. Counting must not take longer than the threads save.
+    if (!parts_left_) return {};
+    --parts_left_;
+    Limits out{};
+    if (input.table) {
+      out.rows = input.table->num_rows();
+    } else if (input.join) {
+      const auto left = Of(*input.join->left.input, *input.join->left.plan);
+      if (!left) return {};
+      const auto right = Of(*input.join->right.input, *input.join->right.plan);
+      if (!right) return {};
+      out = Join(*input.join, *left, *right);
+    } else if (input.set_op) {
+      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
+      if (!left) return {};
+      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
+      if (!right) return {};
+      out = {Plus(left->rows, right->rows), std::max(left->most, right->most)};
+    } else {
+      return {};
+    }
+    // No step gives more rows than it reads, but an aggregate without keys gives one row for none. From the
+    // last step to the first:
+    uint64_t above = UINT64_MAX;
+    bool one = false;
+    for (auto stage = &plan; stage; stage = stage->upstream.get()) {
+      if (stage->call) return {};
+      if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
+      one = one || (stage->aggregate && stage->keys.empty());
+    }
+    out.most = std::max({out.most, out.rows, uint64_t{one}});
+    out.rows = std::min(one ? 1 : out.rows, above);
+    return out;
+  }
+
+ private:
+  static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
+    const auto pairs = Times(left.rows, right.rows);
+    Limits out{pairs, std::max(left.most, right.most)};
+    switch (join.type) {
+      case JoinType::Inner: case JoinType::Cross: break;
+      case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
+      case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
+      case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
+      case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
+      case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
+    }
+    if (join.filter) out.most = std::max(out.most, pairs);
+    return out;
+  }
+  size_t parts_left_ = 4096;
+};
+}  // namespace
+
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
-  if (data.input->table) {
-    const auto rows = data.input->table->num_rows();
-    contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / 32768 + (rows % 32768 != 0)));
-  }
+  if (contexts == 1) return contexts;
+  const auto enough = [&](uint64_t rows, uint64_t rows_per_context) {
+    return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
+  };
+  if (data.input->table) return enough(data.input->table->num_rows(), 32768);
+  if (const auto limits = RowLimits().Of(*data.input, *data.plan)) return enough(limits->most, RowsPerContext());
   return contexts;
+}
+
+std::atomic<uint64_t>& RowsPerContext() {
+  static std::atomic<uint64_t> rows = 32768;
+  return rows;
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,

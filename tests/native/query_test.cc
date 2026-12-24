@@ -1206,6 +1206,70 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
   return values;
 }
 
+void QueriesOverFewRowsTakeFewThreads() {
+  auto runtime = MakeTestRuntime({8, 1, 64 << 20});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(32768);
+  Session session(runtime, 32 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto table = [&](size_t rows) {
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(rows, 1)})}));
+  };
+  const auto contexts = [](const Query& query, ExecutionOptions options = {}) {
+    return detail::InputContexts(detail::QueryAccess::Data(query), options);
+  };
+  const auto few = table(100), some = table(1000), many = table(40000), none = table(0);
+  CHECK(contexts(few) == 1 && contexts(many) == 2 && contexts(none) == 1);
+
+  // Every row can meet every other one.
+  const auto join = [](const Query& a, const Query& b, JoinType type = JoinType::Inner) {
+    return a.Join(b, {"x"}, {"x"}, type).Select({Col("x")});
+  };
+  CHECK(contexts(join(few, few)) == 1 && contexts(join(few, some)) == 4 && contexts(join(some, some)) == 8);
+  CHECK(contexts(join(join(few, few), few)) == 8);
+  CHECK(contexts(join(many, none)) == 2 && contexts(join(many, few).Limit(1)) == 8);
+  // Rows without a partner stay in an outer join. A semi or anti join gives each row of one side at most once.
+  const auto twenty = table(20000);
+  CHECK(contexts(join(twenty, none, JoinType::Left)) == 1 && contexts(join(twenty, twenty, JoinType::Full)) == 8);
+  CHECK(contexts(join(twenty, none, JoinType::Full).UnionAll(join(none, twenty, JoinType::Full))) == 2);
+  for (const auto type : {JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti})
+    CHECK(contexts(join(twenty, twenty, type)) == 1);
+  CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, Col("x").Less(Col("x_right")))) == 8);
+
+  CHECK(contexts(few.UnionAll(few)) == 1 && contexts(twenty.UnionAll(twenty)) == 2 && contexts(twenty.Intersect(twenty)) == 2);
+  // An aggregate without keys gives one row, also for none, and a limit no more than it says. What they read counts.
+  const auto sum = many.Select({Col("x").Sum().Alias("s")});
+  CHECK(contexts(sum) == 2 && contexts(sum.Join(few, {}, {}, JoinType::Cross)) == 2);
+  for (const auto& nothing : {none, many.Limit(0)}) {
+    const auto one = nothing.Select({Col("x").Sum().Alias("s")});
+    const auto pairs = one.Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")});
+    CHECK(contexts(pairs.Join(twenty, {}, {}, JoinType::Cross)) == 8);
+    CHECK(contexts(one.Limit(0).Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")}).Join(few, {}, {}, JoinType::Cross)) <= 2);
+  }
+  CHECK(contexts(join(some.Limit(10), some)) == 1 && contexts(join(some.Distinct(), some)) == 8);
+  CHECK(contexts(join(few, few).GroupBy({Col("x")}, {CountRows().Alias("n")}).Sort({{"x"}})) == 1);
+
+  // The numbers of rows can be too large to multiply. No tables hold so many, but joins can.
+  auto wide = join(some, some);
+  for (int i = 0; i < 8; ++i) wide = join(wide, some);
+  CHECK(contexts(wide) == 8 && contexts(wide.UnionAll(wide)) == 8);
+  // An option can only take threads away.
+  CHECK(contexts(join(some, some), {.max_contexts = 3}) == 3 && contexts(join(few, few), {.max_contexts = 3}) == 1);
+
+  // Nobody knows how many rows these have.
+  const auto stream = session.FromSource(std::make_shared<WaitingSource>(FixtureBatch(schema, {{1}})));
+  const auto forever = detail::QueryAccess::Iterate(few, [](const Query& rows) { return rows; }, true);
+  for (const auto& unknown : {stream, forever})
+    CHECK(contexts(unknown) == 8 && contexts(join(few, unknown)) == 8 && contexts(unknown.UnionAll(few)) == 8);
+
+  // Each level reads the one below twice, and there are no rows that would end the counting.
+  auto twice = none;
+  for (int i = 0; i < 60; ++i) twice = twice.UnionAll(twice);
+  CHECK(contexts(twice) == 8);
+  CHECK(join(few, few).Collect().num_rows() == 10000);
+  detail::RowsPerContext() = in_tests;
+  CHECK(contexts(join(few, few)) == 8);
+}
+
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
   SharedStream s(workers);
   int entered = 0;
@@ -3509,6 +3573,7 @@ int main() {
     SelectionAcrossBatches();
     SelectionGrowthBudget();
     ExpressionScratchBudget();
+    QueriesOverFewRowsTakeFewThreads();
     UnionSourceLifetime();
     SelfJoinOfAStreamUnderAUnion();
     for (const std::size_t workers : {1, 2, 4}) RowsArriveWhileASharedPartReads(workers);
