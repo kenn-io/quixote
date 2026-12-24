@@ -254,9 +254,11 @@ def test_a_trial_needs_the_counts_of_reads(tmp_path: Path, monkeypatch):
 def test_a_suite_ends_before_the_command_that_started_it(tmp_path: Path, request_to_stop: str):
     started, ended = tmp_path / "started", tmp_path / "ended"
     os.mkfifo(started)
-    # Like a suite: when it has to stop, it first cleans up behind its engine.
+    # Like a suite: when it has to stop, it first cleans up behind its engine. The signal can come before it waits,
+    # and signal.pause() would then wait for another one. The pipe keeps it.
     suite = ("import os, pathlib, signal; from benchmarks.tpch.cpus import stop_children_too; stop_children_too()\n"
-             f"try:\n    f = open({str(started)!r}, 'w'); print(os.getpid(), file=f); f.close(); signal.pause()\n"
+             "stopped, stop = os.pipe(); os.set_blocking(stop, False); signal.set_wakeup_fd(stop)\n"
+             f"try:\n    f = open({str(started)!r}, 'w'); print(os.getpid(), file=f); f.close(); os.read(stopped, 1)\n"
              f"finally:\n    pathlib.Path({str(ended)!r}).touch()\n")
     code = ("import sys; from pathlib import Path; from benchmarks import whole_set; from benchmarks.tpch.cpus import stop_children_too\n"
             f"stop_children_too(); whole_set.run_suite([sys.executable, '-c', {suite!r}], Path({str(ROOT)!r}))")
