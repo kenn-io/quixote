@@ -56,6 +56,10 @@ inline bool FitsInteger(Int128 value, Type type) {
   return value >= minimum && value <= minimum + (Int128{1} << type.integer_bits()) - 1;
 }
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
+// ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a
+// DOUBLE. False for all others.
+bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
+                  Vector& result);
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
