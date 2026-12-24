@@ -112,7 +112,9 @@ class RowLimits {
     if (input.table) {
       out.rows = input.table->num_rows();
       out.pieces = Pieces(out.rows, 4096);
-      out.texts = Texts(*input.table);
+      const auto texts = Texts(*input.table);
+      if (!texts) return {};
+      out.texts = *texts;
     } else if (input.join) {
       const auto left = Of(*input.join->left.input, *input.join->left.plan);
       if (!left) return {};
@@ -149,21 +151,23 @@ class RowLimits {
 
  private:
   static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
-  // The offsets tell how much text a batch has, without reading it.
-  uint64_t Texts(const Table& table) const {
+  // The offsets tell how much text a batch has, without reading it. But a table can have very many batches,
+  // and a query may need only the first one.
+  std::optional<uint64_t> Texts(const Table& table) {
     const auto& fields = table.schema().fields;
-    uint64_t batches = 0, bytes = 0, pieces = 0;
-    for (const auto& batch : table.batches()) {
-      if (!batch.num_rows()) continue;
-      for (size_t i = 0; i < fields.size(); ++i) {
-        if (!fields[i].type.has_byte_offsets()) continue;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (!fields[i].type.has_byte_offsets()) continue;
+      for (const auto& batch : table.batches()) {
+        if (bytes / kTextPerContext >= contexts_) break;
+        if (!batches_left_) return {};
+        --batches_left_;
+        if (!batch.num_rows()) continue;
         const auto& column = Columns(batch)[i];
         bytes += StringOffset(column, column.offset + batch.num_rows()) - StringOffset(column, column.offset);
       }
-      pieces = std::min(++batches, bytes / kTextPerContext);
-      if (pieces >= contexts_) break;
     }
-    return pieces;
+    return std::min<uint64_t>(table.batches().size(), bytes / kTextPerContext);
   }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);
@@ -183,7 +187,7 @@ class RowLimits {
     }
     return out;
   }
-  size_t contexts_, parts_left_ = 4096;
+  size_t contexts_, parts_left_ = 4096, batches_left_ = 1024;
 };
 }  // namespace
 

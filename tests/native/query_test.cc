@@ -1325,6 +1325,9 @@ void LongTextsTakeThreadsForFewRows() {
   const auto large = table(1, 3 * detail::kTextPerContext), quarters = table(4, detail::kTextPerContext / 4);
   CHECK(contexts(large.UnionAll(small)) == 1 && contexts(quarters.UnionAll(quarters)) == 2);
   CHECK(contexts(three.UnionAll(three), {.max_contexts = 2}) == 2);
+  // Looking at very many batches would take longer than the threads save. Without texts there is nothing to look at.
+  const auto numbers = session.FromTable(Table::FromBatches({}, std::vector<Batch>(5000, Batch::WithoutColumns({}, 2))));
+  CHECK(contexts(table(5000, 10).UnionAll(small)) == 8 && contexts(numbers.UnionAll(numbers)) == 1);
   detail::RowsPerContext() = in_tests;
 }
 
