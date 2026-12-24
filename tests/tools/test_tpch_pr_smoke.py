@@ -384,6 +384,8 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_non_engine_only(["docs/user/sql.md", "tests/tools/test_foo.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/clickbench/benchdb_runner.py", "tests/tools/test_clickbench_benchdb_runner.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/tpch/pr_smoke.py", "examples/basic.py", "scripts/workspace.py"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/whole_set.py", "benchmarks/query_probe.cc", "benchmarks/CMakeLists.txt", "docs/benchmarking.md"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/whole_set.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
