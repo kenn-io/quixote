@@ -1868,7 +1868,6 @@ void HostDefaultsAndCgroupParsing() {
 }
 
 int main() {
-  const GiveWayAtOnce at_once;  // time_slice_test looks at when a context gives way
   try {
     HostDefaultsAndCgroupParsing();
     InitialGrantSafety();
@@ -1881,6 +1880,8 @@ int main() {
     ReleasedWorkerLimitAllowsIndependentProgress();
     SubmittedOwnContextsAndCancellationDoNotStarve();
 #endif
+    // From here on with the own pool too, where time_slice_test looks at when a context gives way.
+    const GiveWayAtOnce at_once;
     CompetingCPUReadiness();
     OwnReadyContextsDoNotCompete();
     AssignedQueryWithReadyContextCompetes();
