@@ -84,11 +84,11 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
-  src/kernels_ext.cc src/integer_ops.cc src/conditional_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
+  src/kernels_ext.cc src/integer_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
-  src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
+  src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
