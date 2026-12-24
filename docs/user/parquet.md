@@ -57,6 +57,20 @@ it. To replace an existing destination, pass `overwrite=True`.
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.
 
+A C++ program can also read a file whose bytes it has in memory, for example after a
+download. Pass a list of `ParquetFile`. Each entry is a path or a file from `MemoryFile`:
+
+```cpp
+auto bytes = std::make_shared<const std::vector<std::byte>>(Download(url));
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet"},
+    {.file = quixote::MemoryFile(*bytes, bytes, url)}}));
+```
+
+The second argument of `MemoryFile` owns the bytes, and each query made from the file keeps
+it alive. The third is a name for error messages. A path in this list is one file, taken as
+it is written: no directory and no pattern. This part of the interface is experimental.
+
 ## Supported files
 
 Struct, List, LargeList and Map can contain any supported scalar or nested

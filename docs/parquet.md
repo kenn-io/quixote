@@ -17,7 +17,10 @@ result = query.filter(qe.col("x") < 512).select(
 
 C++ uses `quixote::ScanParquet(session, path)` from `<quixote/parquet.h>` and
 links `Quixote::parquet`. File planning, storage reads and column cursors are
-private, with no compatibility promise to Arrow's Parquet reader API.
+private, with no compatibility promise to Arrow's Parquet reader API. A list of
+`ParquetFile` can mix paths with files in memory. The CPU workers read the pages of
+such a file themselves, and because it never changes, the scan does not compare
+versions of it.
 
 Select a subset at scan construction when the file has other flat types:
 

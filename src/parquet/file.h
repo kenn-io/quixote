@@ -3,7 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 #include "scan.h"
 
 namespace quixote::detail::parquet_scan {
@@ -23,7 +26,7 @@ class File {
  public:
   virtual ~File() = default;
   virtual int64_t size() const = 0;
-  // For errors. Empty if the bytes do not come from a path.
+  // For errors: the path, or another name of the file. Can be empty.
   virtual std::string_view path() const { return {}; }
   virtual bool CanReadAvailable() const noexcept = 0;
   // Return an immediately available prefix; zero leaves the suffix for I/O.
@@ -34,6 +37,11 @@ class File {
   virtual bool SameContent() const { return true; }
 };
 std::shared_ptr<File> OpenFile(const std::string& path);
+// One of the files of a scan: `file`, or if that is null, the local file at `path`, opened when it is read.
+struct ScanFile {
+  std::string path;
+  std::shared_ptr<File> file;
+};
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
@@ -43,3 +51,12 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<Memory
 void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
                        std::chrono::system_clock::time_point now);
 }  // namespace quixote::detail::parquet_scan
+
+namespace quixote {
+// Closed until an application can write one of its own.
+class RandomAccessFile {
+ public:
+  explicit RandomAccessFile(std::shared_ptr<detail::parquet_scan::File> value) : file(std::move(value)) {}
+  const std::shared_ptr<detail::parquet_scan::File> file;
+};
+}  // namespace quixote

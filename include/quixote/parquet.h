@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <cstddef>
+#include <memory>
 #include <optional>
+#include <span>
+#include <string>
+#include <vector>
 #include "quixote/query.h"
 
 namespace quixote {
@@ -13,6 +18,23 @@ QUIXOTE_EXPORT Query ScanParquet(const Session& session, const std::string& path
 // Scan a nonempty list in path order. Selected fields match by name and type.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     std::optional<std::vector<std::string>> columns = std::nullopt);
+
+// EXPERIMENTAL: from here to the next ScanParquet, everything can still change.
+// One version of a file, which never changes. For now, MemoryFile() is the only way to get one.
+class RandomAccessFile;
+// A file whose bytes are in memory. They must stay as they are while a query can read them, and each
+// query made from the file keeps `owner` alive for that. `name` is what error messages call the file.
+QUIXOTE_EXPORT std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std::byte> bytes,
+    std::shared_ptr<const void> owner, std::string name = {});
+// A file to scan: either a path or a file object.
+struct ParquetFile {
+  std::string path;  // One file, taken as it is written here: no directory and no pattern.
+  std::shared_ptr<RandomAccessFile> file;
+};
+// Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
+QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
+    std::optional<std::vector<std::string>> columns = std::nullopt);
+
 enum class ParquetCompression { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip };
 struct ParquetWriteOptions {
   ParquetCompression compression = ParquetCompression::Zstd;

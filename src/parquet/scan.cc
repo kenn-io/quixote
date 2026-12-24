@@ -277,6 +277,29 @@ void CheckPath(const std::string& path, const LocalFile::Version& planned) {
   if (LocalFile::VersionAt(path) != planned) FileChanged();
 }
 
+class BytesInMemory final : public File {
+ public:
+  BytesInMemory(std::span<const std::byte> bytes, std::shared_ptr<const void> owner, std::string name)
+      : bytes_(bytes), owner_(std::move(owner)), name_(std::move(name)) {}
+  int64_t size() const override { return static_cast<int64_t>(bytes_.size()); }
+  std::string_view path() const override { return name_; }
+  bool CanReadAvailable() const noexcept override { return true; }
+  std::size_t ReadAvailable(int64_t offset, std::span<std::byte> to) const override {
+    Read(offset, to);
+    return to.size();
+  }
+  void Read(int64_t offset, std::span<std::byte> to) const override {
+    if (offset < 0 || uint64_t(offset) > bytes_.size() || to.size() > bytes_.size() - offset)
+      throw EngineError(ErrorCode::IO, "Parquet read beyond the end of the file");
+    if (!to.empty()) std::memcpy(to.data(), bytes_.data() + offset, to.size());
+  }
+
+ private:
+  const std::span<const std::byte> bytes_;
+  const std::shared_ptr<const void> owner_;
+  const std::string name_;
+};
+
 class Plan;
 
 uint64_t ReductionWorkingBytes(const Plan& plan,
@@ -284,11 +307,14 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     std::size_t output_columns, std::size_t contexts, uint64_t cap);
 
 struct Partition {
-  Partition(std::string path, const LocalFile::Version& version, FileMetadata&& metadata)
-      : path(std::move(path)), version(version), layout(std::move(metadata)),
+  Partition(std::string path, std::optional<LocalFile::Version> version, std::shared_ptr<File> file, FileMetadata&& metadata)
+      : path(std::move(path)), version(version), file(std::move(file)), layout(std::move(metadata)),
         empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })) {}
-  std::string path;
-  LocalFile::Version version;
+  // Whether the path still leads to the file that was planned. Any other kind of file never changes.
+  void CheckVersion() const { if (version) CheckPath(path, *version); }
+  std::string path;  // Only for errors if there is a `file`.
+  std::optional<LocalFile::Version> version;  // Of a local file. It has no `file`: whoever reads opens it.
+  std::shared_ptr<File> file;
   FileLayout layout;
   bool empty;  // No rows.
 };
@@ -536,17 +562,25 @@ struct BoundMetadata {
   BoundMetadata(const File& file, const std::shared_ptr<MemoryLedger>& ledger,
                 const std::optional<std::vector<std::string>>& columns, const Share& share)
       : data(ReadMetadata(file, columns, ledger, share)) {}
-  BoundMetadata(const std::vector<std::string>& paths, const std::shared_ptr<MemoryLedger>& ledger,
+  BoundMetadata(const std::vector<ScanFile>& inputs, const std::shared_ptr<MemoryLedger>& ledger,
                 std::optional<std::vector<std::string>> columns, const Share& share)
       : data{} {
     // Reading can wait for a disk, so it stays on this thread. The others only decode.
+    std::vector<std::string> paths;
+    for (const auto& input : inputs)
+      if (!input.file) paths.push_back(input.path);
     FileQueue queue(paths);
-    FooterReader reader(paths.size());
+    FooterReader reader(inputs.size());
     std::vector<Footer> footers;
-    std::vector<std::pair<std::string, LocalFile::Version>> files;
-    footers.reserve(paths.size());
-    files.reserve(paths.size());
-    for (size_t f = 0; f < paths.size(); ++f) {
+    std::vector<std::pair<std::string, std::optional<LocalFile::Version>>> files;
+    footers.reserve(inputs.size());
+    files.reserve(inputs.size());
+    for (size_t f = 0; f < inputs.size(); ++f) {
+      if (const auto& file = inputs[f].file) {
+        footers.push_back(reader.Read(*file));
+        files.emplace_back(file->path(), std::nullopt);
+        continue;
+      }
       // The footers of a data set are mostly of one size.
       const size_t last = f ? footers.back().length : 60 << 10;
       const auto input = queue.Next(last + last / 8);
@@ -577,7 +611,7 @@ struct BoundMetadata {
         group.file_index = parts.size();
         data.groups.push_back(std::move(group));
       }
-      parts.push_back(std::make_unique<Partition>(std::move(files[f].first), files[f].second, std::move(part)));
+      parts.push_back(std::make_unique<Partition>(std::move(files[f].first), files[f].second, inputs[f].file, std::move(part)));
     }
   }
 
@@ -604,9 +638,9 @@ class Plan final : public ScanPlan {
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
        const std::optional<std::vector<std::string>>& columns, const Share& share)
       : Plan(input, std::make_shared<BoundMetadata>(*input, ledger, columns, share)) {}
-  Plan(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
+  Plan(const std::vector<ScanFile>& files, std::shared_ptr<MemoryLedger> ledger,
        std::optional<std::vector<std::string>> columns, const Share& share)
-      : bound(std::make_shared<BoundMetadata>(paths, ledger, std::move(columns), share)),
+      : bound(std::make_shared<BoundMetadata>(files, ledger, std::move(columns), share)),
         metadata(bound->data) {}
   // Over metadata that was read before. A scan of several files has no file here.
   Plan(std::shared_ptr<File> input, std::shared_ptr<const BoundMetadata> bound)
@@ -1278,7 +1312,7 @@ bool State::ClaimRange(Context& context) {
 void State::CheckEmpty() {
   if (checked_.empty() || empty_checked_.exchange(true, std::memory_order_relaxed)) return;
   for (const auto& part : plan_.bound->parts)
-    if (part->empty) CheckPath(part->path, part->version);
+    if (part->empty) part->CheckVersion();
 }
 
 // Without a look at its data a row group can be excluded or its rows counted. Then
@@ -1290,7 +1324,7 @@ void State::CheckUnopened(const Context& context) {
   if (context.file && context.partition == &part) return;
   std::atomic_ref checked(checked_[file]);
   if (checked.load(std::memory_order_relaxed)) return;
-  CheckPath(part.path, part.version);
+  part.CheckVersion();
   checked.store(1, std::memory_order_relaxed);
 }
 
@@ -1676,8 +1710,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     // and metadata-only projections need no page reads.
     if (!plan_.file && !selected_.empty() && context.layout != &layout) {
       context.opened.reset();
-      context.file = context.vectored = nullptr;
+      context.vectored = nullptr;
       context.partition = plan_.bound->parts[group.file_index].get();
+      context.file = context.partition->file.get();
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
@@ -2801,7 +2836,7 @@ std::shared_ptr<const OpenedParquet> KeepFooters(const detail::parquet_scan::Pla
     return LocalFile::Settled(*kept->version, now) ? kept : nullptr;
   }
   for (const auto& part : plan.bound->parts) {
-    if (!LocalFile::Settled(part->version, now)) return nullptr;
+    if (!LocalFile::Settled(*part->version, now)) return nullptr;
     kept->footer_bytes += part->layout.columns->footer_bytes();
   }
   return kept;
@@ -2826,9 +2861,9 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
   return std::make_shared<Plan>(nullptr, kept.bound);
 }
 
-std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& expanded,
+std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<detail::parquet_scan::ScanFile>& files,
                                               std::optional<std::vector<std::string>> columns) {
-  if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
+  if (files.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one file");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
   detail::parquet_scan::Share share;
@@ -2836,11 +2871,20 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
     share.run = [&](size_t helpers, const std::function<void()>& work) {
       detail::RuntimeAccess::Share(binding, helpers, work);
     };
-  if (expanded.size() == 1)
-    return detail::parquet_scan::MakeScan(
-        detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns),
-        detail::parquet_scan::kRangeRows, share);
-  return std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns), share);
+  if (files.size() == 1) {
+    const auto& [path, file] = files.front();
+    return detail::parquet_scan::MakeScan(file ? file : detail::parquet_scan::OpenFile(path), std::move(ledger),
+                                          std::move(columns), detail::parquet_scan::kRangeRows, share);
+  }
+  return std::make_shared<detail::parquet_scan::Plan>(files, std::move(ledger), std::move(columns), share);
+}
+
+std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& paths,
+                                              std::optional<std::vector<std::string>> columns) {
+  std::vector<detail::parquet_scan::ScanFile> files;
+  files.reserve(paths.size());
+  for (const auto& path : paths) files.push_back({path, nullptr});
+  return OpenParquet(session, files, std::move(columns));
 }
 
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
@@ -2881,6 +2925,25 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
     expanded.insert(expanded.end(), ex.begin(), ex.end());
   }
   return ScanExpandedParquet(session, expanded, std::move(columns));
+}
+Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
+    std::optional<std::vector<std::string>> columns) {
+  std::vector<detail::parquet_scan::ScanFile> inputs;
+  inputs.reserve(files.size());
+  for (auto& [path, file] : files) {
+    if (path.empty() == !file)
+      throw EngineError(ErrorCode::Invalid, "a ParquetFile needs either a path or a file");
+    inputs.push_back({std::move(path), file ? file->file : nullptr});
+  }
+  return detail::QueryAccess::Make(
+      session, std::make_shared<detail::Input>(OpenParquet(session, inputs, std::move(columns))));
+}
+
+std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std::byte> bytes, std::shared_ptr<const void> owner,
+                                             std::string name) {
+  if (bytes.size() > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
+  return std::make_shared<RandomAccessFile>(
+      std::make_shared<detail::parquet_scan::BytesInMemory>(bytes, std::move(owner), std::move(name)));
 }
 
 void EnableParquetSql(Session& session) {
