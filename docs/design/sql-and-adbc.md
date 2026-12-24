@@ -139,7 +139,7 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `catalog.schema.table` whose catalog is not the session's own goes to `ResolveTable`,
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
-  `Query`. `PlannerState::host_tables` is shared by every planner state of a statement.
+  `Query`. `StatementState::host_tables` is shared by every planner state of a statement.
   Looking up a name that the thread is already looking up is an error, as a cyclic
   view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
   catalogs, so it never asks one.
@@ -171,6 +171,14 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   the call is never folded, pushed down, copied or pruned as an expression. Every other
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
   can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
+- **Host table functions** (`Session::RegisterTableFunction`): kept in the same snapshot, in
+  a map of their own. `table_functions.cc` evaluates the arguments of a call in `FROM` to
+  literals of the declared types, and `CallTableFunction` asks the host for a `Query`. It
+  shares `StatementState::host_tables` with host catalogs, by the function's name and the
+  exact values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
+  when the planner plans a part of the statement twice, and a call that is already running
+  on the thread is an error. If a parameter has no value yet, the planner records the declared type and stops
+  at the call as it does at `read_parquet(?)`: the host never sees an invented value.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -202,6 +210,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `bool UnregisterCatalog(std::string_view name);`
   - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
   - `bool UnregisterFunction(std::string_view name);`
+  - `void RegisterTableFunction(std::string name, TableFunction function);`, whose types are in `quixote/table_function.h`
+  - `bool UnregisterTableFunction(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`
   - `Schema GetTableSchema(std::string_view name) const;`
   - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
@@ -279,7 +289,14 @@ Parquet helpers in `include/quixote/parquet.h`:
   - Window functions support `PARTITION BY` and `ORDER BY` with Quixote's
     default peer-group frame; explicit custom frame bounds reject with
     `NotImplemented`.
-  - `WITH RECURSIVE` rejects at bind time with `ErrorCode::NotImplemented`.
+  - `WITH RECURSIVE` plans the part after the last `UNION` once, with the name of
+    the expression bound to the working table (`PlanRecursiveCte`). If the plan of
+    that part reads the working table, `QueryAccess::Iterate` runs it in rounds. If
+    not, the two parts combine like any other set operation. Everywhere else the
+    name resolves as if the expression did not exist, as in DuckDB, so no syntax
+    check decides whether a query is recursive. If a column of the first part is a
+    bare `NULL`, that part is planned for guessed types until it returns the types
+    that it was given (`TypesOfNulls`).
 
 ### 3.2 Join ordering and outer-join pushdown boundaries
 

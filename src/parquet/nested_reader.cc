@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "nested_reader.h"
 #include "nested.h"
+#include "nested_copy.h"
 #include "vendor/arrow/bit_util.h"
 
 namespace quixote::detail::parquet_scan {
@@ -51,7 +52,7 @@ struct Node {
       values.offsets = std::move(offsets).Freeze();
     }
     values.children = NestedColumns::Make(budget, field.type, child_rows, [&](size_t c) {
-      return children[c].Finish(budget, child_rows);
+      return StoredField(field.type.fields()[c], children[c].Finish(budget, child_rows));
     });
     return std::move(values);
   }

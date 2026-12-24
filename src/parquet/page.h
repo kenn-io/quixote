@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include "memory.h"
 #include "file.h"
 #include "file_metadata.h"
@@ -36,6 +37,7 @@ struct Page {
   int32_t definition_encoding = 0, repetition_encoding = 0, num_rows = 0, num_nulls = 0;
   int32_t definition_bytes = 0, repetition_bytes = 0;
   bool compressed = true, skipped = false;
+  bool late = false;  // A dictionary that was put off, now read for a data page after it.
   size_t backing_bytes = 0;  // Full allocation, or unknown for an externally supplied window.
 };
 
@@ -63,6 +65,11 @@ class PageInput {
     if (next != pages.end() && next->first_row == row && (next->offset == offset_ || next == pages.begin()))
       locations_ = {next, pages.end()};
   }
+  // For a reader that begins in the middle of the chunk. The writer may have
+  // given up the dictionary before that row, and then no page needs it. Take
+  // returns a large dictionary as skipped, and with its data right before the
+  // first page that has indices to be read.
+  void PutOffDictionary() { put_off_ = true; }
   // Skips the body of a data page that ends within skip_rows, or whose values
   // are dictionary indices if skip_indices is set.
   bool Prepare(uint64_t skip_rows = 0, bool skip_indices = false);
@@ -83,6 +90,15 @@ class PageInput {
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
  private:
+  // Where the input is, and the page there.
+  struct Position {
+    int64_t offset, remaining;
+    Page page;
+    uint32_t header_bytes, page_bytes;
+    Buffer window = {};
+    size_t backing_bytes = 0;
+  };
+  void MoveTo(Position position);
   bool PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing = false);
   void Request(std::size_t bytes);
   std::shared_ptr<QueryBudget> budget_;
@@ -93,6 +109,9 @@ class PageInput {
   size_t backing_bytes_ = 0;
   MutableBuffer pending_;
   Page page_;
+  bool put_off_ = false;
+  // A dictionary that was put off, and the data page to go back to after it.
+  std::optional<Position> dictionary_, data_page_;
   // A signed 32-bit Parquet page body plus the bounded header and lookahead
   // fits in a 32-bit window. File offsets and remaining chunk lengths are 64-bit.
   uint32_t initial_probe_ = kLookahead;

@@ -2,6 +2,7 @@
 #include "nested.h"
 #include "collected.h"
 #include "kernels_visit.h"
+#include "nested_copy.h"
 #include <algorithm>
 
 namespace quixote::detail {
@@ -167,8 +168,25 @@ bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   return a.number == b.number;
 }
 
+// Cells that are rows of columns, as after a filter, a join or a sort, can be copied together. Returns
+// nothing if any of them was computed.
+static std::optional<Column> CopyCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t count,
+                                       const std::function<CellValue(size_t)>& get, const QueryState* query) {
+  BudgetResource resource(budget);
+  std::pmr::vector<ColumnRun> runs(&resource);
+  for (size_t i = 0; i < count; ++i) {
+    const auto cell = get(i);
+    const auto& v = cell.nested;
+    if (cell.valid && (!v.column || v.packed_fields || v.map_projection || !v.encoded.empty())) return {};
+    AddRow(runs, cell.valid ? v.column : nullptr, v.row);
+  }
+  return CopyRuns(budget, type, runs, count, query);
+}
+
 Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t count,
-                 const std::function<CellValue(size_t)>& get) {
+                 const std::function<CellValue(size_t)>& get, const QueryState* query) {
+  if (type.is_nested())
+    if (auto copied = CopyCells(budget, type, count, get, query)) return std::move(*copied);
   Column result;
   result.offset_width = type.offset_width();
   if (type.has_byte_offsets()) return MakeStrings(budget, count, type.offset_width(), [&](size_t i) -> StringValue {
@@ -213,10 +231,10 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
   } else if (type.is_nested()) {
     for (size_t i = 0; i < count; ++i) if (!get(i).valid) set_null(i);
     result.children = NestedColumns::Make(budget, type, count, [&](size_t c) {
-      return PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
+      return StoredField(type.fields()[c], PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
         const auto v = get(i);
         return v.valid ? ChildAt(type, v.nested, c) : CellValue{};
-      });
+      }));
     });
   } else {
     const auto width = ValueBitWidth(type) / 8;
@@ -360,8 +378,8 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     const auto& item = from.fields().front().type;
     Vector items;
     // The elements of a column are read where they are. But if a filter left few of them, these are
-    // collected first, so that the others cost neither time nor memory.
-    const auto* column = value.nested_column;
+    // collected first, so that the others cost neither time nor memory. A column without rows may have no offsets.
+    const auto* column = count ? value.nested_column : nullptr;
     const auto first = column ? StringOffset(*column, value.offset) : 0;
     if (column) {
       elements = StringOffset(*column, value.offset + count) - first;

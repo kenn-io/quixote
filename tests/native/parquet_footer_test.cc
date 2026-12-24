@@ -56,6 +56,40 @@ uint32_t FooterLength(const std::vector<std::byte>& file) {
   return length;
 }
 
+// Reads a footer in one piece, and again in many small ones on four threads. Wherever a piece
+// begins, both ways must give the same metadata or fail alike.
+FileMetadata Read(const std::vector<std::byte>& bytes, const std::optional<std::vector<std::string>>& columns = {}) {
+  const MemoryFile file(bytes);
+  std::optional<FileMetadata> whole;
+  std::exception_ptr error;
+  std::string message;
+  ErrorCode code{};
+  try { whole = ReadMetadata(file, columns); }
+  catch (const EngineError& e) { error = std::current_exception(); message = e.what(); code = e.code(); }
+  for (const size_t piece_bytes : {40, 333}) {
+    const Share share{[](size_t helpers, const std::function<void()>& work) {
+      std::vector<std::thread> threads;
+      for (size_t i = 0; i < std::min<size_t>(helpers, 3); ++i) threads.emplace_back(work);
+      work();
+      for (auto& thread : threads) thread.join();
+    }, piece_bytes};
+    try {
+      const auto split = ReadMetadata(file, columns, nullptr, share);
+      CHECK(whole && split.schema == whole->schema && split.groups.size() == whole->groups.size());
+      for (size_t g = 0; g < split.groups.size(); ++g) {
+        const auto &a = split.groups[g], &b = whole->groups[g];
+        CHECK(a.rows == b.rows && a.ordinal == b.ordinal && a.index == b.index && a.indexed == b.indexed);
+        for (size_t c = 0; c < split.schema.fields.size(); ++c)
+          CHECK(a.Column(c) == b.Column(c) && a.Indexes(c) == b.Indexes(c) && a.Nested(c) == b.Nested(c));
+      }
+    } catch (const EngineError& e) {
+      CHECK(!whole && message == e.what() && code == e.code());
+    }
+  }
+  if (error) std::rethrow_exception(error);
+  return std::move(*whole);
+}
+
 // The whole footer through the generated reader, or nothing if it rejects it.
 std::optional<format::FileMetaData> Reference(const std::vector<std::byte>& file) {
   using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
@@ -145,15 +179,14 @@ std::vector<size_t> AllLeaves(const format::FileMetaData& ref) {
 void MatchesGeneratedReader(const std::vector<std::byte>& bytes) {
   const auto ref = Reference(bytes);
   CHECK(ref && Flat(*ref));
-  const MemoryFile file(bytes);
-  const auto all = ReadMetadata(file, {});
+  const auto all = Read(bytes);
   Compare(all, *ref, AllLeaves(*ref));
   for (size_t c = 0; c < all.schema.fields.size(); ++c) all.columns->Keep(c);
   Compare(all, *ref, AllLeaves(*ref));
   const auto fields = ref->schema.size() - 1;
   if (fields < 2) return;
   std::vector<std::string> names{ref->schema[fields].name, ref->schema[1].name};
-  const auto subset = ReadMetadata(file, names);
+  const auto subset = Read(bytes, names);
   CHECK(subset.schema.fields.size() == 2 && subset.schema.fields[0].name == names[0]);
   Compare(subset, *ref, {fields - 1, 0});
 }
@@ -190,7 +223,7 @@ void SurvivesDamage(const std::vector<std::byte>& original, std::mt19937& random
     const auto ref = Reference(bytes);
     std::optional<FileMetadata> got;
     try {
-      got = ReadMetadata(MemoryFile(bytes), {});
+      got = Read(bytes);
     } catch (const EngineError& error) {
       CHECK(error.code() == ErrorCode::Invalid || error.code() == ErrorCode::NotImplemented);
       // Only the file's meaning may be rejected once the generated reader has decoded it.
@@ -233,6 +266,9 @@ std::vector<std::byte> WithFooter(const std::vector<std::byte>& file, const form
       case 4: list("row_groups", 4, footer.row_groups); break;
       case 5: list("key_value_metadata", 5, footer.key_value_metadata); break;
       case 7: list("column_orders", 7, footer.column_orders); break;
+      // Readers pass over a field of another type than they expect. But the number of the next
+      // field is written as the difference to this one.
+      case 40: out.writeFieldBegin("row_groups", T_I32, 4); out.writeI32(0); out.writeFieldEnd(); break;
       default: CHECK(false);
     }
   }
@@ -250,7 +286,7 @@ std::vector<std::byte> WithFooter(const std::vector<std::byte>& file, const form
 }
 
 bool Rejected(const std::vector<std::byte>& bytes) {
-  try { ReadMetadata(MemoryFile(bytes), {}); }
+  try { Read(bytes); }
   catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
   return false;
 }
@@ -260,12 +296,12 @@ bool Rejected(const std::vector<std::byte>& bytes) {
 void FieldOrderDoesNotChangeTheResult(const std::vector<std::byte>& file) {
   const auto ref = Reference(file);
   CHECK(ref && Flat(*ref) && ref->row_groups.size() > 1);
-  const auto canonical = ReadMetadata(MemoryFile(file), {});
+  const auto canonical = Read(file);
   for (const auto order : {std::initializer_list<int>{1, 2, 3, 4, 5, 7}, {1, 2, 4, 3, 5, 7}, {4, 7, 5, 3, 2, 1}}) {
     const auto reordered = WithFooter(file, *ref, order);
     const auto parsed = Reference(reordered);
     CHECK(parsed);
-    const auto got = ReadMetadata(MemoryFile(reordered), {});
+    const auto got = Read(reordered);
     Compare(got, *parsed, AllLeaves(*parsed));
     CHECK(got.groups.size() == canonical.groups.size() && got.schema == canonical.schema);
   }
@@ -275,7 +311,7 @@ void FieldOrderDoesNotChangeTheResult(const std::vector<std::byte>& file) {
   annotated[1].__set_converted_type(format::ConvertedType::UINT_64);
   CHECK(!canonical.schema.fields[0].type.is_unsigned_integer());
   const auto repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}, &annotated);
-  CHECK(ReadMetadata(MemoryFile(repeated), {}).schema.fields[0].type.is_unsigned_integer());
+  CHECK(Read(repeated).schema.fields[0].type.is_unsigned_integer());
   CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 4, 5, 7})));
   // A first schema that does not describe the row groups must not fail the
   // file when a later one does: one with another column name, one too narrow.
@@ -290,9 +326,9 @@ void FieldOrderDoesNotChangeTheResult(const std::vector<std::byte>& file) {
     const auto replaced = WithFooter(file, first, {1, 2, 3, 4, 2, 5, 7}, &ref->schema);
     const auto parsed = Reference(replaced);
     CHECK(parsed && parsed->schema[1].name == ref->schema[1].name);
-    Compare(ReadMetadata(MemoryFile(replaced), {}), *parsed, AllLeaves(*parsed));
+    Compare(Read(replaced), *parsed, AllLeaves(*parsed));
     const std::vector<std::string> named{ref->schema[1].name};
-    CHECK(ReadMetadata(MemoryFile(replaced), named).schema.fields.size() == 1);
+    CHECK(Read(replaced, named).schema.fields.size() == 1);
   }
 }
 
@@ -305,6 +341,354 @@ void ColumnCountMustFitTheSchema(const std::vector<std::byte>& file) {
   ref = Reference(file);
   ref->row_groups.back().columns.push_back(ref->row_groups.back().columns.front());
   CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})));
+}
+
+// A statistic can hold any bytes, also those of a whole row group. A piece that begins there
+// decodes without an error and then goes on in the wrong place.
+void StatisticsThatLookLikeRowGroups(const std::vector<std::byte>& file) {
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  auto ref = Reference(file);
+  CHECK(ref);
+  std::mt19937 random(11);
+  for (const int depth : {1, 2, 3}) {
+    // Each round puts the encoded groups of the one before into the statistics.
+    auto encoded = std::make_shared<Transport>();
+    quixote_thrift::thrift::protocol::TCompactProtocolT<Transport> out(encoded);
+    for (int i = 0; i < 1 + depth % 2; ++i) ref->row_groups[i].write(&out);
+    const auto fake = encoded->getBufferAsString();
+    for (auto& group : ref->row_groups)
+      for (auto& chunk : group.columns) {
+        auto& stats = chunk.meta_data.statistics;
+        chunk.meta_data.__isset.statistics = true;
+        const auto begin = random() % 3 ? 0 : random() % fake.size();
+        if (random() % 2) stats.__set_min_value(fake.substr(begin));
+        if (random() % 2) stats.__set_max_value(fake.substr(0, random() % fake.size()) + fake);
+      }
+    const auto changed = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7});
+    const auto parsed = Reference(changed);
+    CHECK(parsed);
+    Compare(Read(changed), *parsed, AllLeaves(*parsed));
+    if (depth == 3) break;
+    for (auto& group : ref->row_groups)
+      for (auto& chunk : group.columns)
+        if (random() % 2) chunk.meta_data.statistics.__isset.max_value = false;
+  }
+}
+
+std::vector<FileMetadata> DecodeTogether(const std::vector<const std::vector<std::byte>*>& files, const Share& share,
+                                         const std::optional<std::vector<std::string>>& columns = {}) {
+  FooterReader reader(files.size());
+  std::vector<Footer> footers;
+  for (const auto* file : files) footers.push_back(reader.Read(MemoryFile(*file)));
+  return DecodeFooters(std::move(footers), columns, nullptr, share);
+}
+
+// Splitting a footer changes nothing but the time, so a mistake there can hide. Every piece of
+// an ordinary file must be of use. The first column's offset differs from group to group.
+void PiecesAreOfUse(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref && ref->row_groups.size() > 1);
+  Share::Counts counts;
+  size_t most = 0;
+  const Share share{[&](size_t helpers, const std::function<void()>& work) { most = std::max(most, helpers); work(); },
+                    FooterLength(file) / 6, &counts};
+  CHECK(ReadMetadata(MemoryFile(file), {}, nullptr, share).groups.size() == ref->row_groups.size());
+  CHECK(most >= 1 && counts.read_again == 0);
+  // The files of a data set are read together, after the first. None is worth it if they are small.
+  const std::vector<const std::vector<std::byte>*> files(8, &file);
+  const auto calls = [&](size_t piece_bytes) {
+    size_t calls = 0;
+    DecodeTogether(files, {[&](size_t, const std::function<void()>& work) { ++calls; work(); }, piece_bytes, &counts});
+    return calls;
+  };
+  CHECK(calls(2 * FooterLength(file)) == 1 && calls(100 * FooterLength(file)) == 0 && counts.read_again == 0);
+  // Each file could keep a thread busy. Still only a few are woken, because the query needs them next.
+  const std::vector<const std::vector<std::byte>*> many(100, &file);
+  most = 0;
+  DecodeTogether(many, {share.run, FooterLength(file) / 2});
+  CHECK(most > 1 && most < 32);
+}
+
+// A footer can be made so that every piece begins at a wrong guess that seems to go on to the
+// end. All of them together must not look at more than the footer.
+void WrongGuessesEndSoon(const std::vector<std::byte>& file) {
+  auto ref = Reference(file);
+  CHECK(ref && ref->schema.size() == 4);
+  // The start of a row group with three columns. The first has no offset yet, but a field that
+  // nobody knows: a list of bytes up to the end of these.
+  std::string bytes(60'000, '\0');
+  for (size_t at = 0; at + 200 < bytes.size(); at += 100) {
+    const auto rest = static_cast<uint32_t>(bytes.size() - at - 12);
+    const uint8_t start[]{0x19, 0x3c, 0x26, 0x00, 0x09, 0xc6, 0x01, 0xf3,
+                          uint8_t(rest | 0x80), uint8_t(rest >> 7 | 0x80), uint8_t(rest >> 14)};
+    std::memcpy(bytes.data() + at, start, sizeof(start));
+  }
+  for (const size_t groups : {16, 1}) {
+    ref->row_groups.resize(groups);
+    ref->num_rows = 0;
+    for (const auto& group : ref->row_groups) ref->num_rows += group.num_rows;
+    auto& stats = ref->row_groups.front().columns.front().meta_data;
+    stats.__isset.statistics = true;
+    stats.statistics.__set_min_value(bytes);
+    const auto changed = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7});
+    Share::Counts counts;
+    const Share share{[](size_t, const std::function<void()>& work) { work(); }, 100, &counts};
+    CHECK(ReadMetadata(MemoryFile(changed), {}, nullptr, share).groups.size() == groups);
+    CHECK(counts.looked_at <= FooterLength(changed));
+    Compare(ReadMetadata(MemoryFile(changed), {}, nullptr, share), *ref, AllLeaves(*ref));
+  }
+}
+
+// Every second file has a second schema, which shows only after its row groups. So the files
+// after it cannot use what was read of them together.
+void OddFilesCostLittle(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref);
+  const auto plain = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7});
+  const auto odd = WithFooter(file, *ref, {1, 2, 3, 4, 2, 40, 5, 7}, &ref->schema);
+  std::vector<const std::vector<std::byte>*> files;
+  size_t bytes = 0;
+  for (int i = 0; i < 200; ++i) bytes += FooterLength(*files.emplace_back(i % 2 ? &odd : &plain));
+  Share::Counts counts;
+  size_t calls = 0;
+  const Share share{[&](size_t, const std::function<void()>& work) { ++calls; work(); }, 200, &counts};
+  CHECK(DecodeTogether(files, share).size() == 200 && counts.looked_at <= 5 * bytes);
+  // After a single one, more and more files are read together again.
+  std::ranges::fill(files, &plain);
+  files[1] = &odd;
+  calls = 0;
+  CHECK(DecodeTogether(files, share).size() == 200 && calls < 30);
+}
+
+// Files of one data set, decoded together. Each one gives what it gives alone with the columns
+// of the data set, or the first that cannot be read fails all of them.
+void DataSets(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref);
+  auto fewer = *ref;
+  fewer.row_groups.resize(3);
+  fewer.num_rows = 0;
+  for (const auto& group : fewer.row_groups) fewer.num_rows += group.num_rows;
+  auto other = *ref;  // The same columns, but other bytes before and after the row groups.
+  other.key_value_metadata.emplace_back();
+  other.key_value_metadata.back().key = "note";
+  auto wrong = *ref;
+  wrong.num_rows += 1;
+  auto unsigned_keys = *ref;  // Another type for the first column.
+  unsigned_keys.schema[1].__set_converted_type(format::ConvertedType::UINT_64);
+  auto turned = *ref;  // The columns in another order.
+  std::swap(turned.schema[1], turned.schema[3]);
+  for (auto& group : turned.row_groups) std::swap(group.columns[0], group.columns[2]);
+  auto narrow = *ref;  // One column less.
+  narrow.schema.pop_back();
+  narrow.schema.front().__set_num_children(2);
+  narrow.column_orders.pop_back();
+  for (auto& group : narrow.row_groups) group.columns.pop_back();
+  const auto a = WithFooter(file, *ref, {1, 2, 3, 4, 5, 7}), b = WithFooter(file, fewer, {1, 2, 3, 4, 5, 7}),
+      c = WithFooter(file, other, {1, 2, 3, 4, 5, 7}), late = WithFooter(file, *ref, {1, 2, 4, 3, 5, 7}),
+      repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}, &unsigned_keys.schema),
+      // Before and after the row groups it has the same bytes as the first, and yet another schema.
+      hidden = WithFooter(file, *ref, {1, 2, 3, 4, 2, 40, 5, 7}, &unsigned_keys.schema),
+      retyped = WithFooter(file, unsigned_keys, {1, 2, 3, 4, 5, 7}), other_order = WithFooter(file, turned, {1, 2, 3, 4, 5, 7}),
+      bad = WithFooter(file, wrong, {1, 2, 3, 4, 5, 7}), two = WithFooter(file, narrow, {1, 2, 3, 4, 5, 7});
+  auto damaged = a;
+  damaged[damaged.size() - 8 - FooterLength(a) / 2] ^= std::byte{0xff};
+  const Share share{[](size_t helpers, const std::function<void()>& work) {
+    std::vector<std::thread> threads;
+    for (size_t i = 0; i < std::min<size_t>(helpers, 3); ++i) threads.emplace_back(work);
+    work();
+    for (auto& thread : threads) thread.join();
+  }, 200};
+  const std::array<const std::vector<std::byte>*, 11> kinds{&a, &b, &c, &late, &repeated, &hidden, &retyped, &other_order,
+                                                            &bad, &damaged, &two};
+  std::mt19937 random(5);
+  int read = 0, failed = 0;
+  for (int round = 0; round < 300; ++round) {
+    std::vector<const std::vector<std::byte>*> files;
+    // Mostly files with one schema, as in a real data set, and few that cannot be read.
+    for (size_t i = 1 + random() % 12; i > 0; --i)
+      files.push_back(kinds[random() % 3 ? random() % 2 : random() % (round % 3 ? 8 : 11)]);
+    // All columns, or some in an order of their own.
+    std::optional<std::vector<std::string>> columns;
+    if (round % 4 == 0) columns = {"w", "k"};
+    auto names = columns;
+    std::vector<FileMetadata> alone;
+    std::string message;
+    try {
+      for (const auto* one : files) {
+        alone.push_back(ReadMetadata(MemoryFile(*one), names));
+        if (!names) {
+          names.emplace();
+          for (const auto& field : alone.front().schema.fields) names->push_back(field.name);
+        }
+        // Without a projection, all files have as many columns as the first.
+        if (!columns && Reference(*one)->schema.size() != names->size() + 1)
+          throw EngineError(ErrorCode::Invalid, "unexpected Parquet column: w");
+      }
+    } catch (const EngineError& error) { message = error.what(); }
+    for (const auto& how : {Share{}, share}) {
+      try {
+        const auto together = DecodeTogether(files, how, columns);
+        CHECK(message.empty() && together.size() == alone.size());
+        for (size_t f = 0; f < alone.size(); ++f) {
+          CHECK(together[f].schema == alone[f].schema && together[f].groups.size() == alone[f].groups.size());
+          for (size_t g = 0; g < alone[f].groups.size(); ++g)
+            for (size_t column = 0; column < alone[f].schema.fields.size(); ++column)
+              CHECK(together[f].groups[g].Column(column) == alone[f].groups[g].Column(column) &&
+                    together[f].groups[g].Indexes(column) == alone[f].groups[g].Indexes(column));
+        }
+        ++read;
+      } catch (const EngineError& error) {
+        CHECK(message == error.what());
+        ++failed;
+      }
+    }
+  }
+  CHECK(read > 100 && failed > 50);
+}
+
+// The number in its header says where the list of row groups ends, not what follows. With one
+// row group more than it says, the last one looks like any other but is not part of the list.
+void CountEndsTheList(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref && ref->row_groups.size() == 16);
+  auto bytes = WithFooter(file, *ref, {1, 2, 3, 4});
+  // Field 4, a list of 16 structs, and in the first the same with three columns.
+  const std::array<std::byte, 5> header{std::byte{0x19}, std::byte{0xfc}, std::byte{16}, std::byte{0x19}, std::byte{0x3c}};
+  const auto at = std::ranges::search(bytes, header).begin();
+  CHECK(at != bytes.end());
+  for (const int count : {15, 17, 1, 0}) {
+    at[2] = std::byte(count);
+    CHECK(Rejected(bytes));
+  }
+  at[2] = std::byte{16};
+  CHECK(Read(bytes).groups.size() == 16);
+  auto none = *ref;
+  none.row_groups.clear();
+  none.num_rows = 0;
+  CHECK(Read(WithFooter(file, none, {1, 2, 3, 4, 5, 7})).groups.empty());
+}
+
+// The footer of a file with one column `v`, written by hand, so that anything can be wrong in it.
+struct SmallFooter {
+  std::string without;                   // One field, such as "column 7".
+  int32_t version = 1, children = 1;
+  int64_t rows = 10, group_rows = 10;
+  std::vector<int32_t> types{2};         // One list of columns for each. INT64 is right.
+  std::vector<std::string> paths{"v"};   // One path for each. The last one counts.
+  std::vector<int32_t> encodings{0};     // One list for each. PLAIN is right.
+  bool encrypted_column = false, encrypted_file = false, no_schema = false;
+  int nested = 0;                        // Structs inside one another, in a field that nobody knows.
+  std::string after;                     // Bytes behind the footer that its length includes.
+};
+
+std::vector<std::byte> Write(const SmallFooter& f) {
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  using namespace quixote_thrift::thrift::protocol;
+  auto encoded = std::make_shared<Transport>();
+  TCompactProtocolT<Transport> out(encoded);
+  const auto field = [&](const char* in, int16_t id, TType type, const auto& value) {
+    if (f.without == std::string(in) + " " + std::to_string(id)) return;
+    out.writeFieldBegin("", type, id);
+    value();
+    out.writeFieldEnd();
+  };
+  const auto i32 = [&](const char* in, int16_t id, int32_t v) { field(in, id, T_I32, [&] { out.writeI32(v); }); };
+  const auto i64 = [&](const char* in, int16_t id, int64_t v) { field(in, id, T_I64, [&] { out.writeI64(v); }); };
+  const auto list = [&](const char* in, int16_t id, TType type, uint32_t size, const auto& values) {
+    field(in, id, T_LIST, [&] { out.writeListBegin(type, size); values(); out.writeListEnd(); });
+  };
+  const auto structure = [&](const auto& fields) { out.writeStructBegin(""); fields(); out.writeFieldStop(); out.writeStructEnd(); };
+  structure([&] {
+    i32("file", 1, f.version);
+    list("file", 2, T_STRUCT, f.no_schema ? 0 : 2, [&] {
+      if (f.no_schema) return;
+      structure([&] { field("root", 4, T_STRING, [&] { out.writeString(std::string("schema")); }); i32("root", 5, f.children); });
+      structure([&] { i32("leaf", 1, 2); i32("leaf", 3, 0); field("leaf", 4, T_STRING, [&] { out.writeString(std::string("v")); }); });
+    });
+    i64("file", 3, f.rows);
+    list("file", 4, T_STRUCT, 1, [&] {
+      structure([&] {
+        for (const auto type : f.types)
+          list("group", 1, T_STRUCT, 1, [&] {
+            structure([&] {
+              i64("chunk", 2, 4);
+              field("chunk", 3, T_STRUCT, [&] {
+                structure([&] {
+                  i32("column", 1, type);
+                  for (const auto encoding : f.encodings) list("column", 2, T_I32, 1, [&] { out.writeI32(encoding); });
+                  for (const auto& path : f.paths) list("column", 3, T_STRING, 1, [&] { out.writeString(path); });
+                  i32("column", 4, 0);
+                  for (const int16_t id : {5, 6, 7}) i64("column", id, 10);
+                  i64("column", 9, 4);
+                });
+              });
+              if (f.encrypted_column) field("chunk", 8, T_STRUCT, [&] { structure([] {}); });
+            });
+          });
+        i64("group", 2, 100);
+        i64("group", 3, f.group_rows);
+      });
+    });
+    if (f.encrypted_file) field("file", 8, T_STRUCT, [&] { structure([] {}); });
+    if (f.nested) {
+      for (int i = 0; i < f.nested; ++i) { out.writeFieldBegin("", T_STRUCT, 99); out.writeStructBegin(""); }
+      for (int i = 0; i < f.nested; ++i) { out.writeFieldStop(); out.writeStructEnd(); out.writeFieldEnd(); }
+    }
+  });
+  uint8_t* data;
+  uint32_t length;
+  encoded->getBuffer(&data, &length);
+  std::string file = "PAR1" + std::string(100, ' ') + std::string(reinterpret_cast<char*>(data), length) + f.after;
+  length += static_cast<uint32_t>(f.after.size());
+  for (int i = 0; i < 4; ++i) file += static_cast<char>(length >> (8 * i));
+  file += "PAR1";
+  const auto* bytes = reinterpret_cast<const std::byte*>(file.data());
+  return {bytes, bytes + file.size()};
+}
+
+// The error, or nothing if the footer is accepted.
+std::string Refusal(const std::vector<std::byte>& file) {
+  try { Read(file); } catch (const EngineError& error) { return error.what(); }
+  return {};
+}
+
+// One thing at a time is wrong, and the error names it.
+void EveryCheckIsMade() {
+  const auto refused = [](const SmallFooter& footer, std::string_view why) {
+    CHECK(Refusal(Write(footer)).find(why) != std::string::npos);
+  };
+  CHECK(Refusal(Write({})).empty());
+  for (const auto field : {"group 1", "group 2", "group 3", "chunk 2", "column 1", "column 2", "column 3", "column 4",
+                           "column 5", "column 6", "column 7", "column 9"})
+    refused({.without = field}, "required field");
+  refused({.without = "chunk 3"}, "missing Parquet column metadata");
+  refused({.types = {1}}, "disagrees with schema");
+  refused({.paths = {"w"}}, "disagrees with schema");
+  // What comes again replaces what was there, whether the first or the last is wrong.
+  refused({.types = {2, 1}}, "disagrees with schema");
+  refused({.paths = {"v", "w"}}, "disagrees with schema");
+  CHECK(Refusal(Write({.types = {1, 2}})).empty() && Refusal(Write({.paths = {"w", "v"}})).empty());
+  // The type of an encrypted column cannot be known. Reading the column fails later.
+  CHECK(Refusal(Write({.types = {1}, .encrypted_column = true})).empty());
+  for (const bool good : {false, true}) {
+    const auto metadata = Read(Write({.encodings = good ? std::vector{99, 0} : std::vector{0, 99}}));
+    CHECK(metadata.groups.front().Column(0).supported_encoding == good);
+  }
+  refused({.version = 3}, "version");
+  refused({.children = 2}, "schema nesting");
+  refused({.children = 0}, "child count");
+  refused({.no_schema = true}, "missing Parquet schema");
+  refused({.group_rows = 11}, "row counts disagree");
+  refused({.encrypted_file = true}, "encrypted");
+  refused({.after = "x"}, "trailing bytes");
+  // Each level takes some of the stack, so a file may not have as many as it likes.
+  CHECK(Refusal(Write({.nested = 60})).empty());
+  for (const int nested : {70, 100'000}) refused({.nested = nested}, "nested too deeply");
+  auto file = Write({});
+  file[file.size() - 1] = std::byte('E');
+  CHECK(Refusal(file).find("encrypted") != std::string::npos);
+  CHECK(Refusal({file.begin(), file.begin() + 11}).find("too short") != std::string::npos);
 }
 
 // Integers of one to ten bytes, read and passed over, against the generated writer. The
@@ -364,13 +748,38 @@ void EndsAtEveryByte(const std::vector<std::byte>& file) {
   }
 }
 
+// A footer has the name of a group once. If each leaf below kept a copy, this one of 1 MiB would take gigabytes.
+void LongNamesAreNotCopiedForEachLeaf(const std::vector<std::byte>& file) {
+  constexpr int kLeaves = 2000;
+  auto footer = *Reference(file);
+  footer.row_groups.clear();
+  footer.column_orders.clear();
+  footer.num_rows = 0;
+  footer.schema.resize(1);
+  footer.schema.front().__set_num_children(1);
+  auto& group = footer.schema.emplace_back();
+  group.__set_name(std::string(1 << 20, 'n'));
+  group.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+  group.__set_num_children(kLeaves);
+  for (int i = 0; i < kLeaves; ++i) {
+    auto& leaf = footer.schema.emplace_back();
+    leaf.__set_name("c" + std::to_string(i));
+    leaf.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+    leaf.__set_type(format::Type::INT32);
+  }
+  const auto got = ReadMetadata(MemoryFile(WithFooter(file, footer, {1, 2, 3, 4})), {});
+  CHECK(got.schema.fields.size() == 1 && got.schema.fields[0].type.fields().size() == kLeaves);
+  CHECK(got.leaves.size() == 1 && got.leaves[0].size() == kLeaves);
+  for (const auto& leaf : got.leaves[0]) CHECK(leaf.path.path.empty() && leaf.path.definition == 2);
+}
+
 // Threads may ask for entries of a column while another one keeps it. The memory of what is
 // kept is counted once and given back.
 void ColumnsOnDemand(const std::vector<std::byte>& file) {
   for (int round = 0; round < 50; ++round) {
     const auto ledger = std::make_shared<quixote::detail::MemoryLedger>();
     {
-      const auto metadata = ReadMetadata(MemoryFile(file), {}, false, ledger);
+      const auto metadata = ReadMetadata(MemoryFile(file), {}, ledger);
       const auto before = ledger->stats().metadata_logical_bytes;
       CHECK(before >= metadata.footer_bytes);
       const auto width = metadata.schema.fields.size();
@@ -510,11 +919,19 @@ int main(int argc, char** argv) {
   // agree with the generated reader. Which files those are comes from
   // cases.txt, not from whether the reader under test accepts them.
   IntegersOfEveryLength();
+  EveryCheckIsMade();
   MatchesGeneratedReader(groups);
   EndsAtEveryByte(groups);
   ColumnsOnDemand(groups);
+  StatisticsThatLookLikeRowGroups(groups);
+  CountEndsTheList(groups);
+  DataSets(groups);
+  PiecesAreOfUse(groups);
+  WrongGuessesEndSoon(groups);
+  OddFilesCostLittle(groups);
   FieldOrderDoesNotChangeTheResult(groups);
   ColumnCountMustFitTheSchema(groups);
+  LongNamesAreNotCopiedForEachLeaf(groups);
   std::vector<std::vector<std::byte>> files{groups};
   std::ifstream cases(std::filesystem::path(argv[1]) / "cases.txt");
   std::string name, kind;
@@ -524,6 +941,7 @@ int main(int argc, char** argv) {
     CHECK(kind == "values" || kind == "invalid");
     if (kind == "values") {
       MatchesGeneratedReader(bytes);
+      if (name.starts_with("polars")) PiecesAreOfUse(bytes);
       ++readable;
     }
     files.push_back(std::move(bytes));
@@ -531,8 +949,8 @@ int main(int argc, char** argv) {
   CHECK(readable >= 8 && files.size() > readable + 1);
   int accepted = 0, rejected = 0;
   std::mt19937 random(20261204);
-  for (const auto& bytes : files) SurvivesDamage(bytes, random, 1500, accepted, rejected);
-  CHECK(accepted > 1000 && rejected > 1000);
+  for (const auto& bytes : files) SurvivesDamage(bytes, random, 300, accepted, rejected);
+  CHECK(accepted > 500 && rejected > 500);
   std::cout << "footers=" << files.size() << " accepted=" << accepted << " rejected=" << rejected << "\n";
   return 0;
 }

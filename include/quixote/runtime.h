@@ -23,6 +23,7 @@ class BindContext;
 class Catalog;
 class Type;
 struct ScanRequest;
+struct TableFunction;
 struct Schema;
 struct ExecutionOptions;
 struct CatalogEntry;
@@ -146,6 +147,18 @@ class QUIXOTE_EXPORT Session {
                         std::function<std::shared_ptr<FunctionEvaluator>()> open);
   // Returns whether there was such a function. Queries already planned keep working.
   bool UnregisterFunction(std::string_view name);
+  // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` in FROM; include
+  // quixote/table_function.h. Planning a statement calls `function.bind` once for each call
+  // with other arguments, on the thread that plans it and without a lock, and the returned
+  // query then stands in FROM. The arguments are constants. Several threads can call it at
+  // once. Cancel() and Close() cancel the token in its context and then the statement, whatever
+  // it returns. The rules for names are those of RegisterFunction, but the two kinds are apart:
+  // a name can stand for one function of each. The session keeps `function`, so it must not own
+  // the session.
+  void RegisterTableFunction(std::string name, TableFunction function);
+  // Returns whether there was such a function. Queries already planned keep working, and a
+  // statement that runs meanwhile can still call the function.
+  bool UnregisterTableFunction(std::string_view name);
   std::vector<CatalogEntry> ListTables() const;
   Schema GetTableSchema(std::string_view name) const;
   Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;

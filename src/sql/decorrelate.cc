@@ -265,11 +265,11 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     return true;
   }
   if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
-    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Call && ast.args.empty() && detail::FoldAscii(ast.text) == "now") {
-    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Cast && !ast.flag && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
@@ -2165,12 +2165,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   if (ast.kind != ExprKind::Call) return;
+  std::exception_ptr unsupported;  // thrown on after the handler, as in WithCleanup: calls nest
   try {
     std::vector<WindowBinding> windows;
     (void)BindExpr(st, ast, cols, nullptr, &windows);
   } catch (const EngineError& error) {
-    if (error.code() == ErrorCode::NotImplemented) throw;
+    if (error.code() == ErrorCode::NotImplemented) unsupported = std::current_exception();
   }
+  if (unsupported) std::rethrow_exception(std::move(unsupported));
 }
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -2250,7 +2252,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         } else {
           if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
           if (IsNiladicCurrentTimestamp(ast))
-            return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+            return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         }
         FailUngrouped(st, ast, cols);
       }
@@ -2272,7 +2274,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (!c) {
         if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
         if (IsNiladicCurrentTimestamp(ast))
-          return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+          return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
@@ -2353,6 +2355,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Fail(ast.pos, "unbound SQL parameter $" + std::to_string(ast.param_index));
       }
       const auto& p = st.params[idx];
+      if (p.unknown) ++st.param_refs_seen;
       return {ParamToExpr(p), p.type, false, &ast};
     }();
 
@@ -3254,7 +3257,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (fn == "now") {
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
-        return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
       }
       if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -3665,6 +3668,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
       // The clauses of a SELECT that is planned on its own never get here with one.
       RefuseHostCalls(st, ast, "a correlated subquery");
+      if (FindTableFunction(st, fn)) Fail(ast.pos, "'" + ast.text + "' is a table function; call it in FROM");
       st.unknown_function = true;
       Fail(ast.pos, "unknown SQL function: " + ast.text, ErrorCode::NotImplemented);
     }();
@@ -4149,8 +4153,10 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // average the quantity of every part to answer for the few parts of one brand).
     // This reads the outer relation a second time, for its keys. The engine evaluates a
     // relation that one query reads twice only once when a second read could differ.
-    const bool only_demanded =
-        !st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
+    // Whatever the sizes are, a row that nobody asks for must not fail the query.
+    const bool only_demanded = !st.inferred_params &&
+        (EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner) ||
+         detail::GroupingCanFail(detail::BindGroupBy(detail::BindInput(inner.query.schema()), gb_keys, gb_aggs)));
     if (only_demanded) {
       if (outer_rows) {
         // The outer rows are the rows the subquery reads: group them, under the

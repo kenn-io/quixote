@@ -52,12 +52,14 @@ cmake --build build/cpp --parallel 4
 ./build/cpp/quixote_table_source
 ./build/cpp/quixote_catalog
 ./build/cpp/quixote_catalog_cancel
+./build/cpp/quixote_table_function
 ./build/cpp/quixote_scalar_function
 ./build/cpp/quixote_merge_sets
 ```
 
 Expected output: `total=36 rows=3`, then `events=5, sent 5` and
 `latest=98, sent 33`, then `lookup: eu.orders` and `total=55`, `cancelled`, then
+`total=47055`, `pairs=3` and an error on purpose about the name 'roots', then
 `most=2`, then `home: visits=12, users=4` and `shop: visits=2, users=1`. On Apple
 Silicon, use `sdk/macos` instead.
 The SDK includes Parquet and its private static codecs. Request the CMake
