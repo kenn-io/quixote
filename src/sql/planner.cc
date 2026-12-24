@@ -15,7 +15,10 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <list>
+#include <ranges>
 #include <sstream>
 #include <unordered_set>
 
@@ -77,7 +80,8 @@ Table MakeDummyOneRowTable() {
   return Table::FromBatches(std::move(schema), {std::move(batch)});
 }
 
-Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows) {
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
+                    size_t max_column_bytes) {
   Schema schema;
   schema.fields.reserve(col_names.size());
   for (auto& name : col_names) schema.fields.push_back({std::move(name), Type::Utf8, false, {}});
@@ -92,6 +96,10 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
   auto batch = detail::BuildBatch(budget, schema, nrows, [&](size_t col_idx) {
     size_t data_bytes = 0;
     for (size_t r = 0; r < nrows; ++r) data_bytes += (col_idx < rows[r].size() ? rows[r][col_idx].size() : 0);
+    // The result is Utf8, whose offsets are 32-bit. A column that would not fit
+    // is rejected before any copy, so the int32 write cursor below never wraps.
+    if (data_bytes > max_column_bytes)
+      throw EngineError(ErrorCode::ResourceLimit, "result text column exceeds the 32-bit offset limit");
     auto offsets = detail::MutableBuffer::Allocate(budget, (nrows + 1) * sizeof(int32_t));
     auto values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, data_bytes));
     auto* off_ptr = reinterpret_cast<int32_t*>(offsets.data());
@@ -445,11 +453,13 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   // A stored view resolves names as it did when created: the caller's CTEs are not visible.
   auto outer_ctes = std::exchange(st.cte_stack, {});
   auto outer_scopes = std::exchange(st.outer_scopes, {});
+  auto planned_ctes = std::exchange(st.planned_ctes, {});
   struct Guard {
     PlannerState& s;
     std::string k;
     bool pv, tv;
     decltype(PlannerState::cte_stack) ctes;
+    decltype(PlannerState::planned_ctes) planned;
     decltype(PlannerState::outer_scopes) scopes;
     ~Guard() {
       s.active_views.erase(k);
@@ -457,9 +467,10 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
       s.in_persistent_view = pv;
       s.allow_temp_in_view = tv;
       s.cte_stack = std::move(ctes);
+      s.planned_ctes = std::move(planned);
       s.outer_scopes = std::move(scopes);
     }
-  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(outer_scopes)};
+  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes), std::move(planned_ctes), std::move(outer_scopes)};
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
@@ -576,7 +587,13 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
         return {std::move(q), std::move(cols)};
       }
     }
-    Fail(ref.pos, "unknown table or view: " + ref.name);
+    std::string hint;
+    for (const auto* cte : st.planned_ctes) {
+      if (detail::FoldAscii(cte->name) != folded_name) continue;
+      hint = cte->recursive ? "; a recursive query can only read itself after its last UNION"
+                            : "; a common table expression can only read itself after WITH RECURSIVE";
+    }
+    Fail(ref.pos, "unknown table or view: " + ref.name + hint);
   }
 
   // 2. Qualified schema.name or catalog.schema.name
@@ -3560,17 +3577,17 @@ void PairColumnsByName(Relation& left, Relation& right, Position pos) {
   right.columns = std::move(paired);
 }
 
-Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
-                   const std::vector<OrderAst>& order_by,
-                   std::optional<uint64_t> limit, uint64_t offset) {
-  Relation left = PlanQuery(st, *op.left);
-  Relation right = PlanQuery(st, *op.right);
-  if (op.by_name) {
-    PairColumnsByName(left, right, op.pos);
-  } else if (left.columns.size() != right.columns.size()) {
-    Fail(op.pos, "set operation inputs must have the same number of columns (" +
-                     std::to_string(left.columns.size()) + " vs " + std::to_string(right.columns.size()) + ")");
-  }
+void RequireSameColumnCount(const Relation& left, const Relation& right, Position pos) {
+  if (left.columns.size() == right.columns.size()) return;
+  Fail(pos, "set operation inputs must have the same number of columns (" + std::to_string(left.columns.size()) +
+                " vs " + std::to_string(right.columns.size()) + ")");
+}
+
+Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right,
+                      const std::vector<OrderAst>& order_by,
+                      std::optional<uint64_t> limit, uint64_t offset) {
+  if (op.by_name) PairColumnsByName(left, right, op.pos);
+  else RequireSameColumnCount(left, right, op.pos);
   std::vector<Expr> lproj, rproj;
   std::vector<ColumnRef> out_cols;
   for (size_t i = 0; i < left.columns.size(); ++i) {
@@ -3633,6 +3650,223 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
   return {std::move(combined), std::move(out_cols)};
 }
 
+std::vector<std::string> CteColumnNames(const CteAst& cte, const Relation& rel) {
+  std::vector<std::string> names;
+  for (const auto& c : rel.columns) names.push_back(c.name);
+  if (cte.column_aliases.size() > names.size())
+    Fail(cte.pos, "CTE '" + cte.name + "': " + TooManyNames(cte.column_aliases.size(), names.size()));
+  std::ranges::copy(cte.column_aliases, names.begin());  // the other columns keep their names
+  return names;
+}
+
+CteEntry MakeCteEntry(const CteAst& cte, const Relation& rel) {
+  CteEntry entry{detail::FoldAscii(cte.name), rel.query, CteColumnNames(cte, rel), {}, {}};
+  for (const auto& c : rel.columns) {
+    entry.untyped_nulls.push_back(c.untyped_null);
+    entry.untyped_param_lists.push_back(c.untyped_params);
+  }
+  return entry;
+}
+
+// Whether a recursive query casts a column of its last part to the type of the first. DuckDB casts between
+// numbers and Booleans, from and to text, between dates and timestamps, and from a timestamp without a time
+// zone to its time.
+bool CanStandFor(const Type& from, const Type& to) {
+  if (from.is_nested() || to.is_nested()) return false;
+  if (from.is_binary() || to.is_binary()) return from.is_binary() && to.is_binary();
+  if (from.is_text() || to.is_text()) return true;
+  const auto temporal = [](const Type& type) { return type.is_date() || type.is_time() || type.id() == TypeId::Timestamp; };
+  if (temporal(from) != temporal(to)) return false;
+  return !temporal(from) || from.is_time() == to.is_time() || (from.id() == TypeId::Timestamp && from.timezone().empty());
+}
+
+// The query that is all of `ast`, which has parentheses around it, or null.
+const QueryAst* InParentheses(const QueryAst& ast) {
+  const auto* sel = std::get_if<SelectAst>(&ast.body);
+  return sel && sel->from && sel->from->parenthesized ? sel->from->subquery.get() : nullptr;
+}
+
+// What the planner learns about subqueries while it plans for a guess holds types of that guess, so it goes
+// away again. The callers refer to what is known already, which therefore stays where it is in memory.
+class PlansForGuess {
+ public:
+  explicit PlansForGuess(PlannerState& st)
+      : st_(st), facts_(std::exchange(st.subquery_facts, {})), subqueries_(std::exchange(st.cached_uncorr_in, {})) {}
+  ~PlansForGuess() {
+    st_.subquery_facts.swap(facts_);
+    st_.cached_uncorr_in.swap(subqueries_);
+  }
+  PlansForGuess(const PlansForGuess&) = delete;
+  PlansForGuess& operator=(const PlansForGuess&) = delete;
+
+ private:
+  PlannerState& st_;
+  decltype(PlannerState::subquery_facts) facts_;
+  decltype(PlannerState::cached_uncorr_in) subqueries_;
+};
+
+// The types for the columns of a recursive query that start as a NULL without a type, given the types that its
+// last part returns for the types it is given (`plan`). Nothing if there are none.
+//
+// That part is planned for a guess, then for the types that it returned, until these are the same. A column
+// whose type only repeats the guess, such as max(x) for x itself, is null in every row. A second guess finds
+// those, and they get the type of SELECT NULL. A condition can rule out a guess, as in x < DATE '2024-01-01'.
+std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns,
+                                              const std::function<std::vector<Type>(const std::vector<Type>&)>& plan) {
+  std::vector<std::pair<Type, std::vector<Type>>> settled;  // with their guess
+  // An error that does not come from the type of a guess, which every guess would have.
+  std::exception_ptr other, same;
+  std::optional<std::string> type_error;
+  bool one_type_error = true;
+  for (const Type& guess : {Type::Int8, Type::Int32, Type::Utf8, Type::Date32, Type::Boolean}) {
+    std::vector<Type> types(columns, guess);
+    try {
+      // A column can take the type of another one of them.
+      for (size_t round = 0; round < columns + 2; ++round) {
+        auto next = [&] {
+          const PlansForGuess guard(st);
+          return plan(types);
+        }();
+        if (std::exchange(types, std::move(next)) != types) continue;
+        settled.emplace_back(guess, types);
+        break;
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::Type) {
+        if (!other) other = std::current_exception();
+      } else {
+        one_type_error = one_type_error && (!type_error || *type_error == error.what());
+        type_error = error.what();
+        if (one_type_error) same = std::current_exception();
+      }
+    }
+    if (settled.size() == 2 || (settled.size() == 1 && std::ranges::find(settled[0].second, guess) == settled[0].second.end())) break;
+  }
+  if (settled.empty()) {
+    if (other) std::rethrow_exception(other);
+    if (one_type_error && same) std::rethrow_exception(same);
+    return std::nullopt;
+  }
+  auto& [guess, types] = settled[0];
+  if (settled.size() == 2)
+    for (size_t i = 0; i < columns; ++i)
+      if (types[i] == guess) types[i] = settled[1].second[i];
+  return std::move(types);
+}
+
+// An expression after WITH RECURSIVE. If the part after its last UNION reads the expression itself, that
+// part runs in rounds over the rows which the round before added. The name means something else in every
+// other place, as it does in DuckDB.
+Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
+  std::vector<const QueryAst*> levels{cte.query.get()};  // one for each pair of parentheses around the UNION
+  while (const auto* inner = InParentheses(*levels.back())) levels.push_back(inner);
+  const QueryAst& ast = *levels.back();
+  const auto* op = std::get_if<SetOpAst>(&ast.body);
+  if (!op || op->by_name || (op->kind != SetOpKind::Union && op->kind != SetOpKind::UnionAll)) return PlanQuery(st, *cte.query);
+  std::list<CteScope> ctes;
+  for (const auto* level : levels) ctes.emplace_back(st, level->ctes);
+  Relation first = PlanQuery(st, *op->left);
+  const auto names = CteColumnNames(cte, first);
+
+  // The rows of the recursion have the names and types of the first part. Any of them can be null.
+  const bool distinct = op->kind == SetOpKind::Union;
+  Relation rows{first.query, first.columns};
+  for (auto& c : rows.columns) {
+    if (distinct && c.type.is_nested()) Fail(op->pos, "UNION cannot compare lists, structs or maps; use UNION ALL", ErrorCode::Type);
+    c.physical = st.FreshCol();
+    c.nullable = true;
+  }
+  const auto seed = [&] {
+    std::vector<Expr> proj;
+    for (size_t i = 0; i < rows.columns.size(); ++i) {
+      const auto& from = first.columns[i];
+      const auto& to = rows.columns[i];
+      proj.push_back((from.untyped_null ? LitNull(to.type) : Col(from.physical)).Alias(to.physical));
+    }
+    return first.query.Select(std::move(proj));
+  };
+  // The last part, where `working` stands for the rows of a round.
+  const auto plan_last = [&](const Query& working) {
+    rows.query = working;
+    for (size_t i = 0; i < rows.columns.size(); ++i) rows.columns[i].type = working.schema().fields[i].type;
+    st.cte_stack.push_back({MakeCteEntry(cte, rows)});
+    const struct Guard {
+      PlannerState& st;
+      ~Guard() { st.cte_stack.pop_back(); }
+    } guard{st};
+    return PlanQuery(st, *op->right);
+  };
+
+  std::vector<size_t> nulls;
+  for (size_t i = 0; i < rows.columns.size(); ++i)
+    if (rows.columns[i].untyped_null) nulls.push_back(i);
+  if (!nulls.empty() && !st.inferred_params) {
+    const auto types = TypesOfNulls(st, nulls.size(), [&](const std::vector<Type>& given) {
+      for (size_t i = 0; i < nulls.size(); ++i) rows.columns[nulls[i]].type = given[i];
+      std::vector<Type> found;
+      (void)detail::QueryAccess::Iterate(seed(), [&](const Query& working) {
+        const auto planned = plan_last(working);
+        RequireSameColumnCount(first, planned, op->pos);
+        for (const auto i : nulls) found.push_back(planned.columns[i].type);
+        return working;
+      }, false);
+      return found;
+    });
+    if (!types)
+      Fail(cte.pos, "column '" + names[nulls[0]] + "' of the recursive query '" + cte.name +
+                        "' starts as a NULL without a type; write NULL::BIGINT, for example");
+    for (size_t i = 0; i < nulls.size(); ++i) {
+      rows.columns[nulls[i]].type = (*types)[i];
+      rows.columns[nulls[i]].untyped_null = false;
+    }
+  }
+
+  bool recursive = false;
+  std::optional<Relation> last;
+  const auto step = [&](const Query& working) {
+    last = plan_last(working);
+    recursive = detail::QueryAccess::Reads(last->query, working);
+    if (!recursive) return working;  // not used
+    RequireSameColumnCount(first, *last, op->pos);
+    std::vector<Expr> cast;
+    for (size_t i = 0; i < rows.columns.size(); ++i) {
+      auto& to = rows.columns[i];
+      const auto& from = last->columns[i];
+      if (to.untyped_null && !from.untyped_null) RecordParamTypeIndices(st, to.untyped_params, from.type);
+      if (from.untyped_null && !to.untyped_null) RecordParamTypeIndices(st, from.untyped_params, to.type);
+      const bool null = from.untyped_null || to.untyped_null;
+      if (from.untyped_null && to.untyped_null)
+        for (const auto param : from.untyped_params) AppendUniqueParam(to.untyped_params, param);
+      // An untyped column takes the type that is recorded here when the statement is planned to run.
+      auto value = null ? LitNull(to.type) : Col(from.physical);
+      if (!null && !detail::SameValues(from.type, to.type)) {
+        if (!CanStandFor(from.type, to.type))
+          Fail(op->pos, "column '" + names[i] + "' of the recursive query '" + cte.name + "' is " + to.type.ToString() +
+                            " in its first part and cannot be " + from.type.ToString() + " in its last", ErrorCode::Type);
+        value = SqlCast(std::move(value), from.type, to.type, op->pos);
+      }
+      cast.push_back(std::move(value).Alias(to.physical));
+    }
+    return last->query.Select(std::move(cast));
+  };
+  const Query start = seed();
+  rows.query = detail::QueryAccess::Iterate(start, step, distinct, EstimateCardinality(start));
+  if (!recursive && levels.size() == 1)
+    return CombineSetOp(st, *op, std::move(first), std::move(*last), ast.order_by, ast.limit, ast.offset);
+  ctes.clear();
+  if (!recursive) return PlanQuery(st, *cte.query);
+  for (const auto* level : std::views::reverse(levels)) {
+    if (!level->order_by.empty())
+      Fail(level->order_by[0].expr.pos, "ORDER BY for all rows of a recursive query is not supported; write ORDER BY where '" +
+                                            cte.name + "' is read, or put the last part in parentheses to sort each round",
+           ErrorCode::NotImplemented);
+    // It ends the recursion, which goes on in the order of its rounds.
+    if (level->limit || level->offset)
+      rows.query = rows.query.Limit(level->limit.value_or(std::numeric_limits<uint64_t>::max() - level->offset), level->offset);
+  }
+  return rows;
+}
+
 }  // namespace
 
 Relation PlanSelectForDomain(PlannerState& st, const SelectAst& sel, const std::vector<OrderAst>& order_by,
@@ -3651,20 +3885,13 @@ CteScope::CteScope(PlannerState& st, const std::vector<CteAst>& ctes) : st_(st) 
       for (const auto& existing : st.cte_stack.back()) {
         if (existing.folded_name == folded) Fail(cte.pos, "duplicate CTE name: " + cte.name);
       }
-      Relation r = PlanQuery(st, *cte.query);
-      std::vector<std::string> names;
-      for (const auto& c : r.columns) names.push_back(c.name);
-      if (cte.column_aliases.size() > names.size())
-        Fail(cte.pos, "CTE '" + cte.name + "': " + TooManyNames(cte.column_aliases.size(), names.size()));
-      std::ranges::copy(cte.column_aliases, names.begin());
-      std::vector<bool> untyped;
-      std::vector<std::vector<size_t>> untyped_param_lists;
-      for (const auto& c : r.columns) {
-        untyped.push_back(c.untyped_null);
-        untyped_param_lists.push_back(c.untyped_params);
-      }
-      st.cte_stack.back().push_back(
-          {folded, std::move(r.query), std::move(names), std::move(untyped), std::move(untyped_param_lists)});
+      st.planned_ctes.push_back(&cte);
+      const struct Planned {
+        std::vector<const CteAst*>& ctes;
+        ~Planned() { ctes.pop_back(); }
+      } planned{st.planned_ctes};
+      auto entry = MakeCteEntry(cte, cte.recursive ? PlanRecursiveCte(st, cte) : PlanQuery(st, *cte.query));
+      st.cte_stack.back().push_back(std::move(entry));
     }
   } catch (...) {
     st.cte_stack.pop_back();
@@ -3684,7 +3911,9 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
     return PlanSelectQuery(st, *sel, ast.order_by, ast.limit, ast.offset, aggregate_parent);
   }
   if (const auto* setop = std::get_if<SetOpAst>(&ast.body)) {
-    return PlanSetOp(st, *setop, ast.order_by, ast.limit, ast.offset);
+    Relation left = PlanQuery(st, *setop->left);
+    Relation right = PlanQuery(st, *setop->right);
+    return CombineSetOp(st, *setop, std::move(left), std::move(right), ast.order_by, ast.limit, ast.offset);
   }
   const auto& vals = std::get<ValuesAst>(ast.body);
   Relation rel = PlanValues(st, vals.rows, vals.pos, "", nullptr,

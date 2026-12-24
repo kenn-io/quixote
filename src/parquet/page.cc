@@ -64,9 +64,10 @@ std::span<std::byte> PageInput::read_buffer() {
 }
 
 // Only widen a fresh header probe. A partially cached prefix has already
-// made progress and follows the ordinary continuation path.
+// made progress and follows the ordinary continuation path. A probe for a
+// dictionary to put off must not bring all of it. The next probe can widen.
 void PageInput::WidenProbe(uint32_t chunk_limit) {
-  if (read_bytes_ != kLookahead || prefix_bytes_ || header_bytes_ ||
+  if (put_off_ || read_bytes_ != kLookahead || prefix_bytes_ || header_bytes_ ||
       remaining_ <= int64_t(kLookahead) || uint64_t(remaining_) > chunk_limit) return;
   pending_ = {};  // A NOWAIT miss can leave an empty destination allocated.
   Request(static_cast<size_t>(remaining_));
@@ -125,6 +126,16 @@ bool PageInput::Prepare(uint64_t skip_rows, bool skip_indices) {
   return true;
 }
 
+void PageInput::MoveTo(Position position) {
+  offset_ = position.offset;
+  remaining_ = position.remaining;
+  page_ = std::move(position.page);
+  header_bytes_ = position.header_bytes;
+  page_bytes_ = position.page_bytes;
+  window_ = std::move(position.window);
+  backing_bytes_ = position.backing_bytes;
+}
+
 bool PageInput::FinishChunk() {
   while (remaining_) {
     if (!PreparePage(0, false, true)) return false;
@@ -161,6 +172,7 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
       Invalid("negative Parquet page size");
     page_bytes_ = header_bytes_ + static_cast<std::size_t>(header.compressed_page_size);
     if (page_bytes_ > static_cast<uint64_t>(remaining_)) Invalid("Parquet page exceeds column range");
+    const bool put_off = std::exchange(put_off_, false);
     page_ = {};
     page_.type = header.type;
     page_.uncompressed_size = header.uncompressed_page_size;
@@ -169,6 +181,12 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
         if (!header.__isset.dictionary_page_header) Invalid("missing Parquet dictionary header");
         page_.num_values = header.dictionary_page_header.num_values;
         page_.encoding = header.dictionary_page_header.encoding;
+        // One that came along with its header is not worth another read.
+        if (put_off && window_.size() < page_bytes_) {
+          dictionary_ = Position{offset_, page_bytes_, page_, header_bytes_, page_bytes_};
+          dictionary_->page.late = true;
+          page_.skipped = true;
+        }
         break;
       case parquet_format::PageType::DATA_PAGE:
         if (!header.__isset.data_page_header) Invalid("missing Parquet data header");
@@ -196,16 +214,24 @@ bool PageInput::PreparePage(uint64_t skip_rows, bool skip_indices, bool trailing
   // opaque index payload, even when it spans several read windows.
   if (page_.type == parquet_format::PageType::INDEX_PAGE) return true;
   if (trailing) Invalid("extra pages after declared Parquet leaf count");
+  if (page_.type == parquet_format::PageType::DICTIONARY_PAGE && page_.skipped) return true;
   // Flat data pages carry their logical row count in the header. A payload
   // page entirely before the first surviving row needs no body read, nor does
   // one whose indices all point at entries that the filter rejects.
-  skip_indices &= page_.encoding == parquet_format::Encoding::RLE_DICTIONARY ||
-      page_.encoding == parquet_format::Encoding::PLAIN_DICTIONARY;
+  const bool indices = page_.type != parquet_format::PageType::DICTIONARY_PAGE &&
+      (page_.encoding == parquet_format::Encoding::RLE_DICTIONARY ||
+       page_.encoding == parquet_format::Encoding::PLAIN_DICTIONARY);
+  skip_indices &= indices;
   if (page_.num_values > 0 && (skip_indices || uint64_t(page_.num_values) <= skip_rows) &&
       (page_.type == parquet_format::PageType::DATA_PAGE ||
        (page_.type == parquet_format::PageType::DATA_PAGE_V2 && page_.num_rows == page_.num_values))) {
     page_.skipped = true;
     return true;
+  }
+  if (indices && dictionary_) {
+    data_page_ = Position{offset_, remaining_, std::move(page_), header_bytes_, page_bytes_,
+                          std::move(window_), backing_bytes_};
+    MoveTo(*std::exchange(dictionary_, {}));
   }
   if (window_.size() < page_bytes_) {
 #if defined(__APPLE__)
@@ -231,6 +257,8 @@ Page PageInput::Take() {
   header_bytes_ = page_bytes_ = 0;
   // A zero-sized view would still retain the entire allocation at refill.
   if (!window_.size()) window_ = {};
-  return std::move(page_);
+  auto page = std::move(page_);
+  if (data_page_) MoveTo(*std::exchange(data_page_, {}));
+  return page;
 }
 }  // namespace quixote::detail::parquet_scan

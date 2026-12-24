@@ -357,6 +357,42 @@ void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::s
   }
 }
 
+bool KeepsNumber(std::span<const Field> fields) {
+  const auto number = [](const Type& type) { return !type.is_nested() && !type.has_byte_offsets(); };
+  if (fields.size() < 2 || fields.size() > 3 || !number(fields[1].type)) return false;
+  if (fields.size() == 2) return true;
+  const auto& key = fields[2].type;
+  return number(key) && (key.id() != TypeId::Decimal128 || key.precision() <= 18);
+}
+
+RankedNumbers::RankedNumbers(const BoundExpr& aggregate, const Vector& rows)
+    : rows_(rows), value_(rows.packed_fields[1]), type_(Type::Int64), required_(aggregate.value) {
+  const auto fields = aggregate.left->type.fields();
+  if (fields.size() < 3) return;
+  key_ = &rows.packed_fields[2];
+  type_ = fields[2].type;
+  floating_ = type_.is_floating();
+  const bool descending = (aggregate.decimal & 1) != 0, nulls_first = (aggregate.decimal & 2) != 0;
+  // Signed numbers become unsigned ones in the same order. Floating-point numbers are there already.
+  flip_ = (floating_ || type_ == Type::UInt64 ? 0 : uint64_t{1} << 63) ^ (descending ? ~uint64_t{0} : 0);
+  (nulls_first ? base_ : null_rank_) = UInt128{1} << 64;
+}
+
+void KeepNumbers(const BoundExpr& aggregate, const Vector& values, size_t rows, Selection selection,
+                 std::span<const uint32_t> groups, Accumulator* states, size_t stride, std::pair<DecimalSum*, size_t> kept) {
+  const RankedNumbers numbers(aggregate, values);
+  const auto add = [&]<bool kDirect>(std::bool_constant<kDirect>) {
+    for (size_t r = 0; r < rows; ++r) {
+      RankedNumber next;
+      if (!numbers.Read<kDirect>(selection ? (*selection)[r] : r, next)) continue;
+      const size_t group = groups.empty() ? 0 : groups[r];
+      KeepNumber(states[group * stride], kept.first[group * kept.second], next);
+    }
+  };
+  if (numbers.Direct()) add(std::true_type{});
+  else add(std::false_type{});
+}
+
 void EvaluateCollected(const BoundExpr& expr, const Vector& collected, uint64_t count, Selection selection,
                        KernelScratch::Slot& out, const QueryState* query, std::span<NestedRow> lists) {
   if (IsQuantile(expr.op)) return EvaluateQuantile(expr, collected, count, selection, out, query);

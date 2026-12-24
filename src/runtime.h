@@ -50,8 +50,9 @@ class QueryState {
   void RestrictWorkingMemory(uint64_t additional_bytes);
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
-  // Reads the next batch of a stream, which can take forever. The read belongs to no context: one that waited
-  // for it could not hand on the rows that it holds. `body` wakes the query when there is something to do.
+  // Reads the next batch of a stream or calls a host function, which can take forever. The read belongs to no
+  // context: one that waited for it could not hand on the rows that it holds. `body` wakes the query when there
+  // is something to do.
   void StartStreamRead(std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
@@ -95,7 +96,7 @@ class QueryState {
     std::function<void()> body;
     ProfileSlot* profile = nullptr;
   };
-  std::vector<StreamRead> stream_reads_;  // those that have not begun, at most one for each stream
+  std::vector<StreamRead> stream_reads_;  // those that have not begun, at most one for each stream or call step
   std::size_t stream_reads_queued_ = 0;   // how many of these still need an I/O thread
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
@@ -146,6 +147,11 @@ struct RuntimeAccess {
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
       std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
       std::shared_ptr<QueryProfiler> profiler = {});
+  // Runs `work` on the calling thread and on up to `helpers` CPU threads of the runtime,
+  // which take turns with running queries. `work` takes its tasks from a shared counter and
+  // returns when none is left. It must not throw on a helper. The caller waits only for
+  // helpers that have begun, and never for a thread to come free.
+  static void Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
 };
 }  // namespace detail
 }  // namespace quixote

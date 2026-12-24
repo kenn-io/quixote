@@ -23,8 +23,8 @@ struct OutputState;
 struct SharedResult;
 size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
-  // The rows that a round of a recursion reads, before there are any.
-  explicit Input(Schema value) : schema(std::move(value)) {}
+  // The rows that a round of a recursion reads, before there are any, and how many a planner expects.
+  explicit Input(Schema value, std::optional<double> rows = {}) : schema(std::move(value)), expected_rows(rows) {}
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
@@ -45,6 +45,7 @@ struct Input {
   static bool Claim(BatchSource& value) { return !value.used_.exchange(true); }
   bool ClaimSource() { return Claim(*source); }
   Schema schema;
+  std::optional<double> expected_rows;
   std::optional<Table> table;
   std::shared_ptr<BatchSource> source;
   // A host's table. PruneColumns gives each execution a `source` in its place.

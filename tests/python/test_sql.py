@@ -94,7 +94,7 @@ def test_sql_rejects_ddl_and_reports_position(session):
     with pytest.raises(ValueError, match="line 2"):
         session.sql("SELECT 1,\n  FROM")
     with pytest.raises(NotImplementedError):
-        session.sql("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r")
+        session.sql("WITH RECURSIVE r(n) USING KEY (n) AS (SELECT 1) SELECT * FROM r")
 
 
 def test_foreign_session_query_is_rejected(session):

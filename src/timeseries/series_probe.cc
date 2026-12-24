@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT
+#include "series_probe.h"
+
+namespace quixote::detail {
+SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+                         const JoinPlan& plan, SeriesColumns right, size_t contexts, SeriesStepRows steps)
+    : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
+      probe_rows_(std::max<size_t>(1, steps.probe)), locals_(contexts, resource_.get()),
+      window_(contexts * 2, resource_.get()) {
+  index_.emplace(resource_, plan.right.plan->schema, std::move(right), std::max<size_t>(1, steps.build));
+}
+
+InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right,
+                                 OutputState& output, std::atomic<bool>& built) {
+  if (!built.load(std::memory_order_acquire)) return Build(query, right, output, built);
+  return Probe(query, context, left, output);
+}
+
+// Runs a task of the phase at hand, or takes more rows if the index does not have all of them yet.
+InvokeResult SeriesProbe::Build(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
+  auto available = available_.load(std::memory_order_relaxed);
+  do {
+    if (!available) return Collect(query, right, output, built);
+  } while (!available_.compare_exchange_weak(available, available - 1, std::memory_order_acquire, std::memory_order_relaxed));
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
+    if (preparing_) Prepare(available - 1);
+    else index_->RunTask(available - 1, [&] { return query.IsTerminal(); });
+  }
+  if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1) return InvokeResult::Ready;
+  return Advance(query, output, built);
+}
+
+// One context at a time takes rows, so that the index gets them in their order.
+InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputState& output, std::atomic<bool>& built) {
+  // Whoever clears the flag has the index to itself. After an error it stays cleared, because the index
+  // may then be incomplete, and other contexts can still come here before the query ends.
+  if (!collecting_.exchange(false, std::memory_order_acquire)) return InvokeResult::Waiting;
+  bool wake = false, finished = false, any = false;
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
+    for (;;) {
+      std::optional<Batch> batch;
+      {
+        std::lock_guard in(right.mutex);
+        batch = right.TakeBatch(&wake);
+        finished = !batch && right.finished;
+      }
+      if (!batch) break;
+      any = true;
+      if (output.op) output.op->BuildInput(batch->num_rows());
+      index_->Append(budget_, std::move(*batch));
+    }
+  }
+  if (finished) return Advance(query, output, built);
+  collecting_.store(true, std::memory_order_release);
+  if (wake) query.Wake();
+  return any ? InvokeResult::Ready : InvokeResult::Waiting;
+}
+
+// Starts the next phase. Only the context that finished the last one comes here.
+InvokeResult SeriesProbe::Advance(QueryState& query, OutputState& output, std::atomic<bool>& built) {
+  size_t tasks = 0;
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Build", ProfilePhase::Build);
+    if (!preparing_) tasks = index_->NextPhase([&] { return query.IsTerminal(); });
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (!tasks && !preparing_) {
+      preparing_ = true;
+      tasks = PrepareTasks();
+    }
+  }
+  remaining_.store(tasks, std::memory_order_relaxed);
+  available_.store(tasks, std::memory_order_release);
+  if (!tasks) built.store(true, std::memory_order_release);
+  query.Wake();
+  return InvokeResult::Ready;
+}
+
+InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& left, OutputState& output) {
+  std::unique_lock lock(mutex_);
+  if (!index_) return InvokeResult::Finished;
+  auto& local = locals_[context];
+  if (!local) local = MakeLocal();
+  bool wake = Publish(output), consumed = false;
+  const auto leave = [&](InvokeResult result) {
+    lock.unlock();
+    if (wake || consumed) query.Wake();
+    return result;
+  };
+  // The window holds each range from the first that is not published to the last that a context took.
+  if (assigned_ - published_ == window_.size()) {
+    waiting_ = true;
+    return leave(InvokeResult::OutputBlocked);
+  }
+  while (!current_) {
+    bool finished;
+    {
+      std::lock_guard in(left.mutex);
+      current_ = left.TakeBatch(&consumed);
+      finished = left.finished;
+    }
+    if (!current_) return leave(finished && assigned_ == published_ ? Finish(output) : InvokeResult::Waiting);
+    if (output.op) output.op->ProbeInput(current_->num_rows());
+    position_ = 0;
+    if (!current_->num_rows()) current_.reset();
+  }
+  std::optional<Batch> batch = current_;
+  const Range range{*batch, position_, size_t(std::min<uint64_t>(probe_rows_, current_->num_rows() - position_))};
+  const auto ordinal = assigned_++;
+  position_ += range.count;
+  if (position_ == current_->num_rows()) current_.reset();
+  lock.unlock();
+  if (wake || consumed) query.Wake();
+
+  std::optional<Batch> result;
+  {
+    ProfileScope phase(output.op, "SeriesJoin.Probe", ProfilePhase::Probe);
+    if (output.op) phase.rows = range.count;
+    result = Compute(range, *local, query);
+  }
+  batch.reset();
+
+  lock.lock();
+  window_[ordinal % window_.size()] = std::move(result);
+  wake = Publish(output);
+  // Whoever publishes the last range lets a context see that there is nothing left to do.
+  if (!current_ && assigned_ == published_) wake = true;
+  consumed = false;
+  return leave(InvokeResult::Ready);
+}
+
+// Called with the lock held. Hands on the results that are next in order, as far as there is room.
+// Returns whether contexts that wait for a place in the window should look again.
+bool SeriesProbe::Publish(OutputState& output) {
+  const auto before = published_;
+  std::lock_guard out(output.mutex);
+  while (published_ != assigned_) {
+    auto& batch = window_[published_ % window_.size()];
+    if (!batch) break;
+    if (output.Full()) {
+      output.BlockProducer();
+      break;
+    }
+    output.CountOutput(batch->num_rows());
+    output.PushBatch(std::move(*batch));
+    batch.reset();
+    output.Notify();
+    ++published_;
+  }
+  return published_ != before && std::exchange(waiting_, false);
+}
+
+// Called with the lock held, when every range is published.
+InvokeResult SeriesProbe::Finish(OutputState& output) {
+  index_.reset();
+  locals_.clear();
+  // Not before: freeing rows can run host code or the cancel hook of a query, and the hook of this one
+  // takes the lock.
+  std::lock_guard out(output.mutex);
+  output.finished = true;
+  output.Notify();
+  return InvokeResult::Finished;
+}
+
+Invocation RunSeriesProbe(MakeSeriesProbe make, std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
+                          std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built) {
+  struct Lazy {
+    std::once_flag init;
+    std::shared_ptr<SeriesProbe> state;
+  };
+  return [=, make = std::move(make), lazy = std::make_shared<Lazy>()](QueryState& query, size_t context) {
+    std::call_once(lazy->init, [&] {
+      lazy->state = make(std::make_shared<BudgetResource>(query.budget()), query.budget());
+    });
+    return lazy->state->Invoke(query, context, *left, *right, *output, *built);
+  };
+}
+}  // namespace quixote::detail
