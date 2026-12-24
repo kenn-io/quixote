@@ -180,6 +180,8 @@ void MistakesAreErrors() {
   auto both = InMemory(files.bytes[0]);
   both.path = files.paths[0];
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, std::vector{both}); });
+  // The system would read the path up to the zero byte only.
+  Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.path = files.paths[0] + '\0' + "x"}}); });
   const auto cut = std::make_shared<const Bytes>(files.bytes[0]->begin(), files.bytes[0]->end() - 100);
   const auto empty = std::make_shared<const Bytes>();
   // An error that names its column and file, here for text that is not UTF-8, uses the given name.

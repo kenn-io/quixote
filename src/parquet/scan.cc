@@ -645,8 +645,8 @@ class Plan final : public ScanPlan {
   // Over metadata that was read before. A scan of several files has no file here.
   Plan(std::shared_ptr<File> input, std::shared_ptr<const BoundMetadata> bound)
       : file(std::move(input)), bound(std::move(bound)), metadata(this->bound->data) {
-    if (const auto given = file ? file->path() : std::string_view(); !given.empty())
-      path = PathText(std::filesystem::absolute(PathFromText(std::string(given))));
+    if (const auto* local = dynamic_cast<const LocalFile*>(file.get()))
+      path = PathText(std::filesystem::absolute(PathFromText(std::string(local->path()))));
   }
 
   const FileLayout& Layout(const RowGroup& group) const {
@@ -2933,6 +2933,7 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
   for (auto& [path, file] : files) {
     if (path.empty() == !file)
       throw EngineError(ErrorCode::Invalid, "a ParquetFile needs either a path or a file");
+    if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, "Parquet path contains null byte");
     inputs.push_back({std::move(path), file ? file->file : nullptr});
   }
   return detail::QueryAccess::Make(
