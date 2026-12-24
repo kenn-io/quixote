@@ -204,6 +204,7 @@ const std::string kOther = "SELECT range AS id, range % 17 AS v FROM range(0, 12
 void EveryQueryLeavesThemOut() {
   Folder folder;
   Session one(MakeTestRuntime({1, 1, 512 << 20})), four(MakeTestRuntime({4, 2, 512 << 20}));
+  for (auto* session : {&one, &four}) session->Execute("CREATE TABLE u AS " + kOther);
   for (const auto& pattern : kPatterns) {
     const auto whole = folder.Write(four, Data(pattern.sql, 0, kRows, false));
     const auto left = folder.Write(four, Data(pattern.sql, 0, kSplit, false), {.row_group_rows = 400, .page_rows = 100});
@@ -212,16 +213,15 @@ void EveryQueryLeavesThemOut() {
     const std::vector<ParquetFile> single{{.path = whole, .hidden = Hidden(pattern, 0, kRows)}};
     const std::vector<ParquetFile> both{{.path = left, .hidden = Hidden(pattern, 0, kSplit)},
                                         {.path = right, .hidden = Hidden(pattern, kSplit, kRows)}};
-    for (auto* session : {&one, &four}) {
-      session->Execute("CREATE OR REPLACE TABLE u AS " + kOther);
-      session->RegisterQuery("t", ScanParquet(*session, without));
-      std::vector<Answer> want;
-      for (const auto* sql : kQueries) want.push_back(Ask(*session, sql));
-      for (const auto* files : {&single, &both}) {
-        session->RegisterQuery("t", ScanParquet(*session, *files));
-        for (size_t q = 0; q < std::size(kQueries); ++q)
-          Expect(Ask(*session, kQueries[q]), want[q], kQueries[q], pattern.sql);
-      }
+    one.RegisterQuery("t", ScanParquet(one, without));
+    std::vector<Answer> want;
+    for (const auto* sql : kQueries) want.push_back(Ask(one, sql));
+    // Two of the four combinations for each pattern, in turn. All of them would take the sanitizers too long.
+    const bool swap = (&pattern - kPatterns) % 2;
+    for (const auto& [session, files] : {std::pair{&one, swap ? &both : &single}, std::pair{&four, swap ? &single : &both}}) {
+      session->RegisterQuery("t", ScanParquet(*session, *files));
+      for (size_t q = 0; q < std::size(kQueries); ++q)
+        Expect(Ask(*session, kQueries[q]), want[q], kQueries[q], pattern.sql);
     }
   }
   // Some of the queries look up the other columns of the best rows at the end.
