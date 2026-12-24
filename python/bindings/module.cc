@@ -789,8 +789,7 @@ void Bind(nb::module_& module) {
         }
       }
       WithoutGil unlock;
-      auto stmt = sql::ParseStatement(statement);
-      return std::make_unique<PyQuery>(sql::PlanStatement(*self.value, stmt, extra, {}, resolver), self.value);
+      return std::make_unique<PyQuery>(sql::PlanText(*self.value, statement, extra, resolver), self.value);
     }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "python_tables"_a = false,
        "Plan one read-only SQL statement as a lazy Query without reading data.\n"
        "tables maps extra names to sources for this statement only. Pass python_tables=True\n"
@@ -819,13 +818,7 @@ void Bind(nb::module_& module) {
       auto result = [&] {
         Starting starting;
         WithoutGil unlock;
-        auto stmts = sql::ParseScript(script);
-        if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
-        SqlExecutionResult last;
-        for (const auto& stmt : stmts) {
-          last = sql::ExecuteStatement(*self.value, stmt, extra, options, {}, {}, resolver);
-        }
-        return last;
+        return sql::ExecuteScript(*self.value, script, extra, options, resolver);
       }();
       if (!result.table) return nb::none();
       return nb::cast(std::move(*result.table));
@@ -1242,6 +1235,29 @@ void Bind(nb::module_& module) {
           type, std::move(filter), std::move(suffix)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
        "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right")
+    .def("asof_join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object by, nb::object left_on,
+                         nb::object right_on, nb::object left_by, nb::object right_by, std::string direction,
+                         nb::object within, bool strict, std::string suffix) {
+      const auto pair = [](nb::handle both, nb::handle left, nb::handle right, const char* names) {
+        if (both.is_none()) return std::pair{ColumnNames(left), ColumnNames(right)};
+        if (!left.is_none() || !right.is_none()) throw nb::value_error(names);
+        return std::pair{ColumnNames(both), ColumnNames(both)};
+      };
+      auto [left_time, right_time] = pair(on, left_on, right_on, "use on or left_on and right_on");
+      if (left_time.size() != 1 || right_time.size() != 1)
+        throw nb::value_error("an as-of join needs one time column on each side: use on or left_on and right_on");
+      auto [left_keys, right_keys] = pair(by, left_by, right_by, "use by or left_by and right_by");
+      if (direction != "backward" && direction != "forward")
+        throw nb::value_error("direction must be 'backward' or 'forward'");
+      AsofOptions options{direction == "forward", strict, FrameEdge(within), std::move(suffix)};
+      return std::make_unique<PyQuery>(self.value->AsofJoin(*other.value, std::move(left_keys), std::move(right_keys),
+          std::move(left_time.front()), std::move(right_time.front()), std::move(options)), self.session);
+    }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "by"_a = nb::none(), "left_on"_a = nb::none(),
+       "right_on"_a = nb::none(), "left_by"_a = nb::none(), "right_by"_a = nb::none(), "direction"_a = "backward",
+       "within"_a = nb::none(), "strict"_a = false, "suffix"_a = "_right",
+       "Add to each row the columns of the last row of the other query at or before its time, among those with\n"
+       "equal keys, or nulls. Neither input needs an order. All rows stay, in their order. within limits the\n"
+       "distance in time, strict leaves out equal times, and direction='forward' takes the next row instead.")
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)

@@ -433,7 +433,7 @@ def candidates(tmp_path, request):
             else "linux"
         )
         skipped_count = len(expected_skips[platform_os])
-        for minor in range(11, 15):
+        for minor in range(11, 16):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()
             wheel = wheels / f"quixote_engine-0.1.0a1-{abi}-{abi}-{platform}.whl"
@@ -496,7 +496,7 @@ def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_
     output = tmp_path / "manifest.json"
     module.write_manifest(source, wheels, output)
     result = json.loads(output.read_text())
-    assert len(result["cells"]) == 12
+    assert len(result["cells"]) == 15
     assert {cell["platform"] for cell in result["cells"]} == {
         "manylinux_2_28_x86_64", "macosx_15_0_arm64", "win_amd64",
     }

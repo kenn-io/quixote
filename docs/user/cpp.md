@@ -2,7 +2,7 @@
 type: Guide
 title: "C++"
 description: "Use the C++20 SDK to query Arrow data."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:28:31Z" }
 ---
 
 # C++
@@ -72,10 +72,12 @@ the query uses them.
   `Query::Join` takes the right query, two key lists, a `JoinType`, an optional
   filter and a suffix for duplicate names; use `JoinType::Right` or
   `JoinType::Full` for right or full outer joins, and empty key lists for
-  `JoinType::Cross`. Sort with `query.Sort({{"key"}, {"total", true}})` (here,
-  ascending `key` then descending `total`). Call `Collect()` for a table or
-  `Stream()` for a move-only cursor; both accept `ExecutionOptions` with
-  `memory_limit` and `max_contexts`.
+  `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
+  instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
+  See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
+  Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
+  descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
+  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
 
 ## Read your own data source
 
@@ -131,9 +133,25 @@ you already have an Arrow C Stream of the requested columns, return
   table, not what a filter leaves. A wrong number never makes a result wrong, although a
   `LIMIT` without an order can pick other rows. But if a large table claims to be small, a
   join keeps it in memory. The query is then slower, or fails at its memory limit.
+- **Keys of a join.** With `.allow_join_bounds = true`, `min` and `max` can also come from a
+  join. For the keys 2, 5 and 8 of a small table, your source hears 2 to 8 and can leave
+  out all other rows. Quixote reads the small table first and then calls `open`. If that
+  table has no key, or none within the filter of the query, it does not call `open`. A
+  range comes under these conditions:
+    - A row of your table counts only if it has a match, as in an inner join,
+      `IN (SELECT ...)` or `EXISTS`. A list such as `IN (2, 5)` is not a join.
+    - The keys are compared as `INTEGER`, `BIGINT` or `DATE`. Your column can have a smaller
+      whole-number type if the other side has one of these.
+    - The query reads your table only once, and the other side fits in memory.
+
+  It is off because it shows your source values of another table: with a single key, the
+  key itself. If the source asks a server, the server sees them. So the application
+  should decide about it. A library that provides the source should ask and not turn it
+  on by itself.
 - **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
-  not stop computation. It does keep that thread from reading Parquet files.
-  Raise `RuntimeOptions::io_threads` if sources wait often.
+  not stop computation. It does keep that thread from reading Parquet files and from
+  calling [your functions](#call-your-own-function). Raise `RuntimeOptions::io_threads`
+  if sources wait often.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
   of a pool. The waiting call holds an I/O thread, and the other source may need that
@@ -183,7 +201,13 @@ wrong results:
 Do not start or read a query on the same runtime inside `open` or `Next()`.
 `Collect()` and `ResultStream::Next()` fail with an error there. Do not wait in
 destructors or release callbacks, and do not let `RequestCancel()` take a lock
-that a waiting `Next()` holds, or the query hangs.
+that a waiting `Next()` holds, or the query hangs. The same goes for a lock that you
+hold on a thread of your own while you call `Cancel()` or `Close()`, or destroy a stream,
+a session or a runtime: all of these can call `RequestCancel()` and destroy sources before
+they return. Starting a query and releasing a batch never do. Code that Quixote calls,
+such as `Next()` or a release callback, may call `Session::Cancel()` too. Quixote then
+calls `RequestCancel()` on another thread, or after your code has returned, so do not wait
+for it there.
 
 ## Look up tables on demand
 
@@ -197,7 +221,7 @@ Quixote calls the function and reads the query that it returns.
 
 The program prints `lookup: eu.orders` and `total=55`.
 
-- **What to return.** Return a query of the same session, such as one from
+- **What to return.** Return a query of `context.session()`, such as one from
   `FromSource(schema, open)`. Return nothing if there is no such table: the statement
   then fails with "unknown table or view". An exception from your function reaches the
   caller unchanged.
@@ -210,20 +234,65 @@ The program prints `lookup: eu.orders` and `total=55`.
   function gets one of the spellings in the statement, so compare without regard to
   case. The name `quixote` is taken by the session's own tables.
 - **Threads.** The function runs on the thread that called `Sql` or `Execute`, and
-  several threads can call it at once. It may wait and may use the session.
-  `Session::Cancel()` does not reach it, so set a timeout for remote calls. If it plans
+  several threads can call it at once. It may wait and may use the session. If it plans
   SQL that needs the same table again, that statement fails with "cyclic catalog
   lookup".
 - **Views.** A temporary view looks its tables up again each time it is read. A
   persistent view cannot use the catalog.
 - **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
   copy from it into tables of the session.
-- **Lifetime.** `UnregisterCatalog(name)`, a new registration of the name and
-  `Session::Close()` make the session drop the function. Queries that are already
-  planned keep working. These calls do not wait: a statement on another thread can
-  still call the function and holds it until the statement ends. So let the function
-  own what it uses, for example through a `std::shared_ptr`. The session is the
-  exception. Capture it by reference, or the two keep each other alive.
+- **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
+  session drop the function. Queries that are already planned keep working.
+  `Session::Close()` drops it too. It also cancels the statements and queries of the
+  session and waits for the queries, and no other can start. None of these calls waits
+  for the function: a statement on another thread can still call it and holds it until
+  the statement ends. So let the function own what it uses, for example through a
+  `std::shared_ptr`. The session is the exception. Take it from the context, because the
+  two would keep each other alive.
+
+Instead of a function you can register a `std::shared_ptr` to your own class that
+derives from `Catalog` and overrides `ResolveTable`. It gets the same arguments.
+
+### Cancel a lookup that waits
+
+`Session::Cancel()` cancels all statements and queries of the session, and so does
+`Session::Close()`. `Runtime::Close()` does it for all sessions. A statement that is still being planned fails with
+`ErrorCode::Cancelled`, whether it waits for a lookup or not. What you start after
+`Cancel()` is not affected. After `Close()` you cannot start any.
+
+Quixote cannot interrupt your function. The statement ends when the function returns,
+and its answer or exception no longer counts. So let a function that waits for a server
+react to `context.cancel()`:
+
+```cpp
+--8<-- "examples/cpp/catalog_cancel.cc"
+```
+
+The program prints `cancelled`.
+
+- **The callback.** `OnCancel` calls it once, usually on the thread that calls
+  `Cancel()`. If the statement was cancelled before, it runs at once on your own
+  thread. Several callbacks run in no particular order.
+- **What it must not do.** It must not wait, use the session, or take a lock that you
+  hold while you call the session. Quixote drops an exception from it.
+- **How long it stays.** Keep the object that `OnCancel` returns. Its destructor takes
+  the callback back, and waits if the callback runs at that moment. After that you can
+  free what the callback uses. Do not destroy it under a lock that the callback takes.
+- **Statements inside a lookup.** `Sql` and `Execute` that your function calls to find
+  its answer are cancelled together with the statement that asked, on any session. This
+  holds for calls on the thread on which Quixote called your function. A query of another
+  session that you run yourself, with `Collect()` for example, is not cancelled.
+- **Timeouts.** Set your own as well. Nobody may be there to cancel.
+- **`Close()`** cancels a lookup but does not wait for it. Before you destroy the
+  session, wait for the threads that still use it.
+
+For a library that takes a `std::stop_token`, keep a `std::stop_source` and declare it
+before the callback:
+
+```cpp
+std::stop_source source;
+const auto follow = context.cancel().OnCancel([&] { source.request_stop(); });
+```
 
 ## Call your own function
 
@@ -253,6 +322,8 @@ The program prints `most=2`.
 - **Which rows it gets.** The rows that pass `FROM` and `WHERE` of the same `SELECT`.
   `LIMIT 10` alone sends 10 rows, but `ORDER BY ... LIMIT 10` sends all of them. Put
   the `LIMIT` into a subquery and call the function outside it to send fewer.
+  A `WITH` query that is read twice makes all its calls before it gives its first row,
+  so a `LIMIT` outside it does not end them early.
 - **What it must promise.** The result depends only on the arguments. Quixote may
   repeat a call, leave it out when nobody reads the result, or make it for a row that
   the query drops later. A view that a query reads twice calls the function twice.
@@ -347,8 +418,19 @@ succeeds with a null array release callback.
 
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
-Call `Next()`, `WaitFor()` and `Close()` from your own threads, not inside a
-callback.
+Call `Next()`, `WaitFor()` and `Close()` from your own threads. They fail inside code that
+the same runtime calls while a query runs or ends: `open`, `Next()` and `Evaluate()`,
+`RequestCancel()`, and the destructors of sources and functions.
+
+Such code can own a stream, a session or a runtime, and can be the last to give it up.
+The destructor then cancels the queries and does not wait for them. `RequestCancel()` of
+their sources is called on another thread meanwhile, or when your code returns. Memory
+and sources stay until the queries have ended. The threads of a runtime end in the
+background in that case. If your program must know that all is over before it exits, keep
+the runtime in your own code and close it there.
+
+If the stream or session belongs to another runtime, its destructor waits as usual. Two
+runtimes whose sources wait for each other in this way hang.
 
 ## Window functions
 

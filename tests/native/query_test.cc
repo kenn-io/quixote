@@ -256,6 +256,29 @@ void DecimalFloat32Limits() {
   }
 }
 
+void DecimalFloat64Limits() {
+  using namespace quixote::detail;
+  struct Case { Int128 coefficient; int scale; double nearest; };
+  const Int128 odd = (Int128{1} << 53) + 1;  // Between two values of a double.
+  const Case cases[] = {
+      {odd * 10, 1, 0x1p53}, {odd * 10 + 1, 1, 0x1p53 + 2}, {odd * 10 - 1, 1, 0x1p53}, {-odd * 10 - 1, 1, -0x1p53 - 2},
+      {odd * 5, 1, 0x1p52}, {(odd + 2) * 5, 1, 0x1p52 + 2}, {Int128{1} << 53, 22, 9.007199254740992e-07}, {Int128{1} << 53, 23, 9.007199254740992e-08},
+      {DecimalPower(38) - 1, 0, 1e38}, {DecimalPower(38) - 1, 38, 1.}, {1, 38, 1e-38}, {0, 38, 0.},
+      {kInt128Min, 0, -0x1p127}, {kInt128Max, 0, 0x1p127}, {kInt128Min, 1, -1.7014118346046923e37}, {kInt128Max, 38, 1.7014118346046923},
+  };
+  for (const auto& test : cases)
+    CHECK(std::bit_cast<uint64_t>(DecimalToFloat64(test.coefficient, test.scale)) == std::bit_cast<uint64_t>(test.nearest));
+
+  // A sum of more than 128 bits: 2^40 times the largest decimal, and the smallest.
+  for (const bool negative : {false, true}) {
+    DecimalSum sum;
+    sum.Add(negative ? 1 - DecimalPower(38) : DecimalPower(38) - 1);
+    for (int i = 0; i < 40; ++i) sum.Merge(DecimalSum{sum});
+    CHECK(sum.Average(uint64_t{1} << 40, 0) == (negative ? -1e38 : 1e38));
+    CHECK(sum.Average(uint64_t{1} << 40, 38) == (negative ? -1. : 1.));
+  }
+}
+
 void MathKernelTests() {
   // Math kernels C++ entry points: Sqrt, Power, Ln, Log10, Log2, Exp, Sign, Trunc, IntDivide, decimal Modulo.
   auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
@@ -487,6 +510,51 @@ void CastsBetweenTextAndBytes() {
     }
     CHECK(threw);
   }
+}
+
+void CastsOfNestedValues() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const std::array<StringValue, 5> words{"1", "300", {}, "x", "-7"};
+  const std::array<int32_t, 5> ends{0, 2, 2, 4, 5};
+  const auto from = Type::List(Type::Utf8);
+  const Schema schema{{{"i", Type::Int64, false}, {"l", from, false}}};
+  const std::array<int64_t, 4> rows{0, 1, 2, 3};
+  Column lists;
+  lists.offsets = Buffer::Copy(budget, std::as_bytes(std::span(ends)));
+  lists.children = NestedColumns::Make(budget, from, words.size(), [&](size_t) {
+    return MakeStrings(budget, words.size(), 4, [&](size_t i) { return words[i]; });
+  });
+  const std::vector columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(rows)))}, lists};
+  const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, rows.size(), columns)}));
+
+  // The lists are ['1', '300'], [], [NULL, 'x'] and ['-7'].
+  const auto cast = Col("l").TryCast(Type::LargeList(Type::Int8));
+  const auto result = query.Select({cast.Alias("cast"), cast.ListLength().Alias("size"), cast.ListElement(0).Cast(Type::Int64).Alias("first"),
+                                    cast.ListElement(1).Cast(Type::Int64).Alias("second")}).Collect();
+  CHECK(result.schema().fields[0].type == Type::LargeList(Type::Int8));
+  CHECK(Values(result, 1) == (std::vector<Cell>{2, 0, 2, 1}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, {}, {}, -7}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{{}, {}, {}, {}}));
+
+  // A value that does not fit only matters in a row that is read.
+  const auto strict = Col("l").Cast(Type::List(Type::Int16));
+  CHECK(Values(query.Filter(Col("i").NotEqual(Lit(int64_t{2}))).Select({strict.ListLength()}).Collect()) ==
+        (std::vector<Cell>{2, 0, 1}));
+  const auto fails = [&](const Expr& expr, std::string_view message) {
+    try {
+      (void)query.Select({expr}).Collect();
+    } catch (const EngineError& error) {
+      return std::string_view(error.what()).find(message) != std::string_view::npos;
+    }
+    return false;
+  };
+  CHECK(fails(strict, "a string cannot be converted to int16"));
+  CHECK(fails(Col("l").Cast(Type::Int64), "cannot cast list"));
+  CHECK(fails(Col("l").Cast(Type::Map(Type::Utf8, Type::Utf8)), "cannot cast list"));
+  CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
 }
 
 void DecimalQueries() {
@@ -1078,12 +1146,18 @@ void SelfJoinOfAStreamUnderAUnion() {
   CHECK(std::ranges::count(profile->operators, "StreamScan", &OperatorProfile::name) == 2);
 }
 
-// A stream that has nothing to give until it is released or cancelled. Then it gives its batch, or fails.
+// A stream that gives its batch a few times (`ready`), and then nothing until it is released or cancelled. Then
+// it gives the batch once more, or fails.
 class WaitingSource final : public BatchSource {
  public:
-  explicit WaitingSource(Batch batch, std::optional<ErrorCode> error = {}) : batch_(std::move(batch)), error_(error) {}
+  explicit WaitingSource(Batch batch, std::optional<ErrorCode> error = {}, int ready = 0)
+      : batch_(std::move(batch)), error_(error), ready_(ready) {}
   const Schema& schema() const override { return batch_.schema(); }
   std::optional<Batch> Next() override {
+    if (ready_ > 0) {
+      --ready_;
+      return batch_;
+    }
     if (given_) return {};
     entered.count_down();
     free_.wait();
@@ -1098,6 +1172,7 @@ class WaitingSource final : public BatchSource {
  private:
   Batch batch_;
   std::optional<ErrorCode> error_;
+  int ready_;
   bool given_ = false;
   std::atomic<bool> released_{false};
   std::latch free_{1};
@@ -1134,7 +1209,9 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
   SharedStream s(workers);
   int entered = 0;
-  for (int run = 0; run < 40; ++run) {
+  // Often the limit is met before a worker gets to the stream, so this goes on until one was there. A single
+  // worker may never be.
+  for (int run = 0; run < 40 || (workers > 1 && entered == 0); ++run) {
     auto source = std::make_shared<WaitingSource>(s.batch);
     // The stream itself, or a second part that is shared as well and reads it: which row it keeps is open.
     const auto stream = s.session.FromSource(source);
@@ -1155,7 +1232,23 @@ void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
       CHECK(source->cancels > 0);
     }
   }
-  CHECK(workers == 1 || entered > 0);
+  s.CheckIdle();
+}
+
+// The join makes many rows of one, so its context still has some of them when the second input of the union
+// opens. A part of that input runs in front of the query, because it numbers its rows, and reads a stream that
+// goes silent after a few batches. The rows of the first input must not wait for it.
+void RowsArriveWhileASharedPartReads(std::size_t workers) {
+  SharedStream s(workers);
+  const auto many = s.session.FromTable(Table::FromBatches(
+      s.schema, {FixtureBatch(s.schema, {std::vector<Cell>(40000, Cell{2})})}));
+  for (int run = 0; run < 100; ++run) {
+    auto source = std::make_shared<WaitingSource>(s.batch, std::nullopt, 1 + run % 5);
+    const auto part = s.session.FromSource(source).Window({}, {{"x"}}, {RowNumber().Alias("n")}).Select({Col("x")});
+    const auto rows = s.rows->UnionAll(SharedStream::Semi(SharedStream::Semi(*s.rows, part), part));
+    auto result = rows.Join(many, {"x"}, {"x"}, JoinType::Inner).Limit(40000).Stream();
+    CHECK(Drain(result) == std::vector<Cell>(40000, Cell{2}));
+  }
   s.CheckIdle();
 }
 
@@ -2369,6 +2462,51 @@ void StringSearchParity() {
   }
 }
 
+// Walked as a tree, this expression has 2^60 nodes.
+void RemappedColumnsKeepSharedParts() {
+  using namespace quixote::detail;
+  std::shared_ptr<const BoundExpr> expr = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false, 7});
+  constexpr int levels = 60;
+  for (int level = 0; level < levels; ++level)
+    expr = std::make_shared<BoundExpr>(BoundExpr{Op::Add, Type::Int64, false, 0, 0, expr, expr});
+  const auto copy = RemapColumns(expr, [](size_t column) { return column + 1; });
+  const auto* node = copy.get();
+  for (int level = 0; level < levels; ++level, node = node->left.get()) CHECK(node->left == node->right);
+  CHECK(node->op == Op::Column && node->column == 8);
+}
+
+// One row of an expression with 2^13 nodes. Without the check a cancelled query computes it all.
+void CancelEndsALongExpression() {
+  using namespace quixote::detail;
+  Session session(Runtime::Make({.cpu_threads = 1, .io_threads = 1, .memory_limit = 1 << 20}), 1 << 20);
+  std::shared_ptr<const BoundExpr> expr = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Int64, false});
+  for (int level = 0; level < 12; ++level)
+    expr = std::make_shared<BoundExpr>(BoundExpr{Op::Add, Type::Int64, false, 0, 0, expr, expr});
+  BoundPlan plan{Schema{{{"n", Type::Int64, false}}}, {expr}};
+  std::optional<int64_t> before;
+  bool cancelled = false;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
+    const auto budget = state.budget();
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    scratch.query = &state;
+    const std::array<int64_t, 1> one{1};
+    const std::array<Column, 1> input{Column{Buffer::Copy(budget, std::as_bytes(std::span(one)))}};
+    const auto evaluate = [&] { return Project(budget, &resource, scratch, plan, input, 0, 1, {}); };
+    int64_t value;
+    std::memcpy(&value, Columns(evaluate())[0].values.data(), sizeof(value));
+    before = value;
+    state.Cancel();
+    try { evaluate(); }
+    catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+    return InvokeResult::Finished;
+  });
+  try { query->Wait(); }
+  catch (const EngineError& e) { if (e.code() != ErrorCode::Cancelled) throw; }
+  CHECK(before == 4096);
+  CHECK(cancelled);
+}
+
 void ConditionalStringScratchAcrossBatches() {
   using namespace quixote::detail;
   const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
@@ -3208,6 +3346,8 @@ int main() {
     SetOperationOffsetLimits();
     SetOperationSpill();
     NonfiniteStatisticalPartials();
+    RemappedColumnsKeepSharedParts();
+    CancelEndsALongExpression();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();
@@ -3333,6 +3473,7 @@ int main() {
     }
     FixedWidthIntegers();
     DecimalFloat32Limits();
+    DecimalFloat64Limits();
     DecimalQueries();
     MathKernelTests();
     MathFunctionAndBitTests();
@@ -3340,6 +3481,7 @@ int main() {
     DateFunctionTests();
     TryCastTests();
     CastsBetweenTextAndBytes();
+    CastsOfNestedValues();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
@@ -3369,6 +3511,7 @@ int main() {
     ExpressionScratchBudget();
     UnionSourceLifetime();
     SelfJoinOfAStreamUnderAUnion();
+    for (const std::size_t workers : {1, 2, 4}) RowsArriveWhileASharedPartReads(workers);
     for (const std::size_t workers : {1, 4}) {
       LimitEndsTheReadsOfASharedPart(workers);
       LimitLeavesWhatOthersRead(workers);

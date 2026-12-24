@@ -105,6 +105,10 @@ The suite takes the lock before it starts an engine. The engine gives it back
 after the first query that ends 20 seconds or more into its turn, and takes it
 again for the next one. Only CPU use during the turns counts as noise.
 
+The bot that comments on pull requests, `benchmarks/tpch/pr_smoke.py`, takes the same file
+with `--machine-lock`. It holds it for a whole comparison, with its builds. A warm session
+that goes on after that has to read its files into memory again.
+
 `quixote-sql` registers Parquet paths and reads their footers for every query.
 `quixote-sql-open` registers opened scans, which keep their footers in memory
 like DuckDB's metadata cache does. In a warm session it also opens the files before the
@@ -212,6 +216,22 @@ not trust the result. It needs:
 other programs during the run. An entry with `set_aside` gives the reason why a result does
 not count. The entry of a `suite.json` also says what went wrong in that suite. A result that is
 not on the list is refused.
+
+If an engine cannot run a query, look for the reason first. Then add an entry to
+`published.toml`, and the page shows the failure in place of a time:
+
+```toml
+[[failure]]
+data = "clickbench"
+machine = "ryzen-ai-9-hx-370"
+engine = "quixote-sql-open@0.5.1"  # Without a version, the commit of main.
+query = "Q32"
+error = "query working memory limit exceeded"  # As the suite recorded it, or a part of it.
+note = "What a reader should know about it."
+```
+
+`collect` refuses a failure without an entry, an entry that nothing matches, and an engine that
+fails in some rounds only. A failure needs as many rounds as a time.
 
 `write` fills in the markers and draws the charts, in light and dark. The
 documentation build runs `publish_benchmarks.py check`, which fails if a page or a

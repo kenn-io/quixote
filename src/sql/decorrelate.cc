@@ -898,10 +898,32 @@ std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<Column
 }
 }  // namespace
 
+bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
+    return AstStructurallyEqual(x, y, cols);
+  }) && std::ranges::equal(a.order_by, b.order_by, [&](const auto& x, const auto& y) {
+    return x.descending == y.descending && x.nulls_first == y.nulls_first && AstStructurallyEqual(x.expr, y.expr, cols);
+  });
+}
+
+bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  if (!a.frame || !b.frame) return !a.frame && !b.frame;
+  const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
+    return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
+           (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
+  };
+  return a.frame->unit == b.frame->unit && a.frame->exclude == b.frame->exclude &&
+         same_bound(a.frame->start, b.frame->start) && same_bound(a.frame->end, b.frame->end);
+}
+
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
     if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
   }
+  // A field of any other value, as in l[1].a and l[1]['a']. Its type is not known here, so names that differ
+  // in case are different: a struct would take them for the same, a map not.
+  if (IsFieldAccess(a) && IsFieldAccess(b))
+    return a.args[1].text == b.args[1].text && AstStructurallyEqual(a.args[0], b.args[0], cols);
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
@@ -920,30 +942,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
   if (a.window) {
-    const auto& wa = *a.window;
-    const auto& wb = *b.window;
-    if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
-    if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
-    for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
-    }
-    for (size_t i = 0; i < wa.order_by.size(); ++i) {
-      const auto& oa = wa.order_by[i];
-      const auto& ob = wb.order_by[i];
-      if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
-    }
-    if (wa.frame.has_value() != wb.frame.has_value()) return false;
-    if (wa.frame) {
-      const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
-        return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
-               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
-      };
-      if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
-          !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
-        return false;
-      }
-    }
+    if (detail::FoldAscii(a.window->ref_name) != detail::FoldAscii(b.window->ref_name)) return false;
+    if (!SameWindowKeys(*a.window, *b.window, cols) || !SameWindowFrame(*a.window, *b.window, cols)) return false;
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
@@ -1048,6 +1048,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::DateAddDays:
     case Op::DateDiffDays:
     case Op::DateTrunc:
+    case Op::TimeBucket:
     case Op::DayOfWeek:
     case Op::IsoDayOfWeek:
     case Op::DayOfYear:
@@ -1893,21 +1894,16 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
     const std::string r_phys = push_win("row_number", RowNumber(), ast.window);
-    // For non-constant bucket counts, map k <= 0 to 0 so N % safe_k raises per evaluated row
+    // For non-constant bucket counts, map k <= 0 to 0 so the division raises per evaluated row
     // while keeping NULL k as NULL.
-    Expr safe_k = IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
-    Expr n_col = Col(n_phys);
-    Expr i_col = Col(r_phys).Subtract(Lit(int64_t{1}));
-    Expr rem = n_col.Modulo(safe_k);
-    Expr q = n_col.Subtract(rem).Divide(safe_k).Cast(Type::Int64);
-    Expr q1 = q.Add(Lit(int64_t{1}));
-    Expr big_rows = rem.Multiply(q1);
-    Expr safe_q = IfElse(q.Equal(Lit(int64_t{0})), Lit(int64_t{1}), q);
-    Expr head_bucket = i_col.Subtract(i_col.Modulo(q1)).Divide(q1).Cast(Type::Int64).Add(Lit(int64_t{1}));
-    Expr tail_off = i_col.Subtract(big_rows);
-    Expr tail_bucket =
-        rem.Add(tail_off.Subtract(tail_off.Modulo(safe_q)).Divide(safe_q).Cast(Type::Int64)).Add(Lit(int64_t{1}));
-    Expr res = IfElse(i_col.Less(big_rows), std::move(head_bucket), std::move(tail_bucket));
+    const bool constant = !k_val.has_param && k_node.op == detail::Op::Literal;
+    Expr k = constant ? k_val.expr : IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
+    // The first n % k buckets have q + 1 rows and the others q. Counting in buckets of q + 1 rows is
+    // right for the first ones and too low after them. Counting the others back from n % k rows
+    // later in buckets of q is right for them and too low before. So the larger count is right.
+    Expr row = Col(r_phys).Subtract(Lit(int64_t{1})), n = Col(n_phys), q = n.IntDivide(k);
+    Expr res = Greatest({row.IntDivide(q.Add(Lit(int64_t{1}))),
+                         row.Subtract(n.Modulo(k)).IntDivide(Greatest({q, Lit(int64_t{1})}))}).Add(Lit(int64_t{1}));
     return {std::move(res), Type::Int64, false, nullptr};
   }
 
@@ -2155,12 +2151,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   if (ast.kind != ExprKind::Call) return;
+  std::exception_ptr unsupported;  // thrown on after the handler, as in WithCleanup: calls nest
   try {
     std::vector<WindowBinding> windows;
     (void)BindExpr(st, ast, cols, nullptr, &windows);
   } catch (const EngineError& error) {
-    if (error.code() == ErrorCode::NotImplemented) throw;
+    if (error.code() == ErrorCode::NotImplemented) unsupported = std::current_exception();
   }
+  if (unsupported) std::rethrow_exception(std::move(unsupported));
 }
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -4139,8 +4137,10 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // average the quantity of every part to answer for the few parts of one brand).
     // This reads the outer relation a second time, for its keys. The engine evaluates a
     // relation that one query reads twice only once when a second read could differ.
-    const bool only_demanded =
-        !st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
+    // Whatever the sizes are, a row that nobody asks for must not fail the query.
+    const bool only_demanded = !st.inferred_params &&
+        (EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner) ||
+         detail::GroupingCanFail(detail::BindGroupBy(detail::BindInput(inner.query.schema()), gb_keys, gb_aggs)));
     if (only_demanded) {
       if (outer_rows) {
         // The outer rows are the rows the subquery reads: group them, under the

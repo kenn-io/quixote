@@ -11,6 +11,7 @@
 
 namespace quixote::detail {
 class QueryState;
+struct Vector;
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
 
@@ -81,6 +82,8 @@ class StringPool {
   }
   std::string_view Get(size_t id) const { return View(At(id)); }
   size_t size() const { return size_; }
+  // The bytes of its longest string.
+  size_t longest() const { return longest_; }
   size_t HashOf(size_t id) const { return At(id).hash; }
   // The most that adding `count` strings can allocate at once beside their text.
   size_t GrowthBytes(size_t count) const;
@@ -115,6 +118,7 @@ class StringPool {
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<std::pmr::vector<Entry>> pages_;
   size_t size_ = 0;
+  size_t longest_ = 0;
   size_t indexed_ = 0;
 };
 struct Moments { double mean, m2; };
@@ -202,8 +206,11 @@ struct KernelScratch {
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
   std::size_t next = 0;
-  // Lets the evaluation of one long row stop when its query is cancelled.
+  // Lets the evaluation of one long row, or of a very long expression, stop when its query is cancelled.
   const QueryState* query = nullptr;
+  uint32_t evaluated = 0;
+  // What CastPart reads while a nested value is cast.
+  const Vector* parts = nullptr;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;

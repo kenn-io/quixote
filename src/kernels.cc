@@ -2,6 +2,7 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "runtime.h"
 
 namespace quixote::detail {
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
@@ -61,6 +62,7 @@ int64_t StringPool::Append(std::string_view text, size_t hash) {
     if (size_) page.reserve(kPageSize);
   }
   pages_.back().push_back(Copy(text, hash));
+  if (text.size() > longest_) longest_ = text.size();
   return static_cast<int64_t>(size_++);
 }
 
@@ -179,6 +181,12 @@ std::string FailureMessage(const BoundExpr& expr) {
   if (expr.op == Op::Assert) return expr.text;
   if (expr.op == Op::Modulo) return "invalid modulo: division by zero or operand overflow";
   if (expr.op == Op::IntDivide) return "invalid integer division: division by zero or operand overflow";
+  if (!expr.part_casts.empty()) {
+    const auto converts = [](const auto& cast) { return cast->op != Op::CastPart && cast->op != Op::TypedNull; };
+    if (std::ranges::count_if(expr.part_casts, converts) == 1)
+      return FailureMessage(**std::ranges::find_if(expr.part_casts, converts));
+    return "invalid cast: a value cannot be converted to " + expr.type.ToString();
+  }
   if (expr.op == Op::Cast) return "cast overflow: a value does not fit " + expr.type.ToString();
   if (expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::ParseTemporal ||
       expr.op == Op::ParseDecimal || expr.op == Op::ParseBoolean)
@@ -248,6 +256,9 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     return {.scalar = expr.value, .string_literal = expr.text};
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
+  if (expr.op == Op::CastPart) return scratch.parts[expr.column];
+  if (++scratch.evaluated % 1024 == 0 && scratch.query && scratch.query->IsTerminal())
+    throw EngineError(ErrorCode::Cancelled, "query cancelled");
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   if (expr.op == Op::TypedNull) {

@@ -32,6 +32,8 @@ struct RadixGroupLayout {
     ExtendedText,
     // The bytes that a StoresBytes aggregate of a struct holds after this row alone.
     RowState,
+    // What Op::KeepNumber keeps after this row alone: the value, whether it is valid, and its rank.
+    KeptNumber,
   };
   struct KeySlot {
     KeyKind kind;
@@ -91,6 +93,16 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups();
 // most rows share is grouped by every context, the queues stay bounded, and
 // no context waits. The cost is one copy of that partition's groups in each
 // such context.
+//
+// To group rows early saves memory only if many of them share a group: a
+// group in its table takes more than a queued row. So where almost every row
+// starts a group and the pipeline keeps few groups of each partition, Defer
+// leaves the rows in their queues until the input ends. Then each context
+// groups one partition at a time, and only those tables take memory. One
+// partition drains all the same, as a sample. If many of its latest rows
+// repeat groups, the others drain from then on too. A partition that gets far
+// more rows than the sampled one is looked at itself: if its latest rows
+// repeat groups, it drains alone.
 class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
@@ -100,10 +112,18 @@ class RadixGroupState {
   static constexpr size_t kRecentSlots = 4096;
   static constexpr size_t kDrainThresholdRows = 4096;
   static constexpr size_t kMaxQueuedRows = 65536;
-  static constexpr size_t kFirstHandoverRows = 64;
   // Each worker keeps a chunk per partition. Oversized rows travel alone.
   static constexpr size_t kChunkTextBytes = 32 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
+  // The partition that Defer leaves draining, and how many of its rows make
+  // a sample. Any partition will do: the hash of a key chooses it.
+  static constexpr size_t kSampledPartition = 0;
+  static constexpr size_t kSampleRows = 1024;
+  // Deferred rows move from the staging chunks to blocks of at least this size,
+  // if the memory allows it. So the chunks stay in the cache, and the queues take
+  // few allocations. glibc gives freed memory back to the system from 64 KiB. With
+  // smaller blocks it piled up, and one context gave back all of it at the end.
+  static constexpr size_t kBlockBytes = 64 << 10;
 
   struct StagedChunk {
     std::pmr::vector<std::byte> rows;
@@ -135,6 +155,12 @@ class RadixGroupState {
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
 
+  // Leaves rows in the queues; see above. Call it before any worker scatters
+  // rows. Rows with text drain as usual: their text is in memory twice while a
+  // partition is grouped, and the limit does not free the text of the groups
+  // it drops.
+  void Defer();
+
   // Whether the worker has handed over all the groups it held when the
   // partitions were made, and how many groups of its current state it has
   // handed over so far.
@@ -147,13 +173,19 @@ class RadixGroupState {
   // `max_rows` groups and returns false while groups remain; the next call
   // for the worker goes on from there, and the state must not change between.
   //
-  // With `max_bytes` a call also aims to encode no more than that many bytes.
-  // A partial repeats every string of its group, also one that many groups
-  // share and the table stores once, so the groups of a call can take far
-  // more memory encoded than in the table. The first call encodes a few
-  // groups; each later call takes as many as fit by the size of the last.
+  // With `max_bytes` a call also encodes no more than that many bytes, unless
+  // a single group takes more. A partial repeats every string of its group,
+  // also one that many groups share and the table stores once, so the groups
+  // of a call can take far more memory encoded than in the table.
   bool FlushLocalGroupState(size_t worker, GroupContext& local_ctx, size_t max_rows = SIZE_MAX,
                             size_t max_bytes = SIZE_MAX);
+
+  // The bytes of the partials that wait in the partitions.
+  size_t PartialBytes() const { return partial_bytes_.load(std::memory_order_relaxed); }
+  // Merges partials that wait into their partitions, which store a shared
+  // string once, until about `max_bytes` are merged. Leaves out a partition
+  // that another context drains, so it never waits.
+  void DrainPartials(size_t worker, size_t max_bytes);
 
   // Evaluates keys and aggregate inputs in L1-friendly 1,024-row tiles,
   // scatters rows into per-partition staged chunks, and triggers non-blocking
@@ -206,7 +238,7 @@ class RadixGroupState {
   size_t& FinalClaim(size_t context) { return workers_[context].final_claim; }
 
   // Spill-flush helpers (called with no active workers, monotonically freeing memory).
-  std::optional<Batch> PopSpillPartialBatch(size_t p);
+  std::optional<Batch> PopPartials(size_t p);
   void DropPartitionLookup(size_t p);
   bool DrainSpillSlice(size_t p, size_t max_rows);
 
@@ -257,6 +289,8 @@ class RadixGroupState {
 
   struct alignas(64) WorkerState {
     std::pmr::vector<StagedChunk> staging;
+    // The block of each partition that this context fills while rows are deferred.
+    std::pmr::vector<StagedChunk> blocks;
     // For some bits of a key's hash, 16 other bits of it and the place of its
     // row in the partition's chunk, from one. The row itself decides whether
     // the entry is still good.
@@ -275,15 +309,13 @@ class RadixGroupState {
     // range for each partition.
     GroupState::Buckets flush_buckets;
     size_t flush_pos = 0;
-    // The encoded bytes of a group in the last range, or 0 before the first.
-    size_t flush_group_bytes = 0;
     size_t final_claim = SIZE_MAX;
     SpillPosition spill_cursor;
     bool local_flushed = false;
     bool eof_flushed = false;
 
     explicit WorkerState(std::pmr::memory_resource* r)
-        : staging(r), recent(r), tile_rows(r), tile_h64(r),
+        : staging(r), blocks(r), recent(r), tile_rows(r), tile_h64(r),
           tile_part(r), tile_strs(r), tile_text_copy(r), own_part(r), own_rows(r),
           flush_buckets(r) {}
   };
@@ -294,6 +326,13 @@ class RadixGroupState {
     std::pmr::vector<Batch> partial_batches;
     std::pmr::vector<StagedChunk> free_chunks;
     std::atomic<size_t> queued_rows{0};
+    // The rows queued since the last pass over this partition began, without
+    // those that were deferred. Guarded by mu.
+    size_t arrived_rows = 0;
+    // Drains also while the others defer their rows.
+    std::atomic<bool> drains{false};
+    // The rows that were queued when CheckPartition last found mostly new groups.
+    std::atomic<size_t> checked_rows{0};
     std::atomic<bool> draining{false};
     uint32_t null_group = UINT32_MAX;
     std::optional<SwissTable> swiss;
@@ -315,6 +354,7 @@ class RadixGroupState {
           drain_partials(r), drain_chunks(r) {}
   };
 
+  uint64_t FreeBytes() const;
   void FlushChunkToPartition(WorkerState& w, size_t p);
   // Adds the tile row `src` to row `place` of a chunk if that has the same key
   // and the same columns are null.
@@ -328,8 +368,14 @@ class RadixGroupState {
   std::pair<size_t, size_t> HashedTextRange(const StagedChunk& chunk, size_t place) const;
   bool DrainPartitionTry(WorkerState& w, size_t p);
   size_t DrainPartitionPass(size_t p, size_t max_rows);
-  void DrainOrTakeBack(WorkerState& w, size_t p, size_t p_rows, size_t total_q);
+  void SampleGroups(size_t rows);
+  static bool MostlyNew(size_t groups, size_t rows);
+  void CheckPartition(size_t p, size_t queued);
+  void DeferChunk(WorkerState& w, size_t p);
+  size_t QueueBlock(StagedChunk& block, size_t p);
+  void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
+  void MakeRoom(size_t p, size_t rows);
   void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,
@@ -347,7 +393,14 @@ class RadixGroupState {
   size_t max_queued_bytes_;
   size_t max_queued_rows_;
   size_t max_recycled_chunks_;
-  std::atomic<size_t> queued_bytes_{0};
+  std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
+  std::atomic<size_t> partial_bytes_{0};
+  std::atomic<bool> deferring_{false};
+  size_t block_bytes_ = 0;
+  std::atomic<size_t> sampled_input_rows_{0};
+  // The rows of the current sample, and the groups before it. Only the context
+  // that drains the sampled partition uses them.
+  size_t sampled_rows_ = 0, sampled_groups_ = 0;
   std::pmr::vector<GroupContext> targets_;
   std::pmr::deque<Partition> partitions_;
   std::pmr::deque<WorkerState> workers_;

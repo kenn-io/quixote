@@ -14,9 +14,7 @@ struct SetPlan {
 struct SourceReplay {
   size_t AddReader(std::shared_ptr<OutputState> output);
   void Claim(Input& input, const std::shared_ptr<QueryBudget>& budget);
-  bool Pull(QueryState& query, size_t context, const std::shared_ptr<Input>& input,
-            std::optional<Batch>& batch);
-  bool ReadingOn(size_t context);
+  bool Pull(QueryState& query, const std::shared_ptr<Input>& input, std::optional<Batch>& batch);
   void Cancel(BatchSource& source);
   void StopReader(BatchSource& source);
 
@@ -35,8 +33,7 @@ struct SourceReplay {
   std::optional<Batch> pending_;
   uint64_t offset_ = 0;
   size_t begin_ = 0;
-  std::optional<size_t> reading_context_;
-  bool eof_ = false;
+  bool reading_ = false, eof_ = false;
   std::atomic<bool> claimed_{false}, cancelled_{false};
 };
 
@@ -79,6 +76,8 @@ std::shared_ptr<const IteratePlan> StartRecursion(const IteratePlan&);
 // One run of a plan that runs many times, collected inside the query that a recursion belongs to.
 PreparedPipeline PrepareRound(const QueryPlan&, const WorkingTable&, std::shared_ptr<OutputState>, size_t contexts,
                               uint64_t limit, bool spill_enabled);
+// Whether any part of `query` reads `input`, also in the steps of recursions.
+bool ReadsInput(const QueryData& query, const Input& input);
 // The parts of a recursion's step to keep from round to round (IteratePlan::kept).
 std::vector<std::shared_ptr<const QueryData>> KeptParts(const std::shared_ptr<const QueryData>& step,
                                                         const Input& working);

@@ -16,6 +16,7 @@ T = pa.table(
         "s": pa.array([{"a": 7, "n": {"x": 10}}, {"a": 8, "n": None}, None], PAIR),
         "l": pa.array([[{"a": 5, "n": {"x": 50}}, None], [], None], pa.list_(PAIR)),
         "m": pa.array([[("k", 3), ("a b", 4)], [], None], pa.map_(pa.string(), pa.int64())),
+        "r": pa.array([[("k", {"a": 9, "n": None})], [], None], pa.map_(pa.string(), PAIR)),
     }
 )
 
@@ -139,8 +140,32 @@ def test_group_keys_of_deeper_fields(session, key, item):
     assert rows.column(0).to_pylist() == column(session, f"SELECT DISTINCT {item} AS v FROM t ORDER BY v")
 
 
+# One field in three spellings, of a list element, a map value and the result of a function.
+OF_VALUES = [
+    ["l[1].a", "(l[1])['a']", "struct_extract(l[1], 'a')"],
+    ["l[1].n.x", "l[1]['n'].x", "struct_extract(l[1].n, 'x')"],
+    ["r['k'].a", "(r['k'])['a']", "struct_extract(r['k'], 'a')"],
+    ["coalesce(s, l[1]).a", "(coalesce(s, l[1]))['a']", "struct_extract(coalesce(s, l[1]), 'a')"],
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("spellings", OF_VALUES, ids=lambda s: s[0])
+def test_a_field_of_any_value_has_one_key(session, spellings):
+    for key in spellings:
+        for item in spellings:
+            first = column(session, f"SELECT {item} AS v FROM t GROUP BY {item} ORDER BY v")
+            assert column(session, f"SELECT {item} AS v FROM t GROUP BY {key} ORDER BY {key}") == first
+            assert column(session, f"SELECT DISTINCT {item} FROM t ORDER BY {key}") == first
+            window = f"SELECT count(*) OVER (PARTITION BY {item}), sum(id) OVER (PARTITION BY {key}) FROM t"
+            assert session.sql(window).explain().count("-> window") == 1
+
+
 def test_another_field_is_not_the_group_key(session):
-    for item, key in [("(s).n.x", "(s).a"), ("(s).a", "id"), ("s.a", "s.n.x"), ("(m).k", "(m).K"), ("m['k']", "m['K']")]:
+    others = [("(s).n.x", "(s).a"), ("(s).a", "id"), ("s.a", "s.n.x"), ("(m).k", "(m).K"), ("m['k']", "m['K']"),
+              ("l[1].a", "l[2].a"), ("l[1].a", "l[1].n.x")]  # fmt: skip
+    # The same field, but the comparison does not know the type of l[1], and in a map these would be two keys.
+    others += [("l[1].a", "l[1].A")]
+    for item, key in others:
         with pytest.raises(ValueError, match="must appear in the GROUP BY clause"):
             session.sql(f"SELECT {item} FROM t GROUP BY {key}").collect()
 

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "active_statement.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/types.h"
@@ -213,6 +214,8 @@ struct ParsedView {
 
 struct PlannerState {
   const Session& session;
+  // For calls to the host. It is older than the snapshot below.
+  const detail::ActiveStatement& statement;
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
   // Every catalog lookup in one statement reads this snapshot, so a concurrent
@@ -224,6 +227,9 @@ struct PlannerState {
   // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
   // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
+  // What registering files has left for the first statement that reads any. Planning may ask for
+  // the same files again. PlanToRun drops all of it, so a long statement does not hold it.
+  std::unique_ptr<detail::OpenedFilesMap> left_open;
   // What this statement has found in host catalogs, by case-folded catalog, schema and
   // table. References to one table must read one query, so every planner state of a
   // statement shares this.
@@ -231,6 +237,8 @@ struct PlannerState {
   std::shared_ptr<HostTables> host_tables = std::make_shared<HostTables>();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
+  // The common table expressions being planned, the innermost last. None of them can be read yet.
+  std::vector<const CteAst*> planned_ctes;
   // The columns of the queries around the one being planned, the nearest last. Nothing reads them
   // here. They tell a column that is out of reach from one that does not exist. `reader` is the
   // part of the subquery being planned, such as "in FROM", or empty when that part cannot be at fault.
@@ -363,10 +371,16 @@ struct PlannedSelect {
 
 // Shared helper functions across planner.cc and decorrelate.cc:
 Table MakeDummyOneRowTable();
-Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows);
+// max_column_bytes bounds the text of one output column; the default is the
+// 32-bit offset limit the Utf8 result can hold, and tests lower it.
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
+                    size_t max_column_bytes = size_t(INT32_MAX));
+// `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
                     const std::vector<std::string>* override_names = nullptr);
+// The error for a list of names after an alias, a WITH query or a view.
+std::string TooManyNames(size_t names, size_t columns);
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
@@ -392,6 +406,9 @@ bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
 // With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
 // or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
+// Whether two windows have the same PARTITION BY and ORDER BY, and the same frame.
+bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
+bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
 // Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,

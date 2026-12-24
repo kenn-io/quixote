@@ -2,6 +2,7 @@
 #include "sql/catalog.h"
 
 #include <atomic>
+#include "cancel_token.h"
 #include "host_function.h"
 #include "quixote/error.h"
 #include "path_text.h"
@@ -265,7 +266,7 @@ CatalogSnapshot SessionCatalog::Snapshot() const {
   return {temp, database, temp->Current(), database->Current(), hosts_, functions_};
 }
 
-std::shared_ptr<const CatalogFunction> CatalogSnapshot::FindHost(std::string_view catalog) const {
+std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const {
   if (!hosts) return {};
   const auto found = hosts->find(FoldAscii(catalog));
   return found == hosts->end() ? nullptr : found->second;
@@ -288,7 +289,7 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   auto& target = temporary ? *temp : *database;
   std::lock_guard lock(target.mutex_);
-  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  if (cancelled && cancelled()) ThrowCancelled();
   if (existing != Existing::Replace && target.entries_->count(target.MakeKey(target.default_schema(), name))) {
     if (existing == Existing::Skip) return false;
     throw EngineError(ErrorCode::Invalid, "catalog object already exists: " + name);
@@ -339,7 +340,7 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
   previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
@@ -357,10 +358,11 @@ bool SessionCatalog::Unregister(std::string_view name) {
 }
 
 bool SessionCatalog::DeclarePrimaryKey(std::string_view schema, std::string_view name,
-                                       const std::vector<std::string>& columns) {
+                                       const std::vector<std::string>& columns, const std::function<bool()>& cancelled) {
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (cancelled && cancelled()) ThrowCancelled();
   const auto folded = FoldAscii(schema);
   if (folded.empty() || folded == "temp") previous = temp->DeclarePrimaryKey(temp->default_schema(), name, columns);
   if (!previous && folded != "temp") previous = database->DeclarePrimaryKey(database->default_schema(), name, columns);
@@ -379,12 +381,12 @@ static std::shared_ptr<const Map> Publish(std::shared_ptr<const Map>& entries, s
   return std::exchange(entries, std::move(next));
 }
 
-void SessionCatalog::RegisterHost(std::string_view name, CatalogFunction resolve) {
-  const auto function = std::make_shared<const CatalogFunction>(std::move(resolve));
+void SessionCatalog::RegisterHost(std::string_view name, std::shared_ptr<Catalog> catalog) {
+  // `catalog` keeps its reference, so that a failure below does not destroy the host's object under the lock.
   std::shared_ptr<const HostCatalogs> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  previous = Publish(hosts_, FoldAscii(name), function);
+  previous = Publish(hosts_, FoldAscii(name), catalog);
 }
 
 bool SessionCatalog::UnregisterHost(std::string_view name) {
@@ -418,9 +420,11 @@ bool SessionCatalog::UnregisterFunction(std::string_view name) {
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
+  std::unique_ptr<OpenedFilesMap> opened;
   std::shared_ptr<const HostFunctions> functions;
   std::lock_guard lock(admission_);
   closed_ = true;
+  opened = TakeOpened();
   hosts.swap(hosts_);
   functions.swap(functions_);
   temp_entries = temp->TakeAll();
@@ -436,6 +440,30 @@ FileFormatSqlHooks SessionCatalog::GetFormatHooks(std::string_view format) {
 void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks) {
   std::lock_guard lock(hooks_mutex_);
   format_hooks_[std::move(format)] = std::move(hooks);
+}
+
+void SessionCatalog::LeaveOpened(std::string format, std::vector<std::string> paths,
+                                 std::shared_ptr<const OpenedFiles> files) {
+  std::pair key(std::move(format), std::move(paths));
+  std::shared_ptr<const OpenedFiles> replaced;  // Released after the lock.
+  std::scoped_lock lock(admission_, opened_mutex_);
+  if (closed_) return;
+  if (!opened_) opened_ = std::make_unique<OpenedFilesMap>();
+  if (const auto it = opened_->find(key); it != opened_->end()) {
+    replaced = std::move(it->second);
+    opened_bytes_ -= replaced->bytes();
+    opened_->erase(it);
+  }
+  if (!files || files->bytes() > kMostOpenedBytes - opened_bytes_) return;
+  const auto bytes = files->bytes();
+  opened_->emplace(std::move(key), std::move(files));
+  opened_bytes_ += bytes;
+}
+
+std::unique_ptr<OpenedFilesMap> SessionCatalog::TakeOpened() noexcept {
+  std::lock_guard lock(opened_mutex_);
+  opened_bytes_ = 0;
+  return std::move(opened_);
 }
 
 std::string FileFormatLabel(std::string_view format) {

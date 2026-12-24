@@ -16,9 +16,23 @@ struct JoinFilters {
   std::shared_ptr<std::atomic<bool>> probe_gate;
 };
 
+// The keys of a join whose smallest and largest value the source of a host's table gets.
+struct JoinBounds {
+  struct Key { size_t key, entry; };  // `entry` is a position in SourceBounds::keys.
+  std::shared_ptr<SourceBounds> source;
+  std::vector<Key> keys;
+};
+
 struct JoinChild {
   TreePtr<Input> input;
   std::shared_ptr<const BoundPlan> plan;
+};
+// Makes a left join take at most one right row for each left row: of those with equal keys, the one whose
+// time is nearest. The time is no equality key, so nothing may skip rows of either side by its range.
+struct AsofMatch {
+  std::size_t left_time, right_time;
+  bool forward, strict;
+  std::optional<uint64_t> within;
 };
 struct JoinPlan {
   JoinChild left, right;
@@ -27,6 +41,7 @@ struct JoinPlan {
   std::vector<std::size_t> left_keys, right_keys;
   std::optional<BoundPlan> filter;
   std::vector<std::size_t> output_columns;
+  std::optional<AsofMatch> asof{};
 };
 // Whether a join reads its build side in the order of the scan below it, although nobody
 // needs that order for the result. The join then has fewer cache misses, and it indexes
@@ -39,5 +54,5 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan,
     std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
     std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built,
-    std::size_t contexts, std::shared_ptr<JoinFilters> filters);
+    std::size_t contexts, std::shared_ptr<JoinFilters> filters, JoinBounds bounds = {});
 }  // namespace quixote::detail

@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <optional>
 #include "scan.h"
 
 namespace quixote::detail::parquet_scan {
+// Threads that can help to decode footers.
+struct Share {
+  // Runs `work` here and on up to `helpers` other threads. It takes tasks from a shared counter.
+  std::function<void(size_t helpers, const std::function<void()>& work)> run;
+  size_t piece_bytes = 64 << 10;  // About 0.1 ms of work.
+  // For tests. Row groups that no piece held, so that the caller read them again alone, and how
+  // many bytes the pieces may have looked at.
+  struct Counts { std::atomic<size_t> read_again{0}, looked_at{0}; };
+  Counts* counts = nullptr;
+};
+
 // Private storage boundary; implementations perform exact positional reads.
 class File {
  public:
@@ -22,5 +36,10 @@ class File {
 std::shared_ptr<File> OpenFile(const std::string& path);
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
-    std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows);
+    std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
+    const Share& = {});
+// RegisterParquet at another time than now. The first statement gets the footers of files that have
+// not changed for a while, and a test cannot wait for that.
+void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
+                       std::chrono::system_clock::time_point now);
 }  // namespace quixote::detail::parquet_scan
