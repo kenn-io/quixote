@@ -406,8 +406,7 @@ std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats
   // Floating-point statistics leave out NaN, which is the greatest value here, and may name either zero.
   if (!encoding.bytes || type == Type::Boolean || type.is_floating() || !stats.lower || !stats.upper ||
       stats.lower->size() != encoding.bytes || stats.upper->size() != encoding.bytes) return {};
-  // Writers cut byte arrays, but never an integer.
-  if (encoding.big_endian ? !stats.exact_bounds : stats.cut_bounds) return {};
+  if (!stats.extremes) return {};
   Int128 low = DecodeBound(*stats.lower, encoding.big_endian), high = DecodeBound(*stats.upper, encoding.big_endian);
   if (type.is_unsigned_integer()) {
     const auto mask = (Int128{1} << (8 * encoding.bytes)) - 1;
@@ -428,7 +427,7 @@ std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats
 }
 
 std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange& stats, Type type) {
-  if (!stats.exact_bounds || *stats.lower > *stats.upper) return {};
+  if (!stats.extremes || *stats.lower > *stats.upper) return {};
   // The reader reports text that is not UTF-8.
   const auto valid = [](std::string_view s) { return ValidUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
   if (type.is_text() && (!valid(*stats.lower) || !valid(*stats.upper))) return {};
@@ -1542,10 +1541,15 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool type_order
     range.upper = stats.max_value;
     range.exact_bounds = range.lower && range.upper &&
         stats.min_exact.value_or(false) && stats.max_exact.value_or(false);
-    range.cut_bounds = !stats.min_exact.value_or(true) || !stats.max_exact.value_or(true);
+    // Without a mark, a bound can lie outside the data. The old fields name the extremes of signed numbers.
+    const auto extreme = [&](const auto& exact, const auto& old, const auto& bound) {
+      return bound && (exact ? *exact : legacy && old == bound);
+    };
+    range.extremes = extreme(stats.min_exact, stats.min, stats.min_value) && extreme(stats.max_exact, stats.max, stats.max_value);
   } else if (legacy) {
     range.lower = stats.min;
     range.upper = stats.max;
+    range.extremes = range.lower && range.upper;
   }
   if (chunk.type == format::Type::BOOLEAN) {
     auto valid = [](const std::optional<std::string_view>& bound) {

@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
+from parquet_footer import MAX, MAX_EXACT, MIN, MIN_EXACT, OLD_MAX, OLD_MIN, edit_statistics
 from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
@@ -219,6 +220,41 @@ def test_marks_decide(tmp_path, marks, text_counts, number_counts):
         assert text.to_pylist() == [{"a": "abc", "b": "xyz", "c": 3}] and (pages == 0) == text_counts
         number, pages, _ = ask(session, "SELECT min(n) AS a, max(n) AS b FROM t")
         assert number.to_pylist() == [{"a": 77, "b": 5000}] and (pages == 0) == number_counts
+
+
+@pytest.mark.parametrize("kind", [pa.int32(), pa.int64(), pa.uint32(), pa.decimal128(12, 2), pa.date32()], ids=str)
+@pytest.mark.parametrize("old, new, marks, counts", [
+    ((10, 20), (10, 20), (), True),
+    ((10, 20), (0, 100), (), False),  # Wider bounds without a mark are allowed.
+    ((10, 20), (0, 20), (), False),
+    ((), (0, 100), (), False),
+    ((), (10, 20), (), False),
+    ((), (10, 20), (True, True), True),
+    ((10, 20), (0, 100), (False, False), False),
+    ((10, 20), (10, 20), (False, True), False),
+    ((10, 20), (), (), True),
+])
+def test_only_actual_extremes_of_numbers_count(tmp_path, kind, old, new, marks, counts):
+    path = tmp_path / "t.parquet"
+    column = pa.array([20, 10, 15], pa.int64()).cast(pa.int32()).cast(kind)
+    pq.write_table(pa.table({"n": column}), path, store_decimal_as_integer=True)
+    size, scale = (4 if kind in (pa.int32(), pa.uint32(), pa.date32()) else 8), (100 if pa.types.is_decimal(kind) else 1)
+
+    def change(statistics, group):
+        for number in (MIN, MAX, OLD_MIN, OLD_MAX, MIN_EXACT, MAX_EXACT):
+            statistics.pop(number, None)
+        for names, values in (((OLD_MIN, OLD_MAX), old), ((MIN, MAX), new)):
+            statistics.update(zip(names, ((value * scale).to_bytes(size, "little") for value in values)))
+        statistics.update(zip((MIN_EXACT, MAX_EXACT), marks))
+
+    edit_statistics(path, "n", change)
+    # The old fields order numbers as signed ones, so they say nothing here.
+    counts &= not pa.types.is_unsigned_integer(kind) or bool(marks)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", path)
+        answer, pages, _ = ask(session, "SELECT min(n) AS a, max(n) AS b FROM t")
+        assert answer.to_pylist() == [{"a": column[1].as_py(), "b": column[0].as_py()}]
+        assert (pages == 0) == counts
 
 
 def test_an_unknown_number_of_nulls_is_counted(tmp_path):

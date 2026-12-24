@@ -32,7 +32,7 @@ struct ColumnRange {
   std::optional<std::string_view> lower, upper;  // In the footer, which FooterColumns holds.
   int64_t nan_count = -1;
   bool exact_bounds = false;  // Both are marked as values of the chunk.
-  bool cut_bounds = false;    // One is marked as a limit that no value need reach.
+  bool extremes = false;      // Both are the least and the greatest value of the chunk. A bound need not be.
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   void Validate(int64_t rows, int64_t footer_start) const;
