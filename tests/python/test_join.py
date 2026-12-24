@@ -1395,7 +1395,9 @@ WIDE = pa.schema([("k", pa.int64()), ("s", pa.string())])
 def test_spilled_join_sizes_batches_by_the_columns_that_they_copy(tmp_path, case):
     # One side has 200 rows with a long text. No result holds that text, so its
     # rows must not come one by one. A sort by the text and a filter keep it in
-    # the input of the join.
+    # the input of the join. Each of the 8 threads can hold three to four batches
+    # of computed texts at once. With 150 KB in a batch, all of them take less
+    # than a third of the limit, however the threads are scheduled.
     n, few = 160000, 200
     wide = pa.table([pa.array(range(few), pa.int64()), pa.array(["x" * (150 << 10)] * few)], schema=WIDE)
     many = pa.table({"k": pa.array(range(n), pa.int64())})
@@ -1407,9 +1409,12 @@ def test_spilled_join_sizes_batches_by_the_columns_that_they_copy(tmp_path, case
 
         short, again = source(many, 2000), source(repeated, 2000)
         rest = source(pa.table([pa.array(range(few, n), pa.int64()), pa.array(["z"] * (n - few))], schema=WIDE), 2000)
-        both = qe.union_all([source(wide, 4), rest])
-        # Computed texts count toward the limit, so these few rows spill.
-        long = source(wide, 4).select("k", qe.col("s").concat("x").alias("s"))
+        both = qe.union_all([source(wide, 1), rest])
+        mixed = source(many.append_column("s", pa.array(["z" if i % 800 else "x" * (150 << 10) for i in range(n)])), 800)
+        # Computed texts count toward the limit, so these rows spill.
+        long = source(wide, 1).select("k", qe.col("s").concat("x").alias("s"))
+        padded = source(many.append_column("t", pa.array(["y" * 100] * n)), 1000).select(
+            "k", qe.col("t").concat("x").alias("t"))
         nothing = short.filter(qe.col("k") < 0)
         # The query, its rows, and the most batches. Each partition and each
         # chunk of wide rows ends one.
@@ -1424,7 +1429,8 @@ def test_spilled_join_sizes_batches_by_the_columns_that_they_copy(tmp_path, case
             "right_anti": lambda: (nothing.join(long.sort("s"), "k", how="right_anti").select("k"), few, 60),
             "right with a filter": lambda: (
                 nothing.join(long, "k", how="right", filter=text).select("k", "k_right"), few, 60),
-            "semi of a wide probe": lambda: (both.distinct().join(short, "k", how="semi").select("k"), n, 2000),
+            "semi of a wide probe": lambda: (
+                mixed.join(padded, "k", how="semi", filter=text & (qe.col("t") != "y")).select("k"), n, 2000),
         }[case]()
         batches = [pa.record_batch(batch).num_rows for batch in query.stream(memory_limit="16 MiB")]
         assert rt.stats()["total_spilled_bytes"] > 0
