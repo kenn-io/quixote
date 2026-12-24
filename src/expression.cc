@@ -2301,17 +2301,23 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
 
 bool GroupingCanFail(const BoundPlan& plan) {
   ExprWalk walk;
-  const auto fails = [&](const auto& e) { return e && walk.Of(*e).can_fail; };
+  const auto fails = [&](const auto& self, const std::shared_ptr<const BoundExpr>& e) -> bool {
+    if (!e) return false;
+    // A list or a correlation reads its columns as one struct. Only its parts can fail.
+    if (e->op == Op::StructPack) return std::ranges::any_of(e->fields, [&](const auto& part) { return self(self, part); });
+    return walk.Of(*e).can_fail;
+  };
+  const auto any = [&](const auto& all) { return std::ranges::any_of(all, [&](const auto& e) { return fails(fails, e); }); };
   // The part of an aggregate that is computed for each row.
   const auto argument_fails = [&](const auto& e) {
-    return fails(e->left) || fails(e->right) || fails(e->otherwise) || std::ranges::any_of(e->fields, fails) ||
-           std::ranges::any_of(e->part_casts, fails);
+    return fails(fails, e->left) || fails(fails, e->right) || fails(fails, e->otherwise) || any(e->fields) || any(e->part_casts);
   };
+  const auto* stage = &plan;
+  while (stage && !stage->aggregate) stage = stage->upstream.get();  // these compute with the groups, as for a median
   // A DISTINCT has a stage of its own, whose keys are the arguments.
-  for (const auto* stage = &plan; stage; stage = stage->upstream.get()) {
-    if (std::ranges::any_of(stage->keys, fails) || std::ranges::any_of(stage->predicates, fails)) return true;
-    if (stage->aggregate ? std::ranges::any_of(stage->values, argument_fails) : std::ranges::any_of(stage->values, fails)) return true;
-  }
+  for (; stage; stage = stage->upstream.get())
+    if (any(stage->keys) || any(stage->predicates) ||
+        (stage->aggregate ? std::ranges::any_of(stage->values, argument_fails) : any(stage->values))) return true;
   return false;
 }
 

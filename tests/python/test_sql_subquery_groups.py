@@ -25,6 +25,7 @@ def session():
     ("count(*) FILTER (WHERE CAST(x AS TINYINT) > 4)", 1, 1), ("sum(CASE WHEN x > 4 THEN CAST(x AS TINYINT) END)", 5, 7),
     ("string_agg(s, ',' ORDER BY CAST(x AS TINYINT) DESC)", "5,4", "7"), ("count(DISTINCT CAST(x AS TINYINT))", 2, 1),
     ("sum(DISTINCT CAST(s AS INTEGER))", 9, 7), ("median(CAST(x AS TINYINT))", 4.5, 7.0),
+    ("len(list(CAST(x AS TINYINT)))", 2, 1), ("arg_max(s, CAST(x AS TINYINT))", "5", "7"), ("arg_max(CAST(s AS INTEGER), x)", 5, 7),
 ])
 def test_rows_that_nobody_asks_for_do_not_fail_a_query(session, outer, value, first, second):
     expected = [first, second][:2 if outer == "many" else 1]
@@ -47,7 +48,10 @@ def test_a_row_that_somebody_asks_for_still_fails(session):
         session.sql("SELECT (SELECT sum(CAST(x AS TINYINT)) FROM b WHERE b.k = o.k + 1) FROM many o").collect()
 
 
-@pytest.mark.parametrize("value", ["sum(x)", "sum(x * 2 + 1)", "max(abs(x % 7))", "avg(x // 10)", "count(*) FILTER (WHERE x > 4)", "CAST(sum(x) AS TINYINT)"])
+@pytest.mark.parametrize("value", ["sum(x)", "sum(x * 2 + 1)", "max(abs(x % 7))", "avg(x // 10)", "count(*) FILTER (WHERE x > 4)", "CAST(sum(x) AS TINYINT)",
+                                   # These have a step after the grouping, which cannot fail for a single row either.
+                                   "median(x)", "quantile_cont(x, 0.9)", "stddev(x)", "corr(x, k)", "arg_max(s, x)", "list(x)", "string_agg(s, ',')",
+                                   "count(DISTINCT x)", "sum(DISTINCT x)", "count(DISTINCT x) + median(x)", "min(s)", "any_value(s)"])
 def test_values_that_cannot_fail_are_computed_for_all_keys(session, value):
     # That is cheaper here than to look for the keys first.
     assert "semi join" not in session.sql(f"SELECT (SELECT {value} FROM b WHERE b.k = o.k) FROM many o").explain()
