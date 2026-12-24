@@ -377,8 +377,9 @@ class DateBlocks {
     bool outside = false;
     ForAll(count, [&](uint64_t i) {
       int64_t start, added;
-      outside |= __builtin_mul_overflow(ticks[i], scale, &start) | __builtin_mul_overflow(numbers[i], length, &added) |
-                 __builtin_add_overflow(start, added, &to[i]);
+      outside |= __builtin_mul_overflow(ticks[i], scale, &start);
+      outside |= __builtin_mul_overflow(numbers[i], length, &added);
+      outside |= __builtin_add_overflow(start, added, &to[i]);
       outside |= narrow & (to[i] != static_cast<int32_t>(to[i]));
     });
     return !outside;
@@ -444,6 +445,7 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
   result.values = reinterpret_cast<const std::byte*>(out.values.data());
   DateBlocks evaluate(expr);
   LaneBlock a, b, values;
+  if (!expr.right) b.fill(0);
   const auto total = selection ? selection->size() : count;
   for (uint64_t at = 0; at < total; at += kLaneBlock) {
     const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
