@@ -153,12 +153,8 @@ std::shared_ptr<const RangeAggregates> KeepAggregates(const RangeAggregates& all
   return kept;
 }
 
-std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right,
-    const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
-    const std::string& left_time, const std::string& right_time, const std::vector<Expr>& aggregates,
-    const TimeRange& range) {
-  if (left_keys.size() != right_keys.size())
-    throw EngineError(ErrorCode::Invalid, "a window join needs as many keys on the left as on the right");
+RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::string>& keys, const std::string& time,
+                            const std::vector<Expr>& aggregates, const TimeRange& range) {
   // The functions are those of a window over the right rows, with the same types and checks.
   WindowFrame frame;
   frame.start = range.start;
@@ -173,23 +169,23 @@ std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right,
       throw EngineError(ErrorCode::Invalid, "the aggregates of a window join require an alias");
     output_names.push_back(node.name);
     auto name = "aggregate" + std::to_string(renamed.size());
-    const auto& taken = right.plan->schema.fields;
+    const auto& taken = right.schema.fields;
     while (std::ranges::find(taken, name, &Field::name) != taken.end()) name += '_';
     renamed.push_back(ExprAccess::Make(*node.left).Alias(std::move(name)));
   }
-  const auto windowed = BindWindow(*right.plan, right_keys, {{right_time}}, renamed, frame);
+  const auto windowed = BindWindow(right, keys, {{time}}, renamed, frame);
   const auto& bound = *windowed.upstream->window;
   const auto& source = *windowed.upstream->upstream->upstream;  // Below the sort, with the values as columns.
   const auto& output = windowed.schema.fields;
   const auto first_output = output.size() - bound.functions.size();
   const auto type = source.schema.fields[bound.keys.back().column].type;
-  auto result = std::make_shared<RangeAggregates>();
+  RangeInputs result;
   const auto edges = BindFrame(frame, {&type, 1});
   // Nothing is bound for the range from the first row through the current time.
-  result->start = edges ? Distance(edges->start) : std::nullopt;
-  result->end = edges ? Distance(edges->end) : Int128{0};
-  result->include_start = range.include_start;
-  result->include_end = range.include_end;
+  result.aggregates.start = edges ? Distance(edges->start) : std::nullopt;
+  result.aggregates.end = edges ? Distance(edges->end) : Int128{0};
+  result.aggregates.include_start = range.include_start;
+  result.aggregates.include_end = range.include_end;
 
   auto inputs = BindInput(source.schema);
   inputs.upstream = std::make_shared<BoundPlan>(source);
@@ -203,31 +199,38 @@ std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right,
     if (function.op == Op::RowNumber || function.op == Op::Rank || function.op == Op::DenseRank ||
         function.op == Op::Lag || function.op == Op::Lead)
       throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
-    const auto i = result->functions.size();
+    const auto i = result.aggregates.functions.size();
     // A function without an input still gets a column, so that columns and functions stay pairs.
     add(function.op == Op::CountRows ? bound.keys.back().column : function.column, "value" + std::to_string(i));
-    result->functions.push_back(function);
-    result->functions.back().column = i;
+    result.aggregates.functions.push_back(function);
+    result.aggregates.functions.back().column = i;
   }
-  std::vector<std::string> names;
   for (size_t k = 0; k < bound.keys.size(); ++k) {
-    names.push_back("key" + std::to_string(k));
-    add(bound.keys[k].column, names.back());
+    result.keys.push_back("key" + std::to_string(k));
+    add(bound.keys[k].column, result.keys.back());
   }
-  auto left_names = left_keys;
-  left_names.push_back(left_time);
-  right.plan = std::make_shared<BoundPlan>(std::move(inputs));
-  auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_names, names, JoinType::Left, {}, "_right"));
-  AsofMatch match{plan->left_keys.back(), plan->right_keys.back(), false, false, {}, std::move(result)};
+  for (size_t i = 0; i < output_names.size(); ++i) {
+    result.outputs.push_back(output[first_output + i]);
+    result.outputs.back().name = output_names[i];
+  }
+  result.plan = std::move(inputs);
+  return result;
+}
+
+std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right, std::vector<std::string> left_keys,
+                                               const std::string& left_time, RangeInputs inputs) {
+  left_keys.push_back(left_time);
+  if (left_keys.size() != inputs.keys.size())
+    throw EngineError(ErrorCode::Invalid, "a window join needs as many keys on the left as on the right");
+  auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_keys, inputs.keys, JoinType::Left, {}, "_right"));
+  AsofMatch match{plan->left_keys.back(), plan->right_keys.back(), false, false, {},
+                  std::make_shared<const RangeAggregates>(std::move(inputs.aggregates))};
   plan->left_keys.pop_back();
   plan->right_keys.pop_back();
   CheckSeriesTypes(plan->right.plan->schema, {plan->right_keys, match.right_time});
   plan->asof = std::move(match);
   plan->schema = plan->left.plan->schema;
-  for (size_t i = 0; i < output_names.size(); ++i) {
-    plan->schema.fields.push_back(output[first_output + i]);
-    plan->schema.fields.back().name = output_names[i];
-  }
+  for (auto& field : inputs.outputs) plan->schema.fields.push_back(std::move(field));
   (void)BindInput(plan->schema);  // Rejects names that are there twice.
   return plan;
 }

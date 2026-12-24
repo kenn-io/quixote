@@ -175,11 +175,16 @@ Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::ve
                         std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const {
   if (data_->binding.session != right.data_->binding.session)
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
-  auto join = detail::BindWindowJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan}, left_keys,
-                                     right_keys, left_time, right_time, aggregates, range);
+  // A step of its own, because the planner may bind the right input again on rows that it shares.
+  auto inputs = detail::BindRangeInputs(*right.data_->plan, right_keys, right_time, aggregates, range);
+  const auto read = detail::QueryData::Derive(right.data_, [=](const detail::BoundPlan& plan) {
+    return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range).plan;
+  });
+  auto join = detail::BindWindowJoin({data_->input, data_->plan}, {read->input, read->plan}, std::move(left_keys),
+                                     left_time, std::move(inputs));
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, read));
 }
 Query Query::UnionAll(Query other) const {
   return detail::QueryAccess::SetOperation(*this, other, detail::SetKind::UnionAll);

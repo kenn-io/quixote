@@ -146,6 +146,18 @@ void PrunedFunctions() {
   CHECK(Values(joined().Filter(Col("c").Greater(Lit(int64_t{50}))).Select({Col("v")}).Collect({.max_contexts = 2})) == (V{6}));
 }
 
+// The planner runs a repeated input once and builds the join again on its result.
+void SharedInput() {
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  const auto rows = Source(session, {{1, 2, 1}, {10, 20, 30}, {5, 6, 7}}, 2).Filter(Col("v").Greater(Lit(int64_t{0})));
+  const auto sums = rows.GroupBy({Col("ts").Alias("at")}, {Col("v").Sum().Alias("s")});
+  const auto left = rows.Join(sums, {"ts"}, {"at"}, JoinType::Left);
+  const auto right = Source(session, {{1, 1, 2}, {9, 10, 20}, {3, 4, 8}}, 2);
+  const auto joined = left.WindowJoin(right, {"sym"}, {"sym"}, "ts", "ts", {CountRows().Alias("n"), Col("v").Sum().Alias("sum")}, {-5, 0});
+  const auto result = joined.Select({Col("ts"), Col("s"), Col("n"), Col("sum")}).Sort({{"ts"}}).Collect({.max_contexts = 2});
+  CHECK(Values(result, 1) == (V{5, 6, 7}) && Values(result, 2) == (V{2, 1, 0}) && Values(result, 3) == (V{7, 8, {}}));
+}
+
 void Rejects() {
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
   const Rows rows{{1}, {1}, {1}};
@@ -169,5 +181,6 @@ int main() {
   ExtremeTimes();
   AgreesWithAllPairs();
   PrunedFunctions();
+  SharedInput();
   Rejects();
 }
