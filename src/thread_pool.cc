@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <limits>
@@ -209,7 +208,9 @@ class ThreadPool final : public Executor {
     bool local_first = false;
   };
 
-  // Creates a worker. Its thread creates two more, and so on, which takes half as long as one after the other.
+  // Creates a worker. Its thread creates two more, and so on. This takes half as long as one after the other, and it
+  // spreads the threads over the cores. Each soon goes to sleep. If one thread created all, the kernel would put most of
+  // them on a core that the one before has just left, and the first query would have to wait until they are spread.
   void Create(std::size_t index) noexcept {
     std::size_t settled = 1;
     try {
@@ -225,16 +226,6 @@ class ThreadPool final : public Executor {
         settled += std::min(width, capacity() - first);
     }
     if (uncreated_.fetch_sub(settled) == settled) uncreated_.notify_all();
-  }
-
-  // The kernel puts a new thread on the core with the least to do. If the threads before it sleep already, that is one of
-  // their cores. In the end all rest on a few, and the first query has to wait until the kernel has spread them. So each
-  // stays awake until all have started, but gives up its core to whoever needs it.
-  void AwaitOthers() noexcept {
-    started_.fetch_add(1);
-    const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
-    while (started_.load() < capacity() && !(queued_.load() & closed_bit) && std::chrono::steady_clock::now() < end)
-      std::this_thread::yield();
   }
 
   bool TakeLocalOrExternal(WorkerSchedule& worker, Task& task) {
@@ -287,7 +278,6 @@ class ThreadPool final : public Executor {
   void Run(std::size_t index) noexcept {
     current_ = this;
     worker_index_ = index;
-    AwaitOthers();
     bool just_ran = false;
     WorkerSchedule schedule{index, index};
     for (;;) {
@@ -338,7 +328,7 @@ class ThreadPool final : public Executor {
   alignas(64) std::atomic<std::size_t> queued_{0}, outstanding_{0};
   alignas(64) std::atomic<int64_t> available_{0};
   alignas(64) std::atomic<std::size_t> parked_{0};
-  std::atomic<std::size_t> uncreated_{0}, started_{0};
+  std::atomic<std::size_t> uncreated_{0};
   std::atomic<bool> create_failed_{false};
   std::exception_ptr create_error_;  // Of the first creation that failed. Written before `uncreated_` counts it.
   std::unique_ptr<ParkState> park_;

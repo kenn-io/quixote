@@ -111,11 +111,10 @@ A runtime creates its threads when it is made. Each thread creates two more, so
 several are created at the same time. The constructor returns when all exist, and
 reports the error if one cannot be created.
 
-A new thread then gives up its core again and again until all have started, for
-at most 0.3 ms. If it went to sleep at once, the kernel would put the next one on
-the same core. In the end 32 threads would rest on three cores, and the first
-query of a process would wait for the kernel to spread them. No thread is bound
-to a core.
+This also spreads the threads over the cores. A new thread soon goes to sleep. If
+one thread created all, the kernel would put most of them on a core that the one
+before has just left: 32 threads would rest on six cores, and the first query of a
+process would wait for the kernel to spread them. No thread is bound to a core.
 
 ## Optional TBB backend
 
