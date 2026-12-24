@@ -364,8 +364,8 @@ struct Context {
   bool observe_keys = false, checked_payload_index = false, dense_positions = false;
   bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   // `encoded_filter` says that `mask` holds the rows to test, and that text may still be encoded.
-  // `outputs_read` says that the slice of a scan without filters has hidden rows. All its outputs are read.
-  bool encoded_filter = false, fused = false, outputs_read = false;
+  // `unread` says that the slice of a scan without filters has hidden rows. Hydrate reads the others.
+  bool encoded_filter = false, fused = false, unread = false;
   // The filter column whose dictionary rejected the last batch. Ask it first.
   std::optional<size_t> rejecting_slot;
   // What the scan knows about one condition on the current dictionary.
@@ -468,6 +468,8 @@ class State final : public ScanState {
   void OrderByText();
   bool Excluded(Context&) const;
   int64_t NextVisible(Context&) const;
+  std::span<const uint32_t> SelectVisible(Context&, uint64_t first, uint32_t count) const;
+  Column ReadVisibleText(Context&, size_t slot, uint64_t first, uint32_t count);
   void SelectCandidates(Context&, uint32_t count, ScanWork&);
   std::pmr::vector<StringPredicate> string_filters_;
   void BindEntryFilters();
@@ -1607,6 +1609,44 @@ int64_t State::NextVisible(Context& context) const {
   return std::min<uint64_t>(hidden_->NextVisible(context.hidden_at, ordinal + context.row) - ordinal, context.end);
 }
 
+// The rows to see among `count` rows of a slice, of which some are hidden.
+std::span<const uint32_t> State::SelectVisible(Context& context, uint64_t first, uint32_t count) const {
+  auto& rows = context.position_matches;
+  if (rows.size() < count) rows.resize(count);
+  return std::span(rows).first(hidden_->Visible(context.hidden_at, first, count, rows.data()));
+}
+
+// A slice of text in which hidden rows are empty. A few entries of a dictionary can stand for more text
+// than a column can hold, and a hidden row must not be what makes a query fail.
+Column State::ReadVisibleText(Context& context, size_t slot, uint64_t first, uint32_t count) {
+  auto& reader = context.columns[slot].reader;
+  const auto rows = SelectVisible(context, first, count);
+  Column text;
+  if (rows.empty()) reader.Skip(count, context.levels, context.indices);
+  else text = reader.ReadSelected(count, rows, context.levels, context.indices);
+  const auto spread = [&]<class Offset>() {
+    auto offsets = MutableBuffer::Allocate(budget_, (size_t{count} + 1) * sizeof(Offset));
+    auto* out = reinterpret_cast<Offset*>(offsets.data());
+    size_t next = 0;
+    for (uint32_t row = 0; row <= count; ++row) {
+      out[row] = rows.empty() ? 0 : static_cast<Offset>(StringOffset(text, text.offset + next));
+      next += next < rows.size() && rows[next] == row;
+    }
+    return std::move(offsets).Freeze();
+  };
+  const auto width = plan_.schema().fields[selected_[slot]].type.offset_width();
+  MutableBuffer validity;
+  if (text.validity.size()) {
+    validity = MutableBuffer::Allocate(budget_, (size_t{count} + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    for (size_t i = 0; i < rows.size(); ++i)
+      if (bits::GetBit(reinterpret_cast<const uint8_t*>(text.validity.data()), text.offset + i))
+        validity.data()[rows[i] / 8] |= std::byte(1U << (rows[i] % 8));
+  }
+  return {text.values, std::move(validity).Freeze(), 0, 0,
+          width == 8 ? spread.template operator()<int64_t>() : spread.template operator()<int32_t>(), static_cast<uint8_t>(width)};
+}
+
 // Mark the rows of a new key batch that can still win.
 void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
   ProfileScope filter(work.filter_profile);
@@ -1665,7 +1705,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     context.key_values = {};
   }
   context.output.clear();
-  context.outputs_read = false;
+  context.unread = false;
   if (context.active && context.row == context.end) {
     if (late_search_) {
       // No later survivor will advance this partially consumed filter page.
@@ -1849,7 +1889,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         try {
           if (use_bounds)
             SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection,
-                        context.begin, context.end);
+                        context.begin, context.end, hidden_);
           if (seek && selection.locations.empty()) {
             selection.ranges.emplace_back(context.begin, context.end);
             selection.locations.resize(selected_.size());
@@ -2174,8 +2214,17 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.mask.assign((count + 63) / 64, UINT64_MAX);
       if (count % 64) context.mask.back() >>= 64 - count % 64;
     }
+    if (hides && !deferred) {
+      // Choose the rows before anything is read. Their columns are read when the caller asks for them.
+      const auto visible = SelectVisible(context, first_row, count);
+      context.row += count;
+      context.unread = !visible.empty();
+      if (context.unread) return {ScanStatus::Ready, {}, count, first_row, visible};
+      for (auto& c : eager) c.reader.Skip(count, context.levels, context.indices);
+      return {ScanStatus::Skipped, {}, count, first_row};
+    }
     // A hidden row leaves before the first condition, which might fail on it.
-    if (hides && deferred) hidden_->Clear(context.hidden_at, first_row, count, context.mask);
+    if (hides) hidden_->Clear(context.hidden_at, first_row, count, context.mask);
     for (auto& column : eager) {
       auto& reader = column.reader;
       if (context.encoded_filter && reader.CanFilterStrings()) {
@@ -2188,6 +2237,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         context.filters.push_back(reader.FilterStrings(count, context.levels, terms ? context.mask : context.unused_mask));
       } else if (!deferred && OutputsLength(context.filters.size())) {
         context.filters.push_back(reader.ReadLengths(count, {}, context.levels, context.indices));
+      } else if (hides && plan_.schema().fields[selected_[context.filters.size()]].type.has_byte_offsets()) {
+        context.filters.push_back(ReadVisibleText(context, context.filters.size(), first_row, count));
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     // A top-K without a filter keeps every row until the key is read first.
@@ -2198,14 +2249,6 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     if (!deferred) {
       context.row += count;
-      if (hides) {
-        auto& rows = context.position_matches;
-        if (rows.size() < count) rows.resize(count);
-        const auto visible = hidden_->Visible(context.hidden_at, first_row, count, rows.data());
-        if (!visible) return {ScanStatus::Skipped, {}, count, first_row};
-        context.outputs_read = true;
-        return {ScanStatus::Ready, context.filters, count, first_row, std::span(rows).first(visible)};
-      }
       // Only whole groups certify disjoint interiors for grouped sums. With hidden rows, a group can
       // begin or end without a slice that could say so.
       const bool whole = !context.split && !hidden_;
@@ -2798,7 +2841,7 @@ std::span<const Column> State::ReadOutput(Context& context, uint32_t rows,
 Column State::LengthOutput(Context& context, size_t slot, uint32_t rows,
                            std::optional<std::span<const uint32_t>> selection) {
   auto& reader = context.columns[slot].reader;
-  if (slot >= eager_columns_) return reader.ReadLengths(rows, selection, context.levels, context.indices);
+  if (slot >= eager_columns_ || context.unread) return reader.ReadLengths(rows, selection, context.levels, context.indices);
   const auto& strings = context.filters[slot];
   if (context.encoded_filter && reader.CanFilterStrings()) return reader.GatherLengths(strings, *selection);
   const size_t count = selection ? selection->size() : rows;
@@ -2814,10 +2857,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
   auto& context = contexts_[index];
   auto& output = context.output;
   output.reserve(output_columns_.size());
-  if (context.outputs_read) {
-    for (auto c : output_columns_) output.push_back(context.filters[c]);
-    return {output, false};
-  }
+  const size_t read = context.unread ? 0 : eager_columns_;  // Columns that Next has read.
   bool compact = true;
   if (replay_) {
     const auto& slice = replay_->groups[context.group][context.slice];
@@ -2839,16 +2879,16 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
   if (!saving_ && !selection.empty() && selection.size() < rows) {
     compact = false;
     for (auto c : output_columns_) {
-      if (c >= eager_columns_ && !context.columns[c].reader.CanBorrow(rows)) { compact = true; break; }
+      if (c >= read && !context.columns[c].reader.CanBorrow(rows)) { compact = true; break; }
     }
   }
   if (context.encoded_filter) compact = true;
   for (auto c : output_columns_) {
     if (OutputsLength(c)) {
       output.push_back(LengthOutput(context, c, rows, compact ? std::optional(selection) : std::nullopt));
-    } else if (context.encoded_filter && c < eager_columns_ && context.columns[c].reader.CanFilterStrings()) {
+    } else if (context.encoded_filter && c < read && context.columns[c].reader.CanFilterStrings()) {
       output.push_back(context.columns[c].reader.GatherStrings(context.filters[c], selection));
-    } else if (c < eager_columns_) {
+    } else if (c < read) {
       output.push_back(!compact || selection.size() == rows ? context.filters[c] :
           GatherColumn(budget_, plan_.metadata.schema.fields[selected_[c]], context.filters[c], selection,
                        preserve_storage_));

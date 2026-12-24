@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "memory.h"
+#include "quixote/error.h"
 #include "quixote/parquet.h"
 
 namespace quixote::detail::parquet_scan {

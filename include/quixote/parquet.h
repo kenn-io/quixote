@@ -35,7 +35,7 @@ struct ParquetFile {
   std::string path = {};  // One file, taken as it is written here: no directory and no pattern.
   std::shared_ptr<RandomAccessFile> file = {};
   // Rows that no query sees, such as those that a table format has marked as deleted. The ranges are in
-  // order, not empty, and do not overlap. No condition or expression is evaluated for such a row, and no
+  // order, not empty, and do not overlap. A condition or an expression cannot fail on such a row, and no
   // row count of a profile includes it.
   std::vector<RowRange> hidden = {};
 };

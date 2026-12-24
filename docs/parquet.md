@@ -23,7 +23,9 @@ such a file themselves. Its page index is read on an I/O thread, as for other
 files. Because the file never changes, the scan does not compare versions of it.
 
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
-starts its filter from a mask without them, so no condition is evaluated for them.
+starts its filter from a mask without them, and does not expand their text from a
+dictionary. A test of a whole dictionary can include values that only they use. It
+leaves a value that fails to the rows, as it does without hidden rows.
 A row group or a long run of hidden rows is skipped without decoding. In a profile,
 `rows_in`, `rows_out`, the rows of join filters and the rows of a span leave
 hidden rows out. The number of row groups and pages describes the file as it is.

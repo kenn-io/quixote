@@ -3,6 +3,7 @@
 #include "file_metadata.h"
 #include "arrow_schema.h"
 #include "compact_reader.h"
+#include "hidden_rows.h"
 #include "integer.h"
 #include "kernels_ext.h"
 #include "file.h"
@@ -579,7 +580,8 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
 void SelectPages(const File& file, const FileLayout& layout, const RowGroup& group,
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit) {
+                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
+                 const HiddenRows* hidden) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -639,7 +641,8 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
       if (low <= high && !key.filter->MayMatchRange(low, high)) match = false;
     }
-    if (static_match && !match) runtime_pruned += rows;
+    if (static_match && !match)
+      runtime_pruned += rows - (hidden ? hidden->Count(group.ordinal + start, group.ordinal + end) : 0);
     if (match) {
       if (!out.ranges.empty() && out.ranges.back().second == start) out.ranges.back().second = end;
       else out.ranges.emplace_back(start, end);

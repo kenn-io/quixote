@@ -48,7 +48,7 @@ inline std::vector<std::string> Rows(const Table& table) {
         row += c ? "|" : "";
         if (column.validity.size() && !(std::to_integer<unsigned>(column.validity.data()[at / 8]) >> (at % 8) & 1)) {
           row += "null";
-        } else if (type == Type::Utf8) {
+        } else if (type.is_text()) {
           row += *detail::StringAt(column, r);
         } else {
           CHECK(type == Type::Int64 || type == Type::Float64);

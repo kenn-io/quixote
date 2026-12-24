@@ -10,6 +10,7 @@
 #include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
+class HiddenRows;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
 struct IndexBlock {
@@ -153,7 +154,8 @@ bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_
                    int64_t rows, std::pmr::vector<PageLocation>&);
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end);
+                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
+                 const HiddenRows* hidden = nullptr);
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,

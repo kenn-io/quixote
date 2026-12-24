@@ -82,10 +82,10 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, {
 ```
 
 Rows count from 0 in each file, and the end of a range is not in it. The ranges are in order
-and do not overlap. A query gives what it would give if the file did not have these rows. No
-condition sees them, so a value that cannot be cast does no harm in such a row, and the row
-counts of `EXPLAIN ANALYZE` and of a profile leave them out. Each range takes 16 bytes of
-memory, so a million single rows take 16 MB.
+and do not overlap. A query gives what it would give if the file did not have these rows. A value
+that cannot be cast does no harm in such a row, and the row counts of `EXPLAIN ANALYZE` and of
+a profile leave them out. Each range takes 16 bytes of memory, so a million single rows take
+16 MB. This memory does not count toward `memory_limit`.
 
 This part of the interface is experimental.
 

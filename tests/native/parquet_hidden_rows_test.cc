@@ -5,7 +5,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
-#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -42,8 +42,8 @@ const Pattern kPatterns[] = {
     QUIXOTE_PATTERN(id >= 0),
 };
 
-// For one large group, whose parts begin at multiples of 12,500 with 16 threads and of 50,000 with 4.
-const Pattern kBorders = QUIXOTE_PATTERN(((id + 700) % 12500 - 1400) * (id * 7919 % 100 - 1) < 0);
+// For one large group, whose parts begin at multiples of 50,000. The first rows of each part are hidden.
+const Pattern kBorders = QUIXOTE_PATTERN(((id + 700) % 12500 - 1400) * ((id * 7919 + 50) % 100 - 1) < 0);
 
 // The hidden rows among those from `first` to `last`, counted from `first`. Some ranges touch.
 std::vector<RowRange> Hidden(const Pattern& pattern, int64_t first, int64_t last) {
@@ -71,6 +71,7 @@ std::string Data(std::string_view hidden, int64_t first, int64_t last, bool with
       " CASE WHEN gone THEN 5000000000 + f.id % 3 ELSE f.id % 50 END AS big,"
       " CASE WHEN gone THEN 'hidden' ELSE 'tag' || CAST(f.id % 13 AS VARCHAR) END AS s,"
       " CASE WHEN gone THEN 'hidden' || CAST(f.id AS VARCHAR) ELSE 'text' || CAST(f.id * 31 AS VARCHAR) END AS w,"
+      " CASE WHEN gone THEN 'hidden' WHEN f.id % 5 = 0 THEN NULL ELSE 'may' || CAST(f.id % 9 AS VARCHAR) END AS o,"
       " CAST(CASE WHEN gone THEN 77777 ELSE f.id % 997 END AS DECIMAL(12, 2)) AS p,"
       " CAST(CASE WHEN gone THEN 77 ELSE f.id % 50 END AS DECIMAL(12, 2)) AS q,"
       " CASE WHEN gone THEN -1e9 ELSE CAST(f.id AS DOUBLE) / 3 END AS d,"
@@ -89,7 +90,7 @@ const char* const kQueries[] = {
     "SELECT sum(strlen(w)), sum(strlen(s)) FROM t WHERE k < 500 AND strlen(x) = 1",
     "SELECT id, g, k, x, y, big, s, w, CAST(p AS DOUBLE), d, len(l), l[1], st.n, st.t FROM t ORDER BY id",
     "SELECT sum(CAST(x AS BIGINT)), sum(CAST(y AS BIGINT)), max(CAST(CAST(big AS INTEGER) AS BIGINT)) FROM t",
-    "SELECT id, CAST(y AS BIGINT) FROM t",
+    "SELECT id, CAST(y AS BIGINT), o FROM t",
     // A condition of every kind.
     "SELECT count(*), sum(id) FROM t WHERE CAST(x AS INTEGER) > 3",
     "SELECT count(*), sum(id) FROM t WHERE CAST(y AS INTEGER) % 5 = 1",
@@ -103,6 +104,8 @@ const char* const kQueries[] = {
     "SELECT count(*), sum(id) FROM t WHERE big IN (1, 5, 7, 49)",
     "SELECT count(*), sum(id) FROM t WHERE k > d",
     "SELECT count(*), sum(id) FROM t WHERE length(w) > 8",
+    "SELECT id, o, w FROM t WHERE o < s OR y || 'x' = CAST(id * 3 AS VARCHAR) || o",
+    "SELECT count(*), count(o), max(o) FROM t WHERE coalesce(o, w) > s",
     "SELECT id, l[1], st.t FROM t WHERE len(l) = 3 AND st.n % 3 = 1",
     // Sums that read the filter together with the values.
     "SELECT CAST(sum(p * q) AS DOUBLE) FROM t WHERE id >= 1000 AND id < 9000 AND p BETWEEN 10 AND 500 AND q < 24",
@@ -113,6 +116,7 @@ const char* const kQueries[] = {
     "SELECT id, k, w, s FROM t ORDER BY k DESC NULLS FIRST, id LIMIT 7 OFFSET 2",
     "SELECT id, w, x, l[1], st.n FROM t ORDER BY w LIMIT 5",
     "SELECT id, w, y, d FROM t ORDER BY id LIMIT 3",
+    "SELECT id, w, y, d FROM t ORDER BY id DESC LIMIT 3",
     "SELECT id, d FROM t ORDER BY d LIMIT 3",
     "SELECT id, w, y FROM t WHERE s <> 'tag5' AND CAST(x AS INTEGER) < 6 ORDER BY k NULLS LAST, id LIMIT 5",
     // Groups.
@@ -144,15 +148,18 @@ std::pair<uint64_t, uint64_t> ScannedRows(const QueryProfile& profile) {
   return {in, out};
 }
 
+std::set<std::string> operators;  // Of all queries so far.
 struct Answer { std::vector<std::string> rows; std::pair<uint64_t, uint64_t> scanned; };
 Answer Ask(Session& session, std::string_view sql, ExecutionOptions options = {}) {
   options.profile = true;
   try {
     const auto table = session.Sql(std::string(sql)).Collect(options);
-    Answer answer{Rows(table), ScannedRows(*table.profile())};
+    const auto profile = *table.profile();
+    Answer answer{Rows(table), ScannedRows(profile)};
+    for (const auto& op : profile.operators) operators.insert(op.name);
     // Only a sort at the end promises an order.
-    if (sql.rfind("ORDER BY") == std::string_view::npos || sql.rfind("ORDER BY") < sql.rfind(')'))
-      std::ranges::sort(answer.rows);
+    const auto order = sql.rfind("ORDER BY"), close = sql.rfind(')');
+    if (order == std::string_view::npos || (close != std::string_view::npos && order < close)) std::ranges::sort(answer.rows);
     return answer;
   } catch (const std::exception& error) {
     throw std::runtime_error(std::string(sql) + ": " + error.what());
@@ -213,9 +220,12 @@ void EveryQueryLeavesThemOut() {
       }
     }
   }
+  // Some of the queries look up the other columns of the best rows at the end.
+  CHECK(operators.contains("Fetch") && operators.contains("RankGather"));
 }
 // The rows of one large group are divided among the threads. Ranges of hidden rows cross each border.
 void SplitRowGroups() {
+  for (const int64_t border : {50000, 100000, 150000}) CHECK(kBorders.hidden(border - 1) && kBorders.hidden(border));
   Folder folder;
   Session session(MakeTestRuntime({16, 2, 1 << 30}));
   const auto data = [](bool without) {
@@ -237,7 +247,7 @@ void SplitRowGroups() {
     session.RegisterQuery("t", given);
     for (const size_t contexts : {1, 4, 16}) {
       const auto profile = *session.Sql(sql).Collect({.max_contexts = contexts, .profile = true}).profile();
-      CHECK((contexts == 1) == std::ranges::none_of(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; }));
+      CHECK(std::ranges::count_if(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; }) == (contexts == 1 ? 0 : 4));
       Expect(Ask(session, sql, {.max_contexts = contexts}), want, sql, std::to_string(contexts) + " contexts");
     }
   }
@@ -263,6 +273,23 @@ void UnevenPages() {
       }
     }
   }
+}
+
+// The text of the hidden rows alone is more than a column can hold.
+void LongTextInHiddenRows() {
+  Session session(MakeTestRuntime({1, 1, 512 << 20}));
+  const auto path = fixtures + "/arrow-long-dictionary-text.parquet";
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = {{1, 32768}}}}));
+  const std::pair<std::string, std::string> cases[]{
+      {"SELECT y FROM t", "a"},
+      {"SELECT id, y FROM t WHERE y <> CAST(id AS VARCHAR)", "0|a"},
+      {"SELECT max(y), count(*) FROM t", "a|1"},
+      {"SELECT sum(strlen(y)) FROM t", "1"},
+      {"SELECT y, count(*) FROM t WHERE y || CAST(id AS VARCHAR) = 'a0' GROUP BY y", "a|1"}};
+  for (const auto& [sql, row] : cases) CHECK(Ask(session, sql, {.memory_limit = 6 << 20}).rows == std::vector<std::string>{row});
+  auto stream = session.Sql("SELECT y FROM t").Stream();
+  const auto batch = stream.Next();
+  CHECK(batch && batch->num_rows() == 1 && !stream.Next());
 }
 
 // Two versions of a table read one file. The second scan can take over the rows that the first one has
@@ -349,6 +376,22 @@ void WhatAProfileShows() {
   }
 }
 
+// Join keys rule out whole pages by the page index, which counts the rows of these pages.
+void WhatAJoinFilterCounts() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 1000)", {.row_group_rows = 1000, .page_rows = 100});
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = {{1, 50}, {960, 962}}}}));
+  const auto table = session.Sql("SELECT count(*), sum(id) FROM t WHERE id IN (SELECT range FROM range(950, 1000))").Collect({.profile = true});
+  CHECK(Rows(table) == std::vector<std::string>{"48|46804"});
+  const auto profile = *table.profile();
+  for (const auto& op : profile.operators) {
+    if (op.name != "ParquetScan") continue;
+    CHECK(op.pages_total == 10 && op.pages_pruned == 9);
+    CHECK(op.rows_in == 949 && op.runtime_filter_rows_in == 949 && op.runtime_filter_rows_pruned == 901);
+  }
+}
+
 void MistakesAreErrors() {
   Folder folder;
   Session session(MakeTestRuntime());
@@ -374,9 +417,11 @@ int main(int argc, char** argv) {
       {"every query", EveryQueryLeavesThemOut},
       {"split row groups", SplitRowGroups},
       {"uneven pages", UnevenPages},
+      {"long text", LongTextInHiddenRows},
       {"two versions", TwoVersionsOfOneFile},
       {"small memory", SmallMemoryAndStreams},
       {"profile", WhatAProfileShows},
+      {"join filter", WhatAJoinFilterCounts},
       {"mistakes", MistakesAreErrors},
   };
   int failed = 0;
