@@ -311,13 +311,16 @@ struct StatementState {
   }
 };
 
-// Counts as work that ConnectionCancel can stop.
+// Counts as work of a connection that ConnectionCancel can stop. As in Operation, a cancel that sees it
+// also advances the epoch past it, even if the session has no statement to cancel yet.
 struct Busy {
-  explicit Busy(std::atomic<int64_t>& count) : count(count) { ++count; }
-  ~Busy() { --count; }
+  explicit Busy(ConnectionState& conn) : conn(conn), epoch(conn.cancel_epoch->load()) { ++*conn.busy; }
+  ~Busy() { --*conn.busy; }
   Busy(const Busy&) = delete;
   Busy& operator=(const Busy&) = delete;
-  std::atomic<int64_t>& count;
+  bool Cancelled() const { return conn.cancel_epoch->load() != epoch; }
+  ConnectionState& conn;
+  const uint64_t epoch;
 };
 
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
@@ -1447,8 +1450,9 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
-    const Busy busy(*conn->busy);
+    const Busy busy(*conn);
     const auto found = detail::ActiveStatement::Plan(*conn->session, [&](const detail::ActiveStatement& statement) {
+      if (busy.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "table lookup was cancelled");
       const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
       const auto folded_name = detail::FoldAscii(name);
       const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};
