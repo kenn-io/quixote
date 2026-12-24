@@ -94,8 +94,15 @@ uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns) {
     const auto& col = Columns(batch)[c];
     uint64_t largest = 0;
     if (type.has_byte_offsets()) {
-      for (uint64_t i = col.offset; i < col.offset + batch.num_rows(); ++i)
-        largest = std::max<uint64_t>(largest, StringOffset(col, i + 1) - StringOffset(col, i));
+      // Other threads of the join can wait for this loop, so it makes no calls.
+      auto longest = [&, rows = batch.num_rows()]<class Offset>() {
+        const auto* offsets = col.offsets.data();
+        Offset most = 0;
+        for (uint64_t i = col.offset; i < col.offset + rows; ++i)
+          most = std::max<Offset>(most, LoadOffset<Offset>(offsets, i + 1) - LoadOffset<Offset>(offsets, i));
+        return static_cast<uint64_t>(most);
+      };
+      largest = col.offset_width == 8 ? longest.template operator()<int64_t>() : longest.template operator()<int32_t>();
       largest += 1 + col.offset_width;
     } else {
       for (uint64_t i = 0; i < batch.num_rows(); ++i) largest = std::max(largest, ColumnRangeBytes(type, col, i, 1));
@@ -2408,6 +2415,7 @@ class GraceJoin {
       // Publish outer and membership rows only after all matches for this
       // frame, and only once all build chunks have contributed their hits.
       if (!part.build_rows && TrackMatchedLeft(plan_.type)) {
+        if (!unmatched_) SizePairs(others_);
         p.result.clear();
         auto next = unmatched_;
         while (next < left_hits_.size() && p.result.size() < others_.pairs) {
@@ -2432,7 +2440,6 @@ class GraceJoin {
       left_hits_.swap(read_hits_);
       position_ = published_ = unmatched_ = 0;
       SizePairs(matches_);
-      if (TrackMatchedLeft(plan_.type)) SizePairs(others_);
       probing_ = true;
       q.Wake();
       if (contexts_ > 1 && !Pressure(0)) return ReadProbe(q, index, part);
