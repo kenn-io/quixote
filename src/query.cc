@@ -4,6 +4,7 @@
 #include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
+#include "utf8.h"
 #include "timeseries/asof_join.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -91,12 +92,14 @@ uint64_t Times(uint64_t a, uint64_t b) {
 // What a query over tables can give its threads to do, at most.
 class RowLimits {
  public:
+  explicit RowLimits(size_t contexts) : contexts_(contexts) {}
   struct Limits {
     uint64_t rows, most;  // that a part gives, and that any step inside it gives or tests
     // Into how many pieces the work is divided. A bound for rows is a bad measure for threads: 3,000 by 3,000
     // rows can become 9 million, but the join hands out its left side in pieces of 4,096 rows, so one thread
     // does it all. 63 others that look for work made that six times slower.
     uint64_t pieces;
+    uint64_t texts;  // batches that are work for a thread of their own, however few rows they have
   };
   // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
   // not known here, and a function of the host may wait, so that other threads have to go on.
@@ -109,6 +112,7 @@ class RowLimits {
     if (input.table) {
       out.rows = input.table->num_rows();
       out.pieces = Pieces(out.rows, 4096);
+      out.texts = Texts(*input.table);
     } else if (input.join) {
       const auto left = Of(*input.join->left.input, *input.join->left.plan);
       if (!left) return {};
@@ -120,7 +124,8 @@ class RowLimits {
       if (!left) return {};
       const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
       if (!right) return {};
-      out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces)};
+      out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces),
+             Plus(left->texts, right->texts)};
     } else {
       return {};
     }
@@ -144,9 +149,25 @@ class RowLimits {
 
  private:
   static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
+  // The offsets tell how much text a batch has, without reading it.
+  uint64_t Texts(const Table& table) const {
+    const auto& fields = table.schema().fields;
+    uint64_t batches = 0, bytes = 0, pieces = 0;
+    for (const auto& batch : table.batches()) {
+      if (!batch.num_rows()) continue;
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (!fields[i].type.has_byte_offsets()) continue;
+        const auto& column = Columns(batch)[i];
+        bytes += StringOffset(column, column.offset + batch.num_rows()) - StringOffset(column, column.offset);
+      }
+      pieces = std::min(++batches, bytes / kTextPerContext);
+      if (pieces >= contexts_) break;
+    }
+    return pieces;
+  }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);
-    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces)};
+    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
     switch (join.type) {
       case JoinType::Inner: case JoinType::Cross: break;
       case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
@@ -162,7 +183,7 @@ class RowLimits {
     }
     return out;
   }
-  size_t parts_left_ = 4096;
+  size_t contexts_, parts_left_ = 4096;
 };
 }  // namespace
 
@@ -174,11 +195,11 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
     return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
   };
   if (data.input->table) return enough(data.input->table->num_rows(), kRowsPerContext);
-  if (const auto limits = RowLimits().Of(*data.input, *data.plan)) {
-    const uint64_t rows_per_context = RowsPerContext();
+  if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
+    const uint64_t all = contexts, rows_per_context = RowsPerContext();
     // Tests want contexts that race, also those that find nothing to do.
     if (rows_per_context == kRowsPerContext) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
-    return enough(limits->most, rows_per_context);
+    return std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
   }
   return contexts;
 }

@@ -1219,7 +1219,7 @@ void JoinsAndUnionsInTestsRunOnAllThreads() {
 
 void QueriesOverFewRowsTakeFewThreads() {
   auto runtime = MakeTestRuntime({8, 1, 64 << 20});
-  const uint64_t in_tests = detail::RowsPerContext().exchange(32768);
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
   Session session(runtime, 32 << 20);
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   const auto table = [&](size_t rows) {
@@ -1296,6 +1296,34 @@ void QueriesOverFewRowsTakeFewThreads() {
   for (int i = 0; i < 60; ++i) twice = twice.UnionAll(twice);
   CHECK(contexts(twice) == 8);
   CHECK(join(few, few).Collect().num_rows() == 10000);
+  detail::RowsPerContext() = in_tests;
+}
+
+// A row can hold a whole document, and few of them can be much work. A batch of few rows goes to one thread.
+void LongTextsTakeThreadsForFewRows() {
+  auto runtime = MakeTestRuntime({8, 1, 64 << 20});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  Session session(runtime, 32 << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"s", Type::Utf8, true}}};
+  const std::array<int64_t, 2> keys{1, 2};
+  // Two rows in each batch. The first one has the text, the second one has none.
+  const auto table = [&](size_t batches, uint64_t bytes) {
+    const std::string text(bytes, 'a');
+    const std::vector<Column> columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(keys)))},
+                                      MakeStrings(budget, 2, 4, [&](size_t i) { return i ? StringValue{} : StringValue{text}; })};
+    return session.FromTable(Table::FromBatches(schema, std::vector<Batch>(batches, MakeBatch(budget, schema, 2, columns))));
+  };
+  const auto contexts = [](const Query& query, ExecutionOptions options = {}) {
+    return detail::InputContexts(detail::QueryAccess::Data(query), options);
+  };
+  const auto one = table(1, detail::kTextPerContext), three = table(3, detail::kTextPerContext), small = table(3, 10);
+  CHECK(contexts(one.UnionAll(one)) == 2 && contexts(three.UnionAll(one)) == 4 && contexts(small.UnionAll(small)) == 1);
+  CHECK(contexts(one.Join(small, {"x"}, {"x"})) == 1 && contexts(small.Join(three, {"x"}, {"x"}).Limit(1)) == 3);
+  // One batch with much text is still work for one thread, and many batches with little are, too.
+  const auto large = table(1, 3 * detail::kTextPerContext), quarters = table(4, detail::kTextPerContext / 4);
+  CHECK(contexts(large.UnionAll(small)) == 1 && contexts(quarters.UnionAll(quarters)) == 2);
+  CHECK(contexts(three.UnionAll(three), {.max_contexts = 2}) == 2);
   detail::RowsPerContext() = in_tests;
 }
 
@@ -3604,6 +3632,7 @@ int main() {
     ExpressionScratchBudget();
     JoinsAndUnionsInTestsRunOnAllThreads();
     QueriesOverFewRowsTakeFewThreads();
+    LongTextsTakeThreadsForFewRows();
     UnionSourceLifetime();
     SelfJoinOfAStreamUnderAUnion();
     for (const std::size_t workers : {1, 2, 4}) RowsArriveWhileASharedPartReads(workers);
