@@ -348,6 +348,13 @@ def test_kept_queries_count_only_for_the_same_setup(tmp_path: Path, monkeypatch)
         with pytest.raises(SystemExit):
             suite.main()
     assert seen == [[], ["Q1"], [], [], [], [], ["Q6"]]
+    # The same number of other cores.
+    monkeypatch.setattr(suite, "physical_cores", lambda node: cores)
+    for cores in ([0, 1], [0, 1], [2, 3]):
+        sys.argv[sys.argv.index("--pin") + 1] = "physical"
+        with pytest.raises(SystemExit):
+            suite.main()
+    assert seen[7:] == [[], ["Q8"], []]
 
 
 def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):
