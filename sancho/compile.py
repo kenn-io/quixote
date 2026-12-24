@@ -9,6 +9,7 @@ only the compiler sees, and is sorted only where the sequence matters.
 """
 from __future__ import annotations
 
+import functools
 import itertools
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -69,7 +70,7 @@ class Compiled:
     sort: list[tuple[str, bool]] = field(default_factory=list)
     unique: bool = False  # No two rows are the same in series and order.
     steady: bool = True  # Whether the rows come in the same order on every run.
-    reach: dict[str, tuple[int, int]] = field(default_factory=dict)  # Of its instants and dates.
+    reach: Callable[[str], tuple[int, int] | None] = lambda name: None  # The least and largest value of an instant or a date.
 
 
 @dataclass
@@ -87,6 +88,8 @@ class Compiler:
         self.parameters = parameters or {}
         self.done: dict[TableInfo, Compiled] = {}
         self.checks: list[tuple[str, qe.Query]] = []  # A message, and a query that finds rows only if something is wrong.
+        self.opened = 0  # Counts the tables that were opened for the table that is being made,
+        self.numbered: set[int] = set()  # and says which of them need numbered rows.
 
     # Running
 
@@ -108,8 +111,28 @@ class Compiler:
 
     def table(self, table: TableInfo) -> Compiled:
         if table not in self.done:
-            self.done[table] = (self.input(table) if table.kind == "input" else self.union(table) if table.kind == "union" else Maker(self, table).make())
+            if table.kind in ("input", "union"):
+                self.done[table] = self.input(table) if table.kind == "input" else self.union(table)
+            else:
+                self.done[table] = self.make(table)
         return self.done[table]
+
+    def make(self, table: TableInfo) -> Compiled:
+        """Makes a table, and again if it turns out that the rows of one that it reads must be numbered."""
+        for other in table.uses:
+            self.table(other)
+        checks, outer = len(self.checks), (self.opened, self.numbered)
+        self.numbered = set()
+        while True:
+            self.opened = 0
+            try:
+                made = Maker(self, table).make()
+            except NeedsNumbers as need:
+                self.numbered.add(need.args[0])
+                del self.checks[checks:]
+                continue
+            self.opened, self.numbered = outer
+            return made
 
     # Sources
 
@@ -132,16 +155,18 @@ class Compiler:
         if table.key:
             twice = query.group_by(list(table.key), [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
             self.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.key)})", twice))
-        reach = {}
-        times = [name for name, column in table.columns.items() if column.type.name in ("instant", "date")]
-        if times:
-            limits = query.select(*(getattr(qe.col(name), f)().alias(f"{f} {name}") for name in times for f in ("min", "max"))).collect().to_arrow()
-            for name in times:
-                low, high = (limits.column(f"{f} {name}")[0] for f in ("min", "max"))
-                if low.is_valid:
-                    reach[name] = tuple(value.cast(pa.int32()).as_py() if pa.types.is_date32(value.type) else value.as_py() for value in (low, high))
-                else:
-                    reach[name] = (0, 0)
+
+        @functools.cache
+        def reach(name: str) -> tuple[int, int] | None:
+            """Reads the column once, and only if a time zone asks for it."""
+            if table.columns[name].type.name not in ("instant", "date"):
+                return None
+            limits = query.select(qe.col(name).min().alias("low"), qe.col(name).max().alias("high")).collect().to_arrow()
+            low, high = (limits.column(end)[0] for end in ("low", "high"))
+            if not low.is_valid:
+                return 0, 0
+            return tuple(value.cast(pa.int32()).as_py() if pa.types.is_date32(value.type) else value.as_py() for value in (low, high))
+
         return Compiled(query, [*((name, False) for name in table.series), *table.order], reach=reach)
 
     @staticmethod
@@ -164,7 +189,7 @@ class Compiler:
         return query.select(*columns)
 
     def union(self, table: TableInfo) -> Compiled:
-        parts, reach = [], {}
+        parts, made = [], []
         for source in table.sources:
             compiled = self.table(source)
             query = compiled.query
@@ -177,9 +202,12 @@ class Compiler:
                     value = value.cast(engine_type(column.type))
                 columns.append(value.alias(name))
             parts.append(query.select(*columns))
-            for name, (low, high) in compiled.reach.items():
-                before = reach.get(name, (low, high))
-                reach[name] = min(low, before[0]), max(high, before[1])
+            made.append(compiled)
+
+        def reach(name: str) -> tuple[int, int] | None:
+            found = [compiled.reach(name) for compiled in made]
+            return None if None in found else (min(low for low, _ in found), max(high for _, high in found))
+
         return Compiled(qe.union_all(parts), [*((name, False) for name in table.series), *table.order], reach=reach)
 
     @staticmethod
@@ -200,14 +228,25 @@ class Frame:
         self.equations: dict[str, Expr] = {}
         self.finished: dict[str, str] = {}  # Fingerprints of windows and aggregates, and their columns.
         self.rows: dict[str, tuple[dict[str, str], str | None]] = {}  # Picked rows: their columns, and whether they are there.
-        self.reach: dict[str, tuple[int, int]] = {}
+        self.reach: dict[str, Callable[[], tuple[int, int] | None]] = {}  # By column; asked only if a time zone needs it.
         self.series: list[str] = []
         self.order: list[tuple[str, bool]] = []
-        self.ties: list[tuple[str, bool]] = []  # Decide between rows that are the same in series and order.
+        self.further: list[tuple[str, bool]] | None = None  # What decides between such rows before their number does.
+        self._ties: list[tuple[str, bool]] = []
         self.mixed = False  # Whether such rows may have changed places. If not, their place decides as well.
         self.group: list[str] | None = None  # The columns of the group keys.
         self.before: list[tuple[str, bool]] = []
+        self.identity: tuple[int, list] | None = None  # The number of an opened table.
         self.moved = False  # Whether the rows can come in another order on another run.
+
+    @property
+    def ties(self) -> list[tuple[str, bool]]:
+        """What decides between rows that are the same in series and order. Asks for numbered rows if it needs them."""
+        return self._ties if self.further is None else [*self.further, (self.numbered(), False)]
+
+    @ties.setter
+    def ties(self, ties: list[tuple[str, bool]]) -> None:
+        self._ties, self.further = ties, None
 
     # Columns
 
@@ -249,16 +288,21 @@ class Frame:
         if e.row.kind == "own":
             if e.name not in self.own:
                 self.own[e.name] = self.column(self.equations[e.name])
-                self.reach[self.own[e.name]] = self.reach_of(self.equations[e.name])
+                self.remember_reach(self.own[e.name], self.equations[e.name])
             return self.own[e.name]
         return (self.sources[e.row.index] if e.row.kind == "source" else self.bound[e.row.number])[e.name]
 
     def reach_of(self, e: Expr) -> tuple[int, int] | None:
         def column(c: Column):
             if c.row.kind == "bound" and c.row.number not in self.bound:
-                return self.compiler.table(c.row.table).reach.get(c.name) if c.row.table is not None else None
-            return self.reach.get(self.where(c))
+                return self.compiler.table(c.row.table).reach(c.name) if c.row.table is not None else None
+            found = self.reach.get(self.where(c))
+            return found() if found else None
         return reach_of(e, column)
+
+    def remember_reach(self, column: str, e: Expr) -> None:
+        if e.type.name in ("instant", "date") and column not in self.reach:
+            self.reach[column] = functools.cache(lambda: self.reach_of(e))
 
     # Expressions
 
@@ -615,8 +659,10 @@ class Frame:
 
     def numbered(self) -> str:
         """A column that tells the rows apart."""
-        if "number" not in self.finished:  # Only in groups; other frames begin with it.
-            self.finished["number"] = self.number([(name, False) for name in self.group or []])
+        if "number" not in self.finished:
+            if self.identity is not None:
+                raise NeedsNumbers(self.identity[0])
+            self.finished["number"] = self.number(self.ties if self.group is None else [(name, False) for name in self.group])
         return self.finished["number"]
 
     def inherit(self, other: Frame) -> None:
@@ -759,7 +805,8 @@ class Frame:
     def copy(self) -> Frame:
         frame = Frame(self.compiler, self.query, self.columns)
         frame.inherit(self)
-        frame.order, frame.ties, frame.group, frame.mixed = self.order, self.ties, self.group, self.mixed
+        frame.order, frame.group, frame.mixed, frame.identity = self.order, self.group, self.mixed, self.identity
+        frame._ties, frame.further = self._ties, self.further
         return frame
 
     # Rows of other tables
@@ -893,7 +940,7 @@ class Frame:
         time = qe.col(names[table.time])
         if table.clock.name == "date":
             from .scalar import day_plus
-            low, high = self.compiler.table(table).reach.get(table.time) or (-10**6, 10**6)
+            low, high = self.compiler.table(table).reach(table.time) or (-10**6, 10**6)
             time = day_plus(time, zone(table.clock.zone).end, (low, high))
         return time + table.delay
 
@@ -983,7 +1030,7 @@ class Frame:
 
     def whole_order(self) -> list[tuple[str, bool]]:
         """The order of the rows, with every tie decided by a column."""
-        return [*self.order, *self.ties, (self.finished["number"], False)]
+        return [*self.order, *self.ties, (self.numbered(), False)]
 
     @staticmethod
     def keep_last(pairs: Frame, me: str, order: list[tuple[str, bool]], count: int) -> None:
@@ -1070,7 +1117,8 @@ class Frame:
         """All rows with the same keys: a group for each key, and a join."""
         other = found.other
         other.group = [b for _, b, _ in found.equal]
-        other.ties = [*other.ties, (other.finished["number"], False)]
+        if any(e.function in IN_ORDER or e.distinct for e in nodes):
+            other.ties = [*other.ties, (other.numbered(), False)]
         pieces = [other.group_piece(e) for e in nodes]
         names = [[new_name("g") for _ in piece.parts] for piece in pieces]
         parts = [part.alias(name) for piece, mine in zip(pieces, names) for part, name in zip(piece.parts, mine)]
@@ -1249,6 +1297,10 @@ def floor_to(x: qe.Expr, size: int) -> qe.Expr:
     return x - floor_mod(x, size)
 
 
+def members_reach(frame: Frame, ends: Call) -> tuple[int, int] | None:
+    return frame.reach_of(ends)
+
+
 def walk_all(exprs: Iterable[Expr]) -> Iterable[Expr]:
     for e in exprs:
         yield from walk(e)
@@ -1293,11 +1345,17 @@ def open_table(compiler: Compiler, table: TableInfo) -> tuple[Frame, dict[str, s
     hidden = [name for name, _ in compiled.sort if name not in table.columns]
     names = {name: new_name(name) for name in [*table.columns, *hidden]}
     frame = Frame(compiler, compiled.query.select(*(qe.col(name).alias(new) for name, new in names.items())), names.values())
-    frame.reach = {names[name]: reach for name, reach in compiled.reach.items()}
+    frame.reach = {names[name]: functools.partial(compiled.reach, name) for name, column in table.columns.items() if column.type.name in ("instant", "date")}
     frame.before = [(names[name], down) for name, down in compiled.sort]
-    # The engine drops this column again if nothing reads it.
-    frame.finished["number"] = frame.number([] if compiled.steady else frame.before)
+    frame.identity = compiler.opened, [] if compiled.steady else list(frame.before)
+    if compiler.opened in compiler.numbered:
+        frame.finished["number"] = frame.number(frame.identity[1])
+    compiler.opened += 1
     return frame, {name: names[name] for name in table.columns}
+
+
+class NeedsNumbers(Exception):
+    """Something needs the numbers of the rows of a table, and they can only be given when it is opened."""
 
 
 class Maker:
@@ -1315,7 +1373,7 @@ class Maker:
         everything = [*(e for _, e in table.equations), *table.having, *(e for e, _ in table.sort), *(e for e, _ in table.expects)]
         for _, name, value, _ in table.roles:
             frame.own[name] = frame.column(value)
-            frame.reach[frame.own[name]] = frame.reach_of(value)
+            frame.remember_reach(frame.own[name], value)
         if table.stated_key:
             twice = frame.query.group_by([frame.own[name] for name in table.key], [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
             self.compiler.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.key)})", twice))
@@ -1326,8 +1384,7 @@ class Maker:
             same = (source.series, source.order) == (table.series, table.order)
             known = {*frame.series, *(name for name, _ in frame.order)} if same else set()
             further = [key for key in frame.before if key[0] not in known]
-            frame.ties = [*further, (frame.finished["number"], False)]
-            frame.mixed = bool(further)
+            frame.further, frame.mixed = further, bool(further)
         elif table.kind == "group" and not frame.order:
             frame.ties = [(name, False) for name in frame.group]
             frame.mixed = True
@@ -1335,7 +1392,7 @@ class Maker:
         for name, value in table.equations:
             if name not in frame.own:
                 frame.own[name] = frame.column(value)
-                frame.reach[frame.own[name]] = frame.reach_of(value)
+                frame.remember_reach(frame.own[name], value)
         for condition, line in table.expects:
             wrong = frame.query.filter(~qe.coalesce(frame.get(condition), False))
             self.compiler.checks.append((f"line {line}: `expect` is not true for a row of {table.name}", wrong))
@@ -1383,8 +1440,12 @@ class Maker:
             names.setdefault(frame.own[name], name)
         hidden = [column for column, _ in keys if column not in names]
         query = frame.query.select(*(qe.col(frame.own[name]).alias(name) for name in table.columns), *hidden)
-        reach = {name: frame.reach[frame.own[name]] for name in table.columns
-                 if frame.reach.get(frame.own[name]) and table.columns[name].type.name in ("instant", "date")}
+        own, reaches = dict(frame.own), dict(frame.reach)
+
+        def reach(name: str) -> tuple[int, int] | None:
+            found = reaches.get(own[name])
+            return found() if found else None
+
         return Compiled(query, [(names.get(column, column), down) for column, down in keys], unique and not sort, steady, reach)
 
     # Steps 1 and 2
@@ -1394,7 +1455,7 @@ class Maker:
         frame.sources = [names]
         frame.moved = not self.compiler.table(self.table.sources[0]).steady
         if self.table.is_group:  # The members keep the sequence of the source.
-            frame.order, frame.ties = frame.before, [(frame.finished["number"], False)]
+            frame.order, frame.further = frame.before, []
         self.where(frame)
         return frame
 
@@ -1430,7 +1491,7 @@ class Maker:
         frames, sequence = [], []
         for index in (0, 1):
             frame, names = open_table(self.compiler, table.sources[index])
-            sequence += [*frame.before, (frame.finished["number"], False)]
+            sequence += [*frame.before, (frame.numbered(), False)]
             frames.append((frame, names))
         (left, left_names), (right, right_names) = frames
         left.sources = [left_names, right_names]
@@ -1470,7 +1531,7 @@ class Maker:
         table, grid = self.table, self.table.grid
         frame, names = open_table(self.compiler, table.sources[0])
         frame.sources = [names]
-        sequence = [*frame.before, (frame.finished["number"], False)]
+        sequence = [*frame.before, (frame.numbered(), False)]
         begin, stop = frame.column(grid.begin), frame.column(grid.stop)
         a, b = qe.col(begin), qe.col(stop)
         if isinstance(grid.step, int):
@@ -1493,9 +1554,8 @@ class Maker:
         name = frame.add(point, grid.name)
         frame.filter(qe.col(name) <= b if grid.closed else qe.col(name) < b)
         frame.own[grid.name] = name
-        low, high = frame.reach_of(grid.begin), frame.reach_of(grid.stop)
-        if low and high:
-            frame.reach[name] = low[0], high[1]
+        ends = Call("least", [grid.begin, grid.stop], grid.begin.type)
+        frame.reach[name] = functools.cache(lambda: members_reach(frame, ends))
         frame.ties = [*sequence, (number, False)]
         frame.mixed = frame.moved = True
         frame.finished["number"] = frame.number(frame.ties)
@@ -1548,7 +1608,6 @@ class Maker:
         frame.reach = {name: reach for name, reach in members.reach.items() if name in names}
         frame.finish([(e, pieces[key], columns[key], None) for key, e in nodes.items()])
         for key, e in nodes.items():
-            reach = members.reach_of(e)
-            if reach is not None:
-                frame.reach[frame.finished[key]] = reach
+            if e.type.name in ("instant", "date"):
+                frame.reach[frame.finished[key]] = functools.cache(lambda e=e: members.reach_of(e))
         return frame

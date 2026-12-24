@@ -1,0 +1,40 @@
+-- One day or more of trades and quotes. Everything else here uses these names.
+let NY = "America/New_York"
+
+input trades
+  series sym : text
+  time ts : instant
+  price : float
+  size : int
+  exchange : text
+  define notional = price * size
+  define regular  = time_of_day(ts, NY) from 09:30 before 16:00
+  measure volume = sum(size)
+  measure vwap   = sum(notional) / volume
+
+input quotes
+  series sym : text
+  time ts : instant
+  bid : float
+  ask : float
+  bid_size : int
+  ask_size : int
+  define mid    = (bid + ask) / 2
+  define spread = (ask - bid) / mid * 10_000
+
+input news
+  series sym : text
+  time ts : instant
+  id : int
+
+function change(x, n) = x / prior(x, n) - 1
+function zscore(x, n) = (x - mean(last n rows of x)) / std(last n rows of x)
+
+table bars(T, width): each group of T by sym, start = floor(ts, width)
+  where regular
+  keep volume, vwap
+  open   = first(price)
+  high   = max(price)
+  low    = min(price)
+  close  = last(price)
+  trades = count()

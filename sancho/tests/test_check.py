@@ -138,6 +138,11 @@ def test_a_function_works_on_every_value():
     assert column(program, "z") == "int?"
 
 
+def test_the_name_of_the_source_stays_usable_below_a_column_of_that_name():
+    program = "table fills: each row of trades\n  keep price, size\ntable a: each group of fills by sym\n  fills = count()\n  price = mean(fills.price, weight: size)"
+    assert column(program, "price") == "float?"
+
+
 def test_messages_say_what_to_write():
     with pytest.raises(SanchoError, match="did you mean 'price'"):
         check(INPUTS + "table a: each row of trades\n  z = prices * 2")

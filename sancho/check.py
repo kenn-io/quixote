@@ -1136,11 +1136,13 @@ class TableMaker:
                 return self.defined_row(replace(scope.ref, picks=[]), name)
         elif name in table.aliases:
             return self.source_ref(scope, table.aliases.index(name))
-        elif above := scope.names.get(name):
-            return above.ref if above.kind == "row" else None
+        elif (above := scope.names.get(name)) and above.kind == "row":
+            return above.ref
+        elif len(table.sources) == 1 and name == self.source.name and scope.place != "constant" and not (above and above.kind == "rows"):
+            return self.source_ref(scope)  # Also below a column of this name: a value has no columns.
+        elif above:
+            return None
         elif len(table.sources) == 1 and scope.place != "constant":
-            if name == self.source.name:
-                return self.source_ref(scope)
             if self.definition(self.source, name, "row") is not None:
                 if scope.place == "group":
                     self.fail(f"{name} is another row for each row of the group", node, f"use it inside an aggregate, for example last({name}.…)")

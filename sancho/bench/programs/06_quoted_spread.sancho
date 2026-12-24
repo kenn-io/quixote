@@ -1,0 +1,10 @@
+-- The spread that was quoted, each quote weighted with the time that it stood.
+use "market.sancho"
+
+table standing: each row of quotes where time_of_day(ts, NY) from 09:30 before 16:00
+  spread_now = spread
+  hindsight held = next(ts) - ts
+
+table answer: each group of standing by sym
+  quotes = count()
+  spread = mean(spread_now, weight: held)

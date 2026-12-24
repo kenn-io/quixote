@@ -1,0 +1,14 @@
+-- Do symbols that rose in the last 30 minutes go on rising? Every minute, by tenths of the market.
+use "market.sancho"
+
+table signals: each row of bars(trades, 1 min)
+  gain = change(close, 30)
+  hindsight later = next(close, 30) / close - 1
+
+table ranked: each row of signals where gain is present
+  tenth = floor((place(gain within start) - 1) * 10 / count(gain within start))
+  hindsight keep later
+
+table answer: each group of ranked by tenth
+  rows  = count(later)
+  later = mean(ranked.later) * 10_000
