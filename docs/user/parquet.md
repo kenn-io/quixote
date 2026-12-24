@@ -70,7 +70,23 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, {
 The second argument of `MemoryFile` owns the bytes, and each query made from the file keeps
 it alive. The bytes do not count toward `memory_limit` and appear in
 `MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
-it is written: no directory and no pattern. This part of the interface is experimental.
+it is written: no directory and no pattern.
+
+An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
+write a file again when they delete a few of its rows. They keep the positions of these rows:
+
+```cpp
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet", .hidden = {{0, 3}, {17, 18}}}}));  // Rows 0 to 2, and 17.
+```
+
+Rows count from 0 in each file, and the end of a range is not in it. The ranges are in order
+and do not overlap. A query gives what it would give if the file did not have these rows. No
+condition sees them, so a value that cannot be cast does no harm in such a row, and the row
+counts of `EXPLAIN ANALYZE` and of a profile leave them out. Each range takes 16 bytes of
+memory, so a million single rows take 16 MB.
+
+This part of the interface is experimental.
 
 ## Supported files
 
