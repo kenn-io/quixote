@@ -1192,6 +1192,52 @@ void JoinBoundsAtTheEndsOfAType() {
 }
 
 // One of three joins cannot finish its side. The source of the others' rows then never opens.
+// A statement that names a part several times opens the table below it once, and not at all if nobody asks for a row.
+void RepeatedPartsOpenATableOnce() {
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20});
+  Session session(runtime, 32 << 20);
+  auto log = std::make_shared<Log>();
+  session.RegisterQuery("events", session.FromSource(kEvents, Table100(log)));
+  const std::string part = "WITH c0 AS (SELECT id, n FROM events)";
+  std::string levels = part;
+  for (int i = 1; i <= 30; ++i) {
+    const auto below = "c" + std::to_string(i - 1);
+    levels += ", c" + std::to_string(i) + " AS (SELECT a.id, b.n FROM " + below + " a JOIN " + below + " b USING (id))";
+  }
+  for (const auto& [sql, rows, opens] : {
+           std::tuple{part + " SELECT a.id FROM c0 a JOIN c0 b USING (id) JOIN c0 c USING (id) LIMIT 5", 5, 1},
+           std::tuple{levels + " SELECT * FROM c30 LIMIT 5", 5, 1}, std::tuple{levels + " SELECT * FROM c30", 100, 1},
+           std::tuple{levels + " SELECT * FROM c30 LIMIT 0", 0, 0}}) {
+    log->opens = 0;
+    CHECK(session.Sql(sql).Collect().num_rows() == static_cast<uint64_t>(rows));
+    CHECK(log->opens == opens);
+  }
+  Idle(runtime, *log);
+}
+
+// If each level reads the one below twice, a part can be held for all readers. Not one that they only pass on, because
+// a LIMIT then needs a few rows of a table that may have no end.
+void ALimitOverRepeatedUnionsStopsAnEndlessTable() {
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20});
+  Session session(runtime, 16 << 20);
+  auto log = std::make_shared<Log>();
+  session.RegisterQuery("events", session.FromSource(kEvents, [log](const ScanRequest& request) {
+    Record(*log, request);
+    return std::make_shared<EventSource>(log, Narrow(kEvents, request.columns), [log, columns = request.columns](int) {
+      return std::optional(HostBatch(Rows(0, 3), columns, log->batches));
+    });
+  }));
+  for (const int levels : {4, 9}) {
+    std::string sql = "WITH c0 AS (SELECT id, n FROM events WHERE n >= 0)";
+    for (int i = 1; i <= levels; ++i) {
+      const auto below = "SELECT * FROM c" + std::to_string(i - 1);
+      sql += ", c" + std::to_string(i) + " AS (" + below + " UNION ALL " + below + ")";
+    }
+    CHECK(session.Sql(sql + " SELECT * FROM c" + std::to_string(levels) + " LIMIT 1").Collect().num_rows() == 1);
+    Idle(runtime, *log);
+  }
+}
+
 void AChainOfJoinsThatEndsEarlyOpensNothing() {
   const Schema key{{{"k", Type::Int64, false, {}}}, {}};
   for (const bool cancel : {false, true}) {
@@ -1638,6 +1684,8 @@ int main() {
       {"join in a recursion", ARecursionTellsNothingOfItsRounds},
       {"other join keys", JoinBoundsOfOtherTypesAndLargeSides},
       {"join keys at the ends of a type", JoinBoundsAtTheEndsOfAType},
+      {"repeated parts", RepeatedPartsOpenATableOnce},
+      {"repeated unions of an endless table", ALimitOverRepeatedUnionsStopsAnEndlessTable},
       {"a chain of joins that ends early", AChainOfJoinsThatEndsEarlyOpensNothing},
       {"cancel before a join", ACancelReachesASourceThatWaitsForAJoin},
       {"hints", FiltersBecomeHints},
