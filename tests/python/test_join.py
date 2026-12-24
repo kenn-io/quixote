@@ -647,7 +647,7 @@ def test_outer_join_against_duckdb(workers, how, dtype):
     values = {pa.string(): ["", "雪"], pa.bool_(): [False, True],
               pa.float64(): [float("nan"), -0.0]}.get(dtype, [1, 2])
     a, b = values
-    # So many rows without a partner that the join has work for all threads.
+    # So many rows without a partner that several threads run the join.
     more = 600
     left = pa.record_batch({"lk": pa.array([a, a, b, None, a] + [None] * more, dtype),
                      "tag": [1, 1, 2, 1, None] + [1] * more, "i": [1, 3, 4, 5, 0, *range(10, 10 + more)]})
