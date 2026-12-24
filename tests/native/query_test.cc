@@ -2601,6 +2601,14 @@ void DatesAtTheEndsOfTheirTypes() {
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 2 << 20);
   const auto x = Col("x");
+  {
+    // What a failed row leaves in storage goes through the next function, too.
+    const Schema schema{{{"x", Type::Int64, false}, {"y", Type::Int64, false}}};
+    const auto years = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{30'000'000'000'000'000}, {-30'000'000'000'000'000}})}));
+    const auto one = Lit(int64_t{1});
+    const auto days = MakeDate(x, one, one).DateDiff("day", MakeDate(Col("y"), one, one));
+    CHECK(Values(years.Select({IfElse(x.Less(Lit(int64_t{0})), days, one)}).Collect()) == (std::vector<Cell>{1}));
+  }
   struct Case { Type type; int64_t least, greatest; std::vector<Cell> month, day, hour, minute, second; };
   for (const auto& test : std::vector<Case>{
            {Type::Date32, INT32_MIN, INT32_MAX, {6, 1, 7}, {23, 1, 11}, {}, {}, {}},

@@ -323,7 +323,10 @@ class DateBlocks {
     if (unit == IntervalUnit::Day || unit == IntervalUnit::Week) {
       LoadLanes(left_, rows, a_);
       LoadLanes(right_, rows, b_);
-      ForAll(rows.count, [&](uint64_t i) { to[i] = left_days_.DayOf(a_[i]) - right_days_.DayOf(b_[i]); });
+      // Days are far from overflow, but a row that is null or failed can have any number.
+      ForAll(rows.count, [&](uint64_t i) {
+        to[i] = static_cast<int64_t>(static_cast<uint64_t>(left_days_.DayOf(a_[i])) - static_cast<uint64_t>(right_days_.DayOf(b_[i])));
+      });
       if (unit == IntervalUnit::Week) ForAll(rows.count, [&](uint64_t i) { to[i] /= 7; });
       return true;
     }
