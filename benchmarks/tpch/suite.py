@@ -613,7 +613,7 @@ def main() -> None:
             tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
             tmp_out.unlink(missing_ok=True)
             cmd, extra_env = engine_command(engine, args, threads, tmp_out)
-            kept = kept_queries.of_run(out, engine, args.lock, {**expected, "command": cmd}) if args.condition == WARM_SESSION else None
+            kept = kept_queries.of_run(out, engine, args.lock, {**expected, "environment": host_environment(), "command": cmd}) if args.condition == WARM_SESSION else None
             resumed = bool(kept_queries.KeptQueries(kept).records)
             keep = {kept_queries.VARIABLE: str(kept)} if kept else {}  # Not in the record: it is a path of this machine.
             pinned = cores[:threads] if args.pin == "physical" else []

@@ -431,7 +431,7 @@ def main() -> None:
             if args.max_background_cpus is not None and not args.lock:
                 wait_until_quiet(mon_cpus, args.max_background_cpus, args.settle_timeout)
 
-            kept = kept_queries.of_run(out, engine, args.lock, {**expected_config, "command": cmd}) if args.condition == WARM_SESSION else None
+            kept = kept_queries.of_run(out, engine, args.lock, {**expected_config, "environment": host_environment(), "command": cmd}) if args.condition == WARM_SESSION else None
             resumed = bool(kept_queries.KeptQueries(kept).records)
             env = {**runner_environment(), **extra_env, **({kept_queries.VARIABLE: str(kept)} if kept else {})}
             env.pop("VIRTUAL_ENV", None)

@@ -18,7 +18,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import conditions, first_run, kept_queries
+from benchmarks import clients, conditions, first_run, kept_queries
 from benchmarks.tpch import cpus
 
 FIRST, WARM = conditions.FIRST_RUN, conditions.WARM_SESSION
@@ -336,12 +336,18 @@ def test_kept_queries_count_only_for_the_same_setup(tmp_path: Path, monkeypatch)
         raise SystemExit("stopped")
 
     monkeypatch.setattr(suite, "run_engine", run)
-    for commit, runs in (("a", 3), ("a", 3), ("a", 5), ("b", 5), ("b", 5)):
+    monkeypatch.setattr(clients, "BUILD_DIR", tmp_path)
+    for commit, runs, program, temporary in (("a", 3, "1", "x"), ("a", 3, "1", "x"), ("a", 5, "1", "x"), ("b", 5, "1", "x"), ("b", 5, "22", "x"),
+                                             ("b", 5, "22", "y"), ("b", 5, "22", "y")):
+        if not (client := tmp_path / "clickhouse").exists() or client.read_text() != program:
+            client.write_text(program)
+        (tmp_path / temporary).mkdir(exist_ok=True)
+        monkeypatch.setenv("TMPDIR", str(tmp_path / temporary))
         monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", WARM, "--data-dir", str(data), "--out-dir", str(tmp_path / "out"), "--engines",
                                           "clickhouse-local", "--threads", "1", "--runs", str(runs), "--pin", "none", "--lock", str(tmp_path / "lock")])
         with pytest.raises(SystemExit):
             suite.main()
-    assert seen == [[], ["Q1"], [], [], ["Q4"]]
+    assert seen == [[], ["Q1"], [], [], [], [], ["Q6"]]
 
 
 def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):
