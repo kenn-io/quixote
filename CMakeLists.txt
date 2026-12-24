@@ -84,10 +84,10 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
-  src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
+  src/kernels_ext.cc src/integer_ops.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc
+  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/active_statement.cc src/cancel_token.cc
   src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
@@ -818,6 +818,11 @@ if(BUILD_TESTING)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)
   add_test(NAME catalog_function COMMAND catalog_function_test)
   set_tests_properties(catalog_function PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(cancel_token_test tests/native/cancel_token_test.cc tests/support/failing_new.cc)
+  target_include_directories(cancel_token_test PRIVATE src tests/support)
+  target_link_libraries(cancel_token_test PRIVATE Quixote::core)
+  add_test(NAME cancel_token COMMAND cancel_token_test)
+  set_tests_properties(cancel_token PROPERTIES LABELS core TIMEOUT 20)
   add_executable(scalar_function_test tests/native/scalar_function_test.cc)
   target_include_directories(scalar_function_test PRIVATE src tests/support)
   target_link_libraries(scalar_function_test PRIVATE Quixote::interchange)

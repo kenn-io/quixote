@@ -63,9 +63,10 @@ struct ScanRequest {
     Value value;
     bool inclusive = true;         // Whether `value` itself can pass. So far always.
   };
-  // What a row needs in one column to pass the query's filter. Each member is a condition
+  // What a row needs in one column to pass the query's filter, and with
+  // SourceOptions::allow_join_bounds, to find a match in its joins. Each member is a condition
   // of its own. A source may leave out the rows that break one, and no others. It may also
-  // use only some members or none: the query filters every row again. A later release can
+  // use only some members or none: the query checks every row again. A later release can
   // give conditions for more types, so ignore a filter on a column whose type you do not
   // handle. Values have the type of the column and are not NULL. Compare them as they are:
   // texts byte by byte, zeros included, and dates by as_int64(), since the bound of a Date64
