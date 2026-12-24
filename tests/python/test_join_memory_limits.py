@@ -1,0 +1,57 @@
+"""A join that works with a memory limit also works with every larger one."""
+import pyarrow as pa
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+BUILD, PROBE = 20_000, 60_000
+BUILD_ROWS = pa.table({
+    "id": pa.array(range(BUILD), pa.int64()),
+    "s": [f"text number {i % 999} with some more letters" for i in range(BUILD)],
+    **{f"c{j}": pa.array(range(j, BUILD + j), pa.int64()) for j in range(6)}})
+PROBE_ROWS = pa.table({
+    "k": pa.array([i * 7919 % BUILD for i in range(PROBE)], pa.int64()),
+    "u": pa.array(range(PROBE), pa.int64()),
+    "t": [f"a text of the probe side {i % 777}" for i in range(PROBE)]})
+# With these texts, 4,096 rows of the result take more memory than the index.
+LONG_ROWS = pa.table({"id": BUILD_ROWS["id"], "long": [f"{i % 999} is a number in a longer text. " * 12 for i in range(BUILD)]})
+QUERIES = {
+    "inner": ("SELECT * FROM p JOIN b ON p.k = b.id", PROBE),
+    "two keys": ("SELECT * FROM p JOIN b ON p.k = b.id AND p.k = b.c0", PROBE),
+    "text key": ("SELECT * FROM p JOIN (SELECT *, 'k' || id AS name FROM b) AS b ON 'k' || p.k = b.name", PROBE),
+    "left": ("SELECT * FROM p LEFT JOIN b ON p.k = b.id AND b.c0 % 2 = 0", PROBE),
+    "condition": ("SELECT * FROM p JOIN b ON p.k = b.id AND p.u + b.c1 > 50000", None),
+    "full": ("SELECT * FROM p FULL JOIN b ON p.k = b.id + 10000", PROBE + BUILD // 2),
+    "semi": ("SELECT * FROM p WHERE k IN (SELECT id FROM b WHERE c0 % 2 = 0)", PROBE // 2),
+    "right semi": ("SELECT * FROM b WHERE EXISTS (SELECT 1 FROM p WHERE p.k = b.id)", BUILD),
+    "sum": ("SELECT sum(length(s) + length(t) + c0 + c1 + c2 + c3 + c4 + c5 + u) FROM p JOIN b ON p.k = b.id", 1),
+    "long texts": ("SELECT * FROM p JOIN l ON p.k = l.id", PROBE),
+}
+
+
+def rows_of(runtime, query, limit):
+    """The number of rows that the query returns, or nothing if the limit is too small for it."""
+    with qe.Session(runtime, query_memory_limit=limit) as session:
+        session.register("p", PROBE_ROWS)
+        session.register("b", BUILD_ROWS)
+        session.register("l", LONG_ROWS)
+        try:
+            return sum(batch.num_rows for batch in pa.RecordBatchReader.from_stream(session.sql(query).stream()))
+        except (qe.ResourceLimitError, pa.ArrowMemoryError):
+            return None
+
+
+@pytest.mark.parametrize("name", QUERIES)
+def test_more_memory_never_makes_a_join_fail(tmp_path, name):
+    query, expected = QUERIES[name]
+    limits = [int(2**20 * 1.25**step) for step in range(15)]  # 1 to 23 MiB
+    with make_runtime(cpu_threads=16, spill_directory=tmp_path.resolve()) as runtime:
+        counts = [rows_of(runtime, query, limit) for limit in limits]
+        expected = expected or rows_of(runtime, query, 2**30)
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["spilled_bytes"] == 0
+    works = [f"{limit / 2**20:.1f} MiB" for limit, count in zip(limits, counts) if count == expected]
+    assert set(counts) <= {None, expected}
+    # Close to the smallest limit that works, it can depend on which threads are at work at once.
+    first = counts.index(expected)
+    assert None not in counts[first + 2:], f"works only with {', '.join(works)}"

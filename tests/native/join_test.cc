@@ -704,6 +704,48 @@ void SpillEmitsBuildRowsInOrder(JoinType type) {
   std::filesystem::remove(directory);
 }
 
+// A batch of matches takes about 600 KiB here, and each of sixteen contexts could
+// hold several. With a small limit fewer of them take part, and the rows and
+// their order stay those of a single context.
+void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
+  Schema schema;
+  for (auto name : {"k", "a", "b", "c", "d", "e", "f", "g"}) schema.fields.push_back({name, Type::Int64, true, {}});
+  const auto table = [&](int64_t rows, int64_t step) {
+    std::vector<Batch> batches;
+    for (int64_t start = 0; start < rows; start += 16000) {
+      std::vector<Cell> keys, ids;
+      for (auto i = start; i < std::min(rows, start + 16000); ++i) {
+        keys.push_back(i * step % 4100);
+        ids.push_back(i);
+      }
+      batches.push_back(FixtureBatch(schema, {keys, ids, ids, ids, ids, ids, ids, ids}));
+    }
+    return Table::FromBatches(schema, batches);
+  };
+  const auto build_rows = table(4000, 1), probe_rows = table(80000, 7);
+  std::vector<std::vector<Cell>> single;
+  for (std::size_t contexts : {1, 16}) {
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 3 << 20);
+    auto probe = session.FromTable(probe_rows), build = session.FromTable(build_rows);
+    auto query = filtered ? probe.Join(build, {"k"}, {"k"}, type, Col("a").Less(Col("a_right").Multiply(Lit(int64_t{30}))))
+                          : probe.Join(build, {"k"}, {"k"}, type);
+    std::vector<std::vector<Cell>> columns(2);
+    {
+      auto stream = query.Stream();
+      while (auto part = stream.Next()) {
+        const auto rows = Table::FromBatches(part->schema(), {*part});
+        const std::size_t last = part->schema().fields.size() - 1;
+        for (std::size_t c = 0; c < 2; ++c)
+          for (auto value : Values(rows, c ? last : 1)) columns[c].push_back(value);
+      }
+    }
+    CHECK(!columns[0].empty() && runtime->stats().working_live_bytes == 0);
+    if (contexts == 1) single = columns;
+    CHECK(columns == single);
+  }
+}
+
 void DuplicateChainAcrossBatches() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({4, 1, 32 << 20});
@@ -1174,6 +1216,8 @@ int main() {
   SpillSkewedFullJoin();
   SpillEmitsBuildRowsInOrder(JoinType::Full);
   SpillEmitsBuildRowsInOrder(JoinType::RightSemi);
+  for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
+    for (bool filtered : {false, true}) LimitedJoinTakesFewerContexts(type, filtered);
   RightSemiAndRightAntiTests();
   ColumnPruningTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
