@@ -3721,6 +3721,9 @@ std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, con
   // Without a short way for the keys, distinct rows and a join together take longer than one grouping.
   if (many < kFewRows || (!integers && few * 4 > many)) return std::nullopt;
 
+  Schema schema = left.schema();
+  for (size_t i = 0; i < names.size(); ++i) schema.fields[i].nullable |= other_fields[i].nullable;
+
   // The rows of the result come from `kept`. Those of an INTERSECT are in both sides.
   const bool from_right = intersect && rrows < lrows;
   const auto renamed = [&](const Query& query, std::vector<std::string>& keys) {
@@ -3732,8 +3735,19 @@ std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, con
     return query.Select(std::move(columns));
   };
   std::vector<std::string> kept_keys, other_keys;
-  Query kept = renamed(from_right ? right : left, kept_keys).Distinct();
+  Query kept = renamed(from_right ? right : left, kept_keys);
   const Query other = renamed(from_right ? left : right, other_keys);
+  const auto join = [&](const Query& rows) {
+    const auto type = intersect ? JoinType::LeftSemi : JoinType::LeftAnti;
+    return EstimateCardinality(rows) <= EstimateCardinality(other)
+        ? other.Join(rows, other_keys, kept_keys, FlipJoinType(type))
+        : rows.Join(other, kept_keys, other_keys, type);
+  };
+  const auto result = [&](const Query& rows) {
+    std::vector<Expr> output;
+    for (size_t i = 0; i < names.size(); ++i) output.push_back(Col(kept_keys[i]).Alias(names[i].name));
+    return detail::QueryAccess::WithSchema(rows.Select(std::move(output)), std::move(schema));
+  };
 
   // NULL is equal to NULL here, but not in a join.
   std::vector<Expr> kept_nulls, other_nulls;
@@ -3742,27 +3756,31 @@ std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, con
     kept_nulls.push_back(Col(kept_keys[i]).IsNull());
     other_nulls.push_back(Col(other_keys[i]).IsNull());
   }
-  const auto join = [&](const Query& rows) {
-    const auto type = intersect ? JoinType::LeftSemi : JoinType::LeftAnti;
-    return EstimateCardinality(rows) <= EstimateCardinality(other)
-        ? other.Join(rows, other_keys, kept_keys, FlipJoinType(type))
-        : rows.Join(other, kept_keys, other_keys, type);
-  };
-  std::vector<Expr> output;
-  for (size_t i = 0; i < names.size(); ++i) output.push_back(Col(kept_keys[i]).Alias(names[i].name));
-  if (kept_nulls.empty()) return join(kept).Select(std::move(output));
+  if (kept_nulls.empty()) return result(join(kept.Distinct()));
 
-  // Rows with a NULL in such a column go through a set operation of their own. It reads the other side again, so
-  // that has to be a plain scan. If `kept` has no such row, the join without keys does not even open it.
+  // Rows with a NULL in such a column go through a set operation of their own. So each side is read twice, and has
+  // to be a plain scan. Holding the distinct rows instead is only for a few of them, since they would have to fit
+  // into memory.
+  constexpr double kHeldRows = 100'000;
   if (!FilteredScan(other)) return std::nullopt;
-  kept = detail::QueryAccess::ReadWhole(kept);
+  const bool held = !FilteredScan(kept);
+  if (held) {
+    if (EstimateCardinality(kept) > kHeldRows) return std::nullopt;
+    kept = detail::QueryAccess::ReadWhole(kept.Distinct());
+  }
   const Expr kept_null = FoldBalanced(std::move(kept_nulls), &Expr::Or);
-  const Query with_null = kept.Filter(kept_null);
-  const Query candidates = other.Filter(FoldBalanced(std::move(other_nulls), &Expr::Or))
-                               .Join(with_null, {}, {}, JoinType::LeftSemi, Lit(true));
-  const Query parts[] = {join(kept.Filter(kept_null.Not())),
+  const auto part = [&](Expr condition) {
+    const auto rows = kept.Filter(std::move(condition));
+    return held ? rows : rows.Distinct();
+  };
+  Query candidates = other.Filter(FoldBalanced(std::move(other_nulls), &Expr::Or));
+  // A larger side is read again only if there is a row with a NULL to look for.
+  if (EstimateCardinality(kept) < EstimateCardinality(other))
+    candidates = candidates.Join(kept.Filter(kept_null).Limit(1), {}, {}, JoinType::LeftSemi, Lit(true));
+  const Query with_null = part(kept_null);
+  const Query parts[] = {join(part(kept_null.Not())),
                          intersect ? with_null.Intersect(candidates) : with_null.Except(candidates)};
-  return detail::UnionAllInOrder(parts).Select(std::move(output));
+  return result(detail::UnionAllInOrder(parts));
 }
 
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right,

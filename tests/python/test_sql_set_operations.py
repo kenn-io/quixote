@@ -103,3 +103,53 @@ def test_only_one_side_is_made_distinct():
         # Texts have no short way through a join, so it does not pay for sides of about the same size.
         assert "join" not in plan("SELECT x FROM texts INTERSECT SELECT x FROM many_texts")
         assert "join" not in plan("SELECT x FROM large INTERSECT ALL SELECT x FROM small")
+
+
+@pytest.mark.parametrize("nullable", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("operation", ["INTERSECT", "EXCEPT"])
+def test_schema_of_the_result(operation, nullable):
+    # The rows of an INTERSECT can come from the right side, but its columns are those of the left one.
+    def rows(side, n, can_be_null):
+        return pa.table({f"{side}x": pa.array(range(n), pa.int64())}, schema=pa.schema(
+            [pa.field(f"{side}x", pa.int64(), can_be_null, metadata={"side": side})], metadata={"table": side}))
+    schemas = []
+    for sizes in ((20_000, 100), (100, 20_000), (100, 90)):  # the last one is too small for a join
+        with qe.Session() as session:
+            session.register("l", rows("left", sizes[0], nullable[0]))
+            session.register("r", rows("right", sizes[1], nullable[1]))
+            query = session.sql(f"SELECT leftx FROM l {operation} SELECT rightx FROM r")
+            assert ("join" in query.explain()) == (max(sizes) > 10_000)
+            schemas.append(pa.table(query.collect()).schema)
+    assert schemas[0].equals(schemas[2], check_metadata=True) and schemas[1].equals(schemas[2], check_metadata=True)
+    assert schemas[0].field("leftx").nullable == any(nullable)
+
+
+def scanned(session, query):
+    """How many rows each scan of a table gave."""
+    operators = session.sql(query).collect(profile=True).profile.operators
+    return sorted(operator["rows_out"] for operator in operators if operator["name"] == "TableScan")
+
+
+def test_the_large_side_is_read_again_only_for_null():
+    rows = 2_000_000
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        session.register("large", pa.table({"x": pa.array(range(rows), pa.int64())}))
+        session.register("small", pa.table({"x": pa.array(range(100), pa.int64())}))
+        session.register("with_null", pa.table({"x": pa.array([None, *range(100)], pa.int64())}))
+        for query in ("SELECT x FROM small INTERSECT SELECT x FROM large", "SELECT x FROM small EXCEPT SELECT x FROM large"):
+            assert sum(scanned(session, query)) < 1.5 * rows
+            assert sum(scanned(session, query.replace("small", "with_null"))) >= 2 * rows
+
+
+@pytest.mark.parametrize("operation", ["INTERSECT", "EXCEPT"])
+def test_a_large_distinct_side_can_go_to_disk(tmp_path, operation):
+    # Both columns can be null. The distinct rows of the left side take several times the limit.
+    rows = 1_500_000
+    with make_runtime(cpu_threads=4, io_threads=2, spill_directory=tmp_path.resolve()) as runtime, \
+            qe.Session(runtime, query_memory_limit="8 MiB") as session:
+        session.register("a", pa.table({"x": pa.array(range(rows), pa.int64())}))
+        session.register("b", pa.table({"x": pa.array(range(0, 3 * rows, 2), pa.int64())}))
+        query = f"SELECT count(*) AS n FROM (SELECT x FROM a {operation} SELECT x FROM b) AS t"
+        assert "join" in session.sql(query).explain()
+        assert pa.table(session.sql(query).collect())["n"].to_pylist() == [rows // 2]
+        assert runtime.stats()["total_spilled_bytes"]
