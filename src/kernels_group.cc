@@ -379,6 +379,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       const bool wide = WideAggregate(expr);
+      const RowStates states{ids, state + c, aggregates, wide && groups.size() ? &groups.Decimal(0, c) : nullptr,
+                             groups.decimal_count(), groups.aggregate_storage};
+      if (AccumulateLanes(expr, v, rows, selection, states)) continue;
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {
         if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);

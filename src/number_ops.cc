@@ -13,27 +13,18 @@
 
 namespace quixote::detail {
 namespace {
-// Three blocks lie on the stack, under expressions that can be nested deeply; see stack_guard.h.
-constexpr uint64_t kBlock = 256;
-using Block = std::array<int64_t, kBlock>;
-
-// The rows of one block: `count` from `begin` on, or those in `selected`.
-struct Rows {
-  uint64_t begin, count;
-  const uint32_t* selected;
-  uint64_t operator[](uint64_t i) const { return selected ? selected[i] : begin + i; }
-};
-
-bool HasLanes(const Type& type) { return type.integer_bits() && type != Type::UInt64; }
-
 template <class T>
-void Load(const Vector& from, const Rows& rows, Block& to) {
+void Load(const Vector& from, const LaneRows& rows, LaneBlock& to) {
   if (rows.selected) for (uint64_t i = 0; i < rows.count; ++i) to[i] = LoadLane<T>(from, rows.selected[i]);
   else for (uint64_t i = 0; i < rows.count; ++i) to[i] = LoadLane<T>(from, rows.begin + i);
 }
-void Load(const Vector& from, const Rows& rows, Block& to) {
+}  // namespace
+
+void LoadLanes(const Vector& from, const LaneRows& rows, LaneBlock& to) {
   switch (from.kind) {
     case Vector::Scalar: std::fill_n(to.begin(), rows.count, from.scalar); break;
+    // A constant UInt64.
+    case Vector::DecimalScalar: std::fill_n(to.begin(), rows.count, static_cast<int64_t>(from.decimal)); break;
     case Vector::Int8: Load<int8_t>(from, rows, to); break;
     case Vector::Int16: Load<int16_t>(from, rows, to); break;
     case Vector::Integers32: Load<int32_t>(from, rows, to); break;
@@ -43,6 +34,10 @@ void Load(const Vector& from, const Rows& rows, Block& to) {
     default: Load<int64_t>(from, rows, to); break;
   }
 }
+
+namespace {
+bool HasLanes(const Type& type) { return type.integer_bits() && type != Type::UInt64; }
+
 bool CanLoad(const Vector& from) {
   switch (from.kind) {
     case Vector::Scalar: case Vector::Int8: case Vector::Int16: case Vector::Integers32: case Vector::UInt8:
@@ -231,15 +226,15 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
   };
   // Out here, so that a compiler does not make room for them once for each operator.
-  Block a, b, result;
+  LaneBlock a, b, result;
   // Calls block(rows, a, b, result) for each block, and puts the results in their places. An operator with one
   // operand gets it as `b` too, and does not look.
   const auto each = [&](const auto& block) {
     const auto total = selection ? selection->size() : count;
-    for (uint64_t at = 0; at < total; at += kBlock) {
-      const Rows rows{at, std::min(kBlock, total - at), selection ? selection->data() + at : nullptr};
-      Load(left, rows, a);
-      if (expr.right) Load(right, rows, b);
+    for (uint64_t at = 0; at < total; at += kLaneBlock) {
+      const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
+      LoadLanes(left, rows, a);
+      if (expr.right) LoadLanes(right, rows, b);
       if (validity) for (uint64_t i = 0; i < rows.count; ++i) bits::SetBitTo(validity, rows[i], valid(rows[i]));
       auto* to = selection ? result.data() : values + at;
       block(rows, a, expr.right ? b : a, to);
@@ -249,7 +244,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
   };
   const bool null_instead = expr.op == Op::Cast && (expr.value & 2);  // TRY_CAST
   const auto run = [&](const auto& value, const auto&... fails) {
-    return each([&](const Rows& rows, const Block& a, const Block& b, int64_t* to) {
+    return each([&](const LaneRows& rows, const LaneBlock& a, const LaneBlock& b, int64_t* to) {
       for (uint64_t i = 0; i < rows.count; ++i) to[i] = value(a[i], b[i]);
       (..., [&] {
         bool any = false;
