@@ -1424,7 +1424,7 @@ def test_spilled_join_sizes_batches_by_the_columns_that_they_copy(tmp_path, case
             "right_anti": lambda: (nothing.join(long.sort("s"), "k", how="right_anti").select("k"), few, 60),
             "right with a filter": lambda: (
                 nothing.join(long, "k", how="right", filter=text).select("k", "k_right"), few, 60),
-            "semi of a wide probe": lambda: (both.sort("s").join(short, "k", how="semi").select("k"), n, 2000),
+            "semi of a wide probe": lambda: (both.distinct().join(short, "k", how="semi").select("k"), n, 2000),
         }[case]()
         batches = [pa.record_batch(batch).num_rows for batch in query.stream(memory_limit="16 MiB")]
         assert rt.stats()["total_spilled_bytes"] > 0
