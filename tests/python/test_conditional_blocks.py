@@ -130,3 +130,23 @@ def test_a_decimal_too_large_for_the_result_fails_only_if_it_is_taken():
                 query.select(qe.if_else(k != 300, a, other).alias("x")).collect()
         got = pa.table(query.select(qe.if_else(k < 5, a, qe.col("wn")).alias("x")).collect())["x"].to_pylist()
         assert got == [D(i) / 10**4 if i < 5 else None if i == 300 else D(i) for i in range(400)]
+
+
+def test_failing_rows_in_every_batch_on_many_threads():
+    # Every tenth row has a divisor of zero and a text that is no number, in 120 batches for 8 threads.
+    rows = 48_000
+    table = pa.table({"k": range(rows), "d": [k % 10 for k in range(rows)], "s": [None if k % 7 == 3 else "none" if k % 10 == 0 else str(k % 10) for k in range(rows)]})
+    good = [k for k in range(rows) if k % 10]
+    divided, cast = [100 // (k % 10) for k in good], [k % 10 for k in good if k % 7 != 3]
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.Table.from_batches(table.to_batches(max_chunksize=400)))
+        def run(sql):
+            return pa.table(session.sql(sql).collect()).to_pylist()
+        assert run("SELECT sum(CASE WHEN d <> 0 THEN 100 // d ELSE 0 END) AS a, sum(CASE d WHEN 0 THEN 0 ELSE 100 // d END) AS b, count(CASE WHEN d = 0 THEN NULL WHEN 100 // d > 30 THEN 1 END) AS c, "
+                   "sum(CASE WHEN s <> 'none' THEN CAST(s AS INTEGER) END) AS e, sum(coalesce(CASE WHEN d = 0 THEN 0 END, 100 % d)) AS f, sum(100 // d) FILTER (WHERE d > 0) AS g FROM t") == [{
+            "a": sum(divided), "b": sum(divided), "c": sum(x > 30 for x in divided), "e": sum(cast), "f": sum(100 % (k % 10) for k in good), "g": sum(divided)}]
+        assert run("SELECT d, sum(CASE WHEN d <> 0 THEN 100 // d ELSE -1 END) AS a FROM t WHERE k % 3 = 0 GROUP BY d ORDER BY d") == [
+            {"d": d, "a": len(range(0, rows, 30)) * (100 // d if d else -1)} for d in range(10)]
+        for sql, message in [("SELECT sum(CASE WHEN d < 5 THEN 100 // d ELSE 0 END) AS a FROM t", "division"), ("SELECT sum(CASE WHEN d >= 0 THEN CAST(s AS INTEGER) END) AS a FROM t", "a string cannot be converted")]:
+            with pytest.raises(ValueError, match=message):
+                run(sql)
