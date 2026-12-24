@@ -75,6 +75,7 @@ grouping_test = [
   "grouping_partition_floats", "grouping_partition_spill", "grouping_partition_spill_serial",
 ]
 distinct_group_test = ["distinct_group"]
+coded_text_test = ["coded_text"]
 group_index_test = ["group_index"]
 group_choice_test = ["group_choice"]
 swiss_table_test = ["swiss_table"]

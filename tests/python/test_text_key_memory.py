@@ -44,12 +44,12 @@ def starts_with_few():
     return {"s": pa.array([f"{i % 50:03}" * 40 if i < ROWS // 2 else f"{i % 5000:04}" * 30 for i in range(ROWS)])}
 
 
-# The data, how it is written, a filter, and the KiB that the query needs if the scan copies the text of
-# every row: with one and with three contexts, and the same with a directory to spill to.
+# The data, how it is written, a filter, and the KiB that the query needs: with one and with three contexts, and
+# the same with a directory to spill to. With a copy of the text for every row, few_long would need 39,700.
 CASES = {
-    "few_long": (few_long, {"row_group_size": 20_000}, None, (39_700, 118_800, 39_450, 118_300)),
-    "few_short": (few_short, {"row_group_size": 20_000}, None, (570, 1_460, 30, 62)),
-    "two_keys": (two_keys, {"row_group_size": 20_000}, None, (14_610, 43_540, 290, 320)),
+    "few_long": (few_long, {"row_group_size": 20_000}, None, (470, 1_390, 470, 1_390)),
+    "few_short": (few_short, {"row_group_size": 20_000}, None, (355, 1_050, 32, 66)),
+    "two_keys": (two_keys, {"row_group_size": 20_000}, None, (840, 2_460, 300, 330)),
     "all_different": (all_different, {"row_group_size": 20_000}, None, (5_840, 12_760, 1_650, 2_350)),
     "a_few_rows_of_many": (all_different, {"row_group_size": ROWS}, 6000, (3_620, 3_640, 3_280, 3_270)),
     "starts_with_few": (starts_with_few, {"row_group_size": ROWS}, None, (3_830, 3_840, 1_690, 1_500)),
