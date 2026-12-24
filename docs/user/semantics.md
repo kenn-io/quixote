@@ -413,6 +413,9 @@ only a floating-point key takes a float. Dates, timestamps and times take a `tim
 order key is at a distance only from other null keys. An empty frame counts
 zero and otherwise returns null. Pass `exclude="current_row"`, `"group"` or
 `"ties"` to leave out the current row, its peers and itself, or only its peers.
+`"following"` leaves out every row after the current one, so that
+`range_between(-10, 0, exclude="following")` does not see later rows with the same key,
+and `"preceding"` leaves out the current row and those before it.
 
 `first_value()`, `last_value()` and `nth_value(n)` read a row of the frame. The
 default frame ends at the current row's last peer, so `last_value()` needs

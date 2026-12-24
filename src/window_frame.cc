@@ -297,7 +297,9 @@ class FrameBounds {
               const WindowPlan& window)
       : source_(std::move(frame)), rows_(resource) {
     if (source_) frame_ = *source_;
-    if (frame_.exclude != WindowFrame::Exclude::None) rows_.parts = 3;
+    if (frame_.exclude == WindowFrame::Exclude::CurrentRow || frame_.exclude == WindowFrame::Exclude::Group ||
+        frame_.exclude == WindowFrame::Exclude::Ties)
+      rows_.parts = 3;
     if (frame_.unit == WindowFrame::Unit::Range &&
         (frame_.start.kind == FrameEdge::Offset || frame_.end.kind == FrameEdge::Offset)) {
       key_ = window.keys[window.partition_keys];
@@ -364,6 +366,8 @@ class FrameBounds {
       frame.end = end.kind == FrameEdge::Unbounded ? all.end
                 : end.kind == FrameEdge::CurrentRow ? row + 1 : ShiftPast(row, end.distance, all);
     }
+    if (frame_.exclude == WindowFrame::Exclude::Following) frame.end = std::min(frame.end, row + 1);
+    if (frame_.exclude == WindowFrame::Exclude::Preceding) frame.begin = std::max(frame.begin, row + 1);
     frame.end = std::max(frame.begin, frame.end);
     if (rows_.parts == 1) {
       rows_.ranges[0][output] = frame;
