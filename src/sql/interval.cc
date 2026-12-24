@@ -53,7 +53,13 @@ class Reader {
     std::string_view rest = text_;
     bool any = false, time_of_day = false;
     for (SkipSpace(rest); !rest.empty(); SkipSpace(rest)) {
-      if (const auto word = rest.substr(0, rest.find_last_not_of(" \t\n\r\v\f") + 1); any && detail::FoldAscii(word) == "ago") {
+      // A trailing "ago" negates the whole interval. Compare the three letters
+      // directly: folding the rest to a string on every element made a long
+      // literal take time quadratic in its length.
+      const auto trimmed = rest.substr(0, rest.find_last_not_of(" \t\n\r\v\f") + 1);
+      const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; };
+      if (any && trimmed.size() == 3 && lower(trimmed[0]) == 'a' && lower(trimmed[1]) == 'g' &&
+          lower(trimmed[2]) == 'o') {
         for (auto& value : fields_) value = -value;
         break;
       }
