@@ -34,8 +34,9 @@ class Quixote:
     def __init__(self, data: str, threads: int, memory: str):
         import quixote as qe
         self.files = {table: sorted(glob.glob(f"{data}/{table}/*.parquet")) for table in TABLES}
-        self.runtime = qe.Runtime(cpu_threads=threads, memory_limit=memory.replace("GiB", " GiB").replace("  ", " "))
-        self.session = lambda: qe.Session(self.runtime)
+        amount = int(memory.split("GiB")[0])
+        self.runtime = qe.Runtime(cpu_threads=threads, memory_limit=f"{amount} GiB")
+        self.session = lambda: qe.Session(self.runtime, query_memory_limit=f"{amount * 9 // 10} GiB")  # Nearly all of it for one query, as in DuckDB.
 
     def run(self, path: Path) -> pa.Table:
         program = check(path.read_text(), str(path))

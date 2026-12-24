@@ -88,6 +88,7 @@ class Compiler:
         self.parameters = parameters or {}
         self.done: dict[TableInfo, Compiled] = {}
         self.checks: list[tuple[str, qe.Query]] = []  # A message, and a query that finds rows only if something is wrong.
+        self.once: dict[TableInfo, tuple[qe.Query, dict[str, str]]] = {}
         self.opened = 0  # Counts the tables that were opened for the table that is being made,
         self.numbered: set[int] = set()  # and says which of them need numbered rows.
 
@@ -237,6 +238,7 @@ class Frame:
         self.group: list[str] | None = None  # The columns of the group keys.
         self.before: list[tuple[str, bool]] = []
         self.identity: tuple[int, list] | None = None  # The number of an opened table.
+        self.untouched: qe.Query | None = None  # The rows of an opened table, before anything is done to them.
         self.moved = False  # Whether the rows can come in another order on another run.
 
     @property
@@ -991,8 +993,18 @@ class Frame:
         other.in_place([right for _, right, _ in found.equal])
         left_on, right_on, query = self.key_columns(found)
         columns = [*self.columns, *other.columns]
+        # Rows that nothing was done to are the same query for every look into this table, and the engine reads them once.
+        same = other.untouched is not None and other.query is other.untouched
+        if same:
+            query, once = rows_once(self.compiler, table)
+            right = {new: once[name] for name, new in names.items()}
+            time, right_on = right[time], [right[name] for name in right_on]
         joined = self.query.asof_join(query, left_on=on, right_on=time, left_by=left_on or None, right_by=right_on or None,
                                       direction="forward" if first else "backward", strict=not included)
+        if same:
+            time = names[table.order[0][0]]
+            joined = joined.select(*self.columns, *(qe.col(right.get(name, name)).alias(name) for name in names.values()))
+            columns = [*self.columns, *names.values()]
         self.query, self.columns = joined.select(*columns), columns
         self.reach |= other.reach
         there = qe.col(time).is_not_null()
@@ -1346,6 +1358,14 @@ def empty_value(kind: qe.Type):
     return qe.lit(0).cast(kind)
 
 
+def rows_once(compiler: Compiler, table: TableInfo) -> tuple[qe.Query, dict[str, str]]:
+    """The rows of a finished table as one query, the same for every join."""
+    if table not in compiler.once:
+        names = {name: new_name(name) for name in table.columns}
+        compiler.once[table] = compiler.table(table).query.select(*(qe.col(name).alias(new) for name, new in names.items())), names
+    return compiler.once[table]
+
+
 def open_table(compiler: Compiler, table: TableInfo) -> tuple[Frame, dict[str, str]]:
     """The rows of a finished table, in columns with names of their own. `before` is their sequence, apart from the
     number of each row, which decides last."""
@@ -1359,6 +1379,7 @@ def open_table(compiler: Compiler, table: TableInfo) -> tuple[Frame, dict[str, s
     if compiler.opened in compiler.numbered:
         frame.finished["number"] = frame.number(frame.identity[1])
     compiler.opened += 1
+    frame.untouched = frame.query
     return frame, {name: names[name] for name in table.columns}
 
 
