@@ -103,6 +103,20 @@ def test_joins_top_k_and_limits(session):
             assert ask(session, query.format(file))[0].equals(ask(session, query.format("memory"))[0]), (query, file)
 
 
+def test_threads_that_split_a_row_group(tmp_path):
+    rows = 400_000
+    table = pa.table({"seq": pa.array(range(rows), pa.int64()), "other": pa.array(range(rows), pa.int32()),
+                      "value": pa.array([i * 7919 % 1000 for i in range(rows)], pa.int64())})
+    with make_runtime(cpu_threads=4, io_threads=2) as runtime, qe.Session(runtime) as session:
+        for index in (False, True):
+            path = tmp_path / f"{index}.parquet"
+            pq.write_table(table, path, row_group_size=rows, write_page_index=index)
+            session.register("t", path)
+            for where, first in (("seq >= 0", 0), ("seq >= 0 AND other >= 250001", 250_001), ("seq < 400000 AND value < 1000 AND other > 9", 10)):
+                answer, _ = ask(session, f"SELECT count(*) AS n, sum(value) AS v FROM t WHERE {where}", 4)
+                assert answer.to_pylist() == [{"n": rows - first, "v": sum(table["value"][first:].to_pylist())}], (where, index)
+
+
 def test_only_the_edges_of_a_range_are_read(session):
     _, value_pages = ask(session, "SELECT sum(value) FROM plain")
     groups = ROWS // GROUP
