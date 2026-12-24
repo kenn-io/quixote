@@ -152,6 +152,12 @@ def test_threads_share_only_groups_that_are_read(tmp_path):
             assert (pages > 0) == read and pruned == 1
 
 
+def test_the_profile_counts_the_rows_all_the_same(session):
+    rows = [[(op["name"], op["rows_in"], op["rows_out"]) for op in session.sql(
+        f"SELECT count(*), max(i64) FROM {file}").collect(profile=True).profile.operators] for file in ("arrow", "bare")]
+    assert rows[0] == rows[1] and rows[0][0][1:] == (ROWS, ROWS)
+
+
 def test_no_rows(tmp_path):
     pq.write_table(TABLE.slice(0, 0), tmp_path / "empty.parquet")
     with make_runtime() as runtime, qe.Session(runtime) as session:

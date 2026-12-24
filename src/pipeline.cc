@@ -1114,7 +1114,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan->Input(next.rows);
         if (output_->filter_op) scan->Output(next.rows);
       }
-      if (next.summary) AddSummary(local, *next.summary, next.rows);
+      if (next.summary) {
+        AddSummary(local, *next.summary, next.rows);
+        // In a profile it makes no difference that nobody read them.
+        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (output_->op) output_->op->Input(next.rows);
+      }
       if (next.status == ScanStatus::Skipped) {
         if (output_->filter_op) output_->filter_op->Input(next.rows);
         if (held) {
