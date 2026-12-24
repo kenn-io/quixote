@@ -47,6 +47,11 @@ def shorten(path):
     path.write_bytes(b"PAR1")
 
 
+def pipe(path):
+    path.unlink()
+    os.mkfifo(path)  # Without a writer, opening it waits forever.
+
+
 def nearly_empty(path):
     path.write_bytes(b"PAR1" + b"PAR1" + b"ab")
 
@@ -63,7 +68,7 @@ def other_type(path):
 
 
 def register_error(paths):
-    forget(next(path for path in paths if path.exists()))
+    forget(next(path for path in paths if path.is_file()))
     with make_runtime() as runtime, qe.Session(runtime) as session:
         with pytest.raises(Exception) as error:
             session.register("t", [str(p) for p in paths])
@@ -76,7 +81,7 @@ if sys.platform == "win32":
     del MESSAGES[remove]  # In the language of the system.
 
 
-@pytest.mark.parametrize("second", [remove, cut, shorten, damage])
+@pytest.mark.parametrize("second", [remove, cut, shorten, damage] + [pipe] * hasattr(os, "mkfifo"))
 @pytest.mark.parametrize("first", [remove, cut, shorten, nearly_empty])
 @pytest.mark.parametrize("place", [0, 12])
 def test_the_first_bad_file_is_reported(tmp_path, place, first, second):

@@ -59,7 +59,7 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  explicit LocalFile(const std::string& path) : path_(path) {
+  explicit LocalFile(const std::string& path, bool = true) : path_(path) {
     // Overlapped reads take explicit offsets, so concurrent readers share no file position.
     file_ = CreateFileW(win32::Widen(path).c_str(), GENERIC_READ,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -143,8 +143,9 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  explicit LocalFile(const std::string& path) : path_(path) {
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  // Without `wait`, it fails or goes on where opening would wait, such as for the writer of a named pipe.
+  explicit LocalFile(const std::string& path, bool wait = true) : path_(path) {
+    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
     if (fd_ < 0) IOError();
     struct stat stat;
     if (::fstat(fd_, &stat) < 0) {
@@ -489,7 +490,7 @@ class FileQueue {
   explicit FileQueue(const std::vector<std::string>& paths) : paths_(paths) {}
   // The next file. `footer_bytes` is a guess for its footer.
   std::unique_ptr<LocalFile> Next(size_t footer_bytes) {
-    if (opened_ == taken_) Open();
+    if (opened_ == taken_) Open(true);
     auto file = std::move(open_[taken_++ % open_.size()]);
     if (LocalFile::kCanPrepare && !prepare_ && file->size() >= 12) {  // Shorter ones are refused unread.
       std::array<std::byte, 8> last;
@@ -502,9 +503,9 @@ class FileQueue {
 
  private:
   // Counts the file only when it has its place. One that was counted but not kept would be left out.
-  const LocalFile& Open() {
+  const LocalFile& Open(bool wait) {
     auto& place = open_[opened_ % open_.size()];
-    place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(paths_[opened_]))));
+    place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(paths_[opened_]))), wait);
     ++opened_;
     return *place;
   }
@@ -518,7 +519,7 @@ class FileQueue {
   }
   void Fill(size_t footer_bytes) noexcept {
     try {
-      while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) Prepare(Open(), footer_bytes);
+      while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) Prepare(Open(false), footer_bytes);
     } catch (...) {
       // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
       // other file at that time. So neither the error nor a low limit on open files is another one than
