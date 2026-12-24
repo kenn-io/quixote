@@ -994,7 +994,8 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
 
 // Parameter rows for one execution: exactly one positional value per placeholder.
 // An empty result means bound data with zero rows, which runs nothing.
-std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt) {
+std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt,
+                                                         const std::function<bool()>& cancelled = {}) {
   if (!st.bound) {
     if (stmt.param_count > 0)
       Fail(ADBC_STATUS_INVALID_STATE, "statement has " + std::to_string(stmt.param_count) + " parameters but none are bound");
@@ -1020,6 +1021,8 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   auto rows = ParamRows(*st.bound, {});
   if (!any_na) return rows;
   for (auto& row : rows) {
+    // Each row plans the statement, and the bound data can have many.
+    if (cancelled && cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     std::vector<std::optional<sql::BoundParam>> known(columns);
     for (size_t c = 0; c < columns; ++c) {
       if (!is_na[c]) known[c] = row[c];
@@ -1062,7 +1065,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     const auto& statements = Parsed(st);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-    const auto param_rows = BoundParamRows(st, statements.back());
+    const auto param_rows = BoundParamRows(st, statements.back(), cancelled);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     param_row_count = param_rows.size();
     if (param_rows.empty()) {
