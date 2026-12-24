@@ -2034,7 +2034,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           reading_ = true;
           query.StartStreamRead([self = shared_from_this(), &query] {
             std::optional<Batch> batch;
-            try { batch = self->input_->source->Next(); }
+            try { batch = ReadSource(*self->input_->source, query); }
             catch (const EngineError& error) {
               if (error.code() != ErrorCode::Cancelled || !self->output_->stopped) throw;
             }

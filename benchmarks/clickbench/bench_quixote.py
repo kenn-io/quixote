@@ -98,7 +98,7 @@ def _run_once(
     ) as (runtime, session):
         if not opened:
             _register(session, hits_path, open_scans)
-        with file_reads.marks(query_name):
+        with (first_runs.timed if first_run else file_reads.marks)(query_name):
             register_ms = _register(session, hits_path, open_scans) if first_run else 0.0
             t0 = time.perf_counter()
             c0 = time.process_time()

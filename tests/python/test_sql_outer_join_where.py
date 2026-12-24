@@ -194,6 +194,35 @@ def test_a_condition_that_can_fail_sees_no_other_rows(session):
         found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE 10 // a.x > 2")
 
 
+# Each arm of these reads one table besides c, so OR gives a condition on that table alone.
+A_IN_OR, B_IN_OR = "((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3))", "((b.y = 0 AND c.k = 1) OR (b.y = 1 AND c.k = 3))"
+
+
+@pytest.mark.parametrize("kind", ["LEFT", "FULL"])
+def test_conditions_out_of_or_beside_a_condition_that_stays_above(session, kind):
+    sql = f"SELECT a.k FROM a {kind} JOIN b ON a.k = b.k{{}} JOIN c ON {{}} WHERE b.k IS NULL"
+    fails = " AND 10 // a.x > 1"
+    # The one on a goes below the join. That drops the row where x is 0, so it does not if the join tests a.x.
+    assert rows(session, sql.format("", A_IN_OR)) == [(4,), (4,)]
+    assert plan(session, sql.format("", A_IN_OR)).count("table -> filter") == 2
+    with pytest.raises(ValueError, match="division by zero"):
+        rows(session, sql.format(fails, A_IN_OR))
+    # The one on b makes an inner join, which leaves nothing for IS NULL.
+    for on in ("", fails):
+        for condition in (B_IN_OR, f"{A_IN_OR} AND {B_IN_OR}", f"{B_IN_OR} AND {A_IN_OR}"):
+            assert rows(session, sql.format(on, condition)) == []
+
+
+def test_conditions_out_of_or_hide_no_error(session):
+    # An error of WHERE, and one in an arm of OR.
+    sql = f"SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON {A_IN_OR} WHERE {{}} > 1"
+    assert rows(session, sql.format("a.k + a.k")) == [(1,), (4,), (4,)]
+    with pytest.raises(ValueError, match="division by zero"):
+        rows(session, sql.format("10 // a.x"))
+    with pytest.raises(ValueError, match="division by zero"):
+        rows(session, "SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 0 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)")
+
+
 def test_long_chains_are_planned_in_reasonable_time(session):
     # Planning the inputs of each join more than once would double the work with each of them.
     left = "p t0" + "".join(f" LEFT JOIN p t{i} ON t{i}.id = t{i - 1}.id" for i in range(1, 40))
@@ -203,3 +232,7 @@ def test_long_chains_are_planned_in_reasonable_time(session):
     for tables in (left, right):
         for condition, expected in (("t0.x > 1", 3), ("t39.x > 1", 3), ("t20.x > 1 AND t39.x IS NULL", 0)):
             assert session.sql(f"SELECT t0.id FROM {tables} WHERE {condition}").collect().num_rows == expected
+    # So would planning a join again for the conditions of WHERE and once more for the one that OR gives.
+    pairs = "p t0" + "".join(f" JOIN c c{i} ON (t0.id = 1 AND c{i}.k = 1) OR (t0.id = 5 AND c{i}.k = 9)"
+                             f" LEFT JOIN b b{i} ON b{i}.k = t0.id" for i in range(24))
+    assert rows(session, f"SELECT t0.id, b23.y FROM {pairs} WHERE t0.x > 1") == [(1, 0), (5, 2)]

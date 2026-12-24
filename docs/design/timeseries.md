@@ -29,6 +29,11 @@ and one sorted piece for each day. A series is sorted only if its times still go
 backward after that. One thread sorts a series, so a single long series in random
 order gains nothing from more threads. Rows with a null key or time are left out.
 
+Keys are looked up once for each stretch of rows with equal keys. In a feed nearly
+every row is such a stretch, so the lookup must be cheap there too. It loads the
+keys column by column into 64-bit words, and the table of known keys holds the same
+words. A string is compared by its hash first and then by its bytes.
+
 The build runs in phases with tasks for all threads. Between two phases one
 thread numbers the series, while the others are free to work on other stages.
 
