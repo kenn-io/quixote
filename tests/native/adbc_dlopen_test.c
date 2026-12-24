@@ -17,9 +17,8 @@
     }                                                                     \
   } while (0)
 
-int main(int argc, char** argv) {
-  CHECK(argc == 2);
-  TestLibrary library = TestLibraryOpen(argv[1]);
+static void LoadAndQuery(const char* path) {
+  TestLibrary library = TestLibraryOpen(path);
   if (!library) fprintf(stderr, "%s\n", TestLibraryError());
   CHECK(library);
   AdbcDriverInitFunc init = (AdbcDriverInitFunc)TestLibrarySymbol(library, "AdbcDriverInit");
@@ -52,6 +51,13 @@ int main(int argc, char** argv) {
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);
   CHECK(driver.release(&driver, &error) == ADBC_STATUS_OK);
   CHECK(TestLibraryClose(library) == 0);
+}
+
+int main(int argc, char** argv) {
+  CHECK(argc == 2);
+  /* A driver manager may close the driver and load it again. Neither may leak. */
+  LoadAndQuery(argv[1]);
+  LoadAndQuery(argv[1]);
   puts("adbc_dlopen_test passed");
   return 0;
 }

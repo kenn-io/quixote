@@ -446,8 +446,10 @@ if(QUIXOTE_BUILD_ADBC)
     target_link_options(quixote_adbc_shared PRIVATE
       "LINKER:-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt")
   else()
+    # The driver stays in memory after dlclose(). It has objects that live until the process ends, and a thread
+    # of its own may still be on its last instructions.
     target_link_options(quixote_adbc_shared PRIVATE
-      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined")
+      "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map" "LINKER:--no-undefined" "LINKER:-z,nodelete")
   endif()
   set_target_properties(quixote_adbc_shared PROPERTIES LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.map;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.txt;${CMAKE_CURRENT_SOURCE_DIR}/src/adbc/exports.def")
