@@ -2624,7 +2624,10 @@ void DatesAtTheEndsOfTheirTypes() {
       CHECK(values(x.Second()) == test.second);
     }
     // The other parts exist for every value, too.
-    rows.Select({x.Year(), x.Quarter(), x.Week(), x.DayOfWeek(), x.IsoDayOfWeek(), x.DayOfYear(), x.Epoch()}).Collect();
+    rows.Select({x.Year(), x.Quarter(), x.Week(), x.DayOfWeek(), x.IsoDayOfWeek(), x.DayOfYear(), x.Epoch(), x.Cast(Type::Utf8)}).Collect();
+    const auto year = x.Year().Cast(Type::Utf8), week = x.Week().Cast(Type::Utf8), day = x.DayOfYear().Cast(Type::Utf8);
+    CHECK(values(x.Strftime("%-j").Equal(day)) == (std::vector<Cell>{1, 1, 1}));
+    CHECK(values(x.Strftime("%Y %V").Equal(year.Concat(LitUtf8(" ")).Concat(week.LPad(Lit(int64_t{2}), LitUtf8("0"))))) == (std::vector<Cell>{1, 1, 1}));
     for (const auto* unit : {"year", "quarter", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond"}) {
       CHECK(values(x.DateDiff(unit, x)) == (std::vector<Cell>{0, 0, 0}));
       CHECK(fails(x.DateAddInterval(unit, Lit(INT64_MAX))) && fails(x.DateAddInterval(unit, Lit(INT64_MIN))));

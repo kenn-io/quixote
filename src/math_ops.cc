@@ -152,29 +152,6 @@ double Apply(MathFunction function, double x) {
 
 using Doubles = std::array<double, kLaneBlock>;
 
-template <class Fn>
-void ForAll(uint64_t count, const Fn& fn) { for (uint64_t i = 0; i < count; ++i) fn(i); }
-
-// The lanes of a decimal, if all of them fit 64 bits.
-bool LoadDecimals(const Vector& from, const LaneRows& rows, LaneBlock& to) {
-  const auto load = [&]<class T>() { ForAll(rows.count, [&](uint64_t i) { to[i] = LoadLane<T>(from, rows[i]); }); return true; };
-  switch (from.kind) {
-    case Vector::DecimalScalar: std::fill_n(to.begin(), rows.count, static_cast<int64_t>(from.decimal)); return to[0] == from.decimal;
-    case Vector::Decimal32: return load.template operator()<int32_t>();
-    case Vector::Decimal64: return load.template operator()<int64_t>();
-    default: break;
-  }
-  int64_t wide = 0;
-  ForAll(rows.count, [&](uint64_t i) {
-    std::array<int64_t, 2> lane;
-    static_assert(std::endian::native == std::endian::little);
-    std::memcpy(&lane, from.values + (from.offset + rows[i]) * sizeof(lane), sizeof(lane));
-    to[i] = lane[0];
-    wide |= lane[1] ^ (lane[0] >> 63);
-  });
-  return !wide;
-}
-
 void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Doubles& to) {
   LaneBlock lanes;
   if (type.id() == TypeId::Decimal128) {
@@ -313,6 +290,25 @@ bool Round(Op op, LaneBlock& values, uint64_t count, int drop, int64_t digits, u
   }
 }
 }  // namespace
+
+bool LoadDecimals(const Vector& from, const LaneRows& rows, LaneBlock& to) {
+  const auto load = [&]<class T>() { ForAll(rows.count, [&](uint64_t i) { to[i] = LoadLane<T>(from, rows[i]); }); return true; };
+  switch (from.kind) {
+    case Vector::DecimalScalar: std::fill_n(to.begin(), rows.count, static_cast<int64_t>(from.decimal)); return to[0] == from.decimal;
+    case Vector::Decimal32: return load.template operator()<int32_t>();
+    case Vector::Decimal64: return load.template operator()<int64_t>();
+    default: break;
+  }
+  int64_t wide = 0;
+  ForAll(rows.count, [&](uint64_t i) {
+    std::array<int64_t, 2> lane;
+    static_assert(std::endian::native == std::endian::little);
+    std::memcpy(&lane, from.values + (from.offset + rows[i]) * sizeof(lane), sizeof(lane));
+    to[i] = lane[0];
+    wide |= lane[1] ^ (lane[0] >> 63);
+  });
+  return !wide;
+}
 
 bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right, uint64_t count, Selection selection,
                   KernelScratch::Slot& out, Vector& result) {

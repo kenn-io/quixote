@@ -60,6 +60,8 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
 // differences. False for all others.
 bool EvaluateDates(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
                    Vector& result);
+// Numbers, dates and timestamps as text, also with a time format. False for all others.
+bool EvaluateFormat(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
 // The days of a date since 1970, or false if there is no such date or it is out of the range of a Date32.
 bool MakeDate(Int128 year, Int128 month, Int128 day, int64_t& days);
 // ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a
@@ -130,6 +132,8 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 // Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
 // A lane of a UInt64 has its bits.
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
+// The same for a decimal, if all of these rows fit 64 bits.
+bool LoadDecimals(const Vector&, const LaneRows&, LaneBlock& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :

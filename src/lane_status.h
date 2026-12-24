@@ -9,6 +9,9 @@
 #include "simd_filter.h"
 
 namespace quixote::detail {
+template <class Fn>
+inline void ForAll(uint64_t count, const Fn& fn) { for (uint64_t i = 0; i < count; ++i) fn(i); }
+
 // The nulls and errors of a function of one or two operands that runs in blocks of rows. The result is null
 // where an operand is, and fails where one failed, unless the other one is null.
 class LaneStatus {
@@ -37,6 +40,7 @@ class LaneStatus {
     }
     if (operands_fail_) for (uint64_t i = 0; i < rows.count; ++i) if (Valid(rows[i]) && OperandFailed(rows[i])) Fail(rows[i]);
   }
+  bool NeedsAll() const { return !nullable_ && !operands_fail_; }
   // Whether the row needs a value. A null has any in storage, which must not lead to an error.
   bool Needs(uint64_t row) const { return Valid(row) && !OperandFailed(row); }
   void Fail(uint64_t row) {

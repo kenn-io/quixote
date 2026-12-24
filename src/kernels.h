@@ -174,6 +174,8 @@ class BuiltText {
     std::memcpy(bytes, text.data(), text.size());
     return {bytes, text.size()};
   }
+  // Gives back the last bytes of the room that Allocate gave last.
+  void Return(size_t size) { blocks_.back().resize(blocks_.back().size() - size); }
   // Forgets the strings and keeps one block for the next batch.
   void Clear();
   uint64_t Bytes() const {

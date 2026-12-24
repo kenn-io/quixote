@@ -257,7 +257,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   // Computed vectors may point into slots reused by the next sibling.
   if (expr.op == Op::Coalesce && expr.left->op == Op::Column && !left.validity) return left;
   if (Vector done; EvaluateMath(expr, left, right, count, selection, out, done) ||
-                   EvaluateDates(expr, left, right, count, selection, out, done)) return done;
+                   EvaluateDates(expr, left, right, count, selection, out, done) ||
+                   EvaluateFormat(expr, left, count, selection, out, done)) return done;
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   const bool string = expr.type.has_byte_offsets();
   Vector result;
@@ -497,19 +498,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       }
     } else if (valid && !failed) {
       switch (expr.op) {
-        case Op::FormatInteger: {
-          char buf[32];
-          const auto value = ReadLane(left, row);
-          if (expr.left->type == Type::Boolean) {
-            out.strings[row] = out.built.Copy(value ? "true" : "false");
-            break;
-          }
-          auto end = expr.left->type.is_unsigned_integer()
-              ? std::to_chars(buf, std::end(buf), static_cast<uint64_t>(value)).ptr
-              : std::to_chars(buf, std::end(buf), static_cast<int64_t>(value)).ptr;
-          out.strings[row] = out.built.Copy({buf, static_cast<size_t>(end - buf)});
-          break;
-        }
         case Op::ParseInteger: {
           if (expr.value & 1) {
             Int128 n = 0;
@@ -533,20 +521,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             failed = false;
             valid = false;
           }
-          break;
-        }
-        case Op::FormatFloat32: {
-          char text[48];
-          const auto value = ReadLane(left, row);
-          const size_t n = expr.left->type == Type::Float32
-              ? FormatFloat(Float32Value(value), text)
-              : FormatFloat(std::bit_cast<double>(static_cast<int64_t>(value)), text);
-          out.strings[row] = out.built.Copy({text, n});
-          break;
-        }
-        case Op::FormatDecimal: {
-          char text[48];
-          out.strings[row] = out.built.Copy({text, FormatDecimal(ReadLane(left, row), expr.left->type.scale(), text)});
           break;
         }
         case Op::ParseDecimal:
@@ -608,12 +582,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           }
           break;
         }
-        case Op::FormatTemporal: {
-          char buf[96];
-          const size_t n = FormatTemporal(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, buf);
-          out.strings[row] = out.built.Copy({buf, n});
-          break;
-        }
         case Op::ParseTemporal: {
           int64_t val = 0;
           failed = !ParseTemporal(text_at(row), expr.type, val);
@@ -628,13 +596,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           const auto value = static_cast<int64_t>(ReadLane(left, row));
           out.values[row] = buckets->Start(value);
           failed = StartsTooEarly(out.values[row], value, expr.type == Type::Date32);
-          break;
-        }
-        case Op::Strftime: {
-          auto& value = out.building;
-          value.clear();
-          expr.time_format->Format(static_cast<int64_t>(ReadLane(left, row)), expr.left->type, value);
-          out.strings[row] = out.built.Copy(value);
           break;
         }
         case Op::Strptime:
