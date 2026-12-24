@@ -466,6 +466,7 @@ class GroupState {
   size_t refused_rows_ = 0;
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
+  bool FitsCounters() const;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;
   bool compact_sums_ = false;

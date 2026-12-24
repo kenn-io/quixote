@@ -1081,6 +1081,40 @@ void DenseCountsNeverTakeANullKey() {
   }
 }
 
+// A count of more than 16 bits would need memory beside the arrays, so its hash table stays.
+void DenseCountsNeverTakeALargeCount() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  for (const int64_t batches : {728, 729}) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState groups(&resource, plan, &resource);
+    const auto add = [&](const std::vector<Cell>& keys) {
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 8 << 20, 1)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+      return false;
+    };
+    // 91 rows are too few for this range, and 90 of them have the same key.
+    std::vector<Cell> few(91, 5), many;
+    few[0] = 1'500'000;
+    for (int64_t i = 0; i < batches; ++i) CHECK(!add(few));
+    for (int64_t i = 0; i < 200; ++i) many.push_back(i * 7000 + 1);
+    const bool fits = batches * 90 <= UINT16_MAX;
+    CHECK(add(many) == fits && (groups.DistinctWords() != 0) == fits);
+    CHECK(groups.size() == 202);
+    const auto rows = fits ? groups.EmitDistinct(budget, 0, groups.DistinctWords())
+                           : ReduceGroups(budget, &resource, plan, groups, 0, groups.size());
+    const auto sorted = SortedRows(Table::FromBatches(rows.schema(), {rows}));
+    CHECK(sorted[0] == (std::vector<Cell>{1, 1}) && sorted[1] == (std::vector<Cell>{5, batches * 90}));
+    CHECK(sorted.back() == (std::vector<Cell>{1'500'000, batches}));
+  }
+}
+
 // At the end, a context that only had small batches gives its groups to the arrays of another.
 void DenseCountsTakeAHashTable() {
   using namespace quixote::detail;
@@ -4446,6 +4480,7 @@ int main(int argc, char** argv) {
     DenseCountPartials();
     DenseCountsAfterASmallBatch();
     DenseCountsNeverTakeANullKey();
+    DenseCountsNeverTakeALargeCount();
     DenseCountsTakeAHashTable();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();

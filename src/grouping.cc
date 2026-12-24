@@ -352,6 +352,13 @@ uint64_t GroupState::CountReader::Get(size_t offset) {
   return counts[offset % kBlockKeys];
 }
 
+// Whether each group of the hash table has a place in arrays with 16 bits for a count. NULL has none, and a larger count
+// would take memory beyond the arrays, which AccumulateDense does not count.
+bool GroupState::FitsCounters() const {
+  return std::ranges::find(valid_, uint8_t{0}) == valid_.end() &&
+      std::ranges::all_of(accumulators_, [](const Accumulator& a) { return a.count <= UINT16_MAX; });
+}
+
 void GroupState::StartDense(size_t words, bool blocks) {
   refused_rows_ = 0;
   distinct_bits_.resize(words);
@@ -404,10 +411,9 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
   if (key_count_ != 1 || aggregate_count_ > 1) return false;
   const auto rows = selection ? selection->size() : count;
   // Batches with too few rows for the range of their keys started a hash table. A larger one decides again, while
-  // it is little work to move their groups. A group for NULL has no place in the arrays.
+  // it is little work to move their groups.
   if (size() && distinct_bits_.empty() &&
-      (!refused_rows_ || rows <= refused_rows_ || size() > rows || std::ranges::find(valid_, uint8_t{0}) != valid_.end()))
-    return false;
+      (!refused_rows_ || rows <= refused_rows_ || size() > rows || !FitsCounters())) return false;
   const auto& expr = *plan.keys[0];
   if (expr.op != Op::Column || (expr.type != Type::Int32 && expr.type != Type::Date32 &&
       expr.type != Type::Int64)) return false;
