@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
-#include <cstdlib>
 #include <limits>
 #include <new>
 #include <unordered_set>
@@ -974,12 +973,11 @@ class Parser {
   static constexpr size_t kMaxGroupingSets = 1024;
   // A ROLLUP, CUBE or GROUPING SETS limits the number of sets, but a wide tuple
   // or a cross product copies its keys into every set, and a single key can be a
-  // large expression. Cap the total expression nodes a GROUP BY materializes,
-  // well above any real query, so a short statement cannot expand into gigabytes
-  // of syntax nodes. Counting nodes (not keys) also bounds one big key copied
-  // into many sets. QUIXOTE_SQL_MAX_GROUPING_NODES lowers the cap so a test can
-  // reach the rejection with small inputs instead of a million copied nodes.
-  static constexpr size_t kDefaultMaxGroupingNodes = 1u << 20;
+  // large expression. sql_max_grouping_nodes (sql/ast.h) caps the total
+  // expression nodes a GROUP BY materializes; counting nodes, not keys, also
+  // bounds one big key copied into many sets. Snapshot it once on the parsing
+  // thread so a test that lowers it reaches the rejection with small inputs.
+  const size_t max_grouping_nodes_ = sql_max_grouping_nodes;
 
   // The nodes in an expression, counting a subquery as many so a grouping key
   // that hides one is charged for it (subqueries in grouping sets are rejected
@@ -1030,23 +1028,9 @@ class Parser {
   }
 
   size_t grouping_nodes_ = 0;
-  size_t max_grouping_nodes_ = 0;  // 0 until first read; see MaxGroupingNodes().
-  // Read the cap once per parser, only when a grouping set is counted, so plain
-  // statements never touch the environment.
-  size_t MaxGroupingNodes() {
-    if (max_grouping_nodes_ == 0) {
-      max_grouping_nodes_ = kDefaultMaxGroupingNodes;
-      if (const char* s = std::getenv("QUIXOTE_SQL_MAX_GROUPING_NODES")) {
-        const unsigned long long v = std::strtoull(s, nullptr, 10);
-        // Only lower the cap (a test tightens it); never weaken the default.
-        if (v > 0) max_grouping_nodes_ = std::min<size_t>(v, kDefaultMaxGroupingNodes);
-      }
-    }
-    return max_grouping_nodes_;
-  }
   void CountGroupingKeys(const std::vector<ExprAst>& keys, const Position& p) {
     for (const auto& key : keys) grouping_nodes_ += KeyNodes(key);
-    if (grouping_nodes_ > MaxGroupingNodes()) Fail(p, "GROUP BY expands to too many grouping keys");
+    if (grouping_nodes_ > max_grouping_nodes_) Fail(p, "GROUP BY expands to too many grouping keys");
   }
 
   std::vector<std::vector<ExprAst>> ParseGroupingElement(bool& has_sets) {
