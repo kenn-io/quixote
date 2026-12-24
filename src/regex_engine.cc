@@ -1062,6 +1062,8 @@ uint32_t RegexStates::Intern(Set& set) {
   if (const auto found = states_.find(set); found != states_.end()) return found->second;
   if (steps_.size() - used_ < width_) return kUnknown;
   const auto state = static_cast<uint32_t>(used_) + kFirst;
+  // Get the memory first. A state must not be known without its set.
+  if (sets_.size() == sets_.capacity()) sets_.reserve(std::max<size_t>(16, 2 * sets_.size()));
   sets_.push_back(&states_.emplace(set, state).first->first);
   used_ += width_;
   return state;
@@ -1071,7 +1073,8 @@ uint32_t RegexStates::Step(uint32_t state, uint32_t symbol_class) {
   if (full()) return kUnknown;
   // Whoever finds another thread here matches this text without the table.
   std::unique_lock lock(adding_, std::try_to_lock);
-  if (!lock) return kUnknown;
+  // The table can have become full since the look above.
+  if (!lock || full()) return kUnknown;
   auto& step = steps_[state - kFirst + symbol_class];
   auto to = step.load(std::memory_order_relaxed);
   if (to != kUnknown) return to;
