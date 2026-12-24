@@ -113,7 +113,18 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
   if (!ipc::VerifyMessageBuffer(verifier)) Invalid();
   const auto* arrow = ipc::GetMessage(data)->header_as_Schema();
   if (!arrow || !arrow->fields()) Invalid();
-  auto read = [&](auto& self, const ipc::Field& f) -> ArrowFieldHint {
+  // FlatBuffers verification checks that offsets stay in the buffer, but it
+  // allows one table or vector to be referenced from several places. A crafted
+  // schema can share children or a name so the hints are far larger than the
+  // metadata. Bound the names materialized and the depth, so a small
+  // ARROW:schema value cannot grow the hints without limit or overflow the
+  // stack. Both bounds sit far above any real schema.
+  constexpr size_t kMaxNameBytes = 128u << 20;
+  constexpr int kMaxDepth = 1024;
+  size_t name_bytes = 0;
+  auto read = [&](auto& self, const ipc::Field& f, int depth) -> ArrowFieldHint {
+    name_bytes += f.name() ? f.name()->size() : 0;
+    if (name_bytes > kMaxNameBytes || depth > kMaxDepth) Invalid();
     ArrowFieldHint hint{f.name() ? f.name()->str() : ""};
     switch (f.type_type()) {
       case ipc::Type_LargeUtf8: hint.kind = TypeId::kLargeUtf8; break;
@@ -126,11 +137,11 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
         break;
       default: break;
     }
-    if (f.children()) for (auto* child : *f.children()) hint.children.push_back(self(self, *child));
+    if (f.children()) for (auto* child : *f.children()) hint.children.push_back(self(self, *child, depth + 1));
     return hint;
   };
   std::vector<ArrowFieldHint> fields;
-  for (const auto* f : *arrow->fields()) fields.push_back(read(read, *f));
+  for (const auto* f : *arrow->fields()) fields.push_back(read(read, *f, 0));
   return fields;
 }
 }
