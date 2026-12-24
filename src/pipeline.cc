@@ -1114,8 +1114,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan->Input(next.rows);
         if (output_->filter_op) scan->Output(next.rows);
       }
+      if (next.summary) AddSummary(local, *next.summary, next.rows);
       if (next.status == ScanStatus::Skipped) {
-        if (next.summary) AddSummary(local, *next.summary, next.rows);
         if (output_->filter_op) output_->filter_op->Input(next.rows);
         if (held) {
           remaining -= std::min(remaining, next.rows);

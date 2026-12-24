@@ -400,13 +400,13 @@ class State final : public ScanState {
  private:
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
-  bool HasSummary(const RowGroup&) const;
-  bool Summarize(Context&) const;
   bool ClaimRange(Context&);
   void CheckUnopened(const Context&);
   void CheckEmpty();
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
+  bool HasSummary(const RowGroup&) const;
+  bool Summarize(Context&) const;
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
   SelectedPrefix SelectScanRows(Context&, uint32_t count, ScanWork&);
   void FilterSearch(Context&, uint32_t count);
@@ -1028,9 +1028,6 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     }
     if (reuse.pages) pages_ = &*reuse.pages;
   }
-  if (!plan.positions && !plan.coverage && !plan.reuse && !projection.filtering && keys.empty())
-    for (size_t i = 0; i < projection.summaries.size(); ++i)
-      summaries_.push_back({projection.outputs[i], projection.summaries[i]});
   if (plan.positions && (!predicates_.empty() || !keys.empty()))
     throw EngineError(ErrorCode::Internal, "position fetch does not accept predicates or runtime filters");
   if (plan.positions) {
@@ -1133,6 +1130,9 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
+  if (!plan.positions && !plan.coverage && !plan.reuse && !projection.filtering && keys.empty())
+    for (size_t i = 0; i < projection.summaries.size(); ++i)
+      summaries_.push_back({projection.outputs[i], projection.summaries[i]});
   const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
   // The footers settle some queries without a look at the data: which row groups can
   // match, how many rows there are. So every file has to be the one that was planned.
@@ -1306,9 +1306,10 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
   const auto& groups = plan_.metadata.groups;
   if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty()) return;
   auto survives = [&](const RowGroup& group) {
+    if (HasSummary(group)) return false;
     const auto& layout = plan_.Layout(group);
     return group.rows && MayMatch(layout, group, selected_, predicates_) &&
-           MatchesKeys(layout, group, selected_, keys) && !HasSummary(group);
+           MatchesKeys(layout, group, selected_, keys);
   };
   // Split only when every survivor can get at least two readers. Keep the
   // original tickets for pruned groups so they still advance source order.
@@ -1709,14 +1710,14 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       }
     } while (!context.end);
     const auto& group = plan_.metadata.groups[context.group];
-    const auto& layout = plan_.Layout(group);
-    if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
     if (Summarize(context)) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       ScanResult skipped{ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
       skipped.summary = &context.summary;
       return skipped;
     }
+    const auto& layout = plan_.Layout(group);
+    if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
     if (plan_.positions) {
       const auto& pos = *plan_.positions;
       const auto begin = std::lower_bound(pos.begin(), pos.end(), group.ordinal);

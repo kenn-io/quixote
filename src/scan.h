@@ -41,11 +41,11 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  // Of a Skipped slice, if the query needs to know more about it than that. Valid until Next, as `columns` are.
+  const ScanSummary* summary = nullptr;
   // The first can also be set while a context waits: it reads for its next row group then,
   // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
-  // Of a Skipped slice, if the query needs to know more about it than that. Valid until Next, as `columns` are.
-  const ScanSummary* summary = nullptr;
 };
 struct ScanOutput {
   std::span<const Column> columns;
