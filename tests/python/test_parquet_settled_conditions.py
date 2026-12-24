@@ -151,7 +151,8 @@ def test_conditions_over_files_where_only_one_settles_them(tmp_path):
     # The upper bound is no text, so its first character says nothing. The reader may have to report such a text.
     (["a", "é"], b"a", b"\xc3\xff", [], ["left(s, 1) = 'é'", "left(s, 1) > 'b'", "left(s, 1) >= 'a'", "s >= 'a'"]),
     # Bounds in the wrong order mean nothing.
-    (["ab", "ac"], b"ac", b"ab", [], ["left(s, 1) = 'a'", "left(s, 1) = 'b'", "substr(s, 2, 1) = 'b'", "s >= 'a'"]),
+    (["ab", "bc"], b"az", b"aa", [], ["left(s, 1) = 'a'", "left(s, 1) = 'b'", "substr(s, 2, 1) = 'b'", "s >= 'a'", "s LIKE 'a%'",
+                                      "s NOT LIKE 'a%'", "left(s, 1) LIKE 'a%'", "left(s, 1) NOT LIKE 'a%'", "s < 'b'", "s <= 'az'"]),
 ])
 def test_unusual_bounds(tmp_path, values, low, high, settled, unsettled):
     path = tmp_path / "t.parquet"

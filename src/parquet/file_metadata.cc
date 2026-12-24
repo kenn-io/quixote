@@ -236,12 +236,17 @@ StatsSource SourceOf(const BoundExpr* e) {
 template <class Stats>
 PageStats StatsOf(const StatsSource& source, const Stats& whole) {
   PageStats stats{whole.lower, whole.upper, whole.null_count, whole.nan_count};
+  // Bounds in the wrong order mean nothing. Those of numbers are compared where they are decoded.
+  if (source.column->type.has_byte_offsets() && stats.lower && stats.upper && *stats.lower > *stats.upper) {
+    stats.lower.reset();
+    stats.upper.reset();
+  }
   if (!source.part) return stats;
   for (auto* bound : {&stats.lower, &stats.upper})
     if (*bound && !ValidUtf8(reinterpret_cast<const uint8_t*>((*bound)->data()), (*bound)->size())) bound->reset();
   const bool both = stats.lower && stats.upper;
-  bool usable = !both || *stats.lower <= *stats.upper;
-  if (source.start > 1 && usable) {
+  bool usable = true;
+  if (source.start > 1) {
     const auto before = Substring(stats.lower.value_or(""), int64_t{1}, source.start - 1);
     usable = both && CountCharacters(before) == static_cast<uint64_t>(source.start - 1) && stats.upper->starts_with(before);
   }
