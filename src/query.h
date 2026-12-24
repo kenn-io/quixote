@@ -20,6 +20,8 @@ class Collection {
   bool WaitFor(std::chrono::milliseconds duration);
   Table Finish();
   void Cancel();
+  // Cancels it from any thread, also while another one is in Finish().
+  std::function<void()> Canceller() const;
   void Close();
  private:
   friend struct QueryAccess;
@@ -42,13 +44,22 @@ class ProfileCompletion {
   mutable std::mutex mutex_;
   std::shared_ptr<const QueryProfile> result_;
 };
+// A type for the values of `type` and of every type that is SameValues with it: any inner field can be null,
+// except the key of a map, and the keys of a map can be in any order.
+Type WithNullableFields(const Type& type);
+// Whether two types differ only in which inner fields can be null, their metadata, the name of the item of a
+// list, or in whether the keys of a map are sorted.
+bool SameValues(const Type&, const Type&);
 struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
   // The rows of `seed`, then those that `step` makes from the rows added last, again and again
   // until it adds none. Columns have the seed's names and types. With `distinct`, a row that is
-  // there already is not added again.
-  static Query Iterate(const Query& seed, const std::function<Query(const Query& working)>& step, bool distinct);
+  // there already is not added again. `expected_rows` is an estimate of what `step` reads in a round.
+  static Query Iterate(const Query& seed, const std::function<Query(const Query& working)>& step, bool distinct,
+                       std::optional<double> expected_rows = {});
+  // Whether any part of the plan of `query` takes rows from `source`, a query that has them from outside.
+  static bool Reads(const Query& query, const Query& source);
   static Query SingleRow(const Query& query);
   // Window functions with frames of their own over the same partitions and order, and so one sort.
   static Query Window(const Query& query, std::vector<std::string> partitions, std::vector<SortKey> order,

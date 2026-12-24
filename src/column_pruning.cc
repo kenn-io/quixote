@@ -24,7 +24,7 @@ bool RightOnly(JoinType type) {
 bool IsNonThrowingAggregate(const BoundExpr& expr) {
   if (expr.op == Op::CountRows) return true;
   if (expr.op == Op::Count || expr.op == Op::CountDistinct || expr.op == Op::Min || expr.op == Op::Max || expr.op == Op::AnyValue ||
-      StoresBytes(expr.op) || IsBitwiseAggregate(expr.op))
+      StoresBytes(expr.op) || expr.op == Op::KeepNumber || IsBitwiseAggregate(expr.op))
     return expr.left && IsNonThrowingScanExpr(*expr.left);
   return false;
 }
@@ -208,6 +208,7 @@ void JoinInputNeeds(const JoinPlan& join, const ColMask& out_needed, ColMask& ne
   need_right.assign(nright, 0);
   for (auto k : join.left_keys) need_left[k] = 1;
   for (auto k : join.right_keys) need_right[k] = 1;
+  if (join.asof) need_left[join.asof->left_time] = need_right[join.asof->right_time] = 1;
   if (join.filter) {
     for (const auto& pred : join.filter->predicates) {
       VisitColumnRefs(*pred, [&](size_t c) {
@@ -239,7 +240,8 @@ struct SharedRemap {
 // What the readers of a host's table need from the one source they share.
 struct TableDemand {
   ColMask columns;
-  // The stage of each reader that filters the table's rows, once each.
+  size_t readers = 0;  // At least as many as there are. Below a UNION ALL, one can count twice.
+  // The stage of each reader that filters the table's rows, once each. Readers can share one.
   std::set<const BoundPlan*> filters;
 };
 // Columns that all readers of a shared result, or of a host's table, need together.
@@ -326,6 +328,7 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Demand& 
     if (child.input->open) {
       auto& table = demand.tables[child.input.get()];
       UnionMask(table.columns, cur);
+      ++table.readers;
       table.filters.insert(stages.front());
     }
     input_kept = ColMask(child.input->schema.fields.size(), 1);
@@ -556,6 +559,11 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
     for (auto k : join.left_keys) new_join->left_keys.push_back(lmap.slots[k]);
     new_join->right_keys.reserve(join.right_keys.size());
     for (auto k : join.right_keys) new_join->right_keys.push_back(rmap.slots[k]);
+    if (join.asof) {
+      new_join->asof = join.asof;
+      new_join->asof->left_time = lmap.slots[join.asof->left_time];
+      new_join->asof->right_time = rmap.slots[join.asof->right_time];
+    }
 
     if (!join.combined.fields.empty()) {
       new_join->combined.metadata = join.combined.metadata;
@@ -688,7 +696,10 @@ void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
     ScanRequest request{map.cols, {}};
     // A row that one reader drops may be one that another needs.
     if (table.filters.size() == 1) request.filters = FilterHints(input->schema, **table.filters.begin());
-    auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open));
+    // The same holds for the keys of a join. It knows nothing about other readers.
+    auto bounds = input->allow_join_bounds && table.readers == 1 ? std::make_shared<SourceBounds>() : nullptr;
+    auto opened = std::make_shared<Input>(OpenOnFirstRead(input->schema, std::move(request), input->open, bounds));
+    opened->bounds = std::move(bounds);
     remaps.tables.emplace(input, OpenedTable{std::move(opened), std::move(map)});
   }
   PruneProducers(producers, demand, remaps);

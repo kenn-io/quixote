@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -109,6 +110,24 @@ void MixesColumnsAndNulls() {
     CHECK((copied[i / 8] >> i % 8 & 1) == (bits[(from[i] + 3) / 8] >> (from[i] + 3) % 8 & 1));
 }
 
+void CopiesAListLongerThanARun() {
+  Fixture f;
+  const auto type = Type::List(Type::Int8);
+  std::vector<int8_t> values(2 * kRunRows + 3);
+  for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<int8_t>(i % 113);
+  const auto size = static_cast<int32_t>(values.size());
+  const auto lists = ListOf(f.source, type, Column(Values(f.source, values)), values.size(), {0, 1, size});
+  const auto out = GatherNested(f.budget, type, lists, std::vector<uint32_t>{1, 0});
+  std::rotate(values.begin(), values.begin() + 1, values.end());
+  CHECK(Read<int8_t>(out.children->columns.front().values, values.size()) == values);
+  BudgetResource resource(f.budget);
+  std::pmr::vector<ColumnRun> runs(&resource);
+  AddRun(runs, {&lists, 5, 2 * kRunRows + 3});
+  AddRun(runs, {&lists, 2 * kRunRows + 8, 1});
+  CHECK(runs.size() == 3 && runs[1].begin == kRunRows + 5 && runs[1].count == kRunRows);
+  CHECK(runs[2].begin == 2 * kRunRows + 5 && runs[2].count == 4);
+}
+
 void HidesWhatANullStructHas() {
   Fixture f;
   // The first struct is null, with a list of two elements, a text and a number in storage.
@@ -189,6 +208,7 @@ int main() {
   try {
     CopiesOnlyWhatRowsHold();
     MixesColumnsAndNulls();
+    CopiesAListLongerThanARun();
     HidesWhatANullStructHas();
     StopsAtTheLimits();
     StopsWithItsQuery();

@@ -196,6 +196,31 @@ def test_a_null_struct_has_no_null_in_a_required_field(query, hidden):
     assert "hidden" not in out.field("t").to_pylist()
 
 
+@pytest.mark.parametrize("how", ["right", "full"])
+def test_a_spilled_join_has_no_null_in_a_required_field(tmp_path, how):
+    # Four rows are so large that the join hands them on without a copy. Their structs are NULL, with a null in storage.
+    n, huge, size = 160_000, 40_000, 2_000 << 10
+    null = [i % huge == 6 or i % 3 == 0 for i in range(n)]
+    kind = pa.struct([pa.field("x", pa.int32(), nullable=False), pa.field("y", pa.int32())])
+    numbers = pa.array([None if m else i for i, m in enumerate(null)], pa.int32())
+    build = pa.table({
+        "k": pa.array([3 if i % huge == 6 else i for i in range(n)], pa.int64()),
+        "t": ["x" * size if i % huge == 6 else f"text-{i}" for i in range(n)],
+        "v": pa.StructArray.from_arrays([numbers, numbers], fields=list(kind), mask=pa.array(null)),
+    })  # fmt: skip
+    parts = [batch for i in range(0, n, 500) for batch in build.slice(i, 500).combine_chunks().to_batches()]
+    probe = pa.table({"k": pa.array(range(0, n, 7), pa.int64())})
+    with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(probe).join(session.from_arrow(pa.Table.from_batches(parts)), "k", how=how)
+        rows = nulls = alone = 0
+        for batch in map(pa.record_batch, query.stream(memory_limit="14 MiB")):
+            v = batch.column("v")
+            assert v.field("x").null_count == 0 and v.field("y").null_count == v.null_count
+            rows, nulls, alone = rows + len(v), nulls + v.null_count, alone + (len(v) == 1 and len(batch.column("t")[0].as_py()) == size)
+        assert runtime.stats()["total_spilled_bytes"] > 0
+    assert (rows, nulls, alone) == (n, sum(null), 4)
+
+
 def test_a_join_does_not_repeat_the_hidden_list_of_a_null_struct():
     """2,500 copies of the list would have more elements than its offsets can count."""
     lists = pa.array([[0] * 1_000_000], pa.list_(pa.int32()))

@@ -2497,7 +2497,7 @@ void WorkerHalfHandedOverSpillsTheRest() {
   for (size_t position = radix.LocalFlushPosition(0); position < own.state->SpillExtent();)
     written.MergePartials(own.state->EncodePartials(budget, frame, position, 1000, 1 << 20));
   for (size_t p = 0; p < partitions; ++p) {
-    while (auto batch = radix.PopSpillPartialBatch(p)) written.MergePartials(*batch);
+    while (auto batch = radix.PopPartials(p)) written.MergePartials(*batch);
   }
   CHECK(written.size() == expected.size());
   for (size_t id = 0; id < written.size(); ++id) {
@@ -2510,7 +2510,9 @@ void WorkerHalfHandedOverSpillsTheRest() {
 
 // A partial repeats every string of its group. With long keys the groups of
 // one step would take far more memory encoded than a step may use, so a step
-// that is given a byte limit hands over fewer groups.
+// that is given a byte limit hands over fewer groups. The keys of the first
+// groups are the longest, and later long and short ones alternate, so no step
+// can go by the size of the groups before it.
 void HandoverStepsAreBoundedByBytes() {
   using namespace quixote::detail;
   const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
@@ -2518,36 +2520,101 @@ void HandoverStepsAreBoundedByBytes() {
   const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget);
-  constexpr size_t partitions = 16, rows = 2048, key_bytes = 4096, step_bytes = 256 << 10;
+  constexpr size_t partitions = 16, rows = 2048, key_bytes = 32 << 10, step_bytes = 256 << 10;
   RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, 64, 64 << 10);
   KernelScratch scratch(&resource);
   GroupContext own;
   own.Init(&resource, plan);
   std::vector<Cell> values(rows, Cell{1});
   std::vector<std::string> keys;
-  for (size_t i = 0; i < rows; ++i) keys.push_back(std::string(key_bytes, 'k') + std::to_string(i));
+  size_t bytes = 0;
+  for (size_t i = 0; i < rows; ++i) {
+    keys.push_back(std::string(i < 64 || i / 200 % 2 ? key_bytes : 8, 'k') + std::to_string(i));
+    bytes += keys.back().size();
+  }
   const auto fixed = FixtureBatch(numbers, {values});
   const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue { return keys[i]; });
   std::array columns{text, Columns(fixed)[0]};
   AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
-  // All 2,048 groups are within the row limit and encode to over 8 MiB.
-  size_t steps = 0, handed = 0, largest_step = 0;
+  // All 2,048 groups are within the row limit and encode to over 30 MiB.
+  size_t steps = 0, handed = 0;
   for (bool done = false; !done; ++steps) {
     done = radix.FlushLocalGroupState(0, own, 32768, step_bytes);
     size_t step = 0, encoded = 0;
     for (size_t p = 0; p < partitions; ++p) {
-      while (auto batch = radix.PopSpillPartialBatch(p)) {
+      while (auto batch = radix.PopPartials(p)) {
         step += batch->num_rows();
         encoded += Columns(*batch)[0].values.size();
       }
     }
-    // The first step is a few groups, taken before any size is known.
-    CHECK(encoded <= step_bytes + key_bytes + 64);
-    largest_step = std::max(largest_step, step);
+    CHECK(step && encoded <= step_bytes);
+    // A step is only smaller if the next group would not fit.
+    CHECK(done || encoded + key_bytes + 64 > step_bytes);
     handed += step;
   }
-  CHECK(handed == rows);
-  CHECK(steps > rows * key_bytes / step_bytes && largest_step >= step_bytes / (key_bytes + 64) - 1);
+  CHECK(handed == rows && steps > bytes / step_bytes);
+  CHECK(!radix.PartialBytes());
+
+  // A group that is larger than a step goes alone.
+  own.Init(&resource, plan);
+  AccumulateGroups(scratch, plan, columns, 0, 3, {}, *own.state);
+  for (size_t group = 0; group < 3; ++group) {
+    CHECK(radix.FlushLocalGroupState(0, own, 32768, 100) == (group == 2));
+    CHECK(radix.PartialBytes() > key_bytes);
+    size_t groups = 0;
+    for (size_t p = 0; p < partitions; ++p)
+      while (auto batch = radix.PopPartials(p)) groups += batch->num_rows();
+    CHECK(groups == 1);
+  }
+}
+
+// Groups that share a string take little memory in a table and much more once
+// they are encoded. Merged into their partitions they share it again. The
+// bytes that wait are counted, a call merges about as many as it is asked for,
+// and nothing is lost or counted twice.
+void PartialsThatWaitMergeIntoTheirPartitions() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  const Schema numbers{{{"k", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k"), Col("s")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  BudgetResource resource(budget);
+  constexpr size_t partitions = 16, contexts = 2, rows = 1000, shared_bytes = 20 << 10;
+  RadixGroupState radix(&resource, &resource, budget, plan, contexts, partitions, 64, 64 << 10);
+  KernelScratch scratch(&resource);
+  const std::string shared(shared_bytes, 's');
+  // Both contexts have the same groups, which would take 40 MB encoded.
+  for (size_t context = 0; context < contexts; ++context) {
+    GroupContext own;
+    own.Init(&resource, plan);
+    std::vector<Cell> keys;
+    for (size_t i = 0; i < rows; ++i) keys.push_back(int64_t(i));
+    const auto fixed = FixtureBatch(numbers, {keys});
+    const auto text = MakeStrings(budget, rows, 4, [&](size_t) -> StringValue { return shared; });
+    std::array columns{Columns(fixed)[0], text};
+    AccumulateGroups(scratch, plan, columns, 0, rows, {}, *own.state);
+    for (bool done = false; !done;) {
+      done = radix.FlushLocalGroupState(context, own, 32768, 1 << 20);
+      const auto waits = radix.PartialBytes();
+      CHECK(waits > shared_bytes && waits <= 1 << 20);
+      radix.DrainPartials(context, 1);  // One batch at least.
+      CHECK(radix.PartialBytes() && radix.PartialBytes() < waits);
+      radix.DrainPartials(context, SIZE_MAX);
+      CHECK(!radix.PartialBytes());
+    }
+  }
+  size_t groups = 0;
+  for (size_t p = 0; p < partitions; ++p) {
+    CHECK(radix.DrainPartitionFinal(p));
+    const auto& target = radix.targets()[p].state;
+    if (!target) continue;
+    groups += target->size();
+    for (size_t id = 0; id < target->size(); ++id) {
+      CHECK(target->accumulators()[id].count == contexts);
+      CHECK(target->strings.Get(target->Key(id)[1]) == shared);
+    }
+  }
+  CHECK(groups == rows);
 }
 
 // Single-text-key handover merges directly into the partition without building
@@ -3192,6 +3259,49 @@ void PartitionedStoredRows() {
       {"S:c", "S:none+none+none", "<NULL>", "<NULL>", "<NULL>", "I:3"}}));
 }
 
+// The same for numbers that come first in an order. They are kept beside the group and not as bytes.
+// Each batch has better rows than the ones before it. So the rows to keep arrive last, as single rows, and
+// their numbers occur nowhere else.
+void PartitionedKeptNumbers() {
+  using namespace quixote::detail;
+  constexpr int64_t kLast = 11;
+  const Schema schema{{{"k", Type::Utf8, true, {}}, {"v", Type::Int64, true, {}}, {"o", Type::Int64, true, {}}}, {}};
+  const std::array<StringValue, 6> keys{"a", "a", "b", "b", "c", {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  const auto key = MakeStrings(budget, keys.size(), 4, [&](size_t i) { return keys[i]; });
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i <= kLast; ++i) {
+    // The first row of "b" loses its value in the end. Rows of "c" never have one, and the null group has no order.
+    const auto numbers = FixtureBatch({{schema.fields[1], schema.fields[2]}, {}},
+        {{i, 4 + i, i < kLast ? Cell{i} : Cell{}, 4 + i, {}, -1}, {-1 - i, 1 + i, -1 - i, 1 + i, i, {}}});
+    batches.push_back(MakeBatch(budget, schema, keys.size(), std::array{key, Columns(numbers)[0], Columns(numbers)[1]}));
+  }
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto v = Col("v"), o = Col("o");
+  // More than 64 bits.
+  const auto wide = [](const Expr& e) {
+    return e.Cast(Type::Decimal128(18, 0)).Multiply(LitDecimal("36893488147419103232"));
+  };
+  const auto high = v.TryCast(Type::UInt64).Multiply(LitUInt64(uint64_t{1} << 60));
+  const auto result = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches)))
+      .GroupBy({Col("k")}, {v.ArgMin(o).Alias("least"), v.First({{"o"}}).Alias("first"),
+                            v.First({{"o", true, true}}).Alias("last"), high.ArgMax(o).Alias("high"),
+                            wide(v).ArgMin(o.Cast(Type::Float64)).Alias("wide"), CountRows().Alias("n")})
+      .Select({Col("k"), Col("least"), Col("first"), Col("last"), Col("high"),
+               Col("wide").Equal(wide(Col("least"))).Alias("wide"), Col("n")})
+      .Collect({.max_contexts = 2, .profile = true});
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+  CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixDrain"));
+  // 15 in the top four bits.
+  const std::string top = "I:-1152921504606846976";
+  CHECK(SortedTextRows(result) == (std::vector<std::vector<std::string>>{
+      {"<NULL>", "<NULL>", "I:-1", "I:-1", "<NULL>", "<NULL>", "I:12"},
+      {"S:a", "I:11", "I:11", "I:15", top, "I:1", "I:24"},
+      {"S:b", "I:10", "<NULL>", "I:15", top, "I:1", "I:24"},
+      {"S:c", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "<NULL>", "I:12"}}));
+}
+
 // The same text keys reach a partition first as groups and then as rows.
 // The column, computed key and aggregate each have their own text in a row.
 void PartitionedTextKeysAcrossHandover() {
@@ -3409,6 +3519,66 @@ void PartitionedSingleTextKeyHandoverAndSpill() {
     throw;
   }
   PartitionedGroupingActivationGroups().store(saved);
+}
+
+// All groups share one string of 70,000 bytes. A table stores it once, but the
+// 800 groups that a context holds at least when it hands them to the partitions
+// take 56 MB written out, more than the limit. So the contexts merge what waits
+// while others hand over more. The results repeat the string too: a partition
+// has about 100 groups, more than fit a batch, and a context gives the rest
+// back. What may wait takes a third of the limit at most, the queues, the
+// batches and the last steps an eighth each.
+void PartitionedGroupsThatShareLongStrings() {
+  using namespace quixote::detail;
+  constexpr int64_t groups = 3400, rows = 20;
+  constexpr size_t limit = 48 << 20, string_bytes = 70000;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  const std::string shared(string_bytes, 's');
+  auto source_budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 64 << 20);
+  const auto text = MakeStrings(source_budget, rows, 4, [&](size_t) -> StringValue { return shared; });
+  std::vector<Batch> batches;
+  // Every group comes twice. One context gets a quarter of the first 3,400 rows at least.
+  for (int64_t first = 0; first < 2 * groups; first += rows) {
+    auto keys = MutableBuffer::Allocate(source_budget, rows * 8);
+    for (int64_t i = 0; i < rows; ++i) {
+      const int64_t key = (first + i) % groups;
+      std::memcpy(keys.data() + i * 8, &key, 8);
+    }
+    batches.push_back(MakeBatch(source_budget, schema, rows, std::vector<Column>{{std::move(keys).Freeze()}, text}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  struct Activation {
+    size_t saved = PartitionedGroupingActivationGroups().exchange(800);
+    ~Activation() { PartitionedGroupingActivationGroups().store(saved); }
+  } activation;
+  for (const bool spill : {false, true}) {
+    const auto directory = spill ? MakeTestDirectory("quixote-shared-strings") : std::filesystem::path{};
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20, directory});
+    Session session(runtime, 64 << 20);
+    {
+      auto stream = session.FromSource(std::make_shared<BatchesSource>(table))
+          .GroupBy({Col("k"), Col("s")}, {CountRows().Alias("n")})
+          .Stream({.memory_limit = limit, .max_contexts = 4, .profile = true});
+      std::vector<uint8_t> seen(groups);
+      while (const auto batch = stream.Next()) {
+        const auto& columns = Columns(*batch);
+        CHECK(columns[1].values.size() <= limit / 16);
+        for (uint64_t i = 0; i < batch->num_rows(); ++i) {
+          int64_t key, count;
+          std::memcpy(&key, columns[0].values.data() + (columns[0].offset + i) * 8, 8);
+          std::memcpy(&count, columns[2].values.data() + (columns[2].offset + i) * 8, 8);
+          CHECK(key >= 0 && key < groups && !seen[key]++ && count == 2);
+          const auto row = columns[1].offset + i;
+          const auto begin = StringOffset(columns[1], row), end = StringOffset(columns[1], row + 1);
+          CHECK(std::string_view(reinterpret_cast<const char*>(columns[1].values.data()) + begin, end - begin) == shared);
+        }
+      }
+      CHECK(std::ranges::count(seen, 1) == groups);
+      CHECK(!kPartitionedGrouping || HasSpan(stream.profile(), "GroupBy.RadixBuild"));
+    }
+    CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().spilled_bytes == 0);
+    if (spill) std::filesystem::remove_all(directory);
+  }
 }
 
 // Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
@@ -3914,6 +4084,7 @@ int main(int argc, char** argv) {
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();
+      PartialsThatWaitMergeIntoTheirPartitions();
       DirectTextKeyHandoverMergesNullAndExtendedAggregates();
       return 0;
     }
@@ -3927,6 +4098,7 @@ int main(int argc, char** argv) {
       PartitionedNullableKeysAcrossActivation();
       DistinctAggregatesStayOffThePartitions();
       if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling();
+      PartitionedGroupsThatShareLongStrings();
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
@@ -3935,6 +4107,7 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingActivationGroups() = 1;
       PartitionedBitAggregates();
       PartitionedStoredRows();
+      PartitionedKeptNumbers();
       PartitionedTextKeysAcrossHandover();
       TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();

@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+#include "asof_join.h"
+#include "../vendor/arrow/bit_util.h"
+#include "../window_frame.h"
+#include "series_probe.h"
+
+namespace quixote::detail {
+namespace {
+class AsofJoin final : public SeriesProbe {
+ public:
+  AsofJoin(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const JoinPlan& plan,
+           size_t contexts, SeriesStepRows steps)
+      : SeriesProbe(std::move(resource), std::move(budget), plan, {plan.right_keys, plan.asof->right_time}, contexts, steps),
+        match_(*plan.asof), max_hints_(steps.hints) {}
+
+ private:
+  struct Hints final : Local {
+    using Local::Local;
+    std::optional<std::pmr::vector<uint32_t>> last;  // For each series, near the last position found in it.
+  };
+  std::shared_ptr<Local> MakeLocal() override {
+    return std::allocate_shared<Hints>(ResourceAllocator<Hints>(resource_), resource_.get());
+  }
+
+  Batch Compute(const Range& range, Local& local, const QueryState&) const override {
+    std::pmr::vector<uint32_t> positions(range.count, SeriesIndex::none, resource_.get());
+    auto& hints = static_cast<Hints&>(local);
+    if (match_.forward) {
+      if (match_.strict) FindRows<true, true>(range, hints, positions);
+      else FindRows<true, false>(range, hints, positions);
+    } else {
+      if (match_.strict) FindRows<false, true>(range, hints, positions);
+      else FindRows<false, false>(range, hints, positions);
+    }
+    const auto input = Columns(range.left);
+    std::pmr::vector<Column> columns(resource_.get());
+    std::pmr::vector<SeriesIndex::Row> rows(resource_.get());
+    const auto& fields = plan_.schema.fields;
+    columns.reserve(fields.size());
+    for (size_t i = 0; i < fields.size(); ++i) {
+      const auto source = plan_.output_columns.empty() ? i : plan_.output_columns[i];
+      if (source < input.size()) {
+        columns.push_back(input[source]);
+        columns.back().offset += range.begin;
+        continue;
+      }
+      if (rows.empty()) {
+        rows.resize(range.count);
+        index_->Locate(positions, rows);
+      }
+      columns.push_back(index_->Gather(budget_, source - input.size(), rows));
+    }
+    return MakeSinkBatch(budget_, plan_.schema, range.count, columns);
+  }
+
+  // Sets the position of the matching row for each row that has one.
+  template <bool forward, bool strict>
+  void FindRows(const Range& range, Hints& hints, std::span<uint32_t> positions) const {
+    const auto& time = Columns(range.left)[match_.left_time];
+    std::pmr::vector<int64_t> times(range.count, resource_.get());
+    ReadTimes(plan_.left.plan->schema.fields[match_.left_time].type, time, range.begin, times);
+    const auto* valid = time.validity.size() ? reinterpret_cast<const uint8_t*>(time.validity.data()) : nullptr;
+    const auto* all = index_->times().data();
+    const bool keep = index_->series() <= max_hints_;
+    if (keep && !hints.last) hints.last.emplace(index_->series(), resource_.get());
+    ForEachStretch(range, hints, [&](size_t first, size_t count, uint32_t series) {
+      if (series == SeriesIndex::none) return;
+      const auto [begin, end] = index_->range(series);
+      auto hint = keep ? (*hints.last)[series] : begin;
+      for (size_t i = first; i < first + count; ++i) {
+        if (valid && !bits::GetBit(valid, time.offset + range.begin + i)) continue;
+        // The first row after the time, counting rows with the same time as after it or before it.
+        const auto after = SearchTime<forward != strict>(all, begin, end, times[i], hint);
+        hint = after;
+        if (forward ? after == end : after == begin) continue;
+        const auto found = forward ? after : after - 1;
+        const auto distance = forward ? static_cast<uint64_t>(all[found]) - static_cast<uint64_t>(times[i])
+                                      : static_cast<uint64_t>(times[i]) - static_cast<uint64_t>(all[found]);
+        if (!match_.within || distance <= *match_.within) positions[i] = found;
+      }
+      if (keep) (*hints.last)[series] = hint;
+    });
+  }
+
+  const AsofMatch match_;
+  const size_t max_hints_;
+};
+}  // namespace
+
+std::shared_ptr<const JoinPlan> BindAsofJoin(JoinChild left, JoinChild right,
+    std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+    const std::string& left_time, const std::string& right_time, const AsofOptions& options) {
+  if (left_keys.size() != right_keys.size())
+    throw EngineError(ErrorCode::Invalid, "an as-of join needs as many keys on the left as on the right");
+  left_keys.push_back(left_time);
+  right_keys.push_back(right_time);
+  auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_keys, right_keys,
+                                                   JoinType::Left, {}, options.right_suffix));
+  AsofMatch match{plan->left_keys.back(), plan->right_keys.back(), options.forward, options.strict, {}};
+  plan->left_keys.pop_back();
+  plan->right_keys.pop_back();
+  CheckSeriesTypes(plan->right.plan->schema, {plan->right_keys, match.right_time});
+  if (options.within.offset) {
+    WindowFrame frame;
+    frame.end = options.within;
+    const Type type = plan->right.plan->schema.fields[match.right_time].type;
+    const auto bound = BindFrame(frame, {&type, 1});
+    // Nothing is bound for a distance of zero.
+    const auto edge = bound ? bound->end : FrameEdge{FrameEdge::CurrentRow};
+    if (edge.kind == FrameEdge::Offset && (edge.months || edge.beyond))
+      throw EngineError(ErrorCode::Invalid, "the distance of an as-of join must have a fixed length, not months");
+    if (edge.distance < 0) throw EngineError(ErrorCode::Invalid, "the distance of an as-of join cannot be negative");
+    // No two times lie further apart than 64 bits hold.
+    match.within = edge.distance > Int128{UINT64_MAX} ? UINT64_MAX : static_cast<uint64_t>(edge.distance);
+  }
+  plan->asof = match;
+  return plan;
+}
+
+Invocation MakeAsofPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
+    std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
+    std::shared_ptr<std::atomic<bool>> built, size_t contexts) {
+  auto make = [plan = std::move(plan), contexts, steps = series_step_rows](std::shared_ptr<BudgetResource> resource,
+                                                                         std::shared_ptr<QueryBudget> budget) {
+    return std::allocate_shared<AsofJoin>(ResourceAllocator<AsofJoin>(resource), resource, budget, *plan, contexts, steps);
+  };
+  return RunSeriesProbe(std::move(make), std::move(left), std::move(right), std::move(output), std::move(built));
+}
+}  // namespace quixote::detail

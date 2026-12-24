@@ -416,7 +416,9 @@ starts at the first row, and the last digits with it.
 Partitions run on several threads. Without partitions these do as well:
 `row_number()`, `rank()`, `dense_rank()`, `lag()` and `lead()`, aggregates
 without `DISTINCT` over a frame with a fixed number of rows, and running
-`count`, `min`, `max` and integer or decimal `sum` and `avg`. A running total of
+`count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
+`first_value()` and `last_value()` of all rows so far, unless they return text,
+because one long string could go into every row. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one

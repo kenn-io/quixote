@@ -58,6 +58,11 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
+// Evaluates an operator on whole numbers, or returns false if it is not one that integer_ops.cc has.
+// `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
+// set, or it is null for an operator that cannot fail.
+bool EvaluateIntegers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
+                      int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);
 template <class T>
@@ -90,6 +95,9 @@ inline Int128 ReadLane(const Vector& v, uint64_t i) {
       return LoadLane<int64_t>(v, i);
   }
 }
+inline bool IsValid(const Vector& value, uint64_t row) noexcept {
+  return !value.validity || bits::GetBit(value.validity, value.offset + row);
+}
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
@@ -101,7 +109,7 @@ inline bool NarrowAverage(const BoundExpr& e) {
   return bits && bits <= 32;
 }
 inline bool WideAggregate(const BoundExpr& e) {
-  return e.type.id() == TypeId::Decimal128 ||
+  return e.type.id() == TypeId::Decimal128 || e.op == Op::KeepNumber ||
          (e.op == Op::Avg && !e.left->type.is_floating() && !NarrowAverage(e));
 }
 
@@ -119,7 +127,7 @@ inline void AddNarrowAverage(Accumulator& a, AggregateStorage& storage, const Ty
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
   return IsVariance(e.op) || IsBitwiseAggregate(e.op) || e.op == Op::AnyValue || e.op == Op::Collect ||
-         e.op == Op::KeepFirst || e.op == Op::CoMoments || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
+         e.op == Op::KeepFirst || e.op == Op::KeepNumber || e.op == Op::CoMoments || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
 // Adds a partial state of an aggregate that stores bytes, for `count` rows.
@@ -131,6 +139,7 @@ void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&,
 void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage&, const Accumulator&,
                    const DecimalSum*, const AggregateStorage&, KeptStrings* kept = nullptr);
 inline bool AggregateValid(Op op, const Accumulator& a) {
+  if (op == Op::KeepNumber) return a.count && a.sum;
   return a.count > static_cast<uint64_t>(op == Op::VarSamp || op == Op::StddevSamp);
 }
 Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*, const AggregateStorage*);

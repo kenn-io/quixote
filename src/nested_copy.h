@@ -10,13 +10,19 @@ struct ColumnRun {
   const Column* column;
   uint64_t begin, count;
 };
-// Rows that follow each other in a column become one run, and so do nulls.
-inline void AddRun(std::pmr::vector<ColumnRun>& runs, const ColumnRun& run) {
-  if (!runs.empty() && runs.back().column == run.column &&
-      (!run.column || runs.back().begin + runs.back().count == run.begin))
+// Rows that follow each other in a column become one run, and so do nulls. A run ends after 64 MB of the widest
+// values at the latest, because a copy asks only between two runs if its query has stopped. Runs of an eighth
+// of that copied a long list at half the speed.
+inline constexpr uint64_t kRunRows = 1 << 22;
+inline void AddRun(std::pmr::vector<ColumnRun>& runs, ColumnRun run) {
+  if (!runs.empty() && runs.back().column == run.column && runs.back().count + run.count <= kRunRows &&
+      (!run.column || runs.back().begin + runs.back().count == run.begin)) {
     runs.back().count += run.count;
-  else
-    runs.push_back(run);
+    return;
+  }
+  for (; run.count > kRunRows; run.begin += kRunRows, run.count -= kRunRows)
+    runs.push_back({run.column, run.begin, kRunRows});
+  runs.push_back(run);
 }
 // Adds a row, or a null without a column.
 inline void AddRow(std::pmr::vector<ColumnRun>& runs, const Column* column, uint64_t row) {

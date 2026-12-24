@@ -144,6 +144,7 @@ class ColumnReader {
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   bool AdvanceDecoder(size_t& quantum);
+  void CheckDictionary(const Page&) const;
   void LoadPage(Page);
   void FinishPage(Page);
   uint32_t CountPresent(uint32_t rows) const;
@@ -223,6 +224,6 @@ class ColumnReader {
   int32_t plain_bytes_ = 0, page_left_ = 0;
   int64_t rows_left_, prefix_ = 0;
   bool skipped_page_ = false;
-  bool nullable_, seen_data_ = false, seen_dictionary_ = false, borrowed_ = false, delta_active_ = false;
+  bool nullable_, seen_data_ = false, seen_dictionary_ = false, late_dictionary_ = false, borrowed_ = false, delta_active_ = false;
 };
 }  // namespace quixote::detail::parquet_scan

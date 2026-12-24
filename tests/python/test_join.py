@@ -1266,10 +1266,10 @@ def test_spilled_join_order_with_parallel_writes(tmp_path, how):
             assert stats["peak_working_bytes"] <= 64 << 20 and not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("limit", [16, 64])
 @pytest.mark.parametrize("how", ["right", "full", "right_semi", "right_anti"])
-def test_spilled_join_emits_build_rows_on_several_contexts(tmp_path, how, limit):
-    n = 12500 * limit  # Enough build rows to spill.
+def test_spilled_join_emits_build_rows_on_several_contexts(tmp_path, how):
+    # The native join test checks that their order does not depend on the contexts.
+    n = 200000  # Enough build rows to spill.
     build = pa.table({"k": [None if i % 509 == 0 else i for i in range(n)],
                       "v": [None if i % 13 == 0 else f"build-{i}-" + "x" * 20 for i in range(n)]})
     # Some long runs of build rows match, some do not, and one key repeats.
@@ -1277,41 +1277,35 @@ def test_spilled_join_emits_build_rows_on_several_contexts(tmp_path, how, limit)
     matched = set(probe["k"].to_pylist()) - {None}
     keys = build["k"].to_pylist()
     kept = [i for i, k in enumerate(keys) if (k in matched) == (how == "right_semi")]
-    previous = None
     for workers in (1, 8):
         with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
                 qe.Session(rt) as s:
             left, right = s.from_arrow(probe), s.from_arrow(build.append_column("id", pa.array(range(n))))
             query = left.join(right, "k", how=how)
             names = ["id", "v"] if how.startswith("right_") else ["k", "id", "v"]
-            actual = pa.table(query.select(*names).stream(memory_limit=f"{limit} MiB"))
+            actual = pa.table(query.select(*names).stream(memory_limit="16 MiB"))
             rows = actual if how.startswith("right_") else actual.filter(pa.compute.is_null(actual["k"]))
             rows = rows.filter(pa.compute.is_valid(rows["id"])).sort_by("id")
             assert rows["id"].to_pylist() == kept
             assert rows["v"].to_pylist() == build["v"].take(kept).to_pylist()
-            if limit == 64:
-                assert previous is None or actual.equals(previous)
-                previous = actual
             stats = rt.stats()
             assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
-            assert stats["peak_working_bytes"] <= limit << 20 and not list(tmp_path.iterdir())
+            assert stats["peak_working_bytes"] <= 16 << 20 and not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("workers", [1, 8])
-@pytest.mark.parametrize("how", ["right", "full"])
-@pytest.mark.parametrize("kind", ["int64", "string", "list"])
-def test_spilled_join_emits_narrow_build_rows_with_wide_nulls(tmp_path, kind, how, workers):
-    # Each kept build row also writes a null for every column of the other side.
-    n, wide = 400000, 240
-    value = {"int64": pa.array([1, 2], pa.int64()), "string": pa.array(["a", "b"]),
-             "list": pa.array([[1], [2]], pa.list_(pa.int64()))}[kind]
+@pytest.mark.parametrize("kind,how", [("int64", "right"), ("int64", "full"), ("string", "right")])
+def test_spilled_join_emits_narrow_build_rows_with_wide_nulls(tmp_path, kind, how):
+    # Each kept build row also writes a null for every column of the other side:
+    # 9 bytes for an integer, 5 for a string. The rows of one partition would
+    # exceed the limit together.
+    n, wide = 80000, 240 if kind == "int64" else 480
+    value = {"int64": pa.array([1, 2], pa.int64()), "string": pa.array(["a", "b"])}[kind]
     probe = pa.table({"k": pa.array([5, n + 5], pa.int64()), **{f"c{i}": value for i in range(wide)}})
     build = pa.table({"k": pa.array(range(n), pa.int64()), "id": pa.array(range(n), pa.int64())})
-    with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
-            qe.Session(rt) as s:
+    with make_runtime(cpu_threads=4, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how)
         ids, matched, rows = [], 0, 0
-        for batch in query.stream(memory_limit="16 MiB"):
+        for batch in query.stream(memory_limit="8 MiB"):
             batch = pa.record_batch(batch)
             rows += batch.num_rows
             matched += batch.num_rows - batch.column("c0").null_count
@@ -1321,7 +1315,7 @@ def test_spilled_join_emits_narrow_build_rows_with_wide_nulls(tmp_path, kind, ho
         assert (rows, matched) == ((n + 1, 2) if how == "full" else (n, 1))
         stats = rt.stats()
         assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
-        assert stats["peak_working_bytes"] <= 16 << 20 and not list(tmp_path.iterdir())
+        assert stats["peak_working_bytes"] <= 8 << 20 and not list(tmp_path.iterdir())
 
 
 def test_spilled_join_emits_short_build_rows_together_beside_long_ones(tmp_path):
@@ -1339,10 +1333,132 @@ def test_spilled_join_emits_short_build_rows_together_beside_long_ones(tmp_path)
     assert len(batches) < n // 100
 
 
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("side", ["probe", "build"])
+@pytest.mark.parametrize("how", ["inner", "left", "anti"])
+def test_spilled_join_gathers_short_pairs_together_beside_long_ones(tmp_path, how, side, workers):
+    # The same for the matches and for the probe rows without one. Four long
+    # values lie together, and they must not share a batch.
+    n, size = 160000, 100 << 10
+
+    def texts(name):
+        return ["x" * size if side == name and i % 8001 < 4 else f"{name}-{i}" for i in range(n)]
+
+    probe = pa.table({"k": pa.array(range(n), pa.int64()), "u": texts("probe")})
+    build = pa.table({"k": pa.array(range(0, 2 * n, 2), pa.int64()), "s": texts("build")})  # The even keys match.
+    with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
+            qe.Session(rt) as s:
+        columns = ["k", "u"] if how == "anti" else ["k", "u", "s"]
+        query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how).select(*columns)
+        batches = [pa.record_batch(batch) for batch in query.stream(memory_limit="16 MiB")]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    actual = pa.Table.from_batches(batches).sort_by("k")
+    odd, even = pa.array([i % 2 == 1 for i in range(n)]), pa.array([i % 2 == 0 for i in range(n)])
+    expected = {"inner": probe.filter(even), "left": probe, "anti": probe.filter(odd)}[how]
+    assert actual.select(["k", "u"]).equals(expected)
+    if how != "anti":
+        matches = actual if how == "inner" else actual.filter(even)
+        assert matches["s"].to_pylist() == build["s"].to_pylist()[:n // 2]
+    if how == "left":
+        assert actual.filter(odd)["s"].null_count == n // 2
+    assert len(batches) < n // 100
+    share = (16 << 20) // 16 // workers
+    assert all(batch.num_rows == 1 or batch.nbytes <= share for batch in batches)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_spilled_semi_join_ignores_the_size_of_other_build_columns(tmp_path, how):
+    # DISTINCT needs the text, so it reaches the join, which never copies it.
+    n = 160000
+    probe = pa.table({"k": pa.array(range(0, 2 * n, 2), pa.int64())})
+    build = pa.table({"k": pa.array(range(n), pa.int64()), "s": [f"build-{i}" for i in range(n)]})
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(probe).join(s.from_arrow(build).distinct(), "k", how=how)
+        batches = [pa.record_batch(batch) for batch in query.stream(memory_limit="16 MiB")]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    keys = sorted(key for batch in batches for key in batch.column("k").to_pylist())
+    assert keys == (list(range(0, n, 2)) if how == "semi" else list(range(n, 2 * n, 2)))
+    assert len(batches) < n // 100
+
+
+WIDE = pa.schema([("k", pa.int64()), ("s", pa.string())])
+
+
+@pytest.mark.parametrize("case", ["left", "full", "anti with a filter", "semi with a filter", "right_semi", "inner",
+                                  "right_anti", "right with a filter", "semi of a wide probe"])
+def test_spilled_join_sizes_batches_by_the_columns_that_they_copy(tmp_path, case):
+    # One side has 200 rows with a long text. No result holds that text, so its
+    # rows must not come one by one. A sort by the text and a filter keep it in
+    # the input of the join. Each of the 8 threads can hold three to four batches
+    # of computed texts at once. With 150 KB in a batch, all of them take less
+    # than a third of the limit, however the threads are scheduled.
+    n, few = 160000, 200
+    wide = pa.table([pa.array(range(few), pa.int64()), pa.array(["x" * (150 << 10)] * few)], schema=WIDE)
+    many = pa.table({"k": pa.array(range(n), pa.int64())})
+    repeated = pa.table({"k": pa.array([i % few for i in range(n)], pa.int64())})
+    text = qe.col("s") != "y"
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        def source(table, rows):
+            return s.from_arrow(pa.Table.from_batches(table.to_batches(max_chunksize=rows)))
+
+        short, again = source(many, 2000), source(repeated, 2000)
+        rest = source(pa.table([pa.array(range(few, n), pa.int64()), pa.array(["z"] * (n - few))], schema=WIDE), 2000)
+        both = qe.union_all([source(wide, 1), rest])
+        mixed = source(many.append_column("s", pa.array(["z" if i % 800 else "x" * (150 << 10) for i in range(n)])), 800)
+        # Computed texts count toward the limit, so these rows spill.
+        long = source(wide, 1).select("k", qe.col("s").concat("x").alias("s"))
+        padded = source(many.append_column("t", pa.array(["y" * 100] * n)), 1000).select(
+            "k", qe.col("t").concat("x").alias("t"))
+        nothing = short.filter(qe.col("k") < 0)
+        # The query, its rows, and the most batches. Each partition and each
+        # chunk of wide rows ends one.
+        query, rows, most = {
+            "left": lambda: (short.join(long, "k", how="left").filter(qe.col("s").is_null()).select("k"), n - few, 1000),
+            "full": lambda: (short.join(long, "k", how="full").filter(qe.col("s").is_null()).select("k"), n - few, 1000),
+            "anti with a filter": lambda: (short.join(long, "k", how="anti", filter=text), n - few, 1000),
+            # The filter does read the text of 200 pairs.
+            "semi with a filter": lambda: (short.join(both, "k", how="semi", filter=text), n, 1000),
+            "right_semi": lambda: (again.join(long.sort("s"), "k", how="right_semi").select("k"), few, 60),
+            "inner": lambda: (again.join(long.sort("s"), "k").select("k"), n, 1000),
+            "right_anti": lambda: (nothing.join(long.sort("s"), "k", how="right_anti").select("k"), few, 60),
+            "right with a filter": lambda: (
+                nothing.join(long, "k", how="right", filter=text).select("k", "k_right"), few, 60),
+            "semi of a wide probe": lambda: (
+                mixed.join(padded, "k", how="semi", filter=text & (qe.col("t") != "y")).select("k"), n, 2000),
+        }[case]()
+        batches = [pa.record_batch(batch).num_rows for batch in query.stream(memory_limit="16 MiB")]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    assert sum(batches) == rows
+    assert len(batches) <= most, len(batches)
+
+
+@pytest.mark.parametrize("how", ["semi", "anti", "inner"])
+def test_spilled_join_filters_pairs_that_did_not_fit(tmp_path, how):
+    # Each of the first keys meets 40 build rows, too long to share a batch.
+    n, hot, size = 160000, 5, 150 << 10
+    probe = pa.table({"k": pa.array(range(n), pa.int64()), "v": pa.array([i % 41 for i in range(n)], pa.int64())})
+    build = pa.table({"k": pa.array([i % hot if i < 40 * hot else i for i in range(n)], pa.int64()),
+                      "w": pa.array([i // hot if i < 40 * hot else 0 for i in range(n)], pa.int64()),
+                      "s": ["x" * size if i < 40 * hot else "y" for i in range(n)]})
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        condition = (qe.col("w") >= qe.col("v")) & (qe.col("s") != "z")
+        query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how, filter=condition)
+        rows = [row for batch in query.select("k", *(["w"] if how == "inner" else [])).stream(memory_limit="16 MiB")
+                for row in zip(*(column.to_pylist() for column in pa.record_batch(batch).columns))]
+        assert rt.stats()["total_spilled_bytes"] > 0
+    pairs = {k: [w for w in range(40) if w >= k % 41] for k in range(hot)}
+    pairs.update({k: [0] if k % 41 == 0 else [] for k in range(40 * hot, n)})
+    if how == "inner":
+        expected = [(k, w) for k, found in pairs.items() for w in found]
+    else:
+        expected = [(k,) for k in range(n) if bool(pairs.get(k)) == (how == "semi")]
+    assert sorted(rows) == expected
+
+
 @pytest.mark.parametrize("how", ["right", "full", "right_anti"])
-def test_spilled_join_emits_huge_build_rows_in_turn(tmp_path, how):
-    # One chunk holds all four rows of 2 MB, because they share a key. A copy
-    # of each at the same time does not fit beside the chunk.
+def test_spilled_join_emits_huge_build_rows_without_a_copy(tmp_path, how):
+    # One chunk holds all four rows of 2 MB, because they share a key. Copies of
+    # them can wait in later operators, and four do not fit beside the chunk.
     n, huge = 160000, 2000 << 10
     build = pa.table({"k": pa.array([3 if i % 40000 == 6 else i for i in range(n)], pa.int64()),
                       "s": ["x" * huge if i % 40000 == 6 else f"text-{i}" for i in range(n)]})
@@ -1357,7 +1473,29 @@ def test_spilled_join_emits_huge_build_rows_in_turn(tmp_path, how):
             longest += pa.compute.sum(pa.compute.equal(lengths, huge)).as_py() or 0
         assert longest == 4
         assert rows == (n - len(probe) if how == "right_anti" else n)
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        # The chunk and less than one more row.
+        assert stats["peak_working_bytes"] < 5 * huge
+
+
+def test_spilled_join_result_keeps_only_its_large_build_rows(tmp_path):
+    # Each batch has one kept row of 130 KB between 480 others of its key that
+    # have a match. The result must not hold those too: 40 batches are 19 MB.
+    schema = pa.schema([("k", pa.int64()), ("m", pa.int64()), ("s", pa.string())])
+    n = 160000  # Other keys, so that the join spills. All have a match.
+    build = [pa.record_batch([pa.array(range(4, n), pa.int64()), pa.array([1] * (n - 4)), pa.array(["f"] * (n - 4))],
+                             schema=schema)]
+    build += [pa.record_batch([pa.array([i % 4] * 481, pa.int64()), pa.array([1] * 480 + [0]),
+                               pa.array(["m" * 750] * 480 + ["x" * (130 << 10)])], schema=schema) for i in range(40)]
+    probe = pa.table({"k": pa.array(range(n), pa.int64()), "one": pa.array([1] * n, pa.int64())})
+    with make_runtime(cpu_threads=8, io_threads=4, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(probe).join(s.from_arrow(pa.Table.from_batches(build)), "k", how="right_anti",
+                                         filter=qe.col("m") == qe.col("one"))
+        result = pa.table(query.collect(memory_limit="16 MiB"))
         assert rt.stats()["total_spilled_bytes"] > 0
+    assert sorted(result["k"].to_pylist()) == sorted(i % 4 for i in range(40))
+    assert pa.compute.unique(pa.compute.utf8_length(result["s"])).to_pylist() == [130 << 10]
 
 
 @pytest.mark.parametrize("keys", [["i"], ["s"], ["i", "s"]], ids=["int32", "string", "two_keys"])

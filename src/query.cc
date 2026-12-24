@@ -4,6 +4,7 @@
 #include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
+#include "timeseries/asof_join.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
@@ -67,6 +68,11 @@ struct StreamData {
     try { query->Wait(); } catch (...) {}
     FinishProfile();
   }
+  std::function<void()> Canceller() const {
+    return [query = std::weak_ptr(query)] {
+      if (const auto live = query.lock()) live->Cancel();
+    };
+  }
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<QueryState> query;
   std::shared_ptr<OutputState> output;
@@ -121,6 +127,7 @@ Query Session::FromSource(Schema schema, detail::OpenSource open, SourceOptions 
   if (!open) throw EngineError(ErrorCode::Invalid, "missing table source");
   auto input = std::make_shared<detail::Input>(std::move(schema), std::make_shared<const detail::OpenSource>(std::move(open)));
   input->estimated_rows = options.estimated_rows;
+  input->allow_join_bounds = options.allow_join_bounds;
   return detail::QueryAccess::Make(*this, std::move(input));
 }
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
@@ -149,6 +156,16 @@ Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<s
     throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
   auto join = detail::BindJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
                                left_keys, right_keys, type, residual_filter, right_suffix);
+  auto input = std::make_shared<detail::Input>(join->schema, join);
+  auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
+  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
+}
+Query Query::AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                      std::string left_time, std::string right_time, AsofOptions options) const {
+  if (data_->binding.session != right.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
+  auto join = detail::BindAsofJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
+                                   std::move(left_keys), std::move(right_keys), left_time, right_time, options);
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
@@ -222,16 +239,50 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
                                                    data, other.data_));
 }
 
-Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(const Query&)>& step, bool distinct) {
+Type detail::WithNullableFields(const Type& type) {
+  if (!type.is_nested()) return type;
+  std::vector<Field> fields(type.fields().begin(), type.fields().end());
+  for (auto& field : fields) {
+    field.type = WithNullableFields(field.type);
+    field.nullable = true;
+  }
+  switch (type.id()) {
+    case TypeId::kStruct: return Type::Struct(std::move(fields));
+    case TypeId::kList: return Type::List(std::move(fields[0]));
+    case TypeId::kLargeList: return Type::LargeList(std::move(fields[0]));
+    default: {
+      auto item = type.item_field();
+      item.type = WithNullableFields(item.type);
+      item.nullable = true;
+      return Type::Map(type.key_field(), std::move(item));
+    }
+  }
+}
+
+bool detail::SameValues(const Type& a, const Type& b) {
+  if (!a.is_nested() || a.id() != b.id()) return a == b;
+  if (a.id() == TypeId::kMap) return a.key_field().type == b.key_field().type && SameValues(a.item_field().type, b.item_field().type);
+  return std::ranges::equal(a.fields(), b.fields(), [&](const Field& x, const Field& y) {
+    return (a.is_list() || x.name == y.name) && SameValues(x.type, y.type);
+  });
+}
+
+bool detail::QueryAccess::Reads(const Query& query, const Query& source) {
+  return ReadsInput(*query.data_, *source.data_->input);
+}
+
+Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(const Query&)>& step, bool distinct,
+                                   std::optional<double> expected_rows) {
   const auto& data = seed.data_;
   auto schema = seed.schema();
   if (schema.fields.empty()) throw EngineError(ErrorCode::Invalid, "a recursive query needs a column");
   for (auto& field : schema.fields) {
     if (distinct && field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
+    field.type = WithNullableFields(field.type);
     field.nullable = true;
   }
   auto plan = std::make_shared<const BoundPlan>(BindInput(schema));
-  auto working = std::make_shared<Input>(schema);
+  auto working = std::make_shared<Input>(schema, expected_rows);
   const auto next = step(Query(std::make_shared<QueryData>(data->binding, working, plan)));
   if (data->binding.session != next.data_->binding.session)
     throw EngineError(ErrorCode::Invalid, "the seed and the step of a recursive query must belong to the same session");
@@ -239,7 +290,7 @@ Query detail::QueryAccess::Iterate(const Query& seed, const std::function<Query(
   if (schema.fields.size() != fields.size())
     throw EngineError(ErrorCode::Invalid, "the seed and the step of a recursive query must have the same column count");
   for (size_t i = 0; i < fields.size(); ++i)
-    if (schema.fields[i].type != fields[i].type)
+    if (!SameValues(schema.fields[i].type, fields[i].type))
       throw EngineError(ErrorCode::Invalid, "recursive query column type mismatch at " + schema.fields[i].name);
   // A round has no way to tell the host that it need not finish.
   if (const auto* function = HostFunctionIn(*next.data_))
@@ -297,7 +348,9 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     const auto& join = *input.join;
     constexpr std::string_view kinds[] = {
         "inner", "left", "semi", "anti", "cross", "right", "full", "right semi", "right anti"};
-    result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";
+    if (join.asof) result = join.asof->forward ? "forward as-of" : "as-of";
+    else result = kinds[static_cast<unsigned>(join.type)];
+    result += " join (";
     result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
     result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
   } else if (input.iterate) {
@@ -517,6 +570,7 @@ SinkExecution::SinkExecution(std::unique_ptr<StreamData> data) : data_(std::move
 SinkExecution::~SinkExecution() = default;
 SinkExecution::SinkExecution(SinkExecution&&) noexcept = default;
 SinkExecution& SinkExecution::operator=(SinkExecution&&) noexcept = default;
+std::function<void()> SinkExecution::Canceller() const { return data_->Canceller(); }
 void SinkExecution::Cancel() {
   if (data_ && !data_->closed && !data_->eof && data_->query) data_->query->Cancel();
 }
@@ -537,6 +591,7 @@ Collection::Collection(std::unique_ptr<StreamData> data) : data_(std::move(data)
 Collection::~Collection() = default;
 Collection::Collection(Collection&&) noexcept = default;
 Collection& Collection::operator=(Collection&&) noexcept = default;
+std::function<void()> Collection::Canceller() const { return data_->Canceller(); }
 void Collection::Cancel() {
   if (data_ && !data_->closed && !data_->eof) data_->cancel->Cancel();
 }

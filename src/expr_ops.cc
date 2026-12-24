@@ -237,25 +237,55 @@ int64_t IsoDayOfWeekOf(int64_t days) {
   return rem + 1;
 }
 
-bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
-  if (unit >= DateUnit::Hour) {
-    const int64_t second = TicksPerSecond(type.unit());
-    const auto width = unit == DateUnit::Hour ? 3600 * second : unit == DateUnit::Minute ? 60 * second : second;
-    return !__builtin_mul_overflow(FloorQuotient(value, width), width, &output);
+// Buckets of one width, counted from Monday, 3 January 2000, so that weeks start on a Monday.
+struct FixedBuckets {
+  int64_t width, first;  // In ticks of the type. `first` is the first start from zero on.
+
+  // No step leaves the range, but a start before the first value of the type wraps to a later one.
+  int64_t Start(int64_t value) const {
+    auto above = value % width;
+    above += above < 0 ? width : 0;
+    above -= first;
+    above += above < 0 ? width : 0;
+    return static_cast<int64_t>(static_cast<uint64_t>(value) - static_cast<uint64_t>(above));
   }
+};
+
+// Nothing for units of months, which differ in length.
+std::optional<FixedBuckets> BucketsOf(const BoundExpr& expr) {
+  if (expr.op != Op::TimeBucket && expr.op != Op::DateTrunc) return {};
+  const int64_t day = TicksPerDay(expr.type);
+  int64_t width = expr.value;
+  if (expr.op == Op::DateTrunc) {
+    switch (static_cast<DateUnit>(expr.value)) {
+      case DateUnit::Week: width = 7 * day; break;
+      case DateUnit::Day: width = day; break;
+      case DateUnit::Hour: width = day / 24; break;
+      case DateUnit::Minute: width = day / 1440; break;
+      case DateUnit::Second: width = day / 86400; break;
+      default: return {};
+    }
+  }
+  constexpr int64_t kMonday = 10959;
+  return FixedBuckets{width, kMonday * day % width};
+}
+
+// Whether the bucket of `value` starts before the first value of the type.
+bool StartsTooEarly(int64_t start, int64_t value, bool date32) {
+  return start > value || (date32 && start < INT32_MIN);
+}
+
+// The start of a year, quarter or month.
+bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
   const int64_t ticks_per_day = TicksPerDay(type);
   auto days = FloorQuotient(value, ticks_per_day);
-  if (unit == DateUnit::Week) {
-    days -= IsoDayOfWeekOf(days) - 1;
-  } else if (unit != DateUnit::Day) {
-    const auto [year, month, day] = GregorianDate(days);
-    days -= day - 1;
-    if (unit == DateUnit::Year) {
-      days -= DayOfYearOf(year, month, 1) - 1;
-    } else if (unit == DateUnit::Quarter) {
-      const int64_t q_month = ((month - 1) / 3) * 3 + 1;
-      days -= DayOfYearOf(year, month, 1) - DayOfYearOf(year, q_month, 1);
-    }
+  const auto [year, month, day] = GregorianDate(days);
+  days -= day - 1;
+  if (unit == DateUnit::Year) {
+    days -= DayOfYearOf(year, month, 1) - 1;
+  } else if (unit == DateUnit::Quarter) {
+    const int64_t q_month = ((month - 1) / 3) * 3 + 1;
+    days -= DayOfYearOf(year, month, 1) - DayOfYearOf(year, q_month, 1);
   }
   if (ticks_per_day != 1) return !__builtin_mul_overflow(days, ticks_per_day, &output);
   output = days;
@@ -520,6 +550,35 @@ static double EvaluateMath(MathFunction function, double x) {
   return x;
 }
 
+// The starts of the buckets for values of type T in memory. A computed date has 64 bits there.
+template <class T>
+[[gnu::noinline]] void StartBuckets(const FixedBuckets& buckets, const Vector& left, uint64_t count, Selection selection,
+                                    bool date32, KernelScratch::Slot& out, Vector& result) {
+  const auto each = [&](auto visit) {
+    if (selection) for (const size_t row : *selection) visit(row);
+    else for (size_t row = 0; row < count; ++row) visit(row);
+  };
+  bool early = false;  // Also for what lies below a null.
+  each([&](size_t row) {
+    const int64_t value = LoadLane<T>(left, row), start = buckets.Start(value);
+    early |= StartsTooEarly(start, value, date32);
+    out.values[row] = start;
+  });
+  if (!left.validity && !early) return;
+  if (left.validity) {
+    out.validity.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+  }
+  if (early) out.errors.assign((count + 7) / 8, 0);
+  each([&](size_t row) {
+    if (!Valid(left, row)) return;
+    if (left.validity) bits::SetBitTo(out.validity.data(), row, true);
+    if (!early || !StartsTooEarly(out.values[row], LoadLane<T>(left, row), date32)) return;
+    bits::SetBitTo(out.errors.data(), row, true);
+    result.errors = out.errors.data();
+  });
+}
+
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
                       const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out,
                       const QueryState* query) {
@@ -571,6 +630,13 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       out.values[row] = ClockPart(LoadLane<int64_t>(left, row), op, second);
     return result;
   }
+  const auto buckets = BucketsOf(expr);
+  if (buckets && !left.errors && (left.kind == Vector::Integers || left.kind == Vector::Integers32)) {
+    const bool date32 = expr.type == Type::Date32;
+    left.kind == Vector::Integers ? StartBuckets<int64_t>(*buckets, left, count, selection, date32, out, result)
+                                  : StartBuckets<int32_t>(*buckets, left, count, selection, date32, out, result);
+    return result;
+  }
   if (expr.op == Op::ByteLength && left.string_column && !left.validity && !left.errors) {
     const auto* offsets = left.string_column->offsets.data();
     const auto width = left.string_column->offset_width;
@@ -615,6 +681,14 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
+  const bool has_nulls = expr.nullable && (left.validity || right.validity);
+  if (bool failed = false; EvaluateIntegers(expr, left, right, count, selection, out.values.data(),
+                                            has_nulls ? out.validity.data() : nullptr,
+                                            CanFailOnARow(expr.op) ? out.errors.data() : nullptr, failed)) {
+    if (!has_nulls) result.validity = nullptr;
+    if (failed) result.errors = out.errors.data();
+    return result;
+  }
   std::optional<RegexMatcher> regex;
   if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
   const ShortStringSet short_set(expr);
@@ -907,9 +981,16 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Hour: case Op::Minute: case Op::Second:
           out.values[row] = ClockPart(ReadLane(left, row), expr.op, TicksPerSecond(expr.left->type.unit()));
           break;
-        case Op::DateTrunc:
-          failed = !TruncateDate(ReadLane(left, row), expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
+        case Op::DateTrunc: case Op::TimeBucket: {
+          const auto value = static_cast<int64_t>(ReadLane(left, row));
+          if (buckets) {
+            out.values[row] = buckets->Start(value);
+            failed = StartsTooEarly(out.values[row], value, expr.type == Type::Date32);
+          } else {
+            failed = !TruncateDate(value, expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
+          }
           break;
+        }
         case Op::DayOfWeek: case Op::IsoDayOfWeek: case Op::DayOfYear: case Op::Week: case Op::Quarter: {
           const int64_t days = FloorQuotient(static_cast<int64_t>(ReadLane(left, row)), TicksPerDay(expr.left->type));
           if (expr.op == Op::DayOfWeek) {

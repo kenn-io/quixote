@@ -19,7 +19,7 @@ namespace {
 class StopCheck {
  public:
   explicit StopCheck(const QueryState* query) : query_(query) {}
-  // Call it before copying this many bytes.
+  // Call it before copying the bytes of a run.
   void Add(uint64_t bytes) {
     if (bytes < kEvery - bytes_) {
       bytes_ += bytes;
@@ -63,10 +63,11 @@ void CopyBits(const uint8_t* from, uint64_t from_bit, uint8_t* to, uint64_t to_b
   while (count) one();
 }
 
-bool HasNulls(const ColumnRun& run) {
+bool HasNulls(const ColumnRun& run, StopCheck& stop) {
   if (!run.column) return true;
   const auto* valid = Bits(run.column->validity);
   if (!valid) return false;
+  stop.Add((run.count + 7) / 8);
   auto at = run.begin;
   const auto end = run.begin + run.count;
   for (; at < end && at % 8; ++at)
@@ -84,7 +85,11 @@ Buffer CopyBitmap(const std::shared_ptr<QueryBudget>& budget, std::span<const Co
   auto out = MutableBuffer::Allocate(budget, (count + 7) / 8);
   if (!count) return std::move(out).Freeze();
   auto* to = reinterpret_cast<uint8_t*>(out.data());
-  std::memset(to, 0, out.size());
+  for (size_t at = 0, block; at < out.size(); at += block) {
+    block = std::min<size_t>(out.size() - at, 8 << 20);
+    stop.Add(block);
+    std::memset(to + at, 0, block);
+  }
   uint64_t row = 0;
   for (const auto& run : runs) {
     stop.Add((run.count + 7) / 8);
@@ -178,7 +183,7 @@ Column CopyRuns(const std::shared_ptr<QueryBudget>& budget, const Type& type, st
                 uint64_t count, const QueryState* query) {
   Column out;
   StopCheck stop(query);
-  const bool nulls = std::ranges::any_of(runs, HasNulls);
+  const bool nulls = std::ranges::any_of(runs, [&](const ColumnRun& run) { return HasNulls(run, stop); });
   if (nulls) out.validity = CopyBitmap(budget, runs, count, &Column::validity, stop);
   if (!type.is_nested() && !type.has_byte_offsets()) {
     out.values = CopyFixed(budget, type, runs, count, stop);
