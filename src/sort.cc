@@ -1560,8 +1560,13 @@ class SortState {
       const auto worst = heap.front();
       return Before(columns, row, Columns(batches_[worst.batch]), worst.row, comes_before(row, worst));
     };
-    if (!next_row_) from_end_ = rows && (heap.size() < *plan_->row_limit ? Before(columns, rows - 1, columns, 0, false)
-                                                                       : beats_worst(rows - 1));
+    if (!next_row_) {
+      // The heap may spill between two steps. Runs without ordinals must then hold the rows in the order of the input,
+      // because merging takes equal rows from the oldest run first.
+      const bool any_order = !external_ || spill_ordinals_;
+      from_end_ = any_order && rows && (heap.size() < *plan_->row_limit ? Before(columns, rows - 1, columns, 0, false)
+                                                                        : beats_worst(rows - 1));
+    }
     const auto step = NextHeapStep(rows, next_row_, from_end_);
     const auto end = step.end;
     uint64_t row = step.begin;

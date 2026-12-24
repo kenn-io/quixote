@@ -107,3 +107,18 @@ def test_large_limits_and_offsets(shape, workers):
             query = f"SELECT id FROM t ORDER BY k DESC LIMIT {limit} OFFSET {offset}"
             got = pa.table(session.sql(query).collect())["id"].to_pylist()
             assert got == expected[offset:offset + limit], query
+
+
+@pytest.mark.parametrize("limit", [600, 2000, 5000])
+def test_equal_rows_keep_their_order_when_a_batch_is_spilled_in_parts(tmp_path, limit):
+    """The subquery makes its own columns, which count towards the memory limit, and delivers its rows in order. So the
+    memory runs short in the middle of a batch, and equal rows end up in different spill files."""
+    keys = [i // 3000 for i in range(40_000)]
+    data = pa.table({"k": pa.array(keys, pa.int64()), "id": pa.array(range(len(keys)), pa.int64())})
+    expected = in_order({"k": keys, "id": range(len(keys))}, [("k", True, True)])[:limit]
+    query = f"SELECT id FROM (SELECT k + 0 AS k, id + 0 AS id FROM t LIMIT 1000000) ORDER BY k DESC LIMIT {limit}"
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        session.register("t", data)
+        for kib in range(1024, 4096, 256):
+            got = pa.table(session.sql(query).collect(memory_limit=kib * 1024))["id"].to_pylist()
+            assert got == expected, f"{kib} KiB"
