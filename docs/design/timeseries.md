@@ -2,7 +2,7 @@
 type: Explanation
 title: "Time series operators"
 description: "Explain how operators find rows by series and time, and what they need from their input."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:18:06Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T20:02:00Z" }
 ---
 
 # Time series operators
@@ -31,3 +31,19 @@ order gains nothing from more threads. Rows with a null key or time are left out
 
 The build runs in phases with tasks for all threads. Between two phases one
 thread numbers the series, while the others are free to work on other stages.
+
+## As-of join
+
+`Query::AsofJoin` indexes its right input. Then the left input streams past,
+in any order, so it is neither sorted nor collected. Each thread takes a range of
+left rows, looks up each stretch of equal keys once, and searches the time of
+each row from the last match in that series outward. For increasing times this
+costs little more than a merge. Left columns pass through without a copy. The
+threads publish their ranges in the order of the input.
+
+In the plan it is a left join with the time as a property of its own,
+`JoinPlan::asof`, and not as an equality key. A join tells the scan of its probe
+side which keys can match. For the time that would be wrong, because the match
+of a row can lie far from it.
+
+The right input must fit into the memory limit of the query. It cannot spill yet.

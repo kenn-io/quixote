@@ -1647,7 +1647,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
               layout.schema.fields[c].nullable,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
       context.columns.back().reader.SetSource(field.name, path);
-      if (context.begin) context.columns.back().reader.StartAt(context.begin);
+      if (context.begin) {
+        context.columns.back().reader.StartAt(context.begin);
+        context.columns.back().input.PutOffDictionary();
+      }
       const auto slot = context.columns.size() - 1;
       // A filter that reads decoded text needs the dictionary's bytes. One the
       // scan runs on encoded values does not.

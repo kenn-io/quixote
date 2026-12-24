@@ -371,7 +371,10 @@ struct PlannedSelect {
 
 // Shared helper functions across planner.cc and decorrelate.cc:
 Table MakeDummyOneRowTable();
-Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows);
+// max_column_bytes bounds the text of one output column; the default is the
+// 32-bit offset limit the Utf8 result can hold, and tests lower it.
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
+                    size_t max_column_bytes = size_t(INT32_MAX));
 // `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,

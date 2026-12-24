@@ -3,6 +3,7 @@
 #include "window.h"
 #include "host_function.h"
 #include "sort.h"
+#include "timeseries/asof_join.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -5173,7 +5174,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
-    right->ordered_output = ordered || KeepsBuildOrder(*join);
+    // Among rows with the same time, the order decides which one an as-of join takes.
+    right->ordered_output = ordered || join->asof || KeepsBuildOrder(*join);
     right->accepts_gathered = !right->ordered_output;
     left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
@@ -5219,12 +5221,15 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
-      joined->op = output->profiler->Operator("HashJoin", kinds[static_cast<unsigned>(join->type)]);
+      joined->op = join->asof ? output->profiler->Operator("AsofJoin", join->asof->forward ? "forward" : "backward")
+                              : output->profiler->Operator("HashJoin", kinds[static_cast<unsigned>(join->type)]);
       Connect(left->op, joined->op);
       Connect(right->op, joined->op);
     }
     left->consumer = right->consumer = stages.size();
-    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters), BindSourceBounds(*join)),
+    stages.push_back({join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts)
+                                 : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),
+                                                    BindSourceBounds(*join)),
                       joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);

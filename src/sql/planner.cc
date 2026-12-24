@@ -80,7 +80,8 @@ Table MakeDummyOneRowTable() {
   return Table::FromBatches(std::move(schema), {std::move(batch)});
 }
 
-Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows) {
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
+                    size_t max_column_bytes) {
   Schema schema;
   schema.fields.reserve(col_names.size());
   for (auto& name : col_names) schema.fields.push_back({std::move(name), Type::Utf8, false, {}});
@@ -95,6 +96,10 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
   auto batch = detail::BuildBatch(budget, schema, nrows, [&](size_t col_idx) {
     size_t data_bytes = 0;
     for (size_t r = 0; r < nrows; ++r) data_bytes += (col_idx < rows[r].size() ? rows[r][col_idx].size() : 0);
+    // The result is Utf8, whose offsets are 32-bit. A column that would not fit
+    // is rejected before any copy, so the int32 write cursor below never wraps.
+    if (data_bytes > max_column_bytes)
+      throw EngineError(ErrorCode::ResourceLimit, "result text column exceeds the 32-bit offset limit");
     auto offsets = detail::MutableBuffer::Allocate(budget, (nrows + 1) * sizeof(int32_t));
     auto values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, data_bytes));
     auto* off_ptr = reinterpret_cast<int32_t*>(offsets.data());

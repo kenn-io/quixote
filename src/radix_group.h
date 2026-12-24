@@ -32,6 +32,8 @@ struct RadixGroupLayout {
     ExtendedText,
     // The bytes that a StoresBytes aggregate of a struct holds after this row alone.
     RowState,
+    // What Op::KeepNumber keeps after this row alone: the value, whether it is valid, and its rank.
+    KeptNumber,
   };
   struct KeySlot {
     KeyKind kind;
