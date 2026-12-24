@@ -48,6 +48,13 @@ struct JoinPlan {
 // one or two integer keys without a hash table if they arrive sorted. But the contexts
 // wait for each other where row groups are large, and at each join on the build side.
 bool KeepsBuildOrder(const JoinPlan& plan);
+// When several threads make the table for keys that are not one or two integers. Tests set less.
+struct JoinPartLimits {
+  std::atomic<uint32_t> rows_per_part{4096};  // that are worth a part, and a task, of their own
+  // That a row can need meanwhile, besides its text. There has to be twice as much memory.
+  std::atomic<uint64_t> bytes_per_row{64};
+};
+JoinPartLimits& PartLimits();
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
     JoinType type, const std::optional<Expr>& filter, const std::string& suffix);

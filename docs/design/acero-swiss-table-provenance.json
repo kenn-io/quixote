@@ -60,6 +60,16 @@
         100
       ],
       "treatment": "Port 32-bit hash combination"
+    },
+    {
+      "path": "cpp/src/arrow/acero/swiss_join.cc",
+      "sha256": "a14163084d1b84c65032bae7b1580ce434b925b7b523cb89529ba6f96d12bc97",
+      "lines": 2999,
+      "selected_lines": [
+        589,
+        741
+      ],
+      "treatment": "Port the merge of tables that each have the keys of one range of hashes. Read the hashes in the order of the groups, and size the target by the number of groups"
     }
   ],
   "treatment": "Port portable SwissTable block layout, filter/find/new-key mapping and grow. Use budgeted PMR storage and exceptions. Connect the lookup to numeric grouping with the pinned integer hash and combination."
