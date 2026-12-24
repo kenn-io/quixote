@@ -62,10 +62,10 @@ def as_float(x: qe.Expr, kind: Type) -> qe.Expr:
     return x if kind.name == "float" else x.cast(FLOAT64)
 
 
-def floor_mod(x: qe.Expr, size: int) -> qe.Expr:
-    """What is left over the whole multiples of a positive size."""
+def floor_mod(x: qe.Expr, size: int, low: int = -1) -> qe.Expr:
+    """What is left over the whole multiples of a positive size. `low` is the least value that x can have."""
     rest = x % size
-    return qe.if_else(rest < 0, rest + size, rest)
+    return rest if low >= 0 else qe.if_else(rest < 0, rest + size, rest)
 
 
 def require(x: qe.Expr, good: qe.Expr) -> qe.Expr:
@@ -290,14 +290,14 @@ def time(name: str, e: Call, args: list[qe.Expr], reach) -> qe.Expr:
         months, days = detail
         return a.date_add_interval("month", months) if months else a.date_add_days(days)
     if name == "floor_instant":
-        return a - floor_mod(a, detail)
+        return a - floor_mod(a, detail, reach(e.args[0])[0])
     if name == "floor_date":
         unit = {(0, 1): "day", (0, 7): "week", (1, 0): "month", (3, 0): "quarter", (12, 0): "year"}[detail]
         return a if unit == "day" else a.date_trunc(unit)
     if name == "date_in":
         return to_date(local(a, e.type.zone, reach(e.args[0])))
     if name == "time_of_day":
-        return floor_mod(local(a, detail, reach(e.args[0])), DAY)
+        return floor_mod(local(a, detail, reach(e.args[0])), DAY, reach(e.args[0])[0] - DAY)
     if name == "floor_zoned":
         period, zone_name = detail
         low, high = reach(e.args[0])

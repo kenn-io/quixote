@@ -420,8 +420,16 @@ class Frame:
             return Piece([first.sum()], lambda c: qe.coalesce(c[0].cast(engine_type(e.type)), zero))
         if name in ("mean", "std"):
             values = [as_float(arg, kind) for arg, kind in zip(args, kinds)]
-            if e.options.get("weighted"):
-                return Piece([(values[0] * values[1]).sum(), values[1].sum()], lambda c: c[0] / qe.null_if(c[1], 0.0))
+            if e.options.get("weighted"):  # The product is missing if one of the two is, so only the weight must know.
+                x, w = (as_float(current.get(arg), kind) for arg, kind in zip(e.args, kinds))
+                product = x * w
+                parts = [current.get(e.condition)] if e.condition is not None else []
+                if parts:
+                    product = if_present(parts[0], product, e.type)
+                if kinds[0].optional:
+                    parts.append(x.is_not_null())
+                weight = if_present(all_of(*parts), w, e.type) if parts else w
+                return Piece([product.sum(), weight.sum()], lambda c: c[0] / qe.null_if(c[1], 0.0))
             return Piece([values[0].avg() if name == "mean" else values[0].stddev_samp()], lambda c: c[0])
         if name in ("min", "max"):
             return Piece([first.min() if name == "min" else first.max()], lambda c: c[0])
@@ -1374,7 +1382,7 @@ class Maker:
         for _, name, value, _ in table.roles:
             frame.own[name] = frame.column(value)
             frame.remember_reach(frame.own[name], value)
-        if table.stated_key:
+        if table.stated_key and not self.follows(table):
             twice = frame.query.group_by([frame.own[name] for name in table.key], [qe.count_rows().alias("copies#")]).filter(qe.col("copies#") > 1)
             self.compiler.checks.append((f"two rows of {table.name} have the same key ({', '.join(table.key)})", twice))
         frame.series = [frame.own[name] for name in table.series]
@@ -1399,6 +1407,28 @@ class Maker:
         for condition in table.having:
             frame.filter(frame.get(condition))
         return self.publish(frame)
+
+    def follows(self, table: TableInfo) -> bool:
+        """Whether a stated key needs no check: if it tells the rows of every source apart, it tells apart what is made of them."""
+        if table.kind not in ("row", "pair"):
+            return False
+        roles = {name: value for _, name, value, _ in table.roles}
+        known = {(value.row.index, value.name) for value in (roles.get(name) for name in table.key)
+                 if isinstance(value, Column) and value.row.kind == "source"}
+        same = [{(side.row.index, side.name) for side in part.args} for where in table.where for part in conjuncts(where)
+                if isinstance(part, Call) and part.name == "==" and all(isinstance(side, Column) and side.row.kind == "source" for side in part.args)]
+        for _ in same:
+            for pair in same:
+                if pair & known:
+                    known |= pair
+        for index, source in enumerate(table.sources):
+            names = {name for i, name in known if i == index}
+            keys = [set(source.key)] if source.key else []
+            if self.compiler.table(source).unique:
+                keys.append({*source.series, *(name for name, _ in source.order)})
+            if not any(key <= names for key in keys):
+                return False
+        return True
 
     def unique(self) -> bool:
         """Whether series and order tell all rows apart."""
@@ -1567,6 +1597,8 @@ class Maker:
     def group(self, members: Frame) -> Frame:
         table = self.table
         keys = {name: members.column(value) for name, value in table.keys}
+        for name, value in table.keys:
+            members.remember_reach(keys[name], value)
         members.own = dict(keys)
         members.group = list(dict.fromkeys(keys.values()))
         if table.split is not None:
