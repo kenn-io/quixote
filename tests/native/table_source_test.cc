@@ -1080,6 +1080,35 @@ void ARecursionTellsNothingOfItsRounds() {
   }
 }
 
+// The bounds of a join hold for its own rows. Another part of the query can read the same table without a join.
+void JoinBoundsNeedAReaderOfTheirOwn() {
+  const Schema typed{{{"i", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 2, 64 << 20});
+  Session session(runtime, 8 << 20);
+  std::string last;
+  // Leaves out the rows that no reader wants.
+  const auto table = session.FromSource(typed, [&](const ScanRequest& request) {
+    last = Show(request.filters);
+    return std::make_shared<EventSource>(std::make_shared<Log>(), typed, [request](int call) -> std::optional<Batch> {
+      if (call) return {};
+      std::vector<Cell> rows;
+      for (int64_t i : {1, 5, 9})
+        if (std::ranges::all_of(request.filters, [&](const auto& f) { return (!f.min || f.min->value == Value::Integer(Type::Int64, i)) && (!f.max || f.max->value == Value::Integer(Type::Int64, i)); }))
+          rows.push_back(i);
+      return FixtureBatch(Schema{{{"i", Type::Int64, false, {}}}, {}}, {rows});
+    });
+  }, {.estimated_rows = 1'000'000'000, .allow_join_bounds = true});
+  const auto few = session.FromTable(Table::FromBatches(Schema{{{"v", Type::Int64, false, {}}}, {}}, {FixtureBatch(Schema{{{"v", Type::Int64, false, {}}}, {}}, {{5}})}));
+  const auto joined = table.Join(few, {"i"}, {"v"}, JoinType::LeftSemi);
+  const auto count = [&](const Query& query) { last = "not opened"; return Values(query.Select({CountRows()}).Collect())[0]; };
+  CHECK(count(joined) == Cell{1} && last == "0:5..5");
+  for (const auto& both : {joined.UnionAll(table), table.UnionAll(joined), joined.UnionAll(table).UnionAll(joined), joined.UnionAll(joined).UnionAll(table)}) {
+    const auto rows = count(both);
+    CHECK(rows == Cell{4} || rows == Cell{5});
+    CHECK(last.empty());
+  }
+}
+
 // The bounds have the type of the column. If the other side does not fit in memory, there are none.
 void JoinBoundsOfOtherTypesAndLargeSides() {
   const Schema typed{{{"i", Type::Int32}, {"d", Type::Date32}, {"b", Type::Int64}}, {}};
@@ -1683,6 +1712,7 @@ int main() {
       {"join keys", JoinsTellTheSourceTheirKeys},
       {"join in a recursion", ARecursionTellsNothingOfItsRounds},
       {"other join keys", JoinBoundsOfOtherTypesAndLargeSides},
+      {"join bounds and another reader", JoinBoundsNeedAReaderOfTheirOwn},
       {"join keys at the ends of a type", JoinBoundsAtTheEndsOfAType},
       {"repeated parts", RepeatedPartsOpenATableOnce},
       {"repeated unions of an endless table", ALimitOverRepeatedUnionsStopsAnEndlessTable},
