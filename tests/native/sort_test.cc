@@ -1366,6 +1366,64 @@ void LargePartitionLeavesTheRestToOthers(bool repeats_text) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Counting different values takes memory for each row of a partition. So a large partition is only a range if there
+// is room for that, too. Otherwise its context takes all that follows, and the partitions come one after the other.
+void LargePartitionNeedsRoomForItsFunctions(bool room) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 500});
+  constexpr size_t kLimit = 192 << 20, kContexts = 3, kRows = 6000, kBatch = 500, kLarge = 4000;
+  auto runtime = MakeTestRuntime({1, 1, kLimit});
+  Session session(runtime, kLimit);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  input->internal_sink = true;
+  input->max_buffered = kRows / kBatch;
+  std::vector<Cell> expected;
+  for (size_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, v;
+    for (size_t i = row; i < row + kBatch; ++i) {
+      k.push_back(i < kLarge ? 0 : i / 250);
+      v.push_back(i % 100);
+      expected.push_back(100);
+    }
+    input->PushBatch(FixtureBatch(schema, {k, v}));
+  }
+  input->finished = true;
+  input->Notify();
+  std::vector<Expr> functions;
+  for (int f = 0; f < 10; ++f) functions.push_back(Col("v").CountDistinct().Alias("d" + std::to_string(f)));
+  auto plan = BindWindow(BindInput(schema), {"k"}, {}, functions).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, kContexts);
+  MutableBuffer ballast;
+  std::vector<Batch> batches;
+  bool started = false;
+  size_t rounds = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!std::exchange(started, true)) {
+      CHECK(invoke(state, 0) == InvokeResult::Ready);
+      // Each context has to have 32 MiB for a range of the usual size. The results and indexes of the large partition
+      // are below 500 KiB, and the functions keep more than 1 MiB for it.
+      const auto used = state.budget()->state()->used.load();
+      ballast = MutableBuffer::Allocate(state.budget(), kLimit - used - kContexts * (32 << 20) - (room ? 4 << 20 : 1 << 20));
+      while (input->Count() > (kRows - kLarge) / kBatch - 1 && invoke(state, 0) == InvokeResult::Ready) {}
+      for (size_t context : {1, 2, 1, 2}) while (invoke(state, context) == InvokeResult::Ready) {}
+      CHECK((input->Count() < (kRows - kLarge) / kBatch - 1) == room);
+      ballast = {};
+    }
+    CHECK(++rounds < 1000);
+    for (size_t context : {2, 1, 0}) invoke(state, context);
+    if (auto batch = output->TakeBatch()) batches.push_back(std::move(*batch));
+    return output->finished && !output->batch ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  {
+    const auto result = Table::FromBatches(plan->schema, std::move(batches));
+    CHECK(Values(result, 2) == expected && Values(result, 11) == expected);
+  }
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // A window without partitions needs only the rows that its functions reach. So a range leaves as
 // soon as those have arrived, whatever the size of the batches they come in.
 void WindowRowsLeaveBeforeTheInputEnds() {
@@ -3784,6 +3842,8 @@ int main() {
   WindowContextGoesOnBeforeEarlierRanges();
   LargePartitionLeavesTheRestToOthers(false);
   LargePartitionLeavesTheRestToOthers(true);
+  LargePartitionNeedsRoomForItsFunctions(true);
+  LargePartitionNeedsRoomForItsFunctions(false);
   WindowRowsLeaveBeforeTheInputEnds();
   WindowTotalsWaitWithoutAContext();
   WindowRowsLeaveOneByOneWhileMemoryIsShort();

@@ -1553,7 +1553,7 @@ class PartitionWindows : public WindowRanges {
                    const BoundPlan& plan, size_t contexts, size_t chunk, unsigned frame_block_bits, uint64_t range_bytes)
       : WindowRanges(std::move(resource), std::move(budget), input, plan, contexts, chunk, frame_block_bits, range_bytes,
                      "Window.Partition"),
-        tail_(resource_.get()), row_bytes_(RowBytes(plan)),
+        tail_(resource_.get()), row_bytes_(RowBytes(plan)), state_bytes_(StateBytes(plan)),
         repeats_(std::ranges::any_of(plan.window->functions,
                                      [&](const auto& function) { return RepeatsText(input.schema, function); })) {}
 
@@ -1712,7 +1712,7 @@ class PartitionWindows : public WindowRanges {
     uint64_t more = 0;
     if (rows > usual) {
       const auto extra = uint64_t(double(text) * double(rows - usual) / double(rows));
-      more = (rows - usual) * row_bytes_ + extra;
+      more = (rows - usual) * row_bytes_ + rows * state_bytes_ + extra;
       text -= extra;
     }
     const auto taken = promised_.load(std::memory_order_relaxed) + more, room = Room();
@@ -1739,11 +1739,18 @@ class PartitionWindows : public WindowRanges {
     return bytes;
   }
 
+  // What the functions keep for each row of a partition until its last result.
+  static uint64_t StateBytes(const BoundPlan& plan) {
+    uint64_t bytes = 0;
+    for (const auto& function : plan.window->functions) bytes += WindowFrames::BytesPerRow(function);
+    return bytes;
+  }
+
   // The rows that are in no range yet, and the text that they bring to one.
   std::pmr::vector<Batch> tail_;
   size_t tail_rows_ = 0;
   uint64_t tail_text_ = 0;
-  const uint64_t row_bytes_;
+  const uint64_t row_bytes_, state_bytes_;
   const bool repeats_;
   std::atomic<uint64_t> promised_{0};
 };
