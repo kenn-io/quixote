@@ -73,6 +73,14 @@ struct MemoryLedger {
   std::weak_ptr<MemoryObserver> observer;
 };
 
+// A pointer that does not count itself. For a member of an object that keeps `owner` alive in
+// another way. All threads count at the same place, so with many of them each count that is made
+// for every buffer or batch makes the others wait.
+template <class T>
+std::shared_ptr<T> Borrow(const std::shared_ptr<T>& owner) noexcept {
+  return {std::shared_ptr<void>{}, owner.get()};
+}
+
 class MetadataCharge {
  public:
   MetadataCharge(std::shared_ptr<MemoryLedger> ledger, uint64_t bytes);
@@ -135,7 +143,7 @@ class QueryBudget {
   std::shared_ptr<BudgetState> state_;
 };
 
-std::shared_ptr<std::pmr::memory_resource> NewDeleteResource();
+std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept;
 std::size_t CheckedSize(std::size_t count, std::size_t width);
 
 // Unknown or overflowing bounds retain the caller's original query budget.
