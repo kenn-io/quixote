@@ -16,6 +16,10 @@
 #include <optional>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // The first statement after RegisterParquet uses the footers that the registration read.
 using namespace quixote;
@@ -331,6 +335,43 @@ void FailsBeforeTheNameChanges() {
   CHECK(!failed);
 }
 
+// Linux keeps a file in memory that was just written. The first one that is not there makes the
+// registration open the next ones ahead. macOS always does.
+void Forget([[maybe_unused]] const std::string& path) {
+#if defined(__linux__)
+  const int file = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+  CHECK(file >= 0 && ::fsync(file) == 0);
+  CHECK(::posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) == 0);
+  ::close(file);
+#endif
+}
+
+// Memory is short for a moment, at any point. Then either the registration fails, or it has all files.
+void NoFileIsLeftOut() {
+  Fixture f;
+  const auto paths = Files(f, 12);
+  for (size_t i = 0; i < paths.size(); ++i) f.Write(paths[i], 1000 << i, 1, 1);
+  bool short_of_memory = true;
+  size_t succeeded = 0;
+  for (int n = 0; short_of_memory && n < 5000; ++n) {
+    Forget(paths.front());
+    const auto before = FailedNewCount();
+    bool failed = false;
+    FailOneNewAfter(n);
+    try { RegisterParquetAt(*f.session, "t", paths, Later()); }
+    catch (const std::exception&) { failed = true; }
+    FailNewAfter(-1);
+    short_of_memory = FailedNewCount() != before;
+    if (failed) continue;
+    ++succeeded;
+    CHECK(*Values(f.session->Sql("SELECT sum(v) FROM t").Collect())[0] == 1000 * ((1 << paths.size()) - 1));
+  }
+  CHECK(!short_of_memory);
+#if defined(__linux__) || defined(__APPLE__)
+  CHECK(succeeded > 1);  // Without memory to open a file ahead, it is opened when it is its turn.
+#endif
+}
+
 void KeepsToTheLimit() {
   struct Fake final : detail::OpenedFiles {
     explicit Fake(uint64_t size) : size(size) {}
@@ -372,5 +413,6 @@ int main() {
   PlansTwiceReadsOnce();
   CountsItsFooters();
   FailsBeforeTheNameChanges();
+  NoFileIsLeftOut();
   KeepsToTheLimit();
 }

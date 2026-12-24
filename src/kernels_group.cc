@@ -2,6 +2,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "grouping.h"
 #include "string_ops_view.h"
@@ -29,10 +30,7 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     if (decimal) {
       const Int128 value = ReadLane(v, row);
       if (interned) return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
-      // Two values that differ only above 64 bits must not share a group.
-      const auto lane = static_cast<int64_t>(value);
-      if (lane != value) throw EngineError(ErrorCode::Invalid, "group key overflow");
-      return lane;
+      return Lane64(value, expr.type);
     }
     const auto lane = ReadLane(v, row);
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
@@ -218,6 +216,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto rows = selection ? selection->size() : count;
   if (!rows) return;
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   auto& work = groups.scratch;
   work.ids.resize(rows);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -362,7 +361,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     if (!selection && groups.size() <= GroupState::small_groups &&
         (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
       if (groups.ReuseDecimalColumn(plan, c)) continue;
-      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics.
+      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics. Kept results are
+      // for whole batches, so what repeats in these values is computed again.
       for (uint64_t first = 0; first < count; first += 512) {
         const auto n = std::min<uint64_t>(512, count - first);
         scratch.next = 0;
@@ -383,6 +383,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         continue;
       }
       const bool wide = WideAggregate(expr);
+      const auto [slots, width] = wide ? groups.DecimalSlots(c) : std::pair<DecimalSum*, size_t>{};
+      if (AccumulateLanes(expr, v, rows, selection, {ids, state + c, aggregates, slots, width, groups.aggregate_storage})) continue;
       const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
       for (size_t r = 0; r < rows; ++r) {
         if (prefetch) PrefetchStored(state + c, aggregates, groups.aggregate_storage, {ids, rows}, r);
@@ -484,6 +486,13 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const bool sum = plan.values[c]->op == Op::Sum;
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
+    if (field.type.is_nested() && KeepsKey(expr.op)) {
+      columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
+        const auto& a = state[r*aggregates];
+        return a.count ? StringValue(groups.aggregate_storage.strings[a.sum]) : std::nullopt;
+      }));
+      continue;
+    }
     if (field.type.is_nested()) {
       columns.push_back(PackCells(budget, field.type, count, [&](size_t r) {
         const auto& a = state[r*aggregates];

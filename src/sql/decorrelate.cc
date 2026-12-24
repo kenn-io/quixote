@@ -266,11 +266,11 @@ bool TryExtractConstTimestamp(const PlannerState& st, const std::vector<ColumnRe
     return true;
   }
   if (IsNiladicCurrentTimestamp(ast) && !ResolveColumn(cols, "", ast.text, ast.pos, true)) {
-    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Call && ast.args.empty() && detail::FoldAscii(ast.text) == "now") {
-    out = ConstTimestamp{TimestampValue{st.statement_time_us, true}};
+    out = ConstTimestamp{TimestampValue{st.statement.time_us, true}};
     return true;
   }
   if (ast.kind == ExprKind::Cast && !ast.flag && (ast.args.size() == 1 || ast.args.size() == 2) && !ast.resolved_type) {
@@ -1155,7 +1155,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
   if (n.right && !IsFoldableScalar(*n.right)) return false;
   if (n.otherwise && !IsFoldableScalar(*n.otherwise)) return false;
   for (const auto& f : n.fields) {
-    if (!IsFoldableScalar(detail::ExprAccess::Get(f.second))) return false;
+    if (!IsFoldableScalar(*f.second)) return false;
   }
   return true;
 }
@@ -1334,18 +1334,22 @@ Expr CastUntyped(const Expr& expr, const std::shared_ptr<const Untyped>& untyped
     case detail::Op::IfElse: return IfElse(detail::ExprAccess::Make(*node.left), child(node.right), child(node.otherwise));
     case detail::Op::SimpleCase: {
       std::vector<Expr> arms;
-      for (size_t i = 0; i < node.fields.size(); ++i) arms.push_back(i % 2 ? same(node.fields[i].second) : node.fields[i].second);
+      for (size_t i = 0; i < node.fields.size(); ++i) {
+        const auto arm = detail::ExprAccess::Share(node.fields[i].second);
+        arms.push_back(i % 2 ? same(arm) : arm);
+      }
       return detail::ExprAccess::SimpleCase(detail::ExprAccess::Make(*node.left), std::move(arms), child(node.otherwise));
     }
     case detail::Op::ListPack: {
       if (!type.is_list()) return cast(expr);
       std::vector<Expr> items;
-      for (const auto& [_, value] : node.fields) items.push_back(CastUntyped(value, PartOf(untyped, ""), type.value_field().type, try_cast));
+      for (const auto& [_, value] : node.fields) items.push_back(CastUntyped(detail::ExprAccess::Share(value), PartOf(untyped, ""), type.value_field().type, try_cast));
       return cast(ListPack(std::move(items)));
     }
     case detail::Op::StructPack: {
       if (type.id() != TypeId::kStruct) return cast(expr);
-      auto fields = node.fields;
+      std::vector<std::pair<std::string, Expr>> fields;
+      for (const auto& [name, value] : node.fields) fields.emplace_back(name, detail::ExprAccess::Share(value));
       for (auto& [name, value] : fields)
         for (const auto& field : type.fields())
           if (detail::FoldAscii(field.name) == detail::FoldAscii(name)) value = CastUntyped(value, PartOf(untyped, name), field.type, try_cast);
@@ -1447,8 +1451,8 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
         std::vector<Expr> wt;
         wt.reserve(node.fields.size());
         for (size_t i = 0; i + 1 < node.fields.size(); i += 2) {
-          wt.push_back(node.fields[i].second);
-          wt.push_back(RewriteUntypedNullExpr(node.fields[i + 1].second, target));
+          wt.push_back(detail::ExprAccess::Share(node.fields[i].second));
+          wt.push_back(RewriteUntypedNullExpr(detail::ExprAccess::Share(node.fields[i + 1].second), target));
         }
         return detail::ExprAccess::SimpleCase(
             detail::ExprAccess::Make(*node.left), std::move(wt),
@@ -1900,7 +1904,7 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
   if (node.right && ContainsColumnRef(*node.right)) return true;
   if (node.otherwise && ContainsColumnRef(*node.otherwise)) return true;
   for (const auto& f : node.fields) {
-    if (ContainsColumnRef(detail::ExprAccess::Get(f.second))) return true;
+    if (ContainsColumnRef(*f.second)) return true;
   }
   return false;
 }
@@ -2429,7 +2433,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         } else {
           if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
           if (IsNiladicCurrentTimestamp(ast))
-            return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+            return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         }
         FailUngrouped(st, ast, cols);
       }
@@ -2451,7 +2455,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (!c) {
         if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
         if (IsNiladicCurrentTimestamp(ast))
-          return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+          return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
         FailToResolve(cols, ast);
@@ -2532,6 +2536,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Fail(ast.pos, "unbound SQL parameter $" + std::to_string(ast.param_index));
       }
       const auto& p = st.params[idx];
+      if (p.unknown) ++st.param_refs_seen;
       return {ParamToExpr(p), p.type, false, &ast};
     }();
 
@@ -3437,7 +3442,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (fn == "now") {
         if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
-        return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
+        return {LitTicks(st.statement.time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
       }
       if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second")
         return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -3883,6 +3888,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
       // The clauses of a SELECT that is planned on its own never get here with one.
       RefuseHostCalls(st, ast, "a correlated subquery");
+      if (FindTableFunction(st, fn)) Fail(ast.pos, "'" + ast.text + "' is a table function; call it in FROM");
       st.unknown_function = true;
       Fail(ast.pos, "unknown SQL function: " + ast.text, ErrorCode::NotImplemented);
     }();

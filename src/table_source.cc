@@ -47,11 +47,12 @@ class OpenedSource final : public BatchSource {
       : schema_(std::move(schema)), request_(std::move(request)), bounds_(std::move(bounds)), open_(std::move(open)) {}
   const Schema& schema() const override { return schema_; }
 
-  std::optional<Batch> Next() override {
+  std::optional<Batch> Next() override { return Read(nullptr); }
+  std::optional<Batch> Read(const QueryState* query) {
     if (!open_) return {};
     std::optional<Batch> batch;
     try {
-      if (!source_ && !Open()) {
+      if (!source_ && !Open(query)) {
         Drop();
         return {};
       }
@@ -79,8 +80,9 @@ class OpenedSource final : public BatchSource {
   }
 
  private:
-  void CheckCancelled() const {
-    if (cancelled_) throw EngineError(ErrorCode::Cancelled, "table source cancelled");
+  // A cancel marks the query before RequestCancel() comes here, which can be on a busy thread.
+  void CheckCancelled(const QueryState* query) const {
+    if (cancelled_ || (query && query->IsTerminal())) throw EngineError(ErrorCode::Cancelled, "table source cancelled");
   }
 
   // Puts what the joins know about their keys into the filters. Returns false if no row can match.
@@ -106,10 +108,10 @@ class OpenedSource final : public BatchSource {
   }
 
   // Returns false if the query needs no row of the table.
-  bool Open() {
+  bool Open(const QueryState* query) {
     {
       std::lock_guard lock(mutex_);
-      CheckCancelled();
+      CheckCancelled(query);
     }
     auto request = request_;
     if (!AddBounds(request)) return false;
@@ -121,7 +123,7 @@ class OpenedSource final : public BatchSource {
     // A cancel that came during the open found no source to pass on to. Either
     // this check sees it, or it sees the source.
     std::lock_guard lock(mutex_);
-    CheckCancelled();
+    CheckCancelled(query);
     source_ = std::move(source);
     return true;
   }
@@ -233,6 +235,11 @@ std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest r
                                              std::shared_ptr<const SourceBounds> bounds) {
   auto narrowed = request.Project(schema);
   return std::make_shared<OpenedSource>(std::move(narrowed), std::move(request), std::move(open), std::move(bounds));
+}
+
+std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query) {
+  if (auto* opened = dynamic_cast<OpenedSource*>(&source)) return opened->Read(&query);
+  return source.Next();
 }
 }  // namespace quixote::detail
 

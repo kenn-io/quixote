@@ -3582,6 +3582,66 @@ void PartitionedGroupsThatShareLongStrings() {
   }
 }
 
+// The partitions store a DECIMAL(12, 2) in 64 bits. A value from Arrow that needs more is refused, as a key
+// and in a sum, and one that has too many digits but fits is exact.
+void PartitionedDecimalsBeyond64Bits() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  constexpr int64_t batches = 24, rows = 100, contexts = 4;
+  const Int128 beyond = Int128{1} << 64;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  for (const Int128 large : {beyond, -beyond - 5, Int128{INT64_MAX} + 1, Int128{INT64_MAX}, Int128{INT64_MIN}, Int128{1} << 62}) {
+    const bool fits = large >= INT64_MIN && large <= INT64_MAX;
+    std::vector<Batch> input;
+    std::map<int64_t, Int128> sums;
+    std::map<Int128, int64_t> counts;
+    for (int64_t b = 0; b < batches; ++b) {
+      std::vector<int64_t> keys(rows);
+      std::vector<Int128> values(rows);
+      for (int64_t r = 0; r < rows; ++r) {
+        keys[r] = r;
+        // One batch with this many groups makes the partitions, so each context can have at most one batch
+        // before. The large value comes later and never meets a table that adds whole numbers.
+        values[r] = b >= 2 * contexts && r == 7 ? large : b * rows + r;
+        sums[keys[r]] += values[r];
+        ++counts[values[r]];
+      }
+      input.push_back(MakeBatch(budget, schema, rows, std::vector<Column>{
+          {Buffer::Copy(budget, std::as_bytes(std::span(keys)))}, {Buffer::Copy(budget, std::as_bytes(std::span(values)))}}));
+    }
+    const auto table = Table::FromBatches(schema, std::move(input));
+    auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
+    Session session(runtime, 48 << 20);
+    const auto run = [&](const char* key, const Expr& aggregate, auto check) {
+      auto stream = session.FromSource(std::make_shared<BatchesSource>(table)).GroupBy({Col(key)}, {aggregate.Alias("x")})
+                        .Stream({.max_contexts = contexts, .profile = true});
+      size_t groups = 0;
+      try {
+        while (const auto batch = stream.Next())
+          for (uint64_t row = 0; row < batch->num_rows(); ++row, ++groups) {
+            const auto& columns = Columns(*batch);
+            check(ReadLane(ColumnVector(batch->schema().fields[0].type, columns[0]), row),
+                  ReadLane(ColumnVector(batch->schema().fields[1].type, columns[1]), row));
+          }
+      } catch (const EngineError& error) {
+        CHECK(!fits && error.code() == ErrorCode::Invalid);
+        CHECK(std::string_view(error.what()).find("more digits than its type decimal128(12, 2)") != std::string_view::npos);
+        return size_t{0};
+      }
+      CHECK(!kPartitionedGrouping || HasSpan(stream.profile(), "GroupBy.RadixBuild"));
+      return groups;
+    };
+    const auto summed = run("k", Col("d").Sum(), [&](Int128 key, Int128 x) { CHECK(sums.at(static_cast<int64_t>(key)) == x); });
+    const auto averaged = run("k", Col("d").Avg(), [&](Int128, Int128) {});
+    const auto counted = run("d", CountRows(), [&](Int128 key, Int128 x) { CHECK(counts.at(key) == x); });
+    if (kPartitionedGrouping || fits) {
+      CHECK(summed == (fits ? sums.size() : 0));
+      CHECK(averaged == summed);
+    }
+    CHECK(counted == (fits ? counts.size() : 0));
+  }
+}
+
 // Two nullable keys (Int64 strided by 256, and Utf8) across four contexts. The keys pass
 //    the activation threshold, and the rows after them repeat keys that the contexts
 //    grouped before the partitions were made.
@@ -4129,6 +4189,7 @@ int main(int argc, char** argv) {
       PartitionedBitAggregates();
       PartitionedStoredRows();
       PartitionedKeptNumbers();
+      PartitionedDecimalsBeyond64Bits();
       PartitionedTextKeysAcrossHandover();
       TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();

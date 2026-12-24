@@ -2,6 +2,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "decimal_reduce.h"
 #include "masked_reduce.h"
@@ -255,6 +256,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   if (!rows) return;
   if (plan.values.size() == 2 && AccumulateConditionalTotal(
       scratch, plan, input, begin, count, selection, state, decimals, Evaluate)) return;
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   struct CachedColumnSum {
     std::size_t col;
     uint64_t sum;
@@ -375,9 +377,10 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         KeepNumbers(expr, v, rows, selection, {}, &accumulator, 0, {&decimals[c], 0});
         continue;
       }
+      auto* wide = WideAggregate(expr) ? &decimals[c] : nullptr;
+      if (AccumulateLanes(expr, v, rows, selection, {nullptr, &accumulator, 0, wide, 0, scratch.aggregate_storage})) continue;
       for (size_t r = 0; r < rows; ++r)
-        AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
-                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
+        AccumulateExtended(expr, v, selection ? (*selection)[r] : r, accumulator, wide, scratch.aggregate_storage);
       continue;
     }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
@@ -416,6 +419,11 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
+    if (expr.type.is_nested() && KeepsKey(expr.op)) {
+      return DecodeKeys(budget, expr.type, 1, [&](size_t) -> StringValue {
+        return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
+      });
+    }
     if (expr.type.is_nested()) {
       return PackCells(budget, expr.type, 1, [&](size_t) {
         return state[c].count ? DecodeCell(expr.type, aggregate_storage.strings[state[c].sum]) : CellValue{};

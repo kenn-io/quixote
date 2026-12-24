@@ -35,7 +35,12 @@ bool BoundEncodedWinner(WorkingBound&, const BoundExpr&, std::span<const Column>
                         uint64_t begin, uint64_t rows);
 void AppendCell(std::pmr::string&, const Type&, const CellValue&);
 CellValue DecodeCell(const Type&, std::string_view);
+inline bool ComparesNested(const BoundExpr& e) {
+  return (e.op == Op::Equal || e.op == Op::NotEqual || e.op == Op::Less || e.op == Op::LessEqual) && e.left->type.is_nested();
+}
 bool CellsEqual(const Type&, const CellValue&, const CellValue&);
+// Which one goes first, as a negative or positive number or zero, in the order of the keys in nested_key.h.
+int CompareCells(const Type&, const CellValue&, const CellValue&);
 // `query` as in CopyRuns.
 Column PackCells(const std::shared_ptr<QueryBudget>&, const Type&, size_t count,
                  const std::function<CellValue(size_t)>&, const QueryState* query = nullptr);

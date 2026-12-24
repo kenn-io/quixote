@@ -59,7 +59,7 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  explicit LocalFile(const std::string& path) : path_(path) {
+  explicit LocalFile(const std::string& path, bool = true) : path_(path) {
     // Overlapped reads take explicit offsets, so concurrent readers share no file position.
     file_ = CreateFileW(win32::Widen(path).c_str(), GENERIC_READ,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -93,6 +93,8 @@ class LocalFile final : public VectoredFile {
   ~LocalFile() override { CloseHandle(file_); }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
+  static constexpr bool kCanPrepare = false;
+  void Prepare(int64_t, int64_t) const noexcept {}
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
@@ -141,8 +143,9 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  explicit LocalFile(const std::string& path) : path_(path) {
-    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  // Without `wait`, it fails or goes on where opening would wait, such as for the writer of a named pipe.
+  explicit LocalFile(const std::string& path, bool wait = true) : path_(path) {
+    fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (wait ? 0 : O_NONBLOCK));
     if (fd_ < 0) IOError();
     struct stat stat;
     if (::fstat(fd_, &stat) < 0) {
@@ -179,6 +182,26 @@ class LocalFile final : public VectoredFile {
   ~LocalFile() override { ::close(fd_); }
   int64_t size() const override { return size_; }
   std::string_view path() const override { return path_; }
+  // Asks the kernel to read these bytes, and does not wait for them. It may ignore that.
+#if defined(__linux__) || defined(__APPLE__)
+  static constexpr bool kCanPrepare = true;
+  void Prepare(int64_t offset, int64_t bytes) const noexcept {
+    // One call on Linux reads no more than the read-ahead of the disk, which is often 128 KiB.
+    constexpr int64_t step = 128 << 10;
+    for (int64_t size; bytes > 0; offset += size, bytes -= size) {
+      size = std::min(step, bytes);
+#if defined(__APPLE__)
+      radvisory range{offset, static_cast<int>(size)};
+      (void)::fcntl(fd_, F_RDADVISE, &range);
+#else
+      (void)::posix_fadvise(fd_, offset, size, POSIX_FADV_WILLNEED);
+#endif
+    }
+  }
+#else
+  static constexpr bool kCanPrepare = false;
+  void Prepare(int64_t, int64_t) const noexcept {}
+#endif
   bool CanReadAvailable() const noexcept override {
 #if defined(__linux__)
     return true;
@@ -459,6 +482,56 @@ class State final : public ScanState {
 #endif
 };
 
+// Opens the files of a data set in order. From the first one on whose end is not in memory, the next
+// ones are open already, and the kernel reads their ends meanwhile. Otherwise each would wait for the disk.
+// macOS does not tell what is in memory, so it is asked for all files there. That takes no time.
+class FileQueue {
+ public:
+  explicit FileQueue(const std::vector<std::string>& paths) : paths_(paths) {}
+  // The next file. `footer_bytes` is a guess for its footer.
+  std::unique_ptr<LocalFile> Next(size_t footer_bytes) {
+    if (opened_ == taken_) Open(true);
+    auto file = std::move(open_[taken_++ % open_.size()]);
+    if (LocalFile::kCanPrepare && !prepare_ && file->size() >= 12) {  // Shorter ones are refused unread.
+      std::array<std::byte, 8> last;
+      prepare_ = file->ReadAvailable(file->size() - 8, last) < last.size();
+      if (prepare_) Prepare(*file, footer_bytes);  // Its start and its end at once.
+    }
+    if (prepare_) Fill(footer_bytes);
+    return file;
+  }
+
+ private:
+  // Counts the file only when it has its place. One that was counted but not kept would be left out.
+  const LocalFile& Open(bool wait) {
+    auto& place = open_[opened_ % open_.size()];
+    place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(paths_[opened_]))), wait);
+    ++opened_;
+    return *place;
+  }
+  static void Prepare(const LocalFile& file, size_t footer_bytes) noexcept {
+    // The kernel reads ahead by itself in longer footers, and asking for more of them gained nothing.
+    constexpr size_t most_bytes = 1 << 20;
+    const int64_t end = std::min(footer_bytes, most_bytes) + (4 << 10);
+    const auto from = std::max<int64_t>(file.size() - end, 0);
+    if (from) file.Prepare(0, 4);
+    file.Prepare(from, file.size() - from);
+  }
+  void Fill(size_t footer_bytes) noexcept {
+    try {
+      while (opened_ - taken_ < open_.size() && opened_ < paths_.size()) Prepare(Open(false), footer_bytes);
+    } catch (...) {
+      // Next opens this file again when it is its turn, and fails then if it must. The queue holds no
+      // other file at that time. So neither the error nor a low limit on open files is another one than
+      // without the queue.
+    }
+  }
+  const std::vector<std::string>& paths_;
+  size_t opened_ = 0, taken_ = 0;
+  bool prepare_ = false;
+  std::array<std::unique_ptr<LocalFile>, 8> open_;  // An SSD was as fast with 8 as with 100.
+};
+
 struct BoundMetadata {
   BoundMetadata(const File& file, const std::shared_ptr<MemoryLedger>& ledger,
                 const std::optional<std::vector<std::string>>& columns, const Share& share)
@@ -467,16 +540,18 @@ struct BoundMetadata {
                 std::optional<std::vector<std::string>> columns, const Share& share)
       : data{} {
     // Reading can wait for a disk, so it stays on this thread. The others only decode.
+    FileQueue queue(paths);
     FooterReader reader(paths.size());
     std::vector<Footer> footers;
     std::vector<std::pair<std::string, LocalFile::Version>> files;
     footers.reserve(paths.size());
     files.reserve(paths.size());
-    for (const auto& path : paths) {
-      auto absolute = PathText(std::filesystem::absolute(PathFromText(path)));
-      const LocalFile input(absolute);
-      footers.push_back(reader.Read(input));
-      files.emplace_back(std::move(absolute), input.version());
+    for (size_t f = 0; f < paths.size(); ++f) {
+      // The footers of a data set are mostly of one size.
+      const size_t last = f ? footers.back().length : 60 << 10;
+      const auto input = queue.Next(last + last / 8);
+      footers.push_back(reader.Read(*input));
+      files.emplace_back(input->path(), input->version());
     }
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share);
     parts.reserve(paths.size());

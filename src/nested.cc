@@ -3,6 +3,8 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested_copy.h"
+#include "nested_key.h"
+#include "kernels_ext.h"
 #include <algorithm>
 
 namespace quixote::detail {
@@ -167,6 +169,20 @@ bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   if (type.has_byte_offsets()) return a.text == b.text;
   if (type.is_floating()) return !FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
   return a.number == b.number;
+}
+
+int CompareCells(const Type& type, const CellValue& a, const CellValue& b) {
+  if (!a.valid || !b.valid) return int(b.valid) - int(a.valid);
+  if (type.is_nested()) {
+    const bool list = type.has_list_offsets();
+    const auto n = list ? ListSize(a.nested) : type.fields().size(), m = list ? ListSize(b.nested) : n;
+    for (uint64_t i = 0; i < std::min(n, m); ++i)
+      if (const int order = CompareCells(type.fields()[list ? 0 : i].type, ChildAt(type, a.nested, i), ChildAt(type, b.nested, i))) return order;
+    return (n > m) - (n < m);
+  }
+  if (type.has_byte_offsets()) return a.text.compare(b.text);
+  if (type.is_floating()) return FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
+  return (a.number > b.number) - (a.number < b.number);
 }
 
 // Cells that are rows of columns, as after a filter, a join or a sort, can be copied together. Returns
@@ -379,8 +395,8 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     const auto& item = from.fields().front().type;
     Vector items;
     // The elements of a column are read where they are. But if a filter left few of them, these are
-    // collected first, so that the others cost neither time nor memory.
-    const auto* column = value.nested_column;
+    // collected first, so that the others cost neither time nor memory. A column without rows may have no offsets.
+    const auto* column = count ? value.nested_column : nullptr;
     const auto first = column ? StringOffset(*column, value.offset) : 0;
     if (column) {
       elements = StringOffset(*column, value.offset + count) - first;
@@ -466,6 +482,31 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
+// Compares the rows of two columns, which cannot fail. `out` has room for the validity.
+template <class Slot>
+static void CompareStored(const BoundExpr& expr, const Vector& a, const Vector& b, uint64_t count, Selection selection,
+                          Slot& out, Vector& result, std::pmr::memory_resource* resource) {
+  const RowOrder order(expr.left->type, *a.nested_column, *b.nested_column, resource);
+  const auto compare = [&](uint64_t x, uint64_t y) {
+    switch (expr.op) {
+      case Op::Less: return order.Compare(x, y) < 0;
+      case Op::LessEqual: return order.Compare(x, y) <= 0;
+      default: return order.Equal(x, y) == (expr.op == Op::Equal);
+    }
+  };
+  out.values.resize(count);
+  result.kind = Vector::Integers;
+  result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  result.validity = out.validity.data();
+  const auto one = [&](uint64_t row) {
+    const bool valid = IsValid(a, row) && IsValid(b, row);
+    out.values[row] = valid && compare(a.offset + row, b.offset + row);
+    if (valid) bits::SetBitTo(out.validity.data(), row, true);
+  };
+  if (selection) for (const auto row : *selection) one(row);
+  else for (uint64_t row = 0; row < count; ++row) one(row);
+}
+
 Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
                       std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection) {
   auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
@@ -473,6 +514,8 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   auto* resource = scratch.slots.get_allocator().resource();
   auto& nested = NestedOf(scratch, slot);
   Vector result;
+  if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey)
+    throw EngineError(ErrorCode::Internal, "a nested key is part of another expression");
   if (expr.op == Op::StructPack || expr.op == Op::ListPack) {
     nested.fields.clear();
     for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));
@@ -562,6 +605,10 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
   auto& out = scratch.slots[slot];
   out.validity.assign((count + 7) / 8, 0);
+  if (ComparesNested(expr) && a.nested_column && b.nested_column) {
+    CompareStored(expr, a, b, count, selection, out, result, resource);
+    return result;
+  }
   out.errors.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();
   if (expr.type.is_nested()) {
@@ -584,13 +631,24 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
     bool failed = error(a);
     CellValue value;
-    if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
+    if (ComparesNested(expr)) {
       const bool valid = IsValid(a, row) && IsValid(b, row);
       failed = valid && (error(a) || error(b));
       if (valid && !failed) {
         const auto& type = expr.left->type;
-        const bool equal = CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row));
-        value = {true, expr.op == Op::Equal ? equal : !equal};
+        if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
+          value = {true, CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row)) == (expr.op == Op::Equal)};
+        } else {
+          const int order = CompareCells(type, CellAt(type, a, row), CellAt(type, b, row));
+          value = {true, expr.op == Op::Less ? order < 0 : order <= 0};
+        }
+      }
+    } else if (expr.op == Op::Greatest || expr.op == Op::Least) {
+      failed = error(a) || error(b);
+      if (!failed) {
+        const auto left = CellAt(expr.type, a, row), right = CellAt(expr.type, b, row);
+        const bool first = !right.valid || (left.valid && (CompareCells(expr.type, left, right) < 0) == (expr.op == Op::Least));
+        value = first ? left : right;
       }
     } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
       const auto& arm = expr.op == Op::Coalesce ? (IsValid(a,row) ? a : b) :

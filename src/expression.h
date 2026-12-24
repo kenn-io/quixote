@@ -185,6 +185,10 @@ enum class Op {
   ListLength,
   ListElement,
   ListContains,
+  // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
+  // whole value of a column in a projection, never a part of another expression.
+  EncodeKey,
+  DecodeKey,
   MapKeys,
   MapValues,
   MapGet,
@@ -284,6 +288,7 @@ struct InList {
   std::vector<Int128> integers;
   std::vector<std::string> strings;
   bool has_null = false;
+  bool operator==(const InList&) const = default;
 };
 struct ExprNode {
   Op op;
@@ -295,11 +300,18 @@ struct ExprNode {
   TreePtr<const ExprNode> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
-  std::vector<std::pair<std::string, Expr>> fields;
+  std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
+  static Expr Share(const TreePtr<const ExprNode>& node) { return Expr(node); }
+  static void AddField(ExprNode& node, std::string name, Expr value) {
+    node.fields.emplace_back(std::move(name), std::move(value.node_));
+  }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
+  static TreePtr<const ExprNode> Node(const Expr& expr) { return expr.node_; }
+  // The column in this place of the input, also one that is hidden. A column by name has the value 0.
+  static Expr ColumnAt(size_t place) { return Make({Op::Column, {}, static_cast<int64_t>(place) + 1}); }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
@@ -407,6 +419,8 @@ struct BoundPlan {
   bool ExtendsRows() const { return window || call; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
+  // How many of the last columns no expression finds by their name.
+  size_t hidden = 0;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
@@ -420,6 +434,12 @@ bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_p
 // emitted once the distinct values have been reduced.
 std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const BoundPlan>&);
 BoundPlan BindDistinct(const BoundPlan&);
+// The types of the columns of a plan that hold the key of a list, struct or map; see nested_key.h.
+using NestedKeys = std::vector<std::optional<Type>>;
+NestedKeys NestedTypes(const Schema& schema);
+// The input with keys for its nested columns, and the plan with values again for such keys.
+BoundPlan BindNestedKeys(const BoundPlan& input);
+BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);

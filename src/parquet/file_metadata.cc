@@ -737,6 +737,10 @@ void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
 }
 
 namespace {
+// The names of the fields that lead to a leaf, in the schema that was read. Not copies: many leaves can lie
+// below one long name.
+using WirePath = std::vector<std::string_view>;
+
 struct WireNode {
   const format::SchemaElement& field;
   size_t first_leaf;
@@ -744,8 +748,7 @@ struct WireNode {
 };
 
 WireNode ReadNode(std::span<const format::SchemaElement> schema, size_t& index,
-                  std::vector<size_t>& leaves, std::vector<std::vector<std::string>>& paths,
-                  std::vector<std::string>& path) {
+                  std::vector<size_t>& leaves, std::vector<WirePath>& paths, WirePath& path) {
   if (index >= schema.size() || path.size() > 64) Invalid("invalid Parquet schema nesting");
   const auto pos = index++;
   const auto& field = schema[pos];
@@ -824,7 +827,7 @@ struct LeafPlan {
   std::unordered_map<std::string_view, std::size_t> positions;
   std::vector<WireNode> roots;
   std::vector<size_t> leaves;
-  std::vector<std::vector<std::string>> paths;
+  std::vector<WirePath> paths;
   std::vector<std::size_t> selected;
   // For each leaf, its position among the leaves of the selected fields.
   std::vector<size_t> slots;
@@ -841,7 +844,7 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   const auto& root = plan->schema.front();
   if (root.__isset.type || !root.__isset.num_children || root.num_children < 0)
     Invalid("invalid Parquet schema root");
-  std::vector<std::string> path;
+  WirePath path;
   size_t pos = 1;
   for (int i = 0; i < root.num_children; ++i) {
     auto node = ReadNode(plan->schema, pos, plan->leaves, plan->paths, path);
@@ -1006,7 +1009,7 @@ class GroupDecoder {
   // over the same way.
   template <bool Keep>
   [[gnu::always_inline]] static void ReadChunk(In& in, Chunk& chunk, ChunkCheck& check,
-                                               const std::vector<std::string>* path) {
+                                               const WirePath* path) {
     bool has_offset = false;
     int16_t id = 0;
     for (auto type = in.Field(id); type != In::Stop; type = in.Field(id)) {
@@ -1041,7 +1044,7 @@ class GroupDecoder {
 
   template <bool Keep>
   [[gnu::always_inline]] static void ReadColumn(In& in, Chunk& chunk, ChunkCheck& check,
-                                                const std::vector<std::string>* path) {
+                                                const WirePath* path) {
     unsigned required = 0;
     int32_t physical = check.type;
     // One bit for each encoding below 32, and the highest for any other.
@@ -1439,7 +1442,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
     if (field.type.is_nested()) {
-      auto layout = ParquetSchema(Schema{{field}});
+      ParquetSchema layout(Schema{{field}}, ParquetSchema::Use::Read);
       for (size_t l = 0; l < layout.leaves.size(); ++l)
         nested.push_back({std::move(layout.leaves[l]), encodings[l]});
     }
