@@ -292,13 +292,15 @@ jobs:
           sleep 30
           find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
             -exec cp {} build/release/crash-reports/ \; || true
-          native=$PWD/build/release/sdk-build
-          # If no test failed, there is no such file, and ctest would list them all.
-          if [ -s "$native/Testing/Temporary/LastTestsFailed.log" ]; then
-            uv run --no-sync ctest --test-dir "$native" --rerun-failed -N -V |
-              sed -n "s|^[0-9]*: Test command: \($native/[^ ]*\).*|\1|p" | sort -u |
-              xargs -I{} cp {} build/release/crash-reports/
-          fi
+          # ctest writes this file in a build only if one of its tests failed. Keep what those tests ran: the
+          # program, and a library that it loads.
+          find "$PWD/build/release" -name LastTestsFailed.log | while read -r failed; do
+            tests=${failed%/Testing/*}
+            uv run --no-sync ctest --test-dir "$tests" --rerun-failed -N -V < /dev/null | grep 'Test command: ' |
+              grep -o "$tests/[^\" ]*" | sort -u | while read -r file; do
+                if [ -f "$file" ]; then cp "$file" build/release/crash-reports/; fi
+              done
+          done
       - uses: actions/upload-artifact@v7.0.2
         if: failure() && runner.os == 'macOS'
         with:
