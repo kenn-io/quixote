@@ -706,9 +706,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   const auto search = NativeByteSearch();
   const auto count_utf8 = expr.op == Op::Length || expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
   const bool ignore_case = expr.op == Op::Like && expr.value;
+  const auto any_case_search = ignore_case ? NativeLiteralSearch(true) : nullptr;
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text, ignore_case) : LikeLiterals{};
   const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos || expr.op == Op::Replace
-                                  ? NativeLiteralSearch(ignore_case) : nullptr;
+                                  ? NativeLiteralSearch() : nullptr;
   // Powers through 10^22 are exactly representable in binary64.
   const double factor = expr.op == Op::Round && expr.type == Type::Float64 &&
                         expr.value > 0 && expr.value <= 22
@@ -1220,7 +1221,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Like: {
           const auto text = text_at(row);
           if (ignore_case)
-            out.values[row] = literal_search ? literals.MatchesIgnoringCase(text, literal_search) : ILikeString(text, expr.text);
+            out.values[row] = literal_search ? literals.MatchesIgnoringCase(text, any_case_search) : ILikeString(text, expr.text);
           else
             out.values[row] = literal_search ? literals.Matches(text, literal_search) : LikeString(text, expr.text, search);
           break;
