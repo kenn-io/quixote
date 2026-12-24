@@ -588,7 +588,7 @@ struct BoundMetadata {
       files.emplace_back(input->path(), input->version());
     }
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share);
-    parts.reserve(paths.size());
+    parts.reserve(inputs.size());
     uint64_t ordinal = 0;
     for (size_t f = 0; f < files.size(); ++f) {
       auto& part = decoded[f];
