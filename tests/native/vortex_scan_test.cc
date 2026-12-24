@@ -1106,6 +1106,30 @@ void FetchPositionsDirectAndMultiFile(const Session& session, const TempDir& dir
                    .Collect();
     CHECK(Int64s(cnt, 0) == (std::vector<Cell>{3}));
   }
+
+  // Contexts share long fetches. Every row arrives once and in order, also where
+  // the parts of two contexts meet and where a file ends.
+  const auto f3 = dir.File("fetch_3.vortex"), f4 = dir.File("fetch_4.vortex");
+  Write(Ids(session, 9000, 0).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f3);
+  Write(Ids(session, 3000, 9000).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f4);
+  auto long_plan = detail::vortex::MakeVortexScan({f3, f_empty, f4}, std::nullopt, 200);
+  for (const uint64_t count : {63, 64, 65, 128, 129, 255, 257, 2048, 2049, 5000}) {
+    auto requested = std::make_shared<std::pmr::vector<uint64_t>>();
+    std::vector<Cell> ids;
+    std::vector<std::optional<std::string>> texts;
+    for (uint64_t i = 0; i < count; ++i) {
+      const uint64_t position = i * 12000 / count;
+      requested->push_back(position);
+      ids.push_back(int64_t(position));
+      texts.push_back(std::to_string(position));
+    }
+    auto fetch = long_plan->FetchPositions(requested);
+    for (std::size_t ctx : {1, 2, 3, 4}) {
+      auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch)).Collect({.max_contexts = ctx});
+      CHECK(Int64s(tbl, 0) == ids);
+      CHECK(Strings(tbl, 1) == texts);
+    }
+  }
 }
 
 void LateMaterializedTopK(const Session& session, const TempDir& dir) {

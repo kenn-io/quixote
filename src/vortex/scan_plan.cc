@@ -62,6 +62,25 @@ constexpr std::size_t kGranulesPerScan = 4;
 constexpr std::size_t kPushedGranules = 4;
 constexpr std::size_t kFileGranules = 16;
 
+// Cuts a fetch by position so that its contexts can share it. Every piece starts
+// a Vortex scan of its own and can decode a chunk that another piece decodes too.
+// So the pieces are only as small as it takes to give each context one.
+std::vector<Granule> ShareFetch(const std::vector<Granule>& files, uint64_t positions, std::size_t contexts) {
+  constexpr std::size_t kMaxFetchContexts = 32, kMinFetchRows = 64, kMaxFetchRows = 2048;
+  const std::size_t sharing = std::clamp<std::size_t>(contexts, 1, kMaxFetchContexts);
+  const std::size_t rows = std::clamp<std::size_t>((positions + sharing - 1) / sharing, kMinFetchRows, kMaxFetchRows);
+  std::vector<Granule> pieces;
+  for (auto piece : files) {
+    const std::size_t end = piece.pos_offset + piece.pos_count;
+    for (; piece.pos_offset < end; piece.pos_offset += rows) {
+      piece.ordinal_base = piece.pos_offset;
+      piece.pos_count = std::min(rows, end - piece.pos_offset);
+      pieces.push_back(piece);
+    }
+  }
+  return pieces;
+}
+
 bool SmallDecimal(const Field& field) {
   return field.type.id() == TypeId::Decimal128 && field.type.precision() <= 18;
 }
@@ -853,8 +872,7 @@ class Plan final : public ScanPlan {
       if ((*requested)[i] >= total_rows_)
         throw EngineError(ErrorCode::Invalid, "position fetch index exceeds scan row count");
     }
-    constexpr std::size_t kFetchGranulePositions = 2048;
-    std::vector<Granule> granules;
+    std::vector<Granule> granules;  // One for each file that has a position. Open divides them.
     std::size_t pos_idx = 0;
     for (std::size_t f = 0; f < files_->sources.size() && pos_idx < requested->size(); ++f) {
       const uint64_t rows = files_->sources[f].rows();
@@ -863,18 +881,15 @@ class Plan final : public ScanPlan {
       std::size_t end_idx = pos_idx;
       while (end_idx < requested->size() && (*requested)[end_idx] < file_end) ++end_idx;
       if (end_idx == pos_idx) continue;
-      for (std::size_t first = pos_idx; first < end_idx; first += kFetchGranulePositions) {
-        const std::size_t count = std::min<std::size_t>(kFetchGranulePositions, end_idx - first);
-        granules.push_back({f, 0, rows, first, requested, first, count});
-      }
+      granules.push_back({f, 0, rows, pos_idx, requested, pos_idx, end_idx - pos_idx});
       pos_idx = end_idx;
     }
     return std::make_shared<Plan>(files_, std::move(granules), requested->size());
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection,
                                   std::size_t contexts, std::span<const ScanKeyFilter> runtime_filters) const override {
-    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts,
-                                   pushdown_, runtime_filters);
+    return std::make_unique<State>(files_, is_position_fetch_ ? ShareFetch(granules_, total_rows_, contexts) : granules_,
+                                   std::move(budget), projection, contexts, pushdown_, runtime_filters);
   }
 
  private:
