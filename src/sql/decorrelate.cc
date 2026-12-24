@@ -2743,12 +2743,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       const auto& pat_node = detail::ExprAccess::Get(pat.expr);
       Expr res = Lit(false);
       if (pat_node.op == detail::Op::Literal) {
-        // ILIKE always uses the Unicode case-insensitive regex so folding agrees regardless of
-        // whether ESCAPE is specified or whether the input contains non-ASCII fold targets (e.g. 'K').
-        if (!ast.extra.empty() || ast.flag2) {
+        // Ignoring the case of other characters takes the folding table of the regex.
+        const bool ascii = std::ranges::all_of(pat_node.name, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+        if (!ast.extra.empty() || (ast.flag2 && !ascii)) {
           res = lhs.expr.RegexpLike(LikeToRegex(pat_node.name, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
         } else {
-          res = lhs.expr.Like(pat_node.name);
+          res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr)) : lhs.expr.Like(pat_node.name);
         }
       } else {
         res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr), ast.extra)
