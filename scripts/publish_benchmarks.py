@@ -11,7 +11,8 @@ that a reader could not trust. It then writes them between markers in the pages:
 `published.toml` on that branch names the directories of one set of measurements, and the
 release and the commit of Quixote that they compare. Every suite in these directories
 counts, so a round that we do not like cannot be left out silently. benchmarks/whole_set.py
-says what a set needs, and here an incomplete one is an error.
+says what a set needs, and here an incomplete one is an error. A set has all machines, unless
+`machines` in that file names those whose results are ready.
 
 A marker in a page names one of the functions of `Pages` below and its arguments:
 
@@ -42,7 +43,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, describe, ran_as_configured  # noqa: E402
 from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
-from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
+from benchmarks.whole_set import MACHINES, Machine, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
 
@@ -171,10 +172,19 @@ def _pool(rounds: list[dict], disk: list[int | None]) -> dict:
             **({"peak_bytes": max(peaks)} if peaks else {})}
 
 
-def _missing(tables: dict, clients: dict, release: str) -> list[str]:
-    """What the set lacks to be complete, on any of the machines."""
+def _machines(spec: dict) -> list[Machine]:
+    """The machines of this set. Each of them has to be complete, and no result of another one may be there."""
+    known = {machine.name: machine for machine in MACHINES.values()}
+    named = spec.get("machines", list(known))
+    if not named or not set(named) <= set(known):
+        raise ValueError(f"machines in published.toml has to name some of {', '.join(known)}: {named}")
+    return [machine for name, machine in known.items() if name in named]
+
+
+def _missing(tables: dict, clients: dict, release: str, machines: list[Machine]) -> list[str]:
+    """What the set lacks to be complete, on any of these machines."""
     found = []
-    for machine in MACHINES.values():
+    for machine in machines:
         for cell in cells(machine):
             engines = tables.get(f"{cell.data}/{machine.name}/{cell.condition}/{cell.files}", {}).get("engines", {})
             name = f"{cell.engine}@{release}" if cell.part == RELEASE else cell.engine
@@ -202,6 +212,7 @@ def collect(data: Path) -> dict:
     if same_engine(spec["main"], f"v{spec['release']}"):
         raise ValueError(f"main at {spec['main']} is the same engine as the release {spec['release']}, so there is nothing to compare")
     older = older_results(data / spec["older"]) if "older" in spec else {}
+    machines = _machines(spec)
     directories: list[Path] = []
     for name in spec["rounds"]:
         below = sorted(path.parent for path in (data / name).rglob("suite.json"))
@@ -221,6 +232,8 @@ def collect(data: Path) -> dict:
     for directory in directories:
         name, loaded = directory.relative_to(data).as_posix(), _load(directory, older)
         suite, (benchmark, machine, condition, _) = loaded["suite"], loaded["table"].split("/")
+        if machine not in (m.name for m in machines):
+            raise ValueError(f"{name} is from {machine}, which machines in published.toml does not name")
         # Older suites do not name the exact files.
         table = tables.setdefault(loaded["table"], {"dataset_sha256": suite["dataset_sha256"], "timed_runs": suite["timed_runs"], "manifest": None,
                                                     "source_manifest": None, "engines": {}})
@@ -296,10 +309,10 @@ def collect(data: Path) -> dict:
             if not any(defaults in t["engines"] for n, t in tables.items()
                        if re.split("[-/]", n)[0] == re.split("[-/]", name)[0]):
                 raise ValueError(f"{name} has {engine} {result['version']}, but no suite of this benchmark has the defaults, {defaults}")
-    if lacking := _missing(tables, clients, spec["release"]):
+    if lacking := _missing(tables, clients, spec["release"], machines):
         raise ValueError("\n".join([f"The set is not complete. It lacks {len(lacking)} things:", *lacking[:40]]))
     return {"review": spec["review"], "older": spec.get("older"), "rounds": spec["rounds"], "release": spec["release"],
-            "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
+            "machines": [m.name for m in machines], "charts": spec.get("chart", []), "clients": clients, "reads": reads, "tables": dict(sorted(tables.items()))}
 
 
 def _seconds(value: float) -> str:
@@ -425,6 +438,11 @@ class Pages:
             part = "" if "fails" in cell else _seconds(cell["register_s"])
             lines.append(f"| {_label(engine)} {result['version']}".rstrip() + f" | {files} | {_total(cell)} | {part} |")
         return "\n".join([*lines, *self._failures(place, self._rows(place), [threads])])
+
+    def not_ready(self) -> str:
+        """The machines of a set that this page does not have yet."""
+        labels = [label for name, label in LABELS.items() if name not in self.summary["machines"]]
+        return f"Not here yet, because their results are not complete: {' and '.join(labels)}." if labels else ""
 
     def disk(self, place: str, threads: str) -> str:
         """What each engine read from the disk, where the files and an engine's own memory do not fit side by side."""

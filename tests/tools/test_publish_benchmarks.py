@@ -1,6 +1,7 @@
 """Published benchmark numbers come from one checked, complete set, and pages cannot drift from them."""
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -223,6 +224,35 @@ def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
         *(f"epyc-7763: tpch-100 v1 warm-session: {engine} (release) at 8 threads has 1 of 2 rounds" for engine in (OPENED, "quixote")),
         # DuckDB has another round of its client on ClickBench. Polars has three rounds at 8 threads, as rounds that disagree need.
     ])
+
+
+def test_a_page_can_begin_with_some_of_the_machines(data: Path, monkeypatch):
+    mini = whole_set.Machine("ryzen-ai-9-hx-370", "AMD Ryzen AI 9 HX 370", (12,), ("tpch-100",), 0.5)
+    monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): mini})
+    with pytest.raises(ValueError, match="ryzen-ai-9-hx-370: tpch-100 v1 warm-session: polars at 12 threads has 0 of 3 rounds"):
+        publish.collect(data)
+    describe(data, extra='machines = ["epyc-7763"]\n')
+    summary = publish.collect(data)
+    assert {table.split("/")[1] for table in summary["tables"]} == {"epyc-7763"}
+    # The page has to say so.
+    monkeypatch.setattr(publish, "LABELS", {"epyc-7763": "AMD EPYC 7763", mini.name: mini.label})
+    assert publish.render("not_ready", summary) == "Not here yet, because their results are not complete: AMD Ryzen AI 9 HX 370."
+    # The machines that it names have to be complete all the same.
+    shutil.rmtree(round_of(data, number=3))
+    with pytest.raises(ValueError, match="epyc-7763: tpch-100 v1 warm-session: polars at 64 threads has 2 of 3 rounds"):
+        publish.collect(data)
+
+
+@pytest.mark.parametrize("machines, message", [
+    ('["ryzen-ai-9-hx-370"]', "set/first-run/clickbench-v1/main-round-1 is from epyc-7763, which machines in published.toml does not name"),
+    ('["epyc"]', "has to name some of epyc-7763, ryzen-ai-9-hx-370: ..epyc.."),
+    ("[]", "has to name some of"),
+])
+def test_no_result_of_another_machine_is_there_or_forgotten(data: Path, monkeypatch, machines: str, message: str):
+    monkeypatch.setattr(publish, "MACHINES", {**publish.MACHINES, ("mini", 24): dataclasses.replace(SMALL, name="ryzen-ai-9-hx-370")})
+    describe(data, extra=f"machines = {machines}\n")
+    with pytest.raises(ValueError, match=message):
+        publish.collect(data)
 
 
 @pytest.mark.parametrize("edit, message", [
