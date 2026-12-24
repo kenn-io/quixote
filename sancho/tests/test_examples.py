@@ -11,6 +11,7 @@ import pyarrow as pa
 import pytest
 
 from sancho.check import check
+from sancho.compile import Compiler
 from sancho.reference import Reference
 
 from . import samples
@@ -87,7 +88,11 @@ def run_reference(program, data, table: str) -> pa.Table:
     return Reference(program, data).run(table)
 
 
-BACKENDS = {"reference": run_reference}
+def run_quixote(program, data, table: str) -> pa.Table:
+    return Compiler(program, data).run(table)
+
+
+BACKENDS = {"reference": run_reference, "quixote": run_quixote}
 
 
 @pytest.fixture(params=BACKENDS)
