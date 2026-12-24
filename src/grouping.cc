@@ -352,23 +352,74 @@ uint64_t GroupState::CountReader::Get(size_t offset) {
   return counts[offset % kBlockKeys];
 }
 
+void GroupState::StartDense(size_t words, bool blocks) {
+  refused_rows_ = 0;
+  distinct_bits_.resize(words);
+  if (aggregate_count_) {
+    if (blocks) dense_counts_.resize(words / kDenseBlockWords);
+    else dense_counts_.emplace_back(words * 64);
+  }
+  if (keys_.empty()) return;
+  AddToDense(*this);
+  std::pmr::vector<int64_t>(resource_).swap(keys_);
+  std::pmr::vector<uint8_t>(resource_).swap(valid_);
+  std::pmr::vector<Accumulator>(resource_).swap(accumulators_);
+  std::pmr::vector<GroupHash>(resource_).swap(hashes_);
+  std::pmr::vector<uint32_t>(resource_).swap(slots_);
+}
+
+bool GroupState::FitsDense(const GroupState& hashed) const {
+  assert(!distinct_bits_.empty() && hashed.packed_rows_.empty() && !hashed.appended_);
+  return hashed.distinct_bits_.empty() &&
+      std::ranges::all_of(hashed.valid_, [](uint8_t valid) { return valid != 0; }) &&
+      std::ranges::all_of(hashed.keys_, [&](int64_t key) {
+        return key >= distinct_base_ && (uint64_t(key) - uint64_t(distinct_base_)) / 64 < distinct_bits_.size();
+      });
+}
+
+void GroupState::AddToDense(const GroupState& hashed) {
+  const bool blocks = dense_counts_.size() > 1;
+  for (size_t id = 0; id < hashed.keys_.size(); ++id) {
+    const auto offset = uint64_t(hashed.keys_[id]) - uint64_t(distinct_base_);
+    if (aggregate_count_) {
+      const auto index = blocks ? offset / kBlockKeys : 0;
+      // Before the bit is set, which would count as the first contribution.
+      if (blocks && dense_counts_[index].size() != kBlockKeys) ExpandBlock(index);
+      auto& low = dense_counts_[index][blocks ? offset % kBlockKeys : offset];
+      const uint64_t count = low + hashed.accumulators_[id].count;
+      low = static_cast<uint16_t>(count);
+      if (count >> 16) count_carries_[offset] += count >> 16 << 16;
+    }
+    auto& word = distinct_bits_[offset / 64];
+    const auto bit = uint64_t{1} << (offset % 64);
+    distinct_count_ += !(word & bit);
+    word |= bit;
+  }
+}
+
 // Budget for a membership bit and, for COUNT, a full counter per key even
 // when the context can start with just the membership bitmap.
 bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, uint64_t count,
                                  Selection selection, uint64_t byte_limit, size_t contexts) {
-  if (key_count_ != 1 || aggregate_count_ > 1 || (size() && distinct_bits_.empty())) return false;
+  if (key_count_ != 1 || aggregate_count_ > 1) return false;
+  const auto rows = selection ? selection->size() : count;
+  // Batches with too few rows for the range of their keys started a hash table. A larger one decides again, while
+  // it is little work to move their groups.
+  if (size() && distinct_bits_.empty() && (!refused_rows_ || rows <= refused_rows_ || size() > rows)) return false;
   const auto& expr = *plan.keys[0];
   if (expr.op != Op::Column || (expr.type != Type::Int32 && expr.type != Type::Date32 &&
       expr.type != Type::Int64)) return false;
   const auto& key = input[expr.column];
-  if (key.validity.size()) return false;
+  if (key.validity.size()) {
+    refused_rows_ = 0;  // The hash table can have a group for NULL.
+    return false;
+  }
   const Column* operand = nullptr;
   if (aggregate_count_) {
     const auto& agg = *plan.values[0];
     if (agg.op == Op::Count && agg.left->op == Op::Column) operand = &input[agg.left->column];
     else if (agg.op != Op::CountRows) return false;
   }
-  const auto rows = selection ? selection->size() : count;
   if (!rows) return true;
   const IntegerKeyLanes lanes{key.values.data(), nullptr, key.offset + begin, 0};
   auto map = [&]<class T, bool selected>() {
@@ -380,23 +431,24 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
       high = std::max(high, value);
     }
     if (distinct_bits_.empty()) {
+      for (const auto earlier : keys_) {
+        low = std::min(low, earlier);
+        high = std::max(high, earlier);
+      }
       const auto base = low & ~int64_t{4095};
       const uint64_t width = uint64_t(high) - uint64_t(base);
       // A Parquet page can sample the whole column domain. Bound its
       // expansion in bytes as well as by the number of observed rows.
-      if (width / 16384 >= rows) return false;
+      if (width / 16384 >= rows) {
+        refused_rows_ = rows;
+        return false;
+      }
       const auto words = std::bit_ceil(width / 64 + 1);
       if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return false;
       distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
-      distinct_bits_.resize(words);
-      if (aggregate_count_) {
-        // With fewer contexts each sees more repeats, often enough to
-        // expand every block. Keep direct counters for those scans.
-        if (contexts > 16 && words > kDenseBlockWords)
-          dense_counts_.resize(words / kDenseBlockWords);
-        else
-          dense_counts_.emplace_back(words * 64);
-      }
+      // With fewer contexts each sees more repeats, often enough to
+      // expand every block. Keep direct counters for those scans.
+      StartDense(words, contexts > 16 && words > kDenseBlockWords);
     }
     if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
       return false;
@@ -2809,6 +2861,7 @@ void GroupState::Reset() {
   std::pmr::vector<CountBlock>(resource_).swap(dense_counts_);
   count_carries_.clear();
   distinct_count_ = 0;
+  refused_rows_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
   partition_indexed_ = false;

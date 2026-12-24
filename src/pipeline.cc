@@ -2282,6 +2282,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return plan_->aggregate && !choice_ && input_->channel && input_->channel->keys_once.load(std::memory_order_relaxed);
   }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The context whose arrays cover the groups of all others, if there is one. A context that only had small batches
+  // has a hash table. Its few groups go into those arrays here, so that the others need no hash table for its sake.
+  std::optional<size_t> GatherDense() {
+    size_t widest = 0;
+    const auto width = [&](size_t i) { return std::pair(groups_[i].state->DistinctWords(), groups_[i].state->size()); };
+    for (size_t i = 1; i < groups_.size(); ++i) if (width(i) > width(widest)) widest = i;
+    auto& target = *groups_[widest].state;
+    if (!target.DistinctWords()) return {};
+    size_t hashed = 0;
+    for (const auto& group : groups_) {
+      if (target.CoversDistinct(*group.state)) continue;
+      hashed += group.state->size();
+      if (hashed > target.size() || !target.FitsDense(*group.state)) return {};
+    }
+    if (hashed) for (auto& group : groups_) if (!target.CoversDistinct(*group.state)) {
+      target.AddToDense(*group.state);
+      group.state->Reset();
+    }
+    return widest;
+  }
+#endif
+
   template<bool spillable>
   void PrepareMerge() {
     if (PassesGroups()) {
@@ -2322,13 +2345,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool appended = false;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     appended = std::ranges::any_of(groups_, [](const auto& g) { return g.state->HasAppended(); });
-    const auto& destination = *groups_[largest].state;
-    if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); })) {
+    if (const auto dense = prefix_ ? std::nullopt : GatherDense()) {
+      merge_target_ = dense;
       // Merge disjoint blocks of the shared key domain in parallel.
       dense_merge_ = locals_.size() > 1 && groups_.size() > 1 &&
-                     destination.DistinctWords() > GroupState::kDenseBlockWords;
+                     groups_[*dense].state->DistinctWords() > GroupState::kDenseBlockWords;
       return;
     }
+    const auto& destination = *groups_[largest].state;
     if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
           return g.state->DistinctWords() != 0;
         })) && MergeWouldExceedShare(to_merge + destination.size())) {

@@ -295,6 +295,9 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
+  // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
+  bool FitsDense(const GroupState& hashed) const;
+  void AddToDense(const GroupState& hashed);
   int64_t InternKey(std::string_view text);
   uint32_t MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid);
   struct KeyRange { int64_t low, high; size_t begin, end; };
@@ -450,6 +453,10 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
+  // While all groups are from batches that had too few rows for these arrays: the rows of the largest. Else zero.
+  size_t refused_rows_ = 0;
+  // The arrays start with the groups that the hash table has.
+  void StartDense(size_t words, bool blocks);
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;
   bool compact_sums_ = false;

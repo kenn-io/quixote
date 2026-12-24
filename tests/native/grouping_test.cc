@@ -1008,6 +1008,83 @@ void DenseCountPartials() {
   CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
         (Rows{{0, 2}, {1, 65538}, {65535, 4}, {65536, 4}, {65537, 2}, {120000, 2}}));
 }
+
+// A batch with few rows can have too wide a range for arrays. Its groups move into them with the next large one.
+void DenseCountsAfterASmallBatch() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}}};
+  for (const size_t contexts : {1, 64}) for (const bool nulls : {false, true}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {nulls ? Col("v").Count() : CountRows()});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState groups(&resource, plan, &resource);
+    const auto add = [&](std::vector<Cell> keys, std::vector<Cell> values) {
+      const size_t rows = keys.size();
+      const auto batch = FixtureBatch(schema, {std::move(keys), std::move(values)});
+      auto columns = std::vector<Column>(Columns(batch).begin(), Columns(batch).end());
+      columns[0].validity = {};
+      if (groups.AccumulateDense(columns, 0, rows, {}, 8 << 20, contexts)) return true;
+      AccumulateGroups(scratch, plan, columns, 0, rows, {}, groups);
+      return false;
+    };
+    // Key 7 has only a NULL, and key 1,400,000 comes again below.
+    CHECK(!add({1'400'000, 7, 1'400'000}, {1, {}, 1}));
+    CHECK(!add({1'300'000, 9}, {1, 1}));
+    CHECK(groups.size() == 4 && !groups.DistinctWords());
+    std::vector<Cell> keys, values;
+    for (int64_t i = 0; i < 200; ++i) {
+      keys.push_back(i * 7000 + 1000);
+      values.push_back(1);
+    }
+    keys.push_back(1'400'000);
+    values.push_back(1);
+    CHECK(add(keys, values));
+    CHECK(groups.size() == 204 && groups.DistinctWords());
+    CHECK(add({7, 9}, {1, 1}));
+    Rows expected{{1'400'000, 3}, {1'300'000, 1}, {7, nulls ? 1 : 2}, {9, 2}};
+    for (int64_t i = 0; i < 200; ++i) expected.push_back({i * 7000 + 1000, 1});
+    std::sort(expected.begin(), expected.end());
+    const auto batch = groups.EmitDistinct(budget, 0, groups.DistinctWords());
+    CHECK(SortedRows(Table::FromBatches(batch.schema(), {batch})) == expected);
+  }
+}
+
+// At the end, a context that only had small batches gives its groups to the arrays of another.
+void DenseCountsTakeAHashTable() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()});
+  for (const size_t contexts : {1, 64}) {
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    const auto hashed = [&](const std::vector<Cell>& keys, int times) {
+      auto state = std::make_unique<GroupState>(&resource, plan, &resource);
+      const auto batch = FixtureBatch(schema, {keys});
+      for (int i = 0; i < times; ++i) AccumulateGroups(scratch, plan, Columns(batch), 0, keys.size(), {}, *state);
+      return state;
+    };
+    GroupState dense(&resource, plan, &resource);
+    std::vector<Cell> many(12, 140000);
+    many[0] = 5000;
+    many[1] = many[2] = 5001;
+    const auto batch = FixtureBatch(schema, {many});
+    auto keys = Columns(batch)[0];
+    keys.validity = {};
+    CHECK(dense.AccumulateDense({&keys, 1}, 0, batch.num_rows(), {}, 8 << 20, contexts));
+    // The array starts at zero and has 2^18 places.
+    for (const std::vector<Cell>& outside : {std::vector<Cell>{5000, {}}, {-1}, {1 << 18}})
+      CHECK(!dense.FitsDense(*hashed(outside, 1)));
+    const auto few = hashed({5001, 262143, 0}, 65535);
+    CHECK(dense.FitsDense(*few));
+    dense.AddToDense(*few);
+    dense.AddToDense(*few);
+    const auto result = dense.EmitDistinct(budget, 0, dense.DistinctWords());
+    CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
+          (Rows{{0, 131070}, {5000, 1}, {5001, 131072}, {140000, 9}, {262143, 131070}}));
+  }
+}
 #endif
 
 void DenseDistinctAcrossWideBatches() {
@@ -4230,6 +4307,8 @@ int main(int argc, char** argv) {
     DenseCountsUnderBudget();
     CountsStayWithoutMemoryForATable();
     DenseCountPartials();
+    DenseCountsAfterASmallBatch();
+    DenseCountsTakeAHashTable();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();
 #endif
