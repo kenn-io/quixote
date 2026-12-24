@@ -1,4 +1,4 @@
-"""A data set of many files is opened a few files ahead. Nobody may notice that but by the time it takes."""
+"""Files that are not in memory are opened a few ahead. Nobody may notice that but by the time it takes."""
 import os
 import subprocess
 import sys
@@ -26,6 +26,15 @@ def write_files(folder, sizes=None):
     return paths
 
 
+def forget(path):
+    # The files were just written, so they are in memory. Linux can drop one once it is on the disk.
+    # From the first file on that is not in memory, the next ones are opened ahead.
+    if hasattr(os, "posix_fadvise"):
+        with open(path, "rb+") as file:
+            os.fsync(file.fileno())
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
 def remove(path):
     path.unlink()
 
@@ -50,6 +59,7 @@ def other_type(path):
 
 
 def register_error(paths):
+    forget(paths[0])
     with make_runtime() as runtime, qe.Session(runtime) as session:
         with pytest.raises(Exception) as error:
             session.register("t", [str(p) for p in paths])
@@ -79,6 +89,7 @@ def test_a_file_that_cannot_be_read_comes_before_one_that_does_not_fit(tmp_path,
 
 def test_footers_of_very_different_length(tmp_path):
     paths = write_files(tmp_path, sizes=[1, 40, 3000, 200_000, 7])
+    forget(paths[0])
     with make_runtime() as runtime, qe.Session(runtime) as session:
         session.register("t", [str(p) for p in paths])
         got = pa.table(session.sql("SELECT count(*) AS n, sum(a) AS a, sum(length(s)) AS s FROM t").collect())
@@ -89,7 +100,7 @@ def test_footers_of_very_different_length(tmp_path):
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no such limit")
 @pytest.mark.parametrize("free", [1, 3])
 def test_one_free_file_handle_is_enough(tmp_path, free):
-    write_files(tmp_path)
+    forget(write_files(tmp_path)[0])
     script = f"""
 import glob, os, resource
 import quixote as qe
