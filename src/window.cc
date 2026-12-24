@@ -1683,6 +1683,7 @@ class PartitionWindows : public WindowRanges {
     // Input without rows still has to end.
     if (job.input.empty()) return HandOver(query, output, job);
     job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
+    (void)Prepare(query, job);
     return InvokeResult::Ready;
   }
 
