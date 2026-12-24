@@ -105,6 +105,15 @@ inline Int128 ReadLane(const Vector& v, uint64_t i) {
       return LoadLane<int64_t>(v, i);
   }
 }
+[[noreturn]] void ThrowTooLarge(const Type& decimal);
+// The 64 bits that a number of up to 64 bits, or a decimal of up to 18 digits, is stored in. Use this
+// wherever a lane of such a type is cut to 64 bits. A decimal column from Arrow is taken without a look at
+// its values, so one of them can be larger than its type allows, and its low bits are another number.
+inline int64_t Lane64(Int128 lane, const Type& type) {
+  const auto low = static_cast<int64_t>(lane);
+  if (low != lane && type.id() == TypeId::Decimal128) [[unlikely]] ThrowTooLarge(type);
+  return low;
+}
 inline bool IsValid(const Vector& value, uint64_t row) noexcept {
   return !value.validity || bits::GetBit(value.validity, value.offset + row);
 }

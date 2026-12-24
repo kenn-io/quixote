@@ -97,6 +97,11 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
   return {std::move(values).Freeze(), {}, 0, 0, std::move(out_offsets).Freeze()};
 }
 
+void ThrowTooLarge(const Type& decimal) {
+  throw EngineError(ErrorCode::Invalid, "a value has more digits than its type " + decimal.ToString() +
+                                        " allows; cast the column to a decimal type with 38 digits");
+}
+
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round) {
   if ((from.id() == TypeId::Timestamp && to.id() == TypeId::Timestamp) || (from.is_time() && to.is_time())) {
     int64_t ticks;

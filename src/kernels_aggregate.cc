@@ -285,6 +285,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   if (!rows) return;
   if (plan.values.size() == 2 && AccumulateConditionalTotal(
       scratch, plan, input, begin, count, selection, state, decimals, Evaluate)) return;
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   struct CachedColumnSum {
     std::size_t col;
     uint64_t sum;

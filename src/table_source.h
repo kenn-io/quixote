@@ -9,6 +9,7 @@
 #include "quixote/query.h"
 
 namespace quixote::detail {
+class QueryState;
 // What joins tell the source of a host's table before it opens. A row whose key is outside cannot
 // match. Each join writes its own entries before it lets the source start.
 struct SourceBounds {
@@ -27,6 +28,10 @@ using OpenSource = std::function<std::shared_ptr<BatchSource>(const ScanRequest&
 std::shared_ptr<BatchSource> OpenOnFirstRead(const Schema& schema, ScanRequest request,
                                              std::shared_ptr<const OpenSource> open,
                                              std::shared_ptr<const SourceBounds> bounds = {});
+
+// The next batch of any source, for `query`. A host's table is neither opened nor read for the
+// first time once the query is over.
+std::optional<Batch> ReadSource(BatchSource& source, const QueryState& query);
 
 // What the filter of `plan` says about single columns of `schema`. Leaves out what a source
 // must not act on, because skipping a row could hide an error that the filter would raise
