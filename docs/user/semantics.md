@@ -124,6 +124,11 @@ between numeric types; reducing a decimal's scale truncates toward zero. Use
 `try_cast(type)` to return null instead of raising when a conversion or
 overflow fails; errors from the input expression still propagate.
 
+Quixote does not check that the values of a decimal column from Arrow have as few
+digits as its type allows. A larger value is taken as it is, and a query that
+cannot compute with it exactly raises an error. Cast such a column to a type with
+more digits first.
+
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
 `false & null` is false and `true | null` is true. Other combinations with null

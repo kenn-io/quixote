@@ -27,7 +27,8 @@ void StoreNumber(const Type& type, Int128 lane, Put put) {
     using T = decltype(kind);
     if constexpr (std::is_same_v<T, double>) put(std::bit_cast<double>(static_cast<int64_t>(lane)));
     else if constexpr (std::is_same_v<T, float>) put(Float32Value(lane));
-    else put(static_cast<T>(lane));
+    else if constexpr (sizeof(T) == sizeof(lane)) put(lane);
+    else put(static_cast<T>(Lane64(lane, type)));
   });
 }
 

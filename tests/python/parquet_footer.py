@@ -39,9 +39,26 @@ def edit_statistics(path, column, change, column_orders=True):
                 meta[12] = (12, {number: _field(value) for number, value in sorted(statistics.items())})
     if not column_orders:
         del footer[7]
+    _replace(path, data[:end], footer)
+
+
+def declare_precision(path, column, precision):
+    """Change how many digits a decimal column says that it has, and leave its values alone."""
+    data = path.read_bytes()
+    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    footer = _read_struct(io.BytesIO(data[end:-8]))
+    for element in footer[2][1][1]:
+        if element.get(4) == (8, column.encode()):
+            element[8] = (5, precision)
+            element[10][1][5][1][2] = (5, precision)
+    footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
+    _replace(path, data[:end], footer)
+
+
+def _replace(path, pages, footer):
     out = io.BytesIO()
     _write_struct(out, footer)
-    path.write_bytes(data[:end] + out.getvalue() + len(out.getvalue()).to_bytes(4, "little") + b"PAR1")
+    path.write_bytes(pages + out.getvalue() + len(out.getvalue()).to_bytes(4, "little") + b"PAR1")
 
 
 def _field(value):
