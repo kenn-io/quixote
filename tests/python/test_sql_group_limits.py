@@ -49,14 +49,20 @@ def test_a_large_key_copied_into_many_sets_is_rejected():
     assert qe.sql(f"SELECT {big} AS g, count(*) AS n{FROM} GROUP BY 1").to_arrow().num_rows == 1
 
 
-def test_a_grouping_subquery_does_not_reset_the_statement_bound():
-    # A grouping key that hides a subquery with its own GROUP BY must not clear
-    # the enclosing statement's key count; the bound still applies across it.
-    big = "(" + ",".join("a" for _ in range(300)) + ")"
-    trailing = ",".join("a" for _ in range(1000))
-    inner = f"SELECT 1 FROM (SELECT 1::BIGINT a) u GROUP BY ROLLUP ({big}, {trailing})"
-    with pytest.raises((ValueError, NotImplementedError), match="too many grouping keys|subquer"):
-        qe.sql(f"SELECT ({inner}) AS k").to_arrow()
+def test_a_subquery_group_by_does_not_reset_the_statement_bound():
+    # The node bound resets once per statement, not once per GROUP BY clause. A
+    # statement with two GROUP BY clauses -- one in a subquery -- must charge both
+    # against the same running count. Here each ROLLUP expands to about 0.72M of
+    # the ~1.05M limit, under it on its own, but together they cross it. The
+    # "too many grouping keys" error can only fire if the count carries across
+    # the subquery; a per-clause reset would leave the last clause (0.72M) under
+    # the limit and let the query through to a different error.
+    inner_keys = ",".join("b" for _ in range(850))
+    inner = f"SELECT 1 FROM (SELECT 1::BIGINT AS b) u GROUP BY ROLLUP ({inner_keys})"
+    outer_keys = ",".join("a" for _ in range(850))
+    sql = f"SELECT ({inner}) AS k{FROM} GROUP BY ROLLUP ({outer_keys})"
+    with pytest.raises(ValueError, match="too many grouping keys"):
+        qe.sql(sql).to_arrow()
 
 
 def test_ordinary_grouping_sets_still_work():
