@@ -581,7 +581,7 @@ void TextAcrossRanges() {
     const std::vector<Column> columns{column(keys), Column(std::move(offsets).Freeze()), column(values)};
     const auto input = Table::FromBatches(schema, {MakeBatch(source, schema, rows, columns)});
     const auto t = Col("t");
-    const bool small = longest < 100;
+    const bool fits = longest < 100;
 
     const auto moved = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({"k"}, {{"o"}}, {RowNumber().Alias("n"), t.Lag(2, LitUtf8("none")).Alias("lag"), t.Lead().Alias("lead")})
@@ -595,7 +595,7 @@ void TextAcrossRanges() {
     const auto repeated = session.FromSource(std::make_shared<BatchesSource>(input))
         .Window({"k"}, {{"o"}}, {t.FirstValue().Alias("first"), t.Min().Alias("least")})
         .Collect({.profile = true});
-    CHECK(HasSpan(repeated.profile(), "Window.Partition") == small);
+    CHECK(HasSpan(repeated.profile(), "Window.Partition") == fits);
     CHECK(texts(repeated, 0) == keys && Values(repeated, 1) == positions && texts(repeated, 2) == values);
     CHECK(texts(repeated, 3) == first);
     CHECK(texts(repeated, 4) == least);
@@ -604,12 +604,12 @@ void TextAcrossRanges() {
         .Window({}, {{"o"}}, {t.Lag(5).Alias("lag"), t.Count().Alias("n")}, {WindowFrame::Unit::Rows, -1, 0})
         .Collect({.profile = true});
     CHECK(EvaluatedByRows(rows_only.profile()));
-    std::vector<Text> far(5);
-    far.insert(far.end(), values.begin(), values.end() - 5);
+    std::vector<Text> lagged(5);
+    lagged.insert(lagged.end(), values.begin(), values.end() - 5);
     std::vector<Cell> present;
     for (size_t row = 0; row < rows; ++row) present.push_back(int64_t(bool(values[row])) + (row && values[row - 1]));
     CHECK(texts(rows_only, 0) == keys && texts(rows_only, 2) == values);
-    CHECK(texts(rows_only, 3) == far);
+    CHECK(texts(rows_only, 3) == lagged);
     CHECK(Values(rows_only, 4) == present);
 
     // Without partitions there is no way back to one context, so such functions stay on one.
