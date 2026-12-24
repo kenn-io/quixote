@@ -120,7 +120,7 @@ uint64_t LiteralMask(std::string_view page, std::span<const uint32_t> offsets,
     for (row = 0; row < offsets.size(); ++row) {
       const auto begin = offsets[row] + header;
       const auto end = row + 1 < offsets.size() ? offsets[row + 1] : page.size();
-      word |= uint64_t{predicate.literals.Matches(page.substr(begin, end - begin), predicate.search)} << row;
+      word |= uint64_t{predicate.literals.MatchesIgnoringCase(page.substr(begin, end - begin), predicate.search)} << row;
     }
   }
   return predicate.negate ? ~word & (UINT64_MAX >> (64 - offsets.size())) : word;

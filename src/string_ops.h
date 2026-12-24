@@ -27,6 +27,8 @@ struct LikeLiterals {
   std::string_view recheck{};
   static LikeLiterals Parse(std::string_view pattern, bool ignore_case = false);
   bool Matches(std::string_view text, LiteralSearch search) const;
+  // `search` must ignore case. Also finds the characters outside ASCII that it misses.
+  bool MatchesIgnoringCase(std::string_view text, LiteralSearch search) const;
 };
 bool ContainsString(std::string_view text, std::string_view needle, ByteSearch search);
 bool LikeString(std::string_view text, std::string_view pattern, ByteSearch search);

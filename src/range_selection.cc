@@ -141,7 +141,8 @@ std::optional<StringPredicate> StringPredicate::Bind(const BoundExpr& predicate)
 }
 
 bool StringPredicate::Matches(std::string_view text) const {
-  if (search) return literals.Matches(text, search) != negate;
+  if (search)
+    return (expr->value ? literals.MatchesIgnoringCase(text, search) : literals.Matches(text, search)) != negate;
   bool match;
   switch (expr->op) {
     case Op::Equal: case Op::NotEqual:

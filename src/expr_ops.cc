@@ -1219,8 +1219,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Contains: out.values[row] = ContainsString(text_at(row), expr.text, search); break;
         case Op::Like: {
           const auto text = text_at(row);
-          out.values[row] = literal_search ? literals.Matches(text, literal_search)
-                          : ignore_case ? ILikeString(text, expr.text) : LikeString(text, expr.text, search);
+          if (ignore_case)
+            out.values[row] = literal_search ? literals.MatchesIgnoringCase(text, literal_search) : ILikeString(text, expr.text);
+          else
+            out.values[row] = literal_search ? literals.Matches(text, literal_search) : LikeString(text, expr.text, search);
           break;
         }
         case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;
