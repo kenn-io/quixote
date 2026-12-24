@@ -1264,6 +1264,9 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     for (const size_t param : value.untyped->params) AppendUniqueParam(none->params, param);
   }
   if (typed.empty()) return {stand_in, std::move(none)};
+  // One type stays as it is, also in what may not be null.
+  const auto& first = *typed.front();
+  if (std::ranges::all_of(typed, [&](const Shaped* v) { return !v->untyped && v->type == first.type; })) return {first.type, nullptr};
   const auto all = [&](auto is) { return std::ranges::all_of(typed, [&](const Shaped* v) { return is(v->type); }); };
   if (all([](const Type& t) { return t.is_list(); })) {
     std::vector<Shaped> items;
