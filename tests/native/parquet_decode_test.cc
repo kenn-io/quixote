@@ -21,7 +21,7 @@ using namespace quixote;
 using quixote::detail::parquet_scan::RleDecoder;
 
 // Types share their children by reference. Here every struct has the same child twice, so eight of them, one in
-// the other, have 256 leaves. A schema that grows past its limits is refused before it is built.
+// the other, have 256 leaves. A writer refuses a schema that grows past its limits before it is built.
 void SharedTypesCannotGrowASchemaWithoutLimit() {
   using namespace quixote::detail;
   Type shared = Type::Int64;
@@ -37,9 +37,9 @@ void SharedTypesCannotGrowASchemaWithoutLimit() {
   constexpr size_t kPaths = 256 * 9 * (sizeof(std::string) + 1);
   CHECK(ParquetSchema(schema).leaves.size() == 256 && ParquetSchema(schema).leaves[1].path.size() == 9);
   CHECK(!refused(kCopy, {.nodes = 511, .path_bytes = kPaths}));
-  CHECK(refused(kCopy, {.nodes = 510}) && refused(kNone, {.nodes = 510}));
+  CHECK(refused(kCopy, {.nodes = 510}));
   CHECK(refused(kCopy, {.path_bytes = kPaths - 1}));
-  CHECK(!refused(kNone, {.path_bytes = 0}));
+  CHECK(!refused(kNone, {.nodes = 0, .path_bytes = 0}));
 }
 
 void DeltaInputs() {

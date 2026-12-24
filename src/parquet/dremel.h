@@ -19,7 +19,7 @@ struct ParquetNode {
   int children;
 };
 
-// How far a schema may grow. Types share their children by reference, so a short COPY can describe far more
+// How far the schema of a new file may grow. Types share their children by reference, so a short COPY can describe far more
 // leaves than it holds, each with a copy of every name above it. No real schema comes near these limits: 100,000
 // columns take about 8 MiB for their paths.
 struct ParquetSchemaLimits {
@@ -29,7 +29,8 @@ struct ParquetSchemaLimits {
 
 struct ParquetSchema {
   // The paths are for the footer of a new file. A reader leaves them out: a name of 1 MiB above 10,000 leaves
-  // would take 10 GiB, and none of it counts toward a memory limit.
+  // would take 10 GiB, and none of it counts toward a memory limit. Nor does it need a limit, because its footer
+  // has already named every node.
   enum class Paths { None, Copy };
   explicit ParquetSchema(const Schema& schema, Paths paths = Paths::Copy, ParquetSchemaLimits limits = {})
       : paths_(paths), limits_(limits) {
@@ -54,7 +55,7 @@ struct ParquetSchema {
     leaf.definition += field.nullable || repeated;
     leaf.repetition += repeated;
     Append(leaf, field.name);
-    if (nodes.size() >= limits_.nodes) TooLarge();
+    if (paths_ == Paths::Copy && nodes.size() >= limits_.nodes) TooLarge();
     nodes.push_back({field, repeated, static_cast<int>(type.fields().size())});
     if (!type.is_nested()) {
       for (const auto& part : leaf.path) path_bytes_ += sizeof(part) + part.size();
