@@ -294,10 +294,14 @@ struct ExprNode {
   TreePtr<const ExprNode> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
-  std::vector<std::pair<std::string, Expr>> fields;
+  std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
+  static Expr Share(const TreePtr<const ExprNode>& node) { return Expr(node); }
+  static void AddField(ExprNode& node, std::string name, Expr value) {
+    node.fields.emplace_back(std::move(name), std::move(value.node_));
+  }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr InExprs(Expr probe, std::vector<Expr> values);

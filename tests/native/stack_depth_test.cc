@@ -401,6 +401,27 @@ void CastChainTest() {
   CHECK(error.empty() || IsDepthError(error));
 }
 
+// A program can nest expressions in a loop as well. Selecting such a one is an error, and freeing it takes no stack.
+void NestedExpressionTest() {
+  const auto runtime = Runtime::Make({.cpu_threads = 1});
+  Session session(runtime);
+  const auto query = session.Sql("SELECT 1 AS k");
+  const std::function<Expr(Expr)> steps[]{
+      [](Expr e) { return StructPack({{"a", std::move(e)}}); },
+      [](Expr e) { return StructPack({{"a", Col("k")}, {"b", std::move(e)}}).StructField("b"); },
+      [](Expr e) { return Coalesce({std::move(e), Col("k")}); },
+      [](Expr e) { return IfElse(Col("k").IsNull(), Col("k"), std::move(e)); },
+  };
+  for (const auto& step : steps) {
+    auto nested = Col("k");
+    for (int i = 0; i < 100'000; ++i) nested = step(std::move(nested));
+    std::string error;
+    try { (void)query.Select({nested.Alias("x")}); }
+    catch (const EngineError& e) { error = e.what(); }
+    CHECK(IsDepthError(error));
+  }
+}
+
 void AdbcTest() {
   AdbcDriver driver{};
   AdbcError error = ADBC_ERROR_INIT;
@@ -560,6 +581,7 @@ int main() {
   OnSmallStack(SessionTest);
   OnSmallStack(LateralChainTest, kSanitized ? kSmallStack : 2 * kSmallStack);
   OnSmallStack(CastChainTest);
+  OnSmallStack(NestedExpressionTest);
   OnSmallStack(AdbcTest);
   return 0;
 }
