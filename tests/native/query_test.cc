@@ -1206,6 +1206,17 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
   return values;
 }
 
+// The tables of most native tests have a few rows, and their joins and unions are to run on all threads, so that
+// these race. Without the number that MakeTestRuntime sets, they would run on one, and all tests would still pass.
+void JoinsAndUnionsInTestsRunOnAllThreads() {
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto three = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2, 3}})}));
+  for (const auto& query : {three.Join(three, {"x"}, {"x"}), three.UnionAll(three)})
+    CHECK(detail::InputContexts(detail::QueryAccess::Data(query), {}) == 4);
+}
+
 void QueriesOverFewRowsTakeFewThreads() {
   auto runtime = MakeTestRuntime({8, 1, 64 << 20});
   const uint64_t in_tests = detail::RowsPerContext().exchange(32768);
@@ -1267,7 +1278,6 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(contexts(twice) == 8);
   CHECK(join(few, few).Collect().num_rows() == 10000);
   detail::RowsPerContext() = in_tests;
-  CHECK(contexts(join(few, few)) == 8);
 }
 
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
@@ -3573,6 +3583,7 @@ int main() {
     SelectionAcrossBatches();
     SelectionGrowthBudget();
     ExpressionScratchBudget();
+    JoinsAndUnionsInTestsRunOnAllThreads();
     QueriesOverFewRowsTakeFewThreads();
     UnionSourceLifetime();
     SelfJoinOfAStreamUnderAUnion();
