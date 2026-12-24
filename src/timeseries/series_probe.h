@@ -40,6 +40,8 @@ class SeriesProbe {
   virtual size_t PrepareTasks() { return 0; }
   virtual void Prepare(size_t /*task*/) {}
   virtual void Prepared() {}
+  // Frees what Prepare() made, once every result is out.
+  virtual void Release() {}
   // The output rows of a range. Runs on several contexts at the same time.
   virtual Batch Compute(const Range& range, Local& local, const QueryState& query) const = 0;
 

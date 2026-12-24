@@ -53,6 +53,11 @@ class WindowJoin final : public SeriesProbe {
     for (size_t c = 0; c < inputs_.fields.size(); ++c) columns.push_back(index_->Gather(budget_, c, rows));
     ordered_[task].emplace(MakeSinkBatch(budget_, inputs_, count, columns));
   }
+  void Release() override {
+    ordered_.clear();
+    batches_.clear();
+    batches_.shrink_to_fit();
+  }
   void Prepared() override {
     for (auto& batch : ordered_) batches_.push_back(std::move(*batch));
     ordered_.clear();
@@ -137,8 +142,23 @@ std::optional<Int128> Distance(const FrameEdge& edge) {
   if (edge.kind == FrameEdge::Unbounded) return {};
   if (edge.kind == FrameEdge::Offset && (edge.months || edge.beyond))
     throw EngineError(ErrorCode::Invalid, "the range of a window join must have a fixed length, not months");
-  // No two times lie further apart than 64 bits hold.
-  return std::clamp(edge.distance, -Int128{UINT64_MAX}, Int128{UINT64_MAX});
+  // No two times lie further apart than UINT64_MAX, so all that is longer reaches none.
+  constexpr auto out_of_reach = Int128{UINT64_MAX} + 1;
+  return std::clamp(edge.distance, -out_of_reach, out_of_reach);
+}
+
+struct Limit {
+  std::optional<Int128> distance;
+  bool included;
+};
+// A limit in the unit of the time. One that lies between two units excludes neither of them.
+Limit BindLimit(const FrameBound& bound, bool included, bool start, const Type& type) {
+  if (!bound.offset) return {{}, true};
+  WindowFrame both;  // Rounds up as a start, and down as an end.
+  both.start = both.end = bound;
+  const auto edges = BindFrame(both, {&type, 1});
+  const auto up = Distance(edges->start), down = Distance(edges->end);
+  return {start ? up : down, included || up != down};
 }
 }  // namespace
 
@@ -180,12 +200,11 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   const auto first_output = output.size() - bound.functions.size();
   const auto type = source.schema.fields[bound.keys.back().column].type;
   RangeInputs result;
-  const auto edges = BindFrame(frame, {&type, 1});
-  // Nothing is bound for the range from the first row through the current time.
-  result.aggregates.start = edges ? Distance(edges->start) : std::nullopt;
-  result.aggregates.end = edges ? Distance(edges->end) : Int128{0};
-  result.aggregates.include_start = range.include_start;
-  result.aggregates.include_end = range.include_end;
+  const auto start = BindLimit(range.start, range.include_start, true, type), end = BindLimit(range.end, range.include_end, false, type);
+  result.aggregates.start = start.distance;
+  result.aggregates.end = end.distance;
+  result.aggregates.include_start = start.included;
+  result.aggregates.include_end = end.included;
 
   auto inputs = BindInput(source.schema);
   inputs.upstream = std::make_shared<BoundPlan>(source);
@@ -222,7 +241,15 @@ std::shared_ptr<const JoinPlan> BindWindowJoin(JoinChild left, JoinChild right, 
   left_keys.push_back(left_time);
   if (left_keys.size() != inputs.keys.size())
     throw EngineError(ErrorCode::Invalid, "a window join needs as many keys on the left as on the right");
-  auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_keys, inputs.keys, JoinType::Left, {}, "_right"));
+  // The columns of the right input are private, so whatever the left ones are called is fine.
+  const auto collides = [&](const std::string& suffix) {
+    return std::ranges::any_of(right.plan->schema.fields, [&](const Field& field) {
+      return std::ranges::find(left.plan->schema.fields, field.name + suffix, &Field::name) != left.plan->schema.fields.end();
+    });
+  };
+  std::string suffix = "_right";
+  while (collides(suffix)) suffix += '_';
+  auto plan = std::make_shared<JoinPlan>(*BindJoin(std::move(left), std::move(right), left_keys, inputs.keys, JoinType::Left, {}, suffix));
   AsofMatch match{plan->left_keys.back(), plan->right_keys.back(), false, false, {},
                   std::make_shared<const RangeAggregates>(std::move(inputs.aggregates))};
   plan->left_keys.pop_back();

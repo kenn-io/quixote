@@ -41,9 +41,50 @@ def test_before_and_after_events(session):
     assert (after["trades"], after["volume"], after["venue"]) == ([1, 0, 0], [1, None, None], [None, None, None])
 
 
-@pytest.mark.parametrize("closed, trades", [("both", 4), ("left", 3), ("right", 3), ("none", 2)])
-def test_end_points(session, closed, trades):
-    assert around(session, -5 * MINUTE, 5 * MINUTE, closed).select("trades").collect().to_arrow()["trades"][0].as_py() == trades
+@pytest.mark.parametrize("closed, trades, volume", [("both", 4, 1151), ("left", 3, 151), ("right", 3, 1051), ("none", 2, 51)])
+def test_end_points(session, closed, trades, volume):
+    first = around(session, -5 * MINUTE, 5 * MINUTE, closed).select("trades", "volume").collect().to_arrow().to_pylist()[0]
+    assert first == {"trades": trades, "volume": volume}
+
+
+@pytest.mark.parametrize("start, end, closed, rows", [
+    # Half a second lies between two rows of a column in seconds, so it does not matter whether it counts.
+    (0, (500, "millisecond"), "left", [10]), (0, (500, "millisecond"), "both", [10]), ((-1500, "millisecond"), 0, "none", [9]),
+    ((-1500, "millisecond"), 0, "right", [9, 10]), ((-500, "millisecond"), (1500, "millisecond"), "none", [10, 11]),
+    (0, (1, "second"), "left", [10]), ((-1, "second"), (1, "second"), "none", [10]), ((-1, "second"), (1, "second"), "both", [9, 10, 11]),
+])
+def test_a_limit_between_two_times(session, start, end, closed, rows):
+    left = pa.table({"t": pa.array([10], pa.timestamp("s", "UTC"))})
+    right = pa.table({"t": pa.array([8, 9, 10, 11, 12], pa.timestamp("s", "UTC")), "x": [8, 9, 10, 11, 12]})
+    query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").min().alias("low"), qe.col("x").max().alias("high"),
+                                                 qe.count_rows().alias("n"), on="t", start=start, end=end, closed=closed)
+    assert query.select("low", "high", "n").collect().to_arrow().to_pylist() == [{"low": rows[0], "high": rows[-1], "n": len(rows)}]
+
+
+@pytest.mark.parametrize("closed, n", [("both", 2), ("left", 1), ("right", 1), ("none", 0)])
+def test_dates(session, closed, n):
+    days = pa.table({"d": pa.array([20000, 20001, 20002], pa.date32())})
+    query = session.from_arrow(days.slice(1, 1)).window_join(session.from_arrow(days), qe.count_rows().alias("n"), on="d", start=(-1, "day"), end=0, closed=closed)
+    assert query.collect().to_arrow()["n"].to_pylist() == [n]
+
+
+def test_no_distance_reaches_beyond_all_times(session):
+    ends = pa.table({"t": pa.array([-2**63, 2**63 - 1], pa.timestamp("ns", "UTC")), "x": [1, 2]})
+
+    def count(start, end):
+        query = session.from_arrow(ends).window_join(session.from_arrow(ends), qe.count_rows().alias("n"), on="t", start=start, end=end)
+        return query.collect().to_arrow()["n"].to_pylist()
+    assert count((18446744074, "second"), None) == count((300000, "day"), None) == [0, 0]
+    assert count(None, (-18446744074, "second")) == [0, 0]
+    assert count((18446744073, "second"), None) == [1, 0]
+
+
+def test_columns_may_have_any_name(session):
+    left = pa.table({name: [1] for name in ("key0", "key0_right", "key1", "value0", "value0_right", "value0_right_")})
+    right = pa.table({"k": [1], "t": [1], "x": [5]})
+    query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").sum().alias("volume"), left_by="key0", right_by="k",
+                                                 left_on="key1", right_on="t", start=0, end=0)
+    assert query.collect().to_arrow().to_pylist() == [{**{name: 1 for name in left.column_names}, "volume": 5}]
 
 
 def test_open_sides_and_explain(session):
@@ -51,6 +92,19 @@ def test_open_sides_and_explain(session):
     query = around(session, (1, "minute"), None).select("trades")
     assert query.explain().startswith("window join (")
     assert query.collect().to_arrow().to_pydict() == {"trades": [1, 0, 0]}
+
+
+def test_a_finished_join_holds_no_rows():
+    """The rows were put in order in a copy, and a sort behind the join still runs."""
+    rows = 5000
+    right = pa.table({"k": [i % 5 for i in range(rows)], "t": [-i for i in range(rows)], "x": list(range(rows))})
+    left = pa.table({"k": [1, 2], "t": [0, -5]})
+    runtime = qe.Runtime(cpu_threads=2)
+    session = qe.Session(runtime)
+    query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").min().alias("low"), on="t", by="k", start=-10, end=0).sort("low")
+    with query.stream() as stream:
+        assert next(iter(stream)).to_arrow()["low"].to_pylist() == [1, 7]
+        assert runtime.stats()["working_live_bytes"] < rows * 8
 
 
 def test_errors(session):
