@@ -68,7 +68,8 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, {
 ```
 
 The second argument of `MemoryFile` owns the bytes, and each query made from the file keeps
-it alive. The third is a name for error messages. A path in this list is one file, taken as
+it alive. The bytes do not count toward `memory_limit` and appear in
+`MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
 it is written: no directory and no pattern. This part of the interface is experimental.
 
 ## Supported files

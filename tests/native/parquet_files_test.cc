@@ -148,7 +148,9 @@ void AQueryKeepsTheBytes() {
   auto bytes = std::make_shared<const Bytes>(*files.bytes[0]);
   const std::weak_ptr<const Bytes> observer = bytes;
   {
-    Session session(MakeTestRuntime({4, 1, 256 << 20}), 32 << 20);
+    const auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+    Session session(runtime, 32 << 20);
+    const auto size = bytes->size();
     std::optional<Query> scan = ScanParquet(session, {InMemory(bytes)}, std::vector<std::string>{"id"});
     bytes.reset();
     std::vector<std::thread> readers;
@@ -157,8 +159,12 @@ void AQueryKeepsTheBytes() {
     for (auto& reader : readers) reader.join();
     CHECK(rows == std::vector<uint64_t>(4, 7000));
     CHECK(!observer.expired());
+    CHECK(runtime->stats().imported_logical_bytes == size);
+    const auto first = scan->Limit(3).Collect();
     scan.reset();
     CHECK(observer.expired());
+    CHECK(runtime->stats().imported_logical_bytes == 0);
+    CHECK(Rows(first) == std::vector<std::string>({"0", "1", "2"}));  // A result has its own copy.
   }
 }
 
@@ -184,6 +190,7 @@ void MistakesAreErrors() {
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.path = files.paths[0] + '\0' + "x"}}); });
   const auto cut = std::make_shared<const Bytes>(files.bytes[0]->begin(), files.bytes[0]->end() - 100);
   const auto empty = std::make_shared<const Bytes>();
+  Fails(ErrorCode::Invalid, [&] { (void)MemoryFile(*cut, nullptr); });
   // An error that names its column and file, here for text that is not UTF-8, uses the given name.
   const auto plain = files.dir / "plain.parquet";
   WriteParquet(session.Sql("SELECT 'windmill' AS s FROM range(100)"), plain.string(),

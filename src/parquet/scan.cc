@@ -279,8 +279,7 @@ void CheckPath(const std::string& path, const LocalFile::Version& planned) {
 
 class BytesInMemory final : public File {
  public:
-  BytesInMemory(std::span<const std::byte> bytes, std::shared_ptr<const void> owner, std::string name)
-      : bytes_(bytes), owner_(std::move(owner)), name_(std::move(name)) {}
+  BytesInMemory(Buffer bytes, std::string name) : bytes_(std::move(bytes)), name_(std::move(name)) {}
   int64_t size() const override { return static_cast<int64_t>(bytes_.size()); }
   std::string_view path() const override { return name_; }
   bool CanReadAvailable() const noexcept override { return true; }
@@ -295,8 +294,7 @@ class BytesInMemory final : public File {
   }
 
  private:
-  const std::span<const std::byte> bytes_;
-  const std::shared_ptr<const void> owner_;
+  const Buffer bytes_;
   const std::string name_;
 };
 
@@ -2928,13 +2926,19 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
 }
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
     std::optional<std::vector<std::string>> columns) {
+  const auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   std::vector<detail::parquet_scan::ScanFile> inputs;
   inputs.reserve(files.size());
   for (auto& [path, file] : files) {
     if (path.empty() == !file)
       throw EngineError(ErrorCode::Invalid, "a ParquetFile needs either a path or a file");
     if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, "Parquet path contains null byte");
-    inputs.push_back({std::move(path), file ? file->file : nullptr});
+    auto& input = inputs.emplace_back();
+    input.path = std::move(path);
+    if (!file) continue;
+    // The runtime reports the bytes as imported for as long as the scan holds them.
+    auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(file->owner), file->bytes);
+    input.file = std::make_shared<detail::parquet_scan::BytesInMemory>(std::move(bytes), file->name);
   }
   return detail::QueryAccess::Make(
       session, std::make_shared<detail::Input>(OpenParquet(session, inputs, std::move(columns))));
@@ -2943,8 +2947,12 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
 std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std::byte> bytes, std::shared_ptr<const void> owner,
                                              std::string name) {
   if (bytes.size() > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
-  return std::make_shared<RandomAccessFile>(
-      std::make_shared<detail::parquet_scan::BytesInMemory>(bytes, std::move(owner), std::move(name)));
+  if (!bytes.empty() && !owner.use_count()) throw EngineError(ErrorCode::Invalid, "MemoryFile needs an owner of the bytes");
+  auto file = std::make_shared<RandomAccessFile>();
+  file->bytes = bytes;
+  file->owner = std::move(owner);
+  file->name = std::move(name);
+  return file;
 }
 
 void EnableParquetSql(Session& session) {
