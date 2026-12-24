@@ -446,6 +446,10 @@ class Parser {
   }
 
   StatementBody ParseStatementBody() {
+    // Per statement, not per clause: a grouping key that contains a subquery
+    // with its own GROUP BY must not reset the enclosing statement's counts.
+    grouping_nodes_ = 0;
+    parse_work_ = 0;
     if (AtKw("explain")) return ParseExplain();
     if (AtKw("create")) return ParseCreate();
     if (AtKw("drop")) return ParseDrop();
@@ -968,10 +972,26 @@ class Parser {
 
   static constexpr size_t kMaxGroupingSets = 1024;
   // A ROLLUP, CUBE or GROUPING SETS limits the number of sets, but a wide tuple
-  // or a cross product copies its keys into every set. Cap the total keys that a
-  // GROUP BY materializes, well above any real query, so a short statement
-  // cannot expand into gigabytes of syntax nodes.
-  static constexpr size_t kMaxGroupingKeys = 1u << 18;
+  // or a cross product copies its keys into every set, and a single key can be a
+  // large expression. Cap the total expression nodes a GROUP BY materializes,
+  // well above any real query, so a short statement cannot expand into gigabytes
+  // of syntax nodes. Counting nodes (not keys) also bounds one big key copied
+  // into many sets.
+  static constexpr size_t kMaxGroupingNodes = 1u << 20;
+
+  // The nodes in an expression, counting a subquery as many so a grouping key
+  // that hides one is charged for it (subqueries in grouping sets are rejected
+  // later, but the copy happens while parsing).
+  static size_t KeyNodes(const ExprAst& e) {
+    size_t n = e.subquery ? 256 : 1;
+    for (const auto& a : e.args) n += KeyNodes(a);
+    if (e.filter) n += KeyNodes(*e.filter);
+    if (e.window) {
+      for (const auto& part : e.window->partition_by) n += KeyNodes(part);
+      for (const auto& ord : e.window->order_by) n += KeyNodes(ord.expr);
+    }
+    return n;
+  }
 
   // Parses one item inside ROLLUP(...), CUBE(...), or GROUPING SETS(...):
   // (), (e1, e2, ...), or a single expression (including parenthesized expressions like (a + 1) * 2).
@@ -1007,10 +1027,10 @@ class Parser {
     return {ParseExpr()};
   }
 
-  size_t grouping_keys_ = 0;
-  void CountGroupingKeys(size_t n, const Position& p) {
-    grouping_keys_ += n;
-    if (grouping_keys_ > kMaxGroupingKeys) Fail(p, "GROUP BY expands to too many grouping keys");
+  size_t grouping_nodes_ = 0;
+  void CountGroupingKeys(const std::vector<ExprAst>& keys, const Position& p) {
+    for (const auto& key : keys) grouping_nodes_ += KeyNodes(key);
+    if (grouping_nodes_ > kMaxGroupingNodes) Fail(p, "GROUP BY expands to too many grouping keys");
   }
 
   std::vector<std::vector<ExprAst>> ParseGroupingElement(bool& has_sets) {
@@ -1036,7 +1056,7 @@ class Parser {
           for (size_t i = 0; i < k; ++i) {
             gs.insert(gs.end(), elems[i].begin(), elems[i].end());
           }
-          CountGroupingKeys(gs.size(), p);
+          CountGroupingKeys(gs, p);
           out.push_back(std::move(gs));
         }
       } else {
@@ -1050,7 +1070,7 @@ class Parser {
               gs.insert(gs.end(), elems[i].begin(), elems[i].end());
             }
           }
-          CountGroupingKeys(gs.size(), p);
+          CountGroupingKeys(gs, p);
           out.push_back(std::move(gs));
         }
       }
@@ -1081,7 +1101,7 @@ class Parser {
             Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
           }
           out.push_back(ParseGroupingTuple());
-          CountGroupingKeys(out.back().size(), p);
+          CountGroupingKeys(out.back(), p);
         }
       } while (MatchSym(","));
       ExpectSym(")");
@@ -1104,7 +1124,6 @@ class Parser {
       return;
     }
     bool has_sets = false;
-    grouping_keys_ = 0;
     std::vector<std::vector<std::vector<ExprAst>>> elements;
     do {
       if (AtKw("all")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
@@ -1126,7 +1145,7 @@ class Parser {
         for (const auto& rhs : el) {
           std::vector<ExprAst> combined = lhs;
           combined.insert(combined.end(), rhs.begin(), rhs.end());
-          CountGroupingKeys(combined.size(), p);
+          CountGroupingKeys(combined, p);
           next.push_back(std::move(combined));
         }
       }

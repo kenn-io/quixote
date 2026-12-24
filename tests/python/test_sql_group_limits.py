@@ -28,13 +28,35 @@ def test_deeply_nested_grouping_subquery_does_not_blow_up_parsing():
     # A grouping element that is a parenthesized expression ending in an operator
     # used to be parsed twice, so nesting it inside a subquery per level made
     # parsing take 2**depth time. It now stops with an error instead of hanging.
-    # 30 levels stay under the nesting-depth limit, so without the bound this is
-    # the exponential case rather than a depth error.
+    # 30 levels stay under the nesting-depth limit, so without the bounds this is
+    # the exponential case rather than a depth error. Either the parse-work bound
+    # or the grouping-key bound stops it; both are fast and raise ValueError.
     expr = "1"
     for _ in range(30):
         expr = f"(0+(SELECT 1 GROUP BY ROLLUP({expr}+1)))"
-    with pytest.raises(ValueError, match="too complex to parse"):
+    with pytest.raises(ValueError, match="too complex to parse|too many grouping keys"):
         qe.sql(f"SELECT {expr}").to_arrow()
+
+
+def test_a_large_key_copied_into_many_sets_is_rejected():
+    # The bound counts expression nodes, not keys, so one big key (here a call
+    # with thousands of arguments) copied into every set of a ROLLUP is caught,
+    # while the same key used once in an ordinary GROUP BY is fine.
+    big = "coalesce(" + ",".join("a" for _ in range(3000)) + ")"
+    trailing = ",".join(f"a + {i}" for i in range(400))
+    with pytest.raises(ValueError, match="too many grouping keys"):
+        qe.sql(f"SELECT 1{FROM} GROUP BY ROLLUP (({big}), {trailing})").to_arrow()
+    assert qe.sql(f"SELECT {big} AS g, count(*) AS n{FROM} GROUP BY 1").to_arrow().num_rows == 1
+
+
+def test_a_grouping_subquery_does_not_reset_the_statement_bound():
+    # A grouping key that hides a subquery with its own GROUP BY must not clear
+    # the enclosing statement's key count; the bound still applies across it.
+    big = "(" + ",".join("a" for _ in range(300)) + ")"
+    trailing = ",".join("a" for _ in range(1000))
+    inner = f"SELECT 1 FROM (SELECT 1::BIGINT a) u GROUP BY ROLLUP ({big}, {trailing})"
+    with pytest.raises((ValueError, NotImplementedError), match="too many grouping keys|subquer"):
+        qe.sql(f"SELECT ({inner}) AS k").to_arrow()
 
 
 def test_ordinary_grouping_sets_still_work():
