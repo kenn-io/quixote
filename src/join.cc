@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "join.h"
 #include "nested.h"
+#include "nested_copy.h"
 #include "join_lookup.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -1859,7 +1860,7 @@ class BuildStore {
   template <class MatchedFn>
   std::optional<Batch> GatherBuildRange(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
       MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs,
-      bool borrow = false) const {
+      const QueryState& query, bool borrow = false) const {
     pairs.clear();
     for (auto row = begin; row < end; ++row)
       if (matched(row) == keep_matched) pairs.push_back({0, static_cast<uint32_t>(row)});
@@ -1881,7 +1882,7 @@ class BuildStore {
       }
       return MakeSinkBatch(budget, plan_.schema, 1, columns);
     }
-    GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
+    GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query);
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
 
@@ -1893,7 +1894,7 @@ class BuildStore {
 
   Batch Gather(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
                const Schema& schema, const Batch& left, std::span<const Pair> pairs,
-               bool use_projected = true) const {
+               const QueryState& query, bool use_projected = true) const {
     std::pmr::vector<Column> columns(&resource);
     const auto nleft = left.schema().fields.size();
     columns.reserve(schema.fields.size());
@@ -1906,16 +1907,17 @@ class BuildStore {
     auto source = [&](size_t out) { return use_map ? plan_.output_columns[out] : out; };
     size_t out = 0;
     for (; out < schema.fields.size() && source(out) < nleft; ++out)
-      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], offsets, consecutive));
-    GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
+      columns.push_back(GatherRows(budget, schema.fields[out], Columns(left)[source(out)], offsets, consecutive, &query));
+    GatherBuildColumns(budget, schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns, &query);
     return MakeSinkBatch(budget, schema, pairs.size(), columns);
   }
 
  private:
   // Join output stays private until the consumer projects its public result.
   static Column GatherRows(const std::shared_ptr<QueryBudget>& budget, const Field& field, const Column& col,
-                           std::span<const uint32_t> offsets, bool contiguous) {
-    if (contiguous && !col.validity.size() && field.type != Type::Boolean && !field.type.is_nested()) {
+                           std::span<const uint32_t> offsets, bool contiguous, const QueryState* query) {
+    if (field.type.is_nested()) return GatherNested(budget, field.type, col, offsets, query);
+    if (contiguous && !col.validity.size() && field.type != Type::Boolean) {
       if (field.type.has_byte_offsets()) return CopyStringRun(budget, col, offsets.front(), offsets.size());
       const auto width = col.value_width ? col.value_width : ValueBitWidth(field.type) / 8;
       const auto* data = col.values.data() + (col.offset + offsets.front()) * width;
@@ -1930,7 +1932,8 @@ class BuildStore {
   template <class BuildColumn>
   void GatherBuildColumns(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                           std::span<const Pair> pairs, size_t out, BuildColumn&& build_column,
-                          std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns) const {
+                          std::pmr::vector<uint32_t>& offsets, std::pmr::vector<Column>& columns,
+                          const QueryState* query) const {
     if (out == schema.fields.size()) return;
     const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
     bool same_batch = first_batch != missing;
@@ -1947,7 +1950,7 @@ class BuildStore {
       const bool run = std::adjacent_find(offsets.begin(), offsets.end(),
           [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
       for (; out < schema.fields.size(); ++out)
-        columns.push_back(GatherRows(budget, schema.fields[out], data[build_column(out)], offsets, run));
+        columns.push_back(GatherRows(budget, schema.fields[out], data[build_column(out)], offsets, run, query));
       return;
     }
     const auto nright = plan_.right.plan->schema.fields.size();
@@ -1970,7 +1973,7 @@ class BuildStore {
           if (id == missing) return CellValue{};
           const auto ref = rows_[id];
           return CellAt(field.type, Columns(batches_[ref.batch])[c], ref.offset);
-        }));
+        }, query));
         continue;
       }
       if (field.type.has_byte_offsets()) {
@@ -2427,7 +2430,7 @@ class GraceJoin {
           const auto count = FitPairs(others_, *probe_frame_, p.result);
           if (count < p.result.size()) next = p.result[count].left;
           p.result.resize(count);
-          p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result);
+          p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result, q);
           unmatched_ = next;
           return InvokeResult::Ready;
         }
@@ -3028,7 +3031,7 @@ class GraceJoin {
     if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *p.left, pairs));
     const auto taken = pairs.size();
     if (plan_.filter) {
-      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, false);
+      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, q, false);
       auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection, nullptr);
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
@@ -3037,7 +3040,7 @@ class GraceJoin {
     if (!left_hits_.empty())
       for (auto pair : pairs) left_hits_[pair.left] = std::byte{1};
     if (!pairs.empty() && emits)
-      p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs);
+      p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs, q);
     if (!right_hits_.empty())
       for (auto pair : pairs) right_hits_.Set(pair.right);
     p.candidates.erase(p.candidates.begin(), p.candidates.begin() + taken);
@@ -3089,7 +3092,7 @@ class GraceJoin {
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
-        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, borrow);
+        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, q, borrow);
     // Not before: all executor contexts can share `p`, and another one must
     // not take a range whose gather failed for one without rows.
     p.tail = true;
@@ -3617,19 +3620,19 @@ class JoinState {
     if (local.tail) {
       local.pending = store_->GatherBuildRange(
           budget_, *resource_, [&](size_t row) { return matched_build_.Test(row); },
-          plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result);
+          plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result, query);
       return InvokeResult::Ready;
     }
     if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
-      ExpandUnfiltered(local);
+      ExpandUnfiltered(local, query);
       return InvokeResult::Ready;
     }
     if (local.count && local.lane == 0 && local.next == missing) {
       store_->Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
     }
-    Expand(local);
+    Expand(local, query);
     return InvokeResult::Ready;
   }
 
@@ -3790,7 +3793,7 @@ class JoinState {
       if (pair.right != missing) matched_build_.Set(pair.right);
   }
 
-  void ExpandUnfiltered(ProbeContext& p) {
+  void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return ProbeRightMembership(p);
     p.result.clear();
@@ -3815,10 +3818,10 @@ class JoinState {
     }
     if (p.result.empty()) return;
     MarkMatched(p.result);
-    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result, query);
   }
 
-  void Expand(ProbeContext& p) {
+  void Expand(ProbeContext& p, const QueryState& query) {
     auto& candidates = p.candidates;
     candidates.clear();
     p.result.clear();
@@ -3843,7 +3846,7 @@ class JoinState {
     }
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
-      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates, false);
+      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates, query, false);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
     }
     if (right_only) {
@@ -3874,7 +3877,7 @@ class JoinState {
     }
     if (p.result.empty()) return;
     MarkMatched(p.result);
-    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result, query);
   }
 
   std::shared_ptr<BudgetResource> resource_;
