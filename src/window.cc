@@ -373,8 +373,14 @@ void AccumulateValue(const WindowFunction& function, Type type, const Column& co
     while (row < count && !bits::GetBit(view.validity, view.offset + local + row)) row += first ? 1 : -1;
     if (row >= count) return;
   }
-  state.extremum = Read(type, col, local + row);
   state.acc.count = 1;
+  if (type.is_nested() || type.has_byte_offsets()) {
+    state.extremum = Read(type, col, local + row);
+    return;
+  }
+  // This can run for every row, so it uses the view that is there and writes no more than the number.
+  state.extremum.valid = !view.validity || bits::GetBit(view.validity, view.offset + local + row);
+  if (state.extremum.valid) state.extremum.value = ReadLane(view, local + row);
 }
 
 void AccumulateSlice(const WindowFunction& function, Type type, const Column& col, const Vector& view,
