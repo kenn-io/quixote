@@ -261,8 +261,8 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     std::size_t output_columns, std::size_t contexts, uint64_t cap);
 
 struct Partition {
-  Partition(std::string path, const LocalFile& file, FileMetadata&& metadata)
-      : path(std::move(path)), version(file.version()), layout(std::move(metadata)),
+  Partition(std::string path, const LocalFile::Version& version, FileMetadata&& metadata)
+      : path(std::move(path)), version(version), layout(std::move(metadata)),
         empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })) {}
   std::string path;
   LocalFile::Version version;
@@ -460,19 +460,29 @@ class State final : public ScanState {
 };
 
 struct BoundMetadata {
-  BoundMetadata(const File& file, std::shared_ptr<MemoryLedger> ledger,
-                const std::optional<std::vector<std::string>>& columns)
-      : data(ReadMetadata(file, columns, false, std::move(ledger))) {}
-  BoundMetadata(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
-                std::optional<std::vector<std::string>> columns)
+  BoundMetadata(const File& file, const std::shared_ptr<MemoryLedger>& ledger,
+                const std::optional<std::vector<std::string>>& columns, const Share& share)
+      : data(ReadMetadata(file, columns, ledger, share)) {}
+  BoundMetadata(const std::vector<std::string>& paths, const std::shared_ptr<MemoryLedger>& ledger,
+                std::optional<std::vector<std::string>> columns, const Share& share)
       : data{} {
-    DatasetMetadataReader reader(std::move(columns), std::move(ledger));
-    parts.reserve(paths.size());
-    uint64_t ordinal = 0;
+    // Reading can wait for a disk, so it stays on this thread. The others only decode.
+    FooterReader reader(paths.size());
+    std::vector<Footer> footers;
+    std::vector<std::pair<std::string, LocalFile::Version>> files;
+    footers.reserve(paths.size());
+    files.reserve(paths.size());
     for (const auto& path : paths) {
       auto absolute = PathText(std::filesystem::absolute(PathFromText(path)));
-      LocalFile input(absolute);
-      auto part = reader.Read(input);
+      const LocalFile input(absolute);
+      footers.push_back(reader.Read(input));
+      files.emplace_back(std::move(absolute), input.version());
+    }
+    auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share);
+    parts.reserve(paths.size());
+    uint64_t ordinal = 0;
+    for (size_t f = 0; f < files.size(); ++f) {
+      auto& part = decoded[f];
       if (parts.empty()) {
         data.schema = part.schema;
       } else {
@@ -492,7 +502,7 @@ struct BoundMetadata {
         group.file_index = parts.size();
         data.groups.push_back(std::move(group));
       }
-      parts.push_back(std::make_unique<Partition>(std::move(absolute), input, std::move(part)));
+      parts.push_back(std::make_unique<Partition>(std::move(files[f].first), files[f].second, std::move(part)));
     }
   }
 
@@ -517,11 +527,11 @@ struct CoveringRange {
 class Plan final : public ScanPlan {
  public:
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
-       const std::optional<std::vector<std::string>>& columns)
-      : Plan(input, std::make_shared<BoundMetadata>(*input, std::move(ledger), columns)) {}
+       const std::optional<std::vector<std::string>>& columns, const Share& share)
+      : Plan(input, std::make_shared<BoundMetadata>(*input, ledger, columns, share)) {}
   Plan(const std::vector<std::string>& paths, std::shared_ptr<MemoryLedger> ledger,
-       std::optional<std::vector<std::string>> columns)
-      : bound(std::make_shared<BoundMetadata>(paths, std::move(ledger), std::move(columns))),
+       std::optional<std::vector<std::string>> columns, const Share& share)
+      : bound(std::make_shared<BoundMetadata>(paths, ledger, std::move(columns), share)),
         metadata(bound->data) {}
   // Over metadata that was read before. A scan of several files has no file here.
   Plan(std::shared_ptr<File> input, std::shared_ptr<const BoundMetadata> bound)
@@ -2683,8 +2693,8 @@ std::shared_ptr<File> OpenFile(const std::string& path) {
   return std::make_shared<LocalFile>(path);
 }
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<MemoryLedger> ledger,
-    std::optional<std::vector<std::string>> columns, uint32_t range_rows) {
-  auto plan = std::make_shared<Plan>(std::move(file), std::move(ledger), columns);
+    std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share) {
+  auto plan = std::make_shared<Plan>(std::move(file), std::move(ledger), columns, share);
   if (!range_rows) throw EngineError(ErrorCode::Invalid, "Parquet range size must be positive");
   plan->range_rows = range_rows;
   return plan;
@@ -2744,11 +2754,18 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& expanded,
                                               std::optional<std::vector<std::string>> columns) {
   if (expanded.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one path");
-  auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
+  const auto binding = detail::RuntimeAccess::Bind(session);
+  auto ledger = detail::RuntimeAccess::Ledger(binding);
+  detail::parquet_scan::Share share;
+  if (detail::RuntimeAccess::CpuCapacity(binding) > 1)
+    share.run = [&](size_t helpers, const std::function<void()>& work) {
+      detail::RuntimeAccess::Share(binding, helpers, work);
+    };
   if (expanded.size() == 1)
     return detail::parquet_scan::MakeScan(
-        detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns));
-  return std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns));
+        detail::parquet_scan::OpenFile(expanded.front()), std::move(ledger), std::move(columns),
+        detail::parquet_scan::kRangeRows, share);
+  return std::make_shared<detail::parquet_scan::Plan>(expanded, std::move(ledger), std::move(columns), share);
 }
 
 Query ScanExpandedParquet(const Session& session, const std::vector<std::string>& expanded,
