@@ -409,6 +409,7 @@ class SharedPlanner {
     has_recursion = has_recursion || node.IsRecursion();
     streaming_limit = streaming_limit || StopsItsInput(node);
     ForEachInput(node, [&](const QueryData& input) { Visit(input); });
+    uses_.at(&node).gives_early = GivesEarly(node);
     if (node.input->join && node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
         node.input->join->type == JoinType::LeftSemi || node.input->join->type == JoinType::RightSemi ||
@@ -428,7 +429,8 @@ class SharedPlanner {
   // Where sharing is not `optional`, a query can stop early without it, or give its first rows
   // sooner, or hold fewer of them. So each reader evaluates a node again there. But if every
   // level of a query reads the one below twice, the work doubles with each of them. That ends
-  // at the fourth node in a row that has several readers, one node inside the other.
+  // at the fourth node in a row that has several readers, one node inside the other. A node that
+  // can give rows before its source ends is not shared for that: the source may never end.
   JoinChild Build(bool optional, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
@@ -442,7 +444,7 @@ class SharedPlanner {
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
-                         (use.repeated > 3 && use.needs_values))));
+                         (use.repeated > 3 && !use.gives_early && use.needs_values))));
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
@@ -524,6 +526,20 @@ class SharedPlanner {
   bool streaming_limit = false, has_repeated_node = false, has_recursion = false;
   std::vector<SharedProducer> producers;
  private:
+  // Whether rows of the node can come while a source that is read once, or belongs to the host, still goes on.
+  // Its inputs are visited already.
+  bool GivesEarly(const QueryData& node) const {
+    if (!node.left) return node.input->source || node.input->open;
+    const bool left = uses_.at(node.left.get()).gives_early;
+    if (node.right) {
+      const bool right = uses_.at(node.right.get()).gives_early;
+      // A join gives nothing before its right side ends, and neither do INTERSECT and EXCEPT.
+      return node.input->join ? left && !right : node.input->set_op->kind == SetKind::UnionAll && (left || right);
+    }
+    const auto& plan = *node.plan;
+    const bool reads_all = (plan.aggregate && plan.distinct == BoundPlan::Distinct::None) || !plan.order.empty();
+    return left && !reads_all && !plan.row_limit && !node.IsRecursion();
+  }
   struct Use {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
@@ -531,6 +547,7 @@ class SharedPlanner {
     // How many nodes read it, and how many nodes with several readers there are in a row, one
     // inside the other, from the last shared one down to this one.
     size_t reads = 0, repeated = 0;
+    bool gives_early = false;
     JoinChild result;
   };
   const Kept& kept_;

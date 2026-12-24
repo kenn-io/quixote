@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """How often a query evaluates a part that it reads several times."""
+import pyarrow as pa
 import pytest
 import quixote as qe
 from runtime_factory import make_runtime
@@ -46,6 +47,22 @@ def test_a_result_that_doubles_with_each_level_can_be_cancelled(session):
     # Nobody can cancel a query before its stream exists.
     twice = "SELECT * FROM {c} UNION ALL SELECT * FROM {c}"
     session.sql(chain(twice, "SELECT * FROM {c}")).stream().close()
+
+
+@pytest.mark.parametrize("level", [
+    "SELECT * FROM {c} UNION ALL SELECT * FROM {c}",
+    "SELECT c.* FROM (SELECT * FROM {c} UNION ALL SELECT * FROM {c}) c JOIN t USING (x) WHERE c.y > 0",
+], ids=["union", "join"])
+def test_a_stream_that_never_ends_still_gives_its_first_rows(session, level):
+    batch = pa.record_batch({"x": [1, 3], "y": [2, 4]})
+
+    def endless():
+        while True:
+            yield batch
+
+    sql = chain(level, "SELECT * FROM {c} LIMIT 1", 6).replace("SELECT x, y FROM t)", "SELECT x, y FROM s)")
+    result = session.execute(sql, tables={"s": pa.RecordBatchReader.from_batches(batch.schema, endless())})
+    assert result.to_arrow().to_pylist() in ([{"x": 1, "y": 2}], [{"x": 3, "y": 4}])
 
 
 def joins(session, sql):
