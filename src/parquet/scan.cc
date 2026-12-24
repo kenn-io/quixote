@@ -508,12 +508,15 @@ class State final : public ScanState {
 #endif
 };
 
-// Opens the files of a data set in order. From the first one on whose end is not in memory, the next
+// Opens the local files of a data set in order. From the first one on whose end is not in memory, the next
 // ones are open already, and the kernel reads their ends meanwhile. Otherwise each would wait for the disk.
 // macOS does not tell what is in memory, so it is asked for all files there. That takes no time.
 class FileQueue {
  public:
-  explicit FileQueue(const std::vector<std::string>& paths) : paths_(paths) {}
+  explicit FileQueue(const std::vector<ScanFile>& files) {
+    for (const auto& file : files)
+      if (!file.file) paths_.push_back(&file.path);
+  }
   // The next file. `footer_bytes` is a guess for its footer.
   std::unique_ptr<LocalFile> Next(size_t footer_bytes) {
     if (opened_ == taken_) Open(true);
@@ -531,7 +534,7 @@ class FileQueue {
   // Counts the file only when it has its place. One that was counted but not kept would be left out.
   const LocalFile& Open(bool wait) {
     auto& place = open_[opened_ % open_.size()];
-    place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(paths_[opened_]))), wait);
+    place = std::make_unique<LocalFile>(PathText(std::filesystem::absolute(PathFromText(*paths_[opened_]))), wait);
     ++opened_;
     return *place;
   }
@@ -552,7 +555,7 @@ class FileQueue {
       // without the queue.
     }
   }
-  const std::vector<std::string>& paths_;
+  std::vector<const std::string*> paths_;
   size_t opened_ = 0, taken_ = 0;
   bool prepare_ = false;
   std::array<std::unique_ptr<LocalFile>, 8> open_;  // An SSD was as fast with 8 as with 100.
@@ -566,10 +569,7 @@ struct BoundMetadata {
                 std::optional<std::vector<std::string>> columns, const Share& share)
       : data{} {
     // Reading can wait for a disk, so it stays on this thread. The others only decode.
-    std::vector<std::string> paths;
-    for (const auto& input : inputs)
-      if (!input.file) paths.push_back(input.path);
-    FileQueue queue(paths);
+    FileQueue queue(inputs);
     FooterReader reader(inputs.size());
     std::vector<Footer> footers;
     std::vector<std::pair<std::string, std::optional<LocalFile::Version>>> files;
