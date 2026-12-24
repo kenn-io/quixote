@@ -2461,17 +2461,17 @@ class GraceJoin {
     return state.used >= state.limit / 2 || estimate >= (state.limit - state.used) / 2;
   }
 
-  // Whether a partition is too large to load, or a chunk or a buffer has to stop
-  // growing. `held` is what it takes already, and `estimate` what it still needs.
-  // Others, such as a collected result, can hold half of the limit until the query
-  // ends. Going by Pressure() then splits every partition down to a few rows and
-  // makes a chunk of each frame, which reads all of its probe rows again. So take
-  // a share of the memory that is left.
+  // Whether something that holds `held` bytes and needs `estimate` more has to
+  // be split, or to stop growing. Others, such as a collected result, can hold
+  // half of the limit until the query ends. Going by Pressure() then splits
+  // every partition down to a few rows and makes a chunk of each frame, which
+  // reads all of its probe rows again. So take a share of what others leave.
   bool Full(uint64_t estimate, uint64_t held = 0) const {
     const auto& state = *budget_->state();
     const auto used = state.used.load(std::memory_order_relaxed);
     const auto free = state.limit > used ? state.limit - used : 0;
-    return estimate >= free / 2 || (used >= state.limit / 2 && held + estimate >= free / 4);
+    if (used < state.limit / 2) return estimate >= free / 2;
+    return held + estimate >= free / 4;
   }
 
   template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
@@ -2790,6 +2790,7 @@ class GraceJoin {
     ProfileScope build(op, "HashJoin.Build", ProfilePhase::Build);
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
+      chunk_begin_ = build_reader_.offset();
       chunk_.emplace(plan_, r_);
       build_width_ = 0;
     }
@@ -2799,11 +2800,9 @@ class GraceJoin {
       chunk_->Append(*frame_, p.lookup, q);
       part.build_rows -= frame_->num_rows();
       chunk_rows_ += frame_->num_rows();
-      for (size_t c = 0; c < Columns(*frame_).size(); ++c)
-        chunk_bytes_ += ColumnRangeBytes(frame_->schema().fields[c].type, Columns(*frame_)[c], 0, frame_->num_rows());
       frame_.reset();
     }
-    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * index_row_bytes_, chunk_bytes_))) {
+    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * index_row_bytes_, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
@@ -2817,7 +2816,7 @@ class GraceJoin {
     if (TrackMatchedRight(plan_.type)) right_hits_.Resize(chunk_->row_count());
     if (part.build_rows && TrackMatchedLeft(plan_.type))
       next_hits_.emplace(r_->ledger());
-    chunk_rows_ = chunk_bytes_ = probed_rows_ = probed_pairs_ = 0;
+    chunk_rows_ = probed_rows_ = probed_pairs_ = 0;
     chunk_ready_ = true;
     return InvokeResult::Ready;
   }
@@ -2991,7 +2990,7 @@ class GraceJoin {
   size_t filter_key_ = 0;
   std::shared_ptr<RuntimeFilter> filter_;
   static constexpr size_t index_row_bytes_ = 56;
-  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, chunk_bytes_ = 0, hit_offset_ = 0;
+  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
   bool owned_ = true, may_settle_ = false, settled_ = false;
   uint64_t staged_bytes_ = 0;

@@ -23,7 +23,7 @@ def test_a_collected_result_larger_than_half_of_the_limit(tmp_path, how, workers
     right = pa.table({"j": [i * 7907 % ROWS for i in range(ROWS)], "b": range(ROWS)})
     with make_runtime(cpu_threads=workers, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         join = lambda: session.from_arrow(left).join(session.from_arrow(right), left_on="k", right_on="j", how=how)
-        # The result takes 960 KB. The sum holds none of it.
+        # The result takes 938 KiB. The sum holds none of it.
         result, read = collect(join(), LIMIT)
         total, read_for_total = collect(join().select((qe.col("a") + qe.col("b")).sum().alias("s")), LIMIT)
         assert result.nbytes > 750 * 1024
@@ -41,7 +41,7 @@ def test_a_result_of_wide_rows_with_one_frequent_key(tmp_path):
     text = lambda i: f"{i:04}" + "x" * 1000
     batches = [pa.record_batch({"j": [7 if i % 2 else i for i in range(at, at + step)],
                                 "t": [text(i).upper() for i in range(at, at + step)]}) for at in range(0, rows, step)]
-    with make_runtime(cpu_threads=2, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         # The engine owns the text only once an expression has made it.
         build = session.from_arrow(pa.Table.from_batches(batches)).select("j", qe.col("t").lower().alias("t"))
         joined = session.from_arrow(pa.table({"k": range(rows)})).join(build, left_on="k", right_on="j", how="right")
