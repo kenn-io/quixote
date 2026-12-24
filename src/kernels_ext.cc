@@ -6,6 +6,7 @@
 #include "string_ops.h"
 #include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
+#include <cassert>
 #include <cmath>
 #include <limits>
 
@@ -87,6 +88,7 @@ void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> sel
 
 Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
                      std::span<const uint32_t> selection) {
+  assert(!Dictionary(column));
   if (column.offset_width == 8 || selection.empty() || column.validity.size())
     return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); });
   const auto* src = column.values.data();

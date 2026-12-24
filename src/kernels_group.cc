@@ -47,13 +47,13 @@ namespace {
 // Of a large grouping, load the slot of a later row, and a little later the group it names.
 constexpr size_t kSlotAhead = 32, kGroupAhead = 16;
 
-// Interns a string column into every `stride`-th entry of `ids` and `valid`.
+// Interns the text of each row into every `stride`-th entry of `ids` and `valid`.
 // Input is often sorted or clustered, and a string that repeats the one before
 // needs neither its hash nor a probe. The others miss the cache several times
 // each once the pool is large. Those loads overlap when a tile starts them
 // together, one step of the lookup at a time.
-void InternStrings(StringPool& pool, const StringColumnView& strings, uint64_t begin, size_t rows,
-                   Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
+void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begin, size_t rows,
+                Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
   constexpr size_t kTile = 64;
   std::string_view previous;
   int64_t previous_id = -1;
@@ -95,6 +95,45 @@ void InternStrings(StringPool& pool, const StringColumnView& strings, uint64_t b
       if (const auto run = run_of[r - first]) ids[r * stride] = run_ids[run - 1];
     previous = texts[runs - 1];
     previous_id = run_ids[runs - 1];
+  }
+}
+
+// The table of a key for the dictionary of `column`, or null if there is no memory for it.
+EntryStrings* EntriesOf(GroupScratch& scratch, size_t key, const Column& column) {
+  auto& all = scratch.entries;
+  while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  auto& known = all[key];
+  if (!known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary)) return &known;
+  known.dictionary.reset();
+  try {
+    known.ids.assign(column.children->length, 0);
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return nullptr;
+  }
+  known.dictionary = column.children;
+  return &known;
+}
+
+// Interns the strings of text key `key` into every `stride`-th entry of `ids` and `valid`.
+void InternStrings(GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
+                   Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
+  auto* known = Dictionary(column) ? EntriesOf(groups.scratch, key, column) : nullptr;
+  if (!known) return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  const Column& texts = *Dictionary(column);
+  const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
+  const auto* bitmap = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+  auto* strings = known->ids.data();
+  for (size_t r = 0; r < rows; ++r) {
+    const auto row = selection ? (*selection)[r] : r;
+    const bool present = !bitmap || bits::GetBit(bitmap, column.offset + begin + row);
+    valid[r * stride] = present;
+    ids[r * stride] = 0;
+    if (!present) continue;
+    uint32_t entry;
+    std::memcpy(&entry, numbers + row * sizeof(entry), sizeof(entry));
+    if (!strings[entry]) strings[entry] = static_cast<uint32_t>(groups.strings.Intern(*StringAt(texts, entry)) + 1);
+    ids[r * stride] = strings[entry] - 1;
   }
 }
 
@@ -274,10 +313,11 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   // Only a state that may append keeps a sample. An appended batch counts
   // its own, block by block; a looked-up batch is counted after it is mapped.
   const bool observe = groups.MayAppend() && !groups.Appending();
+  const auto has_dictionary = [&](const auto& key) { return key->op == Op::Column && Dictionary(input[key->column]); };
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
-  } else if (keys == 2 && groups.MapBytePairs(input, begin, count, selection)) {
+  } else if (keys == 2 && std::ranges::none_of(plan.keys, has_dictionary) && groups.MapBytePairs(input, begin, count, selection)) {
     // The two key bytes identify an exact tuple in the batch cache.
   } else if (groups.MapFixedKeys(input, begin, count, selection)) {
     // Fixed-width column keys were mapped directly from their physical lanes.
@@ -286,7 +326,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     work.valid.resize(rows);
     const auto& expr = *plan.keys[0];
     if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
-      InternStrings(groups.strings, StringColumnView(input[expr.column]), begin, rows, selection, 1,
+      InternStrings(groups, 0, input[expr.column], begin, rows, selection, 1,
                     work.keys.data(), work.valid.data());
     } else {
       VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
@@ -318,7 +358,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     for (std::size_t c = 0; c < keys; ++c) {
       const auto& expr = *plan.keys[c];
       if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
-        InternStrings(groups.strings, StringColumnView(input[expr.column]), begin, rows, selection, keys,
+        InternStrings(groups, c, input[expr.column], begin, rows, selection, keys,
                       work.keys.data() + c, work.valid.data() + c);
         for (std::size_t r = 0; r < rows; ++r)
           work.hashes[r] = HashGroupKey(work.hashes[r], work.keys[r * keys + c], work.valid[r * keys + c]);
