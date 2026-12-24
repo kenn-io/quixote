@@ -95,6 +95,8 @@ const std::vector<Form>& Forms() {
       {"exists", [](size_t n) { return "SELECT k FROM t WHERE " + Repeat("EXISTS (SELECT 1 FROM t WHERE ", n) + "k = 1" + Repeat(")", n); }, 8},
       {"lateral", [](size_t n) { return "SELECT z.k FROM t a, LATERAL (SELECT a.k" + Repeat(" + 1", n) + " AS k) z"; }, 100},
       {"lateral after joins", [](size_t n) { return "SELECT z.k FROM t a" + Join(n, "", [](size_t i) { const auto x = "a" + std::to_string(i); return " LEFT JOIN t " + x + " ON a.k = " + x + ".k"; }) + ", LATERAL (SELECT b.k FROM t b WHERE b.k < a.k) z"; }, 20, 100},
+      {"lateral after lateral", [](size_t n) { return "SELECT t.k FROM t" + Join(n, "", [](size_t i) { return ", LATERAL (SELECT 1 AS x) a" + std::to_string(i); }) + " WHERE t.k > 0"; }, 10, 60},
+      {"case with many branches", [](size_t n) { return "SELECT " + Join(n / 100 + 1, "", [n](size_t) { return "CASE" + Repeat(" WHEN false THEN 1", std::min<size_t>(n, 100)) + " ELSE "; }) + "1 % 0" + Repeat(" END", n / 100 + 1) + " FROM t WHERE k < 0"; }, 90},
       {"correlated comparison", [](size_t n) { return "SELECT k FROM t a WHERE a.k > (SELECT min(b.k) FROM t b WHERE b.k <> a.k" + Repeat(" + 1", n) + ")"; }, 100},
       {"conditions of an outer join", [](size_t n) { return "SELECT a.k FROM t a LEFT JOIN t b ON a.k < b.k" + Join(n, "", [](size_t i) { return " AND a.k + b.k <> " + std::to_string(i + 9); }); }, 1500},
       {"ordered aggregates", [](size_t n) { return "SELECT list(k ORDER BY k" + Repeat(" + 1", n) + ") FILTER (WHERE k" + Repeat(" + 1", n) + " > 0), median(k" + Repeat(" + 1", n) + ") FROM t"; }, 100},
@@ -347,6 +349,26 @@ void SessionTest() {
   RunMixed("session", run);
 }
 
+// The conditions of WHERE go down through a chain of LATERAL by a second recursion, on top of the first. A small stack
+// ends the first one before the second can overflow, so this takes a larger one, and all sizes around its limit.
+void LateralChainTest() {
+  Session session(Runtime::Make({.cpu_threads = 1}));
+  (void)session.Execute("CREATE TABLE t (k BIGINT)");
+  size_t planned = 0, refused = 0;
+  for (size_t size = 20; size < 700; size += size < 100 ? 40 : 7) {
+    std::string sql = "SELECT t.k FROM t";
+    for (size_t i = 0; i < size; ++i) sql += ", LATERAL (SELECT 1 AS x) a" + std::to_string(i);
+    try {
+      (void)session.Sql(sql + " WHERE t.k > 0");
+      ++planned;
+    } catch (const EngineError& e) {
+      CHECK(IsDepthError(e.what()));
+      ++refused;
+    }
+  }
+  CHECK(planned && refused);
+}
+
 void AdbcTest() {
   AdbcDriver driver{};
   AdbcError error = ADBC_ERROR_INIT;
@@ -504,6 +526,7 @@ int main() {
   OnSmallStack(ReleaseTest);
   OnSmallStack(ReleaseWithoutMemoryTest);
   OnSmallStack(SessionTest);
+  OnSmallStack(LateralChainTest, 2 * kSmallStack);
   OnSmallStack(AdbcTest);
   return 0;
 }
