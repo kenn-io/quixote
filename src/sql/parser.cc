@@ -967,6 +967,11 @@ class Parser {
   }
 
   static constexpr size_t kMaxGroupingSets = 1024;
+  // A ROLLUP, CUBE or GROUPING SETS limits the number of sets, but a wide tuple
+  // or a cross product copies its keys into every set. Cap the total keys that a
+  // GROUP BY materializes, well above any real query, so a short statement
+  // cannot expand into gigabytes of syntax nodes.
+  static constexpr size_t kMaxGroupingKeys = 1u << 18;
 
   // Parses one item inside ROLLUP(...), CUBE(...), or GROUPING SETS(...):
   // (), (e1, e2, ...), or a single expression (including parenthesized expressions like (a + 1) * 2).
@@ -1002,6 +1007,12 @@ class Parser {
     return {ParseExpr()};
   }
 
+  size_t grouping_keys_ = 0;
+  void CountGroupingKeys(size_t n, const Position& p) {
+    grouping_keys_ += n;
+    if (grouping_keys_ > kMaxGroupingKeys) Fail(p, "GROUP BY expands to too many grouping keys");
+  }
+
   std::vector<std::vector<ExprAst>> ParseGroupingElement(bool& has_sets) {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
@@ -1025,6 +1036,7 @@ class Parser {
           for (size_t i = 0; i < k; ++i) {
             gs.insert(gs.end(), elems[i].begin(), elems[i].end());
           }
+          CountGroupingKeys(gs.size(), p);
           out.push_back(std::move(gs));
         }
       } else {
@@ -1038,6 +1050,7 @@ class Parser {
               gs.insert(gs.end(), elems[i].begin(), elems[i].end());
             }
           }
+          CountGroupingKeys(gs.size(), p);
           out.push_back(std::move(gs));
         }
       }
@@ -1068,6 +1081,7 @@ class Parser {
             Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
           }
           out.push_back(ParseGroupingTuple());
+          CountGroupingKeys(out.back().size(), p);
         }
       } while (MatchSym(","));
       ExpectSym(")");
@@ -1090,6 +1104,7 @@ class Parser {
       return;
     }
     bool has_sets = false;
+    grouping_keys_ = 0;
     std::vector<std::vector<std::vector<ExprAst>>> elements;
     do {
       if (AtKw("all")) Fail(Peek().pos, "GROUP BY ALL cannot be combined with other GROUP BY expressions");
@@ -1111,6 +1126,7 @@ class Parser {
         for (const auto& rhs : el) {
           std::vector<ExprAst> combined = lhs;
           combined.insert(combined.end(), rhs.begin(), rhs.end());
+          CountGroupingKeys(combined.size(), p);
           next.push_back(std::move(combined));
         }
       }
@@ -2088,10 +2104,20 @@ class Parser {
     return e;
   }
 
+  // A healthy parse does one primary per operand, so O(tokens) in all. A grammar
+  // path that re-parses the same text (a grouping tuple whose parenthesized
+  // expression continues) can be exponential; this stops it long before it
+  // exhausts time, without affecting any statement a person would write.
+  size_t parse_work_ = 0;
+  void CountParseWork(const Position& p) {
+    if (++parse_work_ > 64 * tokens_.size() + 4096) Fail(p, "SQL statement is too complex to parse");
+  }
+
   ExprAst ParsePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const auto& t = Peek();
     const Position p = t.pos;
+    CountParseWork(p);
 
     if (t.kind == TokKind::Number) {
       ExprAst e;
