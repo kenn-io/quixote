@@ -5117,8 +5117,10 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
 // row is not reported, as with any limit that stops its input. `plans` go from the consumer to the source.
 void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Schema& source) {
   const auto is_column = [](const auto& value) { return value->op == Op::Column; };
-  const auto computed = [](const auto& value) {
-    return value->op != Op::Column && value->op != Op::Literal && value->op != Op::TypedNull;
+  // A file can give the length of a text without the text.
+  const auto is_length = [&](const auto& value) { return value->op == Op::ByteLength && is_column(value->left); };
+  const auto computed = [&](const auto& value) {
+    return !is_column(value) && !is_length(value) && value->op != Op::Literal && value->op != Op::TypedNull;
   };
   const auto plain = [](const BoundPlan& plan) {
     return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.order.empty() && !plan.emit_row_position &&
@@ -5136,24 +5138,31 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
       continue;
     }
     // What the limit takes is the output of the stage before, or with a filter or at the source, which reads no
-    // more columns than it must, the columns that the select list needs.
-    const bool first = i + 2 == plans.size(), direct = !first && select->predicates.empty();
+    // more than it must, the columns and lengths that the select list needs.
+    const bool first = i + 2 == plans.size();
     const auto& input = first ? source : plans[i + 2]->schema;
-    std::vector<size_t> slots(input.fields.size(), SIZE_MAX);
-    for (const auto& value : select->values) VisitColumnRefs(*value, [&](size_t c) { slots[c] = 0; });
+    const bool direct = !first && select->predicates.empty() && !input.fields.empty();
     BoundPlan rows{{}, {}, select->predicates};
     rows.upstream = select->upstream;
+    const auto add = [&](const Field& field, std::shared_ptr<const BoundExpr> value) {
+      rows.schema.fields.push_back(field);
+      rows.values.push_back(std::move(value));
+      return rows.values.size() - 1;
+    };
+    std::vector<size_t> slots(input.fields.size(), SIZE_MAX), lengths(select->values.size(), SIZE_MAX);
+    for (size_t v = 0; v < select->values.size(); ++v) {
+      const auto& value = select->values[v];
+      if (!direct && is_length(value)) lengths[v] = add(select->schema.fields[v], value);
+      else VisitColumnRefs(*value, [&](size_t c) { slots[c] = 0; });
+    }
     for (size_t c = 0; c < slots.size(); ++c) {
       if (!direct && slots[c] == SIZE_MAX) continue;
-      slots[c] = rows.values.size();
       const auto& field = input.fields[c];
-      rows.schema.fields.push_back(field);
-      rows.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}));
+      slots[c] = add(field, std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}));
     }
-    if (rows.values.empty()) {  // Constants only. There is no column to count rows by.
-      ++i;
-      continue;
-    }
+    // Constants need no column, but the limit has to count rows.
+    if (rows.values.empty())
+      add({"", Type::Boolean, false, {}}, std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Boolean, false}));
     auto page = rows;
     page.predicates.clear();
     if (!direct) {
@@ -5166,8 +5175,12 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
     page.row_limit = limit->row_limit;
     page.row_offset = limit->row_offset;
     BoundPlan top{limit->schema};
-    for (const auto& value : limit->values)
-      top.values.push_back(RemapColumns(select->values[value->column], [&](size_t c) { return slots[c]; }));
+    for (const auto& value : limit->values) {
+      const auto v = value->column;
+      const auto& field = select->schema.fields[v];
+      top.values.push_back(lengths[v] == SIZE_MAX ? RemapColumns(select->values[v], [&](size_t c) { return slots[c]; }) :
+                           std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, lengths[v]}));
+    }
     top.upstream = std::make_shared<BoundPlan>(std::move(page));
     plans[i] = std::make_shared<BoundPlan>(std::move(top));
     plans[i + 1] = plans[i]->upstream;

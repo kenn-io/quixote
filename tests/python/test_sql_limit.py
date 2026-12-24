@@ -35,6 +35,9 @@ def rows(result):
     # Nor for the rows that OFFSET skips.
     f"SELECT {N} AS n FROM t LIMIT 10 OFFSET 41", f"SELECT {N} AS n FROM t LIMIT 100 OFFSET 98", f"SELECT {N} AS n FROM t LIMIT 5 OFFSET 200",
     f"SELECT {N} AS n FROM t LIMIT 0",
+    # Constants, for which no column is read. The second one is too long to be computed once for the query.
+    "SELECT CAST('abc' AS INTEGER) AS n FROM t LIMIT 1 OFFSET 200", "SELECT repeat('ab', 40000) AS r FROM t LIMIT 2",
+    "SELECT CAST('abc' AS INTEGER) AS n FROM t WHERE i < 9 LIMIT 5 OFFSET 9", "SELECT CAST('abc' AS INTEGER) AS n FROM (SELECT i FROM t ORDER BY g) q LIMIT 0",
     f"SELECT {N} AS n FROM t WHERE g = 3 LIMIT 3", f"SELECT i + 1 AS j, {N} AS n FROM t WHERE i > 40 LIMIT 3",
     # Through more than one select list, and more than one limit.
     f"SELECT n + 1 AS m FROM (SELECT {N} AS n, i FROM t) q LIMIT 4", f"SELECT n * 2 AS m FROM (SELECT {N} AS n FROM t LIMIT 20) q LIMIT 3 OFFSET 2",
@@ -60,7 +63,7 @@ def test_rows_that_a_limit_leaves_out_are_not_computed(engines, sql):
 
 
 @pytest.mark.parametrize("sql", [
-    f"SELECT {N} AS n FROM t", f"SELECT {N} AS n FROM t LIMIT 41", f"SELECT {N} AS n FROM t LIMIT 1 OFFSET 40",
+    f"SELECT {N} AS n FROM t", "SELECT CAST('x' AS INTEGER) AS n FROM t LIMIT 1 OFFSET 99", f"SELECT {N} AS n FROM t LIMIT 41", f"SELECT {N} AS n FROM t LIMIT 1 OFFSET 40",
     # What decides about the rows is computed before the limit.
     f"SELECT i FROM t WHERE {N} < 90 AND i >= 40 LIMIT 5", f"SELECT {N} AS n FROM t ORDER BY n LIMIT 5", f"SELECT sum({N}) AS n FROM t LIMIT 1",
     f"SELECT DISTINCT {N} AS n FROM t ORDER BY ALL LIMIT 5", f"SELECT {N} AS n, row_number() OVER (ORDER BY {N}) AS r FROM t LIMIT 5",
