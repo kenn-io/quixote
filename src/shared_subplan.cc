@@ -425,6 +425,10 @@ class SharedPlanner {
   // evaluation could differ must be shared: its readers then see the same rows, and so
   // does every unshared node above it. A stream that feeds a union is the exception. Its
   // readers replay it batch by batch, which also serves an unbounded stream under a LIMIT.
+  // Where sharing is not `optional`, a query can stop early without it, or give its first rows
+  // sooner, or hold fewer of them. So each reader evaluates a node again there. But if every
+  // level of a query reads the one below twice, the work doubles with each of them. That ends
+  // at the fourth node in a row that has several readers, one node inside the other.
   JoinChild Build(bool optional, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
@@ -433,10 +437,12 @@ class SharedPlanner {
       const auto& node = **it;
       auto& use = uses_.at(&node);
       if (kept_.contains(&node)) continue;
+      if (use.reads > 1) ++use.repeated;
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
-                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
+                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
+                         (use.repeated > 3 && use.needs_values))));
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
@@ -447,6 +453,8 @@ class SharedPlanner {
         const bool union_branch = node.right && node.input->set_op && node.input->set_op->kind == SetKind::UnionAll;
         if (union_branch || (use.streams_to_union && !use.share && (&input == node.left.get() || node.IsRecursion())))
           upstream.streams_to_union = true;
+        upstream.repeated = std::max(upstream.repeated, use.share ? size_t{0} : use.repeated);
+        ++upstream.reads;
       });
     }
     for (const auto* node : order_) {
@@ -520,6 +528,9 @@ class SharedPlanner {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
     bool once = false;
+    // How many nodes read it, and how many nodes with several readers there are in a row, one
+    // inside the other, from the last shared one down to this one.
+    size_t reads = 0, repeated = 0;
     JoinChild result;
   };
   const Kept& kept_;

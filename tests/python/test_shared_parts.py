@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+"""How often a query evaluates a part that it reads several times."""
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+@pytest.fixture(scope="module")
+def session():
+    with make_runtime(cpu_threads=2, memory_limit="256 MiB") as runtime, qe.Session(runtime) as s:
+        s.execute("CREATE TABLE t AS SELECT * FROM (VALUES (1::BIGINT, 2::BIGINT), (3, 4)) v(x, y)")
+        yield s
+
+
+def rows(session, sql):
+    return sorted(tuple(r.values()) for r in session.sql(sql).collect().to_arrow().to_pylist())
+
+
+def chain(level, last, levels=40):
+    below = "".join(f", c{i} AS ({level.format(c=f'c{i - 1}')})" for i in range(1, levels + 1))
+    return f"WITH c0 AS (SELECT x, y FROM t){below} {last.format(c=f'c{levels}')}"
+
+
+JOIN = "SELECT a.x, b.y FROM {c} a JOIN {c} b USING (x)"
+
+
+# Each level reads the one below twice. If each reader evaluated it again, these would not end.
+@pytest.mark.parametrize("level, last", [
+    (JOIN, "SELECT * FROM {c}"),
+    (JOIN, "SELECT * FROM {c} LIMIT 5"),
+    (JOIN, "SELECT * FROM {c} UNION ALL SELECT 0, 0 WHERE false"),
+    (JOIN, "SELECT 0 AS x, 0 AS y WHERE false UNION ALL SELECT * FROM {c}"),
+    ("SELECT a.x, b.y FROM {c} a LEFT JOIN {c} b USING (x) WHERE a.y > 0", "SELECT * FROM {c} LIMIT 5"),
+    ("SELECT a.x, b.y, a.y + 1 AS unread FROM {c} a JOIN {c} b USING (x)", "SELECT x, y FROM {c} LIMIT 5"),
+    ("SELECT * FROM {c} WHERE x IN (SELECT x FROM {c})", "SELECT * FROM {c} LIMIT 5"),
+    ("SELECT * FROM {c} WHERE y <= (SELECT max(y) FROM {c})", "SELECT * FROM {c} LIMIT 5"),
+    ("SELECT x, max(y) AS y FROM (SELECT * FROM {c} UNION ALL SELECT * FROM {c}) GROUP BY x", "SELECT * FROM {c}"),
+    ("SELECT * FROM {c} UNION SELECT * FROM {c}", "SELECT * FROM {c}"),
+    ("SELECT * FROM {c} INTERSECT SELECT * FROM {c}", "SELECT * FROM {c}"),
+], ids=["join", "limit", "first branch", "second branch", "left join", "unread column", "in", "scalar subquery", "groups", "union", "intersect"])
+def test_each_level_reads_the_one_below_twice(session, level, last):
+    assert rows(session, chain(level, last)) == [(1, 2), (3, 4)]
+
+
+def joins(session, sql):
+    return sum(op["name"] == "HashJoin" for op in session.sql(sql).collect(profile=True).profile.operators)
+
+
+def test_a_part_is_not_held_without_need(session):
+    part = "WITH c AS (SELECT a.x, b.y FROM t a JOIN t b USING (x)) "
+    # Each branch needs all rows, but none has to hold them.
+    branches = " UNION ALL ".join(f"SELECT {i} AS n, sum(y) AS y FROM c WHERE x > {i}" for i in range(4))
+    assert joins(session, f"{part}{branches} ORDER BY n") == 4
+    # The first rows are enough here, so nothing is evaluated for the others.
+    twice = "SELECT * FROM {c} UNION ALL SELECT * FROM {c}"
+    assert joins(session, chain(twice, "SELECT * FROM {c} LIMIT 1", 3).replace("FROM t)", "FROM t JOIN t u USING (x, y))")) == 8
