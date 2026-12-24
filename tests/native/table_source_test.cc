@@ -729,6 +729,43 @@ void CancelDuringOpenEndsTheQuery() {
   }
 }
 
+// A cancel marks the query and then tells its sources, and the thread that tells them can be busy.
+// Here it waits until the open has ended.
+void ALateCancelPreventsTheFirstRead() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
+  auto log = std::make_shared<Log>();
+  std::latch entered{1}, release{1}, telling{1}, done{1};
+  auto source = detail::OpenOnFirstRead(kEvents, {{1}, {}}, std::make_shared<const Open>([&](const ScanRequest& request) {
+    entered.count_down();
+    release.wait();
+    return Table100(log)(request);
+  }));
+  std::optional<ErrorCode> code;
+  auto query = detail::RuntimeAccess::Start(session, [&, begun = false](detail::QueryState& state, std::size_t) mutable {
+    if (!std::exchange(begun, true))
+      state.StartStreamRead([&] {
+        try { (void)detail::ReadSource(*source, state); }
+        catch (const EngineError& error) { code = error.code(); }
+        done.count_down();
+      });
+    return detail::InvokeResult::Waiting;
+  }, {}, [&] {
+    telling.count_down();
+    done.wait();
+    source->RequestCancel();
+  }, 1);
+  entered.wait();
+  std::thread canceller([&] { query->Cancel(); });
+  telling.wait();
+  release.count_down();
+  canceller.join();
+  Fails(ErrorCode::Cancelled, [&] { query->Wait(); });
+  query.reset();
+  CHECK(code == ErrorCode::Cancelled && log->opens == 1 && log->reads == 0);
+  CHECK(log->sources == 0);
+}
+
 // The same rows in memory answer every query the same way.
 void ResultsMatchAnInMemoryTable() {
   const Schema schema{kEvents.fields, {{"origin", "test"}}};
@@ -1594,6 +1631,7 @@ int main() {
       {"limit", LimitStopsAnEndlessSource},
       {"early end", SourcesEndBeforeTheQueryDoes},
       {"cancel while opening", CancelDuringOpenEndsTheQuery},
+      {"late cancel", ALateCancelPreventsTheFirstRead},
       {"same results", ResultsMatchAnInMemoryTable},
       {"estimates", EstimatesDecideWhichSideAJoinKeeps},
       {"join keys", JoinsTellTheSourceTheirKeys},
