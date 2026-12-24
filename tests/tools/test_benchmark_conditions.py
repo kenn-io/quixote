@@ -309,7 +309,7 @@ def test_only_a_stopped_suite_keeps_queries_and_only_of_clickhouse(benchmark: st
     stopped, crash = SystemExit("stopped"), subprocess.CalledProcessError(1, "clickhouse", stderr="Query Q05 failed.")
     for ends in (stopped, crash, stopped):
         start("clickhouse-local", WARM, ends)
-    # It went on after the stop. After the failure it began again, or nobody could repeat the failure.
+    # It went on after the stop, and began again after the failure.
     assert seen == [False, True, False]
     # The file has a path of this machine, which has no place in published results.
     assert ".kept" not in (out / WARM / "suite.json").read_text()
