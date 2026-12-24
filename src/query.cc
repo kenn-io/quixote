@@ -443,17 +443,20 @@ std::optional<Batch> ResultStream::Next() {
   std::optional<Batch> result;
   try {
     auto& output = *data_->output;
+    bool wake = true;
     {
       std::unique_lock lock(output.mutex);
       output.changed.wait(lock, [&] { return output.failed || output.finished || output.batch.has_value(); });
       if (!output.failed && output.batch) {
         data_->query->TransferOutput(*output.batch);
-        result = std::move(output.batch);
-        output.batch.reset();
+        result = output.TakeBatch();
+        // A longer queue is filled again when half of it is free.
+        if (output.max_buffered > 1)
+          wake = output.Count() <= output.max_buffered / 2 && std::exchange(output.producer_blocked, false);
       }
     }
     if (result) {
-      data_->query->Wake();
+      if (wake) data_->query->Wake();
     } else {
       data_->query->Wait();
       data_->eof = true;
@@ -519,12 +522,22 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     output->op->Parent(writer);
   }
   if (output->producer_bound) {
+    auto& bound = *output->producer_bound;
     const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
-    if (count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
-        overlap.working_bytes(*output->producer_bound, count, limit) < limit - output->producer_bound->working_bytes)
+    const auto overlaps = [&](uint64_t producer_bytes) {
+      return producer_bytes < limit && count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
+             overlap.working_bytes(bound, count, limit) < limit - producer_bytes;
+    };
+    // What a scan reads ahead takes memory too. If there is not enough for both, a second row group goes first.
+    const auto ahead = MaxReadAhead(producers, limit), with_ahead = bound.working_bytes + ahead;
+    const bool two_groups = overlaps(bound.working_bytes);
+    output->ahead_bytes = (two_groups ? overlaps(with_ahead) : with_ahead < limit / 2) ? ahead : 0;
+    if (two_groups) {
       preparations = count;
-    else
+      bound.working_bytes += output->ahead_bytes;
+    } else {
       output->producer_bound.reset();
+    }
   }
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();

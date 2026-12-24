@@ -313,6 +313,15 @@ class State final : public ScanState {
     }
   }
 
+  std::optional<uint64_t> NextOrdinal(std::size_t index) const override {
+    if (index >= contexts_.size()) return no_more_rows;
+    const auto& c = *contexts_[index];
+    if (c.granule && c.delivered < (c.granule->positions ? c.granule->pos_count : c.granule->end - c.granule->begin))
+      return Ordinal(c);
+    const auto next = c.claimed != c.claimed_end ? c.claimed : next_granule_.load(std::memory_order_relaxed);
+    return next < granules_.size() ? granules_[next].ordinal_base : no_more_rows;
+  }
+
   std::optional<std::span<const Column>> BorrowOutput(std::size_t index, uint32_t rows) override {
     auto& c = *contexts_[index];
     PrepareOutputs(c, rows, reduction_);

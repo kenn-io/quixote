@@ -555,6 +555,12 @@ defaults on request.
 - `collect()` keeps the whole result inside this budget until completion.
 - `stream()` hands over one batch at a time. Once delivered, a batch belongs to
   the caller. Keeping earlier batches does not block the next pull.
+- A stream keeps the rows of a file in order, and its threads read ahead for
+  that. If you take batches faster than one thread reads them, this uses up to
+  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
+  is read ahead if the budget has less than 64 MiB for each thread. Then a
+  stream or `collect()` of a file with large row groups hardly gets faster with
+  more threads.
 - `to_arrow()` and `to_polars()` transfer buffers without copying, so Arrow
   tables and Polars DataFrames backed by Quixote results still count toward
   `held_bytes` until you release them.
