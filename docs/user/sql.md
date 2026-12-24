@@ -135,6 +135,10 @@ and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
 
+`EXPLAIN` shows a part of the plan at each place that reads it. A join or set
+operation that would appear more than eight times gets a number, as in
+`inner join #1`, and shows its inputs only the first time.
+
 Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
