@@ -3,7 +3,9 @@
 #include <memory>
 #include <memory_resource>
 #include <new>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include "batch.h"
@@ -12,7 +14,6 @@
 #include "pipeline.h"
 #include "query.h"
 #include "runtime_factory.h"
-#include "sort.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -27,11 +28,12 @@ void LastReaderLeavesDuringTheCopy() {
   auto shared = std::make_shared<SharedResult>();
   shared->coalesce = true;
   struct Leaving {
-    std::optional<SharedReader> reader;
+    std::mutex& lock;
+    std::optional<SharedReader> reader{};
     // Kept by the rows of the last batch alone. The copy itself holds the first batch.
-    std::weak_ptr<std::pmr::memory_resource> rows;
+    std::weak_ptr<std::pmr::memory_resource> rows{};
     bool left = false, freed = false;
-  } leaving;
+  } leaving{shared->output->mutex};
   leaving.reader.emplace(shared, nullptr);
   auto running = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
     {
@@ -47,15 +49,20 @@ void LastReaderLeavesDuringTheCopy() {
       }
       shared->output->table = Table::FromBatches(schema, std::move(batches));
     }
-    // The first thing the copy allocates is the list of the rows it takes.
-    CallBeforeNew(kBatches * kRows * sizeof(SortRow), [](void* argument) {
+    // The copy is the only part of the call that allocates without the lock.
+    CallBeforeNew([](void* argument) {
       auto& at = *static_cast<Leaving*>(argument);
+      bool copying = false;
+      std::thread([&] { copying = std::unique_lock(at.lock, std::try_to_lock).owns_lock(); }).join();
+      if (!copying) return false;
       at.reader->Release();
       at.left = true;
       at.freed = at.rows.expired();
       if (at.freed) throw std::bad_alloc();  // Do not let the copy read them.
+      return true;
     }, &leaving);
     (void)shared->Publish(state, InvokeResult::Finished);
+    CallBeforeNew(nullptr, nullptr);
     return InvokeResult::Finished;
   });
   try { running->Wait(); } catch (const std::bad_alloc&) {}
