@@ -1050,6 +1050,37 @@ void DenseCountsAfterASmallBatch() {
   }
 }
 
+// The arrays have no place for a NULL key, which is a group of its own beside zero.
+void DenseCountsNeverTakeANullKey() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, true}}};
+  for (const bool count : {false, true}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{});
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState groups(&resource, plan, &resource);
+    const auto add = [&](const std::vector<Cell>& keys) {
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      if (std::ranges::none_of(keys, [](const Cell& key) { return !key; })) column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 8 << 20, 1)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+      return false;
+    };
+    // The one with the NULL is smaller than the first, which has too few rows for its range.
+    CHECK(!add({1'400'000, 5, 1'300'000}));
+    CHECK(!add({{}, 0}));
+    std::vector<Cell> many;
+    for (int64_t i = 0; i < 200; ++i) many.push_back(i * 7000);
+    CHECK(!add(many));
+    CHECK(groups.size() == 3 + 2 + 199 && !groups.DistinctWords());
+    const auto rows = SortedRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())}));
+    CHECK(std::ranges::count_if(rows, [](const auto& row) { return !row[0]; }) == 1);
+    if (count) CHECK(std::ranges::find(rows, std::vector<Cell>{0, 2}) != rows.end());
+  }
+}
+
 // At the end, a context that only had small batches gives its groups to the arrays of another.
 void DenseCountsTakeAHashTable() {
   using namespace quixote::detail;
@@ -4308,6 +4339,7 @@ int main(int argc, char** argv) {
     CountsStayWithoutMemoryForATable();
     DenseCountPartials();
     DenseCountsAfterASmallBatch();
+    DenseCountsNeverTakeANullKey();
     DenseCountsTakeAHashTable();
     DenseDistinctAcrossWideBatches();
     LargeIntegerGroupsWithNulls();

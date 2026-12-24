@@ -453,7 +453,7 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
-  // While all groups are from batches that had too few rows for these arrays: the rows of the largest. Else zero.
+  // The rows of the largest batch that had too few for these arrays, or zero if they were not tried or given up.
   size_t refused_rows_ = 0;
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
