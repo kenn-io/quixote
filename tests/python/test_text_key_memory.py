@@ -45,10 +45,11 @@ def starts_with_few():
 
 
 # The data, how it is written, a filter, and the KiB that the query needs: with one and with three contexts, and
-# the same with a directory to spill to. With a copy of the text for every row, few_long would need 39,700.
+# the same with a directory to spill to. With a copy of the text for every row, few_long would need 39,700. The
+# least two limits are twice the need, because there the containers of each standard library make a difference.
 CASES = {
     "few_long": (few_long, {"row_group_size": 20_000}, None, (470, 1_390, 470, 1_390)),
-    "few_short": (few_short, {"row_group_size": 20_000}, None, (355, 1_050, 32, 66)),
+    "few_short": (few_short, {"row_group_size": 20_000}, None, (355, 1_050, 64, 132)),
     "two_keys": (two_keys, {"row_group_size": 20_000}, None, (840, 2_460, 300, 330)),
     "all_different": (all_different, {"row_group_size": 20_000}, None, (5_840, 12_760, 1_650, 2_350)),
     "a_few_rows_of_many": (all_different, {"row_group_size": ROWS}, 6000, (3_620, 3_640, 3_280, 3_270)),
