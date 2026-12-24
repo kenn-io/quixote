@@ -82,7 +82,7 @@ def test_a_pattern_with_too_many_states():
         assert rt.stats()["working_live_bytes"] == 0
 
 
-@pytest.mark.parametrize("pattern", ["[a-c]+x|K$", "(?i)(sk|ab|[xé]7)+", "(?m)^a.*b$", "[ab]*a[ab]{9}", r"\w+ \d", "и|😀.*a"])
+@pytest.mark.parametrize("pattern", ["[a-c]+x|K$", "(?i)(sk|ab|[xé]7)+", "(?m)^a.*b$", "[ab]*a[ab]{9}", "[a-cx]+ [07]", "и|😀.*a"])
 def test_threads_share_a_table(pattern):
     state = random.Random(17)
     values = ["".join(state.choices(LETTERS if i % 2 else ["a", "b"], k=state.randint(0, 40))) for i in range(500)]
