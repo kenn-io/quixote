@@ -297,6 +297,7 @@ struct Analysis {
   Demand demand;
   std::unordered_map<Needed, Found, NeededHash> found;
   std::vector<const Input*> tables;  // read by the parts that are being analyzed
+  size_t unions = 0;  // Below none, nothing is asked again, and nothing is kept.
 };
 
 void AnalyzeRound(const IteratePlan& plan, Analysis& analysis);
@@ -307,6 +308,7 @@ ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analy
 // mask a child must keep (including any forced sort/group/throwing columns).
 ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Analysis& analysis) {
   CheckStack();
+  if (!analysis.unions) return AnalyzeNewChild(child, out_needed, analysis);
   Needed key{child.plan.get(), child.input.get(), out_needed};
   if (const auto known = analysis.found.find(key); known != analysis.found.end()) {
     // All that it adds to the demand is there, but this can be another reader of the same tables.
@@ -327,13 +329,16 @@ ColMask AnalyzeChild(const JoinChild& child, const ColMask& out_needed, Analysis
 
 // The columns that both sides of a UNION ALL have to keep if `needed` are read, so that they still match.
 ColMask CommonColumns(const SetPlan& set_op, ColMask needed, Analysis& analysis) {
+  ++analysis.unions;
   for (;;) {
     ColMask next = needed;
     UnionMask(next, AnalyzeChild(set_op.left, needed, analysis));
     UnionMask(next, AnalyzeChild(set_op.right, needed, analysis));
-    if (next == needed) return needed;
+    if (next == needed) break;
     needed = std::move(next);
   }
+  --analysis.unions;
+  return needed;
 }
 
 ColMask AnalyzeNewChild(const JoinChild& child, const ColMask& out_needed, Analysis& analysis) {
