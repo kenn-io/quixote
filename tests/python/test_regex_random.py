@@ -42,6 +42,43 @@ def _pattern(state, depth=2):
 
 
 @pytest.mark.parametrize("seed", range(4))
+def test_many_texts_match_duckdb(seed):
+    # After some text the matcher goes on with a table of states, for each batch anew.
+    state = random.Random(100 + seed)
+    fixed = ["", "abc", "^abc", "x$", "^$", "é", "a\nb", "ab|cx", "[a-c]+x", ".*a.*b", "(?s).*a.*b$", "(?i)sk", "(?i)s+k", "(?m)^a", "(?m)b$",
+             "(?m)^$", "(?m)$\n^a", "a$|^b", "[ab]*a[ab]{12}", r"\d+ ", "и+[^a]", "(?i)^k|s$"]
+    values = [None if state.random() < 0.02 else "".join(state.choices(LETTERS if i % 3 else ["a", "b", "\n"], k=state.choice([0, 1, 2, 3, 5, 8, 20, 60])))
+              for i in range(1500)]
+    source = pa.record_batch({"s": pa.array(values, pa.string())})
+    found = 0
+    with duckdb.connect() as db, qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        db.register("src", source)
+        for case in range(110):
+            pattern = fixed[case] if case < len(fixed) else state.choice(["", "", "(?i)", "(?m)", "(?s)"]) + _pattern(state)
+            s = qe.col("s")
+            for sql, expression in (("regexp_matches(s, $1)", lambda: s.regexp_like(pattern)), ("regexp_extract(s, $1)", lambda: s.regexp_extract(pattern, 0)),
+                                    ("regexp_replace(s, $1, '-')", lambda: s.regexp_replace(pattern, "-"))):
+                expected = [row[0] for row in db.execute(f"SELECT {sql} FROM src", [pattern]).fetchall()]
+                actual = pa.table(session.from_arrow(source).select(expression().alias("r")).collect())["r"].to_pylist()
+                assert actual == expected, (sql, pattern)
+            found += 0 < sum(map(bool, pa.table(session.from_arrow(source).select(s.regexp_like(pattern).alias("r")).collect())["r"].to_pylist())) < 1400
+    assert found > 40
+
+
+def test_a_table_that_does_not_fit_the_limit_is_not_needed():
+    values = ["ab" * 40, "ba" * 30 + "c"] * 2000
+    pattern = "[ab]*a[ab]{14}c"  # Needs very many states.
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        def answer(limit):
+            source = session.from_arrow(pa.record_batch({"s": values}))
+            return pa.table(source.select(qe.col("s").regexp_like(pattern).alias("r")).collect(memory_limit=limit))["r"].to_pylist()
+
+        expected = [value.endswith("c") for value in values]
+        assert answer("64 MiB") == expected
+        assert answer("300 KiB") == expected
+
+
+@pytest.mark.parametrize("seed", range(4))
 def test_random_patterns_match_duckdb(seed):
     state = random.Random(seed)
     counts = {"same": 0, "changed": 0, "rejected": 0}

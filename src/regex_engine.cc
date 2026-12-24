@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "regex_engine.h"
 #include "quixote/error.h"
+#include "string_ops.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -197,7 +198,25 @@ struct DelimitedCapture {
 };
 }
 
+// Characters that no part of the pattern tells apart are one class.
+struct CharacterClasses {
+  int count = 0, newline = 0, invalid = 0;
+  std::array<uint8_t, 256> bytes;  // From 128 on, one class that no character has.
+  std::vector<int> starts;  // Where the runs of other characters begin, with the class of each.
+  std::vector<uint8_t> classes;
+  std::vector<int> example;  // One character of each class.
+  int Of(int c) const {
+    if (c < 0) return invalid;
+    return c < 128 ? bytes[c] : classes[std::ranges::upper_bound(starts, c) - starts.begin() - 1];
+  }
+};
+
 struct RegexProgram {
+  // Unset if there would be too many. RegexStates needs them.
+  std::optional<CharacterClasses> classes;
+  // All matches begin with this. Only set if the pattern has no anchor for a beginning.
+  std::string search_prefix;
+  bool has_begin = false, has_line_begin = false;
   int start = 0;
   int prefix_pc = 0;
   size_t num_slots = 2;
@@ -247,6 +266,13 @@ class Compiler {
       }
     }
     if (!program_.first_byte) program_.first_bytes = FirstBytes();
+    for (const auto& inst : program_.code) {
+      if (inst.code != Code::Begin) continue;
+      program_.has_begin = true;
+      program_.has_line_begin |= inst.arg != 0;
+    }
+    if (!program_.has_begin) program_.search_prefix = LiteralRun(pc);
+    program_.classes = Classes();
     // A preferred branch can commit when the alternative cannot consume
     // the same character. The ordered matcher can also skip ASCII-only
     // runs when the alternatives overlap outside ASCII.
@@ -286,6 +312,43 @@ class Compiler {
     }
   }
  private:
+  std::optional<CharacterClasses> Classes() const {
+    const auto& symbols = program_.symbols;
+    std::vector<int> starts{0, '\n', '\n' + 1, 128};
+    for (const auto& symbol : symbols) {
+      for (auto [lo, hi] : symbol.ranges) {
+        starts.push_back(lo);
+        if (hi + 1 < end_rune) starts.push_back(hi + 1);
+      }
+    }
+    std::ranges::sort(starts);
+    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+    if (starts.size() * (symbols.size() + 1) > 65536) return {};
+    CharacterClasses result;
+    std::map<std::vector<bool>, int> classes;
+    for (size_t i = 0; i < starts.size(); ++i) {
+      const int c = starts[i];
+      std::vector<bool> matches(symbols.size() + 1);
+      for (size_t s = 0; s < symbols.size(); ++s) matches[s] = symbols[s].matches(c);
+      matches.back() = c == '\n';
+      const auto [found, added] = classes.emplace(std::move(matches), static_cast<int>(classes.size()));
+      if (added) result.example.push_back(c);
+      if (classes.size() > 250) return {};
+      if (c == '\n') result.newline = found->second;
+      if (c >= 128) {
+        result.starts.push_back(c);
+        result.classes.push_back(static_cast<uint8_t>(found->second));
+        continue;
+      }
+      for (int end = starts[i + 1], b = c; b < end; ++b) result.bytes[b] = static_cast<uint8_t>(found->second);
+    }
+    result.invalid = static_cast<int>(result.example.size());
+    result.example.push_back(-1);
+    result.count = result.invalid + 1;
+    std::fill(result.bytes.begin() + 128, result.bytes.end(), static_cast<uint8_t>(result.count + 1));
+    return result;
+  }
+
   std::optional<std::array<bool, 256>> FirstBytes() const {
     std::array<bool, 256> bytes{};
     std::vector<bool> seen(program_.code.size());
@@ -690,6 +753,28 @@ std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
   return program;
 }
 
+std::optional<PlainPattern> AsPlainText(const RegexProgram& program) {
+  PlainPattern result;
+  for (int pc = program.start;; pc = program.code[pc].out) {
+    const auto inst = program.code[pc];
+    if (inst.code == Code::Save) continue;
+    if (inst.code == Code::Accept) break;
+    if (inst.code == Code::Begin && !inst.arg && result.text.empty() && !result.end) {
+      result.begin = true;
+    } else if (inst.code == Code::End && !inst.arg) {
+      result.end = true;
+    } else {
+      if (inst.code != Code::Consume || result.end) return {};
+      const auto& ranges = program.symbols[inst.arg].ranges;
+      if (ranges.size() != 1 || ranges[0].lo != ranges[0].hi) return {};
+      char bytes[4];
+      result.text.append(bytes, EncodeUtf8(static_cast<uint32_t>(ranges[0].lo), bytes));
+    }
+  }
+  if (result.begin && result.end) return {};
+  return result;
+}
+
 RegexViewRewrite BorrowedRewrite(const RegexProgram& program) {
   if (!program.delimited || program.rewrite.size() != 1 || program.rewrite[0].group != 1)
     return nullptr;
@@ -795,6 +880,15 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
       return false;
     }
   }
+  // The table is much faster, but does not say where the match is. It has to refuse some texts to be of use.
+  if (!existence_only && !pos && !program_.anchored_begin && (asked_ < 64 || refused_ > asked_ / 8)) {
+    ++asked_;
+    if (Exists(text) == false) {
+      ++refused_;
+      scanned_ = text.size();
+      return false;
+    }
+  }
   const size_t nslots = existence_only ? 0 : program_.num_slots;
   current_.clear();
   ++generation_;
@@ -825,7 +919,9 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
         // A failed anchor may have visited instructions at the old position.
         // The scan can jump to a different line where that anchor holds.
         ++generation_;
-        if (program_.first_byte) {
+        if (program_.search_prefix.size() > 1) {
+          pos = std::min(NativeLiteralSearch()(text.substr(pos), program_.search_prefix), text.size() - pos) + pos;
+        } else if (program_.first_byte) {
           pos = std::min(text.find(static_cast<char>(*program_.first_byte), pos), text.size());
         } else {
           while (pos < text.size() && !(*program_.first_bytes)[static_cast<unsigned char>(text[pos])]) ++pos;
@@ -903,7 +999,163 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
   }
 }
 
-bool RegexMatcher::Like(std::string_view text) { return Find(text, 0, true); }
+RegexStates::RegexStates(const RegexProgram& program, std::pmr::memory_resource* r)
+    : program_(program), width_(program.classes->count + 2), steps_(r), states_(r), sets_(r),
+      waiting_(r), next_(r), stack_(r), seen_(program.code.size(), 0, r) {
+  ++generation_;
+  next_.assign(1, 3);
+  Close(program.start, true, true, false, false, false, next_);
+  initial_ = matched_ ? kMatch : Intern(next_);
+  // Without an anchor for a beginning, the first state is that of all places without a partial match.
+  if (initial_ == kFirst && !program.has_begin && (program.first_byte || program.first_bytes)) pause_ = kFirst;
+}
+
+size_t RegexStates::Skip(std::string_view text, size_t pos) const {
+  if (program_.search_prefix.size() > 1) {
+    const auto found = NativeLiteralSearch()(text.substr(pos), program_.search_prefix);
+    return found == missing ? missing : pos + found;
+  }
+  if (program_.first_byte) return text.find(static_cast<char>(*program_.first_byte), pos);
+  while (pos < text.size() && !(*program_.first_bytes)[static_cast<unsigned char>(text[pos])]) ++pos;
+  return pos < text.size() ? pos : missing;
+}
+
+// Adds what can wait for the next character from `pc` on. The caller says which anchors hold here. If it does
+// not know the next character yet, an anchor for an end waits as well. Sets matched_ at the end of the pattern.
+void RegexStates::Close(int pc, bool begin, bool line_begin, bool end, bool line_end, bool ahead, Set& set) {
+  stack_.assign(1, pc);
+  while (!stack_.empty()) {
+    pc = stack_.back();
+    stack_.pop_back();
+    if (std::exchange(seen_[pc], generation_) == generation_) continue;
+    const auto inst = program_.code[pc];
+    switch (inst.code) {
+      case Code::Accept: matched_ = true; return;
+      case Code::Consume: set.push_back(pc); continue;
+      case Code::Begin: if (!(inst.arg ? line_begin : begin)) continue; break;
+      case Code::End:
+        if (!ahead) set.push_back(pc);
+        if (!ahead || !(inst.arg ? line_end : end)) continue;
+        break;
+      case Code::Split: stack_.push_back(inst.arg); break;
+      case Code::Save: break;
+    }
+    stack_.push_back(inst.out);
+  }
+}
+
+// The state of a set. Its first element says whether the text or a line begins here. Only an anchor that
+// waits needs that, so that other sets are equal without it.
+uint32_t RegexStates::Intern(Set& set) {
+  // With nothing left, a match can only begin on a later line.
+  if (set.size() == 1 && !program_.has_line_begin) return kDead;
+  if (std::ranges::none_of(std::span(set).subspan(1), [&](int pc) { return program_.code[pc].code == Code::End; })) set[0] = 0;
+  std::sort(set.begin() + 1, set.end());
+  if (const auto found = states_.find(set); found != states_.end()) return found->second;
+  // A full table takes about half a megabyte.
+  if (steps_.size() > (size_t{1} << 16) || set_items_ > (size_t{1} << 16)) return kUnknown;
+  set_items_ += set.size();
+  const auto state = static_cast<uint32_t>(steps_.size()) + kFirst;
+  steps_.resize(steps_.size() + width_, kUnknown);
+  sets_.push_back(&states_.emplace(set, state).first->first);
+  return state;
+}
+
+uint32_t RegexStates::Step(uint32_t state, uint32_t symbol_class) {
+  const auto& classes = *program_.classes;
+  const auto& set = *sets_[(state - kFirst) / width_];
+  const bool end = symbol_class == uint32_t(classes.count), newline = symbol_class == uint32_t(classes.newline);
+  // First the anchors that waited to see this character.
+  ++generation_;
+  matched_ = false;
+  waiting_.clear();
+  for (size_t i = 1; i < set.size(); ++i) {
+    const auto inst = program_.code[set[i]];
+    if (inst.code == Code::Consume) {
+      if (std::exchange(seen_[set[i]], generation_) != generation_) waiting_.push_back(set[i]);
+    } else if (end || (inst.arg && newline)) {
+      Close(inst.out, set[0] & 1, set[0] & 2, end, end || newline, true, waiting_);
+    }
+  }
+  uint32_t to = kDead;
+  if (!matched_ && !end) {
+    ++generation_;
+    next_.assign(1, newline ? 2 : 0);
+    const int c = classes.example[symbol_class];
+    for (const int pc : waiting_) {
+      const auto inst = program_.code[pc];
+      if (program_.symbols[inst.arg].matches(c)) Close(inst.out, false, newline, false, false, false, next_);
+    }
+    Close(program_.start, false, newline, false, false, false, next_);
+    if (!matched_) to = Intern(next_);
+  }
+  if (matched_) to = kMatch;
+  steps_[state - kFirst + symbol_class] = to;
+  return to;
+}
+
+std::optional<bool> RegexStates::Matches(std::string_view text) {
+  const auto& classes = *program_.classes;
+  auto state = initial_;
+  for (size_t pos = 0;;) {
+    if (state < kFirst) {
+      if (state == kUnknown) return {};
+      return state == kMatch;
+    }
+    if (state == pause_) {
+      const auto next = Skip(text, pos);
+      if (next == missing) return false;
+      ++skips_;
+      skipped_ += next - pos;
+      // If a match can begin nearly everywhere, a look at each character is faster.
+      if (skips_ >= 64 && skipped_ < 4 * skips_) pause_ = kMatch;
+      pos = next;
+    }
+    const auto* steps = steps_.data();
+    for (; pos < text.size(); ++pos) {
+      const auto to = steps[state - kFirst + classes.bytes[static_cast<unsigned char>(text[pos])]];
+      if (to <= pause_) break;
+      state = to;
+    }
+    // One step that is not known yet, or leads to a special state.
+    uint32_t symbol_class = classes.count;
+    if (pos < text.size()) {
+      const auto [c, width] = Decode(text, pos);
+      symbol_class = classes.Of(c);
+      pos += width;
+    }
+    const auto to = steps[state - kFirst + symbol_class];
+    state = to == kUnknown ? Step(state, symbol_class) : to;
+  }
+}
+
+std::optional<bool> RegexMatcher::Exists(std::string_view text) {
+  // The table pays after some text. A pattern that needs too many states goes back to the threads.
+  constexpr size_t enough = 4096;
+  constexpr int give_up = 16;
+  if (!program_.classes || misses_ == give_up) return {};
+  if (searched_ < enough) {
+    searched_ += text.size() + 16;
+    return {};
+  }
+  try {
+    if (!states_) states_.emplace(program_, resource_);
+    const auto match = states_->Matches(text);
+    misses_ += !match;
+    return match;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    // The threads need hardly any memory.
+    states_.reset();
+    misses_ = give_up;
+    return {};
+  }
+}
+
+bool RegexMatcher::Like(std::string_view text) {
+  if (const auto match = Exists(text)) return *match;
+  return Find(text, 0, true);
+}
 std::string_view RegexMatcher::Extract(std::string_view text, int group) {
   return Find(text, 0, false) ? Capture(text, match_, group) : std::string_view{};
 }
