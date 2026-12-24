@@ -386,6 +386,8 @@ struct BoundParam {
   bool bool_val = false;
   std::string text_val;
   std::string decimal_str;
+  // Nobody has given a value yet, and is_null only stands in for one. A host must not see it as NULL.
+  bool unknown = false;
 };
 
 // Fallback lookup for unqualified table names not found in CTEs, per-call
