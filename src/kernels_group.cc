@@ -361,11 +361,10 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (!selection && groups.size() <= GroupState::small_groups &&
-        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128 &&
-        // Kept results cover the whole batch and not a block of it.
-        !(scratch.reuse && scratch.reuse->HasRoom(count) && scratch.reuse->parts().In(*expr.left))) {
+        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
       if (groups.ReuseDecimalColumn(plan, c)) continue;
-      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics.
+      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics. Kept results are
+      // for whole batches, so what repeats in these values is computed again.
       for (uint64_t first = 0; first < count; first += 512) {
         const auto n = std::min<uint64_t>(512, count - first);
         scratch.next = 0;

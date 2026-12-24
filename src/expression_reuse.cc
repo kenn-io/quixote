@@ -134,10 +134,6 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
     return found;
   };
   auto shared_outputs = count(outputs);
-  // Parts have smaller numbers than what they are in.
-  std::vector<bool> with_parts(kinds.size());
-  for (const auto& [n, id] : kept) with_parts[n] = true;
-  for (uint32_t n = 0; n < kinds.size(); ++n) kinds[n].ForEachPart([&](uint32_t part) { if (with_parts[part]) with_parts[n] = true; });
   std::unordered_map<const BoundExpr*, Reads> shared_predicates;
   for (size_t i = 0; i < predicates.size(); ++i)
     if (auto found = count({&predicates[i], 1}); !found.empty()) shared_predicates.emplace(plan.predicates[i].get(), std::move(found));
@@ -146,10 +142,8 @@ std::unique_ptr<const RepeatedParts> RepeatedParts::Find(const BoundPlan& plan) 
   auto result = std::make_unique<RepeatedParts>();
   result->outputs_ = std::move(shared_outputs);
   result->predicates_ = std::move(shared_predicates);
-  for (const auto& [node, n] : numbering.numbers) {
+  for (const auto& [node, n] : numbering.numbers)
     if (const auto id = kept.find(n); id != kept.end()) result->ids_.emplace(node, id->second);
-    if (with_parts[n]) result->with_parts_.insert(node);
-  }
   result->count_ = kept.size();
   result->alive_ = std::move(roots);
   return result;
@@ -159,11 +153,15 @@ void DeleteKeptResults::operator()(KeptResults* results) const noexcept { delete
 
 KeptResults::KeptResults(const RepeatedParts& parts, std::pmr::memory_resource* resource,
                          std::shared_ptr<const BudgetState> budget, uint64_t most_bytes)
-    : parts_(parts), resource_(resource), budget_(std::move(budget)), most_bytes_(most_bytes), entries_(parts.size()) {}
+    : parts_(parts), resource_(resource), budget_(std::move(budget)), most_bytes_(most_bytes),
+      entries_(parts.size(), resource), pool_(resource) {}
 
 void KeptResults::Attach(KernelScratch& scratch, const RepeatedParts& parts, std::pmr::memory_resource* resource,
                          const std::shared_ptr<BudgetState>& budget, size_t contexts) {
-  scratch.reuse.reset(new KeptResults(parts, resource, budget, KeptResultBytes(budget->limit, contexts)));
+  const auto most = KeptResultBytes(budget->limit, contexts);
+  const auto list = CheckedSize(parts.size(), sizeof(Entry));
+  if (list > most / 4 || budget->used.load(std::memory_order_relaxed) > budget->limit / 2) return;
+  scratch.reuse.reset(new KeptResults(parts, resource, budget, most - list));
 }
 
 void KeptResults::Begin(const RepeatedParts::Reads& reads, const Rows& rows) {

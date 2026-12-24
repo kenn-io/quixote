@@ -6,7 +6,6 @@
 #include <memory_resource>
 #include <span>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "kernels_ext.h"
@@ -37,8 +36,6 @@ class RepeatedParts {
     return known == ids_.end() ? kNone : known->second;
   }
   size_t size() const noexcept { return count_; }
-  // Whether this, which belongs to a key or a value of the plan, is or has such a part.
-  bool In(const BoundExpr& e) const { return with_parts_.contains(&e); }
   // The keys and values of the plan.
   const Reads& outputs() const noexcept { return outputs_; }
   // Nothing if no part repeats inside this predicate of the plan.
@@ -51,7 +48,6 @@ class RepeatedParts {
   std::unordered_map<const BoundExpr*, uint32_t> ids_;
   Reads outputs_;
   std::unordered_map<const BoundExpr*, Reads> predicates_;
-  std::unordered_set<const BoundExpr*> with_parts_;
   size_t count_ = 0;
   // An address stands for its expression only while that lives.
   std::vector<std::shared_ptr<const BoundExpr>> alive_;
@@ -79,14 +75,14 @@ class KeptResults {
               uint64_t most_bytes);
 
   // Lets one of `contexts` threads keep results. It is no part of the step that takes a batch,
-  // because the compiler made that slower for all queries when it was.
+  // because the compiler made that slower for all queries when it was. Does nothing if the list of the parts
+  // alone would take much of what the thread may keep, or if memory is short.
   static void Attach(KernelScratch& scratch, const RepeatedParts& parts, std::pmr::memory_resource* resource,
                      const std::shared_ptr<BudgetState>& budget, size_t contexts);
 
   const RepeatedParts& parts() const noexcept { return parts_; }
-  // Whether a result for so many rows could be kept now. If not, everything must be evaluated as it is without kept
-  // results: to compute a whole batch at once, only so that a part of it can be kept, takes memory for nothing. A
-  // decimal or a text takes 16 bytes.
+  // Whether a result for so many rows could be kept now, where a decimal or a text takes 16 bytes. If not, every
+  // expression must be evaluated as it is without kept results, because another way takes memory for nothing.
   bool HasRoom(uint64_t rows) const noexcept { return rows * sizeof(Int128) <= most_bytes_ && !MemoryIsShort(); }
   // Whether a result of `e` is there for exactly these rows, or will be read again after this one.
   // Returns its id or kNone. Every evaluation comes here, so this is also where kept results make room for the rest
@@ -151,8 +147,8 @@ class KeptResults {
   std::pmr::memory_resource* const resource_;
   const std::shared_ptr<const BudgetState> budget_;
   const uint64_t most_bytes_;
-  std::vector<Entry> entries_;
-  std::vector<std::shared_ptr<Held>> pool_;
+  std::pmr::vector<Entry> entries_;
+  std::pmr::vector<std::shared_ptr<Held>> pool_;
   const RepeatedParts::Reads* reads_ = nullptr;  // Nothing outside a ReuseScope.
   Rows rows_{0, 0, {}, false};
 };

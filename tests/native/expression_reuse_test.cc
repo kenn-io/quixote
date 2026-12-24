@@ -352,6 +352,23 @@ void NeedsNoMoreMemory() {
   }
 }
 
+// The list of the parts counts as memory of the query, and as a part of what a thread may keep. With thousands of
+// parts it can take more than the results would save.
+void TheListOfPartsIsCounted() {
+  std::vector<Expr> outputs;
+  for (int64_t i = 0; i < 2000; ++i)
+    for (const auto* first : {"x", "y"}) outputs.push_back(Col("a").Modulo(Lit(i + 3)).Alias(first + std::to_string(i)));
+  const auto parts = RepeatedParts::Find(BindSelect(BindInput(kSchema), outputs));
+  CHECK(parts && parts->size() == 2000);
+  for (const uint64_t limit : {uint64_t{8} << 20, uint64_t{1} << 30}) {
+    Fixture f(limit);
+    KernelScratch scratch(&f.resource);
+    KeptResults::Attach(scratch, *parts, &f.resource, f.budget->state(), 4);
+    const auto used = f.budget->state()->used.load();
+    CHECK(limit == uint64_t{1} << 30 ? scratch.reuse && used > parts->size() * sizeof(Vector) : !scratch.reuse && !used);
+  }
+}
+
 // Projects batches with kept results in little more memory than that takes without them. That is measured with new
 // buffers for each batch, because text takes less if it grows on in a block of the batch before.
 void FitsLikeWithout(const std::vector<Expr>& outputs, const std::vector<Batch>& inputs) {
@@ -415,6 +432,7 @@ int main() {
     CheapPartsAreNotKept();
     KeepsNoMoreThanAllowed();
     NeedsNoMoreMemory();
+    TheListOfPartsIsCounted();
     KeptResultsGiveWayToOutputs();
     KeptResultsGiveWayToTheNextBatch();
   } catch (const std::exception& e) {
