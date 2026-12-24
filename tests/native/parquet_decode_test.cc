@@ -14,6 +14,7 @@
 #include "parquet/gzip_codec.h"
 #include "parquet/column.h"
 #include "parquet/delta.h"
+#include <zstd.h>
 #include "quixote/error.h"
 
 using namespace quixote;
@@ -492,6 +493,85 @@ void BooleanPages() {
   }
 }
 
+// A data page whose own encoding sets no dictionary indices must not read
+// through the run left by an earlier dictionary page. A compressed one-value
+// PLAIN page that declares uncompressed_page_size 0 skips the decoder, so its
+// decoded buffer is empty and its value pointer is null; before the fix the
+// reader fell back to the stale index stream and read the previous page's
+// dictionary, returning a row that the page never held (and reading out of
+// bounds once an earlier page had narrowed that dictionary).
+void ZeroSizePageDoesNotReuseDictionaryIndices() {
+  using namespace quixote::detail;
+  using namespace quixote::detail::parquet_scan;
+  auto zigzag = [](int32_t v) { return (uint32_t(v) << 1) ^ uint32_t(v >> 31); };
+  auto i32 = [&](std::vector<uint8_t>& out, uint8_t header, int32_t value) {
+    out.push_back(header);
+    for (auto v = zigzag(value); ; v >>= 7) {
+      out.push_back((v & 127) | (v > 127 ? 128 : 0));
+      if (v <= 127) break;
+    }
+  };
+  // Every page body is Zstd-compressed, as the codec declares.
+  auto zstd = [](std::span<const uint8_t> raw) {
+    std::vector<uint8_t> out(ZSTD_compressBound(raw.size()));
+    out.resize(ZSTD_compress(out.data(), out.size(), raw.data(), raw.size(), 1));
+    return out;
+  };
+  auto page = [&](std::vector<uint8_t>& bytes, bool dictionary, int num_values, int encoding,
+                  int uncompressed, std::span<const uint8_t> body) {
+    const auto compressed = zstd(body);
+    i32(bytes, 0x15, dictionary ? 2 : 0);                 // type
+    i32(bytes, 0x15, uncompressed);                        // uncompressed_page_size
+    i32(bytes, 0x15, int32_t(compressed.size()));          // compressed_page_size
+    bytes.push_back(dictionary ? 0x4c : 0x2c);             // field 7 or 5
+    i32(bytes, 0x15, num_values);
+    i32(bytes, 0x15, encoding);
+    if (!dictionary) { i32(bytes, 0x15, 3); i32(bytes, 0x15, 3); }  // level encodings = RLE
+    bytes.push_back(0x00);
+    bytes.push_back(0x00);
+    bytes.insert(bytes.end(), compressed.begin(), compressed.end());
+  };
+  std::vector<uint8_t> bytes;
+  std::vector<uint8_t> dict;
+  for (int32_t v : {100, 200}) for (int b = 0; b < 4; ++b) dict.push_back(v >> (8 * b));
+  page(bytes, true, 2, 0, 8, dict);  // dictionary: INT32 entries 100, 200
+  // Data page 1: one RLE_DICTIONARY value, but the run declares 2048 of index 1,
+  // so a stale run is left behind after the single value is read.
+  const uint8_t indices[]{1, 0x80, 0x20, 1};  // bit width 1, run of 2048 x index 1
+  page(bytes, false, 1, 8, sizeof(indices), indices);
+  // Data page 2: one PLAIN value, but uncompressed_page_size is 0, so the body
+  // decodes to nothing and the value pointer is null.
+  const uint8_t none[]{0};
+  page(bytes, false, 1, 0, 0, none);
+
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 8 << 20);
+  BudgetResource resource(budget);
+  std::pmr::vector<int16_t> levels(&resource);
+  ZstdDecoder decoder(budget);
+  ColumnReader reader(budget, decoder, Type::Int32, false, 2, Codec::Zstd, {4, false});
+  PageInput input(budget, 0, int64_t(bytes.size()));
+  auto load = [&] {
+    std::size_t quantum = SIZE_MAX;
+    while (!reader.Prepare(input, quantum)) {
+      if (reader.decoding()) { quantum = SIZE_MAX; continue; }
+      auto dest = input.read_buffer();
+      std::memcpy(dest.data(), bytes.data() + input.read_offset(), dest.size());
+      input.CompleteRead();
+    }
+  };
+  load();
+  auto first = reader.Read(1, levels);
+  const int32_t expected = 200;
+  CHECK(first.values.size() == 4 && std::memcmp(first.values.data(), &expected, 4) == 0);
+  load();
+  bool rejected = false;
+  try {
+    reader.Read(1, levels);
+  } catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+  CHECK(rejected);
+}
+
 int main() {
   BooleanPages();
   BlockCodecs();
@@ -499,6 +579,7 @@ int main() {
   AttachOffsetsAfterReadingAPage();
   PageReuseChecksTheSecondRead();
   SparseDictionaryRead();
+  ZeroSizePageDoesNotReuseDictionaryIndices();
   DeltaInputs();
   // Published Parquet example: 0..7 at width 3, then three repeated fives.
   const uint8_t wire[] = {3, 0x88, 0xc6, 0xfa, 6, 5};
