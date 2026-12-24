@@ -1324,7 +1324,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
     if (field.type.is_nested()) {
-      ParquetSchema layout(Schema{{field}}, ParquetSchema::Paths::None);
+      ParquetSchema layout(Schema{{field}}, ParquetSchema::Use::Read);
       for (size_t l = 0; l < layout.leaves.size(); ++l)
         nested.push_back({std::move(layout.leaves[l]), encodings[l]});
     }

@@ -24,22 +24,27 @@ using quixote::detail::parquet_scan::RleDecoder;
 // the other, have 256 leaves. A writer refuses a schema that grows past its limits before it is built.
 void SharedTypesCannotGrowASchemaWithoutLimit() {
   using namespace quixote::detail;
-  Type shared = Type::Int64;
-  for (int i = 0; i < 8; ++i) shared = Type::Struct({{"a", shared, false, {}}, {"b", shared, false, {}}});
-  const Schema schema{{{"c", shared, false, {}}}};
-  const auto refused = [&](ParquetSchema::Paths paths, ParquetSchemaLimits limits) {
-    try { ParquetSchema(schema, paths, limits); }
+  using Use = ParquetSchema::Use;
+  const auto refused = [](const Type& type, Use use, ParquetSchemaLimits limits) {
+    try { ParquetSchema(Schema{{{"c", type, false, {}}}}, use, limits); }
     catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit; }
     return false;
   };
-  constexpr auto kCopy = ParquetSchema::Paths::Copy, kNone = ParquetSchema::Paths::None;
-  // 256 leaves and the 255 structs above them, and for each leaf a path of nine names with one letter.
-  constexpr size_t kPaths = 256 * 9 * (sizeof(std::string) + 1);
-  CHECK(ParquetSchema(schema).leaves.size() == 256 && ParquetSchema(schema).leaves[1].path.size() == 9);
-  CHECK(!refused(kCopy, {.nodes = 511, .path_bytes = kPaths}));
-  CHECK(refused(kCopy, {.nodes = 510}));
-  CHECK(refused(kCopy, {.path_bytes = kPaths - 1}));
-  CHECK(!refused(kNone, {.nodes = 0, .path_bytes = 0}));
+  Type shared = Type::Int64;
+  for (int i = 0; i < 8; ++i) shared = Type::Struct({{"a", shared, false, {}}, {"b", shared, false, {}}});
+  // 256 leaves and the 255 structs above them, with one letter each. Every leaf has a path of nine names.
+  constexpr size_t kNodes = 511, kNames = 256 * 9 * (sizeof(std::string) + 1) + kNodes;
+  const ParquetSchema schema(Schema{{{"c", shared, false, {}}}});
+  CHECK(schema.leaves.size() == 256 && schema.leaves[1].path.size() == 9 && schema.nodes.size() == kNodes);
+  CHECK(!refused(shared, Use::Write, {.nodes = kNodes, .name_bytes = kNames}));
+  CHECK(refused(shared, Use::Write, {.nodes = kNodes - 1}));
+  CHECK(refused(shared, Use::Write, {.name_bytes = kNames - 1}));
+  CHECK(!refused(shared, Use::Read, {.nodes = 0, .name_bytes = 0}));
+  // The items of a list have a name of their own in the file, but the Arrow schema beside it keeps the long one.
+  // Metadata is not written, so it is not kept either.
+  const auto list = Type::List({std::string(1000, 'n'), Type::Int64, false, {{"note", std::string(1000, 'm')}}});
+  CHECK(refused(list, Use::Write, {.name_bytes = 1000}) && !refused(list, Use::Write, {.name_bytes = 1200}));
+  for (const auto& node : ParquetSchema(Schema{{{"c", list, false, {}}}}).nodes) CHECK(node.field.metadata.empty());
 }
 
 void DeltaInputs() {
