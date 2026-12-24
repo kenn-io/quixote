@@ -130,3 +130,12 @@ def test_time_formats(session):
         # Far longer than what is reserved for a block of rows, and with fields that may leave no text.
         check(session, "t", column, f"strftime({column}, '%d{'%Z' * 3000}{'long ' * 300}%m')", lambda m: f"{m.day:02}{'long ' * 300}{m.month:02}")
     check(session, "t", "z", "strftime(z, '%Z%z')", lambda m: "UTC+00")
+
+
+def test_a_long_time_format_fits_a_tight_limit():
+    """The fields leave no text, so the room for them must not count for all rows at once."""
+    table = pa.table({"d": pa.array(range(1000), pa.int32()).cast(pa.date32())})
+    with make_runtime(cpu_threads=1, memory_limit=4 << 20) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        got = pa.table(session.sql(f"SELECT count(*) AS n FROM t WHERE strftime(d, '{'%Z' * 4096}') = ''").collect())
+    assert got["n"].to_pylist() == [1000]
