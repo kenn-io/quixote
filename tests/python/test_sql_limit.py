@@ -8,8 +8,9 @@ import pytest
 import quixote as qe
 from runtime_factory import make_runtime
 
-# The text of row 40 is no number.
-T = pa.table({"i": pa.array(range(100), pa.int64()), "g": [k % 10 for k in range(100)], "s": ["x" if k == 40 else str(k) for k in range(100)]})
+# The text of row 40 is no number. The metadata is what a table from pandas has, and every stage must hand it on.
+T = pa.table([pa.array(range(100), pa.int64()), [k % 10 for k in range(100)], ["x" if k == 40 else str(k) for k in range(100)]],
+             schema=pa.schema([pa.field("i", pa.int64(), metadata={"of": "field"}), ("g", pa.int64()), ("s", pa.string())], metadata={"pandas": "{}"}))
 N = "CAST(s AS INTEGER)"
 
 

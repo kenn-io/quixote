@@ -5142,7 +5142,7 @@ void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, con
     const bool first = i + 2 == plans.size();
     const auto& input = first ? source : plans[i + 2]->schema;
     const bool direct = !first && select->predicates.empty() && !input.fields.empty();
-    BoundPlan rows{{}, {}, select->predicates};
+    BoundPlan rows{{{}, input.metadata}, {}, select->predicates};
     rows.upstream = select->upstream;
     const auto add = [&](const Field& field, std::shared_ptr<const BoundExpr> value) {
       rows.schema.fields.push_back(field);
