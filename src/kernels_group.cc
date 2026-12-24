@@ -120,20 +120,34 @@ void InternStrings(GroupState& groups, size_t key, const Column& column, uint64_
                    Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
   auto* known = Dictionary(column) ? EntriesOf(groups.scratch, key, column) : nullptr;
   if (!known) return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
-  const Column& texts = *Dictionary(column);
+  const StringColumnView texts(*Dictionary(column));
   const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
   const auto* bitmap = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
   auto* strings = known->ids.data();
-  for (size_t r = 0; r < rows; ++r) {
-    const auto row = selection ? (*selection)[r] : r;
-    const bool present = !bitmap || bits::GetBit(bitmap, column.offset + begin + row);
-    valid[r * stride] = present;
-    ids[r * stride] = 0;
-    if (!present) continue;
-    uint32_t entry;
-    std::memcpy(&entry, numbers + row * sizeof(entry), sizeof(entry));
-    if (!strings[entry]) strings[entry] = static_cast<uint32_t>(groups.strings.Intern(*StringAt(texts, entry)) + 1);
-    ids[r * stride] = strings[entry] - 1;
+  // The entries that are new in a tile are interned together, because their places in a large pool miss the cache.
+  constexpr size_t kTile = 256;
+  std::array<uint32_t, kTile> entries, fresh;
+  std::array<int64_t, kTile> fresh_ids;
+  std::array<uint8_t, kTile> fresh_valid;
+  for (size_t first = 0; first < rows; first += kTile) {
+    const auto count = std::min(kTile, rows - first);
+    size_t added = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const auto row = selection ? (*selection)[first + i] : first + i;
+      const bool present = !bitmap || bits::GetBit(bitmap, column.offset + begin + row);
+      valid[(first + i) * stride] = present;
+      if (!present) continue;
+      std::memcpy(&entries[i], numbers + row * sizeof(uint32_t), sizeof(uint32_t));
+      if (strings[entries[i]]) continue;
+      strings[entries[i]] = 1;  // Listed. It gets its string below.
+      fresh[added++] = entries[i];
+    }
+    if (added) {
+      InternText(groups.strings, texts, 0, added, std::span<const uint32_t>(fresh).first(added), 1, fresh_ids.data(), fresh_valid.data());
+      for (size_t i = 0; i < added; ++i) strings[fresh[i]] = static_cast<uint32_t>(fresh_ids[i] + 1);
+    }
+    for (size_t r = first; r < first + count; ++r)
+      ids[r * stride] = valid[r * stride] ? int64_t{strings[entries[r - first]]} - 1 : 0;
   }
 }
 
