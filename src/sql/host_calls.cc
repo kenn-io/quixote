@@ -247,7 +247,8 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   // Whether the planner knows the name is for the planner to say. There is no list to keep.
   const std::map<std::string, Query> tables;
   const std::vector<BoundParam> params;
-  PlannerState st{session, tables, params};
+  const detail::ActiveStatement statement(session);
+  PlannerState st{session, statement, tables, params};
   st.catalog.functions = nullptr;
   // The parser knows some functions only by their number of arguments, and some stand in FROM.
   for (const auto& call : {name + "()", name + "(NULL)", name + "(NULL, NULL)", name + "(NULL, NULL, NULL)",

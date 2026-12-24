@@ -4,9 +4,11 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "quixote/query.h"
+#include "quixote/bind_context.h"
 
 namespace quixote {
 
@@ -22,6 +24,21 @@ struct CatalogEntry {
   std::string name;
   CatalogObjectKind kind;
   Schema table_schema;
+};
+
+// Tables that the host looks up when SQL names them (Session::RegisterCatalog).
+class QUIXOTE_EXPORT Catalog {
+ public:
+  virtual ~Catalog() = default;
+  // Returns the table as a query of `context.session()`, or nothing if there is no such table. Quixote calls
+  // this while it plans a statement, once for each table that the statement names, on the thread that plans
+  // it and without a lock. Several threads can call it at once. `schema` and `table` are spelled as in the
+  // statement. The call may wait, but should give up when `context.cancel()` says so, because Quixote does not
+  // interrupt it.
+  // Do not keep a shared pointer to the session in the catalog: the session keeps the catalog, so neither
+  // of them would end.
+  virtual std::optional<Query> ResolveTable(const BindContext& context, std::string_view schema,
+                                            std::string_view table);
 };
 
 struct SqlExecutionResult {

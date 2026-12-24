@@ -125,6 +125,9 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   for (auto& e : when_then) node.fields.emplace_back("", std::move(e));
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
+  return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
+}
 Expr detail::ExprAccess::SumDistinct(Expr value) {
   return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
 }
@@ -1340,6 +1343,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         name = node.op == Op::Hour ? "hour" : node.op == Op::Minute ? "minute" : "second";
         if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, name + " requires Timestamp");
         break;
+      case Op::TimeBucket:
+        name = "time_bucket";
+        if ((type != Type::Date32 && type.id() != TypeId::Timestamp) || node.value <= 0)
+          throw EngineError(ErrorCode::Internal, "time_bucket requires Date32 or Timestamp and a width");
+        result->type = type;
+        break;
       case Op::DateTrunc:
         name = "date_trunc";
         if (!type.is_date() && type.id() != TypeId::Timestamp)
@@ -1546,7 +1555,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       arguments += ", " + right.field.name;
       if (node.op == Op::LikeExpr && !node.name.empty()) arguments += ", '" + LiteralName(node.name) + "'";
       if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
-    } else if (node.op == Op::Round || node.op == Op::Trunc) {
+    } else if (node.op == Op::Round || node.op == Op::Trunc || node.op == Op::TimeBucket) {
       arguments += ", " + std::to_string(node.value);
     } else if (node.op == Op::DateTrunc) {
       arguments += ", '" + node.name + "'";

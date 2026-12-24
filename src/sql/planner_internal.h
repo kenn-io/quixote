@@ -15,6 +15,7 @@
 #include <string_view>
 #include <vector>
 
+#include "active_statement.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
 #include "sql/types.h"
@@ -213,6 +214,8 @@ struct ParsedView {
 
 struct PlannerState {
   const Session& session;
+  // For calls to the host. It is older than the snapshot below.
+  const detail::ActiveStatement& statement;
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
   // Every catalog lookup in one statement reads this snapshot, so a concurrent
@@ -392,7 +395,8 @@ bool IsCurrentDateOrTimestamp(const ExprAst& ast);
 // Whether an expression has a value of its own, without columns, subqueries or aggregates. Where no
 // column can be in scope, `no_columns`, CURRENT_DATE and CURRENT_TIMESTAMP have one too.
 bool IsStandaloneExpr(const ExprAst& ast, bool no_columns = false);
-// With `cols`, two spellings of one of those columns are equal, as `k` and `t.k` can be.
+// With `cols`, two spellings of one of those columns or of a field are equal, as `k` and `t.k` can be,
+// or `s.a` and `(s).a`.
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols = nullptr);
 // Whether two windows have the same PARTITION BY and ORDER BY, and the same frame.
 bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols = nullptr);
