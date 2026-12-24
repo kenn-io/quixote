@@ -59,8 +59,9 @@ auto WithCleanup(const Run& run, const Failed& failed) {
     return run();
   } catch (...) {
     error = std::current_exception();
-    // glibc ends a thread by unwinding its stack, which is no exception and must go on from here. It happens when
-    // host code calls pthread_exit(), as Python does before 3.14 when it shuts down.
+    // Not an exception: glibc ends a thread by unwinding its stack, for example when host code calls pthread_exit(),
+    // as Python before 3.14 does when it shuts down. current_exception() is null then. Only a `throw;` inside the
+    // handler goes on with it, and a handler that ends without one ends the process.
     if (!error) throw;
   }
   failed();
