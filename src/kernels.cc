@@ -2,6 +2,7 @@
 #include "cast_text.h"
 #include "kernels_visit.h"
 #include "nested.h"
+#include "runtime.h"
 
 namespace quixote::detail {
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
@@ -255,6 +256,8 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   if (expr.op == Op::CastPart) return scratch.parts[expr.column];
+  if (++scratch.evaluated % 1024 == 0 && scratch.query && scratch.query->IsTerminal())
+    throw EngineError(ErrorCode::Cancelled, "query cancelled");
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   if (expr.op == Op::TypedNull) {

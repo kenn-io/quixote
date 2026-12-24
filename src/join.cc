@@ -1776,12 +1776,32 @@ class BuildStore {
     return end;
   }
 
+  // Whether a build row takes at least half the bytes of its build batch, in
+  // the columns that the join emits.
+  bool FillsBatch(size_t row) const {
+    const auto ref = rows_[static_cast<uint32_t>(row)];
+    const auto& batch = batches_[ref.batch];
+    const auto nleft = RightOnly(plan_.type) ? 0 : plan_.left.plan->schema.fields.size();
+    uint64_t own = 0, all = 0;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      if (source < nleft) continue;
+      const auto& type = plan_.schema.fields[out].type;
+      const auto& col = Columns(batch)[source - nleft];
+      own += ColumnRangeBytes(type, col, ref.offset, 1);
+      all += ColumnRangeBytes(type, col, 0, batch.num_rows());
+    }
+    return own >= all / 2;
+  }
+
   // The build rows in [begin, end) that `matched` selects, as one batch. The
   // range may cross retained build batches, so the output does not depend on
-  // how the build arrived.
+  // how the build arrived. With `borrow` the range is one row, and the batch
+  // refers to the build batch instead of holding a copy.
   template <class MatchedFn>
   std::optional<Batch> GatherBuildRange(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
-      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs) const {
+      MatchedFn&& matched, bool keep_matched, size_t begin, size_t end, std::pmr::vector<Pair>& pairs,
+      bool borrow = false) const {
     pairs.clear();
     for (auto row = begin; row < end; ++row)
       if (matched(row) == keep_matched) pairs.push_back({0, static_cast<uint32_t>(row)});
@@ -1795,6 +1815,14 @@ class BuildStore {
     size_t out = 0;
     for (; out < fields.size() && source(out) < nleft; ++out)
       columns.push_back(NullColumn(budget, fields[out].type, pairs.size()));
+    if (borrow) {
+      const auto row = rows_[pairs.front().right];
+      for (; out < fields.size(); ++out) {
+        columns.push_back(Columns(batches_[row.batch])[source(out) - nleft]);
+        columns.back().offset += row.offset;
+      }
+      return MakeSinkBatch(budget, plan_.schema, 1, columns);
+    }
     GatherBuildColumns(budget, plan_.schema, pairs, out, [&](size_t o) { return source(o) - nleft; }, offsets, columns);
     return MakeSinkBatch(budget, plan_.schema, pairs.size(), columns);
   }
@@ -2292,7 +2320,7 @@ class GraceJoin {
     auto& part = parts_.back();
     if (part.null_keys) return EmitNullKeys(q, index, part, p);
     if (!chunk_ && part.depth < 3 && part.different_hashes &&
-        Pressure(part.build_rows * index_row_bytes_ + part.build->size())) {
+        Full(part.build_rows * index_row_bytes_ + part.build->size())) {
       split_.emplace(std::move(part));
       parts_.pop_back();
       AddPartitions(split_->depth + 1);
@@ -2433,6 +2461,19 @@ class GraceJoin {
     return state.used >= state.limit / 2 || estimate >= (state.limit - state.used) / 2;
   }
 
+  // Whether something that holds `held` bytes and needs `estimate` more has to
+  // be split, or to stop growing. Others, such as a collected result, can hold
+  // half of the limit until the query ends. Going by Pressure() then splits
+  // every partition down to a few rows and makes a chunk of each frame, which
+  // reads all of its probe rows again. So take a share of what others leave.
+  bool Full(uint64_t estimate, uint64_t held = 0) const {
+    const auto& state = *budget_->state();
+    const auto used = state.used.load(std::memory_order_relaxed);
+    const auto free = state.limit > used ? state.limit - used : 0;
+    if (used < state.limit / 2) return estimate >= free / 2;
+    return held + estimate >= free / 4;
+  }
+
   template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
     io_ = true;
     q.StartIO(index, [this, &q, work = std::move(work)]() mutable {
@@ -2487,8 +2528,10 @@ class GraceJoin {
     buffered_bytes_ += bytes;
     // Limit both the gathers and the lifetime of large backing allocations
     // held by short slices. Flush all buckets together to release every input.
+    // The frames of a partition that is split hold no more than their rows.
     const auto target = std::min<uint64_t>(8 << 20, budget_->state()->limit / 64);
-    if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 || Pressure(buffered_bytes_)) flush_due_ = true;
+    if (buffered_bytes_ >= target || buffer_.frames.size() >= 64 ||
+        (split_ ? Full(buffered_bytes_) : Pressure(buffered_bytes_))) flush_due_ = true;
     const auto depth = parts_.back().depth;
     auto* filter = build && !split_ ? filter_.get() : nullptr;
     ++assigning_;
@@ -2747,6 +2790,7 @@ class GraceJoin {
     ProfileScope build(op, "HashJoin.Build", ProfilePhase::Build);
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
+      chunk_begin_ = build_reader_.offset();
       chunk_.emplace(plan_, r_);
       build_width_ = 0;
     }
@@ -2758,7 +2802,7 @@ class GraceJoin {
       chunk_rows_ += frame_->num_rows();
       frame_.reset();
     }
-    if (part.build_rows && (!chunk_rows_ || !Pressure(chunk_rows_ * index_row_bytes_))) {
+    if (part.build_rows && (!chunk_rows_ || !Full(chunk_rows_ * index_row_bytes_, build_reader_.offset() - chunk_begin_))) {
       return IO(q, index, [&] {
         frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
         if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
@@ -2902,15 +2946,21 @@ class GraceJoin {
     uint64_t bytes;
     const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_,
                                      null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
-    // A single row can exceed the share of a context. Then they take turns.
-    if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
+    // A single row can exceed the share of a context. Copies of such rows would
+    // add up in the operators that take the batches, where nothing here can
+    // wait for them. The chunk holds the row anyway, so its batch refers to it.
+    // But that keeps the whole build batch alive. If the row is a small part of
+    // it, contexts take turns with copies.
+    const bool borrow = bytes > limit / contexts_ && chunk_->FillsBatch(tail_);
+    if (borrow) bytes = 0;
+    else if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
     tail_bytes_ += p.tail_bytes = bytes;
     p.tail_begin = tail_;
     p.tail_end = tail_ = end;
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
-        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates);
+        plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates, borrow);
     // Not before: all executor contexts can share `p`, and another one must
     // not take a range whose gather failed for one without rows.
     p.tail = true;
@@ -2940,7 +2990,7 @@ class GraceJoin {
   size_t filter_key_ = 0;
   std::shared_ptr<RuntimeFilter> filter_;
   static constexpr size_t index_row_bytes_ = 56;
-  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, hit_offset_ = 0;
+  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, chunk_begin_ = 0, hit_offset_ = 0;
   bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
   bool owned_ = true, may_settle_ = false, settled_ = false;
   uint64_t staged_bytes_ = 0;
@@ -2956,7 +3006,7 @@ class GraceJoin {
   bool splitting_build_ = true;
   size_t partition_base_ = 0;
   // Build rows up to tail_ are taken by a context, and up to tail_published_ emitted.
-  // The ranges between them hold tail_bytes_.
+  // The copies between them hold tail_bytes_.
   size_t tail_ = 0, tail_published_ = 0;
   uint64_t tail_bytes_ = 0;
   bool emitting_ = false;
