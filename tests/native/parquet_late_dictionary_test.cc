@@ -19,9 +19,10 @@ using Bytes = std::vector<uint8_t>;
 enum Encoding { Plain = 0, BitPacked = 4, Dictionary = 8 };
 enum PageKind { Data = 0, Entries = 2 };
 constexpr uint32_t kRows = 4;  // of every data page
-// More bytes than the read that brings the header of the dictionary.
-constexpr int32_t kEntries = 5000;
-static_assert(kEntries * 4 > PageInput::kLookahead);
+// The first read brings the header of the dictionary, but not all of its entries.
+constexpr uint32_t kFirstRead = 64;
+constexpr int32_t kEntries = 40;
+static_assert(kEntries * 4 > kFirstRead);
 
 void Varint(Bytes& out, uint64_t value) {
   while (value > 127) { out.push_back((value & 127) | 128); value >>= 7; }
@@ -64,7 +65,6 @@ Bytes Chunk(std::initializer_list<Bytes> pages) {
 struct Options {
   bool put_off = true;
   size_t step = SIZE_MAX;      // Bytes that one read returns.
-  bool slow = false;           // Widen the first reads, as the scan does when reads are slow.
   std::optional<int32_t> wanted;  // Skip pages whose entries all differ from it.
   std::vector<PageLocation> index;
   Codec codec = Codec::Uncompressed;
@@ -97,14 +97,13 @@ Result Read(const Bytes& chunk, uint32_t rows, uint32_t begin, const Options& op
       filter.predicates.push_back(equal);
       reader.SkipRejectedPages(&filter, kEntries);
     }
-    PageInput input(budget, 0, chunk.size());
+    PageInput input(budget, 0, chunk.size(), kFirstRead);
     reader.StartAt(begin, options.index.empty() ? 0 : input.UseRange(options.index, begin, rows));
     if (options.put_off) input.PutOffDictionary();
     size_t quantum = SIZE_MAX;
     for (uint32_t row = begin; row < rows;) {
       do {
         while (!reader.Prepare(input, quantum)) {
-          if (options.slow) input.WidenProbe(512 << 10);
           while (input.pending()) {
             const auto target = input.read_buffer().first(std::min(options.step, input.read_size()));
             std::memcpy(target.data(), chunk.data() + input.read_offset(), target.size());
@@ -159,10 +158,9 @@ void ReadsOnFirstUse() {
   auto chunk = large;
   for (const auto& page : pages) Append(chunk, page);
   const std::string all = "100 101 102 103; 10 11 12 13; 103 102 101 100; 20 21 22 23; 101 101 102 102";
-  struct Reads { size_t step; bool slow; };
-  for (auto [step, slow] : {Reads{1, false}, {5000, false}, {SIZE_MAX, false}, {SIZE_MAX, true}}) {
+  for (size_t step : {size_t(1), size_t(50), SIZE_MAX}) {
     for (bool indexed : {false, true}) {
-      Options now{.put_off = false, .step = step, .slow = slow}, late{.step = step, .slow = slow};
+      Options now{.put_off = false, .step = step}, late{.step = step};
       if (indexed) now.index = late.index = Index(large, pages);
       CHECK(Read(chunk, 20, 0, now).values == all);
       CHECK(Read(chunk, 20, 0, late).values == all);
@@ -171,20 +169,34 @@ void ReadsOnFirstUse() {
       CHECK(Read(chunk, 20, 5, late).values == "11 12 13" + all.substr(28));
       CHECK(Read(chunk, 20, 18, late).values == "102 102");
       // The first read brings the header of the dictionary and a part of it. No other byte is read twice.
-      CHECK(Read(chunk, 20, 2, late).bytes <= PageInput::kLookahead + chunk.size());
+      CHECK(Read(chunk, 20, 2, late).bytes <= kFirstRead + chunk.size());
       // No page of these rows needs the dictionary.
       const auto last = Chunk({large, pages[0], pages[1], pages[3]});
       if (indexed) now.index = late.index = Index(large, {pages[0], pages[1], pages[3]});
       const auto skipped = Read(last, 12, 5, late), read = Read(last, 12, 5, now);
       CHECK(skipped.values == "11 12 13; 20 21 22 23" && read.values == skipped.values);
       CHECK(read.bytes >= large.size());
-      CHECK(skipped.bytes <= PageInput::kLookahead + last.size() - large.size());
+      CHECK(skipped.bytes <= kFirstRead + last.size() - large.size());
     }
   }
   // A small dictionary comes with its header, and is there before any page asks.
   const auto small = Chunk({DictionaryPage(4), pages[0], pages[1], pages[2]});
   const auto found = Read(small, 12, 5);
   CHECK(found.values == "11 12 13; 103 102 101 100" && found.bytes == small.size());
+}
+
+// The scan makes the first read of a column larger when reads are slow. That
+// must not bring the dictionary that the reader puts off.
+void WidensNoReadOfADictionary() {
+  constexpr int64_t length = 5 * PageInput::kLookahead;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  for (bool put_off : {false, true}) {
+    PageInput input(budget, 0, length);
+    if (put_off) input.PutOffDictionary();
+    CHECK(!input.Prepare());
+    input.WidenProbe(length);
+    CHECK(input.read_size() == (put_off ? PageInput::kLookahead : length));
+  }
 }
 
 void SkipsRejectedPages() {
@@ -234,7 +246,7 @@ void DamagedDictionaries() {
   {
     const auto chunk = Chunk({plain, good});
     auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
-    PageInput input(budget, 0, chunk.size());
+    PageInput input(budget, 0, chunk.size(), kFirstRead);
     input.PutOffDictionary();
     auto read = [&] {
       std::memcpy(input.read_buffer().data(), chunk.data() + input.read_offset(), input.read_size());
@@ -256,6 +268,7 @@ void DamagedDictionaries() {
 
 int main() {
   ReadsOnFirstUse();
+  WidensNoReadOfADictionary();
   SkipsRejectedPages();
   DamagedDictionaries();
 }
