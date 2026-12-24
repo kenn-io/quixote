@@ -1154,7 +1154,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
   if (n.right && !IsFoldableScalar(*n.right)) return false;
   if (n.otherwise && !IsFoldableScalar(*n.otherwise)) return false;
   for (const auto& f : n.fields) {
-    if (!IsFoldableScalar(detail::ExprAccess::Get(f.second))) return false;
+    if (!IsFoldableScalar(*f.second)) return false;
   }
   return true;
 }
@@ -1303,8 +1303,8 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
         std::vector<Expr> wt;
         wt.reserve(node.fields.size());
         for (size_t i = 0; i + 1 < node.fields.size(); i += 2) {
-          wt.push_back(node.fields[i].second);
-          wt.push_back(RewriteUntypedNullExpr(node.fields[i + 1].second, target));
+          wt.push_back(detail::ExprAccess::Share(node.fields[i].second));
+          wt.push_back(RewriteUntypedNullExpr(detail::ExprAccess::Share(node.fields[i + 1].second), target));
         }
         return detail::ExprAccess::SimpleCase(
             detail::ExprAccess::Make(*node.left), std::move(wt),
@@ -1733,7 +1733,7 @@ bool ContainsColumnRef(const detail::ExprNode& node) {
   if (node.right && ContainsColumnRef(*node.right)) return true;
   if (node.otherwise && ContainsColumnRef(*node.otherwise)) return true;
   for (const auto& f : node.fields) {
-    if (ContainsColumnRef(detail::ExprAccess::Get(f.second))) return true;
+    if (ContainsColumnRef(*f.second)) return true;
   }
   return false;
 }

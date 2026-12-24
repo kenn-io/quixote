@@ -1256,7 +1256,7 @@ void CollectColumns(const detail::ExprNode& node, std::set<std::string>& names) 
   if (node.left) CollectColumns(*node.left, names);
   if (node.right) CollectColumns(*node.right, names);
   if (node.otherwise) CollectColumns(*node.otherwise, names);
-  for (const auto& field : node.fields) CollectColumns(detail::ExprAccess::Get(field.second), names);
+  for (const auto& field : node.fields) CollectColumns(*field.second, names);
 }
 
 // What an expression can be in a row where the columns in `nulls` are null. For one that is not Boolean,
