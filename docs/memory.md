@@ -2,7 +2,7 @@
 type: Reference
 title: "Allocation and ownership"
 description: "Query budgets, buffer ownership, export handoff, and MemoryStats accounting rules."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:46:10Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T09:46:10Z" }
 ---
 
 # Allocation and ownership
@@ -53,10 +53,12 @@ descriptors must never share the same resource.
 - `imported_logical_bytes`: declared imported buffer lengths, counted once per
   imported owner across its slices. Separate imports can describe overlapping
   external storage, so this metric makes no claim about physical capacity.
-- `metadata_logical_bytes`: retained budget-state, allocator, allocation-owner,
-  and batch object sizes, plus copied schema descriptors and text lengths. This
-  is logical bookkeeping size, not allocator capacity or RSS. Shared-pointer
-  control blocks, allocator rounding, the ledger itself, and caller-owned input
+- `metadata_logical_bytes`: retained budget-state, allocator, and batch object
+  sizes, plus copied schema descriptors and text lengths. This is logical
+  bookkeeping size, not allocator capacity or RSS. The owner object of each
+  buffer, about 100 bytes, is not in it: with many threads, a count for each
+  buffer costs more time than the number is worth. Shared-pointer control
+  blocks, allocator rounding, the ledger itself, and caller-owned input
   Table/Schema containers are outside these counters. A caller-created Table is
   immutable input metadata. The collecting sink uses a separate budgeted PMR
   descriptor vector and hands its resource to the Table, transferring that
