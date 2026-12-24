@@ -2217,20 +2217,19 @@ void HashTextUsesEveryByte() {
   std::ranges::sort(zeros);
   CHECK(std::ranges::adjacent_find(zeros) == zeros.end());
 
-  // The order of words and of larger steps matters.
-  std::vector<std::string> words;
-  for (const char letter : {'A', 'B', 'C', 'D', 'E', 'F'}) words.emplace_back(8, letter);
-  const auto join = [&] { std::string all; for (int i = 0; i < 3; ++i) for (const auto& w : words) all += w; return all; };
-  const auto hash = HashText(join());
-  for (size_t a = 0; a < words.size(); ++a)
-    for (size_t b = 0; b < a; ++b) {
-      std::swap(words[a], words[b]);
-      CHECK(HashText(join()) != hash);
-      std::swap(words[a], words[b]);
-    }
-  // 48 bytes are read in three parts side by side. Each part has its own place.
-  std::ranges::rotate(words, words.begin() + 2);
-  CHECK(HashText(join()) != hash);
+  // Texts of more than 48 bytes are read in three parts side by side. This one takes that step just once, so
+  // nothing after it hides that two words, or two parts, could change places.
+  std::string text;
+  for (const char letter : {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'}) text.append(8, letter);
+  const auto hash = HashText(text);
+  for (size_t a = 0; a < 8; ++a)
+    for (size_t b = 0; b < a; ++b)
+      for (const size_t words : {1, 2}) {
+        if (words == 2 && (a % 2 || b % 2)) continue;
+        auto other = text;
+        std::swap_ranges(other.begin() + 8 * a, other.begin() + 8 * (a + words), other.begin() + 8 * b);
+        CHECK(HashText(other) != hash);
+      }
 }
 
 // Callers take slots from the low bits and partitions from the high ones. Similar texts must spread over both
