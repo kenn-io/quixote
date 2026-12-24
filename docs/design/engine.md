@@ -302,7 +302,8 @@ A downstream limit stops the stages in its own input subtree.
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
-its unspecified output order. Python accepts nonnegative integers through
+its unspecified output order. A projection right before a limit is computed after
+it, for the rows that are left, so an error in another row is not reported. Python accepts nonnegative integers through
 UINT64_MAX, rejects bool/non-integers, and rejects negative or oversized values.
 Zero validates the full bound plan but skips all preceding execution, source
 claims and data pulls. Downstream reductions still see empty input normally.

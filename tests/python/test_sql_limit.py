@@ -1,0 +1,87 @@
+"""LIMIT is applied before the select list, so that no expression runs for a row that is left out."""
+import os
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+# The text of row 40 is no number.
+T = pa.table({"i": pa.array(range(100), pa.int64()), "g": [k % 10 for k in range(100)], "s": ["x" if k == 40 else str(k) for k in range(100)]})
+N = "CAST(s AS INTEGER)"
+
+
+@pytest.fixture(scope="module", params=["table", "batches", pytest.param("parquet", marks=pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component"))])
+def engines(request, tmp_path_factory):
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        if request.param == "parquet":
+            path = tmp_path_factory.mktemp("limit") / "t.parquet"
+            pq.write_table(T, path, row_group_size=30)
+            session.register("t", str(path))
+        else:
+            session.register("t", T if request.param == "table" else pa.Table.from_batches(T.to_batches(max_chunksize=7)))
+        db.register("t", T)
+        yield session, db
+
+
+def rows(result):
+    return [tuple(row.values()) for row in result.to_pylist()]
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT {N} AS n FROM t LIMIT 10", f"SELECT {N} AS n, i, s || '!' AS u FROM t LIMIT 40", f"SELECT {N} + i AS n FROM t LIMIT 5 OFFSET 7",
+    # Nor for the rows that OFFSET skips.
+    f"SELECT {N} AS n FROM t LIMIT 10 OFFSET 41", f"SELECT {N} AS n FROM t LIMIT 100 OFFSET 98", f"SELECT {N} AS n FROM t LIMIT 5 OFFSET 200",
+    f"SELECT {N} AS n FROM t LIMIT 0",
+    f"SELECT {N} AS n FROM t WHERE g = 3 LIMIT 3", f"SELECT i + 1 AS j, {N} AS n FROM t WHERE i > 40 LIMIT 3",
+    # Through more than one select list, and more than one limit.
+    f"SELECT n + 1 AS m FROM (SELECT {N} AS n, i FROM t) q LIMIT 4", f"SELECT n * 2 AS m FROM (SELECT {N} AS n FROM t LIMIT 20) q LIMIT 3 OFFSET 2",
+    f"SELECT n + 1 AS m FROM (SELECT {N} AS n, g FROM t) q WHERE g < 5 LIMIT 12", f"SELECT upper(u) AS v FROM (SELECT s || 'a' AS u FROM t LIMIT 7 OFFSET 3) q LIMIT 2",
+    # Next to a sort, a grouping, a join and a window.
+    f"SELECT {N} AS n FROM (SELECT * FROM t ORDER BY i DESC) q LIMIT 20", f"SELECT {N} AS n FROM (SELECT s FROM t ORDER BY g, i LIMIT 50) q LIMIT 4",
+    f"SELECT {N} AS n, c FROM (SELECT s, count(*) AS c, min(i) AS m FROM t GROUP BY s ORDER BY m) q LIMIT 30",
+    f"SELECT {N} AS n FROM (SELECT t.s FROM t JOIN t AS u ON t.i = u.i ORDER BY t.i) q LIMIT 6",
+    f"SELECT {N} * r AS n FROM (SELECT s, row_number() OVER (ORDER BY i) AS r FROM t ORDER BY r) q LIMIT 11",
+    f"SELECT i, (SELECT max(n) FROM (SELECT {N} AS n FROM t LIMIT 5) q) AS m FROM t LIMIT 2",
+    f"WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r) SELECT k * 2 AS d FROM r LIMIT 5",
+    f"SELECT * FROM (SELECT {N} AS n FROM t LIMIT 3) a UNION ALL SELECT * FROM (SELECT {N} FROM t LIMIT 2) b",
+])
+def test_rows_that_a_limit_leaves_out_are_not_computed(engines, sql):
+    session, db = engines
+    expected = rows(db.sql(sql).to_arrow_table())
+    assert rows(pa.table(session.sql(sql).collect())) == expected
+    with session.sql(sql).stream() as stream:
+        assert rows(pa.table(stream)) == expected
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT {N} AS n FROM t", f"SELECT {N} AS n FROM t LIMIT 41", f"SELECT {N} AS n FROM t LIMIT 1 OFFSET 40",
+    # What decides about the rows is computed before the limit.
+    f"SELECT i FROM t WHERE {N} < 90 AND i >= 40 LIMIT 5", f"SELECT {N} AS n FROM t ORDER BY n LIMIT 5", f"SELECT sum({N}) AS n FROM t LIMIT 1",
+    f"SELECT DISTINCT {N} AS n FROM t ORDER BY ALL LIMIT 5", f"SELECT {N} AS n, row_number() OVER (ORDER BY {N}) AS r FROM t LIMIT 5",
+])
+def test_errors_that_remain(engines, sql):
+    session, db = engines
+    with pytest.raises(ValueError, match="a string cannot be converted to int32"):
+        session.sql(sql).collect()
+    with pytest.raises(duckdb.ConversionException):
+        db.sql(sql).fetchall()
+
+
+def test_a_limit_reaches_the_sort_below_a_select_list(engines):
+    session, _ = engines
+    result = session.sql("SELECT upper(s) AS u FROM (SELECT s, i FROM t ORDER BY g, i) q LIMIT 3").collect(profile=True)
+    assert rows(pa.table(result)) == [("0",), ("10",), ("20",)]
+    assert "TopK" in [op["name"] for op in result.profile.operators]
+
+
+def test_the_same_with_expressions_in_python(engines):
+    session, _ = engines
+    query = session.sql("SELECT * FROM t").select(qe.col("s").cast(qe.Type.int32).alias("n"), "i")
+    assert rows(pa.table(query.limit(2, offset=41).collect())) == [(41, 41), (42, 42)]
+    assert rows(pa.table(query.limit(30).filter(qe.col("n") > 27).collect())) == [(28, 28), (29, 29)]
+    with pytest.raises(ValueError, match="a string cannot be converted"):
+        query.limit(41).collect()
