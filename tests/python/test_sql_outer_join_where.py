@@ -194,16 +194,33 @@ def test_a_condition_that_can_fail_sees_no_other_rows(session):
         found("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE 10 // a.x > 2")
 
 
-def test_conditions_out_of_or(session):
-    # OR gives a condition on a alone, which the row where x is 0 does not meet. It must not hide the error of that row.
-    sql = "SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON (a.x = 5 AND c.k = 1) OR (a.x = 1 AND c.k = 3) WHERE {} > 1"
-    assert rows(session, sql.format("a.k + a.k")) == [(1,), (1,), (2,)]
+# Each arm of these reads one table besides c, so OR gives a condition on that table alone.
+A_IN_OR, B_IN_OR = "((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3))", "((b.y = 0 AND c.k = 1) OR (b.y = 1 AND c.k = 3))"
+
+
+@pytest.mark.parametrize("kind", ["LEFT", "FULL"])
+def test_conditions_out_of_or_beside_a_condition_that_stays_above(session, kind):
+    sql = f"SELECT a.k FROM a {kind} JOIN b ON a.k = b.k{{}} JOIN c ON {{}} WHERE b.k IS NULL"
+    fails = " AND 10 // a.x > 1"
+    # The one on a goes below the join. That drops the row where x is 0, so it does not if the join tests a.x.
+    assert rows(session, sql.format("", A_IN_OR)) == [(4,), (4,)]
+    assert plan(session, sql.format("", A_IN_OR)).count("table -> filter") == 2
+    with pytest.raises(ValueError, match="division by zero"):
+        rows(session, sql.format(fails, A_IN_OR))
+    # The one on b makes an inner join, which leaves nothing for IS NULL.
+    for on in ("", fails):
+        for condition in (B_IN_OR, f"{A_IN_OR} AND {B_IN_OR}", f"{B_IN_OR} AND {A_IN_OR}"):
+            assert rows(session, sql.format(on, condition)) == []
+
+
+def test_conditions_out_of_or_hide_no_error(session):
+    # An error of WHERE, and one in an arm of OR.
+    sql = f"SELECT a.k FROM a JOIN p ON p.id = a.k LEFT JOIN b ON a.k = b.k JOIN c ON {A_IN_OR} WHERE {{}} > 1"
+    assert rows(session, sql.format("a.k + a.k")) == [(1,), (4,), (4,)]
     with pytest.raises(ValueError, match="division by zero"):
         rows(session, sql.format("10 // a.x"))
-    # It goes below the join also if the condition out of another OR reads both tables and stays above.
-    of_both, of_a = "((a.x > b.y AND c.k = 1) OR (a.k = b.y AND c.k = 3))", "((a.x = 1 AND c.k = 1) OR (a.x = 3 AND c.k = 3))"
-    for on in (f"{of_both} AND {of_a}", f"{of_a} AND {of_both}"):
-        assert rows(session, f"SELECT a.k FROM a LEFT JOIN b ON a.k = b.k AND 10 // a.x > 1 JOIN c ON {on}") == [(1,)]
+    with pytest.raises(ValueError, match="division by zero"):
+        rows(session, "SELECT a.k FROM a LEFT JOIN b ON a.k = b.k JOIN c ON (10 // a.x > 2 AND b.y = 0 AND c.k = 1) OR (a.x = 3 AND b.y = 1 AND c.k = 3)")
 
 
 def test_long_chains_are_planned_in_reasonable_time(session):

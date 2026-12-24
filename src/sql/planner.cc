@@ -883,6 +883,7 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     for (auto& p : preds) (ContainsSubquery(p) ? leftover_preds : own).push_back(std::move(p));
     return FilterRelation(st, std::move(leaves[0]), std::move(own));
   }
+  for (auto& p : preds) p.follows = false;  // Here they all count as written.
   auto waiting = OpenOuterJoins(st, leaves, preds);
   const auto plan_with_waiting = [&](size_t leaf) {
     if (auto conditions = std::exchange(waiting[leaf], std::nullopt))
@@ -946,7 +947,9 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
         for (auto& f : leaf_filters[i].filters) {
           auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
                              Type::Boolean, f.pos);
-          if (IsNonThrowingBound(leaves[i].columns, pb.expr)) factors[i].push_back(std::move(f));
+          if (!IsNonThrowingBound(leaves[i].columns, pb.expr)) continue;
+          f.follows = true;
+          factors[i].push_back(std::move(f));
         }
       }
     }
@@ -1318,6 +1321,21 @@ Outcomes OutcomesWithNulls(const detail::ExprNode& e, const std::set<std::string
   }
 }
 
+// Whether something below the filters of `rel` can fail, so that fewer rows there could hide an error.
+bool CanFailBelow(PlannerState& st, const Relation& rel) {
+  detail::CheckStack();
+  const auto* joins = InputsOf(rel);
+  if (!joins) return !CanSafelyPushFilterOntoLeaf(rel.query);
+  std::vector<ColumnRef> columns;
+  for (const auto& input : joins->inputs) columns.insert(columns.end(), input.columns.begin(), input.columns.end());
+  return std::ranges::any_of(joins->on, [&](const ExprAst& c) { return !IsNonThrowingBound(columns, BindCondition(st, c, columns)); }) ||
+         std::ranges::any_of(joins->using_columns, [&](const std::string& name) {
+           return ResolveColumn(joins->inputs[0].columns, "", name, joins->pos)->type !=
+                  ResolveColumn(joins->inputs[1].columns, "", name, joins->pos)->type;
+         }) ||
+         std::ranges::any_of(joins->inputs, [&](const Relation& input) { return CanFailBelow(st, input); });
+}
+
 // Where conditions on the output of a join go. The join itself may have to keep fewer rows with them.
 struct PlacedConditions {
   JoinInputs source;
@@ -1328,8 +1346,8 @@ struct PlacedConditions {
 // A condition goes below the join `rel` where that gives the same rows and no new error. Those in `later`
 // still have to hold further up, so they only tell which rows the join need not keep. An outer join
 // that keeps none becomes inner joins, which hold the conditions themselves.
-PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vector<ExprAst> preds,
-                                 const std::vector<Expr>& later) {
+PlacedConditions PlaceTogether(PlannerState& st, const Relation& rel, std::vector<ExprAst> preds,
+                               const std::vector<Expr>& later) {
   PlacedConditions out{.source = *rel.inputs};
   auto& [source, below, above] = out;
   std::array<std::set<std::string>, 2> columns;
@@ -1420,6 +1438,21 @@ PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vec
     source = std::move(inner);
   }
   return out;
+}
+
+// The same, but conditions that follow from an OR come after the others in `preds`. They must not hide an
+// error that the others do not hide. So where something can fail, they are placed one after the other,
+// and as soon as one condition has to stay above the join, the rest stays there as well.
+PlacedConditions PlaceConditions(PlannerState& st, const Relation& rel, std::vector<ExprAst> preds,
+                                 const std::vector<Expr>& later) {
+  auto written = std::ranges::find(preds, true, &ExprAst::follows) - preds.begin();
+  if (written == std::ssize(preds) || !CanFailBelow(st, rel)) return PlaceTogether(st, rel, std::move(preds), later);
+  for (;; ++written) {
+    auto placed = PlaceTogether(st, rel, {preds.begin(), preds.begin() + written}, later);
+    if (placed.above.empty() && written < std::ssize(preds)) continue;
+    placed.above.insert(placed.above.end(), preds.begin() + written, preds.end());
+    return placed;
+  }
 }
 
 Relation PlanPlaced(PlannerState& st, const Relation& rel, PlacedConditions placed) {

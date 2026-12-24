@@ -113,6 +113,8 @@ struct ExprAst {
   detail::TreePtr<QueryAst> subquery;
   // Internal physical column binding set during star expansion or decorrelation.
   std::string physical;
+  // Set by the planner on a condition that follows from an OR, which still holds further up. See PlaceConditions.
+  bool follows = false;
   // A Cast node built by the planner with its target type already resolved.
   std::shared_ptr<const Type> resolved_type;
   // Subtree height tracked during parsing to bound recursive traversals and destruction.
