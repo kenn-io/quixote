@@ -2446,6 +2446,14 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
 }
 
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
+  // A sort by the keys of lists ends with a projection that drops them. The limit goes below it, next to the sort,
+  // which then keeps only the first rows.
+  if (input.upstream && !input.upstream->order.empty() && !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
+      input.distinct == BoundPlan::Distinct::None && std::ranges::all_of(input.values, [](const auto& v) { return v->op == Op::Column; })) {
+    auto plan = input;
+    plan.upstream = std::make_shared<BoundPlan>(BindLimit(*input.upstream, rows, offset));
+    return plan;
+  }
   auto plan = StageInput(input);
   plan.row_limit = rows;
   plan.row_offset = offset;
@@ -2492,11 +2500,12 @@ std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const B
   throw EngineError(ErrorCode::Type, "navigation default does not match the input type");
 }
 
-size_t WindowValueColumn(BoundPlan& projected, const Binding& value) {
+// The column of `projected` with this value, which gets one that is called `name` and a number if it has none.
+size_t PrivateColumn(BoundPlan& projected, const Binding& value, const std::string& name) {
   if (value.expr->op == Op::Column) return value.expr->column;
   const auto column = projected.values.size();
   auto hidden = value.field;
-  hidden.name = "_window_" + std::to_string(column);
+  hidden.name = name + std::to_string(column);
   while (std::ranges::any_of(projected.schema.fields, [&](const auto& f) { return f.name == hidden.name; }))
     hidden.name += "_";
   projected.values.push_back(value.expr);
@@ -2510,6 +2519,22 @@ size_t SortColumn(const Schema& schema, const std::string& name) {
   const auto it = std::ranges::find(schema.fields, name, &Field::name);
   if (it == schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown field: " + name);
   return static_cast<size_t>(it - schema.fields.begin());
+}
+
+// Finds the columns of `source` to sort by. A list, struct or map is sorted by its key, for which `projected`,
+// whose first columns are those of `source`, gets a column.
+std::vector<BoundPlan::OrderKey> SortColumns(BoundPlan& projected, const BoundPlan& source, const std::vector<SortKey>& keys) {
+  std::vector<BoundPlan::OrderKey> order;
+  std::vector<size_t> places(source.values.size());
+  for (const auto& key : keys) {
+    const auto column = SortColumn(source.schema, key.name);
+    const auto& field = source.schema.fields[column];
+    auto& place = places[column];
+    if (!field.type.is_nested()) place = column;
+    else if (!place) place = PrivateColumn(projected, {EncodedKey(source.values[column]), {{}, Type::LargeBinary(), field.nullable, {}}}, "_key_");
+    order.push_back({place, key.descending, key.nulls_first});
+  }
+  return order;
 }
 }  // namespace
 
@@ -2552,7 +2577,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
       fn.frame = bound_frame;
     if (navigation || reads_frame || (IsAggregate(node.op) && node.op != Op::CountRows)) {
       auto value = Bind(*node.left, source, false);
-      fn.column = WindowValueColumn(projected, value);
+      fn.column = PrivateColumn(projected, value, "_window_");
       if (navigation) {
         if (node.value < 0) throw EngineError(ErrorCode::Invalid, "negative window offset");
         fn.offset = static_cast<uint64_t>(node.value);
@@ -2603,16 +2628,14 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     window->functions.push_back(std::move(fn));
   }
   CheckNames(result.schema);
-  if (projected.values.size() == source.values.size()) projected = input;
   std::vector<SortKey> keys;
   for (const auto& name : partitions) keys.push_back({name});
   keys.insert(keys.end(), order.begin(), order.end());
+  window->keys = SortColumns(projected, source, keys);
+  if (projected.values.size() == source.values.size()) projected = input;
   if (!keys.empty()) {
-    // Resolve only names visible to the caller, before adding private value columns.
-    auto sorted = BindSort(source, keys);
-    window->keys = sorted.order;
     auto sorted_projection = StageInput(projected);
-    sorted_projection.order = std::move(sorted.order);
+    sorted_projection.order = window->keys;
     projected = std::move(sorted_projection);
   }
   window->partition_keys = partitions.size();
@@ -2763,14 +2786,17 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
 
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "sort requires at least one key");
-  auto plan = StageInput(input);
-  for (const auto& key : keys) {
-    const auto column = SortColumn(input.schema, key.name);
-    if (input.schema.fields[column].type.is_nested())
-      throw EngineError(ErrorCode::Type, "nested sort keys are unsupported");
-    plan.order.push_back({column, key.descending, key.nulls_first});
+  auto projected = StageInput(input);
+  auto result = BindInput(input.schema);
+  auto order = SortColumns(projected, result, keys);
+  if (projected.values.size() == result.values.size()) {
+    projected.order = std::move(order);
+    return projected;
   }
-  return plan;
+  auto sorted = StageInput(projected);
+  sorted.order = std::move(order);
+  result.upstream = std::make_shared<BoundPlan>(std::move(sorted));
+  return result;
 }
 
 ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter) {
