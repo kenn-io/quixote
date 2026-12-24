@@ -87,8 +87,8 @@ uint64_t BatchBytes(const Batch& batch, std::span<const uint32_t> columns, uint6
   return bytes;
 }
 
-// The bytes of these columns in the largest row of a batch.
-uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns) {
+// The bytes of these columns in the largest of `count` rows.
+uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns, uint64_t begin, uint64_t count) {
   uint64_t width = 0;
   for (auto c : columns) {
     const auto& type = batch.schema().fields[c].type;
@@ -96,17 +96,17 @@ uint64_t MaxRowBytes(const Batch& batch, std::span<const uint32_t> columns) {
     uint64_t largest = 0;
     if (type.has_byte_offsets()) {
       // Other threads of the join can wait for this loop, so it makes no calls.
-      auto longest = [&, rows = batch.num_rows()]<class Offset>() {
+      auto longest = [&, first = col.offset + begin]<class Offset>() {
         const auto* offsets = col.offsets.data();
         Offset most = 0;
-        for (uint64_t i = col.offset; i < col.offset + rows; ++i)
+        for (uint64_t i = first; i < first + count; ++i)
           most = std::max<Offset>(most, LoadOffset<Offset>(offsets, i + 1) - LoadOffset<Offset>(offsets, i));
         return static_cast<uint64_t>(most);
       };
       largest = col.offset_width == 8 ? longest.template operator()<int64_t>() : longest.template operator()<int32_t>();
       largest += 1 + col.offset_width;
     } else {
-      for (uint64_t i = 0; i < batch.num_rows(); ++i) largest = std::max(largest, ColumnRangeBytes(type, col, i, 1));
+      for (uint64_t i = begin; i < begin + count; ++i) largest = std::max(largest, ColumnRangeBytes(type, col, i, 1));
     }
     width += largest;
   }
@@ -1805,6 +1805,14 @@ class BuildStore {
     return bytes;
   }
 
+  // The bytes of these columns in the largest build row.
+  uint64_t LargestRow(std::span<const uint32_t> columns) const {
+    uint64_t largest = 0;
+    if (!columns.empty())
+      for (const auto& batch : batches_) largest = std::max(largest, MaxRowBytes(batch, columns, 0, batch.num_rows()));
+    return largest;
+  }
+
   // The end of a run of build rows from `begin`, with at most `most` rows and
   // at most `bytes` bytes unless it is a single row. Each row counts these
   // columns and `extra` bytes. `used` receives the bytes of the run.
@@ -1837,7 +1845,7 @@ class BuildStore {
     return BatchBytes(batch, columns, ref.offset, 1) >= BatchBytes(batch, columns, 0, batch.num_rows()) / 2;
   }
 
-  // The bytes of these columns in the build rows of `pairs`.
+  // The bytes of these columns in the build rows of `pairs`. A pair without one has none.
   uint64_t PairBytes(std::span<const Pair> pairs, std::span<const uint32_t> columns) const {
     const auto& fields = plan_.right.plan->schema.fields;
     uint64_t bytes = 0;
@@ -1847,6 +1855,7 @@ class BuildStore {
         const auto width = type.offset_width();
         bytes += pairs.size() * (1 + width);
         for (auto pair : pairs) {
+          if (pair.right == missing) continue;
           const auto ref = rows_[pair.right];
           const auto& col = views_[size_t(ref.batch) * fields.size() + c];
           const auto row = col.offset + ref.offset;
@@ -1855,6 +1864,7 @@ class BuildStore {
         continue;
       }
       for (auto pair : pairs) {
+        if (pair.right == missing) continue;
         const auto ref = rows_[pair.right];
         bytes += ColumnRangeBytes(type, Columns(batches_[ref.batch])[c], ref.offset, 1);
       }
@@ -2202,6 +2212,47 @@ struct Copied {
   uint64_t largest = 0, pairs = kPairs;  // the largest pair, and how many usually fit
 };
 
+// How many of `pairs` to gather as one batch, at least one. Go by the bytes
+// of these pairs: one long value must not split up all the others. None of them
+// takes more than `largest`.
+size_t FitPairs(const Copied& batch, const BuildStore& store, const Batch& left, std::span<const Pair> pairs,
+                uint64_t share, uint64_t largest) {
+  if (pairs.size() * largest <= share) return pairs.size();
+  const auto size = [&](std::span<const Pair> part) {
+    auto bytes = part.size() * batch.fixed + store.PairBytes(part, batch.right);
+    for (auto c : batch.left) {
+      const auto& type = left.schema().fields[c].type;
+      const auto& col = Columns(left)[c];
+      if (type.has_byte_offsets()) {
+        bytes += part.size() * (1 + col.offset_width);
+        for (auto pair : part)
+          bytes += StringOffset(col, col.offset + pair.left + 1) - StringOffset(col, col.offset + pair.left);
+      } else {
+        for (auto pair : part) bytes += ColumnRangeBytes(type, col, pair.left, 1);
+      }
+    }
+    return bytes;
+  };
+  // Take steps that double until one does not fit, and then halve. So the
+  // work follows the pairs that fit, not all that wait.
+  size_t count = 0;
+  uint64_t used = 0;
+  bool grow = true;
+  for (size_t step = 16; step && count < pairs.size();) {
+    const auto part = pairs.subspan(count, std::min(step, pairs.size() - count));
+    const auto bytes = size(part);
+    if (used + bytes <= share) {
+      used += bytes;
+      count += part.size();
+      if (grow) step *= 2;
+    } else {
+      grow = false;
+      step = part.size() / 2;
+    }
+  }
+  return std::max<size_t>(count, 1);
+}
+
 struct ProbeContext {
   explicit ProbeContext(BudgetResource* r)
       : lookup(r), candidates(r), result(r), selection(r), scratch(r) {}
@@ -2212,7 +2263,10 @@ struct ProbeContext {
   std::optional<Batch> left, pending;
   uint64_t ordinal = 0;
   uint32_t begin = 0, count = 0, lane = 0, probed = 0, next = missing;
-  uint32_t most = kPairs;  // the most rows of a batch
+  // Whether nothing of the range is left, except for `pending`.
+  bool Done() const { return lane == count && result.empty(); }
+  uint32_t most = kPairs;  // the rows of a batch if they are of the usual size
+  uint64_t share = 0, largest = 0;  // the bytes that a batch can take, and that a pair can take
   uint64_t pairs = 0;
   bool matched = false;
   // After the probe a context takes a range of build rows instead of a range
@@ -2254,6 +2308,7 @@ class GraceJoin {
  public:
   GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
       : plan_(plan), budget_(budget), r_(r),
+        probe_bytes_(std::min<uint64_t>(contexts, 8) << 17),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(r), parts_(r),
@@ -2353,7 +2408,7 @@ class GraceJoin {
           owned_ &= col.ChargedTo(*budget_);
           staged_bytes_ += ColumnRangeBytes(batch->schema().fields[c].type, col, 0, batch->num_rows());
         }
-        if (may_settle_ || Pressure(index_bytes_)) {
+        if (may_settle_ || Pressure(index_bytes_ + probe_bytes_)) {
           may_settle_ = MaySettleLater(store, filters);
           spilled_ = !may_settle_;
           if (spilled_) AddPartitions(0);
@@ -2457,7 +2512,7 @@ class GraceJoin {
             p.result.push_back({row, missing});
         }
         if (!p.result.empty()) {
-          const auto count = FitPairs(others_, *probe_frame_, p.result);
+          const auto count = FitPairs(others_, *chunk_, *probe_frame_, p.result, PairShare(), others_.largest);
           if (count < p.result.size()) next = p.result[count].left;
           p.result.resize(count);
           p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *probe_frame_, p.result, q);
@@ -2883,51 +2938,11 @@ class GraceJoin {
 
   void SizePairs(Copied& batch) {
     const auto rows = probe_frame_->num_rows();
-    batch.largest = batch.fixed + batch.build_largest + MaxRowBytes(*probe_frame_, batch.left);
+    batch.largest = batch.fixed + batch.build_largest + MaxRowBytes(*probe_frame_, batch.left, 0, rows);
     const auto typical = batch.fixed + BatchBytes(*probe_frame_, batch.left, 0, rows) / rows +
                          batch.build_bytes / std::max<uint64_t>(chunk_->row_count(), 1);
     // Leave some room, or half of the batches would hand a few pairs over to another one.
     batch.pairs = std::clamp<uint64_t>(PairShare() / 16 * 15 / typical, 1, kPairs);
-  }
-
-  // How many of `pairs` to gather as one batch, at least one. Go by the bytes
-  // of these pairs: one long value must not split up all the others.
-  size_t FitPairs(const Copied& batch, const Batch& left, std::span<const Pair> pairs) const {
-    const auto share = PairShare();
-    if (pairs.size() * batch.largest <= share) return pairs.size();
-    const auto size = [&](std::span<const Pair> part) {
-      auto bytes = part.size() * batch.fixed + chunk_->PairBytes(part, batch.right);
-      for (auto c : batch.left) {
-        const auto& type = left.schema().fields[c].type;
-        const auto& col = Columns(left)[c];
-        if (type.has_byte_offsets()) {
-          bytes += part.size() * (1 + col.offset_width);
-          for (auto pair : part)
-            bytes += StringOffset(col, col.offset + pair.left + 1) - StringOffset(col, col.offset + pair.left);
-        } else {
-          for (auto pair : part) bytes += ColumnRangeBytes(type, col, pair.left, 1);
-        }
-      }
-      return bytes;
-    };
-    // Take steps that double until one does not fit, and then halve. So the
-    // work follows the pairs that fit, not all that wait.
-    size_t count = 0;
-    uint64_t used = 0;
-    bool grow = true;
-    for (size_t step = 16; step && count < pairs.size();) {
-      const auto part = pairs.subspan(count, std::min(step, pairs.size() - count));
-      const auto bytes = size(part);
-      if (used + bytes <= share) {
-        used += bytes;
-        count += part.size();
-        if (grow) step *= 2;
-      } else {
-        grow = false;
-        step = part.size() / 2;
-      }
-    }
-    return std::max<size_t>(count, 1);
   }
 
   InvokeResult BuildChunk(QueryState& q, size_t index, Partition& part, ProbeContext& p, ProfileSlot* op) {
@@ -2940,7 +2955,7 @@ class GraceJoin {
     }
     if (frame_) {
       if (op) build.rows = frame_->num_rows();
-      matches_.build_largest = std::max(matches_.build_largest, MaxRowBytes(*frame_, matches_.right));
+      matches_.build_largest = std::max(matches_.build_largest, MaxRowBytes(*frame_, matches_.right, 0, frame_->num_rows()));
       matches_.build_bytes += BatchBytes(*frame_, matches_.right, 0, frame_->num_rows());
       chunk_->Append(*frame_, p.lookup, q);
       part.build_rows -= frame_->num_rows();
@@ -3048,7 +3063,7 @@ class GraceJoin {
     if (p.candidates.empty()) return InvokeResult::Ready;
     const bool emits = !LeftOnly(plan_.type) && !RightOnly(plan_.type);
     std::span<const Pair> pairs = p.candidates;
-    if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *p.left, pairs));
+    if (emits || plan_.filter) pairs = pairs.first(FitPairs(matches_, *chunk_, *p.left, pairs, PairShare(), matches_.largest));
     const auto taken = pairs.size();
     if (plan_.filter) {
       auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs, q, false);
@@ -3122,6 +3137,7 @@ class GraceJoin {
   const JoinPlan& plan_;
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource* r_;
+  const uint64_t probe_bytes_;  // for a few contexts to probe an index in memory
   const size_t contexts_;
   const bool roomy_;
   size_t building_ = 0, next_build_ = 0, built_ = 0;
@@ -3534,7 +3550,7 @@ class JoinState {
       return result;
     };
     const bool assigned = taken && (taken->left || taken->tail);
-    if (!assigned || taken->pending || taken->lane == taken->count) {
+    if (!assigned || taken->pending || taken->Done()) {
       if (assigned) {
         auto& local = *taken;
         if (local.pending) {
@@ -3554,7 +3570,7 @@ class JoinState {
               }
             }
             if (full) return leave(InvokeResult::OutputBlocked);
-          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs} && (plenty_ || RoomFor(assigned_ - publish_))) {
+          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs} && HasRoom(0)) {
             // An earlier range has yet to publish. Keep this batch for its
             // turn so the context can go on probing.
             parked_rows_ += local.pending->num_rows();
@@ -3565,7 +3581,8 @@ class JoinState {
           }
           local.pending.reset();
         }
-        if (local.lane == local.count) {
+        if (local.Done()) {
+          reserved_ -= local.share;
           local.left.reset();
           local.tail = false;
           if (ordered) {
@@ -3576,7 +3593,7 @@ class JoinState {
           }
           // Other contexts can take the next ranges. Do not let each of them keep
           // its scratch space if that leaves too little for the batches.
-          if (!plenty_ && !RoomFor(assigned_ - publish_ + 1)) locals_[index].reset();
+          if (!plenty_ && !HasRoom(kScratchBytes + share_)) locals_[index].reset();
         }
         wake |= !current_ && left.finished && publish_ == assigned_;
         return leave(InvokeResult::Ready);
@@ -3594,13 +3611,16 @@ class JoinState {
           if (output.op && current_) output.op->ProbeInput(current_->num_rows());
           more = !left.finished || publish_ != assigned_;
         }
-        if (current_ && current_->num_rows())
-          left_bytes_ = BatchBytes(*current_, copied_.left, 0, current_->num_rows()) / current_->num_rows();
-        plenty_ = false;
+        if (current_ && current_->num_rows() && !copied_.left.empty()) {
+          const auto usual = BatchBytes(*current_, copied_.left, 0, current_->num_rows()) / current_->num_rows();
+          plenty_ = plenty_ && usual <= left_bytes_;
+          left_bytes_ = usual;
+        }
         if (!current_ && more) return leave(InvokeResult::Waiting);
         // Every probe range has published, so the matched build rows are final.
         if (!current_) {
           tail_ = true;
+          plenty_ = false;
           ordered = output.ordered_output;
         }
         position_ = 0;
@@ -3614,12 +3634,12 @@ class JoinState {
       // when the channel has room and no ordered window has to retain it.
       const bool membership = !plan_.filter && LeftOnly(plan_.type);
       // All threads write the counter of used memory. Do not read it for each range.
-      if (!plenty_ || assigned_ % 8 == 0)
+      if (!plenty_ || assigned_ % 32 == 0)
         SizeRanges(membership && !ordered && left.max_buffered > 1 && plan_.left.input->shared &&
                    plan_.left.input->shared->coalesce ? SharedResult::kReplayRows : kPairs);
       // The contexts that have a range go on with the next one. So this one can
       // leave the join to them if a further range has no room.
-      if (!plenty_ && assigned_ != publish_ && !RoomFor(assigned_ - publish_ + 1)) {
+      if (!plenty_ && assigned_ != publish_ && !HasRoom(kScratchBytes + share_)) {
         locals_[index].reset();
         wake |= consumed;
         return leave(InvokeResult::Waiting);
@@ -3638,10 +3658,15 @@ class JoinState {
       taken = &local;
       local.ordinal = assigned_++;
       local.most = most_;
+      local.share = share_;
+      reserved_ += share_;
+      local.largest = 0;
+      local.result.clear();
       if (tail_) {
+        uint64_t used;
         local.tail = true;
         local.tail_begin = tail_position_;
-        tail_position_ = std::min<size_t>(matched_build_.size(), tail_position_ + most_);
+        tail_position_ = store_->FitRows(tail_position_, kPairs, share_, copied_.right, copied_.fixed, used);
         local.tail_end = tail_position_;
         local.count = local.lane = 0;
       } else {
@@ -3654,6 +3679,11 @@ class JoinState {
           quantum = std::clamp<uint64_t>(kRangePairs / std::max<size_t>(1, store_->row_count()), 1, kLookup);
         if (membership) quantum = most_;
         local.count = std::min<uint64_t>(quantum, current_->num_rows() - position_);
+        // All rows of such a range go into one batch.
+        if (membership)
+          local.count = std::max<uint64_t>(1, LongestFit(local.count, share_, [&](uint64_t rows) {
+            return rows * copied_.fixed + BatchBytes(*current_, copied_.left, position_, rows);
+          }));
         position_ += local.count;
         if (position_ == current_->num_rows()) current_.reset();
         local.lane = local.probed = 0;
@@ -3670,6 +3700,7 @@ class JoinState {
       local.pending = store_->GatherBuildRange(
           budget_, *resource_, [&](size_t row) { return matched_build_.Test(row); },
           plan_.type == JoinType::RightSemi, local.tail_begin, local.tail_end, local.result, query);
+      local.result.clear();
       return InvokeResult::Ready;
     }
     if (output.op) phase.rows = local.count - local.lane;
@@ -3760,20 +3791,42 @@ class JoinState {
     return progress && std::exchange(window_waiting_, false);
   }
 
-  // Called with mutex_ held. Sets how many rows a batch of the next ranges can
-  // have, up to `rows`, and what a range takes: scratch space and one such
-  // batch. A batch usually takes a small part of the limit. If the rows are too
-  // long for that, it gets fewer of them.
+  // Called with mutex_ held. Sets how many rows and bytes a batch of the next
+  // ranges can have, up to `rows`. A batch of rows of the usual size takes a
+  // small part of the limit. If they are too long for that, it gets fewer.
   void SizeRanges(uint32_t rows) {
+    const auto build_rows = std::max<size_t>(1, store_->row_count());
     if (!sized_) {
-      copied_.build_bytes = store_->AllBytes(copied_.right) / std::max<size_t>(1, store_->row_count());
+      copied_.build_bytes = store_->AllBytes(copied_.right) / build_rows;
+      // Other contexts wait for this loop. With more rows, count the bytes of each match instead.
+      copied_.build_largest = build_rows * copied_.right.size() <= (1 << 18) && !Nested(plan_.right, copied_.right) ?
+          store_->LargestRow(copied_.right) : kUnknown;
+      left_nested_ = Nested(plan_.left, copied_.left);
       sized_ = true;
     }
     const bool emits = tail_ || plan_.filter || !RightOnly(plan_.type);
     const auto width = emits ? copied_.fixed + copied_.build_bytes + (tail_ ? 0 : left_bytes_) : sizeof(Pair);
-    most_ = static_cast<uint32_t>(std::clamp<uint64_t>(Free() / 4 / width, 1, rows));
-    range_bytes_ = sizeof(ProbeContext) + Lookup::kStack + most_ * width;
-    plenty_ = RoomFor(2 * locals_.size());
+    const auto free = Free();
+    most_ = static_cast<uint32_t>(std::clamp<uint64_t>(free / 4 / width, 1, rows));
+    // Matches can repeat a row that is much longer than usual, in all contexts at
+    // once. Leave some room above the usual size, or half of the ranges would
+    // hand over a few rows to another batch. The upper bound also keeps the
+    // offsets of a column within 32 bits.
+    const auto usual = most_ * width;
+    share_ = std::min(kMostBytes, std::max<uint64_t>(usual + usual / 8, free / 4 / locals_.size()));
+    plenty_ = 2 * locals_.size() * (kScratchBytes + usual) <= free / 2;
+  }
+
+  static bool Nested(const JoinChild& side, std::span<const uint32_t> columns) {
+    return std::ranges::any_of(columns, [&](auto c) { return side.plan->schema.fields[c].type.is_nested(); });
+  }
+
+  // How many of these pairs of the range go into one batch.
+  size_t Fit(ProbeContext& p, std::span<const Pair> pairs) const {
+    if (!p.largest)
+      p.largest = copied_.fixed + copied_.build_largest +
+                  (left_nested_ ? kUnknown : MaxRowBytes(*p.left, copied_.left, p.begin, p.count));
+    return FitPairs(copied_, *store_, *p.left, pairs, p.share, p.largest);
   }
 
   uint64_t Free() const {
@@ -3782,9 +3835,9 @@ class JoinState {
     return state.limit > used ? state.limit - used : 0;
   }
 
-  // Whether so many ranges have room at once. That leaves half of the free
-  // memory to the rest of the query.
-  bool RoomFor(uint64_t ranges) const { return ranges * range_bytes_ <= Free() / 2; }
+  // Whether there is room for so many bytes when each range has made another
+  // batch. That leaves half of the free memory to the rest of the query.
+  bool HasRoom(uint64_t bytes) const { return reserved_ + bytes <= Free() / 2; }
 
   ProbeContext& Local(std::size_t i) {
     if (!locals_[i]) locals_[i] = std::allocate_shared<ProbeContext>(
@@ -3871,7 +3924,6 @@ class JoinState {
   void ExpandUnfiltered(ProbeContext& p, const QueryState& query) {
     if (LeftOnly(plan_.type)) return ProbeMembership(p);
     if (RightOnly(plan_.type)) return ProbeRightMembership(p);
-    p.result.clear();
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     while (p.lane < p.count && p.result.size() < p.most) {
       if (p.lane == p.probed) {
@@ -3891,15 +3943,22 @@ class JoinState {
       ++p.lane;
       if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
+    Emit(p, query);
+  }
+
+  // Makes a batch of the first rows in `result`. The others wait for the next call.
+  void Emit(ProbeContext& p, const QueryState& query) {
     if (p.result.empty()) return;
-    MarkMatched(p.result);
-    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result, query);
+    const auto pairs = std::span<const Pair>(p.result).first(Fit(p, p.result));
+    MarkMatched(pairs);
+    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, pairs, query);
+    p.result.erase(p.result.begin(), p.result.begin() + pairs.size());
   }
 
   void Expand(ProbeContext& p, const QueryState& query) {
+    if (!p.result.empty()) return Emit(p, query);
     auto& candidates = p.candidates;
     candidates.clear();
-    p.result.clear();
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     const bool right_only = RightOnly(plan_.type);
     const bool skip_matched = right_only && filter_non_throwing_;
@@ -3921,6 +3980,12 @@ class JoinState {
     }
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
+      if (const auto fit = Fit(p, candidates); fit < candidates.size()) {
+        // Go on with the first one that has no room.
+        p.lane = candidates[fit].left - p.begin;
+        p.next = candidates[fit].right;
+        candidates.resize(fit);
+      }
       auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates, query, false);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
     }
@@ -3950,9 +4015,7 @@ class JoinState {
         p.result.push_back({row, missing});
       p.matched = false;
     }
-    if (p.result.empty()) return;
-    MarkMatched(p.result);
-    p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result, query);
+    Emit(p, query);
   }
 
   std::shared_ptr<BudgetResource> resource_;
@@ -3980,24 +4043,29 @@ class JoinState {
   std::atomic<size_t> membership_insert_tasks_{0}, next_membership_insert_{0}, completed_membership_insert_{0};
   std::atomic<size_t> filter_zero_tasks_{0}, next_filter_zero_{0}, completed_filter_zero_{0};
   std::atomic<size_t> filter_insert_tasks_{0}, next_filter_insert_{0}, completed_filter_insert_{0};
-  std::mutex mutex_;
   bool deferred_keys_ = false;
   bool filter_only_ = false;
   JoinBounds bounds_;
-  std::optional<Batch> current_;
-  uint32_t position_ = 0;
+  // Each range changes these under the lock. They are next to it, so that few
+  // cache lines move to the next context.
+  alignas(64) std::mutex mutex_;
   uint64_t assigned_ = 0, publish_ = 0;
+  uint32_t position_ = 0, most_ = kPairs;
+  uint64_t share_ = 0, reserved_ = 0;  // the sum of `share` over the ranges at work
+  bool plenty_ = false;  // room for each context to hold two usual batches
+  bool window_waiting_ = false;
+  uint64_t parked_rows_ = 0;
+  std::optional<Batch> current_;
   // Ordered output only: a ring with one entry for each range from publish_
   // up to assigned_, so a context need not wait for its turn to publish.
   std::pmr::vector<Parked> window_{resource_.get()};
-  uint64_t parked_rows_ = 0;
-  bool window_waiting_ = false;
   // What the batches of a range copy: `build_bytes` and left_bytes_ are the
   // usual size of the columns whose rows differ. See SizeRanges.
   Copied copied_;
-  bool sized_ = false, plenty_ = false;  // room for each context to hold two batches
-  uint32_t most_ = kPairs;
-  uint64_t left_bytes_ = 0, range_bytes_ = 0;
+  static constexpr uint64_t kUnknown = uint64_t{1} << 48, kMostBytes = (uint64_t{1} << 28) - 1;
+  static constexpr uint64_t kScratchBytes = sizeof(ProbeContext) + Lookup::kStack;
+  bool sized_ = false, left_nested_ = false;
+  uint64_t left_bytes_ = 0;
 };
 
 class SpillableJoinState final : public JoinState {
