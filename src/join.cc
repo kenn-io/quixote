@@ -3,7 +3,7 @@
 #include "nested.h"
 #include "nested_copy.h"
 #include "join_lookup.h"
-#include "range_window.h"
+#include "range_publisher.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "group_hash.h"
@@ -3169,7 +3169,7 @@ class JoinState {
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(plan.filter && std::ranges::all_of(
             plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
-        window_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()) {
+        publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()) {
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
         (RightOnly(plan.type) || plan.schema.fields.empty() || plan.output_columns.empty() ||
@@ -3501,7 +3501,7 @@ class JoinState {
     bool ordered = output.ordered_output && (tail_ || !RightOnly(plan_.type));
     bool consumed = false;
     // Wake the contexts that wait for room in the window once there is some.
-    bool wake = ordered && window_.Publish(output);
+    bool wake = ordered && publisher_.Publish(output);
     auto leave = [&](InvokeResult result) {
       lock.unlock();
       if (wake) query.Wake();
@@ -3512,25 +3512,25 @@ class JoinState {
       if (assigned) {
         if (local.pending) {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-          if (!window_.Add(local.ordinal, local.pending, output, ordered)) return leave(InvokeResult::OutputBlocked);
+          if (!publisher_.Add(local.ordinal, local.pending, output, ordered)) return leave(InvokeResult::OutputBlocked);
         }
         if (local.lane == local.count) {
           local.left.reset();
           local.tail = false;
-          window_.Finish(local.ordinal, ordered);
-          if (ordered) wake |= window_.Publish(output);
+          publisher_.Finish(local.ordinal, ordered);
+          if (ordered) wake |= publisher_.Publish(output);
         }
-        wake |= !current_ && left.finished && window_.Idle();
+        wake |= !current_ && left.finished && publisher_.Idle();
         return leave(InvokeResult::Ready);
       }
-      if (window_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
+      if (publisher_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
       if (!current_ && !tail_) {
         bool more;
         {
           std::lock_guard in(left.mutex);
           current_ = left.TakeBatch(&consumed);
           if (output.op && current_) output.op->ProbeInput(current_->num_rows());
-          more = !left.finished || !window_.Idle();
+          more = !left.finished || !publisher_.Idle();
         }
         if (!current_ && more) return leave(InvokeResult::Waiting);
         // Every probe range has published, so the matched build rows are final.
@@ -3541,10 +3541,10 @@ class JoinState {
         position_ = 0;
       }
       if (tail_ && tail_position_ == matched_build_.size()) {
-        if (!window_.Idle()) return leave(InvokeResult::Waiting);
+        if (!publisher_.Idle()) return leave(InvokeResult::Waiting);
         return leave(FinishProbe(output));
       }
-      local.ordinal = window_.Assign(ordered);
+      local.ordinal = publisher_.Assign(ordered);
       if (tail_) {
         local.tail = true;
         local.tail_begin = tail_position_;
@@ -3821,7 +3821,7 @@ class JoinState {
   std::optional<Batch> current_;
   uint32_t position_ = 0;
   // With ordered output a context need not wait for its turn to publish.
-  RangeWindow window_;
+  RangePublisher publisher_;
 };
 
 class SpillableJoinState final : public JoinState {

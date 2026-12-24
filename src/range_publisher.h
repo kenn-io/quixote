@@ -8,10 +8,10 @@ namespace quixote::detail {
 // to finish, its batches are parked, so the context can go on. The lock of the owner protects all of it.
 //
 // Without `ordered` a batch goes out at once, and only the number of open ranges counts.
-class RangeWindow {
+class RangePublisher {
  public:
   // At most `ranges` are open at once. Contexts stop to add batches while `parked_rows` rows are parked.
-  RangeWindow(size_t ranges, uint64_t parked_rows, std::pmr::memory_resource* resource)
+  RangePublisher(size_t ranges, uint64_t parked_rows, std::pmr::memory_resource* resource)
       : capacity_(ranges), max_parked_rows_(parked_rows), ranges_(resource) {}
 
   // Whether every range is finished and published.
