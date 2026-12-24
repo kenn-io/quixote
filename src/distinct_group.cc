@@ -1204,14 +1204,8 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
               uint64_t lane = 0x9e3779b97f4a7c15ULL;
               if (present) {
                 const Int128 raw = ReadLane(v, ri);
-                if (is_dec) {
-                  val = static_cast<int64_t>(raw);
-                  if (val != raw) throw EngineError(ErrorCode::Invalid, "group key overflow");
-                } else if (is_float) {
-                  val = expr.type == Type::Float32 ? FloatKey(Float32Value(raw)) : FloatKey(FloatValue(raw, expr.type));
-                } else {
-                  val = static_cast<int64_t>(raw);
-                }
+                val = !is_float ? Lane64(raw, expr.type)
+                      : expr.type == Type::Float32 ? FloatKey(Float32Value(raw)) : FloatKey(FloatValue(raw, expr.type));
                 lane = DistinctNumericLaneHash(val, true);
               }
               w.tile_keys[r * K + c] = val;
@@ -1357,15 +1351,8 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
             if (!present) continue;
             ++valid_count;
             const Int128 raw = ReadLane(v, ri);
-            int64_t val = 0;
-            if (is_dec) {
-              val = static_cast<int64_t>(raw);
-              if (val != raw) throw EngineError(ErrorCode::Invalid, "distinct key overflow");
-            } else if (is_float) {
-              val = expr.type == Type::Float32 ? FloatKey(Float32Value(raw)) : FloatKey(FloatValue(raw, expr.type));
-            } else {
-              val = static_cast<int64_t>(raw);
-            }
+            const int64_t val = !is_float ? Lane64(raw, expr.type)
+                                : expr.type == Type::Float32 ? FloatKey(Float32Value(raw)) : FloatKey(FloatValue(raw, expr.type));
             w.tile_val64[r] = val;
             const uint64_t base_h = K ? w.tile_key_hash[r] : 0;
             const uint64_t h = MixDistinctHash64(DistinctStepHash(base_h, DistinctNumericLaneHash(val, true)));

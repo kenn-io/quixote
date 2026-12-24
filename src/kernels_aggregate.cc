@@ -255,6 +255,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   if (!rows) return;
   if (plan.values.size() == 2 && AccumulateConditionalTotal(
       scratch, plan, input, begin, count, selection, state, decimals, Evaluate)) return;
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   struct CachedColumnSum {
     std::size_t col;
     uint64_t sum;
@@ -375,9 +376,10 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         KeepNumbers(expr, v, rows, selection, {}, &accumulator, 0, {&decimals[c], 0});
         continue;
       }
+      auto* wide = WideAggregate(expr) ? &decimals[c] : nullptr;
+      if (AccumulateLanes(expr, v, rows, selection, {nullptr, &accumulator, 0, wide, 0, scratch.aggregate_storage})) continue;
       for (size_t r = 0; r < rows; ++r)
-        AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
-                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
+        AccumulateExtended(expr, v, selection ? (*selection)[r] : r, accumulator, wide, scratch.aggregate_storage);
       continue;
     }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {

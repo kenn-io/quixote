@@ -446,6 +446,10 @@ class Parser {
   }
 
   StatementBody ParseStatementBody() {
+    // Per statement, not per clause: a grouping key that contains a subquery
+    // with its own GROUP BY must not reset the enclosing statement's counts.
+    grouping_nodes_ = 0;
+    parse_work_ = 0;
     if (AtKw("explain")) return ParseExplain();
     if (AtKw("create")) return ParseCreate();
     if (AtKw("drop")) return ParseDrop();
@@ -967,6 +971,27 @@ class Parser {
   }
 
   static constexpr size_t kMaxGroupingSets = 1024;
+  // A ROLLUP, CUBE or GROUPING SETS limits the number of sets, but a wide tuple
+  // or a cross product copies its keys into every set, and a single key can be a
+  // large expression. sql_max_grouping_nodes (sql/ast.h) caps the total
+  // expression nodes a GROUP BY materializes; counting nodes, not keys, also
+  // bounds one big key copied into many sets. Snapshot it once on the parsing
+  // thread so a test that lowers it reaches the rejection with small inputs.
+  const size_t max_grouping_nodes_ = sql_max_grouping_nodes;
+
+  // The nodes in an expression, counting a subquery as many so a grouping key
+  // that hides one is charged for it (subqueries in grouping sets are rejected
+  // later, but the copy happens while parsing).
+  static size_t KeyNodes(const ExprAst& e) {
+    size_t n = e.subquery ? 256 : 1;
+    for (const auto& a : e.args) n += KeyNodes(a);
+    if (e.filter) n += KeyNodes(*e.filter);
+    if (e.window) {
+      for (const auto& part : e.window->partition_by) n += KeyNodes(part);
+      for (const auto& ord : e.window->order_by) n += KeyNodes(ord.expr);
+    }
+    return n;
+  }
 
   // Parses one item inside ROLLUP(...), CUBE(...), or GROUPING SETS(...):
   // (), (e1, e2, ...), or a single expression (including parenthesized expressions like (a + 1) * 2).
@@ -1002,6 +1027,12 @@ class Parser {
     return {ParseExpr()};
   }
 
+  size_t grouping_nodes_ = 0;
+  void CountGroupingKeys(const std::vector<ExprAst>& keys, const Position& p) {
+    for (const auto& key : keys) grouping_nodes_ += KeyNodes(key);
+    if (grouping_nodes_ > max_grouping_nodes_) Fail(p, "GROUP BY expands to too many grouping keys");
+  }
+
   std::vector<std::vector<ExprAst>> ParseGroupingElement(bool& has_sets) {
     DepthGuard guard(depth_, Peek().pos);
     const Position p = Peek().pos;
@@ -1025,6 +1056,7 @@ class Parser {
           for (size_t i = 0; i < k; ++i) {
             gs.insert(gs.end(), elems[i].begin(), elems[i].end());
           }
+          CountGroupingKeys(gs, p);
           out.push_back(std::move(gs));
         }
       } else {
@@ -1038,6 +1070,7 @@ class Parser {
               gs.insert(gs.end(), elems[i].begin(), elems[i].end());
             }
           }
+          CountGroupingKeys(gs, p);
           out.push_back(std::move(gs));
         }
       }
@@ -1068,6 +1101,7 @@ class Parser {
             Fail(p, "GROUPING SETS exceeds maximum grouping sets limit (1024)");
           }
           out.push_back(ParseGroupingTuple());
+          CountGroupingKeys(out.back(), p);
         }
       } while (MatchSym(","));
       ExpectSym(")");
@@ -1111,6 +1145,7 @@ class Parser {
         for (const auto& rhs : el) {
           std::vector<ExprAst> combined = lhs;
           combined.insert(combined.end(), rhs.begin(), rhs.end());
+          CountGroupingKeys(combined, p);
           next.push_back(std::move(combined));
         }
       }
@@ -2088,10 +2123,20 @@ class Parser {
     return e;
   }
 
+  // A healthy parse does one primary per operand, so O(tokens) in all. A grammar
+  // path that re-parses the same text (a grouping tuple whose parenthesized
+  // expression continues) can be exponential; this stops it long before it
+  // exhausts time, without affecting any statement a person would write.
+  size_t parse_work_ = 0;
+  void CountParseWork(const Position& p) {
+    if (++parse_work_ > 64 * tokens_.size() + 4096) Fail(p, "SQL statement is too complex to parse");
+  }
+
   ExprAst ParsePrimary() {
     DepthGuard guard(depth_, Peek().pos);
     const auto& t = Peek();
     const Position p = t.pos;
+    CountParseWork(p);
 
     if (t.kind == TokKind::Number) {
       ExprAst e;

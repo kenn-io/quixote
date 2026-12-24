@@ -3,6 +3,7 @@
 #include "kernels.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -95,9 +96,30 @@ inline Int128 ReadLane(const Vector& v, uint64_t i) {
       return LoadLane<int64_t>(v, i);
   }
 }
+[[noreturn]] void ThrowTooLarge(const Type& decimal);
+// The 64 bits that a number of up to 64 bits, or a decimal of up to 18 digits, is stored in. Use this
+// wherever a lane of such a type is cut to 64 bits. A decimal column from Arrow is taken without a look at
+// its values, so one of them can be larger than its type allows, and its low bits are another number.
+inline int64_t Lane64(Int128 lane, const Type& type) {
+  const auto low = static_cast<int64_t>(lane);
+  if (low != lane && type.id() == TypeId::Decimal128) [[unlikely]] ThrowTooLarge(type);
+  return low;
+}
 inline bool IsValid(const Vector& value, uint64_t row) noexcept {
   return !value.validity || bits::GetBit(value.validity, value.offset + row);
 }
+// The rows of one block of a batch: `count` from `begin` on, or those in `selected`.
+struct LaneRows {
+  uint64_t begin, count;
+  const uint32_t* selected;
+  uint64_t operator[](uint64_t i) const { return selected ? selected[i] : begin + i; }
+};
+// Small, because blocks lie on the stack, under expressions that can be nested deeply; see stack_guard.h.
+inline constexpr uint64_t kLaneBlock = 256;
+using LaneBlock = std::array<int64_t, kLaneBlock>;
+// Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
+// A lane of a UInt64 has its bits.
+void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
@@ -136,6 +158,19 @@ void MergeCollected(const BoundExpr&, Accumulator& state, AggregateStorage& stor
 // `kept`, where a caller has one for the storage, lets ANY_VALUE share strings.
 void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&,
                         KeptStrings* kept = nullptr);
+// The states of the rows of a batch: that of row r is states[ids[r] * stride], and its wide part, for a
+// WideAggregate, wide[ids[r] * wide_stride]. Without `ids`, all rows have the first.
+struct RowStates {
+  const uint32_t* ids;
+  Accumulator* states;
+  size_t stride;
+  DecimalSum* wide;
+  size_t wide_stride;
+  AggregateStorage& storage;
+};
+// AccumulateExtended for all rows of a batch, or of a selection, in one loop for the operator. Returns false,
+// and has done nothing, for an operator or a type that has no such loop.
+bool AccumulateLanes(const BoundExpr&, const Vector&, uint64_t rows, Selection, const RowStates&);
 void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage&, const Accumulator&,
                    const DecimalSum*, const AggregateStorage&, KeptStrings* kept = nullptr);
 inline bool AggregateValid(Op op, const Accumulator& a) {
