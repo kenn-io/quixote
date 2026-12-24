@@ -64,13 +64,38 @@ def test_what_never_ends_still_gives_its_first_rows(session, first, level):
     assert session.execute(sql, tables={k: v for k, v in tables.items() if k in first}).to_arrow().to_pylist() == [{"x": 1, "y": 2}]
 
 
+# Only the second branch has a text that is not a number.
+FAILS_LATE = "SELECT x, y FROM t UNION ALL SELECT x, CAST(s AS BIGINT) AS y FROM (SELECT 1::BIGINT AS x, 'text' AS s FROM t) u"
+
+
 def test_what_a_limit_does_not_read_cannot_fail(session):
-    # Only the second branch has a text that is not a number, and nobody needs it.
-    first = "SELECT x, y FROM t UNION ALL SELECT x, CAST(s AS BIGINT) AS y FROM (SELECT 1::BIGINT AS x, 'text' AS s FROM t) u"
-    sql = chain(TWICE, "SELECT * FROM {c} LIMIT 1", 9).replace("SELECT x, y FROM t)", first + ")")
+    sql = chain(TWICE, "SELECT * FROM {c} LIMIT 1", 9).replace("SELECT x, y FROM t)", FAILS_LATE + ")")
     assert rows(session, sql) in ([(1, 2)], [(3, 4)])
     with pytest.raises(ValueError, match="invalid cast"):
         rows(session, sql.replace(" LIMIT 1", ""))
+
+
+ENDLESS = "WITH RECURSIVE r AS (SELECT 1::BIGINT AS x, 2::BIGINT AS y UNION ALL SELECT x, y FROM r) SELECT * FROM r"
+
+
+@pytest.mark.parametrize("last", [
+    "SELECT x FROM {c} GROUP BY x LIMIT 1", "SELECT x FROM (SELECT x, count(*) AS n FROM {c} GROUP BY x) LIMIT 1",
+], ids=["groups", "groups with an unread count"])
+def test_groups_that_a_limit_stops(session, last):
+    assert rows(session, chain(TWICE, last, 9).replace("SELECT x, y FROM t)", ENDLESS + ")")) == [(1,)]
+
+
+def test_branches_that_never_run(session):
+    # They would read all of c0, which fails in its second half. Only the first row of it is needed.
+    never = "SELECT x FROM (SELECT x FROM n LIMIT 0)"
+    last = f", n AS (SELECT max(y) AS x FROM {{c}}) SELECT y FROM c0 UNION ALL {never} UNION ALL {never} LIMIT 1"
+    for levels in range(5, 10):
+        assert rows(session, chain(TWICE, last, levels).replace("SELECT x, y FROM t)", FAILS_LATE + ")")) in ([(2,)], [(4,)])
+
+
+def test_a_subquery_with_too_many_rows(session):
+    with pytest.raises(ValueError, match="more than one row"):
+        rows(session, chain(TWICE, "SELECT (SELECT x FROM {c}) AS x", 9).replace("SELECT x, y FROM t)", ENDLESS + ")"))
 
 
 def joins(session, sql):

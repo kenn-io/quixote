@@ -447,6 +447,7 @@ class SharedPlanner {
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
                          (use.repeated >= kRepeated && use.sure == Sure::Values))));
       const bool in_full = use.share || use.sure != Sure::Nothing;
+      const size_t scope = use.runs ? use.scope : NewScope(use.scope);
       size_t place = 0;  // of an input: left, right, or what a recursion keeps
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
@@ -460,8 +461,9 @@ class SharedPlanner {
           upstream.streams_to_union = true;
         upstream.repeated = std::max(upstream.repeated, use.share ? size_t{0} : use.repeated);
         ++upstream.reads;
-        const bool all = !StopsItsInput(node) && (in_full || ReadsAll(node, place));
-        Read(upstream, MayNotRun(node, place, in_full) ? NewScope(use.scope) : use.scope,
+        // More than one row for `single_row` is an error, which ends the query.
+        const bool all = !StopsItsInput(node) && !node.plan->single_row && (in_full || ReadsAll(node, place));
+        Read(upstream, MayNotRun(node, place, in_full) ? NewScope(scope) : scope,
              !all ? Sure::Nothing : NeedsValues(node, input) ? Sure::Values : Sure::Rows);
         ++place;
       });
@@ -548,9 +550,11 @@ class SharedPlanner {
     // How many nodes read it, and how many nodes with several readers there are in a row, one
     // inside the other, from the last shared one down to this one.
     size_t reads = 0, repeated = 0;
-    // What one of them takes in full whenever something in `scope` runs, which has all of them.
-    Sure sure = Sure::Nothing;
+    // All readers are in `scope`. Whether one of them is sure to run when that does, and what one of
+    // those is sure to take in full.
     size_t scope = SIZE_MAX;
+    bool runs = false;
+    Sure sure = Sure::Nothing;
     JoinChild result;
   };
   // Whether a node that runs may end without a row of the input at this place. The left side of a join
@@ -565,9 +569,8 @@ class SharedPlanner {
   static bool ReadsAll(const QueryData& node, size_t place) {
     if (node.IsRecursion()) return place > 0;
     if (node.right) return node.input->join ? place == 1 : node.input->set_op->kind != SetKind::UnionAll;
-    const auto collects = [](const BoundPlan& plan) {
-      return (plan.aggregate && plan.distinct == BoundPlan::Distinct::None) || !plan.order.empty();
-    };
+    // With keys, a LIMIT above can stop a grouping as soon as it has enough groups.
+    const auto collects = [](const BoundPlan& plan) { return (plan.aggregate && plan.keys.empty()) || !plan.order.empty(); };
     return collects(*node.plan) && !collects(*node.left->plan);
   }
   // A scope is a part of the query that may not run, inside another. The query itself has number 0.
@@ -580,8 +583,13 @@ class SharedPlanner {
     auto common = scope;
     for (auto other = use.scope == SIZE_MAX ? scope : use.scope; common != other;)
       (common > other ? common : other) = outer_scopes_[std::max(common, other)];
-    if (common != std::exchange(use.scope, common)) use.sure = Sure::Nothing;
-    if (scope == common) use.sure = std::max(use.sure, sure);
+    if (common != std::exchange(use.scope, common)) {
+      use.runs = false;
+      use.sure = Sure::Nothing;
+    }
+    if (scope != common) return;
+    use.runs = true;
+    use.sure = std::max(use.sure, sure);
   }
   std::vector<size_t> outer_scopes_{0};
   const Kept& kept_;
