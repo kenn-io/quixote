@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: MIT
+// A scan with hidden rows gives what the same file gives when it is written without them.
+#include <algorithm>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "check.h"
+#include "parquet_files.h"
+#include "quixote/error.h"
+#include "quixote/parquet.h"
+#include "quixote/profile.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include "test_platform.h"
+
+using namespace quixote;
+using namespace quixote::test;
+
+namespace {
+constexpr int64_t kRows = 12000, kSplit = 5000;
+
+// Which rows are hidden, once for SQL and once for C++.
+struct Pattern { std::string sql; bool (*hidden)(int64_t id); };
+#define QUIXOTE_PATTERN(expr) Pattern{#expr, [](int64_t id) { return expr; }}
+const Pattern kPatterns[] = {
+    QUIXOTE_PATTERN(id < 1),
+    QUIXOTE_PATTERN(id >= 11999),
+    QUIXOTE_PATTERN((id - 3000) * (id - 5999) <= 0),  // A row group.
+    QUIXOTE_PATTERN((id - 2700) * (id - 10100) <= 0),
+    QUIXOTE_PATTERN(id * 7919 % 100 < 1),
+    QUIXOTE_PATTERN(id * 7919 % 331 < 1),
+    QUIXOTE_PATTERN(id % 2 < 1),
+    QUIXOTE_PATTERN((id - id % 37) * 7919 % 1000 < 400),
+    QUIXOTE_PATTERN(id % 4999 > 0),
+    QUIXOTE_PATTERN(id >= 0),
+};
+
+// For one large group, whose parts begin at multiples of 12,500 with 16 threads and of 50,000 with 4.
+const Pattern kBorders = QUIXOTE_PATTERN(((id + 700) % 12500 - 1400) * (id * 7919 % 100 - 1) < 0);
+
+// The hidden rows among those from `first` to `last`, counted from `first`. Some ranges touch.
+std::vector<RowRange> Hidden(const Pattern& pattern, int64_t first, int64_t last) {
+  std::vector<RowRange> ranges;
+  for (auto id = first; id < last; ++id) {
+    if (!pattern.hidden(id)) continue;
+    const auto row = static_cast<uint64_t>(id - first);
+    if (!ranges.empty() && ranges.back().end == row && id % 100) ++ranges.back().end;
+    else ranges.push_back({row, row + 1});
+  }
+  return ranges;
+}
+
+// A hidden row differs from the others in every column but `id` and `g`, and a CAST of x, y or big fails on it.
+std::string Data(std::string_view hidden, int64_t first, int64_t last, bool without) {
+  const std::string where = without ? " WHERE NOT gone" : "";
+  return "WITH r AS (SELECT range AS id FROM range(" + std::to_string(first) + ", " + std::to_string(last) + ")),"
+      " f AS (SELECT id, " + std::string(hidden) + " AS gone FROM r),"
+      " lists AS (SELECT id, list(v ORDER BY v) AS l FROM (SELECT id, CASE WHEN gone THEN -1 ELSE id END AS v FROM f"
+      "   UNION ALL SELECT id, id + 1 FROM f UNION ALL SELECT id, 7 FROM f WHERE id % 5 = 0) GROUP BY id)"
+      " SELECT f.id, id_group AS g,"
+      " CASE WHEN gone THEN -5 WHEN f.id % 11 = 0 THEN NULL ELSE f.id * 7919 % 1000 END AS k,"
+      " CASE WHEN gone THEN 'abc' ELSE CAST(f.id % 7 AS VARCHAR) END AS x,"
+      " CASE WHEN gone THEN 'abc' || CAST(f.id AS VARCHAR) ELSE CAST(f.id * 3 AS VARCHAR) END AS y,"
+      " CASE WHEN gone THEN 5000000000 + f.id % 3 ELSE f.id % 50 END AS big,"
+      " CASE WHEN gone THEN 'hidden' ELSE 'tag' || CAST(f.id % 13 AS VARCHAR) END AS s,"
+      " CASE WHEN gone THEN 'hidden' || CAST(f.id AS VARCHAR) ELSE 'text' || CAST(f.id * 31 AS VARCHAR) END AS w,"
+      " CAST(CASE WHEN gone THEN 77777 ELSE f.id % 997 END AS DECIMAL(12, 2)) AS p,"
+      " CAST(CASE WHEN gone THEN 77 ELSE f.id % 50 END AS DECIMAL(12, 2)) AS q,"
+      " CASE WHEN gone THEN -1e9 ELSE CAST(f.id AS DOUBLE) / 3 END AS d,"
+      " l,"
+      " struct_pack(n := CASE WHEN gone THEN -1 ELSE f.id END, t := CASE WHEN gone THEN 'hidden' ELSE 'in' END) AS st"
+      " FROM (SELECT id, gone, id - id % 7 AS id_group FROM f) f JOIN lists ON f.id = lists.id" + where + " ORDER BY f.id";
+}
+
+const char* const kQueries[] = {
+    // Without a filter.
+    "SELECT count(*) FROM t",
+    "SELECT count(*), sum(id), sum(k), count(k), min(k), max(id), min(d) FROM t",
+    "SELECT CAST(sum(p) AS DOUBLE), CAST(sum(p * q) AS DOUBLE), max(w), max(s), min(s) FROM t",
+    "SELECT sum(length(w)), sum(length(s)), max(length(y)) FROM t",
+    "SELECT sum(strlen(w)), sum(strlen(s)), max(strlen(y)) FROM t",
+    "SELECT sum(strlen(w)), sum(strlen(s)) FROM t WHERE k < 500 AND strlen(x) = 1",
+    "SELECT id, g, k, x, y, big, s, w, CAST(p AS DOUBLE), d, len(l), l[1], st.n, st.t FROM t ORDER BY id",
+    "SELECT sum(CAST(x AS BIGINT)), sum(CAST(y AS BIGINT)), max(CAST(CAST(big AS INTEGER) AS BIGINT)) FROM t",
+    "SELECT id, CAST(y AS BIGINT) FROM t",
+    // A condition of every kind.
+    "SELECT count(*), sum(id) FROM t WHERE CAST(x AS INTEGER) > 3",
+    "SELECT count(*), sum(id) FROM t WHERE CAST(y AS INTEGER) % 5 = 1",
+    "SELECT count(*), sum(id) FROM t WHERE CAST(big AS INTEGER) < 20",
+    "SELECT id, w FROM t WHERE s LIKE 'tag1%' AND CAST(x AS INTEGER) = 2",
+    "SELECT id, w, d FROM t WHERE s <> 'tag3' AND k < 40",
+    "SELECT id, s FROM t WHERE w LIKE '%9%' AND s NOT LIKE '%2%'",
+    "SELECT count(*), sum(k) FROM t WHERE s = 'tag5' OR k < 100",
+    "SELECT count(*), sum(id) FROM t WHERE k IS NULL",
+    "SELECT count(*), sum(id) FROM t WHERE k IS NOT NULL AND id BETWEEN 2500 AND 9500 AND k IN (1, 2, 3, 77, 912, 913)",
+    "SELECT count(*), sum(id) FROM t WHERE big IN (1, 5, 7, 49)",
+    "SELECT count(*), sum(id) FROM t WHERE k > d",
+    "SELECT count(*), sum(id) FROM t WHERE length(w) > 8",
+    "SELECT id, l[1], st.t FROM t WHERE len(l) = 3 AND st.n % 3 = 1",
+    // Sums that read the filter together with the values.
+    "SELECT CAST(sum(p * q) AS DOUBLE) FROM t WHERE id >= 1000 AND id < 9000 AND p BETWEEN 10 AND 500 AND q < 24",
+    "SELECT sum(k) FROM t WHERE id < 9000",
+    "SELECT s, x, CAST(sum(p) AS DOUBLE), CAST(sum(p * q) AS DOUBLE), avg(d), count(*) FROM t WHERE id <= 11000 GROUP BY s, x",
+    // The best rows, where a hidden row would often win.
+    "SELECT id, k FROM t ORDER BY k NULLS LAST, id LIMIT 7",
+    "SELECT id, k, w, s FROM t ORDER BY k DESC NULLS FIRST, id LIMIT 7 OFFSET 2",
+    "SELECT id, w, x, l[1], st.n FROM t ORDER BY w LIMIT 5",
+    "SELECT id, w, y, d FROM t ORDER BY id LIMIT 3",
+    "SELECT id, d FROM t ORDER BY d LIMIT 3",
+    "SELECT id, w, y FROM t WHERE s <> 'tag5' AND CAST(x AS INTEGER) < 6 ORDER BY k NULLS LAST, id LIMIT 5",
+    // Groups.
+    "SELECT g, count(*), sum(id) FROM t GROUP BY g",
+    "SELECT g, CAST(sum(q) AS DOUBLE) FROM t GROUP BY g HAVING sum(q) > 170",
+    "SELECT s, count(DISTINCT k), min(w) FROM t GROUP BY s",
+    "SELECT DISTINCT x FROM t",
+    "SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY id) * k AS r FROM t)",
+    // Joins with hidden keys on either side. `u` has all rows.
+    "SELECT count(*), sum(a.id) FROM t a JOIN t b ON a.id = b.id WHERE b.k < 100",
+    "SELECT count(*), sum(u.v) FROM t JOIN u ON t.id = u.id",
+    "SELECT count(*), count(t.k), sum(u.v) FROM u LEFT JOIN t ON u.id = t.id",
+    "SELECT count(*), sum(v) FROM u WHERE id IN (SELECT id FROM t)",
+    "SELECT count(*), sum(v) FROM u WHERE v > 11 AND id IN (SELECT id FROM t WHERE k < 300)",
+    "SELECT count(*), sum(v) FROM u WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.id = u.id)",
+    "SELECT count(*), sum(id) FROM t WHERE g IN (SELECT g FROM t WHERE k < 5)",
+    "SELECT a.g, count(*), CAST(sum(a.q) AS DOUBLE) FROM t a JOIN (SELECT g FROM t GROUP BY g HAVING sum(q) > 170) b ON a.g = b.g GROUP BY a.g",
+    "SELECT count(*), sum(id) FROM (SELECT id FROM t WHERE k < 500 UNION ALL SELECT id FROM t)",
+    "SELECT count(*) FROM (SELECT id FROM t LIMIT 100)",
+};
+bool Has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
+
+// What the scans of a query say about the rows they have read.
+std::pair<uint64_t, uint64_t> ScannedRows(const QueryProfile& profile) {
+  uint64_t in = 0, out = 0;
+  for (const auto& op : profile.operators)
+    if (op.name == "ParquetScan") in += op.rows_in, out += op.rows_out;
+  return {in, out};
+}
+
+struct Answer { std::vector<std::string> rows; std::pair<uint64_t, uint64_t> scanned; };
+Answer Ask(Session& session, std::string_view sql, ExecutionOptions options = {}) {
+  options.profile = true;
+  try {
+    const auto table = session.Sql(std::string(sql)).Collect(options);
+    Answer answer{Rows(table), ScannedRows(*table.profile())};
+    // Only a sort at the end promises an order.
+    if (sql.rfind("ORDER BY") == std::string_view::npos || sql.rfind("ORDER BY") < sql.rfind(')'))
+      std::ranges::sort(answer.rows);
+    return answer;
+  } catch (const std::exception& error) {
+    throw std::runtime_error(std::string(sql) + ": " + error.what());
+  }
+}
+int differences = 0;
+void Expect(const Answer& got, const Answer& want, std::string_view sql, std::string_view what) {
+  // A limit can stop a scan earlier or later.
+  if (got.rows == want.rows && (Has(sql, "LIMIT") || got.scanned == want.scanned)) return;
+  const auto first = [](const Answer& a) { return a.rows.empty() ? "nothing" : a.rows.front(); };
+  const auto text = [&](const Answer& a) {
+    return std::to_string(a.rows.size()) + " rows, " + std::to_string(a.scanned.first) + " in, " +
+        std::to_string(a.scanned.second) + " out, first " + first(a);
+  };
+  ++differences;
+  std::cerr << sql << " with " << what << ": " << text(got) << ", instead of " << text(want) << '\n';
+}
+
+class Folder {
+ public:
+  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-hidden");
+  ~Folder() {
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+  }
+  std::string Write(Session& session, const std::string& sql, ParquetWriteOptions options = {.row_group_rows = 3000, .page_rows = 500}) {
+    const auto path = (dir / ("f" + std::to_string(files_++) + ".parquet")).string();
+    WriteParquet(session.Sql(sql), path, options);
+    return path;
+  }
+
+ private:
+  int files_ = 0;
+};
+
+const std::string kOther = "SELECT range AS id, range % 17 AS v FROM range(0, 12000)";
+
+void EveryQueryLeavesThemOut() {
+  Folder folder;
+  Session one(MakeTestRuntime({1, 1, 512 << 20})), four(MakeTestRuntime({4, 2, 512 << 20}));
+  for (const auto& pattern : kPatterns) {
+    const auto whole = folder.Write(four, Data(pattern.sql, 0, kRows, false));
+    const auto left = folder.Write(four, Data(pattern.sql, 0, kSplit, false), {.row_group_rows = 400, .page_rows = 100});
+    const auto right = folder.Write(four, Data(pattern.sql, kSplit, kRows, false), {.row_group_rows = 400, .page_rows = 100});
+    const auto without = folder.Write(four, Data(pattern.sql, 0, kRows, true));
+    const std::vector<ParquetFile> single{{.path = whole, .hidden = Hidden(pattern, 0, kRows)}};
+    const std::vector<ParquetFile> both{{.path = left, .hidden = Hidden(pattern, 0, kSplit)},
+                                        {.path = right, .hidden = Hidden(pattern, kSplit, kRows)}};
+    for (auto* session : {&one, &four}) {
+      session->Execute("CREATE OR REPLACE TABLE u AS " + kOther);
+      session->RegisterQuery("t", ScanParquet(*session, without));
+      std::vector<Answer> want;
+      for (const auto* sql : kQueries) want.push_back(Ask(*session, sql));
+      for (const auto* files : {&single, &both}) {
+        session->RegisterQuery("t", ScanParquet(*session, *files));
+        for (size_t q = 0; q < std::size(kQueries); ++q)
+          Expect(Ask(*session, kQueries[q]), want[q], kQueries[q], pattern.sql);
+      }
+    }
+  }
+}
+// The rows of one large group are divided among the threads. Ranges of hidden rows cross each border.
+void SplitRowGroups() {
+  Folder folder;
+  Session session(MakeTestRuntime({16, 2, 1 << 30}));
+  const auto data = [](bool without) {
+    return "SELECT * FROM (SELECT range AS id, CASE WHEN " + kBorders.sql + " THEN -1 ELSE range * 7919 % 1000 END AS k,"
+        " CASE WHEN " + kBorders.sql + " THEN 'abc' ELSE CAST(range % 300 AS VARCHAR) END AS x"
+        " FROM (SELECT range, range AS id FROM range(0, 200000))) WHERE " +
+        (without ? "k >= 0" : "id >= 0") + " ORDER BY id";
+  };
+  const ParquetWriteOptions options{.row_group_rows = 200000, .page_rows = 4096};
+  const auto whole = folder.Write(session, data(false), options), without = folder.Write(session, data(true), options);
+  const auto given = ScanParquet(session, {{.path = whole, .hidden = Hidden(kBorders, 0, 200000)}});
+  const auto expected = ScanParquet(session, without);
+  for (const auto* sql : {"SELECT count(*), sum(id), sum(k), min(k) FROM t", "SELECT id, k, x FROM t WHERE k < 50",
+                          "SELECT count(*), sum(id) FROM t WHERE CAST(x AS INTEGER) % 7 = 3",
+                          "SELECT count(*), sum(id), max(k) FROM t WHERE id BETWEEN 65000 AND 66500",
+                          "SELECT x, count(*), sum(id) FROM t GROUP BY x", "SELECT id, x FROM t ORDER BY k, id LIMIT 9"}) {
+    session.RegisterQuery("t", expected);
+    const auto want = Ask(session, sql);
+    session.RegisterQuery("t", given);
+    for (const size_t contexts : {1, 4, 16}) {
+      const auto profile = *session.Sql(sql).Collect({.max_contexts = contexts, .profile = true}).profile();
+      CHECK((contexts == 1) == std::ranges::none_of(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; }));
+      Expect(Ask(session, sql, {.max_contexts = contexts}), want, sql, std::to_string(contexts) + " contexts");
+    }
+  }
+}
+
+// Two versions of a table read one file. The second scan can take over the rows that the first one has
+// selected, if both look for the same keys and hide the same rows. Each key has four rows here.
+void TwoVersionsOfOneFile() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const std::string data = "SELECT range AS id, range % 10000 * 7919 % 100003 AS k FROM range(0, 40000)";
+  const ParquetWriteOptions options{.row_group_rows = 10000};
+  const auto path = folder.Write(session, data, options);
+  const auto few = session.Sql("SELECT range * 7919 % 100003 AS n FROM range(0, 10000, 100)");
+  struct Version { std::string name; Query hidden, without; };
+  std::vector<Version> versions;
+  for (const auto& [from, to] : {std::pair<uint64_t, uint64_t>{0, 0}, {0, 14000}, {26000, 40000}}) {
+    std::vector<RowRange> hidden;
+    if (from < to) hidden.push_back({from, to});
+    const auto without = folder.Write(session,
+        data + " WHERE range < " + std::to_string(from) + " OR range >= " + std::to_string(to), options);
+    versions.push_back({std::to_string(from) + " to " + std::to_string(to),
+                        ScanParquet(session, {{.path = path, .hidden = hidden}}), ScanParquet(session, without)});
+  }
+  const auto ask = [&](const Query& outer, const Query& inner) {
+    const auto sums = inner.Join(few, {"k"}, {"n"}, JoinType::LeftSemi).GroupBy({Col("k")}, {Col("id").Sum().Alias("m")});
+    auto rows = Rows(outer.Join(sums, {"k"}, {"k"}).Select({Col("id"), Col("k"), Col("m")}).Collect());
+    std::ranges::sort(rows);
+    return rows;
+  };
+  for (const auto& outer : versions) {
+    for (const auto& inner : versions) {
+      const auto rows = ask(outer.hidden, inner.hidden);
+      CHECK(!rows.empty() && rows == ask(outer.without, inner.without));
+    }
+  }
+}
+
+void SmallMemoryAndStreams() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 2, 512 << 20, folder.dir}));
+  const auto path = folder.Write(session, "SELECT range AS id, 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(0, 300000)", {});
+  std::vector<RowRange> odd;
+  for (uint64_t row = 1; row < 300000; row += 2) odd.push_back({row, row + 1});
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = odd}}));
+  const auto spilled = session.Sql("SELECT count(*), sum(n), sum(id) FROM (SELECT w, id, count(*) AS n FROM t GROUP BY w, id)")
+      .Collect({.memory_limit = 6 << 20, .profile = true});
+  CHECK(Rows(spilled) == std::vector<std::string>{"150000|150000|22499850000"});
+  CHECK(spilled.profile()->total_spilled_bytes > 0);
+  auto stream = session.Sql("SELECT id FROM t").Stream();
+  uint64_t rows = 0;
+  int64_t sum = 0;
+  while (const auto batch = stream.Next()) {
+    const auto& id = detail::Columns(*batch)[0];
+    for (uint64_t r = 0; r < batch->num_rows(); ++r) sum += reinterpret_cast<const int64_t*>(id.values.data())[id.offset + r];
+    rows += batch->num_rows();
+  }
+  CHECK(rows == 150000 && sum == 22499850000);
+  auto dropped = session.Sql("SELECT id FROM t").Stream();
+  CHECK(dropped.Next());
+}
+
+// Groups that are hidden as a whole are not read, and no count shows hidden rows.
+void WhatAProfileShows() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 512 << 20}));
+  const auto bytes = Load(folder.Write(session, "SELECT range AS id, range % 10 AS k FROM range(0, 10000)", {.row_group_rows = 1000, .page_rows = 500}));
+  auto file = InMemory(bytes, "part 1");
+  file.hidden = {{0, 4000}, {4000, 6000}, {6100, 6103}, {7000, 10000}};
+  session.RegisterQuery("t", ScanParquet(session, {file}));
+  for (const std::string sql : {"SELECT sum(id) FROM t", "SELECT sum(id) FROM t WHERE k < 11"}) {
+    const auto table = session.Sql(sql).Collect({.profile = true});
+    CHECK(Rows(table) == std::vector<std::string>{std::to_string((6000 + 6999) * 500 - 6100 - 6101 - 6102)});
+    const auto profile = *table.profile();
+    CHECK((ScannedRows(profile) == std::pair<uint64_t, uint64_t>{997, 997}));
+    uint64_t rows = 0;
+    for (const auto& span : profile.spans)
+      if (span.name == "ParquetScan.RowGroup") rows += span.rows;
+    CHECK(rows == 997);
+    for (const auto& op : profile.operators) {
+      CHECK(op.rows_in <= 997 && op.rows_out <= 997);
+      if (op.name == "ParquetScan") CHECK(op.row_groups_total == 10 && op.row_groups_pruned == 9);
+    }
+    const auto explained = Rows(*session.Execute("EXPLAIN ANALYZE " + sql).table);
+    CHECK(std::ranges::any_of(explained, [](const auto& line) { return Has(line, "997"); }));
+    CHECK(std::ranges::none_of(explained, [](const auto& line) { return Has(line, "1000"); }));
+  }
+}
+
+void MistakesAreErrors() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 100)");
+  const auto scan = [&](std::vector<RowRange> hidden) {
+    return ScanParquet(session, {{.path = path}, {.path = path, .hidden = std::move(hidden)}});
+  };
+  CHECK(scan({{0, 100}}).Collect().num_rows() == 100);
+  CHECK(scan({{0, 5}, {5, 6}, {99, 100}}).Collect().num_rows() == 193);
+  for (const auto& wrong : std::vector<std::vector<RowRange>>{{{5, 5}}, {{7, 5}}, {{5, 7}, {6, 9}}, {{8, 9}, {1, 2}}, {{1, 2}, {1, 2}}, {{100, 101}},
+                                                              {{99, 101}}, {{0, UINT64_MAX}}})
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)scan(wrong); }), path));
+}
+}  // namespace
+
+int main() {
+  const std::pair<const char*, void (*)()> tests[]{
+      {"every query", EveryQueryLeavesThemOut},
+      {"split row groups", SplitRowGroups},
+      {"two versions", TwoVersionsOfOneFile},
+      {"small memory", SmallMemoryAndStreams},
+      {"profile", WhatAProfileShows},
+      {"mistakes", MistakesAreErrors},
+  };
+  int failed = 0;
+  for (const auto& [name, test] : tests) {
+    try { test(); }
+    catch (const std::exception& error) {
+      std::cerr << name << ": " << error.what() << '\n';
+      ++failed;
+    }
+  }
+  return failed + (differences != 0);
+}

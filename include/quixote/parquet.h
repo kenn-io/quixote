@@ -26,10 +26,16 @@ class RandomAccessFile;
 // query made from the file keeps `owner` alive for that. `name` is what error messages call the file.
 QUIXOTE_EXPORT std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std::byte> bytes,
     std::shared_ptr<const void> owner, std::string name = {});
+// Rows of one file, counted from 0. `end` is the first one behind them.
+struct RowRange { uint64_t begin, end; };
 // A file to scan: either a path or a file object.
 struct ParquetFile {
   std::string path;  // One file, taken as it is written here: no directory and no pattern.
   std::shared_ptr<RandomAccessFile> file;
+  // Rows that no query sees, such as those that a table format has marked as deleted. The ranges are in
+  // order, not empty, and do not overlap. No condition or expression is evaluated for such a row, and no
+  // row count of a profile includes it.
+  std::vector<RowRange> hidden = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,

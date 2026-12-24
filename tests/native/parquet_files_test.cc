@@ -1,74 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Scans of ParquetFile: paths and files in memory, alone and together, give the same rows.
-#include <bit>
-#include <cstring>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
-#include "batch.h"
 #include "check.h"
+#include "parquet_files.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
-#include "utf8.h"
 
 using namespace quixote;
+using namespace quixote::test;
 
 namespace {
-using Bytes = std::vector<std::byte>;
-
-std::shared_ptr<const Bytes> Load(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  const std::string text(std::istreambuf_iterator<char>(in), {});
-  auto bytes = std::make_shared<Bytes>(text.size());
-  std::memcpy(bytes->data(), text.data(), text.size());
-  return bytes;
-}
-ParquetFile InMemory(const std::shared_ptr<const Bytes>& bytes, std::string name = {}) {
-  return {.file = MemoryFile(*bytes, bytes, std::move(name))};
-}
-
-// The rows as text. Columns are BIGINT, DOUBLE or VARCHAR.
-std::vector<std::string> Rows(const Table& table) {
-  std::vector<std::string> rows;
-  for (const auto& batch : table.batches()) {
-    const auto columns = detail::Columns(batch);
-    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
-      std::string row;
-      for (size_t c = 0; c < columns.size(); ++c) {
-        const auto& column = columns[c];
-        const auto& type = batch.schema().fields[c].type;
-        const auto at = column.offset + r;
-        row += c ? "|" : "";
-        if (column.validity.size() && !(std::to_integer<unsigned>(column.validity.data()[at / 8]) >> (at % 8) & 1)) {
-          row += "null";
-        } else if (type == Type::Utf8) {
-          row += *detail::StringAt(column, r);
-        } else {
-          CHECK(type == Type::Int64 || type == Type::Float64);
-          int64_t bits;
-          std::memcpy(&bits, column.values.data() + 8 * at, 8);
-          row += type == Type::Int64 ? std::to_string(bits) : std::to_string(std::bit_cast<double>(bits));
-        }
-      }
-      rows.push_back(std::move(row));
-    }
-  }
-  return rows;
-}
-
 // Three files of 7,000 rows with small row groups and pages.
 class Files {
  public:
@@ -160,16 +114,6 @@ void AQueryKeepsTheBytes() {
     scan.reset();
     CHECK(observer.expired());
   }
-}
-
-template <class F>
-std::string Fails(ErrorCode code, F run) {
-  try { run(); }
-  catch (const EngineError& error) {
-    CHECK(error.code() == code);
-    return error.what();
-  }
-  throw std::runtime_error("expected an error");
 }
 
 void MistakesAreErrors() {

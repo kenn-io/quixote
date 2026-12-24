@@ -7,6 +7,8 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
+#include "quixote/parquet.h"
 #include "scan.h"
 
 namespace quixote::detail::parquet_scan {
@@ -41,6 +43,7 @@ std::shared_ptr<File> OpenFile(const std::string& path);
 struct ScanFile {
   std::string path;
   std::shared_ptr<File> file;
+  std::vector<RowRange> hidden = {};
 };
 inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
