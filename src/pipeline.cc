@@ -3018,7 +3018,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const uint64_t least = std::min<uint64_t>(1u << 20, budget_->state()->limit / (publishers * 16));
     const uint64_t byte_target = std::max<uint64_t>(least, GroupHeadroom() / (publishers * 8));
     struct Text { size_t column; uint64_t room; };
-    std::pmr::vector<Text> keys(resource_.get()), values(resource_.get());
+    // Not from the budget: a spill publishes its groups when nothing is left of it.
+    std::vector<Text> keys, values;
     const auto key_count = groups.plan.keys.size(), value_count = groups.plan.values.size();
     for (size_t c = 0; c < key_count + value_count; ++c) {
       const auto type = groups.plan.schema.fields[c].type;
