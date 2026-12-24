@@ -266,14 +266,14 @@ void CheckProducts() {
   }
 }
 
-// Every day of the range, with the code for this processor and with the code for all of them.
+// Every day of the range, with the vectors of this processor and with single numbers.
 void CheckDateParts() {
-  struct Portable {};
+  struct Single { using U = uint32_t; };
   const auto compare = [](DatePart part, const Days& days, uint64_t count, const auto& expected) {
-    Days chosen, portable;
+    Days chosen, single;
     DateParts(part, days, count, chosen);
-    DateSteps<Portable>::Parts(part, days, count, portable);
-    for (uint64_t i = 0; i < count; ++i) CHECK(chosen[i] == expected(days[i]) && portable[i] == chosen[i]);
+    DateSteps<Single>::Parts(part, days, count, single);
+    for (uint64_t i = 0; i < count; ++i) CHECK(chosen[i] == expected(days[i]) && single[i] == chosen[i]);
   };
   const auto date = [](uint32_t day) { return GregorianDate(day + kLaneDay); };
   const auto number = [](int64_t year, int64_t month) { return static_cast<uint32_t>(DaysFromCivil(year, static_cast<int>(month), 1) - kLaneDay); };
@@ -297,15 +297,15 @@ void CheckDateParts() {
     compare(DatePart::MonthStart, days, count, [&](uint32_t day) { return number(date(day).year, date(day).month); });
   }
   for (uint32_t month = 0; month < kLaneMonths; ++month) {
-    Days months, numbers, chosen, portable;
+    Days months, numbers, chosen, single;
     months.fill(month);
     for (uint32_t i = 0; i < 31; ++i) numbers[i] = i + 1;
     DaysInMonths(months, numbers, 31, chosen);
-    DateSteps<Portable>::InMonths(months, numbers, 31, portable);
+    DateSteps<Single>::InMonths(months, numbers, 31, single);
     const auto year = kLaneYear + month / 12, of_year = month % 12 + 1;
     for (uint32_t i = 0; i < 31; ++i) {
       const auto day = std::min<uint32_t>(i + 1, static_cast<uint32_t>(DaysInMonth(int64_t{year}, static_cast<int>(of_year))));
-      CHECK(chosen[i] == number(year, of_year) + day - 1 && portable[i] == chosen[i]);
+      CHECK(chosen[i] == number(year, of_year) + day - 1 && single[i] == chosen[i]);
     }
   }
 }
