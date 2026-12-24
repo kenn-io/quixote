@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -331,10 +332,22 @@ void RunMixed(const char* api, const std::function<std::string(const std::string
   CHECK(ran > kStatements / 5);
 }
 
+#ifdef __APPLE__
+// Trial only: damages the heap while a runtime is up, to see what CI keeps.
+__attribute__((noinline)) void FreeTwiceForTheTrial() {
+  void* volatile block = std::malloc(48);
+  std::free(block);
+  std::free(block);
+}
+#endif
+
 void SessionTest() {
   const auto runtime = Runtime::Make({.cpu_threads = 2});
   Session session(runtime);
   (void)session.Execute("CREATE TABLE t (k BIGINT); INSERT INTO t VALUES (1), (2), (3)");
+#ifdef __APPLE__
+  FreeTwiceForTheTrial();
+#endif
   // With a host function in the session, the planner looks for calls in every statement.
   struct Same final : FunctionEvaluator {
     Batch Evaluate(const Batch& arguments) override { return arguments; }
