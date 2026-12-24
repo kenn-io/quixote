@@ -1423,8 +1423,9 @@ void SpillAtGroupMerge() {
 }
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-// Each context scans one batch of its own.
+// Each context scans one batch of its own. The first one gets it in large pieces, and the others in small ones.
 struct BatchPerContext : quixote::detail::ScanPlan {
+  static constexpr uint64_t small_rows = 12;
   std::vector<Batch> batches;
   mutable std::atomic<size_t> finished{0};
   explicit BatchPerContext(std::vector<Batch> value) : batches(std::move(value)) {}
@@ -1442,7 +1443,7 @@ struct BatchPerContext : quixote::detail::ScanPlan {
       const auto& batch = input.batches[index];
       auto& position = positions[index];
       if (position == batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
-      const auto rows = std::min(max_rows, batch.num_rows() - position);
+      const auto rows = std::min(index ? std::min(max_rows, small_rows) : max_rows, batch.num_rows() - position);
       columns[index] = Columns(batch)[0];
       columns[index].offset += position;
       return {ScanStatus::Ready, {&columns[index], 1}, rows, (index << 32) + std::exchange(position, position + rows)};
@@ -1459,21 +1460,23 @@ struct BatchPerContext : quixote::detail::ScanPlan {
   }
 };
 
-// One context has a batch that is large enough for arrays, and each of the others a small one. Their groups go into
+// One context has a batch that is large enough for arrays, and each of the others small ones. Their groups go into
 // those arrays at the end, whose keys come out in order. With many contexts that takes blocks of counters for 65,536
-// keys each. If there is no memory for them, the groups are written to disk instead.
+// keys each, and each group can need an entry for a count that has more than 16 bits. If there is no memory for all
+// that, the groups are written to disk instead.
 void SmallBatchesAtGroupMerge() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   const auto path = MakeTestDirectory("quixote-small-batches");
   constexpr size_t limit = 96 << 20, headroom = 96 << 10;
-  for (const size_t contexts : {3, 24}) {
+  struct Case { size_t contexts, small_batches; bool to_disk; };
+  for (const auto [contexts, small_batches, to_disk] : {Case{3, 1, false}, Case{3, 100, true}, Case{24, 1, true}}) {
     std::vector<Batch> batches;
     std::map<int64_t, int64_t> counts;
     for (size_t context = 0; context < contexts; ++context) {
-      std::vector<Cell> keys(context ? 12 : 8000);
+      std::vector<Cell> keys(context ? small_batches * BatchPerContext::small_rows : 8000);
       for (size_t i = 0; i < keys.size(); ++i) {
-        // Both ends of the range are in each batch, so that a small one has too few rows for it.
+        // Both ends of the range are in the first batch, so that a small one has too few rows for it.
         keys[i] = i == 0 ? 1 : i == 1 ? 300'000 : int64_t((i * 7919 + context * 104'729) % 300'000 + 1);
         ++counts[*keys[i]];
       }
@@ -1513,9 +1516,8 @@ void SmallBatchesAtGroupMerge() {
         for (uint64_t r = 0; r < batch.num_rows(); ++r)
           unsorted.push_back({static_cast<int64_t>(ReadLane(k, r)), static_cast<int64_t>(ReadLane(c, r))});
       }
-      const bool to_disk = pressure && contexts == 24;
-      CHECK((runtime->stats().total_spilled_bytes > 0) == to_disk);
-      if (!to_disk) CHECK(unsorted == expected);
+      CHECK((runtime->stats().total_spilled_bytes > 0) == (pressure && to_disk));
+      if (!pressure || !to_disk) CHECK(unsorted == expected);
       CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
     }
   }

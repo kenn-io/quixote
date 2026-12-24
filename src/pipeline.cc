@@ -2299,7 +2299,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       hashed += group.state->size();
       if (hashed > target.size() || !target.FitsDense(*group.state)) return {};
     }
-    if (hashed && target.DenseBytesToCome() > GroupHeadroom() / 2) return {};
+    if (hashed && target.DenseBytesToCome(hashed) > GroupHeadroom() / 2) return {};
     if (hashed) for (auto& group : groups_) if (!target.CoversDistinct(*group.state)) {
       target.AddToDense(*group.state);
       group.state->Reset();
