@@ -1578,7 +1578,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     } else if (node.op == Op::Substr) {
       arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
     } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
-      arguments += ", '" + node.name + "'";
+      arguments += ", '" + LiteralName(node.name) + "'";
     }
     if (node.otherwise) {
       auto other = Bind(*node.otherwise, input, false, extract);
