@@ -84,6 +84,27 @@ def test_like_duckdb(session, duck, query):
     assert rows == wanted if order else sorted(map(repr, rows)) == sorted(map(repr, wanted))
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT o.id, x.* FROM (SELECT id, -id AS a FROM t) AS o,"
+        " LATERAL (SELECT {two} FROM t WHERE t.id % 2 = o.id % 2 ORDER BY a DESC, id LIMIT 1) AS x ORDER BY o.id",
+        "SELECT o.id, (SELECT {one} FROM t WHERE t.id % 2 = o.id % 2 ORDER BY a DESC, id LIMIT 1) AS v FROM (SELECT id, -id AS a FROM t) AS o ORDER BY o.id",
+        "SELECT {two} FROM (SELECT -id AS a, s FROM t) AS t GROUP BY a, s.a, s.b ORDER BY a LIMIT 2",
+        "SELECT {two}, a + 1 AS x FROM (SELECT -id AS a, s FROM t) AS t ORDER BY x",
+        "SELECT {two} FROM t ORDER BY s.a DESC NULLS LAST, id",
+    ],
+)
+def test_a_star_is_its_fields_written_out(session, duck, query):
+    # The fields are no aliases. So a column with the name of a field goes first, also one of the query around.
+    star = query.format(one="s.* EXCLUDE (b, n)", two="s.* EXCLUDE (n)")
+    written = query.format(one="s.a", two="s.a, s.b")
+    want = duck.sql(star).fetchall()
+    assert want == duck.sql(written).fetchall()
+    for text in (star, written):
+        assert [tuple(row.values()) for row in pa.table(session.sql(text).collect()).to_pylist()] == want
+
+
 def test_order_by_a_field_of_the_star(session):
     # DuckDB does not find these names.
     result = pa.table(session.sql("SELECT s.* EXCLUDE (n) FROM t ORDER BY a DESC NULLS LAST, b").collect())
