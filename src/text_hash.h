@@ -12,6 +12,9 @@ namespace quixote::detail {
 // The construction and the constants are those of wyhash (final version 3) by Wang Yi, in the public domain
 // (https://github.com/wangyi-fudan/wyhash). A text of up to 16 bytes needs two reads, which can overlap, and
 // no loop. No read goes beyond the end of the text.
+//
+// Collisions can be built on purpose, as with the function of the standard library: 8 bytes that equal k1 or the
+// state make the product zero. The tables compare the texts, so that costs time and never gives a wrong result.
 inline uint64_t HashText64(std::string_view text) noexcept {
   constexpr uint64_t k0 = UINT64_C(0xa0761d6478bd642f), k1 = UINT64_C(0xe7037ed1a0b428db),
                      k2 = UINT64_C(0x8ebc6af09c88c6e3), k3 = UINT64_C(0x589965cc75374cc3);
