@@ -30,8 +30,8 @@ QUIXOTE_EXPORT std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std:
     std::shared_ptr<const void> owner, std::string name = {});
 // A file to scan: either a path or a file object.
 struct ParquetFile {
-  std::string path;  // One file, taken as it is written here: no directory and no pattern.
-  std::shared_ptr<RandomAccessFile> file;
+  std::string path = {};  // One file, taken as it is written here: no directory and no pattern.
+  std::shared_ptr<RandomAccessFile> file = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
