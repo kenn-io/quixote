@@ -17,7 +17,7 @@ def rows(session, sql):
     return sorted(tuple(r.values()) for r in session.sql(sql).collect().to_arrow().to_pylist())
 
 
-def chain(level, last, levels=40):
+def chain(level, last, levels=24):
     below = "".join(f", c{i} AS ({level.format(c=f'c{i - 1}')})" for i in range(1, levels + 1))
     return f"WITH c0 AS (SELECT x, y FROM t){below} {last.format(c=f'c{levels}')}"
 
@@ -82,5 +82,10 @@ def test_a_part_is_not_held_without_need(session):
     # Each branch needs all rows, but none has to hold them.
     branches = " UNION ALL ".join(f"SELECT {i} AS n, sum(y) AS y FROM c WHERE x > {i}" for i in range(4))
     assert joins(session, f"{part}{branches} ORDER BY n") == 4
+    # Side by side under a LIMIT: three times the part, and the two joins of them.
+    assert joins(session, f"{part}SELECT a.x FROM c a JOIN c b USING (x) JOIN c d USING (x) LIMIT 1") == 5
+    # Seven parts inside each other. The right side of each join reads all rows, but may need little memory for that.
+    nested = "SELECT x, y FROM {c} WHERE y <= (SELECT max(y) FROM {c})"
+    assert joins(session, chain(nested, "SELECT * FROM {c} LIMIT 1", 7).replace("FROM t)", "FROM t JOIN t u USING (x, y))")) == 255
     # The first rows are enough here, so nothing is evaluated for the others.
     assert joins(session, chain(TWICE, "SELECT * FROM {c} LIMIT 1", 6).replace("FROM t)", "FROM t JOIN t u USING (x, y))")) == 64

@@ -428,9 +428,9 @@ class SharedPlanner {
   // Where sharing is not `optional`, a query can stop early without it, or give its first rows
   // sooner, or hold fewer of them. So each reader evaluates a node again there. But if every
   // level of a query reads the one below twice, the work doubles with each of them. That ends
-  // at the fourth node in a row that has several readers, one node inside the other, if one of
-  // them is sure to read it in full. Whatever comes of that, such as an error in its last row, then
-  // comes without sharing too. `whole` is whether the caller takes all rows of the query.
+  // at a node that is `kRepeated` in a row with several readers, one node inside the other, if
+  // one of them is sure to read it in full. Whatever comes of that, such as an error in its last row,
+  // then comes without sharing too. `whole` is whether the caller takes all rows of the query.
   JoinChild Build(bool optional, bool whole, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
@@ -445,7 +445,7 @@ class SharedPlanner {
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
                         (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
-                         (use.repeated > 3 && use.sure == Sure::Values))));
+                         (use.repeated >= kRepeated && use.sure == Sure::Values))));
       const bool in_full = use.share || use.sure != Sure::Nothing;
       size_t place = 0;  // of an input: left, right, or what a recursion keeps
       ForEachInput(node, [&](const QueryData& input) {
@@ -533,6 +533,12 @@ class SharedPlanner {
   bool streaming_limit = false, has_repeated_node = false, has_recursion = false;
   std::vector<SharedProducer> producers;
  private:
+  // Do not lower this to share more. Several readers side by side cost a fixed number of evaluations,
+  // and only nodes inside each other make it grow with each level. A shared node has to hold its rows,
+  // which cannot go to disk, while evaluating it again may need next to no memory. With 8 in a row the
+  // query would evaluate the node 256 times, so it only holds many rows where it would take long
+  // without that. With 4, a query of 2 s failed with ten times the memory that it needs.
+  static constexpr size_t kRepeated = 8;
   // All rows of a node, or also the values that it computes for them.
   enum class Sure { Nothing, Rows, Values };
   struct Use {
