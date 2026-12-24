@@ -298,8 +298,8 @@ bool Round(LaneBlock& values, uint64_t count, int drop, int64_t digits, uint64_t
   const auto back = digits < 0 ? static_cast<uint64_t>(DecimalPower(static_cast<int>(-digits))) : 1;
   uint64_t too_large = 0;
   ForAll(count, [&](uint64_t i) {
-    const auto sign = values[i] >> 63;
-    const auto magnitude = static_cast<uint64_t>((values[i] ^ sign) - sign);
+    const auto sign = static_cast<uint64_t>(values[i] >> 63);
+    const auto magnitude = (static_cast<uint64_t>(values[i]) ^ sign) - sign;
     auto result = magnitude;
     if (drop > 0) {
       result = tenths.Quotient(magnitude);
@@ -404,11 +404,11 @@ bool EvaluateMath(const BoundExpr& expr, const Vector& from, const Vector& right
     const auto with_sign = [&](auto zero) {
       ForAll(rows.count, [&](uint64_t i) {
         const auto sign = expr.op == Op::Abs ? zero : static_cast<decltype(zero)>(lanes[i] >> 63);
-        store(rows[i], static_cast<decltype(zero)>((static_cast<decltype(zero)>(magnitudes[i]) ^ sign) - sign));
+        store(rows[i], (magnitudes[i] ^ sign) - sign);
       });
     };
-    if (wide) with_sign(Int128{0});
-    else with_sign(int64_t{0});
+    if (wide) with_sign(UInt128{0});
+    else with_sign(uint64_t{0});
   }
   return true;
 }
