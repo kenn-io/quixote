@@ -353,7 +353,7 @@ integer without leading zeros; a negative integer has the 16 digits of its
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
-Group keys may be integers, floating-point numbers, strings, bytes, Boolean, Timestamp or dates. Null keys form their own groups.
+Group keys may be of any type, also lists, structs and maps. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
 Rows with nulls in the same positions compare equal when their other values match.

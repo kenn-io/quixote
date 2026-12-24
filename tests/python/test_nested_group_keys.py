@@ -4,6 +4,7 @@
 from decimal import Decimal
 import math
 import random
+import struct
 
 import pyarrow as pa
 import pytest
@@ -119,6 +120,8 @@ def test_every_type(session, duck, key, query):
         "SELECT l[1] AS x, k FROM (SELECT l, count(*) AS k FROM t GROUP BY l) WHERE l[1] IS NOT NULL",
         "SELECT s.p AS p, count(*) AS c FROM t GROUP BY s.p",
         "SELECT s.p.b AS b, count(*) AS c FROM t GROUP BY s.p.b",
+        "SELECT s.x AS x, s.p.b AS b, count(*) AS c FROM t GROUP BY s",
+        "SELECT S.X + 1 AS x, count(*) AS c FROM t GROUP BY t.s HAVING s.x = 1 OR s.p.a IS NULL",
         "SELECT struct_pack(g := g, l := l) AS k, count(*) AS c FROM t GROUP BY k",
         "SELECT CASE WHEN g = 1 THEN l END AS k, count(*) AS c FROM t GROUP BY k",
         "SELECT len(k) AS n, c FROM (SELECT map_keys(m) AS k, count(*) AS c FROM t GROUP BY k)",
@@ -133,6 +136,8 @@ def test_every_type(session, duck, key, query):
         "SELECT t.l, count(*) AS c FROM t JOIN u ON t.g = u.g GROUP BY t.l",
         "SELECT count(*) AS c FROM (SELECT l, s FROM t UNION SELECT l, s FROM u)",
         "SELECT * FROM (SELECT l FROM t INTERSECT SELECT l FROM u) UNION ALL SELECT l FROM u",
+        "WITH RECURSIVE a AS (SELECT l FROM t UNION SELECT l FROM u), b AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM b WHERE n < 3)"
+        " SELECT l FROM a CROSS JOIN b",
         "SELECT l, count(*) AS c FROM t WHERE false GROUP BY l",
         "SELECT DISTINCT CASE WHEN id < 0 THEN l END AS l, g FROM t",
     ],
@@ -141,12 +146,24 @@ def test_statements(session, duck, query):
     compare(session, duck, query)
 
 
+def test_a_field_needs_its_struct_as_a_key(session):
+    for query in ("SELECT s.x FROM t GROUP BY l", "SELECT s.x FROM t GROUP BY s.p", "SELECT l FROM t GROUP BY l HAVING s.x = 1"):
+        with pytest.raises(ValueError, match="column 's.x' must appear in the GROUP BY clause"):
+            session.sql(query)
+
+
 def test_zero_and_nan_have_one_form(session):
     # A plain key and a list do the same, also for a value that is alone in its group.
     session.register("zero", pa.table({"x": [-0.0, 1.0], "l": [[-0.0], [1.0]]}))
     for query in ("SELECT DISTINCT x AS v FROM zero ORDER BY v", "SELECT l[1] AS v FROM (SELECT DISTINCT l FROM zero) ORDER BY v"):
         values = pa.table(session.sql(query).collect())["v"].to_pylist()
         assert [math.copysign(1, v) for v in values] == [1, 1] and values == [0.0, 1.0]
+    bits = struct.pack("<3Q", 0x7FF8000000000001, 0xFFF8000000000000, 0x7FF0000000000001)
+    nan = pa.Array.from_buffers(pa.float64(), 3, [None, pa.py_buffer(bits)])
+    session.register("nan", pa.table({"x": nan, "l": pa.ListArray.from_arrays(pa.array([0, 1, 2, 3], pa.int32()), nan)}))
+    for query in ("SELECT DISTINCT x AS v FROM nan", "SELECT l[1] AS v FROM (SELECT DISTINCT l FROM nan)"):
+        values = pa.table(session.sql(query).collect())["v"].to_pylist()
+        assert [struct.pack("<d", v) for v in values] == [struct.pack("<d", math.nan)]
 
 
 def test_python_queries(session, duck):

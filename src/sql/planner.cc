@@ -3052,6 +3052,31 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // Rewrite any SELECT / HAVING / ORDER BY AST nodes that match a GROUP BY key or collected aggregate
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
     // and window functions over aggregates completely seamless!
+    // s.a can also be a field of the struct s, which is a key as a whole.
+    auto field_of_key = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> ExprAst {
+      if (ast.qualifier.empty() || ResolveColumn(pre_cols, ast.qualifier, ast.text, ast.pos, true)) return ast;
+      ExprAst key;
+      key.kind = ExprKind::Column;
+      key.pos = ast.pos;
+      key.text = ast.qualifier;
+      for (const auto& gk : genv.keys) {
+        if (!gk.ast || !AstStructurallyEqual(key, *gk.ast, &pre_cols)) continue;
+        key.text = key.physical = gk.physical;
+        ExprAst name;
+        name.kind = ExprKind::String;
+        name.pos = ast.pos;
+        name.text = ast.text;
+        ExprAst field;
+        field.kind = ExprKind::Call;
+        field.pos = ast.pos;
+        field.text = "struct_field";
+        field.args.push_back(std::move(key));
+        field.args.push_back(std::move(name));
+        SetNesting(field);
+        return field;
+      }
+      return ast;
+    };
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
       detail::CheckStack(ast.nesting);
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
@@ -3122,7 +3147,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       // If a bare column was NOT in GROUP BY, verify it's not an ungrouped column!
       if (ast.kind == ExprKind::Column && ast.physical.empty()) {
         // Note: could be an output alias in ORDER BY (handled later), so only check inside SELECT/HAVING.
-        return ast;
+        return field_of_key(ast);
       }
       ExprAst out = ast;
       for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
@@ -3776,7 +3801,6 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
   const bool distinct = op->kind == SetOpKind::Union;
   Relation rows{first.query, first.columns};
   for (auto& c : rows.columns) {
-    if (distinct && c.type.is_nested()) Fail(op->pos, "UNION cannot compare lists, structs or maps; use UNION ALL", ErrorCode::Type);
     c.physical = st.FreshCol();
     c.nullable = true;
   }
@@ -3825,12 +3849,14 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     }
   }
 
+  const bool nested = distinct && std::ranges::any_of(rows.columns, [](const auto& c) { return c.type.is_nested(); });
   bool recursive = false;
   std::optional<Relation> last;
   const auto step = [&](const Query& working) {
     last = plan_last(working);
     recursive = detail::QueryAccess::Reads(last->query, working);
     if (!recursive) return working;  // not used
+    if (nested) Fail(op->pos, "a recursive UNION cannot compare lists, structs or maps; use UNION ALL", ErrorCode::Type);
     RequireSameColumnCount(first, *last, op->pos);
     std::vector<Expr> cast;
     for (size_t i = 0; i < rows.columns.size(); ++i) {
@@ -3854,7 +3880,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     return last->query.Select(std::move(cast));
   };
   const Query start = seed();
-  rows.query = detail::QueryAccess::Iterate(start, step, distinct, EstimateCardinality(start));
+  rows.query = detail::QueryAccess::Iterate(start, step, distinct && !nested, EstimateCardinality(start));
   if (!recursive && levels.size() == 1)
     return CombineSetOp(st, *op, std::move(first), std::move(*last), ast.order_by, ast.limit, ast.offset);
   ctes.clear();
