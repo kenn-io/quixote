@@ -13,8 +13,7 @@ T = pa.table({"i": pa.array(range(100), pa.int64()), "g": [k % 10 for k in range
 N = "CAST(s AS INTEGER)"
 
 
-@pytest.fixture(scope="module", params=["table", "batches", pytest.param("parquet", marks=pytest.mark.skipif(
-    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component"))])
+@pytest.fixture(scope="module", params=["table", "batches"] + (["parquet"] if os.environ.get("QUIXOTE_TEST_PARQUET") else []))
 def engines(request, tmp_path_factory):
     with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
         if request.param == "parquet":
