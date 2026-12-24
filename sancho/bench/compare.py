@@ -34,7 +34,7 @@ class Quixote:
     def __init__(self, data: str, threads: int, memory: str):
         import quixote as qe
         self.files = {table: sorted(glob.glob(f"{data}/{table}/*.parquet")) for table in TABLES}
-        self.runtime = qe.Runtime(cpu_threads=threads, memory_limit=memory)
+        self.runtime = qe.Runtime(cpu_threads=threads, memory_limit=memory.replace("GiB", " GiB").replace("  ", " "))
         self.session = lambda: qe.Session(self.runtime)
 
     def run(self, path: Path) -> pa.Table:
