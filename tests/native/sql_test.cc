@@ -2608,6 +2608,11 @@ void JoinOrderingAndBuildFlipTests() {
         "((or_a.k = or_b.k AND or_a.y = 3) OR (or_a.k = or_b.k AND or_b.z = 5))");
     const std::string dup_plan = dup_q.Explain();
     CHECK(dup_plan.find("__jk") == std::string::npos);
+    // So a pair that is not a duplicate shows the copy of or_a.k and the computed key.
+    const std::string two_pairs = s.Sql(
+        "SELECT or_a.k FROM or_a, or_b WHERE or_a.k = or_b.k AND or_a.k = or_b.z + 1").Explain();
+    const auto copy = two_pairs.find("__jk");
+    CHECK(copy != std::string::npos && two_pairs.find("__jk", copy + 1) != std::string::npos);
   }
 
   // 9. Graph shapes: 4-cycle, disconnected components, and 14-table greedy fallback (N > 12).
