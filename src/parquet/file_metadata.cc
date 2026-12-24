@@ -1269,8 +1269,11 @@ void ReadPieces(std::span<SplitList> lists, const Share& share) {
     for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < tasks.size();)
       tasks[i].first->Read(tasks[i].second);
   };
-  // Waking a thread takes about as long as reading a small footer.
-  const auto helpers = std::min(tasks.size() - 1, bytes / std::max<size_t>(share.piece_bytes, 1));
+  // Waking a thread takes about as long as reading a small footer. More than a few save hardly any
+  // time, even with a large footer. And the query often starts right after this. The kernel then
+  // finds it harder to give each of its threads a core, the more of them were just awake.
+  constexpr size_t most_helpers = 15;
+  const auto helpers = std::min({tasks.size() - 1, bytes / std::max<size_t>(share.piece_bytes, 1), most_helpers});
   if (share.run && helpers) share.run(helpers, work);
   else work();
 }

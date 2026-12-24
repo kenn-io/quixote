@@ -402,6 +402,11 @@ void PiecesAreOfUse(const std::vector<std::byte>& file) {
     return calls;
   };
   CHECK(calls(2 * FooterLength(file)) == 1 && calls(100 * FooterLength(file)) == 0 && counts.read_again == 0);
+  // Each file could keep a thread busy. Still only a few are woken, because the query needs them next.
+  const std::vector<const std::vector<std::byte>*> many(100, &file);
+  most = 0;
+  DecodeTogether(many, {share.run, FooterLength(file) / 2});
+  CHECK(most > 1 && most < 32);
 }
 
 // A footer can be made so that every piece begins at a wrong guess that seems to go on to the
