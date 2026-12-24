@@ -868,15 +868,76 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
-bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
-  if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
-    auto physical = [&](const ExprAst& c) {
-      if (!c.physical.empty()) return c.physical;
-      const auto* found = ResolveColumn(*cols, c.qualifier, c.text, c.pos, true);
-      return found ? found->physical : std::string();
-    };
-    if (const auto name = physical(a); !name.empty() && name == physical(b)) return true;
+namespace {
+bool IsFieldAccess(const ExprAst& ast) {
+  return (ast.kind == ExprKind::Subscript ||
+          (ast.kind == ExprKind::Call && (ast.text == "struct_field" || ast.text == "struct_extract"))) &&
+         ast.args.size() == 2 && ast.args[1].kind == ExprKind::String;
+}
+
+// The column that `ast` reads and the fields it takes of it, so that t.s.a, s.a, (s).a and s['a'] give the
+// same. Empty for any other expression.
+std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  std::vector<const std::string*> names;  // the last field first
+  const ExprAst* at = &ast;
+  for (; IsFieldAccess(*at); at = &at->args[0]) names.push_back(&at->args[1].text);
+  if (at->kind != ExprKind::Column) return {};
+  const ColumnRef* column = nullptr;
+  if (!at->physical.empty()) {
+    const auto found = std::ranges::find(cols, at->physical, &ColumnRef::physical);
+    if (found != cols.end()) column = &*found;
+  } else if (column = ResolveColumn(cols, at->qualifier, at->text, at->pos, true); !column && !at->qualifier.empty()) {
+    column = ResolveColumn(cols, "", at->qualifier, at->pos, true);
+    if (column && column->type.id() != TypeId::kStruct) return {};
+    names.push_back(&at->text);
   }
+  if (!column && at->physical.empty()) return {};
+  std::vector<std::string> path{column ? column->physical : at->physical};
+  std::optional<Type> type;
+  if (column) type = column->type;
+  for (const auto* name : std::views::reverse(names)) {
+    // The names of fields have no case, but the keys of a map do.
+    const bool fields = type && type->id() == TypeId::kStruct;
+    path.push_back(fields ? detail::FoldAscii(*name) : *name);
+    std::optional<Type> next;
+    if (fields) {
+      for (const auto& f : type->fields())
+        if (!next && detail::FoldAscii(f.name) == path.back()) next = f.type;
+    } else if (type && type->id() == TypeId::kMap) {
+      next = type->item_field().type;
+    }
+    type = std::move(next);
+  }
+  return path;
+}
+}  // namespace
+
+bool SameWindowKeys(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  return std::ranges::equal(a.partition_by, b.partition_by, [&](const auto& x, const auto& y) {
+    return AstStructurallyEqual(x, y, cols);
+  }) && std::ranges::equal(a.order_by, b.order_by, [&](const auto& x, const auto& y) {
+    return x.descending == y.descending && x.nulls_first == y.nulls_first && AstStructurallyEqual(x.expr, y.expr, cols);
+  });
+}
+
+bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<ColumnRef>* cols) {
+  if (!a.frame || !b.frame) return !a.frame && !b.frame;
+  const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
+    return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
+           (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
+  };
+  return a.frame->unit == b.frame->unit && a.frame->exclude == b.frame->exclude &&
+         same_bound(a.frame->start, b.frame->start) && same_bound(a.frame->end, b.frame->end);
+}
+
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
+  if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
+    if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
+  }
+  // A field of any other value, as in l[1].a and l[1]['a']. Its type is not known here, so names that differ
+  // in case are different: a struct would take them for the same, a map not.
+  if (IsFieldAccess(a) && IsFieldAccess(b))
+    return a.args[1].text == b.args[1].text && AstStructurallyEqual(a.args[0], b.args[0], cols);
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
@@ -895,30 +956,8 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
   if (a.window) {
-    const auto& wa = *a.window;
-    const auto& wb = *b.window;
-    if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
-    if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
-    for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
-    }
-    for (size_t i = 0; i < wa.order_by.size(); ++i) {
-      const auto& oa = wa.order_by[i];
-      const auto& ob = wb.order_by[i];
-      if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
-    }
-    if (wa.frame.has_value() != wb.frame.has_value()) return false;
-    if (wa.frame) {
-      const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
-        return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
-               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
-      };
-      if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
-          !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
-        return false;
-      }
-    }
+    if (detail::FoldAscii(a.window->ref_name) != detail::FoldAscii(b.window->ref_name)) return false;
+    if (!SameWindowKeys(*a.window, *b.window, cols) || !SameWindowFrame(*a.window, *b.window, cols)) return false;
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
@@ -1023,6 +1062,7 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::DateAddDays:
     case Op::DateDiffDays:
     case Op::DateTrunc:
+    case Op::TimeBucket:
     case Op::DayOfWeek:
     case Op::IsoDayOfWeek:
     case Op::DayOfYear:
@@ -1868,21 +1908,16 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     }
     const std::string n_phys = push_win("count_rows", CountRows(), part_only_spec());
     const std::string r_phys = push_win("row_number", RowNumber(), ast.window);
-    // For non-constant bucket counts, map k <= 0 to 0 so N % safe_k raises per evaluated row
+    // For non-constant bucket counts, map k <= 0 to 0 so the division raises per evaluated row
     // while keeping NULL k as NULL.
-    Expr safe_k = IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
-    Expr n_col = Col(n_phys);
-    Expr i_col = Col(r_phys).Subtract(Lit(int64_t{1}));
-    Expr rem = n_col.Modulo(safe_k);
-    Expr q = n_col.Subtract(rem).Divide(safe_k).Cast(Type::Int64);
-    Expr q1 = q.Add(Lit(int64_t{1}));
-    Expr big_rows = rem.Multiply(q1);
-    Expr safe_q = IfElse(q.Equal(Lit(int64_t{0})), Lit(int64_t{1}), q);
-    Expr head_bucket = i_col.Subtract(i_col.Modulo(q1)).Divide(q1).Cast(Type::Int64).Add(Lit(int64_t{1}));
-    Expr tail_off = i_col.Subtract(big_rows);
-    Expr tail_bucket =
-        rem.Add(tail_off.Subtract(tail_off.Modulo(safe_q)).Divide(safe_q).Cast(Type::Int64)).Add(Lit(int64_t{1}));
-    Expr res = IfElse(i_col.Less(big_rows), std::move(head_bucket), std::move(tail_bucket));
+    const bool constant = !k_val.has_param && k_node.op == detail::Op::Literal;
+    Expr k = constant ? k_val.expr : IfElse(k_val.expr.LessEqual(Lit(int64_t{0})), Lit(int64_t{0}), k_val.expr);
+    // The first n % k buckets have q + 1 rows and the others q. Counting in buckets of q + 1 rows is
+    // right for the first ones and too low after them. Counting the others back from n % k rows
+    // later in buckets of q is right for them and too low before. So the larger count is right.
+    Expr row = Col(r_phys).Subtract(Lit(int64_t{1})), n = Col(n_phys), q = n.IntDivide(k);
+    Expr res = Greatest({row.IntDivide(q.Add(Lit(int64_t{1}))),
+                         row.Subtract(n.Modulo(k)).IntDivide(Greatest({q, Lit(int64_t{1})}))}).Add(Lit(int64_t{1}));
     return {std::move(res), Type::Int64, false, nullptr};
   }
 
@@ -2130,12 +2165,14 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
   if (ast.kind != ExprKind::Call) return;
+  std::exception_ptr unsupported;  // thrown on after the handler, as in WithCleanup: calls nest
   try {
     std::vector<WindowBinding> windows;
     (void)BindExpr(st, ast, cols, nullptr, &windows);
   } catch (const EngineError& error) {
-    if (error.code() == ErrorCode::NotImplemented) throw;
+    if (error.code() == ErrorCode::NotImplemented) unsupported = std::current_exception();
   }
+  if (unsupported) std::rethrow_exception(std::move(unsupported));
 }
 
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
@@ -2162,6 +2199,24 @@ Expr FoldBalanced(std::vector<Expr> terms, Expr (Expr::*join)(Expr) const) {
 }
 
 namespace {
+
+// The field `name` of a struct, or the value of that key in a map with text keys.
+BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
+  if (value.is_untyped_null) return value;
+  const auto type = value.type;
+  if (type.id() == TypeId::kMap && type.key_field().type.is_text()) {
+    auto key = LitUtf8(name).Cast(type.key_field().type);
+    return {value.expr.MapGet(std::move(key)), type.item_field().type, false, nullptr, {}, value.has_param};
+  }
+  if (type.id() != TypeId::kStruct)
+    Fail(pos, "the value before '" + name + "' has no fields: it is " + type.ToString() + ", not a struct",
+         ErrorCode::Type);
+  const auto folded = detail::FoldAscii(name);
+  for (const auto& f : type.fields())
+    if (detail::FoldAscii(f.name) == folded)
+      return {value.expr.StructField(f.name), f.type, false, nullptr, {}, value.has_param};
+  Fail(pos, "struct has no field '" + name + "'");
+}
 
 BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                       GroupEnv* group_env, std::vector<WindowBinding>* windows,
@@ -2898,6 +2953,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
     case ExprKind::Subscript: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       auto container = BindExpr(st, ast.args[0], cols, group_env, windows);
+      if (container.is_untyped_null && ast.args[1].kind == ExprKind::String) return container;
       if (container.is_untyped_null) container = CoerceTo(st, std::move(container), Type::Utf8, ast.args[0].pos);
       if (container.type.is_list()) {
         const int64_t idx = RequireConstInt(ast.args[1], "list subscript");
@@ -2918,7 +2974,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         key = CoerceTo(st, std::move(key), kt, ast.args[1].pos);
         return {container.expr.MapGet(std::move(key.expr)), container.type.item_field().type, false, nullptr};
       }
-      Fail(ast.pos, "subscript requires a LIST or MAP expression", ErrorCode::Type);
+      if (container.type.id() == TypeId::kStruct) {
+        const auto& name = ast.args[1];
+        if (name.kind != ExprKind::String)
+          Fail(name.pos, "the subscript of a struct is the name of a field, as in s['a']", ErrorCode::Type);
+        return BindField(std::move(container), name.text, name.pos);
+      }
+      Fail(ast.pos, "subscript requires a list, a map, a struct or text", ErrorCode::Type);
     }();
 
     case ExprKind::Call: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
@@ -3543,16 +3605,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       if (fn == "struct_field" || fn == "struct_extract") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires (struct, field_name)");
-        auto s = BindExpr(st, ast.args[0], cols, group_env, windows);
-        if (s.type.id() != TypeId::kStruct) Fail(ast.args[0].pos, fn + " requires a struct");
-        const std::string fname = RequireConstString(ast.args[1], fn + " field name");
-        const auto folded = detail::FoldAscii(fname);
-        for (const auto& f : s.type.fields()) {
-          if (detail::FoldAscii(f.name) == folded) {
-            return {s.expr.StructField(f.name), f.type, false, nullptr};
-          }
-        }
-        Fail(ast.args[1].pos, "struct has no field '" + fname + "'");
+        auto value = BindExpr(st, ast.args[0], cols, group_env, windows);
+        return BindField(std::move(value), RequireConstString(ast.args[1], fn + " field name"), ast.args[1].pos);
       }();
       if (fn == "list_length" || fn == "array_length" || fn == "len") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
@@ -4097,8 +4151,10 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // average the quantity of every part to answer for the few parts of one brand).
     // This reads the outer relation a second time, for its keys. The engine evaluates a
     // relation that one query reads twice only once when a second read could differ.
-    const bool only_demanded =
-        !st.inferred_params && EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner);
+    // Whatever the sizes are, a row that nobody asks for must not fail the query.
+    const bool only_demanded = !st.inferred_params &&
+        (EstimateCardinality(rel.query) < EstimateCardinality(grouped_inner) ||
+         detail::GroupingCanFail(detail::BindGroupBy(detail::BindInput(inner.query.schema()), gb_keys, gb_aggs)));
     if (only_demanded) {
       if (outer_rows) {
         // The outer rows are the rows the subquery reads: group them, under the

@@ -2,7 +2,7 @@
 type: Guide
 title: "Development"
 description: "Set up development builds, dependencies and benchmarks."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-16T14:29:54Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T14:08:08Z" }
 ---
 
 # Development
@@ -502,7 +502,7 @@ Select a different qualification runtime with `scripts/qualify_install.py
 venv and invoke the driver through the normal Python 3.14 uv environment. The
 driver preserves the venv path when selecting CMake/build/test interpreters.
 
-The release group pins cibuildwheel 4.3.5. Build candidates from an sdist:
+The release group pins cibuildwheel 4.4.0. Build candidates from an sdist:
 
 ```sh
 uv sync --inexact --group release --no-install-project
@@ -523,9 +523,9 @@ test fixture reuses the wheel's build cache, selecting the test environment's
 Ninja after uv removes the isolated build environment. Receipts identify the
 installed module and actual Arrow libraries. The loader audit records the
 interpreter baseline before importing Quixote; Python itself can load Zstd.
-Omit `--only` to run all four Linux cells. The runner does not upload artifacts.
+Omit `--only` to run all five Linux cells. The runner does not upload artifacts.
 
-The configuration selects CPython 3.11–3.14 for Linux x86-64 and native macOS
+The configuration selects CPython 3.11–3.15 for Linux x86-64 and native macOS
 arm64. On a native Apple machine, the same entry point uses uv and the locked
 delocate dependency. Supply local interpreters explicitly; no system framework
 Python installation is needed. For one runtime:
@@ -538,8 +538,8 @@ uv run --no-sync python scripts/build_wheels.py \
   --python "$(UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv python find --managed-python 3.11)"
 ```
 
-For the full native matrix, omit `--only` and repeat `--python` with the four
-3.11–3.14 interpreter paths. The runner checks versions/architecture before
+For the full native matrix, omit `--only` and repeat `--python` with the five
+3.11–3.15 interpreter paths. The runner checks versions/architecture before
 building, targets macOS 15.0/arm64, repairs with delocate and tests the repaired
 wheel in a fresh uv environment. It reuses one cache under
 `build/release/native/source/`; the source archive must match those staged files

@@ -422,6 +422,9 @@ const ColumnRef* NamedColumn(const std::vector<ColumnRef>& cols, const ExprAst& 
 std::vector<ExprAst> ConditionsOn(PlannerState& st, const std::vector<ColumnRef>& cols, const WhereConjuncts& where) {
   std::vector<ExprAst> out;
   if (st.inferred_params) return out;  // binding records the types of parameters
+  // In a chain of LATERAL, `where` comes back here once for each join, on top of the functions that plan them. If
+  // that is too deep, the call above this one goes on without conditions.
+  detail::CheckStack();
   try {
     for (auto& p : where(cols)) {
       bool some = false, all = !ContainsSubquery(p);
@@ -463,10 +466,7 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
   auto outer_keys = OuterKeys(st, left, domain);
   auto keys = AddColumns(st, rows.rel.query, JoinKeys(domain.keys, rows.keys));
   const auto& aliases = ref.column_aliases;
-  if (!aliases.empty() && aliases.size() != rows.rel.columns.size()) {
-    Fail(ref.pos, "column alias list has " + std::to_string(aliases.size()) + " names, expected " +
-                      std::to_string(rows.rel.columns.size()));
-  }
+  if (aliases.size() > rows.rel.columns.size()) Fail(ref.pos, TooManyNames(aliases.size(), rows.rel.columns.size()));
   std::vector<Expr> proj;
   std::vector<ColumnRef> columns;
   for (size_t i = 0; i < rows.rel.columns.size(); ++i) {
@@ -476,7 +476,7 @@ std::optional<KeyedTable> PlanKeyedTable(PlannerState& st, const TableRefAst& re
     c.physical = physical;
     c.qualifier = ref.alias;
     c.folded_qualifier = detail::FoldAscii(c.qualifier);
-    if (!aliases.empty()) c.name = aliases[i];
+    if (i < aliases.size()) c.name = aliases[i];
     c.written_name.clear();  // these are the names of a table now
     c.folded_name = detail::FoldAscii(c.name);
     columns.push_back(std::move(c));

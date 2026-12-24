@@ -2,7 +2,7 @@
 type: Guide
 title: "Python"
 description: "Run queries over PyArrow data using the Python API."
-generated: { by: human:wesm, at: "2026-12-14T15:30:12Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T19:16:55Z" }
 ---
 
 # Python
@@ -170,6 +170,18 @@ The runtime reserves addresses for this memory, far more than it can ever use:
 No memory stands behind them. Tools that show virtual memory, such as the `VSZ`
 column of `ps` or `VIRT` in `top`, count them all the same. Watch resident memory
 instead (`RSS` or `RES`). With `kept_memory_limit=0` the runtime reserves none.
+
+## Match rows by time
+
+Look up what was known at the time of each row, such as the latest quote for
+each trade. Every trade stays, also without a quote. Neither table has to be sorted.
+
+```python
+--8<-- "examples/asof_join.py"
+```
+
+See [the latest row at a time](semantics.md#the-latest-row-at-a-time) for ties,
+nulls and looking forward.
 
 ## Window functions
 

@@ -63,9 +63,10 @@ struct ScanRequest {
     Value value;
     bool inclusive = true;         // Whether `value` itself can pass. So far always.
   };
-  // What a row needs in one column to pass the query's filter. Each member is a condition
+  // What a row needs in one column to pass the query's filter, and with
+  // SourceOptions::allow_join_bounds, to find a match in its joins. Each member is a condition
   // of its own. A source may leave out the rows that break one, and no others. It may also
-  // use only some members or none: the query filters every row again. A later release can
+  // use only some members or none: the query checks every row again. A later release can
   // give conditions for more types, so ignore a filter on a column whose type you do not
   // handle. Values have the type of the column and are not NULL. Compare them as they are:
   // texts byte by byte, zeros included, and dates by as_int64(), since the bound of a Date64
@@ -118,6 +119,17 @@ struct WindowFrame {
   FrameBound start, end = 0;
   Exclude exclude = Exclude::None;
 };
+// How Query::AsofJoin picks one row of the other query for each row.
+struct AsofOptions {
+  // Take the first row at or after the time instead of the last one at or before it.
+  bool forward = false;
+  // Leave out rows with exactly the same time.
+  bool strict = false;
+  // The greatest distance between the two times: an integer, or a pair such as {5, "second"} for dates,
+  // timestamps and times. Months have no fixed length and are rejected.
+  FrameBound within;
+  std::string right_suffix = "_right";
+};
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
 class QUIXOTE_EXPORT ResultStream {
@@ -151,6 +163,12 @@ class QUIXOTE_EXPORT Query {
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
+  // Adds to each row the columns of the row of `right` with equal keys whose time is nearest, on the side
+  // that `options` says, or nulls if there is none. Keeps all rows in their order. Of several rows with the
+  // nearest time, takes the last one, or the first one if it looks forward. The keys can be empty.
+  // `right` has to fit in memory, but needs no order.
+  Query AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                 std::string left_time, std::string right_time, AsofOptions options = {}) const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;

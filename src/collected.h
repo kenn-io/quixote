@@ -12,6 +12,11 @@ namespace quixote::detail {
 // Op::KeepFirst keeps one row instead, the first in the order of its keys, and Op::CoMoments
 // keeps running totals. Their states are bytes too, so they take the same way.
 //
+// Op::KeepNumber is Op::KeepFirst for a number with at most one key of up to 64 bits, and needs no
+// bytes. Its state is in the DecimalSum of the group: `low` is the value and `high` the rank of its
+// row, a number that is smaller for a row that comes first. Accumulator::sum is whether the value is
+// valid. BoundExpr::value is how many of the value and the key a row must have to count.
+//
 // A quantile collects bare numbers at the width of their type, or strings after their
 // 32-bit length, without the nulls. string_agg and list collect a struct of a condition,
 // the value and the ordering keys. Each row that meets the condition is a 32-bit size and
@@ -36,8 +41,7 @@ inline bool OrdersCollected(Op op) { return op == Op::StringAgg || op == Op::Lis
 inline bool Collects(const Vector& values, uint64_t row) {
   if (!values.packed_fields) return true;
   const auto& condition = values.packed_fields[0];
-  return (!condition.validity || bits::GetBit(condition.validity, condition.offset + row)) &&
-         ReadLane(condition, row) != 0;
+  return IsValid(condition, row) && ReadLane(condition, row) != 0;
 }
 void CollectValue(const Type& type, const Vector& values, uint64_t row, std::pmr::string& out);
 // Appends the state that a StoresBytes aggregate has after this row alone.
@@ -46,6 +50,68 @@ void AppendRowState(const BoundExpr& aggregate, const Vector& values, uint64_t r
 // holds something. BoundExpr::decimal has the order of KeepFirst's keys, as above.
 void AddToStored(const BoundExpr& aggregate, const Vector& values, uint64_t row, std::pmr::string& state);
 void MergeStored(const BoundExpr& aggregate, std::string_view other, std::pmr::string& state);
+
+// Whether Op::KeepNumber can take the place of Op::KeepFirst for these fields, which start with the condition.
+bool KeepsNumber(std::span<const Field> fields);
+
+struct RankedNumber {
+  UInt128 rank;
+  Int128 value;
+  bool valid;
+};
+// Reads the rows of Op::KeepNumber's operand.
+class RankedNumbers {
+ public:
+  RankedNumbers(const BoundExpr& aggregate, const Vector& rows);
+  // Whether each row meets the condition and both numbers have 64 bits in memory, which are quicker to read.
+  bool Direct() const {
+    const auto& condition = rows_.packed_fields[0];
+    return condition.kind == Vector::Scalar && !condition.validity && condition.scalar &&
+           value_.kind == Vector::Integers && key_ && key_->kind == Vector::Integers;
+  }
+  // Whether the row counts. If it does, `out` is its number.
+  template <bool kDirect = false>
+  bool Read(uint64_t row, RankedNumber& out) const {
+    const auto lane = [&](const Vector& v) -> Int128 {
+      if constexpr (kDirect) return LoadLane<int64_t>(v, row);
+      else return ReadLane(v, row);
+    };
+    if (!kDirect && !Collects(rows_, row)) return false;
+    const bool valid = IsValid(value_, row), ranked = !key_ || IsValid(*key_, row);
+    if ((required_ > 0 && !valid) || (required_ > 1 && !ranked)) return false;
+    out = {!key_ ? 0 : ranked ? Rank(lane(*key_)) : null_rank_, valid ? lane(value_) : 0, valid};
+    return true;
+  }
+
+ private:
+  // The same order for all types: that of unsigned numbers.
+  UInt128 Rank(Int128 lane) const {
+    if (!floating_) return base_ | (static_cast<uint64_t>(lane) ^ flip_);
+    const auto bits = static_cast<uint64_t>(FloatKey(FloatValue(lane, type_)));
+    return base_ | ((bits >> 63 ? ~bits : bits | uint64_t{1} << 63) ^ flip_);
+  }
+
+  const Vector& rows_;
+  const Vector& value_;
+  const Vector* key_ = nullptr;
+  Type type_;
+  int64_t required_;
+  bool floating_ = false;
+  uint64_t flip_ = 0;
+  UInt128 base_ = 0, null_rank_ = 0;
+};
+inline void KeepNumber(Accumulator& state, DecimalSum& kept, const RankedNumber& next, uint64_t count = 1) {
+  if (!state.count || next.rank < kept.high) {
+    state.sum = next.valid;
+    kept = {static_cast<UInt128>(next.value), next.rank};
+  }
+  state.count += count;
+}
+
+// Adds many rows to the state of Op::KeepNumber. The states of a group lie `stride` apart, and its numbers
+// `kept.second`. Without groups all rows belong to the first one.
+void KeepNumbers(const BoundExpr& aggregate, const Vector& values, size_t rows, Selection selection,
+                 std::span<const uint32_t> groups, Accumulator* states, size_t stride, std::pair<DecimalSum*, size_t> kept);
 
 // The bytes that a group stores are three loads away. Call this at each row before the row is
 // added: it starts each of the loads for a later row. `state` is that of one aggregate, for group

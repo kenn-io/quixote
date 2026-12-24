@@ -20,10 +20,11 @@ int main() {
   Session session(runtime, 16 * 1024 * 1024);
   // A real host would ask its own catalog here and return, for example, a query
   // from Session::FromSource. This one knows a single table.
-  session.RegisterCatalog("shop", [&session](std::string_view schema, std::string_view table) -> std::optional<Query> {
+  session.RegisterCatalog("shop", [](const BindContext& context, std::string_view schema,
+                                     std::string_view table) -> std::optional<Query> {
     std::cout << "lookup: " << schema << '.' << table << '\n';
     if (!SameName(schema, "eu") || !SameName(table, "orders")) return std::nullopt;
-    return session.Sql("SELECT * FROM (VALUES (1, 20), (2, 35)) AS t(id, amount)");
+    return context.session().Sql("SELECT * FROM (VALUES (1, 20), (2, 35)) AS t(id, amount)");
   });
 
   const auto result = session.Sql("SELECT sum(amount) AS total FROM shop.eu.orders").Collect();
