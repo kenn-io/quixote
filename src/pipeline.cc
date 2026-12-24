@@ -227,10 +227,12 @@ struct GroupSpill {
   }
 
   // The bytes of the strings from row `begin` to `end` of a column with a dictionary, and those of the longest.
-  static std::pair<uint64_t, uint64_t> CodedBytes(const Column& column, uint64_t begin, uint64_t end) {
+  // Stops at the row that brings them to `most`.
+  static std::pair<uint64_t, uint64_t> CodedBytes(const Column& column, uint64_t begin, uint64_t end,
+                                                  uint64_t most = UINT64_MAX) {
     const StringColumnView texts(column);
     uint64_t total = 0, longest = 0;
-    for (uint64_t row = begin; row < end; ++row) {
+    for (uint64_t row = begin; row < end && total < most; ++row) {
       const uint64_t bytes = texts.Get(row).value_or(std::string_view{}).size();
       total += bytes;
       longest = std::max(longest, bytes);
@@ -259,14 +261,20 @@ struct GroupSpill {
   // before a flush, which needs room for copies of its longest key.
   size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
+    // A group table takes the text of an entry once, so small dictionaries need no look at the rows. Larger ones
+    // together could exceed the bound for any number of rows.
+    WorkingBound dictionaries(input_bytes);
+    for (const auto& column : columns) if (const auto* texts = Dictionary(column)) dictionaries.Add(texts->values.size());
     while (count) {
       const auto first = begin + (selection ? selection->front() : 0);
       const auto end = begin + (selection ? uint64_t((*selection)[count - 1]) + 1 : count);
       WorkingBound growth(input_bytes + 1);
       for (const auto& column : columns) {
         if (const auto* texts = Dictionary(column)) {
-          // A group table takes the text of an entry once.
-          growth.Add(texts->values.size() <= input_bytes ? texts->values.size() : CodedBytes(column, first, end).first);
+          uint64_t bytes = texts->values.size();
+          if (count == 1 || dictionaries.bytes() > input_bytes / 2)
+            bytes = std::min(bytes, CodedBytes(column, first, end, std::min(bytes, input_bytes + 1)).first);
+          growth.Add(bytes);
           continue;
         }
         if (column.children || !column.offsets.size()) continue;

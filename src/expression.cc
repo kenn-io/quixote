@@ -2736,6 +2736,9 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
 }
 
 void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  return;  // That grouping reads its keys as text.
+#endif
   if (!plan.aggregate) return;
   std::vector<bool> needs_text(projection.outputs.size());
   const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };

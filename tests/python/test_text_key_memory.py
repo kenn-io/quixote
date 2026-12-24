@@ -95,3 +95,21 @@ def test_the_limit_that_a_query_needs(files, tmp_path, name, contexts, spill):
         out = pa.table(session.sql(f"SELECT {names}, count(*) AS c FROM t{where} GROUP BY {names}").collect())
     assert out.num_rows == len(expected)
     assert {tuple(r[k] for k in keys): r["c"] for r in out.to_pylist()} == expected
+
+
+def test_dictionaries_that_only_fit_one_by_one_do_not_split_a_batch_into_rows(tmp_path):
+    # A grouping that can spill takes at most a sixteenth of the limit in text at once, here 256 KiB. Each of the
+    # dictionaries has 160.
+    texts = [f"{i:04}" * 500 for i in range(80)]
+    codes = [i % 80 for i in range(20_000)]
+    pq.write_table(pa.table({"s": coded(texts, codes), "u": coded(texts, codes)}), tmp_path / "t", store_schema=False)
+    with (
+        make_runtime(cpu_threads=1, memory_limit="1 GiB", spill_directory=str(tmp_path)) as runtime,
+        qe.Session(runtime, query_memory_limit="4 MiB") as session,
+    ):
+        session.register("t", session.scan_parquet(str(tmp_path / "t")))
+        result = session.sql("SELECT s, u, count(*) AS c FROM t GROUP BY s, u").collect(profile=True)
+    assert sorted(pa.table(result).to_pylist(), key=lambda r: r["s"]) == [{"s": t, "u": t, "c": 250} for t in texts]
+    grouping = next(o for o in result.profile.operators if "Group" in o["name"])
+    assert grouping["rows_in"] == 20_000
+    assert grouping["batches_in"] < 1_000
