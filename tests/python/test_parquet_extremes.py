@@ -158,6 +158,33 @@ def test_the_profile_counts_the_rows_all_the_same(session):
     assert rows[0] == rows[1] and rows[0][0][1:] == (ROWS, ROWS)
 
 
+def test_statistics_leave_the_memory_to_the_pages(tmp_path):
+    # PyArrow writes no statistics for texts as long as those of the second group, so it is read.
+    names = [f"c{i:02}" for i in range(24)]
+    groups = [pa.table({c: ["abcde"[i % 5] + c * n for i in range(40)] for c in names}) for n in (700, 1700)]
+    for name, statistics in (("bare", False), ("first", True)):
+        with pq.ParquetWriter(tmp_path / name, groups[0].schema, write_statistics=statistics, use_dictionary=False,
+                              compression="NONE") as writer:
+            for group in groups:
+                writer.write_table(group)
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        def answer(name, limit=None):
+            session.register(name, tmp_path / name)
+            values = ", ".join(f"min({c}), max({c})" for c in names)
+            return pa.table(session.sql(f"SELECT {values} FROM {name}").collect(memory_limit=limit))
+
+        # Find how little is enough to read all rows. It has to be enough with statistics too.
+        too_little, enough = 2**16, 2**26
+        while enough - too_little > 2**12:
+            limit = (too_little + enough) // 2
+            try:
+                answer("bare", limit)
+                enough = limit
+            except MemoryError:
+                too_little = limit
+        assert answer("first", enough).equals(answer("bare"))
+
+
 def test_no_rows(tmp_path):
     pq.write_table(TABLE.slice(0, 0), tmp_path / "empty.parquet")
     with make_runtime() as runtime, qe.Session(runtime) as session:

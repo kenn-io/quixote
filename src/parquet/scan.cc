@@ -1499,12 +1499,13 @@ bool State::HasSummary(const RowGroup& group) const {
 }
 
 bool State::Summarize(Context& context) const {
-  const auto& group = plan_.metadata.groups[context.group];
-  if (context.split || !HasSummary(group)) return false;
-  const auto& layout = plan_.Layout(group);
+  // The query is done with those of the last row group. Reading pages may need their memory.
   auto& [extremes, present] = context.summary;
   extremes.clear();
   present.clear();
+  const auto& group = plan_.metadata.groups[context.group];
+  if (context.split || !HasSummary(group)) return false;
+  const auto& layout = plan_.Layout(group);
   try {
     for (const auto& [c, need] : summaries_) {
       const auto type = layout.schema.fields[c].type;
@@ -1542,6 +1543,7 @@ bool State::Summarize(Context& context) const {
     }
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
+    extremes.clear();
     return false;  // Reading it stays within the budget.
   }
   return true;
