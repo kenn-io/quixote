@@ -41,6 +41,12 @@ int64_t FloatKey(Float value) {
 }
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&, const QueryState* query = nullptr);
+// CASE, COALESCE, GREATEST, LEAST and NULLIF, or false for an operator or types that EvaluateExprOp has to do.
+bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, const Vector& other, uint64_t count,
+                    Selection, KernelScratch::Slot&, Vector& result);
+// The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.
+bool EvaluateCondition(KernelScratch&, const BoundExpr& condition, std::span<const Column>, uint64_t begin, uint64_t count,
+                       Selection, Vector& result);
 // A numeric lane as a floating-point number.
 double NumericValue(Int128 lane, Type type);
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count);
