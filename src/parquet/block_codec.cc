@@ -79,16 +79,16 @@ inline void Copy16(std::byte* to, const std::byte* from) {
 
 // Repeats the last `distance` bytes, 1 to 15 of them, before `to`. Writes in steps of 8 bytes.
 inline void CopyPattern(std::byte* to, size_t distance, size_t length) {
-  const auto* from = to - distance;
   size_t done = 0;
   if (distance < 8) {
-    // After 8 single bytes, a multiple of the distance from 8 to 14 back has the same bytes.
-    for (; done < 8; ++done) to[done] = from[done];
-    from = to - distance * ((7 + distance) / distance);
+    for (; done < 8; ++done) to[done] = *(to + done - distance);
+    // From here on, a multiple of the distance from 8 to 14 back has the same bytes. It is taken off a place
+    // 8 bytes further on. So it stays behind the first byte of the pattern.
+    distance *= (7 + distance) / distance;
   }
   for (; done < length; done += 8) {
     uint64_t word;
-    std::memcpy(&word, from + done, 8);
+    std::memcpy(&word, to + done - distance, 8);
     std::memcpy(to + done, &word, 8);
   }
 }
