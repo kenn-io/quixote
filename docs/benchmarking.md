@@ -28,7 +28,8 @@ before. So we measure two conditions and never put their times into the same tab
 The clock of the first run starts before the tables are registered, because engines read the
 footers of Parquet files at different moments: some when you register a file, some when you
 query it. The sum is fair to both. Starting the process and importing the library are not in
-the time. Every engine registers only the tables that the query uses, so that none pays for
+the time. A first run fails if Python loads a module while the clock runs, because a package can
+do that with its first result. Every engine registers only the tables that the query uses, so that none pays for
 files that the query does not need.
 
 **Not measured: cold storage.** In both conditions the files are in the page cache of the

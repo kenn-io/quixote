@@ -347,7 +347,7 @@ def _execute_sql_query(
         register_ms = 0.0
         if not opened:
             register()
-        with file_reads.marks(query_name):
+        with (first_runs.timed if first_run else file_reads.marks)(query_name):
             if first_run:
                 register_ms = register()
             t0 = time.perf_counter()

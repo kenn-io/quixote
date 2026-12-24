@@ -59,6 +59,18 @@ def test_a_first_run_registers_the_tables_of_the_query_on_the_clock(small_data: 
             harness.time_queries(small_data, execute, register=register, first_run=True, runs=runs, queries=queries)
 
 
+def test_a_first_run_fails_if_python_loads_modules_on_the_clock(tmp_path: Path, monkeypatch):
+    (tmp_path / "loaded_with_the_first_result").mkdir()
+    for name in ("__init__", "part"):
+        (tmp_path / "loaded_with_the_first_result" / f"{name}.py").touch()
+    monkeypatch.syspath_prepend(tmp_path)
+    execute = lambda: __import__("loaded_with_the_first_result.part")
+    with pytest.raises(RuntimeError, match="Q14: the clock saw Python load 2 modules, most of them from loaded_with_the_first_result"):
+        first_run.measure("Q14", lambda: None, execute)
+    # Now they are loaded, as if the runner had imported them.
+    assert first_run.measure("Q14", lambda: None, execute)[1]["median_ms"] >= 0
+
+
 def test_a_first_run_with_a_wrong_answer_does_not_count(small_data: Path):
     from benchmarks.tpch import harness
 
