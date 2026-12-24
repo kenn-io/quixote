@@ -242,6 +242,28 @@ void SplitRowGroups() {
   }
 }
 
+std::string fixtures;
+// A long range is skipped in steps if the pages of the columns end at different rows.
+void UnevenPages() {
+  Session session(MakeTestRuntime({1, 1, 512 << 20}));
+  const auto path = fixtures + "/arrow-uneven-pages.parquet";
+  session.RegisterQuery("whole", ScanParquet(session, path));
+  for (const uint64_t from : {0, 150, 2999}) {
+    for (const uint64_t rows : {4095, 4096, 4150, 5500}) {
+      session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = {{from, from + rows}, {8800, 8801}}}}));
+      const auto left = "SELECT * FROM whole WHERE id < " + std::to_string(from) + " OR (id >= " + std::to_string(from + rows) + " AND id <> 8800)";
+      for (const std::string sql : {"SELECT id, k, s FROM ", "SELECT max(id), sum(k), count(k), max(s) FROM ",
+                                    "SELECT id, s FROM (SELECT * FROM # WHERE k < 900 AND s <> 'tag3')", "SELECT s, count(k), sum(id) FROM # GROUP BY s"}) {
+        const auto ask = [&](const std::string& table) {
+          const auto place = sql.find('#');
+          return Ask(session, place == std::string::npos ? sql + table : std::string(sql).replace(place, 1, table)).rows;
+        };
+        CHECK(ask("t") == ask("(" + left + ")"));
+      }
+    }
+  }
+}
+
 // Two versions of a table read one file. The second scan can take over the rows that the first one has
 // selected, if both look for the same keys and hide the same rows. Each key has four rows here.
 void TwoVersionsOfOneFile() {
@@ -341,10 +363,16 @@ void MistakesAreErrors() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc != 2) {
+    std::cerr << "usage: parquet_hidden_rows_test FOLDER_OF_FIXTURES\n";
+    return 2;
+  }
+  fixtures = argv[1];
   const std::pair<const char*, void (*)()> tests[]{
       {"every query", EveryQueryLeavesThemOut},
       {"split row groups", SplitRowGroups},
+      {"uneven pages", UnevenPages},
       {"two versions", TwoVersionsOfOneFile},
       {"small memory", SmallMemoryAndStreams},
       {"profile", WhatAProfileShows},

@@ -353,6 +353,7 @@ struct Context {
   bool split = false;
   int64_t row = 0, search_row = 0, payload_row = 0;
   size_t hidden_at = 0;  // The next range of hidden rows.
+  int64_t hidden_until = 0;  // Where a long range ends that is being skipped.
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
   std::span<uint32_t> matches;
   size_t slice = 0, saved_offset = 0;
@@ -1736,6 +1737,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     }
     context.row = context.begin;
     if (hidden_) context.hidden_at = hidden_->From(group.ordinal + context.begin);
+    context.hidden_until = 0;
     if ((hidden_ && NextVisible(context) == context.end) || ((cutoff_ || text_cutoff_) && Excluded(context))) {
       if (auto* op = ProfileScope::Current(); op && !context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
@@ -1991,9 +1993,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   if (hidden_ && !context.filter_rows && !context.key_rows) {
     // Fewer hidden rows cost less in the mask of a slice than a slice of their own.
     constexpr int64_t long_range = 4096;
-    const auto end = context.row + static_cast<int64_t>(range_rows);
-    const auto visible = std::min(NextVisible(context), end);
-    if (visible == end || visible - context.row >= long_range) return pass(visible);
+    if (context.row >= context.hidden_until) {
+      const auto end = context.row + static_cast<int64_t>(range_rows);
+      const auto visible = std::min(NextVisible(context), end);
+      if (visible == end || visible - context.row >= long_range) context.hidden_until = visible;
+    }
+    // This can take several calls. Pages that end before the last row to skip have no values to read.
+    if (context.row < context.hidden_until) return pass(context.hidden_until);
   }
   std::optional<uint32_t> first_match;
   if (!context.filter_rows && plan_.positions) {

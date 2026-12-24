@@ -69,6 +69,13 @@ for name, version, codec in (("arrow-v1-plain-fallback", "1.0", "NONE"), ("arrow
                    dictionary_pagesize_limit=128, write_batch_size=128)
     record(name, expected=expected)
 
+# No page of one column ends where a page of another one does. Only for the native test of hidden rows.
+rows = 9000
+uneven = {"id": list(range(rows)), "k": [None if i % 11 == 0 else i * 7919 % 1000 for i in range(rows)],
+          "s": [f"tag{i % 13}" for i in range(rows)]}
+pq.write_table(pa.table(uneven), out / "arrow-uneven-pages.parquet", compression="zstd", data_page_size=2048,
+               dictionary_pagesize_limit=2048, write_batch_size=100, use_dictionary=["k", "s"])
+
 payloads = {"p": [3, 0, 2, 1], "a": [5, 7, 5, 7], "b": [11, 13, 11, 13]}
 required = pa.schema([pa.field(key, pa.int64(), nullable=False) for key in payloads])
 name = "arrow-required-dictionary-payload"

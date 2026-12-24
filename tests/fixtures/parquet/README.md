@@ -16,6 +16,10 @@ Arrow fixture has a plain predicate column without statistics and two
 dictionary-encoded aggregate inputs. All three columns are required Int64.
 These versions identify the tools used to generate the fixtures.
 
+`arrow-uneven-pages` is not in `cases.txt`. Its 9,000 rows are one row group, in
+which the pages of the three columns end at different rows. Quixote's own writer
+ends them at the same rows, so the test of hidden rows needs this file.
+
 The Apache corpus is pinned to
 [`56653c437c8092f704a092d0d1d4e600124cd49f`](https://github.com/apache/parquet-testing/tree/56653c437c8092f704a092d0d1d4e600124cd49f).
 Its archive SHA-256 is
