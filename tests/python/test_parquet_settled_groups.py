@@ -97,6 +97,12 @@ def test_joins_top_k_and_limits(session):
                   f"SELECT sum(value) AS v, count(*) AS n FROM {{}} JOIN keys ON id = k WHERE id > 620 AND id < 5100",
                   f"SELECT * FROM {{}} WHERE {where} ORDER BY value DESC, id LIMIT 20",
                   f"SELECT id, value FROM {{}} WHERE {where} ORDER BY seq DESC LIMIT 5",
+                  f"SELECT id, seq, ts, price FROM {{}} WHERE {where} AND ts > TIMESTAMP '2024-01-01 03:00:00' ORDER BY id",
+                  f"SELECT sum(seq) AS s, max(price) AS p FROM {{}} WHERE {where} AND price > 20",
+                  # The scan tests the keys of the subquery itself, on a column that it does not deliver.
+                  f"SELECT sum(value) AS v, count(*) AS n FROM {{}} WHERE id IN (SELECT k FROM keys) AND id > 620 AND id < 5100",
+                  f"SELECT sum(value) AS v FROM {{}} WHERE id IN (SELECT k FROM keys WHERE k % 5 = 0) AND id >= 0",
+                  f"SELECT sum(value) AS v FROM {{}} WHERE id NOT IN (SELECT k FROM keys) AND id >= 100",
                   f"SELECT id FROM {{}} WHERE {where} ORDER BY id LIMIT 10 OFFSET 1000",
                   f"SELECT count(DISTINCT value) AS n FROM {{}} WHERE {where}"):
         for file in ("plain", "indexed", "single"):
