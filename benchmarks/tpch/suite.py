@@ -613,8 +613,8 @@ def main() -> None:
             tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
             tmp_out.unlink(missing_ok=True)
             cmd, extra_env = engine_command(engine, args, threads, tmp_out)
-            kept = kept_queries.of_suite(out, engine) if args.condition == WARM_SESSION else None
-            resumed = bool(kept) and kept.exists()
+            kept = kept_queries.of_run(out, engine, args.lock, {**expected, "command": cmd}) if args.condition == WARM_SESSION else None
+            resumed = bool(kept_queries.KeptQueries(kept).records)
             keep = {kept_queries.VARIABLE: str(kept)} if kept else {}  # Not in the record: it is a path of this machine.
             pinned = cores[:threads] if args.pin == "physical" else []
             if pinned:
@@ -696,6 +696,7 @@ def main() -> None:
                 wall_s=round(wall, 1),
                 # Nobody knows what a run read that was stopped before.
                 disk_read_bytes=None if resumed else disk_bytes_read(read_before),
+                **({"resumed": True} if resumed else {}),
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )

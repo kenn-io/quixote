@@ -257,7 +257,8 @@ def test_a_stopped_run_of_clickhouse_goes_on_with_the_next_query(benchmark: str,
 
     harness = importlib.import_module(f"benchmarks.{benchmark}.harness")
     answer, ran = pa.table({"x": [1]}), []
-    monkeypatch.setenv(kept_queries.VARIABLE, str(tmp_path / "clickhouse-local-12t-warm-session.kept"))
+    kept = kept_queries.of_run(tmp_path / "clickhouse-local-12t-warm-session.json", "clickhouse-local", tmp_path / "lock", {})
+    monkeypatch.setenv(kept_queries.VARIABLE, str(kept))
     if benchmark == "tpch":
         monkeypatch.setattr(harness.pq, "read_table", lambda path: answer)
         monkeypatch.setattr(harness, "compare_tables", lambda *args, **kwargs: argparse.Namespace(ok=True))
@@ -293,29 +294,54 @@ def test_only_a_stopped_suite_keeps_queries_and_only_of_clickhouse(benchmark: st
                                                     "tables": {"lineitem": {"file": "tables/lineitem.parquet", "sha256": "0"}}}))
     monkeypatch.setattr(suite, "source_revision", lambda: {"commit": "0" * 40, "dirty": False})
 
-    def start(engine: str, condition: str, ends: BaseException) -> None:
+    def start(engine: str = "clickhouse-local", condition: str = WARM, ends: BaseException = SystemExit("stopped"), lock: bool = True):
         def run(cmd, env, timeout, lock_fd=()):
             path = Path(env[kept_queries.VARIABLE]) if kept_queries.VARIABLE in env else None
-            seen.append(path and path.exists())
+            seen.append(path and list(kept_queries.KeptQueries(path).records))
             if path:
-                path.write_text("[]")
+                kept_queries.KeptQueries(path).add({"query": f"Q{len(seen)}"})
             raise ends
         monkeypatch.setattr(suite, "run_engine", run)
-        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", condition, "--data-dir", str(data), "--out-dir", str(out / condition),
-                                          "--engines", engine, "--threads", "1", "--runs", "3", "--pin", "none"])
+        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", condition, "--data-dir", str(data), "--out-dir", str(out / condition), "--engines", engine,
+                                          "--threads", "1", "--runs", "3", "--pin", "none", *(["--lock", str(tmp_path / "lock")] if lock else [])])
         with pytest.raises(SystemExit):
             suite.main()
 
-    stopped, crash = SystemExit("stopped"), subprocess.CalledProcessError(1, "clickhouse", stderr="Query Q05 failed.")
-    for ends in (stopped, crash, stopped):
-        start("clickhouse-local", WARM, ends)
-    # It went on after the stop, and began again after the failure.
-    assert seen == [False, True, False]
-    # The file has a path of this machine, which has no place in published results.
-    assert ".kept" not in (out / WARM / "suite.json").read_text()
-    start("clickhouse-local", FIRST, stopped)
-    start("chdb", WARM, stopped)
-    assert seen[3:] == [None, None]
+    start()
+    start()
+    assert seen == [[], ["Q1"]]
+    # After a failure it begins again. That one is on record, without the name of the file, which is a path of this machine.
+    start(ends=subprocess.CalledProcessError(1, "clickhouse", stderr="Query Q05 failed."))
+    start()
+    assert seen[2:] == [["Q1", "Q2"], []] and ".kept" not in (out / WARM / "suite.json").read_text()
+    # Without the lock no query has its own record of other programs. First runs and other engines keep nothing.
+    start(lock=False)
+    start(condition=FIRST)
+    start(engine="chdb")
+    assert seen[4:] == [None, None, None]
+
+
+def test_kept_queries_count_only_for_the_same_setup(tmp_path: Path, monkeypatch):
+    from benchmarks.tpch import suite
+
+    data, seen = tmp_path / "data", []
+    data.mkdir()
+    (data / "manifest.json").write_text(json.dumps({"scale": "small", "queries": {}, "tables": {}}))
+    monkeypatch.setattr(suite, "source_revision", lambda: {"commit": commit, "dirty": False})
+
+    def run(cmd, env, timeout, lock_fd=()):
+        kept = kept_queries.KeptQueries(Path(env[kept_queries.VARIABLE]))
+        seen.append(list(kept.records))
+        kept.add({"query": f"Q{len(seen)}"})
+        raise SystemExit("stopped")
+
+    monkeypatch.setattr(suite, "run_engine", run)
+    for commit, runs in (("a", 3), ("a", 3), ("a", 5), ("b", 5), ("b", 5)):
+        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", WARM, "--data-dir", str(data), "--out-dir", str(tmp_path / "out"), "--engines",
+                                          "clickhouse-local", "--threads", "1", "--runs", str(runs), "--pin", "none", "--lock", str(tmp_path / "lock")])
+        with pytest.raises(SystemExit):
+            suite.main()
+    assert seen == [[], ["Q1"], [], [], ["Q4"]]
 
 
 def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):

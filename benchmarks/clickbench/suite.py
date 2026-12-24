@@ -431,8 +431,8 @@ def main() -> None:
             if args.max_background_cpus is not None and not args.lock:
                 wait_until_quiet(mon_cpus, args.max_background_cpus, args.settle_timeout)
 
-            kept = kept_queries.of_suite(out, engine) if args.condition == WARM_SESSION else None
-            resumed = bool(kept) and kept.exists()
+            kept = kept_queries.of_run(out, engine, args.lock, {**expected_config, "command": cmd}) if args.condition == WARM_SESSION else None
+            resumed = bool(kept_queries.KeptQueries(kept).records)
             env = {**runner_environment(), **extra_env, **({kept_queries.VARIABLE: str(kept)} if kept else {})}
             env.pop("VIRTUAL_ENV", None)
             busy_before = busy_cpu_seconds(mon_cpus)
@@ -466,6 +466,7 @@ def main() -> None:
                 "other_busy_cpus": other_cpu,
                 # Nobody knows what a run read that was stopped before.
                 "disk_read_bytes": None if resumed else disk_bytes_read(read_before),
+                **({"resumed": True} if resumed else {}),
                 "watched": "socket",
                 "pinned_cpus": pinned,
                 "host_env": host_environment(),
