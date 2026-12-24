@@ -1060,8 +1060,7 @@ uint32_t RegexStates::Intern(Set& set) {
   if (std::ranges::none_of(std::span(set).subspan(1), [&](int pc) { return program_.code[pc].code == Code::End; })) set[0] = 0;
   std::sort(set.begin() + 1, set.end());
   if (const auto found = states_.find(set); found != states_.end()) return found->second;
-  if (steps_.size() - used_ < width_ || set_items_ > (size_t{1} << 16)) return kUnknown;
-  set_items_ += set.size();
+  if (steps_.size() - used_ < width_) return kUnknown;
   const auto state = static_cast<uint32_t>(used_) + kFirst;
   sets_.push_back(&states_.emplace(set, state).first->first);
   used_ += width_;
@@ -1160,6 +1159,29 @@ std::optional<bool> RegexStates::Matches(std::string_view text, Skipping& skippi
   }
 }
 
+namespace {
+// Memory of the query, but not more than an allowance. Only one thread at a time uses it.
+class Allowance : public std::pmr::memory_resource {
+ public:
+  Allowance(const std::shared_ptr<QueryBudget>& budget, size_t bytes) : resource_(budget), left_(bytes) {}
+
+ private:
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    if (bytes > left_) throw EngineError(ErrorCode::ResourceLimit, "The table of a regular expression is full");
+    auto* memory = resource_.allocate(bytes, alignment);
+    left_ -= bytes;
+    return memory;
+  }
+  void do_deallocate(void* memory, size_t bytes, size_t alignment) override {
+    resource_.deallocate(memory, bytes, alignment);
+    left_ += bytes;
+  }
+  bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  BudgetResource resource_;
+  size_t left_;
+};
+}  // namespace
+
 RegexTable::RegexTable(std::shared_ptr<const RegexProgram> program, std::shared_ptr<QueryBudget> budget)
     : program_(std::move(program)), budget_(std::move(budget)) {}
 RegexTable::~RegexTable() { delete states_.load(std::memory_order_relaxed); }
@@ -1170,17 +1192,18 @@ RegexStates* RegexTable::Get(size_t bytes) {
   if (tried_.load(std::memory_order_relaxed) ||
       searched_.fetch_add(bytes, std::memory_order_relaxed) + bytes < enough ||
       tried_.exchange(true, std::memory_order_relaxed)) return nullptr;
-  // It only saves time, so it must not take the memory that the query needs.
+  // It only saves time, so it must leave the memory to what the query needs later.
   const auto& state = *budget_->state();
   uint64_t room;
   {
     std::lock_guard lock(state.ledger->mutex);
     room = state.reservation - state.used;
   }
-  if (room / 16 < RegexStates::Bytes(*program_)) return nullptr;
+  const auto allowance = std::min<uint64_t>(room / 32, 512 << 10);
+  if (allowance < RegexStates::Bytes(*program_)) return nullptr;
   try {
-    resource_ = std::make_shared<BudgetResource>(budget_);
-    states_.store(new RegexStates(*program_, resource_.get()), std::memory_order_release);
+    allowance_ = std::make_unique<Allowance>(budget_, allowance);
+    states_.store(new RegexStates(*program_, allowance_.get()), std::memory_order_release);
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
   }

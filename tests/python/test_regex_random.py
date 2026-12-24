@@ -86,17 +86,44 @@ def test_a_pattern_with_too_many_states():
 def test_threads_share_a_table(pattern):
     state = random.Random(17)
     values = ["".join(state.choices(LETTERS if i % 2 else ["a", "b"], k=state.randint(0, 40))) for i in range(500)]
-    chunks, matches = 64, [re.search(pattern, value) is not None for value in values]
-    table = pa.table({"id": range(500 * chunks), "s": pa.chunked_array([pa.array(values, pa.string())] * chunks)})
+    matches = [re.search(pattern, value) is not None for value in values]
+    # A thread for each 32,768 rows.
+    chunks = 8 * 32768 // len(values) + 1
+    table = pa.table({"id": range(len(values) * chunks), "s": pa.chunked_array([pa.array(values, pa.string())] * chunks)})
+    expected = table.filter(pa.chunked_array([pa.array(matches)] * chunks))["id"].combine_chunks()
     with qe.Runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
         session.register("t", table)
         for _ in range(3):  # Each execution fills a table of its own.
             where = f"regexp_matches(s, '{pattern}')"
-            counted = pa.table(session.sql(f"SELECT count(*) AS n FROM t WHERE {where}").collect())
-            assert counted["n"].to_pylist() == [chunks * sum(matches)]
-            found = pa.table(session.sql(f"SELECT id FROM t WHERE {where} ORDER BY id").collect())["id"].to_pylist()
-            assert found == [i for i in range(500 * chunks) if matches[i % 500]]
+            counted = pa.table(session.sql(f"SELECT count(*) AS n FROM t WHERE {where}").collect(max_contexts=8))
+            assert counted["n"].to_pylist() == [len(expected)]
+            found = pa.table(session.sql(f"SELECT id FROM t WHERE {where} ORDER BY id").collect(max_contexts=8))
+            assert found["id"].combine_chunks().equals(expected)
         assert rt.stats()["working_live_bytes"] == 0
+
+
+def test_a_table_leaves_the_memory_to_the_query():
+    # The first text is long enough for the table to pay. The columns after the pattern need most of the memory.
+    state = random.Random(5)
+    values = ["".join(state.choices("ab", k=9000))] + ["".join(state.choices("ab", k=60)) for _ in range(3000)]
+    s = qe.col("s")
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        def answer(pattern, limit):
+            source = session.from_arrow(pa.record_batch({"s": values}))
+            columns = [s.regexp_like(pattern).alias("r")] + [s.upper().alias(f"c{i}") for i in range(8)]
+            return pa.table(source.select(*columns).collect(memory_limit=limit))["r"].to_pylist()
+
+        too_little, enough = 2**16, 2**26
+        while enough - too_little > 2**12:
+            limit = (too_little + enough) // 2
+            try:
+                answer("no pattern", limit)
+                enough = limit
+            except MemoryError:
+                too_little = limit
+        # A thirty-second for the table, and a little for the threads of the matcher.
+        expected = [re.search("[ab]*a[ab]{14}b", value) is not None for value in values]
+        assert answer("[ab]*a[ab]{14}b", enough + enough // 32 + 2**15) == expected
 
 
 @pytest.mark.parametrize("seed", range(4))

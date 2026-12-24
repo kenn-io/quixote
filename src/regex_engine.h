@@ -37,7 +37,7 @@ class RegexStates {
   // What one matcher has seen of Skip.
   struct Skipping { size_t calls = 0, bytes = 0; bool useful = true; };
   RegexStates(const RegexProgram& program, std::pmr::memory_resource* resource);
-  // The size of the steps. The sets of the states take at most 256 KiB more.
+  // The size of the steps. The states take more, up to the limit of the resource.
   static size_t Bytes(const RegexProgram& program);
   // Nothing if the text needs a step that cannot be added now.
   std::optional<bool> Matches(std::string_view text, Skipping& skipping);
@@ -64,7 +64,7 @@ class RegexStates {
 
   std::mutex adding_;  // For all that follows.
   bool matched_ = false;
-  size_t used_ = 0, generation_ = 0, set_items_ = 0, work_ = 0;
+  size_t used_ = 0, generation_ = 0, work_ = 0;
   std::pmr::map<Set, uint32_t> states_;
   std::pmr::vector<const Set*> sets_;
   Set waiting_, next_, stack_;
@@ -72,7 +72,6 @@ class RegexStates {
 };
 
 class QueryBudget;
-class BudgetResource;
 
 // The table for one pattern in one query.
 class RegexTable {
@@ -86,7 +85,7 @@ class RegexTable {
   friend class RegexTables;
   std::shared_ptr<const RegexProgram> program_;
   std::shared_ptr<QueryBudget> budget_;
-  std::shared_ptr<BudgetResource> resource_;
+  std::unique_ptr<std::pmr::memory_resource> allowance_;
   std::atomic<size_t> searched_{0};
   std::atomic<bool> tried_{false};
   std::atomic<RegexStates*> states_{nullptr};
