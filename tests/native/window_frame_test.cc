@@ -376,6 +376,98 @@ void FirstAndLastValuesAcrossRowRanges() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Functions that ask about all rows, or about those from the current one on, on ranges of five rows.
+// The sort before the window has added up every row, so no range has to see the others.
+void TotalsOfAllRowsAcrossRowRanges() {
+  using namespace quixote::detail;
+  Scoped steps(sort_step_rows, SortStepRows{.output = 5});
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 1, 512 << 20});
+  Session session(runtime, 384 << 20);
+  const auto v = Col("v");
+  using Unit = WindowFrame::Unit;
+  // Every `group` rows share a key, and the first `present` rows have a value. So at the end, or
+  // everywhere, no value is left to add up.
+  for (const auto& [rows, group, present] : std::vector<std::array<int64_t, 3>>{
+           {41, 1, 41}, {41, 3, 30}, {40, 8, 1}, {41, 50, 41}, {41, 1, 0}, {3, 1, 2}, {0, 1, 0}}) {
+    std::vector<Cell> keys, values;
+    for (int64_t row = 0; row < rows; ++row) {
+      keys.push_back(row / group);
+      values.push_back(row < present && row % 6 != 4 ? Cell{(7 * row) % 11 - 4} : Cell{});
+    }
+    struct Expected {
+      std::vector<Cell> count, sum, rows;
+    } all, peers, by_row;
+    std::vector<Cell> least, most, row_number;
+    for (int64_t row = 0; row < rows; ++row) {
+      for (auto& [out, begin] : {std::pair{&all, int64_t{0}}, {&peers, row / group * group}, {&by_row, row}}) {
+        int64_t count = 0;
+        Cell total;
+        for (auto other = begin; other < rows; ++other) {
+          if (!values[other]) continue;
+          ++count;
+          total = total.value_or(0) + *values[other];
+        }
+        out->count.push_back(count);
+        out->sum.push_back(total);
+        out->rows.push_back(rows - begin);
+      }
+      Cell low, high;
+      for (const auto value : values) {
+        if (!value) continue;
+        low = std::min(low.value_or(*value), *value);
+        high = std::max(high.value_or(*value), *value);
+      }
+      least.push_back(low);
+      most.push_back(high);
+      row_number.push_back(row + 1);
+    }
+    // The input comes in the opposite order, so that the sort has work to do.
+    auto input_keys = keys, input_values = values;
+    std::ranges::reverse(input_keys);
+    std::ranges::reverse(input_values);
+    std::vector<Batch> batches;
+    for (int64_t from = 0; from < rows || !from; from += 9) {
+      const auto part = [&](const std::vector<Cell>& all) {
+        return std::vector<Cell>(all.begin() + from, all.begin() + std::min(rows, from + 9));
+      };
+      batches.push_back(FixtureBatch(schema, {part(input_keys), part(input_values)}, 3, true));
+    }
+    const auto input = Table::FromBatches(schema, std::move(batches));
+    const auto run = [&](std::vector<Expr> functions, WindowFrame frame, bool in_ranges = true) {
+      std::vector<Expr> named;
+      for (size_t f = 0; f < functions.size(); ++f) named.push_back(functions[f].Alias("f" + std::to_string(f)));
+      const auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+          .Window({}, {{"k"}}, std::move(named), std::move(frame)).Collect({.profile = true});
+      CHECK(!rows || EvaluatedByRows(result.profile()) == in_ranges);
+      CHECK(Values(result, 0) == keys);
+      std::vector<std::vector<Cell>> out;
+      for (size_t f = 0; f < functions.size(); ++f) out.push_back(Values(result, 2 + f));
+      return out;
+    };
+    using Columns = std::vector<std::vector<Cell>>;
+    CHECK(run({v.Count(), v.Sum(), CountRows(), v.Min(), v.Max(), RowNumber()}, {Unit::Rows, {}, {}}) ==
+          (Columns{all.count, all.sum, all.rows, least, most, row_number}));
+    CHECK(run({v.Count(), v.Sum(), CountRows()}, {Unit::Range, 0, {}}) == (Columns{peers.count, peers.sum, peers.rows}));
+    CHECK(run({v.Count(), v.Sum(), CountRows()}, {Unit::Groups, 0, {}}) == (Columns{peers.count, peers.sum, peers.rows}));
+    CHECK(run({CountRows()}, {Unit::Rows, 0, {}}) == Columns{by_row.rows});
+    const auto average = [](const std::vector<Cell>& sum, const std::vector<Cell>& count) {
+      std::vector<Cell> out;
+      for (size_t row = 0; row < sum.size(); ++row)
+        out.push_back(sum[row] ? Cell{std::bit_cast<int64_t>(double(*sum[row]) / double(*count[row]))} : Cell{});
+      return out;
+    };
+    CHECK(run({v.Avg()}, {Unit::Range, 0, {}}) == Columns{average(peers.sum, peers.count)});
+    CHECK(run({v.Avg(), CountRows()}, {Unit::Rows, {}, {}}) == (Columns{average(all.sum, all.count), all.rows}));
+    if (group == 1)
+      CHECK(run({v.Count(), v.Sum()}, {Unit::Rows, 0, {}}) == (Columns{by_row.count, by_row.sum}));
+    // An extremum cannot lose rows again, and the sum of floating-point numbers depends on their order.
+    if (group == 1) CHECK(run({v.Min()}, {Unit::Rows, 0, {}}, false).size() == 1);
+    CHECK(run({v.Cast(Type::Float64).Sum()}, {Unit::Rows, {}, {}}, false).size() == 1);
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // Text as a key, as a column that passes through and as a result, on ranges of five rows. A
 // function that can write one long string in every row must not do so on all contexts at once.
 void TextAcrossRanges() {
@@ -591,6 +683,7 @@ int main() {
   FramesAcrossRowRanges();
   RunningTotalsAcrossRowRanges();
   FirstAndLastValuesAcrossRowRanges();
+  TotalsOfAllRowsAcrossRowRanges();
   TextAcrossRanges();
   RowRangesKeepFloatingPointBits();
   DistinctFrameExceedsBudget();

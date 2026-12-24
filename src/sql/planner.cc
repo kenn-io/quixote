@@ -1726,7 +1726,8 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
 }
 
 // Adds the windows from `start` on to `rel`. Functions over the same partitions and order share a
-// sort, whatever their frames are. So do totals of whole partitions with functions that order them.
+// sort, whatever their frames are. So do totals of whole partitions, or of all rows, with functions
+// that order them.
 void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
   struct Function {
     const WindowBinding* binding;
@@ -1743,7 +1744,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
   }
   for (auto& totals : stages) {
     const auto& spec = *totals.front().binding->spec;
-    if (spec.partition_by.empty() || !spec.order_by.empty()) continue;
+    if (!spec.order_by.empty()) continue;
     const auto ordered = std::ranges::find_if(stages, [&](const auto& stage) {
       return !stage.empty() && !stage.front().binding->spec->order_by.empty() &&
              std::ranges::equal(stage.front().binding->spec->partition_by, spec.partition_by, [&](const auto& a, const auto& b) {
@@ -1754,7 +1755,11 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     std::erase_if(totals, [&](const Function& function) {
       if (function.binding->spec->frame) return false;
       const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, {}, {}, {function.binding->win_expr}).upstream;
-      if (!detail::IgnoresOrder(plan->upstream->schema, plan->window->functions[0])) return false;
+      const auto& input = plan->upstream->schema;
+      const auto& total = plan->window->functions[0];
+      if (!detail::IgnoresOrder(input, total)) return false;
+      // One that needs all rows on one thread would take the others along, and saves no sort.
+      if (spec.partition_by.empty() && !detail::IsTotalOfSort(input, total)) return false;
       ordered->push_back({function.binding, true});
       return true;
     });
@@ -1798,11 +1803,13 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
 
     // Without partitions one function that needs a single thread would keep the others there too.
-    // Those of each kind get a window, which costs one more sort.
+    // Those of each kind get a window, which costs one more sort. A total of all rows goes with either.
     std::array<Functions, 2> parts;
     for (const auto& function : stage) {
       bool ranges = false;
-      if (part_names.empty() && stage.size() > 1) {
+      if (function.whole) {
+        ranges = !parts[0].empty();
+      } else if (part_names.empty() && stage.size() > 1) {
         const auto& binding = *function.binding;
         const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
                                              {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;

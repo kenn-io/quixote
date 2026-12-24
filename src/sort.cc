@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "pipeline.h"
 #include "sort.h"
+#include "window.h"
 #include "masked_reduce.h"
 #include "nested.h"
 #include "spill.h"
@@ -440,6 +441,7 @@ class SortState {
           eof = !batch && source.finished;
         }
         if (wake_producer) query.Wake();
+        if (batch && output_->totals) output_->totals->Add(*batch);
       }
       if (batch) {
         ProfileScope phase(output_->op);
@@ -3973,6 +3975,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     std::shared_ptr<ParallelTopKState> parallel;
     std::shared_ptr<SortState> serial;
   };
+  if (output->totals) output->totals->expected = true;
   return [input = std::move(input), plan = std::move(plan), output = std::move(output), collect,
           contexts, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
