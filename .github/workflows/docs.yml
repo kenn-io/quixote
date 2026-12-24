@@ -41,7 +41,8 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.14.0"
-          enable-cache: true
+          # Reuse uv cache only on pull requests and main; tags and manual runs start clean.
+          enable-cache: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: Build user documentation
         run: |
           uv python install --no-bin 3.14.4
