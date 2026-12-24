@@ -133,6 +133,7 @@ void KeysOrderAndDecode() {
     const auto vector = ColumnVector(type, column, 3);
     const auto same = [](size_t i) { return uint64_t{i}; };
     const auto keys = EncodeKeys(f.budget, type, vector, kRows, same);
+    const RowOrder order(type, column, column, std::pmr::get_default_resource());
     for (uint64_t a = 0; a < kRows; ++a) {
       const auto left = CellAt(type, vector, a);
       CHECK(StringAt(keys, a).has_value() == left.valid);
@@ -140,6 +141,10 @@ void KeysOrderAndDecode() {
         const auto right = CellAt(type, vector, b);
         if (right.valid) CHECK(Sign(StringAt(keys, a)->compare(*StringAt(keys, b))) == Sign(Compare(type, left, right)));
         CHECK(Sign(CompareCells(type, left, right)) == (right.valid ? Sign(Compare(type, left, right)) : -1));
+        if (right.valid) {
+          CHECK(Sign(order.Compare(a + 3, b + 3)) == Sign(Compare(type, left, right)));
+          CHECK(order.Equal(a + 3, b + 3) == CellsEqual(type, left, right));
+        }
       }
     }
     // The values come back, a NaN or a zero as the one that stands for all.
