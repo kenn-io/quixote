@@ -168,9 +168,10 @@ uint64_t Narrow(KernelScratch& scratch, const BoundExpr& predicate, std::span<co
     return kept + also;
   }
   uint64_t selected = 0;
+  const auto selection = all ? Selection{} : Selection{std::span<const uint32_t>(rows, active)};
+  const ReuseScope reuse(scratch, ReuseScope::Predicate(scratch, predicate), begin, count, selection);
   VisitRows(!all, std::span<const uint32_t>(rows, active), [&](auto index) {
-    VisitExpression(scratch, predicate, input, begin, count,
-        all ? Selection{} : Selection{std::span<const uint32_t>(rows, active)}, [&](auto get, auto is_valid) {
+    VisitExpression(scratch, predicate, input, begin, count, selection, [&](auto get, auto is_valid) {
       for (uint64_t i = 0; i < active; ++i) {
         const auto row = index(i);
         rows[selected] = row;
@@ -271,6 +272,7 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
     std::optional<Column> row_positions) {
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
   for (std::size_t c = 0; c < plan.values.size(); ++c) {

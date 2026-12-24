@@ -13,13 +13,19 @@ void FreeAligned(void* ptr) noexcept {
 #endif
 }
 thread_local int remaining = -1;
+thread_local bool only_one = false;
 thread_local int failures = 0;
 void CheckAllocation() {
-  if (remaining == 0) { ++failures; throw std::bad_alloc(); }
+  if (remaining == 0) {
+    ++failures;
+    if (only_one) remaining = -1;
+    throw std::bad_alloc();
+  }
   if (remaining > 0) --remaining;
 }
 }
-void FailNewAfter(int count) noexcept { remaining = count; }
+void FailNewAfter(int count) noexcept { remaining = count; only_one = false; }
+void FailOneNewAfter(int count) noexcept { remaining = count; only_one = true; }
 int FailedNewCount() noexcept { return failures; }
 void* operator new(std::size_t size) {
   CheckAllocation();

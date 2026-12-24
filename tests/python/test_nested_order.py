@@ -136,6 +136,11 @@ def test_no_name_finds_the_key(session):
     for name in ("_key_2", "_key_9"):
         with pytest.raises(ValueError, match="unknown"):
             session.sql(f"SELECT id FROM t ORDER BY l, {name}")
+    # MIN of a list reads a column with this name.
+    for name in ("_key_0", "_key_1"):
+        for expression in (qe.col(name), qe.col(name).any_value()):
+            with pytest.raises(ValueError, match=f"unknown field: {name}"):
+                session.sql("SELECT * FROM t").select(qe.col("l").min().alias("a"), expression.alias("b"))
     with pytest.raises(ValueError, match="unknown field: _key_9"):
         session.from_arrow(T).select("id", "l").sort("l").select("_key_9")
 

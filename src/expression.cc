@@ -12,6 +12,7 @@
 #include <functional>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include "quixote/error.h"
 
 namespace quixote {
@@ -1852,13 +1853,17 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
 }
 
 void CheckNames(const Schema& schema) {
-  for (std::size_t i = 0; i < schema.fields.size(); ++i) {
-    for (std::size_t j = 0; j < i; ++j) {
-      if (schema.fields[i].name == schema.fields[j].name) {
-        throw EngineError(ErrorCode::Invalid, "duplicate output field: " + schema.fields[i].name);
-      }
-    }
+  const auto& fields = schema.fields;
+  const auto refuse = [](const Field& field) { throw EngineError(ErrorCode::Invalid, "duplicate output field: " + field.name); };
+  if (fields.size() <= 16) {
+    for (auto field = fields.begin(); field != fields.end(); ++field)
+      if (std::ranges::find(fields.begin(), field, field->name, &Field::name) != field) refuse(*field);
+    return;
   }
+  // Every step of a plan comes here, and comparing each name with all others takes long for many columns.
+  std::unordered_set<std::string_view> names(fields.size());
+  for (const auto& field : fields)
+    if (!names.insert(field.name).second) refuse(field);
 }
 BoundPlan StageInput(const BoundPlan& input) {
   auto plan = BindInput(input.schema);
@@ -2116,8 +2121,25 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
   plan.upstream = input.upstream;
   bool first = true;
+  // Most selects name columns in the order they have. So the search for the next one starts there.
+  const auto columns = std::span(input.schema.fields).first(input.schema.fields.size() - input.hidden);
+  auto next = columns.begin();
   for (const auto& expr : expressions) {
-    auto binding = Bind(ExprAccess::Get(expr), input, true);
+    const auto& node = ExprAccess::Get(expr);
+    const auto& named = node.op == Op::Alias ? *node.left : node;
+    Binding binding;
+    if (named.op == Op::Column && !named.value) {
+      auto column = std::ranges::find(next, columns.end(), named.name, &Field::name);
+      if (column == columns.end()) {
+        column = std::ranges::find(columns.begin(), next, named.name, &Field::name);
+        if (column == next) throw EngineError(ErrorCode::Invalid, "unknown field: " + named.name);
+      }
+      binding = {input.values[column - columns.begin()], *column};
+      binding.field.name = node.name;
+      next = column + 1;
+    } else {
+      binding = Bind(node, input, true);
+    }
     if (!first && plan.aggregate != binding.aggregate) {
       throw EngineError(ErrorCode::Invalid, "cannot mix reductions and row expressions in select");
     }

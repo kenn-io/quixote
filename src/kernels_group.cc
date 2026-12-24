@@ -216,6 +216,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto rows = selection ? selection->size() : count;
   if (!rows) return;
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   auto& work = groups.scratch;
   work.ids.resize(rows);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -360,7 +361,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     if (!selection && groups.size() <= GroupState::small_groups &&
         (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
       if (groups.ReuseDecimalColumn(plan, c)) continue;
-      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics.
+      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics. Kept results are
+      // for whole batches, so what repeats in these values is computed again.
       for (uint64_t first = 0; first < count; first += 512) {
         const auto n = std::min<uint64_t>(512, count - first);
         scratch.next = 0;
