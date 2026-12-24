@@ -101,7 +101,7 @@ std::string EncodeArrowSchema(const Schema& schema) {
   return Base64(frame);
 }
 
-std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
+std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded, size_t max_name_bytes) {
   const auto frame = Unbase64(encoded);
   if (frame.size() < 8) Invalid();
   auto word = [&](size_t i) { return fb::ReadScalar<uint32_t>(frame.data() + i); };
@@ -113,18 +113,12 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
   if (!ipc::VerifyMessageBuffer(verifier)) Invalid();
   const auto* arrow = ipc::GetMessage(data)->header_as_Schema();
   if (!arrow || !arrow->fields()) Invalid();
-  // FlatBuffers verification checks that offsets stay in the buffer, but it
-  // allows one table or vector to be referenced from several places. A crafted
-  // schema can share children or a name so the hints are far larger than the
-  // metadata. Bound the names materialized and the depth, so a small
-  // ARROW:schema value cannot grow the hints without limit or overflow the
-  // stack. Both bounds sit far above any real schema.
-  constexpr size_t kMaxNameBytes = 128u << 20;
-  constexpr int kMaxDepth = 1024;
+  // The verifier bounds the depth and the number of tables. But several fields can refer to one table or one
+  // name in the buffer, and each hint has a copy of its name. So a few kilobytes can stand for gigabytes.
   size_t name_bytes = 0;
-  auto read = [&](auto& self, const ipc::Field& f, int depth) -> ArrowFieldHint {
+  auto read = [&](auto& self, const ipc::Field& f) -> ArrowFieldHint {
     name_bytes += f.name() ? f.name()->size() : 0;
-    if (name_bytes > kMaxNameBytes || depth > kMaxDepth) Invalid();
+    if (name_bytes > max_name_bytes) Invalid();
     ArrowFieldHint hint{f.name() ? f.name()->str() : ""};
     switch (f.type_type()) {
       case ipc::Type_LargeUtf8: hint.kind = TypeId::kLargeUtf8; break;
@@ -137,11 +131,11 @@ std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
         break;
       default: break;
     }
-    if (f.children()) for (auto* child : *f.children()) hint.children.push_back(self(self, *child, depth + 1));
+    if (f.children()) for (auto* child : *f.children()) hint.children.push_back(self(self, *child));
     return hint;
   };
   std::vector<ArrowFieldHint> fields;
-  for (const auto* f : *arrow->fields()) fields.push_back(read(read, *f, 0));
+  for (const auto* f : *arrow->fields()) fields.push_back(read(read, *f));
   return fields;
 }
 }

@@ -16,5 +16,6 @@ struct ArrowFieldHint {
     return index < children.size() ? &children[index] : nullptr;
   }
 };
-std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded);
+// Fails if the names of all fields together are longer than `max_name_bytes`, which no real schema comes near.
+std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded, size_t max_name_bytes = 64 << 20);
 }

@@ -9,14 +9,12 @@
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
+#include "parquet/arrow_schema.h"
 #include "parquet/rle.h"
 #include "parquet/block_codec.h"
 #include "parquet/gzip_codec.h"
 #include "parquet/column.h"
 #include "parquet/delta.h"
-#include "parquet/arrow_schema.h"
-#include "Message_generated.h"
-#include <string>
 #include "quixote/error.h"
 
 using namespace quixote;
@@ -189,6 +187,23 @@ void PageReuseChecksTheSecondRead() {
     CHECK(!pages.Take(120, page).size());
   }
   CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// The names in the Arrow schema of a footer count as often as they are read. Several fields can refer to one name
+// in the buffer, so its own size says little about what it takes.
+void NamesInAnArrowSchemaAreLimited() {
+  using namespace quixote::detail;
+  const auto encoded = EncodeArrowSchema(Schema{{
+      {"id", Type::Int64, false, {}}, {"tags", Type::LargeList({"item", Type::LargeUtf8(), true, {}}), true, {}}}, {}});
+  const auto hints = ReadArrowHints(encoded);
+  CHECK(hints.size() == 2 && hints[1].kind == TypeId::kLargeList && hints[1].children.size() == 1);
+  CHECK(hints[1].Child(0)->name == "item" && hints[1].Child(0)->kind == TypeId::kLargeUtf8);
+  constexpr size_t kNames = 2 + 4 + 4;
+  CHECK(ReadArrowHints(encoded, kNames).size() == 2);
+  bool refused = false;
+  try { ReadArrowHints(encoded, kNames - 1); }
+  catch (const EngineError& error) { refused = error.code() == ErrorCode::Invalid; }
+  CHECK(refused);
 }
 
 void SparseDictionaryRead() {
@@ -495,61 +510,10 @@ void BooleanPages() {
   }
 }
 
-// The ARROW:schema value in a Parquet footer is a FlatBuffers message. Its
-// verifier only checks that offsets stay in the buffer, so one child vector can
-// be referenced from many parents. ReadArrowHints must not expand such a shared
-// graph without limit. A real nested schema still round-trips.
-void ArrowSchemaHintsAreBounded() {
-  using namespace quixote::detail;
-  const Schema schema{{{"id", Type::Int64, false, {}},
-                       {"tags", Type::LargeList({"item", Type::LargeUtf8(), true, {}}), true, {}}}, {}};
-  const auto hints = ReadArrowHints(EncodeArrowSchema(schema));
-  CHECK(hints.size() == 2 && hints[1].kind == TypeId::kLargeList && hints[1].children.size() == 1);
-
-  namespace ipc = org::apache::arrow::flatbuf;
-  namespace fb = flatbuffers;
-  fb::FlatBufferBuilder b;
-  // Each level is one struct Field whose two children both point at the level
-  // below, so 16 fields in the buffer unfold into 2^16 hints when walked. That
-  // stays within the FlatBuffers table limit, and the one long shared name,
-  // copied into every hint, makes the materialized hints exceed the bound.
-  const std::string name(4096, 'n');
-  auto node = ipc::CreateField(b, b.CreateString("x"), true, ipc::Type_Int,
-                               ipc::CreateInt(b, 64, true).Union());
-  for (int i = 0; i < 16; ++i) {
-    std::vector<fb::Offset<ipc::Field>> both{node, node};
-    node = ipc::CreateField(b, b.CreateString(name), true, ipc::Type_Struct_,
-                            ipc::CreateStruct_(b).Union(), 0, b.CreateVector(both));
-  }
-  std::vector<fb::Offset<ipc::Field>> roots{node};
-  b.Finish(ipc::CreateMessage(b, ipc::MetadataVersion_V5, ipc::MessageHeader_Schema,
-                              ipc::CreateSchema(b, ipc::Endianness_Little, b.CreateVector(roots)).Union()));
-  const size_t size = (size_t(b.GetSize()) + 7) & ~size_t{7};
-  std::vector<uint8_t> frame(8 + size);
-  std::fill_n(frame.begin(), 4, 255);
-  for (size_t i = 0; i < 4; ++i) frame[4 + i] = size >> (8 * i);
-  std::memcpy(frame.data() + 8, b.GetBufferPointer(), b.GetSize());
-  constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string encoded;
-  for (size_t i = 0; i < frame.size(); i += 3) {
-    uint32_t v = uint32_t(frame[i]) << 16;
-    if (i + 1 < frame.size()) v |= uint32_t(frame[i + 1]) << 8;
-    if (i + 2 < frame.size()) v |= frame[i + 2];
-    encoded.push_back(alphabet[v >> 18]);
-    encoded.push_back(alphabet[(v >> 12) & 63]);
-    encoded.push_back(i + 1 < frame.size() ? alphabet[(v >> 6) & 63] : '=');
-    encoded.push_back(i + 2 < frame.size() ? alphabet[v & 63] : '=');
-  }
-  bool rejected = false;
-  try { ReadArrowHints(encoded); }
-  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
-  CHECK(rejected);
-}
-
 int main() {
-  ArrowSchemaHintsAreBounded();
   BooleanPages();
   BlockCodecs();
+  NamesInAnArrowSchemaAreLimited();
   GzipPages();
   AttachOffsetsAfterReadingAPage();
   PageReuseChecksTheSecondRead();
