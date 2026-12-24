@@ -18,7 +18,8 @@ uint64_t RangeBytes(const Batch& batch, uint64_t first, uint64_t rows) {
   return bytes;
 }
 
-// What writing a batch would free. A column of a table that the caller holds takes no memory of the query.
+// What writing a batch would free. A column of a table that the caller holds takes no memory of the query. One of a
+// stream does, so RowStore copies it.
 uint64_t OwnedBytes(const Batch& batch, const QueryBudget& budget) {
   uint64_t bytes = 0;
   for (size_t c = 0; c < Columns(batch).size(); ++c)
@@ -65,6 +66,7 @@ class RowStore {
       if (!batch) break;
       took = true;
       if (!batch->num_rows()) continue;
+      if (part_->reads_stream) *batch = OwnSharedBuffers(budget, resource_.get(), std::move(*batch));
       owned_bytes_ += OwnedBytes(*batch, *budget);
       waiting_bytes_ += RangeBytes(*batch, 0, batch->num_rows());
       batches_->push_back(std::move(*batch));

@@ -63,6 +63,28 @@ def test_same_rows_as_in_memory(rows, query, workers, tmp_path):
     assert actual.schema.equals(expected.schema, check_metadata=True)
 
 
+def test_batches_of_a_stream_count(tmp_path):
+    # Nobody but the query holds a batch of a stream. So keeping it takes memory, also of columns that the query
+    # does not change.
+    schema = pa.schema([("id", pa.int64()), ("text", pa.string())])
+    batches = (pa.record_batch([list(range(i, i + 1000)), ["x" * 300] * 1000], schema=schema)
+               for i in range(0, ROWS, 1000))
+    with make_runtime(cpu_threads=4, io_threads=2, spill_directory=os.path.realpath(tmp_path)) as runtime, \
+            qe.Session(runtime, query_memory_limit="5 MiB") as session:
+        stream = session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches))
+        query = "SELECT (SELECT max(id) + 1 FROM t) AS n, (SELECT sum(length(text)) FROM t) AS s"
+        assert pa.table(session.sql(query, tables={"t": stream}).collect()).to_pylist() == [{"n": ROWS, "s": ROWS * 300}]
+        assert runtime.stats()["total_spilled_bytes"] > ROWS * 300
+
+
+def test_columns_of_a_table_do_not_count(tmp_path):
+    # The session holds the table anyway. Its text is larger than the limit, and no query has to copy it.
+    rows = pa.table({"id": pa.array(range(ROWS), pa.int64()), "text": ["x" * 300] * ROWS})
+    query = "WITH p AS (SELECT * FROM t LIMIT 19000) SELECT (SELECT max(id) FROM p) AS n, (SELECT sum(length(text)) FROM p) AS s"
+    result, spilled = run(rows, query, tmp_path, 4, "5 MiB")
+    assert result.to_pylist() == [{"n": 18_999, "s": 19_000 * 300}] and not spilled
+
+
 def test_metadata_of_the_columns(rows, tmp_path):
     named = rows.replace_schema_metadata({"origin": "test"}).cast(pa.schema(
         [field.with_metadata({"unit": field.name}) for field in rows.schema], metadata={"origin": "test"}))

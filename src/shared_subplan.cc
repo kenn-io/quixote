@@ -417,6 +417,7 @@ class SharedPlanner {
       return;
     }
     uses_.at(&node).once = EvaluatesOnce(node);
+    uses_.at(&node).reads_stream = !node.left && (node.input->source || node.input->open);
     has_recursion = has_recursion || node.IsRecursion();
     streaming_limit = streaming_limit || StopsItsInput(node);
     ForEachInput(node, [&](const QueryData& input) { Visit(input); });
@@ -529,10 +530,12 @@ class SharedPlanner {
         if (parent.plan != node->left->plan)
           result.plan = std::make_shared<BoundPlan>(node->bind(*parent.plan));
       }
+      ForEachInput(*node, [&](const QueryData& input) { use.reads_stream |= uses_.at(&input).reads_stream; });
       const auto& plan = *node->plan;
       if (use.share) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
+        shared->reads_stream = use.reads_stream;
         // At low concurrency the copy costs as much as the channel traffic
         // it saves. Keep streaming limits on their original batch boundaries.
         shared->coalesce = optional && contexts > 8;
@@ -558,7 +561,7 @@ class SharedPlanner {
   struct Use {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
-    bool once = false;
+    bool once = false, reads_stream = false;
     // How many nodes read it, and how many nodes with several readers there are in a row, one
     // inside the other, from the last shared one down to this one.
     size_t reads = 0, repeated = 0;
@@ -623,6 +626,7 @@ class PlanCopy {
       result->output->internal_sink = true;
       result->coalesce = producer.result->coalesce;
       result->in_memory = producer.result->in_memory;
+      result->reads_stream = producer.result->reads_stream;
       results_.emplace(producer.result.get(), result);
       copies.push_back({std::move(input), producer.plan, std::move(result)});
     }

@@ -165,6 +165,8 @@ struct SharedResult {
   bool coalesce = false;
   // A recursion reads the rows in each round, and only knows tables.
   bool in_memory = false;
+  // Some of the rows come from a stream. Then nobody but the query holds its batches.
+  bool reads_stream = false;
   InvokeResult Publish(QueryState& query, InvokeResult result);
 
  private:
