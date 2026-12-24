@@ -130,14 +130,14 @@ class RowLimits {
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->call) return {};
-      sorts = sorts || !stage->order.empty() || stage->window;
+      sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || (stage->aggregate && stage->keys.empty());
     }
     out.most = std::max({out.most, out.rows, uint64_t{one}});
-    // Sorting divides the rows that a join gives, however few pieces it read. Most joins give far fewer than
-    // they could, so only a few threads are for that. They sort millions of rows as fast as 64 do.
-    if (sorts) out.pieces = std::max(out.pieces, std::min<uint64_t>(4, Pieces(out.rows, kRowsPerContext)));
+    // Sorts and windows divide the rows that a join gives, which can be many more than it read. Most joins
+    // give far fewer than they could, so this is not worth all threads. Groups of these rows are few.
+    if (sorts) out.pieces = std::max(out.pieces, std::min(Times(out.pieces, 4), Pieces(out.rows, kRowsPerContext)));
     out.rows = std::min(one ? 1 : out.rows, above);
     return out;
   }

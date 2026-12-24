@@ -1241,12 +1241,16 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(contexts(join(twenty, twenty)) == 8);
   // But a join hands out its rows in pieces of 4096, and each of these tables is one piece.
   CHECK(contexts(join(some, some)) == 2 && contexts(join(join(some, some), some)) == 3 && contexts(join(twenty, some)) == 6);
-  // What sorts the rows of a join has more to do than these pieces show, if they can be many.
+  // What sorts the rows of a join has more to do than these pieces show, if they can be many. Groups are few.
   const auto numbered = [](const Query& rows) { return rows.Window({}, {{"x"}}, {RowNumber().Alias("n")}); };
-  CHECK(contexts(join(some, some).Sort({{"x"}})) == 4 && contexts(numbered(join(some, some))) == 4);
-  CHECK(contexts(join(some, some).Sort({{"x"}}).Limit(1)) == 4 && contexts(join(join(some, some).Sort({{"x"}}), few)) == 5);
-  CHECK(contexts(join(some, few).Sort({{"x"}})) == 4 && contexts(join(few, few).Sort({{"x"}})) == 1);
-  CHECK(contexts(some.UnionAll(some).Sort({{"x"}})) == 1 && contexts(join(twenty, twenty).Sort({{"x"}})) == 8);
+  const auto groups = join(some, some).GroupBy({Col("x")}, {CountRows().Alias("c")});
+  const ExecutionOptions up_to_30{.max_contexts = 30};
+  CHECK(contexts(join(some, some).Sort({{"x"}}), up_to_30) == 8 && contexts(numbered(join(some, some)), up_to_30) == 8);
+  CHECK(contexts(join(twenty, some).Sort({{"x"}}).Limit(1), up_to_30) == 24 && contexts(join(join(some, some).Sort({{"x"}}), few), up_to_30) == 9);
+  CHECK(contexts(groups.Sort({{"x"}}), up_to_30) == 2 && contexts(numbered(groups), up_to_30) == 2);
+  CHECK(contexts(numbered(join(some, some)).GroupBy({Col("n")}, {CountRows().Alias("m")}).Sort({{"n"}}), up_to_30) == 8);
+  CHECK(contexts(join(some, few).Sort({{"x"}}), up_to_30) == 4 && contexts(join(few, few).Sort({{"x"}}), up_to_30) == 1);
+  CHECK(contexts(some.UnionAll(some).Sort({{"x"}}), up_to_30) == 1);
   // The pieces are smaller if a condition is to be tested. Without keys, they hold a number of pairs.
   const auto less = Col("x").Less(Col("x_right"));
   CHECK(contexts(twenty.Join(some, {"x"}, {"x"}, JoinType::Inner, less)) == 8);
