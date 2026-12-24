@@ -3579,10 +3579,11 @@ class JoinState {
               }
             }
             if (full) return leave(InvokeResult::OutputBlocked);
-          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs} && HasRoom(0)) {
+          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs} && MayPark(*local.pending)) {
             // An earlier range has yet to publish. Keep this batch for its
             // turn so the context can go on probing.
             parked_rows_ += local.pending->num_rows();
+            parked_bytes_ += OwnBytes(*local.pending);
             parked->batches.emplace_back(std::move(*local.pending));
           } else {
             window_waiting_ = true;
@@ -3785,6 +3786,7 @@ class JoinState {
           }
           auto& batch = front.batches[front.next++];
           parked_rows_ -= batch->num_rows();
+          parked_bytes_ -= OwnBytes(*batch);
           output.CountOutput(batch->num_rows());
           output.PushBatch(std::move(*batch));
           batch.reset();
@@ -3846,6 +3848,20 @@ class JoinState {
     const auto used = state.used.load(std::memory_order_relaxed);
     return state.limit > used ? state.limit - used : 0;
   }
+
+  // What a batch takes, without the columns that belong to the caller.
+  uint64_t OwnBytes(const Batch& batch) const {
+    uint64_t bytes = 0;
+    for (size_t c = 0; c < Columns(batch).size(); ++c)
+      if (const auto& col = Columns(batch)[c]; col.ChargedTo(*budget_))
+        bytes += ColumnRangeBytes(batch.schema().fields[c].type, col, 0, batch.num_rows());
+    return bytes;
+  }
+
+  // Parked batches take at most a quarter of what the join could have. With few
+  // cores a thread can be away for long, and the others would fill the memory
+  // that it needs when it goes on.
+  bool MayPark(const Batch& batch) const { return parked_bytes_ + OwnBytes(batch) <= (Free() + parked_bytes_) / 4; }
 
   // Whether there is room for so many bytes when each range has made another
   // batch. That leaves half of the free memory to the rest of the query.
@@ -4066,7 +4082,7 @@ class JoinState {
   uint64_t share_ = 0, reserved_ = 0;  // the sum of `share` over the ranges at work
   bool plenty_ = false;  // room for each context to hold two usual batches
   bool window_waiting_ = false;
-  uint64_t parked_rows_ = 0;
+  uint64_t parked_rows_ = 0, parked_bytes_ = 0;
   std::optional<Batch> current_;
   // Ordered output only: a ring with one entry for each range from publish_
   // up to assigned_, so a context need not wait for its turn to publish.
