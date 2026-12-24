@@ -2115,13 +2115,13 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   plan.upstream = input.upstream;
   bool first = true;
   // Most selects name columns in the order they have. So the search for the next one starts there.
-  const auto& columns = input.schema.fields;
+  const auto columns = std::span(input.schema.fields).first(input.schema.fields.size() - input.hidden);
   auto next = columns.begin();
   for (const auto& expr : expressions) {
     const auto& node = ExprAccess::Get(expr);
     const auto& named = node.op == Op::Alias ? *node.left : node;
     Binding binding;
-    if (named.op == Op::Column) {
+    if (named.op == Op::Column && !named.value) {
       auto column = std::ranges::find(next, columns.end(), named.name, &Field::name);
       if (column == columns.end()) {
         column = std::ranges::find(columns.begin(), next, named.name, &Field::name);
