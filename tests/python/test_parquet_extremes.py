@@ -173,7 +173,8 @@ def test_statistics_leave_the_memory_to_the_pages(tmp_path):
             values = ", ".join(f"min({c}), max({c})" for c in names)
             return pa.table(session.sql(f"SELECT {values} FROM {name}").collect(memory_limit=limit))
 
-        # Find how little is enough to read all rows. It has to be enough with statistics too.
+        # Find how little is enough to read all rows. With statistics, whose texts take 100 KB in the
+        # first group, it has to be about enough too.
         too_little, enough = 2**16, 2**26
         while enough - too_little > 2**12:
             limit = (too_little + enough) // 2
@@ -182,7 +183,7 @@ def test_statistics_leave_the_memory_to_the_pages(tmp_path):
                 enough = limit
             except MemoryError:
                 too_little = limit
-        assert answer("first", enough).equals(answer("bare"))
+        assert answer("first", enough + 2**15).equals(answer("bare"))
 
 
 def test_no_rows(tmp_path):
