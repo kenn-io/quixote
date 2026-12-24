@@ -99,20 +99,21 @@ void AFailedWriteKeepsTheFile() {
   const Directory directory;
   auto ledger = std::make_shared<MemoryLedger>();
   ledger->spill = std::make_shared<SpillDirectory>(directory.path);
-  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
-  const auto small = FixtureBatch(schema, {Range(0, 100)}), large = FixtureBatch(schema, {Range(0, 5000)});
+  // With so little memory, a frame goes to the file in steps of 2 KiB.
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 10);
+  const auto small = FixtureBatch(schema, {Range(0, 10)}), large = FixtureBatch(schema, {Range(0, 300)});
   {
     SpillFile file(ledger);
     CHECK(SpillWriter::TryWrite(file, small, budget));
     const auto size = file.size();
-    ledger->max_spill_bytes = 20'000;
+    ledger->max_spill_bytes = 6 * size;  // three small frames in the half that is for such rows
     CHECK(!SpillWriter::TryWrite(file, large, budget));
-    CHECK(file.size() == size && file.rows() == 100 && ledger->stats().spilled_bytes == size);
+    CHECK(file.size() == size && file.rows() == 10 && ledger->stats().spilled_bytes == size);
     CHECK(SpillWriter::TryWrite(file, small, budget));
     SpillReader reader;
     for (int i = 0; i < 2; ++i) {
       const auto batch = reader.Next(file, schema, budget);
-      CHECK(batch && Values(Table::FromBatches(schema, {*batch})) == Range(0, 100));
+      CHECK(batch && Values(Table::FromBatches(schema, {*batch})) == Range(0, 10));
     }
     CHECK(!reader.Next(file, schema, budget));
     // From the second frame on.
