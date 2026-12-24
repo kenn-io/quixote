@@ -847,6 +847,34 @@ class Plan final : public ScanPlan {
     for (const auto& group : metadata.groups) total += static_cast<uint64_t>(group.rows);
     return total;
   }
+  void DropSettled(std::vector<std::shared_ptr<const BoundExpr>>& predicates) const override {
+    const auto& groups = metadata.groups;
+    std::vector<size_t> identity(metadata.schema.fields.size());
+    for (size_t c = 0; c < identity.size(); ++c) identity[c] = c;
+    // The condition that excludes a row group, once it is known.
+    std::vector<std::optional<const BoundExpr*>> excluding(groups.size());
+    for (size_t i = predicates.size(); i--;) {
+      const auto* condition = predicates[i].get();
+      const auto negation = Negation(predicates[i]);
+      if (!negation) continue;
+      auto others = predicates;
+      others.erase(others.begin() + i);
+      const auto settled = [&](size_t g) {
+        const auto& group = groups[g];
+        if (group.rows <= 0) return true;
+        const auto& layout = Layout(group);
+        if (!excluding[g]) excluding[g] = Excluding(layout, group, identity, predicates);
+        const auto* reason = *excluding[g];
+        if (reason == condition) reason = Excluding(layout, group, identity, others);
+        return reason || NoneMatches(layout, group, identity, *negation);
+      };
+      size_t g = 0;
+      while (g < groups.size() && settled(g)) ++g;
+      if (g < groups.size()) continue;
+      for (auto& reason : excluding) if (reason == condition) reason.reset();
+      predicates = std::move(others);
+    }
+  }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,
       const std::vector<bool>& wanted) const override {

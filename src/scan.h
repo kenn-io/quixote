@@ -158,6 +158,9 @@ class ScanPlan {
   // The most that one context holds of its input while it reads these columns,
   // other than the text it decodes. Nothing if the scan cannot tell.
   virtual std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t /*cap*/) const { return {}; }
+  // Removes conditions that metadata proves for every row that the others leave.
+  // Column indices are in scan schema coordinates.
+  virtual void DropSettled(std::vector<std::shared_ptr<const BoundExpr>>& /*predicates*/) const {}
   // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
   // Predicate column indices must be in scan schema coordinates. `wanted` has an entry for
   // each column of the schema. The bounds of a column that is not wanted stay unknown,

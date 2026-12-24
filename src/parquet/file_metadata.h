@@ -156,8 +156,17 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
                  std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end);
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
-bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates);
+// The first condition that excludes every row, according to the statistics.
+const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates);
+inline bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
+                     std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  return !Excluding(file, group, filters, predicates);
+}
+// A condition that is true for exactly the rows for which `expr` is false. Nothing if statistics cannot decide it.
+std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr);
+// Whether the statistics prove that a condition is false for every row, and null for none.
+bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
                           const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {});
 }  // namespace quixote::detail::parquet_scan
