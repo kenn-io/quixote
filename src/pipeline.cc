@@ -926,7 +926,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         lock.unlock();
         {
           ProfileScope build(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
-          radix->FlushLocalGroupState(index, groups_[index], 32768, kHandoverBytes);
+          HandOverGroups(*radix, index);
         }
         lock.lock();
         // The partials a step queues are a second copy of its groups, with
@@ -2137,17 +2137,19 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<Batch> KeepGroups(Batch groups) const {
     return choice_ ? choice_->Keep(budget_, std::move(groups)) : std::optional(std::move(groups));
   }
+  // Whether these groups are tuples that this stage still has to count for each prefix.
+  bool CountsPrefixes(const BoundPlan& groups) const { return prefix_ && &groups == plan_.get(); }
+
   // Finishes `count` groups. Returns nothing if the next stage needs none.
   std::optional<Batch> FinishRows(const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
     if (SumPredicate()) return SumPredicate()->Reduce(budget_, resource_.get(), groups, begin, count);
-    if (prefix_ && &groups.plan == plan_.get())
+    if (CountsPrefixes(groups.plan))
       return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count));
     return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count));
   }
 
   struct GroupSlice {
     size_t source, begin, end;
-    bool last;
     // The range counts bitmap words of dense counts, not group IDs.
     bool dense_words = false;
   };
@@ -2200,21 +2202,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const bool right = i + 1 < ranges.size() && ranges[i + 1].keys.low == keys.high;
       boundary.Merge(state, keys.begin, begin - keys.begin);
       if (i && ranges[i - 1].keys.high == keys.low && (!right || keys.low != keys.high)) {
-        if (pending < boundary.size()) group_slices_.push_back({groups_.size(), pending, boundary.size(), false});
+        if (pending < boundary.size()) group_slices_.push_back({groups_.size(), pending, boundary.size()});
         pending = boundary.size();
       }
-      if (begin < end) group_slices_.push_back({source, begin, end, false});
+      if (begin < end) group_slices_.push_back({source, begin, end});
       if (right) boundary.Merge(state, end, keys.end - end);
     }
-    std::pmr::vector<uint8_t> seen(groups_.size() + 1, resource_.get());
-    for (auto it = group_slices_.rbegin(); it != group_slices_.rend(); ++it) {
-      it->last = !seen[it->source];
-      seen[it->source] = 1;
-    }
-    // Boundary-only sources have no output reader to release their key storage.
-    for (size_t i = 0; i < groups_.size(); ++i)
-      if (!seen[i]) groups_[i].Reset();
     std::reverse(group_slices_.begin(), group_slices_.end());
+    CountUnpublished();
     parallel_output_ = merged_ = true;
     return true;
   }
@@ -2246,7 +2241,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const auto keys = groups_[cursor.source].state->OrderedKeys();
       const size_t end = cursors.empty() ? keys.size() :
           std::upper_bound(keys.begin() + cursor.begin, keys.end(), cursors.front().key) - keys.begin();
-      slices.push_back({cursor.source, cursor.begin, end, end == keys.size()});
+      slices.push_back({cursor.source, cursor.begin, end});
       if (end < keys.size()) {
         cursors.push_back({cursor.source, end, keys[end]});
         std::push_heap(cursors.begin(), cursors.end(), later);
@@ -2264,6 +2259,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     std::reverse(slices.begin(), slices.end());
     group_slices_.swap(slices);
+    CountUnpublished();
     parallel_output_ = true;
     merged_ = true;
     return true;
@@ -2447,7 +2443,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       merge.counts.clear();
       merge_target_ = 0;
       for (size_t i = groups_.size(); i-- > 0;)
-        group_slices_.push_back({i, 0, groups_[i].state->size(), true});
+        group_slices_.push_back({i, 0, groups_[i].state->size()});
+      CountUnpublished();
       merged_ = true;
       query.Wake();
     }
@@ -2556,7 +2553,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const size_t w = claim;
       ProfileScope phase(output_->op, "GroupBy.RadixBuild", ProfilePhase::Build);
       lock.unlock();
-      if (!radix->FlushLocalGroupState(w, groups_[w], step_rows, kHandoverBytes)) return InvokeResult::Ready;
+      if (!HandOverGroups(*radix, w)) return InvokeResult::Ready;
       radix->FinishWorkerFlush(w);
       claim = SIZE_MAX;
       if (radix->MarkWorkerFlushedEof()) query.Wake();
@@ -2587,10 +2584,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       for (size_t i = groups_.size(); i-- > 0;) {
         if (groups_[i].state && groups_[i].state->size())
-          group_slices_.push_back({i, 0, groups_[i].state->size(), true});
-        else
-          groups_[i].Reset();
+          group_slices_.push_back({i, 0, groups_[i].state->size()});
       }
+      CountUnpublished();
       radix_.reset();
       radix_active_.store(false, std::memory_order_release);
       merge_target_ = 0;
@@ -2634,7 +2630,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       merged_ = true;
       // Emitting is independent per key as well. Let every context emit a
       // different part of the range; the ordered buffer keeps key order.
-      group_slices_.push_back({*merge_target_, 0, target.DistinctWords(), true, true});
+      group_slices_.push_back({*merge_target_, 0, target.DistinctWords(), true});
+      CountUnpublished();
       parallel_output_ = true;
       query.Wake();
     }
@@ -2647,6 +2644,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!output_->set_counts) return count;
     const auto publishers = parallel_output_ ? locals_.size() : 1;
     return SetCountBatchRows(groups, begin, count, SetBatchByteTarget(budget_->state()->limit / publishers));
+  }
+
+  GroupContext& SliceSource(const GroupSlice& slice) {
+    return slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
+  }
+
+  // Call it once group_slices_ is complete. Every context publishes ranges of
+  // it, and the one that publishes the last of a source frees it.
+  void CountUnpublished() {
+    std::erase_if(group_slices_, [](const auto& slice) { return slice.begin == slice.end; });
+    group_slices_.reserve(group_slices_.size() + locals_.size());  // Each can give a range back.
+    for (const auto& slice : group_slices_) SliceSource(slice).unpublished += slice.end - slice.begin;
+    for (auto& source : groups_)
+      if (!source.unpublished && !source.release) source.Reset();
   }
 
   // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
@@ -2667,19 +2678,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       query.Wake();
       return InvokeResult::Ready;
     }
-    auto& slice = group_slices_.back();
-    auto& source = slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
+    auto slice = group_slices_.back();
+    auto& source = SliceSource(slice);
     const auto begin = slice.begin;
     const bool dense_words = slice.dense_words;
     // 512 words hold at most one batch of 32,768 keys.
-    const auto count = dense_words ? std::min<size_t>(512, slice.end - begin) :
+    auto count = dense_words ? std::min<size_t>(512, slice.end - begin) :
         GroupBatchRows(*source.state, begin, slice.end);
-    slice.begin += count;
-    if (slice.begin == slice.end) {
-      source.last_slice_claimed = slice.last;
-      group_slices_.pop_back();
-    }
-    ++source.readers;
+    slice.end = begin + count;
+    if ((group_slices_.back().begin += count) == group_slices_.back().end) group_slices_.pop_back();
     ordered_.Reserve(index, next_ordinal_++, 1);
     lock.unlock();
     auto& target = *source.state;
@@ -2690,10 +2697,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (keys.num_rows()) batch = KeepGroups(std::move(keys));
     } else
 #endif
-    if (count) batch = FinishRows(target.plan, target, begin, count);
+    {
+      // This looks at each group, so not under the lock.
+      count = StringBatchRows(target, begin, count, locals_.size());
+      batch = FinishRows(target.plan, target, begin, count);
+    }
     lock.lock();
+    slice.begin += count;
+    if (slice.begin != slice.end) group_slices_.push_back(slice);
     ordered_.Publish(index, std::move(batch));
-    if (!--source.readers && source.last_slice_claimed) {
+    if (!(source.unpublished -= count)) {
       lock.unlock();
       source.Reset();
     }
@@ -2749,8 +2762,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return rows > GroupHeadroom() / 2 / GroupRowBytes();
   }
 
-  // The encoded bytes a context hands to the partitions in one step.
-  static constexpr size_t kHandoverBytes = 8 << 20;
+  // Hands one range of a context's groups to the partitions. Returns whether
+  // it was the last. Groups that share long strings take many times the memory
+  // of their table once each is written out. So a step goes by the memory that
+  // is left. If what waits takes a quarter of that, each context merges more
+  // than it adds, and at half of it no context adds any.
+  bool HandOverGroups(RadixGroupState& radix, size_t context) {
+    const auto step = std::clamp<uint64_t>(GroupHeadroom() / (8 * groups_.size()), 1, 8 << 20);
+    const bool done = radix.PartialBytes() <= GroupHeadroom() / 2 &&
+        radix.FlushLocalGroupState(context, groups_[context], 32768, step);
+    if (radix.PartialBytes() > GroupHeadroom() / 4) radix.DrainPartials(context, 2 * step);
+    return done;
+  }
 
   bool GroupMemoryPressure([[maybe_unused]] const GroupState& group,
                            bool parallel_input = false,
@@ -2935,7 +2958,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const size_t p = claim;
     lock.unlock();
     if (cursor.stage == 0) {
-      if (auto batch = radix->PopSpillPartialBatch(p)) return write(*batch);
+      if (auto batch = radix->PopPartials(p)) return write(*batch);
       cursor.stage = 1;
     }
     while (true) {
@@ -2985,34 +3008,54 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         budget_->state()->limit / groups_.size() >= (4u << 20);
   }
 
-  size_t SpillPublishBatchRows(const GroupState& groups, size_t begin, size_t end,
-                               size_t max_rows, size_t publishers) const {
-    const size_t count = GroupBatchRows(groups, begin, end, max_rows);
-    if (!has_variable_groups_ || count <= 1) return count;
-    const auto free = GroupHeadroom();
-    const uint64_t byte_target = std::max<uint64_t>(1u << 20, free / (publishers * 8));
-    struct ByteCol { size_t column; bool wide; uint64_t bytes; };
-    std::array<ByteCol, 16> byte_keys;
-    size_t num_byte_keys = 0;
-    for (size_t c = 0; c < groups.plan.keys.size() && num_byte_keys < byte_keys.size(); ++c) {
-      const auto type = groups.plan.keys[c]->type;
-      if (type.has_byte_offsets()) byte_keys[num_byte_keys++] = {c, type.offset_width() == 8, 0};
+  size_t OutputBatchRows(const GroupState& groups, size_t begin, size_t end,
+                         size_t max_rows, size_t publishers) const {
+    return StringBatchRows(groups, begin, GroupBatchRows(groups, begin, end, max_rows), publishers);
+  }
+
+  // How many of `count` groups go into one output batch by their strings. The
+  // table stores a string that many groups share once, but the batch repeats
+  // it for each.
+  size_t StringBatchRows(const GroupState& groups, size_t begin, size_t count, size_t publishers) const {
+    if (count <= 1) return count;
+    // All contexts together get a sixteenth of the limit at least.
+    const uint64_t least = std::min<uint64_t>(1u << 20, budget_->state()->limit / (publishers * 16));
+    const uint64_t byte_target = std::max<uint64_t>(least, GroupHeadroom() / (publishers * 8));
+    struct Text { size_t column; uint64_t room; };
+    // Not from the budget: a spill publishes its groups when nothing is left of it.
+    std::vector<Text> keys, values;
+    // Tuples that are counted for each prefix leave only the prefix and the counts.
+    const bool counts = CountsPrefixes(groups.plan);
+    const auto key_count = counts ? prefix_->keys.size() : groups.plan.keys.size();
+    const auto value_count = counts ? 0 : groups.plan.values.size();
+    for (size_t c = 0; c < key_count + value_count; ++c) {
+      const auto type = groups.plan.schema.fields[c].type;
+      if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
+      // A nested type can hold a column with 32-bit offsets.
+      const uint64_t room = type.has_byte_offsets() && type.offset_width() == 8 ? UINT64_MAX : INT32_MAX;
+      if (c < key_count) keys.push_back({c, room});
+      else values.push_back({c - key_count, room});
     }
-    if (num_byte_keys == 0) return count;
-    uint64_t total_bytes = 0;
+    if (keys.empty() && values.empty()) return count;
+    // Mostly even the longest key would fit in every row.
+    if (values.empty() && groups.strings.longest() <= std::min<uint64_t>(byte_target, INT32_MAX) / keys.size() / count)
+      return count;
+    uint64_t total = 0;
     for (size_t r = 0; r < count; ++r) {
       const auto id = begin + r;
-      for (size_t k = 0; k < num_byte_keys; ++k) {
-        auto& col = byte_keys[k];
-        if (!groups.Valid(id)[col.column]) continue;
-        const auto len = groups.strings.Get(groups.Key(id)[col.column]).size();
-        if (!col.wide && len > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) - col.bytes)
-          return std::max<size_t>(1, r);
-        if (r > 0 && len > byte_target - std::min(byte_target, total_bytes))
-          return r;
-        col.bytes += len;
-        total_bytes += len;
+      bool fits = true;
+      auto add = [&](Text& text, uint64_t bytes) {
+        fits &= bytes <= text.room;
+        text.room -= std::min(text.room, bytes);
+        total += bytes;
+      };
+      for (auto& key : keys)
+        if (groups.Valid(id)[key.column]) add(key, groups.strings.Get(groups.Key(id)[key.column]).size());
+      for (auto& value : values) {
+        const auto& state = groups.accumulators()[id * value_count + value.column];
+        if (state.count) add(value, groups.aggregate_storage.strings[state.sum].size());
       }
+      if (r && (!fits || total > byte_target)) return r;
     }
     return count;
   }
@@ -3073,8 +3116,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& source = groups_[slice_source];
     auto& replay = spill_->replays[slice_source];
     const auto begin = slice.begin;
-    const auto count = SpillPublishBatchRows(*source.state, begin, slice.end,
-                                             SpillPublishRows(groups_.size()), groups_.size());
+    const auto count = OutputBatchRows(*source.state, begin, slice.end,
+                                       SpillPublishRows(groups_.size()), groups_.size());
     slice.begin += count;
     if (slice.begin == slice.end) group_slices_.pop_back();
     ++source.readers;
@@ -3101,7 +3144,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           group_slices_.back().begin == begin + count)
         group_slices_.back().begin = begin;
       else
-        group_slices_.push_back({slice_source, begin, begin + count, false});
+        group_slices_.push_back({slice_source, begin, begin + count});
       --source.readers;
       ordered_.Publish(index, {});
       return WaitForSpillOutput(std::move(refused));
@@ -3109,7 +3152,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     spill_->publish_refused = false;
     replay.remaining_rows -= reduced;
     if (reduced < count) {
-      group_slices_.push_back({slice_source, begin + reduced, begin + count, false});
+      group_slices_.push_back({slice_source, begin + reduced, begin + count});
     }
     ordered_.Publish(index, std::move(batch));
     DrainOrdered();
@@ -3363,12 +3406,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           group_slices_.reserve(spill.replays.size() + groups_.size());
           for (size_t i = spill.replays.size(); i-- > 0;) {
             groups_[i].readers = 0;
-            groups_[i].last_slice_claimed = false;
             groups_[i].releasing = false;
             const size_t rows = groups_[i].state ? groups_[i].state->size() : 0;
             spill.replays[i].remaining_rows = rows;
             if (rows)
-              group_slices_.push_back({i, 0, rows, true});
+              group_slices_.push_back({i, 0, rows});
             else
               groups_[i].Reset();
           }
@@ -3736,7 +3778,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!ordered_.available(0) || (multi_buffer ? output_->Full() : output_->batch.has_value()))
           return output_->BlockProducer();
       }
-      auto n = SpillPublishBatchRows(target, position, target.size(), max_rows, 1);
+      auto n = OutputBatchRows(target, position, target.size(), max_rows, 1);
       std::optional<Batch> batch;
       while (true) {
         try {
@@ -3819,7 +3861,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else
 #endif
     if (group_output_ < end) {
-      const auto count = GroupBatchRows(target, group_output_, end);
+      const auto count = OutputBatchRows(target, group_output_, end, 32768, 1);
       auto batch = FinishRows(target.plan, target, group_output_, count);
       group_output_ += count;
       if (batch) {
