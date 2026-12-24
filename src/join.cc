@@ -3657,10 +3657,11 @@ class JoinState {
       output.finished = true;
       output.Notify();
     };
-    // What is not freed yet still counts. If that leaves less than most of the limit, the next
-    // stage gets the memory first.
+    // What is not freed yet still counts against the query. So the next stage begins before that
+    // only if hardly any of the limit is in use. Else it could spill, or fail, for memory that it
+    // gets a moment later.
     const auto& state = budget_->state();
-    const bool early = state->Available() >= state->limit / 4 * 3;
+    const bool early = state->Available() >= state->limit - state->limit / 16;
     if (early) {
       announce();
       query.Wake();

@@ -48,8 +48,8 @@ Batch BuildSide(std::function<void()> freed) {
   return MakeBatch(std::make_shared<QueryBudget>(ledger, kLimit), kRight, 3, columns);
 }
 
-// Runs a join that finds two rows, while its query uses `used` other bytes of the limit. `ended` runs in each
-// context after the join has ended for it. Throws the error of the query.
+// Runs a join that finds two rows, while its query uses `used` other bytes of the limit. A context for which
+// the join has ended calls `ended`, and comes back until it has ended for all. Throws the error of the query.
 void Join(size_t contexts, uint64_t used, const Freed& freed, const std::function<void()>& ended = [] {}) {
   auto runtime = MakeTestRuntime({contexts, 1, 4 * kLimit});
   int calls = 0;
@@ -68,6 +68,8 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
       freed(*running, *output);
     })), output, std::make_shared<std::atomic<bool>>(false), contexts, nullptr);
     std::once_flag begun;
+    std::vector<std::atomic<bool>> through(contexts);
+    std::atomic<size_t> left = contexts;
     std::shared_ptr<BudgetState> budget;
     const auto query = RuntimeAccess::Start(session, [&, join = std::move(join)](QueryState& state, size_t index) {
       std::call_once(begun, [&] {
@@ -78,18 +80,20 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
       const auto result = join(state, index);
       {
         std::lock_guard lock(output->mutex);
+        if (output->batch) output->sink_wake = false;
         while (const auto batch = output->TakeBatch())
           for (const auto& value : Values(Table::FromBatches(batch->schema(), {*batch}), 2)) values.push_back(value);
       }
-      if (result == InvokeResult::Cancelled) return result;
-      if (result != InvokeResult::Finished) return InvokeResult::Ready;
+      if (result != InvokeResult::Finished) return result == InvokeResult::Cancelled ? result : InvokeResult::Ready;
       ended();
-      return result;
+      if (!through[index].exchange(true)) --left;
+      return left ? InvokeResult::Ready : result;
     }, kLimit, [&] { output->Fail(); }, contexts);
     try { query->Wait(); }
     catch (...) { error = std::current_exception(); }
     budget->ReleaseWorking(used);
     CHECK((values == std::vector<Cell>{30, 10}));
+    CHECK(error || (output->finished && output->sink_wake));
   }
   CHECK(calls == 1);
   CHECK(runtime->stats().working_live_bytes == 0);
@@ -98,8 +102,11 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
 
 void TheNextStageBeginsIfThereIsMemoryForBoth() {
   struct Case { uint64_t used; bool early; };
-  for (auto [used, early] : {Case{0, true}, Case{kLimit / 5, true}, Case{kLimit / 4, false}, Case{kLimit / 2, false}})
-    Join(1, used, [early](QueryState&, const OutputState& output) { CHECK(output.finished == early); });
+  for (auto [used, early] : {Case{0, true}, Case{kLimit / 20, true}, Case{kLimit / 16, false}, Case{kLimit / 2, false}})
+    Join(1, used, [early](QueryState&, const OutputState& output) {
+      CHECK(output.finished == early);
+      CHECK(output.sink_wake == early);
+    });
 }
 
 // The join ends for the other context while this one still frees.
