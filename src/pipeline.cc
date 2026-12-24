@@ -4071,7 +4071,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   auto* op = output->op;
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
-  if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), limit);
+  if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
