@@ -16,14 +16,13 @@ from runtime_factory import make_runtime
 def test_union_types_schema_and_order(workers):
     types = [pa.int32(), pa.int64(), pa.float32(), pa.float64(), pa.bool_(), pa.binary(), pa.string(),
              pa.date32(), pa.timestamp("us"), pa.timestamp("us", tz="UTC"), pa.decimal128(9, 2)]
-    values = [1, -7, -0.25, 0.5, False, b"\x00", "雪", 100, 123, 456, Decimal("1.23")]
+    # Few rows would run on one thread, but such a long text is work for one in each part of the union.
+    values = [1, -7, -0.25, 0.5, False, b"\x00", "雪" * 22_000, 100, 123, 456, Decimal("1.23")]
     left = pa.schema([pa.field(str(i), t, nullable=False, metadata={"unit": "first"})
                       for i, t in enumerate(types)], metadata={"side": "first"})
     right = pa.schema([(f"r{i}", t) for i, t in enumerate(types)])
-    # Few rows would run on one thread. The parts have to come one after the other also from several.
-    rows = 25_000
-    one = pa.record_batch([[v] * rows for v in values], schema=left)
-    two = pa.record_batch([[v] + [None] * rows + [v] for v in values], schema=right).slice(1)
+    one = pa.record_batch([[v] for v in values], schema=left)
+    two = pa.record_batch([[v, None, v] for v in values], schema=right).slice(1)
     with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
         a, b = session.from_arrow(one), session.from_arrow(two)
         query = qe.union_all(iter([a.filter(qe.lit(False)), a, b, a]))
@@ -35,8 +34,7 @@ def test_union_types_schema_and_order(workers):
     assert out.schema.equals(expected, check_metadata=True)
     assert all(batch.schema.equals(expected, check_metadata=True) for batch in retained)
     for i, column in enumerate(out.columns):
-        value = one[i][0].as_py()
-        assert column.to_pylist() == [value] * rows + [None] * rows + [value] * (1 + rows)
+        assert column.to_pylist() == [one[i][0].as_py(), None, one[i][0].as_py(), one[i][0].as_py()]
 
 
 def test_union_bind_errors():

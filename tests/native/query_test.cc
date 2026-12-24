@@ -1222,8 +1222,9 @@ void QueriesOverFewRowsTakeFewThreads() {
   const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
   Session session(runtime, 32 << 20);
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  // Only the number of rows matters, so the tables have no columns.
   const auto table = [&](size_t rows) {
-    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(rows, 1)})}));
+    return session.FromTable(Table::FromBatches({}, {Batch::WithoutColumns({}, rows)})).Select({Lit(int64_t{1}).Alias("x")});
   };
   const auto contexts = [](const Query& query, ExecutionOptions options = {}) {
     return detail::InputContexts(detail::QueryAccess::Data(query), options);
