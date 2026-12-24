@@ -881,9 +881,10 @@ bool RegexMatcher::Find(std::string_view text, size_t pos, bool existence_only) 
     }
   }
   // The table is much faster, but does not say where the match is. It has to refuse some texts to be of use.
-  if (!existence_only && !pos && !program_.anchored_begin && (asked_ < 64 || refused_ > asked_ / 8)) {
-    ++asked_;
-    if (Exists(text) == false) {
+  if (!existence_only && !pos && !program_.anchored_begin && (answered_ < 64 || refused_ > answered_ / 8)) {
+    const auto match = Exists(text);
+    answered_ += match.has_value();
+    if (match == false) {
       ++refused_;
       scanned_ = text.size();
       return false;

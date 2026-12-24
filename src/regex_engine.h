@@ -91,7 +91,7 @@ class RegexMatcher {
   std::optional<RegexStates> states_;
   size_t searched_ = 0;
   int misses_ = 0;
-  size_t asked_ = 0, refused_ = 0;
+  size_t answered_ = 0, refused_ = 0;
   std::pmr::vector<uint64_t> checkpoints_;
   std::pmr::memory_resource* resource_;
 };
