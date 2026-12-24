@@ -10,8 +10,10 @@
 #include <type_traits>
 
 #include "decimal.h"
+#include "expression_reuse.h"
 #include "kernels_ext.h"
 #include "range_selection.h"
+#include "stack_guard.h"
 
 namespace quixote::detail {
 namespace {
@@ -290,7 +292,97 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
     }), rows, results.validity);
   }
 }
+// What it costs to compute an expression for a row that does not need it.
+enum class Cost {
+  Low,   // It runs in blocks, or its result is there already.
+  Kept,  // Something else needs it too, and then reads the result of all rows.
+  High,
+};
+
+Cost CostOf(const BoundExpr& expr, const KernelScratch& scratch, const KeptResults::Rows& rows) {
+  CheckStack();
+  bool kept = false;
+  if (scratch.reuse) {
+    const auto id = scratch.reuse->Repeats(expr, rows);
+    if (id != RepeatedParts::kNone && scratch.reuse->IsHeld(id)) return Cost::Low;
+    kept = id != RepeatedParts::kNone;
+  }
+  auto cost = Cost::High;
+  switch (expr.op) {
+    case Op::Column: case Op::Literal: case Op::TypedNull: case Op::CastPart: case Op::Cast: case Op::Add: case Op::Subtract:
+    case Op::Multiply: case Op::Divide: case Op::Modulo: case Op::IntDivide: case Op::Negate: case Op::Less:
+    case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::And: case Op::Or: case Op::Not: case Op::IsNull:
+    case Op::IsNotNull: case Op::IsDistinctFrom: case Op::Between: case Op::InExprs: case Op::IsIn: case Op::IfElse:
+    case Op::SimpleCase: case Op::Coalesce: case Op::NullIf: case Op::Greatest: case Op::Least: case Op::Year: case Op::Month:
+    case Op::Day: case Op::Hour: case Op::Minute: case Op::Second: case Op::TimeBucket: case Op::DateAddDays:
+    case Op::DateDiffDays: case Op::ByteLength: case Op::Abs: case Op::Sign: case Op::IsNan: case Op::IsInfinite:
+    case Op::IsFinite: case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot:
+    case Op::ShiftLeft: case Op::ShiftRight: case Op::StructField: case Op::ListLength:
+      cost = Cost::Low;
+      break;
+    default: break;  // All other functions go row by row.
+  }
+  const auto add = [&](const auto& part) { if (part && cost != Cost::High) cost = std::max(cost, CostOf(*part, scratch, rows)); };
+  add(expr.left);
+  add(expr.right);
+  add(expr.otherwise);
+  for (const auto& field : expr.fields) add(field);
+  return kept ? std::min(cost, Cost::Kept) : cost;
+}
 }  // namespace
+
+bool SecondGoesFirst(const KernelScratch& scratch, const BoundExpr& expr, uint64_t begin, uint64_t count,
+                     Selection selection, bool narrow_decimals) {
+  const KeptResults::Rows rows{begin, count, selection, narrow_decimals};
+  return CostOf(*expr.left, scratch, rows) == Cost::High && CostOf(*expr.right, scratch, rows) == Cost::Low &&
+         !CanFailOnAnyRow(*expr.left) && !CanFailOnAnyRow(*expr.right);
+}
+
+Selection RowsThatNeed(KernelScratch& scratch, Op op, const BoundExpr& operand, bool otherwise, const Vector& decides,
+                       uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
+  const auto cost = CostOf(operand, scratch, {begin, count, selection, narrow_decimals});
+  if (cost == Cost::Low) return selection;
+  if ((op == Op::And || op == Op::Or) && CanFailOnAnyRow(operand)) return selection;
+  const auto total = selection ? selection->size() : count;
+  LaneBlock lanes;
+  // Calls word(row, bits) for each 64 rows, with a bit for each that needs the operand.
+  const auto each = [&](const auto& word) {
+    for (uint64_t at = 0; at < total; at += lanes.size()) {
+      const LaneRows rows{at, std::min<uint64_t>(lanes.size(), total - at), selection ? selection->data() + at : nullptr};
+      const auto valid = ReadBits(decides.validity, decides.offset, rows, true);
+      const auto failed = ReadBits(decides.errors, 0, rows, false);
+      RowBits is_true{};
+      if (decides.kind == Vector::Bitmap) {
+        is_true = ReadBits(reinterpret_cast<const uint8_t*>(decides.values), decides.offset, rows, false);
+      } else if (op != Op::Coalesce) {
+        LoadBlock(decides, rows, lanes);
+        for (uint64_t i = 0; i < rows.count; ++i) lanes[i] = -int64_t{lanes[i] != 0};
+        is_true = Pack(lanes, rows.count);
+      }
+      for (uint64_t i = 0; i < rows.count; i += 64) {
+        const auto known = valid.words[i / 64], yes = is_true.words[i / 64] & known & ~failed.words[i / 64];
+        const auto needed = op == Op::Coalesce ? ~known : op == Op::And ? ~known | is_true.words[i / 64] :
+                            op == Op::Or || otherwise ? ~yes : yes;
+        word(at + i, needed & (UINT64_MAX >> (64 - std::min<uint64_t>(64, rows.count - i))));
+      }
+    }
+  };
+  uint64_t size = 0;
+  each([&](uint64_t, uint64_t bits) { size += std::popcount(bits); });
+  // A row costs a little more when it is one of a list. What is kept for all rows anyway would cost these twice.
+  if (size > (cost == Cost::High ? total - total / 8 : total / 4)) return selection;
+  if (scratch.next == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  auto& rows = scratch.slots[scratch.next++].rows;
+  rows.resize(std::max<uint64_t>(size, 1));  // A list of no rows has a place too.
+  auto* to = rows.data();
+  each([&](uint64_t row, uint64_t bits) {
+    for (; bits; bits &= bits - 1) {
+      const auto next = row + std::countr_zero(bits);
+      *to++ = selection ? (*selection)[next] : static_cast<uint32_t>(next);
+    }
+  });
+  return Selection(std::span<const uint32_t>(rows.data(), size));
+}
 
 bool EvaluateCondition(KernelScratch& scratch, const BoundExpr& condition, std::span<const Column> batch, uint64_t begin,
                        uint64_t count, Selection selection, Vector& result) {
