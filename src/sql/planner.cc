@@ -3719,6 +3719,8 @@ std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns,
   std::optional<std::string> type_error;
   bool one_type_error = true;
   for (const Type& guess : {Type::Int8, Type::Int32, Type::Utf8, Type::Date32, Type::Boolean, Type::Timestamp(TimeUnit::Micro)}) {
+    // Only for functions that take nothing else, such as hour(). It must not replace a type that fits.
+    if (guess.id() == TypeId::Timestamp && !settled.empty()) break;
     std::vector<Type> types(columns, guess);
     try {
       // A column can take the type of another one of them.

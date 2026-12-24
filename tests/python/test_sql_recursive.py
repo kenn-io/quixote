@@ -183,6 +183,14 @@ def test_types_that_a_null_takes(session):
                             "WHERE n < 3 AND (t IS NULL OR hour(t) = 5) AND (x IS NULL OR upper(x) = 'A')) SELECT count(t), max(x) FROM r")) == [(2, "a")]
 
 
+def test_a_null_that_can_be_a_date_is_no_timestamp(session):
+    # The last part returns the type that it is given for d, and works for a date and for a timestamp. Nothing but a
+    # date fits the query around it. The Boolean column keeps the planner from settling d with a second type before.
+    sql = ("WITH RECURSIVE r(n, d, b) AS (SELECT 1, NULL, NULL UNION ALL SELECT n + 1, d, year(d) > 2000 FROM r WHERE n < 3) "
+           "SELECT count(*) AS n, count(date_add_days(d, 1)) AS d, count(b) AS b FROM r")
+    assert rows(session.sql(sql)) == [(3, 0, 0)]
+
+
 def test_names_types_and_nulls(session):
     query = session.sql("WITH RECURSIVE r AS (SELECT 1::SMALLINT AS n, 'x' AS s, 2 UNION ALL "
                         "SELECT n + 1 AS other, s, 3.5 FROM r WHERE n < 2) SELECT * FROM r")
