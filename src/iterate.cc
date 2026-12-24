@@ -37,6 +37,16 @@ static void AddRows(const Input& input, std::optional<uint64_t>& rows) {
   }
 }
 
+// The same values in a column of `type`, whose inner fields can be null where those of the column cannot.
+static Column WithType(const std::shared_ptr<QueryBudget>& budget, Column column, const Type& type) {
+  const auto from = column.children;
+  if (from && from->type != type)
+    column.children = NestedColumns::Make(budget, type, from->length, [&](size_t i) {
+      return WithType(budget, from->columns[i], type.fields()[i].type);
+    });
+  return column;
+}
+
 std::atomic<uint64_t>& RoundRowsPerContext() {
   static std::atomic<uint64_t> rows{4 * kBatchRows};
   return rows;
@@ -191,7 +201,10 @@ void Iteration::EndRound(QueryState& query, std::span<const Batch> batches) {
   for (const auto& batch : batches) {
     if (!batch.num_rows()) continue;
     // The step's columns can have other names, and the seed's can exclude nulls.
-    rows.push_back(MakeSinkBatch(query.budget(), schema_, batch.num_rows(), Columns(batch)));
+    std::pmr::vector<Column> columns(resource_.get());
+    for (const auto& column : Columns(batch))
+      columns.push_back(WithType(query.budget(), column, schema_.fields[columns.size()].type));
+    rows.push_back(MakeSinkBatch(query.budget(), schema_, batch.num_rows(), columns));
     given_ += batch.num_rows();
   }
   if (!plan_->distinct) return SetRows(std::move(rows));

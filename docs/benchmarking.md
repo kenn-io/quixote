@@ -176,8 +176,8 @@ instructions and needed 1.6 to 4% more cycles, until its new lines moved into a 
 their own.
 
 The bot that comments on pull requests (`benchmarks/tpch/pr_smoke.py`) starts with one build of
-each version. If a total or a query moves by more than its limit, it makes three more builds of
-each and judges by the mean over all of them.
+each version. If a total moves by more than its limit, or a query does so in most rounds, it
+makes three more builds of each and judges by the mean over all of them.
 
 ## Answers and failures
 

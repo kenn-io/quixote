@@ -45,7 +45,12 @@ inline bool GetValidBit(const std::byte* row, size_t bit_index) noexcept {
   return (static_cast<uint8_t>(row[4 + (bit_index >> 3)]) >> (bit_index & 7)) & 1u;
 }
 
+// In a staged rank: the number that belongs to it is valid. Ranks themselves end far below.
+constexpr UInt128 kKeptValid = UInt128{1} << 127;
+
 // These aggregates take a condition, the value and ordering keys, or two numbers, as a struct.
+inline size_t EncodedBytes(const Batch& partials) { return Columns(partials)[0].values.size(); }
+
 inline bool StagesRowState(const BoundExpr& agg) { return StoresBytes(agg.op) && agg.left->type.is_nested(); }
 
 }  // namespace
@@ -57,7 +62,7 @@ bool RadixGroupLayout::Supports(const BoundPlan& plan) {
   }
   for (const auto& agg : plan.values) {
     if (agg->type.is_nested()) return false;
-    if (agg->left && agg->left->type.is_nested() && !StagesRowState(*agg)) return false;
+    if (agg->left && agg->left->type.is_nested() && !StagesRowState(*agg) && agg->op != Op::KeepNumber) return false;
   }
   return true;
 }
@@ -140,7 +145,10 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
     } else {
       layout.mergeable = false;
       const Type in_type = agg->left->type;
-      if (in_type.has_byte_offsets() || StagesRowState(*agg)) {
+      if (agg->op == Op::KeepNumber) {
+        layout.aggs.push_back({AggKind::KeptNumber, off, agg->type.id() == TypeId::Decimal128});
+        off += sizeof(UInt128) + (layout.aggs.back().input_wide128 ? sizeof(Int128) : sizeof(int64_t));
+      } else if (in_type.has_byte_offsets() || StagesRowState(*agg)) {
         layout.aggs.push_back({in_type.has_byte_offsets() ? AggKind::ExtendedText : AggKind::RowState, off, false});
         layout.text_offsets.push_back(off);
         off += sizeof(StrRef);
@@ -241,12 +249,8 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
   // Hash and encode one range of the groups a call, so that the hashing is
   // within the call's limit as well as the encoding.
   const size_t n = state.size();
-  if (max_bytes != SIZE_MAX) {
-    max_rows = w.flush_group_bytes ? std::clamp<size_t>(max_bytes / w.flush_group_bytes, 1, max_rows)
-                                   : std::min(max_rows, kFirstHandoverRows);
-  }
-  const size_t end = n - w.flush_pos > max_rows ? w.flush_pos + max_rows : n;
-  size_t encoded = 0;
+  size_t end = n - w.flush_pos > max_rows ? w.flush_pos + max_rows : n;
+  if (max_bytes != SIZE_MAX) end = state.FitPartials(w.flush_pos, end, max_bytes);
   if (w.flush_buckets.empty()) w.flush_buckets.resize(num_partitions_);
   for (size_t id = w.flush_pos; id < end; ++id) {
     w.flush_buckets[state.RadixKeyHash(id) >> part_shift_].push_back(static_cast<uint32_t>(id));
@@ -256,24 +260,56 @@ bool RadixGroupState::FlushLocalGroupState(size_t worker, GroupContext& local_ct
     auto& ids = w.flush_buckets[p];
     if (ids.empty()) continue;
     auto batch = state.EncodeSelectedPartials(budget_, frame_schema, ids);
-    encoded += Columns(batch)[0].values.size();
+    const auto bytes = EncodedBytes(batch);
     auto& part = partitions_[p];
     {
       std::lock_guard lock(part.mu);
       part.partial_batches.push_back(std::move(batch));
+      partial_bytes_.fetch_add(bytes, std::memory_order_relaxed);
       part.queued_rows.fetch_add(ids.size(), std::memory_order_relaxed);
     }
     ids.clear();
   }
-  w.flush_group_bytes = std::max<size_t>(1, encoded / (end - w.flush_pos));
   w.flush_pos = end;
   if (end < n) return false;
   w.flush_pos = 0;
-  w.flush_group_bytes = 0;
   GroupState::Buckets(table_resource_).swap(w.flush_buckets);
   local_ctx.Reset();
   w.local_flushed = true;
   return true;
+}
+
+std::optional<Batch> RadixGroupState::PopPartials(size_t p) {
+  auto& part = partitions_[p];
+  std::lock_guard lock(part.mu);
+  if (part.partial_batches.empty()) return std::nullopt;
+  Batch batch = std::move(part.partial_batches.back());
+  part.partial_batches.pop_back();
+  part.queued_rows.fetch_sub(batch.num_rows(), std::memory_order_relaxed);
+  partial_bytes_.fetch_sub(EncodedBytes(batch), std::memory_order_relaxed);
+  return batch;
+}
+
+void RadixGroupState::DrainPartials(size_t worker, size_t max_bytes) {
+  size_t merged = 0;
+  for (size_t i = 0; i < num_partitions_ && merged < max_bytes; ++i) {
+    // Contexts start at different partitions, so that they seldom meet.
+    const size_t p = (i + worker * num_partitions_ / workers_.size()) % num_partitions_;
+    auto& part = partitions_[p];
+    if (part.draining.exchange(true, std::memory_order_acquire)) continue;
+    size_t rows = 0;
+    while (merged < max_bytes) {
+      const auto batch = PopPartials(p);
+      if (!batch) break;
+      EnsurePartitionInitialized(p);
+      MakeRoom(p, batch->num_rows());
+      MergePartitionPartials(p, *batch);
+      merged += EncodedBytes(*batch);
+      rows += batch->num_rows();
+    }
+    if (rows && p == kSampledPartition && deferring_.load(std::memory_order_relaxed)) SampleGroups(rows);
+    part.draining.store(false, std::memory_order_release);
+  }
 }
 
 uint64_t RadixGroupState::FreeBytes() const {
@@ -733,6 +769,20 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         if (const auto err = FirstError(v, {}, eval_count, tile_sel, false))
           ThrowFailure(scratch, *expr.left, input, eval_begin, eval_count, *err);
       }
+      if (slot.kind == RadixGroupLayout::AggKind::KeptNumber) {
+        const RankedNumbers numbers(expr, v);
+        const size_t width = slot.input_wide128 ? sizeof(Int128) : sizeof(int64_t);
+        for (size_t r = 0; r < n; ++r) {
+          RankedNumber next;
+          if (!numbers.Read(row_at(r), next)) continue;
+          std::byte* dst = rows_base + r * stride;
+          SetValidBit(dst, bit_idx);
+          const auto rank = next.rank | (next.valid ? kKeptValid : 0);
+          std::memcpy(dst + slot.offset, &rank, sizeof(rank));
+          std::memcpy(dst + slot.offset + sizeof(rank), &next.value, width);  // The low bytes come first.
+        }
+        continue;
+      }
       if (slot.kind == RadixGroupLayout::AggKind::RowState) {
         const size_t ts = text_slot_idx++;
         for (size_t r = 0; r < n; ++r) {
@@ -1147,6 +1197,23 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
                              state.aggregate_storage, &state.kept_strings);
         }
         break;
+      case RadixGroupLayout::AggKind::KeptNumber:
+        for (size_t r = 0; r < n; ++r) {
+          const std::byte* src = rows + r * stride;
+          if (!GetValidBit(src, bit_idx)) continue;
+          UInt128 rank;
+          std::memcpy(&rank, src + as.offset, sizeof(rank));
+          RankedNumber next{rank & ~kKeptValid, 0, (rank & kKeptValid) != 0};
+          if (as.input_wide128) {
+            std::memcpy(&next.value, src + as.offset + sizeof(rank), sizeof(Int128));
+          } else {
+            int64_t value;
+            std::memcpy(&value, src + as.offset + sizeof(rank), sizeof(value));
+            next.value = expr.type == Type::UInt64 ? Int128{static_cast<uint64_t>(value)} : Int128{value};
+          }
+          KeepNumber(accs[static_cast<size_t>(gids[r]) * A + a], state.Decimal(gids[r], a), next);
+        }
+        break;
       case RadixGroupLayout::AggKind::RowState:
         for (size_t r = 0; r < n; ++r) {
           const std::byte* src = rows + r * stride;
@@ -1225,6 +1292,7 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     }
   }
   size_t popped_bytes = 0;
+  for (const auto& batch : partials) partial_bytes_.fetch_sub(EncodedBytes(batch), std::memory_order_relaxed);
   for (const auto& ch : chunks) popped_bytes += ch.queued_bytes;
   if (popped_bytes) queued_bytes_.fetch_sub(popped_bytes, std::memory_order_relaxed);
 
@@ -1310,6 +1378,7 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
       if (!part.partial_batches.empty()) {
         partial.emplace(std::move(part.partial_batches.back()));
         part.partial_batches.pop_back();
+        partial_bytes_.fetch_sub(EncodedBytes(*partial), std::memory_order_relaxed);
       } else if (!part.queue.empty()) {
         chunk.emplace(std::move(part.queue.back()));
         part.queue.pop_back();
@@ -1376,14 +1445,6 @@ bool RadixGroupState::CountPrefixes(size_t p, const BoundPlan& count, size_t max
   part.counts.reset();
 #endif
   return true;
-}
-
-std::optional<Batch> RadixGroupState::PopSpillPartialBatch(size_t p) {
-  auto& part = partitions_[p];
-  if (part.partial_batches.empty()) return std::nullopt;
-  Batch batch = std::move(part.partial_batches.back());
-  part.partial_batches.pop_back();
-  return batch;
 }
 
 bool RadixGroupState::DrainSpillSlice(size_t p, size_t max_rows) {

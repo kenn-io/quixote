@@ -2061,55 +2061,68 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
 
+// Writes the partial of one group, or only counts its bytes without a destination.
+size_t GroupState::EncodePartial(size_t row, std::byte* destination, uint8_t width, bool brief) const {
+  Record record{destination, width};
+  std::span<const int64_t> keys;
+  std::span<const uint8_t> valid;
+  std::array<int64_t, 4> decoded;
+  std::array<uint8_t, 4> presence;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (compact_sums_) {
+    keys = Key(row);
+  } else if (!partition_indexed_ && row >= hashes_.size()) {
+    auto k = std::span(decoded).first(key_count_);
+    auto v = std::span(presence).first(key_count_);
+    PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
+    keys = k;
+    valid = v;
+  } else
+#endif
+  {
+    keys = Key(row);
+    valid = Valid(row);
+  }
+  if (width == 8) record.Put(uint64_t{0});
+  else record.Put(uint32_t{0});
+  for (size_t c = 0; c < key_count_; ++c) {
+    const bool present = valid.empty() || valid[c];
+    if (present && InternedGroupKey(plan.keys[c]->type)) {
+      record.Put(uint8_t{1});
+      record.PutText(strings.Get(keys[c]));
+    } else record.PutInteger(present, keys[c]);
+  }
+  if (destination) {
+    Record header{destination, width};
+    if (width == 8) header.Put(static_cast<uint64_t>(record.size - width));
+    else header.Put(static_cast<uint32_t>(record.size - width));
+  }
+  PutPartial(record, *this, row, brief);
+  return record.size;
+}
+
+size_t GroupState::FitPartials(size_t begin, size_t end, size_t max_bytes) const {
+  const auto width = SpillSchema(plan).fields.front().type.offset_width();
+  const bool brief = ShortPartialBytes(plan) != 0;
+  auto row = begin;
+  for (size_t bytes = 0; row < end; ++row) {
+    bytes += EncodePartial(row, nullptr, width, brief);
+    if (bytes > max_bytes && row != begin) break;
+  }
+  return row;
+}
+
 Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema,
                                          std::span<const uint32_t> rows) const {
-  const auto short_bytes = ShortPartialBytes(plan);
+  const bool brief = ShortPartialBytes(plan) != 0;
   const auto width = frame_schema.fields.front().type.offset_width();
-  auto encode = [&](size_t row, std::byte* destination) -> size_t {
-    Record record{destination, width};
-    std::span<const int64_t> keys;
-    std::span<const uint8_t> valid;
-    std::array<int64_t, 4> decoded;
-    std::array<uint8_t, 4> presence;
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    if (compact_sums_) {
-      keys = Key(row);
-    } else if (!partition_indexed_ && row >= hashes_.size()) {
-      auto k = std::span(decoded).first(key_count_);
-      auto v = std::span(presence).first(key_count_);
-      PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
-      keys = k;
-      valid = v;
-    } else
-#endif
-    {
-      keys = Key(row);
-      valid = Valid(row);
-    }
-    if (width == 8) record.Put(uint64_t{0});
-    else record.Put(uint32_t{0});
-    for (size_t c = 0; c < key_count_; ++c) {
-      const bool present = valid.empty() || valid[c];
-      if (present && InternedGroupKey(plan.keys[c]->type)) {
-        record.Put(uint8_t{1});
-        record.PutText(strings.Get(keys[c]));
-      } else record.PutInteger(present, keys[c]);
-    }
-    if (destination) {
-      Record header{destination, width};
-      if (width == 8) header.Put(static_cast<uint64_t>(record.size - width));
-      else header.Put(static_cast<uint32_t>(record.size - width));
-    }
-    PutPartial(record, *this, row, short_bytes != 0);
-    return record.size;
-  };
   auto frame = [&]<class Offset>() {
     auto offsets_buf = MutableBuffer::Allocate(budget, CheckedSize(rows.size() + 1, sizeof(Offset)));
     auto* offsets = reinterpret_cast<Offset*>(offsets_buf.data());
     offsets[0] = 0;
     size_t used = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
-      const auto bytes = encode(rows[i], nullptr);
+      const auto bytes = EncodePartial(rows[i], nullptr, width, brief);
       if (bytes > std::numeric_limits<Offset>::max() - used)
         throw EngineError(ErrorCode::ResourceLimit, "group partial record exceeds binary offset range");
       used += bytes;
@@ -2118,7 +2131,7 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
     auto data = MutableBuffer::Allocate(budget, used);
     if (data.size()) {
       auto* out = data.data();
-      for (uint32_t row : rows) out += encode(row, out);
+      for (uint32_t row : rows) out += EncodePartial(row, out, width, brief);
     }
     Column column{std::move(data).Freeze(), {}, 0, 0, std::move(offsets_buf).Freeze(), width};
     return MakeSinkBatch(budget, frame_schema, rows.size(), {&column, 1});

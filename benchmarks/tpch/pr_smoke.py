@@ -21,6 +21,8 @@ import base64
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
+from functools import partial
+import http.client
 import json
 import math
 import os
@@ -185,6 +187,8 @@ class GitHubAPI(Protocol):
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
     def get_collaborator_permission(self, repo: str, username: str) -> str | None: ...
     def create_comment(self, repo: str, number: int, body: str) -> int: ...
+    def get_comment(self, repo: str, comment_id: int) -> str: ...
+    def update_comment(self, repo: str, comment_id: int, body: str) -> None: ...
 
 
 def _extract_rate_limit_reset(status: int, headers: dict[str, str], now: float) -> float | None:
@@ -409,6 +413,24 @@ class GitHubClient:
         )
         return int(created["id"])
 
+    def get_comment(self, repo: str, comment_id: int) -> str:
+        owner, repo_name = _split_repo(repo)
+        comment, _ = self._raw_request(
+            "GET",
+            f"{self.api_base}/repos/{owner}/{repo_name}/issues/comments/{comment_id}",
+            bearer=self.get_token(repo),
+        )
+        return str(comment["body"])
+
+    def update_comment(self, repo: str, comment_id: int, body: str) -> None:
+        owner, repo_name = _split_repo(repo)
+        self._raw_request(
+            "PATCH",
+            f"{self.api_base}/repos/{owner}/{repo_name}/issues/comments/{comment_id}",
+            bearer=self.get_token(repo),
+            body={"body": body},
+        )
+
 
 def _split_repo(repo: str) -> tuple[str, str]:
     parts = repo.strip().strip("/").split("/")
@@ -524,6 +546,9 @@ class PRRecord:
     pending_comment_base_ref: str | None = None
     pending_comment_file: str | None = None
     last_publish_attempt_at: float | None = None
+    # Since when the PR has had commits without a result. A push does not change it, so the PR keeps its place.
+    waiting_since: float | None = None
+    outdated_comment_id: int | None = None  # The comment that already says that newer commits exist.
 
 
 @dataclass
@@ -560,6 +585,8 @@ class PollerState:
                 last_publish_attempt_at=(
                     None if v.get("last_publish_attempt_at") is None else float(v["last_publish_attempt_at"])
                 ),
+                waiting_since=None if v.get("waiting_since") is None else float(v["waiting_since"]),
+                outdated_comment_id=None if v.get("outdated_comment_id") is None else int(v["outdated_comment_id"]),
             )
             for k, v in (raw.get("prs") or {}).items()
         }
@@ -684,6 +711,7 @@ def evaluate_pr_eligibility(
     elif record.last_seen_sha != pr.head_sha or record.last_seen_base_ref != pr.base_ref:
         # New commit or retarget resets per-SHA cooldown and retry counters;
         # settle_seconds still debounces rapid pushes.
+        had_result = record.last_seen_sha in (record.last_benchmarked_sha, record.last_skipped_sha)
         rec = PRRecord(
             last_seen_sha=pr.head_sha,
             sha_first_seen_at=now,
@@ -699,6 +727,8 @@ def evaluate_pr_eligibility(
             comment_id=record.comment_id,
             inconclusive_attempts=0,
             infra_failures=0,
+            waiting_since=now if had_result else record.waiting_since or record.sha_first_seen_at,
+            outdated_comment_id=record.outdated_comment_id,
         )
     else:
         rec = PRRecord(**asdict(record))
@@ -2791,6 +2821,24 @@ def _is_pr_attributable_failure(result: SmokeResult) -> bool:
     )
 
 
+def _mark_comment_outdated(client: GitHubAPI, repo: str, rec: PRRecord) -> None:
+    """Say in the last result that newer commits exist. Otherwise it looks as if nothing measures them."""
+    if rec.comment_id is None or rec.outdated_comment_id == rec.comment_id:
+        return
+    note = (
+        f"> **There are newer commits,** which this result for `{(rec.last_benchmarked_sha or '')[:8]}` does not cover. "
+        "A newer result comes as a new comment."
+    )
+    try:
+        head, separator, rest = client.get_comment(repo, rec.comment_id).partition("\n\n")
+        client.update_comment(repo, rec.comment_id, f"{head}\n\n{note}{separator}{rest}")
+    except (GitHubAPIError, OSError, http.client.HTTPException) as exc:  # The measurements matter more.
+        print(f"comment {rec.comment_id}: could not mark it as outdated ({exc!r})", flush=True)
+        if not isinstance(exc, GitHubAPIError) or exc.status != 404:
+            return  # The next tick tries again, unless somebody deleted the comment.
+    rec.outdated_comment_id = rec.comment_id
+
+
 def poll_once(
     client: GitHubAPI,
     *,
@@ -2946,6 +2994,8 @@ def poll_once(
         print(f"PR #{pr.number} ({pr.head_sha[:8]}): {reason}", flush=True)
         if ok and updated is not None:
             eligible.append((pr, updated))
+        if updated is not None and reason not in ("already_benchmarked", "docs_only") and not dry_run:
+            _mark_comment_outdated(client, repo, updated)
 
     state.save(state_path)
 
@@ -2959,11 +3009,12 @@ def poll_once(
         )
         # Flush pending comments first. A head that never ran goes before one that a noisy host sent back, which
         # would else take its place again and again. Then PRs targeting main go ahead of stacked feature-branch PRs.
+        # Among these, the PR goes first that has waited longest for a result, whatever was pushed to it meanwhile.
         return (
             0 if has_pending else 1,
             0 if rec.last_attempt_at is None else 1,
             0 if pr.base_ref == "main" else 1,
-            rec.sha_first_seen_at if rec.last_attempt_at is None else rec.last_attempt_at,
+            (rec.waiting_since or rec.sha_first_seen_at) if rec.last_attempt_at is None else rec.last_attempt_at,
             pr.number,
         )
 
@@ -3255,6 +3306,12 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--numa-node", type=int, default=0)
     parser.add_argument("--max-other-cpus", type=float, default=DEFAULT_MAX_OTHER_CPUS)
     parser.add_argument(
+        "--machine-lock",
+        type=Path,
+        default=None,
+        help="Hold this lock file for each comparison, builds included. Give the same file to the `--lock` of all suites on the machine.",
+    )
+    parser.add_argument(
         "--no-noise-limit",
         action="store_true",
         help="Run without /proc/stat background CPU checks (marks comments as unmonitored)",
@@ -3302,6 +3359,15 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--clickbench-memory-limit", default=DEFAULT_CLICKBENCH_MEMORY_LIMIT)
     parser.add_argument("--clickbench-query-memory-limit", default=DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT)
     parser.add_argument("--clickbench-max-spill-bytes", default=DEFAULT_CLICKBENCH_MAX_SPILL_BYTES)
+
+
+def _compare_alone(machine_lock: Path | None, *args: Any, **kwargs: Any) -> SmokeResult:
+    """Run a comparison while no other benchmark that takes `machine_lock` runs."""
+    if machine_lock is None:
+        return run_paired_comparison(*args, **kwargs)
+    with machine_lock.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run_paired_comparison(*args, **kwargs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3377,7 +3443,8 @@ def main(argv: list[str] | None = None) -> int:
                 ).stdout.strip()
                 data_dir = args.data_dir.resolve()
                 cb_data_dir = args.clickbench_data_dir.resolve() if args.clickbench_data_dir else None
-                result = run_paired_comparison(
+                result = _compare_alone(
+                    args.machine_lock,
                     repo_dir,
                     work_dir,
                     data_dir,
@@ -3429,6 +3496,7 @@ def main(argv: list[str] | None = None) -> int:
                 work_dir=work_dir,
                 data_dir=args.data_dir.resolve(),
                 state_path=state_path,
+                compare_fn=partial(_compare_alone, args.machine_lock),
                 threads=args.threads,
                 io_threads=args.io_threads,
                 rounds=args.rounds,
