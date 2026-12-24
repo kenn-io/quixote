@@ -628,9 +628,11 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   }
   for (auto& it : items) {
     // A star names its columns physically, which binding takes as already checked for a group.
-    if (aggregate && it.expr.kind == ExprKind::Column &&
-        std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
-      it.expr.physical.clear();
+    const bool field = it.expr.kind == ExprKind::Call && it.expr.text == "struct_field" && it.expr.args.size() == 2;
+    auto& column = field ? it.expr.args[0] : it.expr;
+    if (aggregate && column.kind == ExprKind::Column &&
+        std::ranges::find(inner_cols, column.physical, &ColumnRef::physical) != inner_cols.end())
+      column.physical.clear();
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) {
       check_no_unresolved_window(check_no_unresolved_window, it.expr);
@@ -883,15 +885,11 @@ std::vector<std::string> ColumnPath(const ExprAst& ast, const std::vector<Column
   if (column) type = column->type;
   for (const auto* name : std::views::reverse(names)) {
     // The names of fields have no case, but the keys of a map do.
-    const bool fields = type && type->id() == TypeId::kStruct;
-    path.push_back(fields ? detail::FoldAscii(*name) : *name);
+    const auto* field = type && type->id() == TypeId::kStruct ? FindField(*type, *name) : nullptr;
+    path.push_back(field ? field->name : *name);
     std::optional<Type> next;
-    if (fields) {
-      for (const auto& f : type->fields())
-        if (!next && detail::FoldAscii(f.name) == path.back()) next = f.type;
-    } else if (type && type->id() == TypeId::kMap) {
-      next = type->item_field().type;
-    }
+    if (field) next = field->type;
+    else if (type && type->id() == TypeId::kMap) next = type->item_field().type;
     type = std::move(next);
   }
   return path;
@@ -918,7 +916,8 @@ bool SameWindowFrame(const WindowAst& a, const WindowAst& b, const std::vector<C
 
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
   if (cols && (a.kind == ExprKind::Column || IsFieldAccess(a)) && (b.kind == ExprKind::Column || IsFieldAccess(b))) {
-    if (const auto path = ColumnPath(a, *cols); !path.empty() && path == ColumnPath(b, *cols)) return true;
+    const auto path = ColumnPath(a, *cols), other = ColumnPath(b, *cols);
+    if (!path.empty() && !other.empty()) return path == other;
   }
   // A field of any other value, as in l[1].a and l[1]['a']. Its type is not known here, so names that differ
   // in case are different: a struct would take them for the same, a map not.
@@ -2197,10 +2196,8 @@ BoundVal BindField(BoundVal value, const std::string& name, Position pos) {
   if (type.id() != TypeId::kStruct)
     Fail(pos, "the value before '" + name + "' has no fields: it is " + type.ToString() + ", not a struct",
          ErrorCode::Type);
-  const auto folded = detail::FoldAscii(name);
-  for (const auto& f : type.fields())
-    if (detail::FoldAscii(f.name) == folded)
-      return {value.expr.StructField(f.name), f.type, false, nullptr, {}, value.has_param};
+  if (const auto* f = FindField(type, name))
+    return {value.expr.StructField(f->name), f->type, false, nullptr, {}, value.has_param};
   Fail(pos, "struct has no field '" + name + "'");
 }
 
@@ -2247,12 +2244,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // Fallback: struct_col.field when qualifier matches an unqualified struct column.
         if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
           if (sc->type.id() == TypeId::kStruct) {
-            const auto target_f = detail::FoldAscii(ast.text);
-            for (const auto& f : sc->type.fields()) {
-              if (detail::FoldAscii(f.name) == target_f) {
-                return {Col(sc->physical).StructField(f.name), f.type, false, nullptr};
-              }
-            }
+            if (const auto* f = FindField(sc->type, ast.text)) return {Col(sc->physical).StructField(f->name), f->type, false, nullptr};
             Fail(ast.pos, "struct column '" + sc->name + "' has no field '" + ast.text + "'");
           }
         }

@@ -153,6 +153,14 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   return q.Select(std::move(proj));
 }
 
+const Field* FindField(const Type& type, const std::string& name) {
+  const auto& fields = type.fields();
+  auto found = std::ranges::find(fields, name, &Field::name);
+  if (found == fields.end())
+    found = std::ranges::find(fields, detail::FoldAscii(name), [](const Field& f) { return detail::FoldAscii(f.name); });
+  return found == fields.end() ? nullptr : &*found;
+}
+
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
   ExprAst value, name, access;
   value.kind = ExprKind::Column;
@@ -1654,7 +1662,7 @@ static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const Ex
                                                                        const std::vector<ColumnRef>& cols) {
   const auto folded = detail::FoldAscii(star.qualifier);
   if (folded.empty() || std::ranges::find(cols, folded, &ColumnRef::folded_qualifier) != cols.end()) return {};
-  if (std::ranges::find(cols, folded, &ColumnRef::folded_name) == cols.end()) return {};
+  if (std::ranges::none_of(cols, [&](const auto& c) { return !c.hidden && c.folded_name == folded; })) return {};
   const auto* column = ResolveColumn(cols, "", star.qualifier, star.pos);
   if (column->type.id() != TypeId::kStruct)
     Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
@@ -1707,8 +1715,9 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         expanded.expr.qualifier = c.qualifier;
         expanded.expr.text = c.name;
         expanded.expr.physical = c.physical;
+        // A field has its name without an alias. An alias would stand for the field in the rest of the query.
         if (value) expanded.expr = FieldOf(*value, c.name, it.expr.pos);
-        expanded.alias = c.name;
+        else expanded.alias = c.name;
         for (size_t i = 0; i < it.replace.size(); ++i) {
           if (detail::FoldAscii(it.replace[i]) != c.folded_name) continue;
           if (replaced[i])

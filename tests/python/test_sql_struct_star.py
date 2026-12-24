@@ -60,6 +60,11 @@ def duck():
         "SELECT id FROM t WHERE (id, 1) IN (SELECT s.* EXCLUDE (n, b), 1 FROM t) ORDER BY id",
         "SELECT s.* EXCLUDE (n) FROM t UNION ALL SELECT id, 'u' FROM u ORDER BY a, b",
         "SELECT sum(id) OVER (ORDER BY id) AS r, s.* FROM t ORDER BY id",
+        # The fields are no aliases, so they hide no name and make none ambiguous.
+        "SELECT 1 AS a, s.*, a + 10 AS x FROM t ORDER BY id",
+        "SELECT 1 AS a, s.* EXCLUDE (n), count(*) AS c FROM t GROUP BY s.a, s.b HAVING a = 1 ORDER BY s.a",
+        "SELECT 1 AS a, s.* EXCLUDE (a), row_number() OVER (ORDER BY id) AS r FROM t QUALIFY a = r",
+        "SELECT id FROM u WHERE EXISTS (SELECT s.* FROM t WHERE t.id = u.id) ORDER BY id",
         # A table goes before a column of the same name.
         "SELECT s.* FROM t, (SELECT 1 AS k) AS s",
         "SELECT t.* FROM (SELECT id, struct_pack(x := 1) AS t FROM t) AS t ORDER BY id",
@@ -94,8 +99,28 @@ def test_order_by_a_field_of_the_star(session):
         ("SELECT s.* EXCLUDE (z) FROM t", "no column 'z' in EXCLUDE"),
         ("SELECT s.* REPLACE (1 AS z) FROM t", "no column 'z' in REPLACE"),
         ("SELECT s.* EXCLUDE (a, b, n) FROM t", "SELECT"),
+        ("SELECT s.* REPLACE (a + 1 AS b) FROM t", "unknown column: a"),
+        ("SELECT s.*, a + 1 AS x FROM t", "unknown column: a"),
+        ("SELECT s.*, count(*) FROM t", "must appear in the GROUP BY clause"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT s.*, count(*) FROM u WHERE u.id = t.id)", "must appear in the GROUP BY clause"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT s.* FROM u WHERE u.id = t.id ORDER BY count(*))", "must appear in the GROUP BY clause"),
+        ("SELECT id FROM t WHERE EXISTS (SELECT struct_field(), count(*) FROM u WHERE u.id = t.id)", "struct_field"),
+        # The planner has columns of its own, here one with the value of the subquery.
+        *((f"SELECT __sq{i}.* FROM t WHERE (SELECT struct_pack(a := 1)) IS NOT NULL", "unknown table qualifier") for i in range(12)),
     ],
 )
 def test_errors(session, query, message):
     with pytest.raises((ValueError, TypeError), match=message):
         session.sql(query).collect()
+
+
+def test_fields_that_differ_only_in_case(session):
+    # DuckDB gives the first of them twice.
+    kind = pa.struct([("a", pa.int32()), ("A", pa.string())])
+    session.register("both", pa.table({"s": pa.array([{"a": 1, "A": "x"}, {"a": 1, "A": "y"}], kind)}))
+    star = pa.table(session.sql("SELECT s.* FROM both").collect())
+    assert star.schema.types == [pa.int32(), pa.string()] and star[1].to_pylist() == ["x", "y"]
+    grouped = pa.table(session.sql('SELECT s."A" AS k, count(*) AS c FROM both GROUP BY s."A" ORDER BY k').collect())
+    assert grouped.to_pylist() == [{"k": "x", "c": 1}, {"k": "y", "c": 1}]
+    with pytest.raises(ValueError, match="must appear in the GROUP BY clause"):
+        session.sql('SELECT s."A" FROM both GROUP BY s.a')
