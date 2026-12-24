@@ -148,8 +148,8 @@ def test_conditions_over_files_where_only_one_settles_them(tmp_path):
     # Bounds that a writer has cut. The last character of the upper one is then the next one.
     (["Clerk 1", "Clerk 2"], b"Cle", b"Clf", ["left(s, 2) = 'Cl'", "substr(s, 2, 1) = 'l'"],
      ["left(s, 3) = 'Cle'", "substr(s, 3, 1) = 'e'", "substr(s, 3, 1) < 'f'", "substr(s, 7) = '1'"]),
-    # The upper bound is no text, so its first character says nothing.
-    (["a", "é"], b"a", b"\xc3\xff", ["s >= 'a'", "left(s, 1) >= 'a'"], ["left(s, 1) = 'é'", "left(s, 1) > 'b'"]),
+    # The upper bound is no text, so its first character says nothing. The reader may have to report such a text.
+    (["a", "é"], b"a", b"\xc3\xff", [], ["left(s, 1) = 'é'", "left(s, 1) > 'b'", "left(s, 1) >= 'a'", "s >= 'a'"]),
     # Bounds in the wrong order mean nothing.
     (["ab", "ac"], b"ac", b"ab", [], ["left(s, 1) = 'a'", "left(s, 1) = 'b'", "substr(s, 2, 1) = 'b'", "s >= 'a'"]),
 ])
@@ -164,6 +164,19 @@ def test_unusual_bounds(tmp_path, values, low, high, settled, unsettled):
             answer, pages, _ = ask(session, f"SELECT count(*) AS n FROM t WHERE {condition}")
             assert answer.equals(ask(session, f"SELECT count(*) AS n FROM memory WHERE {condition}")[0]), condition
             assert (pages == 0) == (condition in settled), condition
+
+
+@pytest.mark.parametrize("kind, fits, too_large", [(pa.int8(), 127, 128), (pa.uint16(), 65535, 65536), (pa.int32(), 2**31 - 1, None)])
+def test_bounds_that_no_value_of_the_type_can_have(tmp_path, kind, fits, too_large):
+    # Such a file is damaged, and the reader reports it if the value itself is too large as well.
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"n": pa.array([1, 2], kind)}), path)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        for bound in filter(None, (fits, too_large)):
+            edit_statistics(path, "n", lambda statistics, group: statistics.update({MAX: bound.to_bytes(4, "little")}))
+            session.register("t", path)
+            answer, pages, _ = ask(session, "SELECT count(*) AS n FROM t WHERE n >= 0")
+            assert answer["n"].to_pylist() == [2] and (pages == 0) == (bound == fits), bound
 
 
 def test_an_unknown_number_of_nulls_settles_nothing(tmp_path):

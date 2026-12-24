@@ -836,18 +836,36 @@ std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>
   }
 }
 
+// Whether the bounds can be values of the type. The reader reports a value that cannot.
+static bool BoundsFit(const ColumnRange& stats, ValueEncoding encoding, Type type) {
+  for (const auto& bound : {stats.lower, stats.upper}) {
+    if (!bound) continue;
+    if (type.is_text() && !ValidUtf8(reinterpret_cast<const uint8_t*>(bound->data()), bound->size())) return false;
+    if (!encoding.bytes || bound->size() != encoding.bytes || type.is_floating()) continue;
+    const auto value = DecodeBound(*bound, encoding.big_endian);
+    Int128 limit = 0;
+    if (type.id() == TypeId::Decimal128) limit = DecimalPower(type.precision());
+    else if (const int bits = type.integer_bits(); bits && bits < 8 * encoding.bytes)
+      limit = Int128{1} << (type.is_unsigned_integer() ? bits : bits - 1);
+    if (limit && (value >= limit || value < (type.is_unsigned_integer() ? 0 : -limit))) return false;
+  }
+  return true;
+}
+
 bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr) {
   // A NULL from a column, a bound or a list can make the condition NULL, and that is not false.
-  const auto has_null = [&](const auto& self, const BoundExpr& e) -> bool {
+  const auto unsure = [&](const auto& self, const BoundExpr& e) -> bool {
     CheckStack();
     if (e.op == Op::Column) {
-      const auto count = group.Column(columns[e.column]).null_count;
-      return count > 0 || (count < 0 && file.schema.fields[columns[e.column]].nullable);
+      const auto c = columns[e.column];
+      const auto stats = group.Column(c);
+      return stats.null_count > 0 || (stats.null_count < 0 && file.schema.fields[c].nullable) ||
+             !BoundsFit(stats, file.encodings[c], file.schema.fields[c].type);
     }
     return e.op == Op::TypedNull || (e.membership && e.membership->has_null) || (e.left && self(self, *e.left)) ||
            (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise));
   };
-  if (has_null(has_null, expr)) return false;
+  if (unsure(unsure, expr)) return false;
   const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return group.Column(columns[slot]); });
   return possible && !*possible;
 }

@@ -835,6 +835,10 @@ class Plan final : public ScanPlan {
     const auto& groups = metadata.groups;
     std::vector<size_t> identity(metadata.schema.fields.size());
     for (size_t c = 0; c < identity.size(); ++c) identity[c] = c;
+    // Two conditions that contradict each other need no file at all, but only together.
+    ScanProjection whole{true, identity};
+    whole.predicates = predicates;
+    if (ContradictoryRanges(whole)) return;
     // The condition that excludes a row group, once it is known.
     std::vector<std::optional<const BoundExpr*>> excluding(groups.size());
     for (size_t i = predicates.size(); i--;) {
