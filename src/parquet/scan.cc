@@ -1236,6 +1236,8 @@ std::span<const uint64_t> State::PositionsIn(const RowGroup& group, int64_t begi
 }
 
 void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
+  // A fetch reads few rows, and more readers than this only get in each other's way.
+  if (plan_.positions) contexts = std::min<size_t>(contexts, 32);
   const auto& groups = plan_.metadata.groups;
   if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions) return;
   auto survives = [&](const RowGroup& group) {
