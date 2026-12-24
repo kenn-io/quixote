@@ -9,6 +9,7 @@
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
+#include "parquet/arrow_schema.h"
 #include "parquet/rle.h"
 #include "parquet/block_codec.h"
 #include "parquet/gzip_codec.h"
@@ -187,6 +188,23 @@ void PageReuseChecksTheSecondRead() {
     CHECK(!pages.Take(120, page).size());
   }
   CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+// The names in the Arrow schema of a footer count as often as they are read. Several fields can refer to one name
+// in the buffer, so its own size says little about what it takes.
+void NamesInAnArrowSchemaAreLimited() {
+  using namespace quixote::detail;
+  const auto encoded = EncodeArrowSchema(Schema{{
+      {"id", Type::Int64, false, {}}, {"tags", Type::LargeList({"item", Type::LargeUtf8(), true, {}}), true, {}}}, {}});
+  const auto hints = ReadArrowHints(encoded);
+  CHECK(hints.size() == 2 && hints[1].kind == TypeId::kLargeList && hints[1].children.size() == 1);
+  CHECK(hints[1].Child(0)->name == "item" && hints[1].Child(0)->kind == TypeId::kLargeUtf8);
+  constexpr size_t kNames = 2 + 4 + 4;
+  CHECK(ReadArrowHints(encoded, kNames).size() == 2);
+  bool refused = false;
+  try { ReadArrowHints(encoded, kNames - 1); }
+  catch (const EngineError& error) { refused = error.code() == ErrorCode::Invalid; }
+  CHECK(refused);
 }
 
 void SparseDictionaryRead() {
@@ -575,6 +593,7 @@ void ZeroSizePageDoesNotReuseDictionaryIndices() {
 int main() {
   BooleanPages();
   BlockCodecs();
+  NamesInAnArrowSchemaAreLimited();
   GzipPages();
   AttachOffsetsAfterReadingAPage();
   PageReuseChecksTheSecondRead();
