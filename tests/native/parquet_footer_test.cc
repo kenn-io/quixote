@@ -307,31 +307,6 @@ void ColumnCountMustFitTheSchema(const std::vector<std::byte>& file) {
   CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})));
 }
 
-// A footer has the name of a group once. If each leaf below kept a copy, this one of 1 MiB would take gigabytes.
-void LongNamesAreNotCopiedForEachLeaf(const std::vector<std::byte>& file) {
-  constexpr int kLeaves = 2000;
-  auto footer = *Reference(file);
-  footer.row_groups.clear();
-  footer.column_orders.clear();
-  footer.num_rows = 0;
-  footer.schema.resize(1);
-  footer.schema.front().__set_num_children(1);
-  auto& group = footer.schema.emplace_back();
-  group.__set_name(std::string(1 << 20, 'n'));
-  group.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
-  group.__set_num_children(kLeaves);
-  for (int i = 0; i < kLeaves; ++i) {
-    auto& leaf = footer.schema.emplace_back();
-    leaf.__set_name("c" + std::to_string(i));
-    leaf.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
-    leaf.__set_type(format::Type::INT32);
-  }
-  const auto got = ReadMetadata(MemoryFile(WithFooter(file, footer, {1, 2, 3, 4})), {});
-  CHECK(got.schema.fields.size() == 1 && got.schema.fields[0].type.fields().size() == kLeaves);
-  CHECK(got.leaves.size() == 1 && got.leaves[0].size() == kLeaves);
-  for (const auto& leaf : got.leaves[0]) CHECK(leaf.path.path.empty() && leaf.path.definition == 2);
-}
-
 // Integers of one to ten bytes, read and passed over, against the generated writer. The
 // reader loads eight bytes at once, also when the integer is the last value.
 void IntegersOfEveryLength() {
@@ -387,6 +362,31 @@ void EndsAtEveryByte(const std::vector<std::byte>& file) {
     std::memcpy(cut.data() + cut.size() - 8, &keep, 4);
     CHECK(Rejected(cut));
   }
+}
+
+// A footer has the name of a group once. If each leaf below kept a copy, this one of 1 MiB would take gigabytes.
+void LongNamesAreNotCopiedForEachLeaf(const std::vector<std::byte>& file) {
+  constexpr int kLeaves = 2000;
+  auto footer = *Reference(file);
+  footer.row_groups.clear();
+  footer.column_orders.clear();
+  footer.num_rows = 0;
+  footer.schema.resize(1);
+  footer.schema.front().__set_num_children(1);
+  auto& group = footer.schema.emplace_back();
+  group.__set_name(std::string(1 << 20, 'n'));
+  group.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+  group.__set_num_children(kLeaves);
+  for (int i = 0; i < kLeaves; ++i) {
+    auto& leaf = footer.schema.emplace_back();
+    leaf.__set_name("c" + std::to_string(i));
+    leaf.__set_repetition_type(format::FieldRepetitionType::OPTIONAL);
+    leaf.__set_type(format::Type::INT32);
+  }
+  const auto got = ReadMetadata(MemoryFile(WithFooter(file, footer, {1, 2, 3, 4})), {});
+  CHECK(got.schema.fields.size() == 1 && got.schema.fields[0].type.fields().size() == kLeaves);
+  CHECK(got.leaves.size() == 1 && got.leaves[0].size() == kLeaves);
+  for (const auto& leaf : got.leaves[0]) CHECK(leaf.path.path.empty() && leaf.path.definition == 2);
 }
 
 // Threads may ask for entries of a column while another one keeps it. The memory of what is
