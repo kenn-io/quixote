@@ -3702,6 +3702,69 @@ void RequireSameColumnCount(const Relation& left, const Relation& right, Positio
                 " vs " + std::to_string(right.columns.size()) + ")");
 }
 
+// INTERSECT or EXCEPT without ALL as a join, if that is likely to take less. A set operation groups the rows
+// of both sides. The join only makes the rows of one side distinct, and looks for them in the other one, which
+// a file scan can answer without reading most of the rows. `left` and `right` have the same types.
+std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, const Query& right, bool intersect) {
+  constexpr double kFewRows = 10'000;  // Then neither takes long, and one step is simpler than several.
+  const auto& names = left.schema().fields;
+  const auto other_fields = right.schema().fields;
+  bool integers = names.size() <= 2;
+  for (const auto& field : names) {
+    // A join compares numbers with a fraction in its own way, and has no nested keys.
+    if (field.type.is_floating() || field.type.is_nested()) return std::nullopt;
+    integers = integers && (field.type == Type::Int64 || field.type == Type::Int32 || field.type == Type::Date32);
+  }
+  if (names.empty() || st.inferred_params) return std::nullopt;
+  const double lrows = EstimateCardinality(left), rrows = EstimateCardinality(right);
+  const double few = std::min(lrows, rrows), many = std::max(lrows, rrows);
+  // Without a short way for the keys, distinct rows and a join together take longer than one grouping.
+  if (many < kFewRows || (!integers && few * 4 > many)) return std::nullopt;
+
+  // The rows of the result come from `kept`. Those of an INTERSECT are in both sides.
+  const bool from_right = intersect && rrows < lrows;
+  const auto renamed = [&](const Query& query, std::vector<std::string>& keys) {
+    std::vector<Expr> columns;
+    for (const auto& field : query.schema().fields) {
+      keys.push_back(st.FreshCol("__sk"));
+      columns.push_back(Col(field.name).Alias(keys.back()));
+    }
+    return query.Select(std::move(columns));
+  };
+  std::vector<std::string> kept_keys, other_keys;
+  Query kept = renamed(from_right ? right : left, kept_keys).Distinct();
+  const Query other = renamed(from_right ? left : right, other_keys);
+
+  // NULL is equal to NULL here, but not in a join.
+  std::vector<Expr> kept_nulls, other_nulls;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (!names[i].nullable || !other_fields[i].nullable) continue;
+    kept_nulls.push_back(Col(kept_keys[i]).IsNull());
+    other_nulls.push_back(Col(other_keys[i]).IsNull());
+  }
+  const auto join = [&](const Query& rows) {
+    const auto type = intersect ? JoinType::LeftSemi : JoinType::LeftAnti;
+    return EstimateCardinality(rows) <= EstimateCardinality(other)
+        ? other.Join(rows, other_keys, kept_keys, FlipJoinType(type))
+        : rows.Join(other, kept_keys, other_keys, type);
+  };
+  std::vector<Expr> output;
+  for (size_t i = 0; i < names.size(); ++i) output.push_back(Col(kept_keys[i]).Alias(names[i].name));
+  if (kept_nulls.empty()) return join(kept).Select(std::move(output));
+
+  // Rows with a NULL in such a column go through a set operation of their own. It reads the other side again, so
+  // that has to be a plain scan. If `kept` has no such row, the join without keys does not even open it.
+  if (!FilteredScan(other)) return std::nullopt;
+  kept = detail::QueryAccess::ReadWhole(kept);
+  const Expr kept_null = FoldBalanced(std::move(kept_nulls), &Expr::Or);
+  const Query with_null = kept.Filter(kept_null);
+  const Query candidates = other.Filter(FoldBalanced(std::move(other_nulls), &Expr::Or))
+                               .Join(with_null, {}, {}, JoinType::LeftSemi, Lit(true));
+  const Query parts[] = {join(kept.Filter(kept_null.Not())),
+                         intersect ? with_null.Intersect(candidates) : with_null.Except(candidates)};
+  return detail::UnionAllInOrder(parts).Select(std::move(output));
+}
+
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right,
                       const std::vector<OrderAst>& order_by,
                       std::optional<uint64_t> limit, uint64_t offset) {
@@ -3731,6 +3794,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
   Query lq = left.query.Select(std::move(lproj));
   Query rq = right.query.Select(std::move(rproj));
   Query combined = [&]() {
+    if (op.kind == SetOpKind::Intersect || op.kind == SetOpKind::Except)
+      if (auto joined = SetOperationAsJoin(st, lq, rq, op.kind == SetOpKind::Intersect)) return std::move(*joined);
     switch (op.kind) {
       case SetOpKind::UnionAll: return lq.UnionAll(std::move(rq));
       case SetOpKind::Union: return lq.UnionAll(std::move(rq)).Distinct();
