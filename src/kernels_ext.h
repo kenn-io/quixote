@@ -62,6 +62,8 @@ bool EvaluateDates(const BoundExpr&, const Vector& left, const Vector& right, ui
                    Vector& result);
 // Numbers, dates and timestamps as text, also with a time format. False for all others.
 bool EvaluateFormat(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
+// The characters or bytes of texts. False for all others.
+bool EvaluateLengths(const BoundExpr&, const Vector& from, uint64_t count, Selection, KernelScratch::Slot&, Vector& result);
 // The days of a date since 1970, or false if there is no such date or it is out of the range of a Date32.
 bool MakeDate(Int128 year, Int128 month, Int128 day, int64_t& days);
 // ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a

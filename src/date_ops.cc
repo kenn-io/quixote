@@ -208,6 +208,9 @@ bool DateValue(const BoundExpr& expr, int64_t left, int64_t right, int64_t& outp
     case Op::Month: output = month; break;
     case Op::Day: output = day; break;
     case Op::DayOfYear: output = DayOfYearOf(year, month, day); break;
+    case Op::LastDay:
+      output = days + DaysInMonth(year, month) - day;
+      return output <= INT32_MAX;
     default: output = (DayOfYearOf(year, month, day) - 1) / 7 + 1; break;
   }
   return true;
@@ -242,7 +245,7 @@ class DateBlocks {
     }
     if (!left_days_.Load(left_, rows, days_, a_)) return false;
     DateParts(Part(), days_, rows.count, others_);
-    if (expr_.op == Op::DateTrunc) ForAll(rows.count, [&, ticks = left_days_.ticks_per_day()](uint64_t i) { to[i] = (others_[i] + kLaneDay) * ticks; });
+    if (expr_.op == Op::DateTrunc || expr_.op == Op::LastDay) ForAll(rows.count, [&, ticks = left_days_.ticks_per_day()](uint64_t i) { to[i] = (others_[i] + kLaneDay) * ticks; });
     else ForAll(rows.count, [&](uint64_t i) { to[i] = others_[i]; });
     return true;
   }
@@ -258,6 +261,7 @@ class DateBlocks {
       case Op::DayOfYear: return DatePart::DayOfYear;
       case Op::DayOfWeek: return DatePart::DayOfWeek;
       case Op::IsoDayOfWeek: return DatePart::IsoDayOfWeek;
+      case Op::LastDay: return DatePart::MonthEnd;
       default: break;
     }
     const auto unit = static_cast<DateUnit>(expr_.value);
@@ -385,15 +389,15 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
                    KernelScratch::Slot& out, Vector& result) {
   switch (expr.op) {
     case Op::Year: case Op::Quarter: case Op::Month: case Op::Week: case Op::Day: case Op::DayOfYear: case Op::DayOfWeek:
-    case Op::IsoDayOfWeek: case Op::Hour: case Op::Minute: case Op::Second: case Op::Epoch: case Op::DateAddInterval:
-    case Op::DateDiff: break;
+    case Op::IsoDayOfWeek: case Op::Hour: case Op::Minute: case Op::Second: case Op::Epoch: case Op::LastDay:
+    case Op::DateAddInterval: case Op::DateDiff: break;
     case Op::DateTrunc:
       // The other units have the same length everywhere.
       if (static_cast<DateUnit>(expr.value) <= DateUnit::Month) break;
       return false;
     default: return false;
   }
-  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
+  LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
   out.values.resize(count);
   result.kind = Vector::Integers;
   result.values = reinterpret_cast<const std::byte*>(out.values.data());

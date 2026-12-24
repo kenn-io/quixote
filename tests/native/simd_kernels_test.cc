@@ -295,6 +295,9 @@ void CheckDateParts() {
     compare(DatePart::YearStart, days, count, [&](uint32_t day) { return number(date(day).year, 1); });
     compare(DatePart::QuarterStart, days, count, [&](uint32_t day) { return number(date(day).year, (date(day).month - 1) / 3 * 3 + 1); });
     compare(DatePart::MonthStart, days, count, [&](uint32_t day) { return number(date(day).year, date(day).month); });
+    compare(DatePart::MonthEnd, days, count, [&](uint32_t day) {
+      return number(date(day).year, date(day).month) + static_cast<uint32_t>(DaysInMonth(date(day).year, static_cast<int>(date(day).month))) - 1;
+    });
   }
   for (uint32_t month = 0; month < kLaneMonths; ++month) {
     Days months, numbers, chosen, single;

@@ -18,9 +18,9 @@ inline constexpr uint32_t kLaneDays = static_cast<uint32_t>(DaysFromCivil(int64_
 inline constexpr uint32_t kLaneMonths = 12 * 200;
 using Days = std::array<uint32_t, kLaneBlock>;
 
-// Weeks are those of ISO 8601. The last three are the first day of the year, quarter or month.
+// Weeks are those of ISO 8601. The last four are the first day of the year, quarter or month, and the last one of the month.
 enum class DatePart {
-  Year, Quarter, Month, Week, Day, DayOfYear, DayOfWeek, IsoDayOfWeek, MonthNumber, YearStart, QuarterStart, MonthStart
+  Year, Quarter, Month, Week, Day, DayOfYear, DayOfWeek, IsoDayOfWeek, MonthNumber, YearStart, QuarterStart, MonthStart, MonthEnd
 };
 // The result goes to another block.
 void DateParts(DatePart, const Days& days, uint64_t count, Days& to);
@@ -100,6 +100,7 @@ struct DateSteps {
       case DatePart::YearStart: return in_year([]<class T>(const Place<T>& at) { return FirstOf<T>(at.year, T{} + 1); });
       case DatePart::QuarterStart: return in_year([]<class T>(const Place<T>& at) { return FirstOf<T>(at.year, (MonthOf(at) - 1) / 3 * 3 + 1); });
       case DatePart::MonthStart: return in_year([]<class T>(const Place<T>& at) { return FirstOf<T>(at.year, MonthOf(at)); });
+      case DatePart::MonthEnd: return in_year([]<class T>(const Place<T>& at) -> T { return FirstOf<T>(at.year, MonthOf(at) + 1) - 1; });
     }
   }
   static void InMonths(const Days& months, const Days& numbers, uint64_t count, Days& to) {

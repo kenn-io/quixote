@@ -258,7 +258,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   if (expr.op == Op::Coalesce && expr.left->op == Op::Column && !left.validity) return left;
   if (Vector done; EvaluateMath(expr, left, right, count, selection, out, done) ||
                    EvaluateDates(expr, left, right, count, selection, out, done) ||
-                   EvaluateFormat(expr, left, count, selection, out, done)) return done;
+                   EvaluateFormat(expr, left, count, selection, out, done) ||
+                   EvaluateLengths(expr, left, count, selection, out, done)) return done;
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   const bool string = expr.type.has_byte_offsets();
   Vector result;
@@ -296,16 +297,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const bool date32 = expr.type == Type::Date32;
     left.kind == Vector::Integers ? StartBuckets<int64_t>(*buckets, left, count, selection, date32, out, result)
                                   : StartBuckets<int32_t>(*buckets, left, count, selection, date32, out, result);
-    return result;
-  }
-  if (expr.op == Op::ByteLength && left.string_column && !left.validity && !left.errors) {
-    const auto* offsets = left.string_column->offsets.data();
-    const auto width = left.string_column->offset_width;
-    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
-      const auto row = selection ? (*selection)[j] : j;
-      const auto i = left.offset + row;
-      out.values[row] = StringOffset(offsets, i + 1, width) - StringOffset(offsets, i, width);
-    }
     return result;
   }
   // Borrow physical string buffers once. Arrow inputs can have unaligned
@@ -365,7 +356,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     }
   }
   const auto search = NativeByteSearch();
-  const auto count_utf8 = expr.op == Op::Length || expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
+  const auto count_utf8 = expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
   const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos || expr.op == Op::Replace
                                   ? NativeLiteralSearch() : nullptr;
@@ -699,8 +690,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           out.values[row] = days(left, expr.left->type) - days(right, expr.right->type);
           break;
         }
-        case Op::Length: out.values[row] = count_utf8(text_at(row)); break;
-        case Op::ByteLength: out.values[row] = text_at(row).size(); break;
         case Op::Trim: case Op::LTrim: case Op::RTrim:
           out.strings[row] =
               expr.right ? TrimCharacters(text_at(row), *ReadString(right, row), expr.op != Op::RTrim, expr.op != Op::LTrim)

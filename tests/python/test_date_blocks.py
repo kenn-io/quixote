@@ -118,6 +118,20 @@ def test_starts_of_months_and_later_ones(query):
             check(query, qe.col(name).date_add_interval("month", 2399), lambda x: later(x, width, 2399), name)
 
 
+def test_last_days_of_months():
+    def last(x, width):
+        months = months_of(x // width)
+        return first_of(months) + calendar.monthrange(months // 12, months % 12 + 1)[1] - 1
+
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.Table.from_batches(T.to_batches(max_chunksize=301)))
+        for name in ("d", "dn", "e", "s", "usn"):
+            for divisor in (1, 3, 50):
+                got = pa.table(session.sql(f"SELECT k, last_day({name}) AS x FROM t WHERE k % {divisor} = 0").collect()).sort_by("k")["x"]
+                assert got.type == pa.date32()
+                assert ticks(got) == [None if x is None else last(x, DAY[name.rstrip("n")]) for x in ticks(T[name])[::divisor]], (name, divisor)
+
+
 def test_intervals_of_a_fixed_length(query):
     for name in columns(query):
         width = DAY[name.rstrip("n") or "ns"]
