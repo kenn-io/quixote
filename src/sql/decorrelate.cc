@@ -1226,36 +1226,44 @@ std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const
 // constant. So this finds the ticks of its own unit that the constant lies between instead.
 class TickComparison {
  public:
-  // Nothing if `value` is no timestamp or `constants` are not all dates or timestamps. With `nulls`
-  // some of them can be NULL.
-  static std::optional<TickComparison> Find(const PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants,
-                                            bool nulls = false) {
+  // Nothing if `value` is no timestamp, or if `constants` have no other unit or are not all dates,
+  // timestamps, quoted ones or NULL.
+  static std::optional<TickComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants, Position pos) {
     if (value.type.id() != TypeId::Timestamp || value.is_untyped_null) return {};
-    TickComparison found{value};
+    // A quoted constant has the common type of the others.
+    auto common = value.type;
     bool converted = false;
     for (const auto& c : constants) {
       // An unbound parameter must still infer its type from all the operands.
       if (c.has_param && st.inferred_params && st.params.empty()) return {};
-      if (!c.is_untyped_null && !c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
-      const auto& node = detail::ExprAccess::Get(c.expr);
-      if (nulls && node.op == detail::Op::TypedNull) {
-        found.null_ = true;
-        continue;
-      }
-      if (c.is_untyped_null || node.op != detail::Op::Literal) return {};
+      const auto op = detail::ExprAccess::Get(c.expr).op;
+      if (op != detail::Op::Literal && op != detail::Op::TypedNull) return {};
+      if (c.is_untyped_null || IsQuotedStringLiteral(c)) continue;
+      if (!c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
       converted |= c.type != value.type;
-      const auto of = c.type == Type::Date32 ? 86'400 * kNanos : c.type.is_date() ? kNanos / 1000 : kNanos / detail::TicksPerSecond(c.type.unit());
-      const auto to = kNanos / detail::TicksPerSecond(value.type.unit());
-      const auto nanos = Wide(node.value) * of;
-      const auto last = nanos / to - (nanos % to < 0);
-      found.ticks_.push_back({last + (nanos % to != 0), last});
+      common = CommonSqlType(common, c.type, pos);
     }
     if (!converted) return {};
+    TickComparison found{value};
+    const auto to = kNanos / detail::TicksPerSecond(value.type.unit());
+    for (const auto& constant : constants) {
+      const auto c = IsQuotedStringLiteral(constant) ? CoerceTo(st, constant, common, pos) : constant;
+      const auto& node = detail::ExprAccess::Get(c.expr);
+      if (node.op == detail::Op::TypedNull) {
+        found.ticks_.emplace_back();
+        continue;
+      }
+      const auto of = c.type == Type::Date32 ? 86'400 * kNanos : c.type.is_date() ? kNanos / 1000 : kNanos / detail::TicksPerSecond(c.type.unit());
+      const auto nanos = Wide(node.value) * of;
+      const auto last = nanos / to - (nanos % to < 0);
+      found.ticks_.push_back(Around{last + (nanos % to != 0), last});
+    }
     return found;
   }
 
   Expr Compare(std::string_view op) const {
-    const auto [first, last] = ticks_.front();
+    if (!ticks_.front()) return LitNull(Type::Boolean);
+    const auto [first, last] = *ticks_.front();
     if (op == "=") return first == last && Fits(first) ? value_.Equal(Tick(first)) : Never();
     if (op == "!=") return first == last && Fits(first) ? value_.NotEqual(Tick(first)) : Always();
     const bool less = op.front() == '<';
@@ -1268,17 +1276,23 @@ class TickComparison {
   // Between the first constant and the second.
   Expr Between(bool symmetric) const {
     auto low = ticks_[0], high = ticks_[1];
-    if (symmetric && std::pair(high.first, high.last) < std::pair(low.first, low.last)) std::swap(low, high);
-    if (low.first > high.last || low.first > kMost || high.last < kLeast) return Never();
-    return detail::ExprAccess::Between(value_, Tick(std::max(low.first, kLeast)), Tick(std::min(high.last, kMost)));
+    // With one unknown end in either order, every value could be in the range.
+    if (symmetric && (!low || !high)) return LitNull(Type::Boolean);
+    if (symmetric && std::pair(high->first, high->last) < std::pair(low->first, low->last)) std::swap(low, high);
+    if ((low && low->first > kMost) || (high && high->last < kLeast) || (low && high && low->first > high->last)) return Never();
+    return detail::ExprAccess::Between(value_, low ? Tick(std::max(low->first, kLeast)) : LitNull(type_),
+                                       high ? Tick(std::min(high->last, kMost)) : LitNull(type_));
   }
 
   // Equal to one of the constants.
   Expr In() const {
     std::vector<detail::Int128> ticks;
-    for (const auto& [first, last] : ticks_)
-      if (first == last && Fits(first)) ticks.push_back(first);
-    return ticks.empty() && !null_ ? Never() : InTicks(value_, type_, std::move(ticks), null_);
+    bool null = false;
+    for (const auto& c : ticks_) {
+      null |= !c;
+      if (c && c->first == c->last && Fits(c->first)) ticks.push_back(c->first);
+    }
+    return ticks.empty() && !null ? Never() : InTicks(value_, type_, std::move(ticks), null);
   }
 
  private:
@@ -1296,17 +1310,16 @@ class TickComparison {
 
   Expr value_;
   Type type_;
-  std::vector<Around> ticks_;
-  bool null_ = false;
+  std::vector<std::optional<Around>> ticks_;  // Nothing for NULL.
 };
 
 // Apart from BindExpr, whose frames add up in a deep expression.
-QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(const PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r) {
+QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r, Position pos) {
   constexpr std::pair<std::string_view, std::string_view> kTurned[] = {{"=", "="}, {"!=", "!="}, {"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}};
   const auto turned = std::ranges::find(kTurned, op, &std::pair<std::string_view, std::string_view>::first);
   if (turned == std::end(kTurned)) return {};
-  if (const auto ticks = TickComparison::Find(st, l, {&r, 1})) return ticks->Compare(op);
-  if (const auto ticks = TickComparison::Find(st, r, {&l, 1})) return ticks->Compare(turned->second);
+  if (const auto ticks = TickComparison::Find(st, l, {&r, 1}, pos)) return ticks->Compare(op);
+  if (const auto ticks = TickComparison::Find(st, r, {&l, 1}, pos)) return ticks->Compare(turned->second);
   return {};
 }
 
@@ -2756,7 +2769,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }();
       // Comparisons
-      if (auto compared = CompareTicks(st, op, l, r)) return {std::move(*compared), Type::Boolean, false, nullptr};
+      if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
       if (IsSqlIntegerLiteral(l.literal_ast)) NarrowComparisonLiterals(r, {&l, 1});
       else NarrowComparisonLiterals(l, {&r, 1});
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
@@ -2786,7 +2799,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
                                   BindExpr(st, ast.args[1], cols, group_env, windows),
                                   BindExpr(st, ast.args[2], cols, group_env, windows)};
-      if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1))) {
+      if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
@@ -2925,7 +2938,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       for (size_t i = 1; i < ast.args.size(); ++i) {
         items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
       }
-      if (const auto ticks = TickComparison::Find(st, probe, items, true)) {
+      if (const auto ticks = TickComparison::Find(st, probe, items, ast.pos)) {
         Expr res = ticks->In();
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }

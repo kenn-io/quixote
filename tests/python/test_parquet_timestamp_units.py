@@ -46,6 +46,25 @@ def test_annotations(tmp_path, annotation, expected):
         assert qe.Session().scan_parquet(path).collect().to_arrow()["t"].combine_chunks().equals(pa.array([-1, 5], expected))
 
 
+@pytest.mark.parametrize("unit", VALUES)
+def test_inside_nested_values(tmp_path, unit):
+    time = pa.timestamp(unit)
+    table = pa.table({
+        "list": pa.array([[1000, None, 3000], None, []], pa.list_(time)),
+        "struct": pa.array([{"t": 5000}, {"t": None}, None], pa.struct([("t", time)])),
+        "map": pa.array([[("a", 7000)], [], None], pa.map_(pa.string(), time)),
+    })
+    path = tmp_path / "nested.parquet"
+    pq.write_table(table, path)
+    session = qe.Session()
+    result = session.scan_parquet(path).collect().to_arrow()
+    assert [field.type for field in result.schema] == [field.type for field in table.schema]
+    assert result.to_pydict() == table.to_pydict()
+    if unit != "us":
+        with pytest.raises(NotImplementedError, match="Parquet output does not support"):
+            session.scan_parquet(path).select("list").write_parquet(tmp_path / "out.parquet")
+
+
 def test_files_of_one_table_need_the_same_unit(tmp_path):
     for unit in ("ms", "ns"):
         pq.write_table(pa.table({"t": pa.array([0], pa.timestamp(unit))}), tmp_path / f"{unit}.parquet")

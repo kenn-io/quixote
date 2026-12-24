@@ -20,6 +20,10 @@ def rows(session, table, condition):
     return session.sql(f"SELECT i FROM {table} WHERE {condition} ORDER BY i").collect().to_arrow()["i"].to_pylist()
 
 
+def values(session, table, condition):
+    return session.sql(f"SELECT {condition} AS r FROM {table} ORDER BY i").collect().to_arrow()["r"].to_pylist()
+
+
 # Half a millisecond after 1970 starts lies between the ticks 0 and 1, and half a millisecond before it between -1 and 0.
 @pytest.mark.parametrize("table, after, before", [
     ("t_s", "TIMESTAMP '1970-01-01 00:00:00.5'", "TIMESTAMP '1969-12-31 23:59:59.5'"),
@@ -69,6 +73,37 @@ def test_dates_that_nanoseconds_do_not_reach(ticks, late, early):
     assert rows(ticks, "t_ns", f"t NOT IN ({late}, NULL)") == []
     unknown = ticks.sql(f"SELECT count(*) AS n FROM t_ns WHERE (t < {late}) IS NULL AND (t = {late}) IS NULL AND (t BETWEEN {early} AND {late}) IS NULL")
     assert unknown.collect().to_arrow()["n"].to_pylist() == [1]
+
+
+def test_ranges_with_one_unknown_end(ticks):
+    late, early = "DATE '9999-12-31'", "DATE '1500-01-01'"
+    never, unknown = [False] * 5 + [None], [None] * 6
+    assert values(ticks, "t_ns", f"t BETWEEN {late} AND NULL") == never
+    assert values(ticks, "t_ns", f"t BETWEEN NULL AND {early}") == never
+    assert values(ticks, "t_ns", f"t NOT BETWEEN {late} AND NULL") == [True] * 5 + [None]
+    assert values(ticks, "t_ns", f"t BETWEEN {early} AND NULL") == unknown
+    assert values(ticks, "t_ns", f"t BETWEEN NULL AND {late}") == unknown
+    # Either order of the ends can hold, so every value could be in the range.
+    assert values(ticks, "t_ns", f"t BETWEEN SYMMETRIC {late} AND NULL") == unknown
+    assert values(ticks, "t_ns", f"t BETWEEN SYMMETRIC NULL AND {early}") == unknown
+    half = "TIMESTAMP '1970-01-01 00:00:00.0005'"
+    assert values(ticks, "t_ms", f"t BETWEEN {half} AND NULL") == [False, False, False, None, None, None]
+    assert values(ticks, "t_ms", f"t BETWEEN NULL AND {half}") == [None, None, None, False, False, None]
+
+
+def test_quoted_dates_beside_typed_ones(ticks):
+    late = "DATE '9999-12-31'"
+    assert rows(ticks, "t_ns", f"t IN ({late}, '1970-01-01')") == [0]
+    assert rows(ticks, "t_ns", f"t NOT IN ('1970-01-01', {late})") == [-2, -1, 1, 2]
+    assert rows(ticks, "t_ns", f"t BETWEEN '1970-01-01' AND {late}") == [0, 1, 2]
+    # The text has the finest unit of the others, here microseconds.
+    assert rows(ticks, "t_ms", "t BETWEEN '1970-01-01 00:00:00.0005' AND TIMESTAMP '1970-01-01 00:00:00.0015'") == [1]
+    assert rows(ticks, "t_ms", "t IN ('1970-01-01 00:00:00.0005', TIMESTAMP '1970-01-01 00:00:00.001')") == [1]
+    for condition in ("t < '9999-12-31'", f"t IN ({late}, '9999-12-31')", f"t BETWEEN '1500-01-01' AND {late}"):
+        with pytest.raises(ValueError, match=r"timestamp is out of range for timestamp\(ns\)"):
+            ticks.sql(f"SELECT i FROM t_ns WHERE {condition}")
+    with pytest.raises(ValueError, match="not a date"):
+        ticks.sql(f"SELECT i FROM t_ns WHERE t IN ({late}, 'not a date')")
 
 
 def test_zones(ticks):
