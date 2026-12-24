@@ -1217,6 +1217,8 @@ std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const
     if (node.op == detail::Op::Literal) ticks.push_back(node.value);
     else if (node.op != detail::Op::TypedNull) return {};
   }
+  // As = does, a comparison with nothing but NULL does not compute the value.
+  if (ticks.empty()) return LitNull(Type::Boolean);
   const bool null = ticks.size() < items.size();
   return InTicks(value, type, std::move(ticks), null);
 }
@@ -1226,8 +1228,8 @@ std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const
 // constant. So this finds the ticks of its own unit that the constant lies between instead.
 class TickComparison {
  public:
-  // Nothing if `value` is no timestamp, or if `constants` have no other unit or are not all dates,
-  // timestamps, quoted ones or NULL.
+  // Nothing if `value` is no timestamp, if `constants` are not all dates, timestamps, quoted ones or
+  // NULL, or if none of them has another unit.
   static std::optional<TickComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants, Position pos) {
     if (value.type.id() != TypeId::Timestamp || value.is_untyped_null) return {};
     // A quoted constant has the common type of the others.
@@ -1240,7 +1242,7 @@ class TickComparison {
       if (op != detail::Op::Literal && op != detail::Op::TypedNull) return {};
       if (c.is_untyped_null || IsQuotedStringLiteral(c)) continue;
       if (!c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
-      converted |= c.type != value.type;
+      converted |= op == detail::Op::Literal && c.type != value.type;
       common = CommonSqlType(common, c.type, pos);
     }
     if (!converted) return {};
@@ -1262,8 +1264,7 @@ class TickComparison {
   }
 
   Expr Compare(std::string_view op) const {
-    if (!ticks_.front()) return LitNull(Type::Boolean);
-    const auto [first, last] = *ticks_.front();
+    const auto [first, last] = ticks_.front().value();
     if (op == "=") return first == last && Fits(first) ? value_.Equal(Tick(first)) : Never();
     if (op == "!=") return first == last && Fits(first) ? value_.NotEqual(Tick(first)) : Always();
     const bool less = op.front() == '<';

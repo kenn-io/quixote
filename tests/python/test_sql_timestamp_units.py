@@ -100,6 +100,13 @@ def test_a_value_that_fails_is_not_hidden(ticks):
                 values(ticks, "texts", f"CAST(s AS {unit}) {condition}")
 
 
+@pytest.mark.parametrize("unit", ["TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP", "TIMESTAMP_NS"])
+def test_a_comparison_with_only_nulls_computes_nothing(ticks, unit):
+    ticks.register("texts", pa.table({"i": [0], "s": ["bad"]}))
+    for condition in (f"IN (CAST(NULL AS {unit}))", f"NOT IN (CAST(NULL AS {unit}), NULL)", "IN (CAST(NULL AS DATE))", "= CAST(NULL AS DATE)"):
+        assert values(ticks, "texts", f"CAST(s AS {unit}) {condition}") == [None], condition
+
+
 def test_quoted_dates_beside_typed_ones(ticks):
     late = "DATE '9999-12-31'"
     assert rows(ticks, "t_ns", f"t IN ({late}, '1970-01-01')") == [0]
