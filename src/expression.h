@@ -449,6 +449,9 @@ BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partition
                      const std::vector<SortKey>& order, std::span<const FramedExpressions> calls);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
+// Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
+// for its type does not count.
+bool GroupingCanFail(const BoundPlan& grouping);
 class TopKCutoff;
 struct ScanProjection {
   bool filtering;

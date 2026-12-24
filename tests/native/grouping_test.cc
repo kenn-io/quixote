@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <latch>
 #include <limits>
@@ -3763,12 +3764,16 @@ void PartitionedFilteredAndComputedInputs() {
 // leaves its rows in the queues, and so fits into memory that does not hold all
 // groups. No directory to spill to is set. The other inputs begin in the same way,
 // but then their rows repeat groups, and would not fit if they stayed queued.
+//
+// One context groups a sample of the rows, and what it finds ends the wait. If it loses its processor, the other
+// threads queue all rows meanwhile. So the tight limits are for contexts that take turns on one thread, where what
+// waits does not depend on the computer, and four threads get room for all rows.
 void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
   const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"one", Type::Int64, false, {}},
                        {"v", Type::Int64, true, {}}}, {}};
   constexpr int64_t kPerBatch = 4096;
-  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
-  Session session(runtime, 192 << 20);
+  const auto one = MakeTestRuntime({1, 1, 256 << 20}), four = MakeTestRuntime({4, 1, 256 << 20});
+  Session taking_turns(one, 192 << 20), parallel(four, 192 << 20);
   struct Case {
     int64_t batches;
     int64_t (*group)(int64_t row);
@@ -3797,25 +3802,41 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
       }
       input.push_back(FixtureBatch(schema, columns));
     }
-    const auto table = session.FromTable(Table::FromBatches(schema, input));
+    const auto table = Table::FromBatches(schema, input);
+    // A queued row takes 40 bytes. Blocks that are not full take up to an eighth of the limit. The rest is for the
+    // rows that each context has not queued yet, and for the tables of the first batches and of the sample.
+    const uint64_t all_rows_wait = (uint64_t(batches) * kPerBatch * 40 + (6 << 20)) * 8 / 7;
     const auto v = Col("v");
     // Staged rows with one key become one row if the query only counts and adds. Extremes keep them apart.
     const std::vector<Expr> sums{CountRows().Alias("n"), v.Sum().Alias("s"), v.Avg().Alias("m")};
     const std::vector<Expr> extremes{CountRows().Alias("n"), v.Max().Alias("hi"), v.Min().Alias("lo")};
-    const std::pair<Query, uint64_t> queries[] = {
-        {table.GroupBy({Col("a"), Col("b")}, sums).Sort({{"s", true}, {"b"}}).Limit(10), limit},
-        {table.GroupBy({Col("b"), Col("one")}, extremes).Sort({{"hi", true}, {"b"}}).Limit(7, 3), limit},
-        // Many groups have the count of the last one that is kept, and all of them stay until the end.
-        {table.GroupBy({Col("b")}, sums).Sort({{"n"}, {"b", true}}).Limit(5), 64 << 20},
-        {table.GroupBy({Col("a"), Col("b")}, extremes).Filter(Col("n").Greater(Lit(int64_t{1})))
-             .Sort({{"lo"}, {"b"}}).Limit(10), 64 << 20},
-        {table.GroupBy({Col("b")}, {v.CountDistinct().Alias("d")}).Sort({{"d", true}, {"b"}}).Limit(10), 64 << 20},
+    using Shape = std::function<Query(const Query&)>;
+    const Shape few_groups[] = {
+        [&](const Query& t) { return t.GroupBy({Col("a"), Col("b")}, sums).Sort({{"s", true}, {"b"}}).Limit(10); },
+        [&](const Query& t) { return t.GroupBy({Col("b"), Col("one")}, extremes).Sort({{"hi", true}, {"b"}}).Limit(7, 3); },
     };
-    for (const auto& [query, memory] : queries) {
+    const Shape others[] = {
+        // Many groups have the count of the last one that is kept, and all of them stay until the end.
+        [&](const Query& t) { return t.GroupBy({Col("b")}, sums).Sort({{"n"}, {"b", true}}).Limit(5); },
+        [&](const Query& t) {
+          return t.GroupBy({Col("a"), Col("b")}, extremes).Filter(Col("n").Greater(Lit(int64_t{1})))
+              .Sort({{"lo"}, {"b"}}).Limit(10);
+        },
+        [&](const Query& t) { return t.GroupBy({Col("b")}, {v.CountDistinct().Alias("d")}).Sort({{"d", true}, {"b"}}).Limit(10); },
+    };
+    auto check = [&](const Shape& shape, uint64_t memory, std::optional<uint64_t> tight_memory = {}) {
+      const auto query = shape(parallel.FromTable(table));
       const auto expected = SortedRows(query.Collect({.max_contexts = 1}));
       CHECK(SortedRows(query.Collect({.memory_limit = memory, .max_contexts = 4})) == expected);
-      CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
-    }
+      if (tight_memory) {
+        const auto tight = shape(taking_turns.FromTable(table));
+        CHECK(SortedRows(tight.Collect({.memory_limit = *tight_memory, .max_contexts = 4})) == expected);
+      }
+      for (const auto& runtime : {one, four})
+        CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+    };
+    for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
+    for (const auto& shape : others) check(shape, 64 << 20);
   }
 }
 
