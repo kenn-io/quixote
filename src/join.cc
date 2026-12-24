@@ -2231,6 +2231,10 @@ class BuildStore {
     if (partitions_failed_.load(std::memory_order_relaxed)) return;
     try {
       work();
+      auto& failing = PartLimits().failing_task;
+      auto left = failing.load(std::memory_order_relaxed);
+      while (left && !failing.compare_exchange_weak(left, left - 1)) {}
+      if (left == 1) throw EngineError(ErrorCode::ResourceLimit, "memory limit exceeded");
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       partitions_failed_.store(true, std::memory_order_relaxed);

@@ -53,6 +53,8 @@ struct JoinPartLimits {
   std::atomic<uint32_t> rows_per_part{4096};  // that are worth a part, and a task, of their own
   // That a row can need meanwhile, besides its text. There has to be twice as much memory.
   std::atomic<uint64_t> bytes_per_row{64};
+  // For tests: the task with this number, counted from one, runs out of memory at its end. Zero if none does.
+  std::atomic<uint32_t> failing_task{0};
 };
 JoinPartLimits& PartLimits();
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,

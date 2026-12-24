@@ -96,32 +96,57 @@ void AllKindsOfJoins() {
   }
 }
 
-// With each limit the join either has enough memory and gives all rows, or it fails with that error. Between these,
-// one step of the parallel build after the other runs out of memory, since nothing checks before whether there is
-// enough. Then a single thread makes the table. The keys are computed, so that they are not copied, and all differ.
-void AnyStepCanRunOutOfMemory() {
-  const auto usual = PartLimits().bytes_per_row.exchange(0);
-  constexpr int64_t rows = 3000;
-  const Schema schema{{{"row", Type::Int64, false}}};
-  std::vector<Batch> batches;
-  for (int64_t first = 0; first < rows; first += 500) {
-    std::vector<Cell> values(500);
-    std::iota(values.begin(), values.end(), first);
-    batches.push_back(FixtureBatch(schema, {values}));
+// The keys of both sides are computed, so that they are not copied, and all differ.
+struct UniqueKeys {
+  static constexpr int64_t kNumbers = 3000;
+  UniqueKeys() {
+    for (int64_t first = 0; first < kNumbers; first += 500) {
+      std::vector<Cell> values(500);
+      std::iota(values.begin(), values.end(), first);
+      batches.push_back(FixtureBatch(schema, {values}));
+    }
+    for (int64_t row = 0; row < kNumbers; ++row) expected.emplace_back(row, row);
   }
-  Rows expected;
-  for (int64_t row = 0; row < rows; ++row) expected.emplace_back(row, row);
-  int failed = 0, passed = 0;
-  for (uint64_t limit = 100 << 10; limit < 2 << 20; limit += limit / 100) {
-    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
-    Session session(runtime, limit);
+  Rows Join(const Session& session) const {
     const auto side = [&](const std::string& name) {
       return session.FromTable(Table::FromBatches(schema, batches))
           .Select({Col("row").Cast(Type::Utf8).Alias(name + "_key"), Col("row").Alias(name)});
     };
+    return Read(side("l").Join(side("r"), {"l_key"}, {"r_key"}, JoinType::Inner).Select({Col("l"), Col("r")}).Collect());
+  }
+  const Schema schema{{{"row", Type::Int64, false}}};
+  std::vector<Batch> batches;
+  Rows expected;
+};
+
+// One task of the parallel build after the other runs out of memory, although there is plenty for what follows.
+// Then a single thread has to make the table, and the join gives all rows.
+void OneThreadGoesOnAfterAFailure() {
+  const UniqueKeys keys;
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  auto& failing = PartLimits().failing_task;
+  uint32_t tasks = 0;
+  for (failing = 1; ; failing = ++tasks + 1) {
+    CHECK(keys.Join(session) == keys.expected);
+    CHECK(runtime->stats().working_live_bytes == 0);
+    if (failing.exchange(0)) break;  // The build had fewer tasks.
+  }
+  // It is prepared, sorts the rows, builds 16 parts, prepares the merge, and merges them.
+  CHECK(tasks > 34);
+}
+
+// With each limit the join either has enough memory and gives all rows, or it fails with that error. Nothing checks
+// before whether there is enough for the parallel build.
+void LittleMemoryIsAnErrorOrEnough() {
+  const auto usual = PartLimits().bytes_per_row.exchange(0);
+  const UniqueKeys keys;
+  int failed = 0, passed = 0;
+  for (uint64_t limit = 100 << 10; limit < 2 << 20; limit += limit / 100) {
+    auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+    Session session(runtime, limit);
     try {
-      const auto joined = side("l").Join(side("r"), {"l_key"}, {"r_key"}, JoinType::Inner).Select({Col("l"), Col("r")});
-      CHECK(Read(joined.Collect()) == expected);
+      CHECK(keys.Join(session) == keys.expected);
       ++passed;
     } catch (const EngineError& error) {
       CHECK(error.code() == ErrorCode::ResourceLimit);
@@ -148,6 +173,7 @@ void CancelledAtAnyTime() {
 
 int main() {
   AllKindsOfJoins();
-  AnyStepCanRunOutOfMemory();
+  OneThreadGoesOnAfterAFailure();
+  LittleMemoryIsAnErrorOrEnough();
   CancelledAtAnyTime();
 }
