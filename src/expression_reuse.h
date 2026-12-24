@@ -84,6 +84,10 @@ class KeptResults {
                      const std::shared_ptr<BudgetState>& budget, size_t contexts);
 
   const RepeatedParts& parts() const noexcept { return parts_; }
+  // Whether a result for so many rows could be kept now. If not, everything must be evaluated as it is without kept
+  // results: to compute a whole batch at once, only so that a part of it can be kept, takes memory for nothing. A
+  // decimal or a text takes 16 bytes.
+  bool HasRoom(uint64_t rows) const noexcept { return rows * sizeof(Int128) <= most_bytes_ && !MemoryIsShort(); }
   // Whether a result of `e` is there for exactly these rows, or will be read again after this one.
   // Returns its id or kNone. Every evaluation comes here, so this is also where kept results make room for the rest
   // of the query.
@@ -92,7 +96,7 @@ class KeptResults {
     if (!reads_ || rows != rows_) return RepeatedParts::kNone;
     const auto id = parts_.IdOf(e);
     if (id == RepeatedParts::kNone) return id;
-    return entries_[id].held || entries_[id].left > 1 ? id : RepeatedParts::kNone;
+    return entries_[id].held || (entries_[id].left > 1 && HasRoom(rows.count)) ? id : RepeatedParts::kNone;
   }
   // The kept result, or that of `compute`, which uses the scratch as any evaluation does.
   template <class Compute>

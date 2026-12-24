@@ -363,7 +363,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     if (!selection && groups.size() <= GroupState::small_groups &&
         (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128 &&
         // Kept results cover the whole batch and not a block of it.
-        !(scratch.reuse && scratch.reuse->parts().In(*expr.left))) {
+        !(scratch.reuse && scratch.reuse->HasRoom(count) && scratch.reuse->parts().In(*expr.left))) {
       if (groups.ReuseDecimalColumn(plan, c)) continue;
       // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics.
       for (uint64_t first = 0; first < count; first += 512) {

@@ -65,3 +65,26 @@ def test_ten_repeated_results_fit_a_tight_limit(table, part, functions, limit, g
     inner = ", ".join(f"{part.format(i + 3)} AS v{i}" for i in range(10))
     sql = f"SELECT {outputs} FROM (SELECT g, {inner} FROM t) AS q" + (" GROUP BY g ORDER BY g" if grouped else "")
     assert rows(sql, table, limit=limit) == rows(sql, table)
+
+
+# With a small limit there is no room to keep a result of so large a batch. Then nothing may be computed in another
+# way either: a sum of decimals takes blocks of rows, and not the whole batch at once.
+@pytest.mark.parametrize("statement,threads,limit", [
+    ("SELECT avg(round(r, 1) + round(r, 1)) AS a, max(round(r, 1) + round(r, 1)) FILTER (WHERE r * p < p * p) AS b, "
+     "count(r * p < p * p) AS c, count(r * p < p * p) AS d FROM t", 4, "6 MiB"),
+    ("SELECT upper(substr(u, 3, 3)) AS k, sum(abs(abs(a)) + z) AS b, "
+     "sum(CAST(abs(abs(abs(a)) + z) AS DECIMAL(18, 2))) AS c FROM t GROUP BY 1 ORDER BY 1", 1, "3 MiB"),
+    ("SELECT upper(substr(u, 3, 3)) AS k, sum(abs(abs(a)) + z) AS b, "
+     "sum(CAST(abs(abs(abs(a)) + z) AS DECIMAL(18, 2))) AS c FROM t GROUP BY 1 ORDER BY 1", 4, "6 MiB"),
+], ids=["totals", "groups", "groups on four threads"])
+def test_a_large_batch_fits_a_tight_limit(statement, threads, limit):
+    count, texts = 70_000, ["", "a", "ab", "bab", "12", "7", "-3", " c ", "a" * 20, "zz é"]
+    decimals = [None if i % 10 == 3 else i * 7919 % 1999 - 999 for i in range(count)]
+    large = pa.table({
+        "a": [None if i % 11 == 5 else i * 31 % 41 - 20 for i in range(count)],
+        "z": [i * 17 % 59 + 1 for i in range(count)],
+        "u": [texts[i * 13 % 10] for i in range(count)],
+        "p": pa.array(decimals, pa.int64()).cast(pa.decimal128(20, 0)).cast(pa.decimal128(9, 2)),
+        "r": pa.array([i * 23 % 99 for i in range(count)]).cast(pa.decimal128(20, 0)).cast(pa.decimal128(18, 2)),
+    }).combine_chunks()
+    assert rows(statement, large, threads=threads, limit=limit) == rows(statement, large, threads=threads)
