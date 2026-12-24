@@ -80,6 +80,18 @@ class Writer {
     ++size_;
   }
   void Text(std::string_view text) {
+    for (; text.size() > kCheckBytes; text.remove_prefix(kCheckBytes)) Part(text.substr(0, kCheckBytes), false);
+    Part(text, true);
+  }
+  // Room for more bytes, of which End takes those before `to`.
+  char* Reserve(size_t bytes) {
+    if (room_ - size_ < bytes) MakeRoom(bytes);
+    return out_.data() + size_;
+  }
+  void End(const char* to) { size_ = static_cast<size_t>(to - out_.data()); }
+
+ private:
+  void Part(std::string_view text, bool last) {
     bool plain = true;
     for (const char c : text) plain &= static_cast<uint8_t>(c) > kValue;
     auto* to = Reserve(plain ? text.size() + 1 : CheckedSize(text.size(), 2) + 1);
@@ -92,17 +104,9 @@ class Writer {
         else *to++ = 1, *to++ = static_cast<char>(c + 1);
       }
     }
-    *to++ = kEnd;
+    if (last) *to++ = kEnd;
     End(to);
   }
-  // Room for more bytes, of which End takes those before `to`.
-  char* Reserve(size_t bytes) {
-    if (room_ - size_ < bytes) MakeRoom(bytes);
-    return out_.data() + size_;
-  }
-  void End(const char* to) { size_ = static_cast<size_t>(to - out_.data()); }
-
- private:
   void MakeRoom(size_t bytes) {
     CheckCancelled(query_);
     if (bytes > out_.max_size() / 2 - size_) throw EngineError(ErrorCode::ResourceLimit, "nested key too large");
@@ -244,10 +248,7 @@ class Reader {
     const auto& type = to.type;
     if (type.has_list_offsets()) {
       while (Peek() != kEnd) {
-        if (at_ >= check_) {
-          CheckCancelled(query_);
-          check_ = at_ + std::min(kCheckBytes, static_cast<size_t>(end_ - at_));
-        }
+        Check();
         Row(to.children.front());
       }
       ++at_;
@@ -257,10 +258,13 @@ class Reader {
     } else if (type.has_byte_offsets()) {
       for (;;) {
         // Most text has no byte that was changed.
-        const auto* stop = std::find_if(at_, end_, [](char c) { return static_cast<uint8_t>(c) <= kValue; });
+        const auto* part = at_ + std::min(kCheckBytes, static_cast<size_t>(end_ - at_));
+        const auto* stop = std::find_if(at_, part, [](char c) { return static_cast<uint8_t>(c) <= kValue; });
         const auto* bytes = reinterpret_cast<const std::byte*>(at_);
         to.values.insert(to.values.end(), bytes, bytes + (stop - at_));
         at_ = stop;
+        Check();
+        if (stop == part && part != end_) continue;
         if (Next() == kEnd) break;
         const char changed = Next();
         if (changed != 1 && changed != 2) Damaged();
@@ -295,6 +299,11 @@ class Reader {
   }
 
  private:
+  void Check() {
+    if (at_ < check_) return;
+    CheckCancelled(query_);
+    check_ = at_ + std::min(kCheckBytes, static_cast<size_t>(end_ - at_));
+  }
   void Row(Built& to) {
     const char mark = Next();
     if (mark == kNull) Null(to);
@@ -317,16 +326,24 @@ class Reader {
   const QueryState* query_;
 };
 
-Buffer Bits(const std::shared_ptr<QueryBudget>& budget, std::span<const uint8_t> bytes) {
+Buffer Bits(const std::shared_ptr<QueryBudget>& budget, std::span<const uint8_t> bytes, const QueryState* query) {
   auto out = MutableBuffer::Allocate(budget, (bytes.size() + 7) / 8);
   if (out.size()) std::memset(out.data(), 0, out.size());
-  for (size_t i = 0; i < bytes.size(); ++i) bits::SetBitTo(reinterpret_cast<uint8_t*>(out.data()), i, bytes[i] != 0);
+  for (size_t i = 0; i < bytes.size();) {
+    CheckCancelled(query);
+    for (const auto end = std::min(bytes.size(), i + kCheckBytes); i < end; ++i)
+      bits::SetBitTo(reinterpret_cast<uint8_t*>(out.data()), i, bytes[i] != 0);
+  }
   return std::move(out).Freeze();
 }
 
-Buffer Copy(const std::shared_ptr<QueryBudget>& budget, std::span<const std::byte> bytes) {
+Buffer Copy(const std::shared_ptr<QueryBudget>& budget, std::span<const std::byte> bytes, const QueryState* query) {
   auto out = MutableBuffer::Allocate(budget, bytes.size());
-  if (!bytes.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
+  for (size_t at = 0, n; at < bytes.size(); at += n) {
+    CheckCancelled(query);
+    n = std::min(bytes.size() - at, 8 * kCheckBytes);
+    std::memcpy(out.data() + at, bytes.data() + at, n);
+  }
   return std::move(out).Freeze();
 }
 
@@ -346,7 +363,7 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level, const Qu
   CheckCancelled(query);
   const auto& type = level.type;
   Column out;
-  if (level.nulls) out.validity = Bits(budget, level.valid);
+  if (level.nulls) out.validity = Bits(budget, level.valid, query);
   std::pmr::vector<uint8_t>(level.valid.get_allocator()).swap(level.valid);
   if (type.has_list_offsets() || type.has_byte_offsets()) {
     out.offset_width = type.offset_width();
@@ -361,9 +378,9 @@ Column Finish(const std::shared_ptr<QueryBudget>& budget, Built& level, const Qu
       return StoredField(type.fields()[i], Finish(budget, level.children[i], query));
     });
   } else if (type.id() == TypeId::Boolean) {
-    out.values = Bits(budget, {reinterpret_cast<const uint8_t*>(level.values.data()), level.values.size()});
+    out.values = Bits(budget, {reinterpret_cast<const uint8_t*>(level.values.data()), level.values.size()}, query);
   } else {
-    out.values = Copy(budget, level.values);
+    out.values = Copy(budget, level.values, query);
   }
   std::pmr::vector<std::byte>(level.values.get_allocator()).swap(level.values);
   return out;
@@ -394,8 +411,8 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
   Column out;
   out.offset_width = 8;
   out.offsets = std::move(offsets).Freeze();
-  if (nulls) out.validity = Bits(budget, valid);
-  out.values = Copy(budget, std::as_bytes(std::span(writer.bytes())));
+  if (nulls) out.validity = Bits(budget, valid, query);
+  out.values = Copy(budget, std::as_bytes(std::span(writer.bytes())), query);
   return out;
 }
 

@@ -204,12 +204,12 @@ def test_required_fields_have_no_nulls(session):
 
 
 def test_keys_can_spill(tmp_path):
-    n = 200_000
-    table = pa.table({"l": pa.array([[i % 50_000, 7, None] for i in range(n)], pa.list_(pa.int64())), "i": range(n)})
-    with make_runtime(cpu_threads=4, io_threads=2, spill_directory=str(tmp_path)) as runtime:
-        with qe.Session(runtime, query_memory_limit=24 << 20) as session:
+    n = 20_000
+    table = pa.table({"l": pa.array([[i % 10_000, 7, None] for i in range(n)], pa.list_(pa.int64())), "i": range(n)})
+    with make_runtime(cpu_threads=2, io_threads=2, spill_directory=str(tmp_path)) as runtime:
+        with qe.Session(runtime, query_memory_limit=4 << 20) as session:
             session.register("big", table)
             query = "SELECT count(*) AS n, sum(c) AS c, sum(l[1]) AS s FROM (SELECT l, count(*) AS c FROM big GROUP BY l)"
             result = pa.table(session.sql(query).collect())
-            assert result.to_pylist() == [{"n": 50_000, "c": n, "s": 50_000 * 49_999 // 2}]
+            assert result.to_pylist() == [{"n": 10_000, "c": n, "s": 10_000 * 9_999 // 2}]
         assert runtime.stats()["total_spilled_bytes"] > 0

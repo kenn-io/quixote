@@ -174,6 +174,24 @@ void DamagedKeys() {
   }
 }
 
+// Text is written and read in pieces of a megabyte. The bytes that change are everywhere, also next to a cut.
+void LongText() {
+  Fixture f;
+  const auto type = Type::List(Type::Utf8);
+  std::string text, key = "\1";
+  for (size_t i = 0; i < 2'500'000; ++i) {
+    const char c = i % 3 ? 'a' : static_cast<char>(i % 2);
+    text += c;
+    if (c == 'a') key += c;
+    else key += {1, static_cast<char>(c + 1)};
+  }
+  key += std::string(2, '\0');
+  const auto list = DecodeKeys(f.budget, type, 1, [&](size_t) -> StringValue { return key; });
+  CHECK(StringAt(list.children->columns[0], 0) == text);
+  const auto again = EncodeKeys(f.budget, type, ColumnVector(type, list), 1, [](size_t i) { return uint64_t{i}; });
+  CHECK(StringAt(again, 0) == key);
+}
+
 void StopWithTheirQuery() {
   Fixture f;
   Random random(1);
@@ -197,39 +215,48 @@ void StopWithTheirQuery() {
   list.offsets = std::move(offsets).Freeze();
   const auto long_vector = ColumnVector(type, list);
   const auto long_keys = EncodeKeys(f.budget, type, long_vector, 1, same);
+  const auto text_key = "\1" + std::string(6 << 20, 'a') + std::string(2, '\0');
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
-  int stopped = 0;
-  auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
-    CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
-    const std::function<void()> calls[]{
-        // The cancel comes when the key is read.
-        [&] { DecodeKeys(query.budget(), type, 1, [&](size_t i) { query.Cancel(); return StringAt(long_keys, i); }, &query); },
-        [&] { EncodeKeys(query.budget(), type, vector, 20, same, &query); },
-        [&] { DecodeKeys(query.budget(), type, 20, key, &query); },
-        [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
-    };
-    for (const auto& call : calls) {
-      try {
-        call();
-      } catch (const EngineError& error) {
-        stopped += error.code() == ErrorCode::Cancelled;
+  for (const bool text : {false, true}) {
+    int stopped = 0;
+    auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+      CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
+      const std::function<void()> calls[]{
+          // The cancel comes when the key is read.
+          [&] {
+            DecodeKeys(query.budget(), text ? Type::List(Type::Utf8) : type, 1, [&](size_t i) {
+              query.Cancel();
+              return text ? StringValue(text_key) : StringAt(long_keys, i);
+            }, &query);
+          },
+          [&] { EncodeKeys(query.budget(), type, vector, 20, same, &query); },
+          [&] { DecodeKeys(query.budget(), type, 20, key, &query); },
+          [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
+      };
+      for (const auto& call : calls) {
+        try {
+          call();
+        } catch (const EngineError& error) {
+          stopped += error.code() == ErrorCode::Cancelled;
+        }
       }
+      return InvokeResult::Finished;
+    });
+    try {
+      run->Wait();
+    } catch (const EngineError& error) {
+      stopped += error.code() == ErrorCode::Cancelled;
     }
-    return InvokeResult::Finished;
-  });
-  try {
-    run->Wait();
-  } catch (const EngineError& error) {
-    stopped += error.code() == ErrorCode::Cancelled;
+    CHECK(stopped == 5);
   }
-  CHECK(stopped == 5);
 }
 }  // namespace
 
 int main() {
   try {
     KeysOrderAndDecode();
+    LongText();
     StopWithTheirQuery();
     DamagedKeys();
   } catch (const std::exception& error) {
