@@ -283,14 +283,22 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
-      - name: Collect macOS crash reports
-        # They hold the stacks of a program that aborted. macOS writes them a while after it ended.
+      - name: Collect macOS crash reports and the native tests that failed
+        # A report holds the stacks of a program that aborted. macOS writes it a while after the program ended.
+        # Only that same program leads from its addresses to the code.
         if: failure() && runner.os == 'macOS'
         run: |
           mkdir -p build/release/crash-reports
           sleep 30
           find ~/Library/Logs/DiagnosticReports -name '*.ips' -newer .git/HEAD \
             -exec cp {} build/release/crash-reports/ \; || true
+          native=$PWD/build/release/sdk-build
+          # If no test failed, there is no such file, and ctest would list them all.
+          if [ -s "$native/Testing/Temporary/LastTestsFailed.log" ]; then
+            uv run --no-sync ctest --test-dir "$native" --rerun-failed -N -V |
+              sed -n "s|^[0-9]*: Test command: \($native/[^ ]*\).*|\1|p" | sort -u |
+              xargs -I{} cp {} build/release/crash-reports/
+          fi
       - uses: actions/upload-artifact@v7.0.2
         if: failure() && runner.os == 'macOS'
         with:
