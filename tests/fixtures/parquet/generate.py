@@ -70,18 +70,18 @@ for name, version, codec in (("arrow-v1-plain-fallback", "1.0", "NONE"), ("arrow
     record(name, expected=expected)
 
 # No page of one column ends where a page of another one does. Only for the native test of hidden rows.
-rows = 9000
-uneven = {"id": list(range(rows)), "k": [None if i % 11 == 0 else i * 7919 % 1000 for i in range(rows)],
-          "s": [f"tag{i % 13}" for i in range(rows)]}
+uneven_rows = 9000
+uneven = {"id": list(range(uneven_rows)), "k": [None if i % 11 == 0 else i * 7919 % 1000 for i in range(uneven_rows)],
+          "s": [f"tag{i % 13}" for i in range(uneven_rows)]}
 pq.write_table(pa.table(uneven), out / "arrow-uneven-pages.parquet", compression="zstd", data_page_size=2048,
                dictionary_pagesize_limit=2048, write_batch_size=100, use_dictionary=["k", "s"])
 
 # One short text and many times the same long one, together more than 2 GiB. Also only for that test.
-rows = 32768
-long = pa.DictionaryArray.from_arrays(pa.array([0] + [1] * (rows - 1), pa.int32()), pa.array(["a", "x" * 70000]))
-pq.write_table(pa.table({"id": range(rows), "y": long}), out / "arrow-long-dictionary-text.parquet", compression="zstd",
-               use_dictionary=["y"], data_page_version="2.0", row_group_size=rows, write_batch_size=rows,
-               max_rows_per_page=rows, data_page_size=1 << 20)
+long_rows = 32768
+long = pa.DictionaryArray.from_arrays(pa.array([0] + [1] * (long_rows - 1), pa.int32()), pa.array(["a", "x" * 70000]))
+pq.write_table(pa.table({"id": range(long_rows), "y": long}), out / "arrow-long-dictionary-text.parquet", compression="zstd",
+               use_dictionary=["y"], data_page_version="2.0", row_group_size=long_rows, write_batch_size=long_rows,
+               max_rows_per_page=long_rows, data_page_size=1 << 20)
 
 payloads = {"p": [3, 0, 2, 1], "a": [5, 7, 5, 7], "b": [11, 13, 11, 13]}
 required = pa.schema([pa.field(key, pa.int64(), nullable=False) for key in payloads])
