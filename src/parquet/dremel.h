@@ -29,13 +29,26 @@ struct ParquetSchema {
   std::vector<ParquetLeaf> leaves;
   std::vector<ParquetNode> nodes;
  private:
+  // A schema shares its nested types by reference and limits only their depth,
+  // so a small footer or a short COPY type can describe a schema with far more
+  // leaves than the input, each leaf holding a copy of every ancestor name.
+  // Stop expanding once the materialized schema would be far larger than any
+  // real Parquet schema, rather than exhausting memory that no budget counts.
+  static constexpr size_t kMaxNodes = 1u << 20;
+  static constexpr size_t kMaxPathBytes = 256u << 20;
+  size_t path_bytes_ = 0;
   void Visit(const Field& field, ParquetLeaf leaf, bool repeated) {
     const auto& type = field.type;
     leaf.definition += field.nullable || repeated;
     leaf.repetition += repeated;
     leaf.path.push_back(field.name);
+    if (nodes.size() >= kMaxNodes)
+      throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
     nodes.push_back({field, repeated, static_cast<int>(type.fields().size())});
     if (!type.is_nested()) {
+      for (const auto& part : leaf.path) path_bytes_ += part.size();
+      if (path_bytes_ > kMaxPathBytes)
+        throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
       // The writer encodes timestamps as microseconds (naive or UTC); refuse other
       // temporal layouts rather than write values with the wrong meaning.
       if ((type.id() == TypeId::Timestamp &&

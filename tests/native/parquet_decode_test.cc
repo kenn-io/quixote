@@ -14,6 +14,7 @@
 #include "parquet/gzip_codec.h"
 #include "parquet/column.h"
 #include "parquet/delta.h"
+#include "parquet/dremel.h"
 #include "quixote/error.h"
 
 using namespace quixote;
@@ -492,7 +493,28 @@ void BooleanPages() {
   }
 }
 
+// A Parquet schema shares its nested types by reference and caps only depth, so
+// a short COPY type or a small footer can describe a schema with far more leaves
+// than the input. ParquetSchema must stop instead of materializing it: here a
+// depth-26 type whose every struct reuses one child subtype would expand to 2^26
+// leaves, and a normal schema still builds.
+void ParquetSchemaExpansionIsBounded() {
+  using namespace quixote::detail;
+  const Type ok = Type::Struct({{"a", Type::Int64, false, {}}, {"b", Type::Utf8, true, {}}});
+  CHECK(ParquetSchema(Schema{{{"c", ok, false, {}}}}).leaves.size() == 2);
+
+  Type shared = Type::Int64;
+  for (int i = 0; i < 26; ++i)
+    shared = Type::Struct({{"a", shared, false, {}}, {"b", shared, false, {}}});
+  bool rejected = false;
+  try {
+    ParquetSchema(Schema{{{"c", shared, false, {}}}});
+  } catch (const EngineError& error) { rejected = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(rejected);
+}
+
 int main() {
+  ParquetSchemaExpansionIsBounded();
   BooleanPages();
   BlockCodecs();
   GzipPages();
