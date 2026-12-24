@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <set>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace quixote::detail {
 namespace {
@@ -260,15 +259,13 @@ struct Remaps {
   std::unordered_map<const Input*, OpenedTable> tables;
 };
 
-// `seen` has the inputs that are known to read none. A plan can use one input many times.
-bool ReadsHostTable(const Input& input, std::unordered_set<const Input*>& seen) {
+bool ReadsHostTable(const Input& input) {
   CheckStack();
-  if (!seen.insert(&input).second) return false;
-  if (input.join) return ReadsHostTable(*input.join->left.input, seen) || ReadsHostTable(*input.join->right.input, seen);
-  if (input.set_op) return ReadsHostTable(*input.set_op->left.input, seen) || ReadsHostTable(*input.set_op->right.input, seen);
+  if (input.join) return ReadsHostTable(*input.join->left.input) || ReadsHostTable(*input.join->right.input);
+  if (input.set_op) return ReadsHostTable(*input.set_op->left.input) || ReadsHostTable(*input.set_op->right.input);
   if (input.iterate)
-    return ReadsHostTable(*input.iterate->seed.input, seen) ||
-           std::ranges::any_of(input.iterate->inputs, [&](const auto& p) { return ReadsHostTable(*p.input, seen); });
+    return ReadsHostTable(*input.iterate->seed.input) ||
+           std::ranges::any_of(input.iterate->inputs, [](const auto& p) { return ReadsHostTable(*p.input); });
   return input.open != nullptr;
 }
 
@@ -726,9 +723,8 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
 }  // namespace
 
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
-  std::unordered_set<const Input*> seen;
-  const bool host_tables = ReadsHostTable(*root.input, seen) ||
-      std::ranges::any_of(producers, [&](const auto& p) { return ReadsHostTable(*p.input, seen); });
+  const bool host_tables = ReadsHostTable(*root.input) ||
+      std::ranges::any_of(producers, [](const auto& p) { return ReadsHostTable(*p.input); });
   if (!host_tables && producers.empty() && !root.plan->upstream && !root.input->join && !root.input->set_op &&
       !root.input->iterate) return;
 
