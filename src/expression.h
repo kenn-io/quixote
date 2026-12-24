@@ -305,6 +305,7 @@ struct ExprAccess {
   }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
+  static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);

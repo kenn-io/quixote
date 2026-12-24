@@ -232,6 +232,19 @@ def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
         assert cur.adbc_prepare("SELECT 1 + ?").field(0).type == pa.int64()
 
 
+def test_a_datetime_beside_a_timestamp_of_another_unit(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        for unit in ("ms", "ns"):
+            cur.adbc_ingest(f"t_{unit}", pa.table({"i": [0, 1, 2], "t": pa.array([0, 1, 2], pa.timestamp(unit))}))
+        late, between = datetime.datetime(9999, 12, 31), datetime.datetime(1970, 1, 1, 0, 0, 0, 1500)  # A tick and a half of ms.
+        for table, condition, value, expected in (("t_ns", "t < ?", late, [0, 1, 2]), ("t_ns", "? <= t", late, []), ("t_ns", "t NOT IN (?)", late, [0, 1, 2]),
+                                                  ("t_ms", "t < ?", between, [0, 1]), ("t_ms", "t = ?", between, [])):
+            cur.execute(f"SELECT i FROM {table} WHERE {condition} ORDER BY i", (value,))
+            assert [i for i, in cur.fetchall()] == expected, condition
+
+
 def test_typed_parameters_need_no_inference(conn):
     import datetime
 

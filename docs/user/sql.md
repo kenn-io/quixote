@@ -302,7 +302,10 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   `date - n` return the date `n` days away, for any integer `n`.
 - Comparing or unifying a `DATE` with a `TIMESTAMP` promotes `DATE32` to
   midnight UTC in that timestamp's unit and timezone (`DATE64` keeps its
-  milliseconds at millisecond precision or finer). Casting a `TIMESTAMP` to
+  milliseconds at millisecond precision or finer). A `TIMESTAMP` column can be
+  compared with a constant that its unit does not reach: every `TIMESTAMP_NS`
+  is before `DATE '9999-12-31'`. Two columns are compared in the finer unit,
+  and a value that does not fit it is an error. Casting a `TIMESTAMP` to
   `DATE` or `TIME` always floors to the target unit (including nanosecond values
   within 500 ns of a boundary, where DuckDB rounds through microsecond
   timestamps). Casting a zoned timestamp to `VARCHAR` formats in UTC with `+00`.

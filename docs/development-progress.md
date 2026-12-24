@@ -3479,8 +3479,8 @@ measured on Apple Silicon.
   326 passed, 12 expected skips for unsupported metadata/catalog/transaction
   features and negative-scale decimals). The wheel workflow runs the validation
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
-  yet read or write non-microsecond timestamps, zones other than UTC or
-  time-of-day types.
+  yet write non-microsecond timestamps or zones other than UTC, and does not
+  read or write time-of-day types.
 
 ## Parquet files with V2 encodings
 

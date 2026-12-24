@@ -483,9 +483,12 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
   }
   std::ranges::sort(list->integers);
   std::ranges::sort(list->strings);
-  detail::ExprNode node{detail::Op::IsIn, {}, 0, Type::Boolean, node_};
+  return detail::ExprAccess::In(*this, std::move(list));
+}
+Expr detail::ExprAccess::In(Expr probe, std::shared_ptr<const InList> list) {
+  ExprNode node{Op::IsIn, {}, 0, Type::Boolean, probe.node_};
   node.membership = std::move(list);
-  return detail::ExprAccess::Make(std::move(node));
+  return Make(std::move(node));
 }
 Expr Expr::StartsWith(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::StartsWith, std::move(pattern), 0, Type::Boolean, node_});
