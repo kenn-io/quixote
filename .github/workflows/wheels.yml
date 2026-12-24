@@ -70,18 +70,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            platform: linux
-            ccache-archive: ccache-4.14.2-linux-x86_64-glibc.tar.xz
-            ccache-sha: bd1313f5316f594443dcb4113a4191c666ac6450e0cf016ff8cb8b080f46c160
           - runner: macos-15
             platform: macos
             ccache-archive: ccache-4.14.2-darwin.tar.gz
             ccache-sha: cf240009630b605b775c7c5c7b7105a3b196c79f31af322c1557969aa28003fc
-          - runner: windows-2025
-            platform: windows
-            ccache-archive: ccache-4.14.2-windows-x86_64.zip
-            ccache-sha: 6993ce645e53192cec592ee23186200b574ac4c59097ecde8d9cfd681b47ae84
     runs-on: ${{ matrix.runner }}
     env:
       CCACHE_DIR: ${{ github.workspace }}/prefix/ccache-store
