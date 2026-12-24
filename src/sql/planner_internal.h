@@ -222,6 +222,7 @@ struct StatementState {
       : StatementState(active, std::move(catalog), {}) {}
   StatementState(const StatementState&) = delete;
   StatementState& operator=(const StatementState&) = delete;
+  void Check() const { active.Check(); }
 
   const detail::ActiveStatement& active;  // for calls to the host
   // All table references of the statement read this snapshot, so a concurrent registration cannot make one

@@ -5165,7 +5165,7 @@ std::vector<std::optional<Type>> PlanForTypesAs(
         pass2 = RunInferencePass(statement, session, stmt, tables, params, probe, known_params);
         break;
       } catch (const EngineError&) {
-        statement.active.Check();
+        statement.Check();
       }
     }
   }

@@ -16,6 +16,9 @@
 #include <thread>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <pthread.h>
+#endif
 #include "active_statement.h"
 #include "array_fixture.h"
 #include "failing_new.h"
@@ -485,6 +488,11 @@ void CyclesAreReported() {
     return context.session().Sql("SELECT * FROM endless.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
   });
   FAILS_WITH("nest", f.session.Sql("SELECT * FROM endless.s.t0"));
+  f.session.RegisterCatalog("executes", [&](const auto&, auto, std::string_view table) -> std::optional<Query> {
+    (void)f.session.Execute("SELECT * FROM executes.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
+    return {};
+  });
+  FAILS_WITH("nest", f.session.Sql("SELECT * FROM executes.s.t0"));
   // The same name in another session is another table.
   Session other(f.runtime, 16 << 20);
   other.RegisterCatalog("feedback", [&](const auto&, auto, auto) { return other.FromTable(Reviews({1, 2}, {1, 2})); });
@@ -520,6 +528,25 @@ void CancelReachesAWaitingLookup() {
 }
 
 // The host may answer, fail or not know the table. Once it was told to stop, the statement was cancelled.
+// glibc ends a thread by unwinding its stack. That is no exception, and C++ ends the process if a handler keeps it.
+// Python before 3.14 ends its threads this way when it shuts down.
+void ALookupCanEndItsThread() {
+#if defined(__GLIBC__)
+  Fixture f;
+  f.session.RegisterCatalog("ends", [](const auto&, auto, auto) -> std::optional<Query> { pthread_exit(nullptr); });
+  for (void* (*run)(void*) : {
+           +[](void* session) -> void* { (void)static_cast<Session*>(session)->Sql("WITH a AS (SELECT * FROM ends.s.t) SELECT * FROM a"); return session; },
+           +[](void* session) -> void* { (void)static_cast<Session*>(session)->Execute("SELECT * FROM ends.s.t"); return session; }}) {
+    pthread_t thread;
+    void* result = &f;
+    CHECK(pthread_create(&thread, nullptr, run, &f.session) == 0 && pthread_join(thread, &result) == 0);
+    CHECK(result == nullptr);  // It never came back from the lookup.
+  }
+  f.session.Cancel();  // finds no statement of the ended threads
+  CHECK(f.Run("SELECT count(*) FROM feedback.public.reviews") == Cells{3});
+#endif
+}
+
 void NothingCountsAfterCancel() {
   Fixture f;
   const std::function<std::optional<Query>()> endings[]{
@@ -1249,6 +1276,7 @@ int main() {
       {"registration", RegistrationRules},                {"lifetime", FunctionsLiveInTheSessionAlone},
       {"no lock", LookupsHoldNoLock},                     {"cycles", CyclesAreReported},
       {"cancel", CancelReachesAWaitingLookup},            {"after cancel", NothingCountsAfterCancel},
+      {"ended thread", ALookupCanEndItsThread},
       {"close", CloseReachesAWaitingLookup},              {"tokens", EachStatementHasItsOwnToken},
       {"other session", CancelReachesAQueryOfAnotherSession},
       {"cancel decides", CancelDecidesBeforeItTells},     {"cancel between steps", CancelBetweenTheStepsOfAStatement},
