@@ -175,6 +175,18 @@ void KeptResults::End() noexcept {
   }
 }
 
+void KeptResults::Trim(KernelScratch& scratch) noexcept {
+  for (auto& slot : scratch.slots) slot.keeps.reset();
+  uint64_t bytes = 0;
+  for (const auto& held : pool_) bytes += held->bytes;
+  if (bytes > most_bytes_ / 4) pool_.clear();
+}
+
+void KeptResults::Release() {
+  for (auto& entry : entries_) entry.held.reset();
+  DropUnused();
+}
+
 // Views into the slots stay valid: the vectors only change their owner.
 void KeptResults::Held::Swap(KernelScratch& scratch, size_t first, size_t count) {
   while (slots.size() < count) slots.emplace_back(slots.get_allocator().resource());
@@ -187,7 +199,11 @@ void KeptResults::Held::Swap(KernelScratch& scratch, size_t first, size_t count)
 void KeptResults::LendBuffers(KernelScratch& scratch) {
   // What lies above is no longer read.
   for (size_t i = scratch.next; i < scratch.slots.size(); ++i) scratch.slots[i].keeps.reset();
-  if (const auto* unused = Unused()) (*unused)->Swap(scratch, scratch.next, (*unused)->slots.size());
+  // Not into slots that the scratch does not have. No evaluation may ever come there, and then the buffers would
+  // stay for nothing.
+  const auto* unused = Unused();
+  if (unused && scratch.next + (*unused)->slots.size() <= scratch.slots.size())
+    (*unused)->Swap(scratch, scratch.next, (*unused)->slots.size());
 }
 
 bool KeptResults::Keep(KernelScratch& scratch, size_t first, Entry& entry) {
@@ -198,10 +214,7 @@ bool KeptResults::Keep(KernelScratch& scratch, size_t first, Entry& entry) {
     if (scratch.slots[i].nested) return false;
     all += scratch.slots[i].Bytes();
   }
-  if (MemoryIsShort()) {
-    DropUnused();
-    return false;
-  }
+  if (MemoryIsShort()) return false;
   for (const auto& held : pool_) all += held->bytes;
   auto* to = Unused();
   if (to) all -= (*to)->bytes;

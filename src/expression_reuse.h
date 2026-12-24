@@ -57,9 +57,9 @@ class RepeatedParts {
   std::vector<std::shared_ptr<const BoundExpr>> alive_;
 };
 
-// The most bytes of results that a thread keeps. With a tight limit that is less than one result,
-// so the query needs no more memory than without this.
-inline uint64_t KeptResultBytes(uint64_t limit, size_t contexts) { return limit / contexts / 8; }
+// The most bytes of results that a thread keeps. All threads together take a 32nd of the limit at most, so that
+// a query which fits without this needs little more. A tight limit has room for less than one result.
+inline uint64_t KeptResultBytes(uint64_t limit, size_t contexts) { return limit / contexts / 32; }
 
 // The kept results of one thread. They are only valid inside a ReuseScope. `parts` must outlive them.
 class KeptResults {
@@ -85,8 +85,10 @@ class KeptResults {
 
   const RepeatedParts& parts() const noexcept { return parts_; }
   // Whether a result of `e` is there for exactly these rows, or will be read again after this one.
-  // Returns its id or kNone.
-  uint32_t Repeats(const BoundExpr& e, const Rows& rows) const {
+  // Returns its id or kNone. Every evaluation comes here, so this is also where kept results make room for the rest
+  // of the query.
+  uint32_t Repeats(const BoundExpr& e, const Rows& rows) {
+    if (!pool_.empty() && MemoryIsShort()) Release();
     if (!reads_ || rows != rows_) return RepeatedParts::kNone;
     const auto id = parts_.IdOf(e);
     if (id == RepeatedParts::kNone) return id;
@@ -109,6 +111,9 @@ class KeptResults {
   void Begin(const RepeatedParts::Reads& reads, const Rows& rows);
   // Afterwards every part is computed anew.
   void End() noexcept;
+  // Between two batches, buffers stay for the next one only if they are small beside the limit: whatever comes
+  // next can need the memory, and the first evaluation of a batch may take all of it at once.
+  void Trim(KernelScratch& scratch) noexcept;
 
  private:
   // The slots of the scratch that a result lies in.
@@ -127,14 +132,15 @@ class KeptResults {
   // Lets the next evaluation write into the buffers of a result that is no longer used.
   void LendBuffers(KernelScratch& scratch);
   bool Keep(KernelScratch& scratch, size_t first, Entry& entry);
-  // Whether the rest of the query uses so much that this should add nothing. A result that is kept
-  // then goes after its last use, where otherwise the next one gets its buffers.
+  // Whether the rest of the query uses so much that this should add nothing.
   bool MemoryIsShort() const noexcept { return budget_->used.load(std::memory_order_relaxed) > budget_->limit / 2; }
   std::shared_ptr<Held>* Unused() {
     const auto held = std::ranges::find_if(pool_, [](const auto& h) { return h.use_count() == 1; });
     return held == pool_.end() ? nullptr : &*held;
   }
   void DropUnused() { std::erase_if(pool_, [](const auto& held) { return held.use_count() == 1; }); }
+  // Gives up all results. One that is being read stays until its reader is done.
+  void Release();
   Vector Read(KernelScratch& scratch, Entry& entry);
 
   const RepeatedParts& parts_;
@@ -152,10 +158,14 @@ class ReuseScope {
  public:
   ReuseScope(KernelScratch& scratch, const RepeatedParts::Reads* reads, uint64_t begin, uint64_t count,
              const Selection& selection, bool narrow_decimals = false)
-      : results_(scratch.reuse && reads && !reads->empty() ? scratch.reuse.get() : nullptr) {
+      : scratch_(scratch), results_(scratch.reuse && reads && !reads->empty() ? scratch.reuse.get() : nullptr) {
     if (results_) results_->Begin(*reads, {begin, count, selection, narrow_decimals});
   }
-  ~ReuseScope() { if (results_) results_->End(); }
+  ~ReuseScope() {
+    if (!results_) return;
+    results_->End();
+    results_->Trim(scratch_);
+  }
   ReuseScope(const ReuseScope&) = delete;
   ReuseScope& operator=(const ReuseScope&) = delete;
 
@@ -167,6 +177,7 @@ class ReuseScope {
   }
 
  private:
+  KernelScratch& scratch_;
   KeptResults* const results_;
 };
 }  // namespace quixote::detail

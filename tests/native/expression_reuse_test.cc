@@ -351,6 +351,59 @@ void NeedsNoMoreMemory() {
     }
   }
 }
+
+// Projects batches with kept results in little more memory than that takes without them. That is measured with new
+// buffers for each batch, because text takes less if it grows on in a block of the batch before.
+void FitsLikeWithout(const std::vector<Expr>& outputs, const std::vector<Batch>& inputs) {
+  const auto plan = BindSelect(BindInput(kSchema), outputs);
+  const auto parts = RepeatedParts::Find(plan);
+  CHECK(parts);
+  const auto run = [&](uint64_t limit, bool keep) {
+    Fixture f(limit);
+    KernelScratch scratch(&f.resource);
+    if (keep) scratch.reuse.reset(new KeptResults(*parts, &f.resource, f.budget->state(), KeptResultBytes(limit, 1)));
+    uint32_t evaluated = 0;
+    for (const auto& input : inputs) {
+      Project(f.budget, &f.resource, scratch, plan, Columns(input), 0, input.num_rows(), {});
+      evaluated += std::exchange(scratch.evaluated, 0);
+      if (!keep) scratch = KernelScratch(&f.resource);
+    }
+    return std::pair{f.budget->state()->ledger->peak_working.load(), evaluated};
+  };
+  const auto [enough, all] = run(uint64_t{1} << 30, false);
+  run(enough * 101 / 100, true);
+  CHECK(run(uint64_t{1} << 30, true).second < all);
+}
+
+// A result is kept when most of the memory is free, and other outputs then take it all.
+void KeptResultsGiveWayToOutputs() {
+  Fixture source;
+  std::mt19937 random(5);
+  std::vector<Expr> outputs{Col("a").Modulo(Lit(int64_t{7})).Alias("first")};
+  for (int64_t i = 0; i < 60; ++i) outputs.push_back(Col("a").Modulo(Lit(i + 8)).Alias("x" + std::to_string(i)));
+  outputs.push_back(Col("a").Modulo(Lit(int64_t{7})).Alias("last"));
+  FitsLikeWithout(outputs, {Input(source.budget, random, 4096)});
+}
+
+// The buffers of a batch can be of no use for the next one, which needs the memory for longer texts.
+void KeptResultsGiveWayToTheNextBatch() {
+  Fixture source;
+  std::vector<Batch> inputs;
+  for (const size_t length : {200, 3200})
+    inputs.push_back(BuildBatch(source.budget, kSchema, 512, [&](size_t c) -> Column {
+      if (c != 4) return OutputColumn(source.budget, {"", kSchema.fields[c].type, false, {}}, 512).Finish();
+      const std::string all(length + 6, 'x');
+      return MakeStrings(source.budget, 512, 4, [&](size_t i) { return StringValue(std::string_view(all).substr(i % 7)); });
+    }));
+  std::vector<Expr> outputs;
+  // The largest texts come first, when nothing has looked at the memory yet.
+  for (int64_t i = 5; i >= 0; --i) {
+    const auto letter = Col("s").Replace("x", std::string(static_cast<size_t>(i + 1), 'y')).Substr(1, 1);
+    outputs.push_back(letter.Alias("a" + std::to_string(i)));
+    outputs.push_back(letter.Upper().Alias("b" + std::to_string(i)));
+  }
+  FitsLikeWithout(outputs, inputs);
+}
 }  // namespace
 
 int main() {
@@ -362,6 +415,8 @@ int main() {
     CheapPartsAreNotKept();
     KeepsNoMoreThanAllowed();
     NeedsNoMoreMemory();
+    KeptResultsGiveWayToOutputs();
+    KeptResultsGiveWayToTheNextBatch();
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;
