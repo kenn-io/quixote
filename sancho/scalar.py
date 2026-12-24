@@ -62,8 +62,10 @@ def as_float(x: qe.Expr, kind: Type) -> qe.Expr:
     return x if kind.name == "float" else x.cast(FLOAT64)
 
 
-def floor_mod(x: qe.Expr, size) -> qe.Expr:
-    return ((x % size) + size) % size
+def floor_mod(x: qe.Expr, size: int) -> qe.Expr:
+    """What is left over the whole multiples of a positive size."""
+    rest = x % size
+    return qe.if_else(rest < 0, rest + size, rest)
 
 
 def require(x: qe.Expr, good: qe.Expr) -> qe.Expr:
@@ -148,7 +150,8 @@ def scalar(e: Call, args: list[qe.Expr], reach) -> qe.Expr:
         elif kind.name == "decimal":
             a, b = a.cast(engine_type(kind)), b.cast(engine_type(kind))
         zero = {"float": 0.0, "decimal": Decimal(0), "int": 0}[kind.name]
-        return floor_mod(a, qe.null_if(b, zero))
+        rest = a % qe.null_if(b, zero)  # Has the sign of a. The result has that of b.
+        return qe.if_else((rest != zero) & ((rest < zero) != (b < zero)), rest + b, rest).cast(engine_type(kind))
     if name in ("floor", "ceil", "round"):
         if kinds[0].name == "int":
             return a

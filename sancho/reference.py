@@ -545,6 +545,7 @@ class Reference:
             if b == 0:
                 return None
             if kind == "float":
+                a, b = float(a), float(b)
                 return math.nan if not (math.isfinite(a) and math.isfinite(b)) else float(Fraction(a) - Fraction(b) * math.floor(Fraction(a) / Fraction(b)))
             result = Fraction(a) - Fraction(b) * math.floor(Fraction(a) / Fraction(b))
             return int(result) if kind == "int" else Decimal(result.numerator) / Decimal(result.denominator)

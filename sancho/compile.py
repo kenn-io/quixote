@@ -20,7 +20,7 @@ from .core import (OWN, Aggregate, AtRow, Call, Checked, Column, Expr, IsThere, 
                    Rows, Shift, TableInfo, Type, fingerprint, walk)
 from .data import RunError, check_schema, to_inside, to_outside
 from .known import conjuncts
-from .scalar import (DATE32, INT64, Unsupported, alike, all_of, as_float, engine_type, if_present, literal, reach_of, scalar)
+from .scalar import (DATE32, INT64, Unsupported, alike, all_of, as_float, engine_type, floor_mod, if_present, literal, reach_of, scalar)
 from .zones import date_of, zone
 
 FOREVER = 2**63 - 1
@@ -30,6 +30,16 @@ _numbers = itertools.count()
 
 def new_name(prefix: str) -> str:
     return f"{prefix}#{next(_numbers)}"
+
+
+def sort_keys(order: Iterable[tuple]) -> list[qe.SortKey]:
+    """Keys of the engine for columns with their direction. Missing values come last, unless a third part says first."""
+    return [qe.SortKey(name, descending=down, nulls_first=bool(first)) for name, down, *first in order]
+
+
+def reverse(order: Iterable[tuple]) -> list[tuple]:
+    """The same order from its end."""
+    return [(name, not down, not (first and first[0])) for name, down, *first in order]
 
 
 def reads(e: Expr) -> frozenset:
@@ -232,8 +242,7 @@ class Frame:
     def number(self, order: list[tuple[str, bool]]) -> str:
         """A column that counts the rows from 1, in an order that is the same on every run."""
         name = new_name("place")
-        keys = [qe.SortKey(column, descending=down) for column, down in order]
-        self.replace(self.query.window(qe.row_number().alias(name), order_by=keys or None), [name])
+        self.replace(self.query.window(qe.row_number().alias(name), order_by=sort_keys(order) or None), [name])
         return name
 
     def where(self, e: Column) -> str:
@@ -346,8 +355,8 @@ class Frame:
             args = [if_present(takes, arg, a.type) for arg, a in zip(args, e.args)]
         return args, takes, gap
 
-    def piece(self, e: Aggregate, current: Frame, way: str) -> Piece | None:
-        """The aggregate for a window, a window join or a group; None if the engine has no such function there."""
+    def piece(self, e: Aggregate, current: Frame, way: str, partition: list[str] | None = None) -> Piece | None:
+        """The aggregate for a window over `partition`, a window join or a group; None if the engine has no such function there."""
         args, takes, _ = self.masked(e, current)
         name, kinds = e.function, [arg.type for arg in e.args]
         first = args[0] if args else None
@@ -355,6 +364,8 @@ class Frame:
             return None
         if name == "count":
             if e.distinct:
+                if way == "group" and not self.group:
+                    return None  # Without keys the engine has no such aggregate.
                 return Piece([first.count_distinct()], lambda c: qe.coalesce(c[0], 0))
             if first is None:
                 some = qe.count_rows() if takes is None else qe.if_else(takes, 1, qe.lit_null(INT64)).count()
@@ -386,7 +397,7 @@ class Frame:
             # The variance of the sum has the covariance in it. One side is scaled so that both count alike.
             if way != "window":
                 return None
-            sizes = self.add_window([x.stddev_samp(), y.stddev_samp()], self.series, [], None)
+            sizes = self.add_window([x.stddev_samp(), y.stddev_samp()], partition, [], None)
             scale = qe.coalesce(qe.col(sizes[1]) / qe.null_if(qe.col(sizes[0]), 0.0), 1.0)
             x = x * scale
             both = (x + y).stddev_samp()
@@ -410,7 +421,7 @@ class Frame:
 
     def add_window(self, exprs: list[qe.Expr], partition: list[str], order: list[tuple[str, bool]], frame) -> list[str]:
         names = [new_name("w") for _ in exprs]
-        keys = [qe.SortKey(name, descending=down) for name, down in order]
+        keys = sort_keys(order)
         self.replace(self.query.window(*(expr.alias(name) for expr, name in zip(exprs, names)), partition_by=partition or None,
                                        order_by=keys or None, frame=frame), names)
         self.moved = True
@@ -455,7 +466,8 @@ class Frame:
                 continue
             (partition, order, frame, how), piece, full = made
             batches.setdefault((tuple(partition), tuple(order), how), []).append((e, piece, full, frame))
-        for (partition, order, _), items in batches.items():
+        # Windows along the series first: the others may change the places of rows with the same time.
+        for (partition, order, _), items in sorted(batches.items(), key=lambda batch: list(batch[0][0]) != self.series):
             exprs = [part for _, piece, full, _ in items for part in [*piece.parts, *(full or [])]]
             names = iter(self.add_window(exprs, list(partition), list(order), items[0][3]))
             finished = []
@@ -507,7 +519,7 @@ class Frame:
             order = self.order[:1]
         if line.way == "within" and e.function in IN_ORDER:
             frame = qe.rows_between(None, None)
-        piece = self.piece(e, self, "window")
+        piece = self.piece(e, self, "window", partition)
         if piece is None:
             return None
         full = None
@@ -709,10 +721,10 @@ class Frame:
             keys.append((self.add(args[1]), name == "arg_max"))
             keys += sequence
         else:
-            keys += [(column, down != (name == "last")) for column, down in sequence]
+            keys += reverse(sequence) if name == "last" else sequence
         if not keys:
             raise Unsupported(f"{name} of rows without an order")
-        return Piece([value.first(order_by=[qe.SortKey(column, descending=down) for column, down in keys])], lambda c: c[0])
+        return Piece([value.first(order_by=sort_keys(keys))], lambda c: c[0])
 
     def group_decayed_mean(self, e: Aggregate, value: qe.Expr, sequence: list[tuple[str, bool]]) -> Piece:
         value = as_float(value, e.args[0].type)
@@ -724,7 +736,7 @@ class Frame:
         else:
             along, option = sequence, {key: size for key, size in e.options.items() if key != "by_time"}
         column = self.add_window([value.ewm_mean(**option)], self.group, along, None)[0]
-        last = qe.col(column).first(order_by=[qe.SortKey(name, descending=not down) for name, down in sequence])
+        last = qe.col(column).first(order_by=sort_keys(reverse(sequence)))
         return Piece([last], lambda c: c[0])
 
     def of_members(self, nodes: list[Aggregate]) -> None:
@@ -957,8 +969,7 @@ class Frame:
             self.keep_last(pairs, me, order, line.last[0])
         for part in found.later:
             pairs.filter(pairs.get(part))
-        backwards = picked.way == "last"
-        along = [(name, down != backwards) for name, down in order]
+        along = reverse(order) if picked.way == "last" else order
         number = pairs.add_window([qe.row_number()], [me], along, None)[0]
         if picked.way == "single":
             self.compiler.checks.append((f"line {table.line}: `single` found two rows of {table.name}", pairs.query.filter(qe.col(number) == 2)))
@@ -976,7 +987,7 @@ class Frame:
 
     @staticmethod
     def keep_last(pairs: Frame, me: str, order: list[tuple[str, bool]], count: int) -> None:
-        number = pairs.add_window([qe.row_number()], [me], [(name, not down) for name, down in order], None)[0]
+        number = pairs.add_window([qe.row_number()], [me], reverse(order), None)[0]
         pairs.filter(qe.col(number) <= count)
 
     def pairs(self, found: Lookup, names: dict[str, str]) -> Frame:
@@ -1235,7 +1246,7 @@ Frame.where = lambda self, e: e.name if isinstance(e, Held) else _where(self, e)
 
 
 def floor_to(x: qe.Expr, size: int) -> qe.Expr:
-    return x - ((x % size) + size) % size
+    return x - floor_mod(x, size)
 
 
 def walk_all(exprs: Iterable[Expr]) -> Iterable[Expr]:

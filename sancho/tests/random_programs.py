@@ -182,12 +182,10 @@ class Writer:
             name = self.name()
             self.lines.append(f"  {name} = {text}")
             columns.append(name)
-            if pick.random() < .5:
-                self.numbers = [*self.numbers, f"({name} otherwise 1)"] if False else self.numbers
         if pick.random() < .25:
             self.lines.append(f"  having {self.one('size > 1', columns[-1] + ' is present', 'price < 3')}")
         if pick.random() < .2:
-            self.lines.append(f"  sort by {columns[0]}{self.one('', ' down')}, price")
+            self.lines.append(f"  sort by {self.one('price', 'size', 'venue')}{self.one('', ' down')}, size")
         if pick.random() < .2:
             self.lines.append(f"  first {pick.randrange(1, 4)} rows for each {self.one('ts', 'ts, sym')}")
         return "\n".join([head, *self.lines])
