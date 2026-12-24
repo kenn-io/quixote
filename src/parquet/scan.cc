@@ -1236,6 +1236,36 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   return true;
 }
 
+void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
+  const auto& groups = plan_.metadata.groups;
+  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty()) return;
+  auto survives = [&](const RowGroup& group) {
+    if (HasSummary(group)) return false;
+    const auto& layout = plan_.Layout(group);
+    return group.rows && MayMatch(layout, group, selected_, predicates_) &&
+           MatchesKeys(layout, group, selected_, keys);
+  };
+  // Split only when every survivor can get at least two readers. Keep the
+  // original tickets for pruned groups so they still advance source order.
+  size_t survivors = 0;
+  for (const auto& group : groups)
+    if (survives(group) && ++survivors > contexts / 2) return;
+  if (!survivors) return;
+  for (size_t g = 0; g < groups.size(); ++g) {
+    const auto& group = groups[GroupAt(g)];
+    if (group.rows <= plan_.range_rows || !survives(group)) continue;
+    // Without an offset index every reader must walk earlier headers. Bound
+    // repeated header reads even for a single very large row group.
+    auto readers = contexts / survivors;
+    if (!group.indexed) readers = std::min<size_t>(readers, 8);
+    const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
+    if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
+    const auto step = group.rows / count, extra = group.rows % count;
+    for (uint64_t i = 1; i < count; ++i)
+      boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
+  }
+}
+
 // Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
 // if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
 bool State::HasSummary(const RowGroup& group) const {
@@ -1300,36 +1330,6 @@ bool State::Summarize(Context& context) const {
     return false;  // Reading it stays within the budget.
   }
   return true;
-}
-
-void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
-  const auto& groups = plan_.metadata.groups;
-  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty()) return;
-  auto survives = [&](const RowGroup& group) {
-    if (HasSummary(group)) return false;
-    const auto& layout = plan_.Layout(group);
-    return group.rows && MayMatch(layout, group, selected_, predicates_) &&
-           MatchesKeys(layout, group, selected_, keys);
-  };
-  // Split only when every survivor can get at least two readers. Keep the
-  // original tickets for pruned groups so they still advance source order.
-  size_t survivors = 0;
-  for (const auto& group : groups)
-    if (survives(group) && ++survivors > contexts / 2) return;
-  if (!survivors) return;
-  for (size_t g = 0; g < groups.size(); ++g) {
-    const auto& group = groups[GroupAt(g)];
-    if (group.rows <= plan_.range_rows || !survives(group)) continue;
-    // Without an offset index every reader must walk earlier headers. Bound
-    // repeated header reads even for a single very large row group.
-    auto readers = contexts / survivors;
-    if (!group.indexed) readers = std::min<size_t>(readers, 8);
-    const auto count = std::min<uint64_t>(1 + (group.rows - 1) / plan_.range_rows, readers);
-    if (boundaries_.empty()) boundaries_.reserve(contexts - survivors);
-    const auto step = group.rows / count, extra = group.rows % count;
-    for (uint64_t i = 1; i < count; ++i)
-      boundaries_.push_back({g + boundaries_.size() + 1, static_cast<int64_t>(step * i + std::min(extra, i))});
-  }
 }
 
 bool State::ClaimRange(Context& context) {
@@ -2193,7 +2193,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     if (!deferred) {
       context.row += count;
       // Only whole groups certify disjoint interiors for grouped sums.
-      return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count, {},
+      return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count, {}, nullptr,
               !context.split && context.row == count, !context.split && context.row == group.rows};
     }
     if (work.fused_reduction && !context.encoded_filter)
