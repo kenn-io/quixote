@@ -44,6 +44,50 @@ def test_pyarrow_nested_pages(tmp_path, version, codec, dictionary):
         assert pa.table(q.collect())["n"].to_pylist() == [2] * 7
 
 
+def nulls_of_required_fields(array):
+    if pa.types.is_list(array.type):
+        return nulls_of_required_fields(array.values)
+    if not pa.types.is_struct(array.type):
+        return 0
+    children = [array.field(i) for i in range(array.type.num_fields)]
+    return sum(nulls_of_required_fields(child) + (0 if field.nullable else child.null_count)
+               for field, child in zip(array.type, children))
+
+
+@pytest.mark.parametrize("rows_per_page", [2, 1000])
+@pytest.mark.parametrize("empty", [None, []], ids=["null", "empty"])
+def test_required_fields_of_an_absent_struct(tmp_path, empty, rows_per_page):
+    """The null struct hides them. As nulls of their own they would keep pyarrow from writing the result."""
+    item = pa.struct([pa.field("a", pa.int64(), False), pa.field("t", pa.string(), False),
+                      pa.field("n", pa.decimal128(18, 2), False), pa.field("l", pa.list_(pa.int64()), False),
+                      pa.field("s", pa.struct([pa.field("b", pa.bool_(), False)]), False)])
+    values = [None, {"a": 1, "t": "x", "n": Decimal("0.25"), "l": [5, None], "s": {"b": True}},
+              {"a": 0, "t": "", "n": Decimal(0), "l": [], "s": {"b": False}}] * 5
+    lists = [[value] if i % 5 else empty for i, value in enumerate(values)]
+    data = pa.table({"i": range(15), "v": pa.array(values, item), "l": pa.array(lists, pa.list_(item))})
+    path, copy = tmp_path / "required.parquet", tmp_path / "copy.parquet"
+    pq.write_table(data, path, max_rows_per_page=rows_per_page, store_decimal_as_integer=True)
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
+        scan = s.scan_parquet(path)
+        got = pa.table(scan.collect())
+        got.validate(full=True)
+        assert got.equals(data)
+        assert [nulls_of_required_fields(got[name].combine_chunks()) for name in ("v", "l")] == [0, 0]
+        # What such a field holds is always the same, because whoever takes the field alone writes it out.
+        hidden = got["v"].combine_chunks().filter(got["v"].is_null().combine_chunks())
+        for name, absent in {"a": 0, "t": "", "n": Decimal(0), "l": [], "s": {"b": False}}.items():
+            assert hidden.field(name).to_pylist() == [absent] * 5
+        pq.write_table(got, copy)
+        assert pq.read_table(copy).equals(data)
+        for struct, rows in ((qe.col("v"), values), (qe.col("l").list_element(0), [row[0] if row else None for row in lists])):
+            for name, absent in (("a", 0), ("t", ""), ("n", Decimal(0))):
+                field = struct.struct_field(name)
+                assert pa.table(scan.select(field.alias("x")).collect())["x"].to_pylist() == [
+                    row and row[name] for row in rows]
+                assert pa.table(scan.filter(field == absent).select("i").collect())["i"].to_pylist() == [
+                    i for i, row in enumerate(rows) if row and row[name] == absent]
+
+
 def test_a_null_struct_has_no_null_in_a_required_field(tmp_path):
     inner = pa.struct([pa.field("x", pa.int8(), nullable=False), ("y", pa.int8())])
     kind = pa.struct([pa.field("a", pa.int32(), nullable=False), pa.field("s", inner, nullable=False),

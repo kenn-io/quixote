@@ -1,5 +1,8 @@
-"""Edit the footer of a file that pyarrow wrote."""
+"""Edit the footer or the pages of a file that pyarrow wrote."""
 import io
+import struct
+
+import pyarrow as pa
 
 
 def set_codec(path, column, codec):
@@ -59,6 +62,92 @@ def _replace(path, pages, footer):
     out = io.BytesIO()
     _write_struct(out, footer)
     path.write_bytes(pages + out.getvalue() + len(out.getvalue()).to_bytes(4, "little") + b"PAR1")
+
+
+CODECS = {None: 0, "snappy": 1, "zstd": 6}
+
+
+def replace_pages(path, chunks, codec=None):
+    """Replace the pages of the only row group.
+
+    Each chunk is a list of pages from data_page or dictionary_page, made with the same codec.
+    """
+    data = path.read_bytes()
+    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    footer = _read_struct(io.BytesIO(data[end:-8]))
+    (group,) = footer[4][1][1]
+    out = io.BytesIO(b"PAR1")
+    out.seek(4)
+    for chunk, pages in zip(group[1][1][1], chunks, strict=True):
+        start = out.tell()
+        for page, _ in pages:
+            out.write(page)
+        meta = {number: field for number, field in chunk[3][1].items() if number <= 3}
+        size = out.tell() - start
+        meta |= {4: (5, CODECS[codec]), 5: (6, sum(count for _, count in pages)), 6: (6, size), 7: (6, size), 9: (6, start)}
+        chunk.clear()
+        chunk.update({2: (6, 0), 3: (12, meta)})
+    end = out.tell()
+    _write_struct(out, footer)
+    size = out.tell() - end
+    path.write_bytes(out.getvalue() + size.to_bytes(4, "little") + b"PAR1")
+
+
+def data_page(repetitions, definitions, values, max_repetition, max_definition, version="1.0", encoding=0,
+              packed=False, codec=None, count=None, rows=None, nulls=None, size=None, extra_levels=b""):
+    """A page with these levels and encoded values, and its number of values.
+
+    `packed` uses the old level encoding. The other arguments make a page wrong:
+    count, rows, nulls and size (without compression) replace what the header says.
+    """
+    count = len(definitions) if count is None else count
+    levels = [b"" if not most else _packed_levels(values_, most) if packed else _run_levels(values_, most) + extra_levels
+              for values_, most in ((repetitions, max_repetition), (definitions, max_definition))]
+    if version == "2.0":
+        rows = repetitions.count(0) if rows is None else rows
+        nulls = sum(level < max_definition for level in definitions) if nulls is None else nulls
+        body = b"".join(levels)
+        whole = len(body) + len(values)
+        body += _compress(values, codec)
+        kind = 3, 8, {1: (5, count), 2: (5, nulls), 3: (5, rows), 4: (5, encoding), 5: (5, len(levels[1])),
+                      6: (5, len(levels[0])), 7: _field(codec is not None)}
+    else:
+        body = b"".join(level if packed or not most else struct.pack("<I", len(level)) + level
+                        for level, most in zip(levels, (max_repetition, max_definition))) + values
+        whole, body = len(body), _compress(body, codec)
+        kind = 0, 5, {1: (5, count), 2: (5, encoding), 3: (5, 4 if packed else 3), 4: (5, 4 if packed else 3)}
+    return _page(*kind, whole if size is None else size, body), count
+
+
+def dictionary_page(entries, count, codec=None):
+    """A page of PLAIN dictionary entries. It adds nothing to the values of its chunk."""
+    return _page(2, 7, {1: (5, count), 2: (5, 0)}, len(entries), _compress(entries, codec)), 0
+
+
+def _page(kind, number, header, size, body):
+    out = io.BytesIO()
+    _write_struct(out, {1: (5, kind), 2: (5, size), 3: (5, len(body)), number: (12, header)})
+    return out.getvalue() + body
+
+
+def _compress(data, codec):
+    return data if codec is None else pa.compress(data, codec, asbytes=True)
+
+
+def _run_levels(levels, most):
+    out = io.BytesIO()
+    start = 0
+    for index in range(1, len(levels) + 1):
+        if index == len(levels) or levels[index] != levels[start]:
+            _write_varint(out, index - start << 1)
+            out.write(levels[start].to_bytes((most.bit_length() + 7) // 8, "little"))
+            start = index
+    return out.getvalue()
+
+
+def _packed_levels(levels, most):
+    bits = "".join(f"{level:0{most.bit_length()}b}" for level in levels)
+    return bytes(int(bits[i:i + 8].ljust(8, "0"), 2) for i in range(0, len(bits), 8))
 
 
 def _field(value):
