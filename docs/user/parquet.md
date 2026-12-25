@@ -39,10 +39,17 @@ if a file it needs was rewritten, replaced or deleted after you built the query,
 or if a file is rewritten in place while the query reads it. To update a file
 that others may be reading, write a new one and rename it over the old one. A
 running query then finishes with the old rows or raises the error, but it never
-mixes the two. One change can go unnoticed: a file without rows that got some, if a
-`LIMIT` ends the query before it looks at that file again. To read the new file,
-build the query again. A name registered with a path does that for every statement.
-One registered with `scan_parquet(...)` keeps the files it was built with.
+mixes the two. To read the new file, build the query again. A name registered with a
+path does that for every statement. One registered with `scan_parquet(...)` keeps the
+files it was built with. A new hard link to a file or other permissions do no harm.
+
+Two changes can go unnoticed:
+
+- A file without rows got some, and a `LIMIT` ends the query before it looks at that
+  file again.
+- Somebody wrote other values into a file and then set its old time of writing back. If
+  its size and its footer are the same as before, the query reads the new values, or
+  some old and some new ones.
 
 Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if

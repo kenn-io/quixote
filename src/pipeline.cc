@@ -1187,7 +1187,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (next.summary) {
         AddSummary(local, *next.summary, next.rows);
         // In a profile it makes no difference that nobody read them.
-        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
         if (output_->op) output_->op->Input(next.rows);
       }
       if (next.status == ScanStatus::Skipped) {
@@ -4310,9 +4310,9 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 }
 
 // What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
-static std::vector<SummaryNeed> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
-  if (!plan.aggregate || !plan.keys.empty() || !plan.predicates.empty() || projection.filtering ||
-      projection.outputs.empty() || !projection.byte_lengths.empty()) return {};
+static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
+  if (!plan.aggregate || !plan.keys.empty() || (projection.outputs.empty() && plan.predicates.empty()) ||
+      !projection.byte_lengths.empty()) return {};
   std::vector<SummaryNeed> needs(projection.outputs.size());
   for (const auto& value : plan.values) {
     if (value->op == Op::CountRows) continue;

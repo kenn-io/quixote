@@ -151,9 +151,11 @@ discarded. Execution binds separate predicate and output
 column lists, remaps them once, and reads pages from their union. A count
 without column references uses metadata row counts.
 
-`MIN`, `MAX` and `COUNT` of plain columns, without a filter or groups, are answered from the
+`MIN`, `MAX` and `COUNT` of plain columns, without groups, are answered from the
 statistics of each row group that has good ones (`State::HasSummary`). The other row
-groups are read, and both can occur in one query. A bound is good if it is a value of the column.
+groups are read, and both can occur in one query. With a filter, the statistics also have to
+prove that all rows of the row group pass it. So a range over a table in the order of that
+column reads the row groups at its two ends. A bound is good if it is a value of the column.
 Parquet also allows bounds outside the data:
 
 - The marks `is_min_value_exact` and `is_max_value_exact` say that it is one. Quixote, DuckDB
