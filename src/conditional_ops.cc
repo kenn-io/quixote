@@ -233,11 +233,12 @@ void AtLeast(const Type& type, const Lane* a, const Lane* b, uint64_t count, Mas
 }
 
 // How NULLIF compares its arguments in blocks. What it cannot compare so goes row by row.
-enum class SameBy { Lane, Double, Midnight, Row };
+enum class SameBy { Lane, Number, Double, Midnight, Row };
 
 SameBy HowToCompare(const Type& a, const Type& b) {
-  if (a.is_floating() || b.is_floating()) return a == b ? SameBy::Lane : SameBy::Double;
-  if (a.id() == TypeId::Decimal128 && b.id() == TypeId::Decimal128) return a.scale() == b.scale() ? SameBy::Lane : SameBy::Row;
+  const bool decimal = a.id() == TypeId::Decimal128, other_decimal = b.id() == TypeId::Decimal128;
+  if (a.is_floating() || b.is_floating()) return decimal || other_decimal ? SameBy::Double : SameBy::Number;
+  if (decimal && other_decimal) return a.scale() == b.scale() ? SameBy::Lane : SameBy::Row;
   if (a == b || (a.integer_bits() && b.integer_bits() && a != Type::UInt64 && b != Type::UInt64)) return SameBy::Lane;
   if ((a == Type::Date32 && b.id() == TypeId::Timestamp) || (a.id() == TypeId::Timestamp && b == Type::Date32)) return SameBy::Midnight;
   return SameBy::Row;
@@ -258,9 +259,16 @@ void Differ(SameBy by, const Type& a_type, const Vector& left, const Lane* a, co
     return numbers([&](uint64_t i) { return x[i]; }, [&](uint64_t i) { return y[i]; });
   }
   if constexpr (std::is_same_v<Lane, int64_t>) {
-    if (a_type == Type::Float64)
-      return numbers([&](uint64_t i) { return std::bit_cast<double>(a[i]); }, [&](uint64_t i) { return std::bit_cast<double>(b[i]); });
-    if (a_type == Type::Float32) return numbers([&](uint64_t i) { return Float32Value(a[i]); }, [&](uint64_t i) { return Float32Value(b[i]); });
+    if (by == SameBy::Number) {
+      // Calls then(x), where x(i) is a lane of this type as a DOUBLE.
+      const auto as_double = [](const Type& type, const int64_t* lanes, const auto& then) {
+        if (type == Type::Float64) then([=](uint64_t i) { return std::bit_cast<double>(lanes[i]); });
+        else if (type == Type::Float32) then([=](uint64_t i) { return static_cast<double>(Float32Value(lanes[i])); });
+        else if (type == Type::UInt64) then([=](uint64_t i) { return static_cast<double>(static_cast<uint64_t>(lanes[i])); });
+        else then([=](uint64_t i) { return static_cast<double>(lanes[i]); });
+      };
+      return as_double(a_type, a, [&](const auto& x) { as_double(b_type, b, [&](const auto& y) { numbers(x, y); }); });
+    }
     if (by == SameBy::Midnight) {
       // A day that the timestamps do not reach equals none.
       const bool day_first = a_type == Type::Date32;
