@@ -3,6 +3,7 @@
 #include "nested.h"
 #include "nested_copy.h"
 #include "join_lookup.h"
+#include "range_publisher.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "group_hash.h"
@@ -3213,7 +3214,8 @@ class JoinState {
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(plan.filter && std::ranges::all_of(
             plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
-        copied_(resource_.get()), emitted_(plan, resource_.get()) {
+        publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()), copied_(resource_.get()),
+        emitted_(plan, resource_.get()) {
     copied_.AddMatches(plan);
     if (!plan.filter && (LeftOnly(plan.type) || RightOnly(plan.type))) {
       auto& side = LeftOnly(plan.type) ? copied_.left : copied_.right;
@@ -3552,7 +3554,7 @@ class JoinState {
     bool ordered = output.ordered_output && (tail_ || !RightOnly(plan_.type));
     bool consumed = false;
     // Wake the contexts that wait for room in the window once there is some.
-    bool wake = ordered && PublishParked(output);
+    bool wake = ordered && publisher_.Publish(output);
     auto leave = [&](InvokeResult result) {
       lock.unlock();
       if (wake) query.Wake();
@@ -3563,63 +3565,31 @@ class JoinState {
       if (assigned) {
         auto& local = *taken;
         if (local.pending) {
-          auto* parked = ordered ? &Window(local.ordinal) : nullptr;
-          if (!ordered || (local.ordinal == publish_ && parked->next == parked->batches.size())) {
-            bool full;
-            {
-              std::lock_guard out(output.mutex);
-              full = output.Full();
-              if (full) {
-                output.BlockProducer();
-              } else {
-                ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-                output.CountOutput(local.pending->num_rows());
-                output.PushBatch(std::move(*local.pending));
-                output.Notify();
-              }
-            }
-            if (full) return leave(InvokeResult::OutputBlocked);
-          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs} && MayPark(*local.pending)) {
-            // An earlier range has yet to publish. Keep this batch for its
-            // turn so the context can go on probing.
-            parked_rows_ += local.pending->num_rows();
-            parked_bytes_ += OwnBytes(*local.pending);
-            parked->batches.emplace_back(std::move(*local.pending));
-          } else {
-            window_waiting_ = true;
+          ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+          if (!publisher_.Add(local.ordinal, local.pending, output, ordered, [&](const Batch& batch) { return ParkedSize(batch); }))
             return leave(InvokeResult::OutputBlocked);
-          }
-          local.pending.reset();
         }
         if (local.Done()) {
           reserved_ -= local.share;
           local.left.reset();
           local.tail = false;
-          if (ordered) {
-            Window(local.ordinal).finished = true;
-            wake |= PublishParked(output);
-          } else {
-            ++publish_;
-          }
+          publisher_.Finish(local.ordinal, ordered);
+          if (ordered) wake |= publisher_.Publish(output);
           // Other contexts can take the next ranges. Do not let each of them keep
           // its scratch space if that leaves too little for the batches.
           if (!plenty_ && !HasRoom(kScratchBytes + share_)) locals_[index].reset();
         }
-        wake |= !current_ && left.finished && publish_ == assigned_;
+        wake |= !current_ && left.finished && publisher_.Idle();
         return leave(InvokeResult::Ready);
       }
-      // The window holds every range that is assigned and not yet published.
-      if (ordered && assigned_ - publish_ == WindowCapacity()) {
-        window_waiting_ = true;
-        return leave(InvokeResult::OutputBlocked);
-      }
+      if (publisher_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
       if (!current_ && !tail_) {
         bool more;
         {
           std::lock_guard in(left.mutex);
           current_ = left.TakeBatch(&consumed);
           if (output.op && current_) output.op->ProbeInput(current_->num_rows());
-          more = !left.finished || publish_ != assigned_;
+          more = !left.finished || !publisher_.Idle();
         }
         if (current_ && current_->num_rows() && !copied_.left.empty()) {
           const auto usual = BatchBytes(*current_, copied_.left, 0, current_->num_rows()) / current_->num_rows();
@@ -3636,7 +3606,7 @@ class JoinState {
         position_ = 0;
       }
       if (tail_ && tail_position_ == matched_build_.size()) {
-        if (publish_ != assigned_) return leave(InvokeResult::Waiting);
+        if (!publisher_.Idle()) return leave(InvokeResult::Waiting);
         return leave(FinishProbe(output));
       }
       // A semi/anti probe keeps at most one copy of each input row.
@@ -3644,29 +3614,19 @@ class JoinState {
       // when the channel has room and no ordered window has to retain it.
       const bool membership = !plan_.filter && LeftOnly(plan_.type);
       // All threads write the counter of used memory. Do not read it for each range.
-      if (!plenty_ || assigned_ % 32 == 0)
+      if (!plenty_ || publisher_.assigned() % 32 == 0)
         SizeRanges(membership && !ordered && left.max_buffered > 1 && plan_.left.input->shared &&
                    plan_.left.input->shared->coalesce ? SharedResult::kReplayRows : kPairs);
       // The contexts that have a range go on with the next one. So this one can
       // leave the join to them if a further range has no room.
-      if (!plenty_ && assigned_ != publish_ && !HasRoom(kScratchBytes + share_)) {
+      if (!plenty_ && !publisher_.Idle() && !HasRoom(kScratchBytes + share_)) {
         locals_[index].reset();
         wake |= consumed;
         return leave(InvokeResult::Waiting);
       }
-      if (ordered) {
-        if (window_.empty()) {
-          window_.reserve(WindowCapacity());
-          while (window_.size() < WindowCapacity()) window_.emplace_back(resource_.get());
-        }
-        auto& parked = Window(assigned_);
-        parked.batches.clear();
-        parked.next = 0;
-        parked.finished = false;
-      }
       auto& local = Local(index);
       taken = &local;
-      local.ordinal = assigned_++;
+      local.ordinal = publisher_.Assign(ordered);
       local.most = most_;
       local.share = share_;
       reserved_ += share_;
@@ -3751,58 +3711,6 @@ class JoinState {
     return InvokeResult::Finished;
   }
 
-  // The output of one probe range that waits for the ranges before it.
-  struct Parked {
-    explicit Parked(std::pmr::memory_resource* resource) : batches(resource) {}
-    // A published batch is emptied at once: the consumer may free its storage
-    // long before this range finishes. Emptied entries are dropped once they
-    // are half of the vector, so it stays in proportion to what is waiting.
-    std::pmr::vector<std::optional<Batch>> batches;
-    size_t next = 0;  // batches[next] is the first one not yet published.
-    void DropPublished() {
-      if (next * 2 < batches.size()) return;
-      batches.erase(batches.begin(), batches.begin() + static_cast<std::ptrdiff_t>(next));
-      next = 0;
-    }
-    bool finished = false;
-  };
-  size_t WindowCapacity() const { return locals_.size() * 4; }
-  Parked& Window(uint64_t ordinal) { return window_[ordinal % window_.size()]; }
-
-  // Called with mutex_ held. Publishes, in range order, every parked batch
-  // that the output has room for. Returns true when contexts that wait for
-  // room in the window should be woken.
-  bool PublishParked(OutputState& output) {
-    bool progress = false;
-    while (publish_ != assigned_) {
-      auto& front = Window(publish_);
-      if (front.next < front.batches.size()) {
-        std::lock_guard out(output.mutex);
-        while (front.next < front.batches.size()) {
-          if (output.Full()) {
-            output.BlockProducer();
-            front.DropPublished();
-            return progress && std::exchange(window_waiting_, false);
-          }
-          auto& batch = front.batches[front.next++];
-          parked_rows_ -= batch->num_rows();
-          parked_bytes_ -= OwnBytes(*batch);
-          output.CountOutput(batch->num_rows());
-          output.PushBatch(std::move(*batch));
-          batch.reset();
-          output.Notify();
-          progress = true;
-        }
-        front.DropPublished();
-      }
-      if (!front.finished) break;
-      front.batches.clear();
-      ++publish_;
-      progress = true;
-    }
-    return progress && std::exchange(window_waiting_, false);
-  }
-
   // Called with mutex_ held. Sets how many rows and bytes a batch of the next
   // ranges can have, up to `rows`. A batch of rows of the usual size takes a
   // small part of the limit. If they are too long for that, it gets fewer.
@@ -3849,19 +3757,19 @@ class JoinState {
     return state.limit > used ? state.limit - used : 0;
   }
 
-  // What a batch takes, without the columns that belong to the caller.
-  uint64_t OwnBytes(const Batch& batch) const {
+  // What a finished batch takes while it waits for its turn, without the columns that belong to the caller,
+  // or nothing if there is no room for it. Waiting batches take at most a quarter of what the join could
+  // have. With few cores a thread can be away for long, and the others would fill the memory that it needs
+  // when it goes on.
+  std::optional<uint64_t> ParkedSize(const Batch& batch) const {
     uint64_t bytes = 0;
     for (size_t c = 0; c < Columns(batch).size(); ++c)
       if (const auto& col = Columns(batch)[c]; col.ChargedTo(*budget_))
         bytes += ColumnRangeBytes(batch.schema().fields[c].type, col, 0, batch.num_rows());
+    const auto parked = publisher_.parked_bytes();
+    if (parked + bytes > (Free() + parked) / 4) return std::nullopt;
     return bytes;
   }
-
-  // Parked batches take at most a quarter of what the join could have. With few
-  // cores a thread can be away for long, and the others would fill the memory
-  // that it needs when it goes on.
-  bool MayPark(const Batch& batch) const { return parked_bytes_ + OwnBytes(batch) <= (Free() + parked_bytes_) / 4; }
 
   // Whether there is room for so many bytes when each range has made another
   // batch. That leaves half of the free memory to the rest of the query.
@@ -4077,16 +3985,12 @@ class JoinState {
   // Each range changes these under the lock. They are next to it, so that few
   // cache lines move to the next context.
   alignas(64) std::mutex mutex_;
-  uint64_t assigned_ = 0, publish_ = 0;
+  // With ordered output a context need not wait for its turn to publish.
+  RangePublisher publisher_;
   uint32_t position_ = 0, most_ = kPairs;
   uint64_t share_ = 0, reserved_ = 0;  // the sum of `share` over the ranges at work
   bool plenty_ = false;  // room for each context to hold two usual batches
-  bool window_waiting_ = false;
-  uint64_t parked_rows_ = 0, parked_bytes_ = 0;
   std::optional<Batch> current_;
-  // Ordered output only: a ring with one entry for each range from publish_
-  // up to assigned_, so a context need not wait for its turn to publish.
-  std::pmr::vector<Parked> window_{resource_.get()};
   // What the batches of a range copy: `build_bytes` and left_bytes_ are the
   // usual size of the columns whose rows differ. See SizeRanges.
   Copied copied_;
