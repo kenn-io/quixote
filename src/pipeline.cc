@@ -2208,6 +2208,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       double bytes = 0;                  // The guess for a batch.
       double input = 0, rows = 0;        // What it was for,
       double factor = 1, row_factor = 1; // and with which factors.
+      double most = 0;                   // How much a batch could take then.
       bool above_share = false;          // Whether the guess, before the batch was cut, was more than a share.
       bool cut = false;                  // Whether the batch has fewer rows because of it.
       bool single = false;               // Whether even one row is too large, so that the others have to make room.
@@ -2215,18 +2216,26 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::vector<Taken> taken;  // The last batch of each context.
     void Note(const Taken& batch, double made) {
       const auto each_row = row_bytes * batch.rows;
-      Follow(factor, batch.factor, made / (times * batch.input + each_row), batch.above_share);
+      const bool lower = Follow(factor, batch.factor, made / (times * batch.input + each_row), batch.above_share);
       if (each_row > 0) Follow(row_factor, batch.row_factor, std::min(made / each_row, 1.0), batch.above_share);
+      // Long texts can come now and then, each time with many short ones after it. Then it does not take ten small
+      // batches each time to find out. But a batch that takes more than it could is a reason to be careful again.
+      if (made > batch.most) fall = 2;
+      else if (lower && batch.cut && made < batch.most / 8) fall = std::min(fall * 1.25, 32.0);
     }
-    // A factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
-    // results do not make the next batches very large. But it falls after every batch that took less than its guess, if
-    // that was more than a share. Such a guess makes batches smaller or lets others wait: after a very long text, or
-    // with a wrong guess, a few batches later they have their size back. Contexts that have taken their batches with the
-    // same factor finish together, and only the first of them lowers it.
-    static void Follow(double& factor, double used, double seen, bool above_share) {
+    // A factor follows what the batches take. It rises at once and falls slowly, first by half at most, so that a few
+    // rows without results do not make the next batches very large. But it falls after every batch that took less than
+    // its guess, if that was more than a share. Such a guess makes batches smaller or lets others wait: after a very long
+    // text, or with a wrong guess, a few batches later they have their size back. Contexts that have taken their batches
+    // with the same factor finish together, and only the first of them lowers it.
+    double fall = 2;
+    bool Follow(double& factor, double used, double seen, bool above_share) const {
+      const bool lower = seen <= factor && above_share && used == factor;
       if (seen > factor) factor = seen;
-      else if (above_share && used == factor) factor = std::max(seen, factor / 2);
+      else if (lower) factor = std::max(seen, factor / fall);
+      return lower;
     }
+    bool single = false;          // Whether a batch of one row that is too large can still be in the making.
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
   };
 
@@ -2295,23 +2304,28 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t RowsWithRoom(size_t index, uint64_t count) {
     const auto share = static_cast<double>(MakingShare());
     auto& taken = texts_->taken;
-    double others = 0, last = 0;
-    bool single = false;
-    for (size_t i = 0; i < taken.size(); ++i) {
-      last = std::max(last, taken[i].bytes);
-      if (ordered_.available(i)) continue;
-      others += taken[i].bytes;
-      single |= taken[i].single;
-    }
     double input = 0;
     const auto guess = [&] {
       input = static_cast<double>(InputBytes(*current_, position_, count));
       return texts_->Guess(input, static_cast<double>(count));
     };
     const auto free = static_cast<double>(budget_->state()->Available());
-    const auto fits = [&](double bytes) { return bytes <= share || (bytes <= free / 16 && others + bytes <= free * 3 / 4); };
+    const auto most = std::max(share, free / 16);
     const auto all = count;
     auto bytes = guess();
+    double others = 0, last = 0;
+    bool single = false;
+    // A batch that fits into its share does not depend on the others, unless one of them has such a row.
+    if (bytes > share || texts_->single) {
+      for (size_t i = 0; i < taken.size(); ++i) {
+        last = std::max(last, taken[i].bytes);
+        if (ordered_.available(i)) continue;
+        others += taken[i].bytes;
+        single |= taken[i].single;
+      }
+      texts_->single = single;
+    }
+    const auto fits = [&](double bytes) { return bytes <= share || (bytes <= most && others + bytes <= free * 3 / 4); };
     while (!fits(bytes) && count > 1) {
       count = (count + 1) / 2;
       bytes = guess();
@@ -2326,7 +2340,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all || bytes > share, count < all, too_large};
+    texts_->single |= too_large;
+    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, most,
+                    count < all || bytes > share, count < all, too_large};
     return count;
   }
 

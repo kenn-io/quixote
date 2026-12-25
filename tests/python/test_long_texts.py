@@ -144,6 +144,17 @@ def test_batches_get_their_size_back_after_long_texts(runtime):
     assert [(i, len(x)) for i, x in rows(got)] == [(i, len(f"w{i}") * (2000 if i < 1000 else 1)) for i in range(n)]
 
 
+@pytest.mark.parametrize("threads", [1, 16])
+def test_a_long_text_now_and_then_costs_few_batches(threads):
+    """One result of 512 KiB, and then 32,768 empty ones, again and again. The stage learns to go back to whole batches."""
+    turns, many = 60, 32_768
+    long, short = (pa.record_batch({"n": pa.array([n] * rows, pa.int64())}) for n, rows in ((1 << 19, 1), (0, many)))
+    with make_runtime(cpu_threads=threads, io_threads=1) as runtime:
+        got = run(runtime, "SELECT repeat('a', n) AS x FROM t", "256 MiB", t=pa.Table.from_batches([long, short] * turns))
+    assert sum(batch.num_rows for batch in got) == turns * (1 + many)
+    assert len(got) < 7 * turns
+
+
 def filtered(runtime, query, data, limit):
     """The rows of the result, and how many batches the filter got."""
     with qe.Session(runtime) as session:
