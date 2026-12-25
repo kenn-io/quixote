@@ -125,6 +125,35 @@ void OrderedRunAhead() {
   CHECK(values(any.Take()) == (std::vector<Cell>{1}) && any.empty());
 }
 
+// One context finishes many batches before the first one is there. It gets more slots for them as long as
+// there is memory, and the batches still leave in order.
+void OrderedSlotsGrow() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 64 << 10), small_budget = std::make_shared<QueryBudget>(ledger, 4096);
+  BudgetResource resource(budget), little(small_budget);
+  OrderedBatches window(3, 2, &resource);
+  window.Reserve(0, 0, 1);
+  std::set<size_t> slots{0};
+  for (int64_t ordinal = 1; ordinal <= 40; ++ordinal) {
+    const auto slot = window.SlotAhead(1);
+    CHECK(slot % 3 == 1 && slots.insert(slot).second);
+    window.Reserve(slot, ordinal, 1);
+    window.Publish(slot, FixtureBatch(schema, {{ordinal}}), 5);
+  }
+  CHECK(window.waiting_bytes() == 200 && !window.front_ready());
+  window.Publish(0, FixtureBatch(schema, {{0}}));
+  for (int64_t ordinal = 0; ordinal <= 40; ++ordinal)
+    CHECK(Values(Table::FromBatches(schema, {*window.Take()})) == (std::vector<Cell>{ordinal}));
+  CHECK(window.empty() && window.waiting_bytes() == 0);
+
+  // Without memory for more slots, those that it has still work.
+  OrderedBatches tight(3, 2, &little);
+  size_t taken = 0;
+  for (size_t slot; (slot = tight.SlotAhead(1)) != SIZE_MAX; ++taken) tight.Reserve(slot, taken + 1, 1);
+  CHECK(taken > 1 && taken < 40 && tight.FreeSlot(0, 0) == 0);
+}
+
 void ParallelQueries(std::size_t workers, std::size_t contexts) {
   const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
   std::vector<Cell> values;
@@ -249,6 +278,7 @@ int main() {
     CpuParallelismWithinQuery();
     OrderedWindow();
     OrderedRunAhead();
+  OrderedSlotsGrow();
     IndependentReadiness(1);
     IndependentReadiness(2);
     FailureDrainsSiblings();

@@ -293,6 +293,19 @@ void StatesAreMerged() {
   }
 }
 
+// A union of small tables gets few threads. But a function of the host can need long for each row, or wait.
+void FewRowsKeepAllThreads() {
+  Fixture f;
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  const auto contexts = [&](const std::string& call) {
+    const auto query = f.session.Sql("SELECT " + call + " FROM (SELECT x FROM t UNION ALL SELECT x FROM t)");
+    return detail::InputContexts(detail::QueryAccess::Data(query), {});
+  };
+  CHECK(contexts("sum(x)") == 1);
+  CHECK(contexts("acme_sum(x)") == 4);
+  detail::RowsPerContext() = in_tests;
+}
+
 // Counts the rows that the host gets, also those with nulls.
 Aggregate<int64_t> CountingRows(size_t arguments) {
   return {
@@ -796,6 +809,7 @@ void Refusals() {
 int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[]{
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
+      {"FewRowsKeepAllThreads", FewRowsKeepAllThreads},
       {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
       {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
