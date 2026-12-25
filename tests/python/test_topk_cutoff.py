@@ -167,8 +167,8 @@ def test_reads_only_row_groups_that_can_hold_a_winner(tmp_path, order, keys, col
         expected = {"k": keys, "s": [f"value-{i}" for i in rows], "p": [-i for i in rows]}
         assert got.to_pydict() == {name: expected[name] for name in got.column_names}
         assert got.num_rows == 3
-        # Reading p for the winners alone takes a second pass over the file.
-        assert ("Fetch" in [op["name"] for op in result.profile.operators]) == (columns in ("k, p", "*"))
+        # Reading p for the winners alone takes a second pass over the file. It would read s again if that is wanted too.
+        assert ("Fetch" in [op["name"] for op in result.profile.operators]) == (columns == "k, p")
         scan = _scan(result.profile)
         # The best group runs first. The channel holds a batch or two before
         # the top-K reads the first, so a few more groups may start.

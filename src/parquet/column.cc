@@ -311,7 +311,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     skipped_page_ = page.skipped;
     rejected_page_ = entries_rejected_ && page.skipped &&
         (page.encoding == format::Encoding::RLE_DICTIONARY || page.encoding == format::Encoding::PLAIN_DICTIONARY);
-    if (auto* op = ProfileScope::Current(); op && !prefix_ &&
+    if (auto* op = ProfileScope::Current(); op && !prefix_ && !made_up_ &&
         (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
       ProfileSlot::Add(op->op.pages_total, 1);
       if (page.skipped) ProfileSlot::Add(op->op.pages_pruned, 1);
@@ -502,10 +502,15 @@ void ColumnReader::FinishPage(Page page) {
       }
       return;
     }
-    const auto dictionary_bytes = uint64_t(page.num_values) * encoding_.bytes;
+    const auto dictionary_bytes = uint64_t(page.num_values) * (physical_.stored ? physical_.stored : encoding_.bytes);
     if (dictionary_bytes > page_.size()) Invalid("truncated Parquet dictionary");
     dictionary_ = page_.Slice(0, dictionary_bytes);
     dictionary_size_ = page.num_values;
+    if (physical_.stored && dictionary_size_) {
+      auto wide = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * encoding_.bytes);
+      WidenNumbers(type_, {dictionary_.data(), size_t(dictionary_bytes)}, wide.data());
+      dictionary_ = std::move(wide).Freeze();
+    }
     // A decimal dictionary often uses INT64 for precision even when every
     // actual unscaled value fits INT32. Narrow the dictionary once so scans
     // can gather and compare twice as many values per vector. Entries in byte
@@ -628,39 +633,43 @@ void ColumnReader::FinishPage(Page page) {
     string_index_ = 0;
     return;
   }
+  // Of a number in the page.
+  const size_t width = physical_.stored ? physical_.stored : encoding_.bytes;
+  // Puts other values behind the levels, on one lease. So a nullable page can release its input at once.
+  const auto replace = [&](uint32_t present, size_t bytes_each, const auto& fill) {
+    const auto size = uint64_t(levels_bytes) + uint64_t{present} * bytes_each;
+    if (size > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "a Parquet page is too large to read it with a wider type");
+    auto words = MutableBuffer::Allocate(budget_, size);
+    if (levels_bytes) std::memcpy(words.data(), data, levels_bytes);
+    fill(words.data() + levels_bytes);
+    page_ = std::move(words).Freeze();
+    data = reinterpret_cast<const uint8_t*>(page_.data());
+    plain_ = data + levels_bytes;
+    plain_bytes_ = static_cast<int32_t>(size - levels_bytes);
+    if (nullable_ && !page_levels_) {
+      if (legacy_levels_) legacy_levels_ = data;
+      else {
+        const auto prefix = v2 ? page.repetition_bytes : 4;
+        definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
+      }
+    }
+  };
   switch (page.encoding) {
     case format::Encoding::BYTE_STREAM_SPLIT: {
       const auto present = CountPresent(page_left_);
       plain_bytes_ = bytes - levels_bytes;
       if ((v2 && present != page.num_values - page.num_nulls) ||
-          uint64_t(present) * encoding_.bytes != static_cast<uint32_t>(plain_bytes_))
+          uint64_t(present) * width != static_cast<uint32_t>(plain_bytes_))
         Invalid("Parquet BYTE_STREAM_SPLIT size disagrees with definition levels");
       plain_ = data + levels_bytes;
       if (!present) break;
-      auto words = MutableBuffer::Allocate(budget_, bytes);
-      auto* dest = words.data();
-      // Keep levels and transposed values on one lease, so a nullable page
-      // can release its split input as soon as the transpose completes.
-      if (levels_bytes) std::memcpy(dest, data, levels_bytes);
-      const auto* split = plain_;
-      dest += levels_bytes;
-      JoinStreams(split, present, encoding_.bytes, dest);
-      page_ = std::move(words).Freeze();
-      data = reinterpret_cast<const uint8_t*>(page_.data());
-      plain_ = data + levels_bytes;
-      if (nullable_ && !page_levels_) {
-        if (legacy_levels_) legacy_levels_ = data;
-        else {
-          const auto prefix = v2 ? page.repetition_bytes : 4;
-          definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
-        }
-      }
+      replace(present, width, [&](std::byte* dest) { JoinStreams(plain_, present, width, dest); });
       break;
     }
     case format::Encoding::DELTA_BINARY_PACKED:
       if (type_.is_floating() || encoding_.big_endian || encoding_.bytes > 8)
         Invalid("Parquet delta encoding requires integer storage");
-      delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, encoding_.bytes * 8, page.num_values);
+      delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, static_cast<unsigned>(width * 8), page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
         Invalid("Parquet delta count disagrees with V2 null count");
       delta_active_ = true;
@@ -677,6 +686,32 @@ void ColumnReader::FinishPage(Page page) {
       break;
     default:
       throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet data encoding");
+  }
+  if (physical_.stored && !dictionary_indices_) {
+    // From here on, this is a page of the wide type in PLAIN encoding.
+    const auto present = CountPresent(page_left_);
+    const auto narrow = size_t{present} * width;
+    if (delta_active_ && delta_.remaining() != present) Invalid("Parquet delta count disagrees with definition levels");
+    if (!present) {
+      plain_ = data + levels_bytes;
+      plain_bytes_ = 0;
+    } else if (delta_active_) {
+      replace(present, encoding_.bytes, [&](std::byte* dest) {
+        std::array<int32_t, 1024> numbers;
+        for (uint32_t done = 0; done < present;) {
+          const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
+          delta_.Read(part);
+          WidenNumbers(type_, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+          done += static_cast<uint32_t>(part.size());
+        }
+      });
+    } else {
+      if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
+      replace(present, encoding_.bytes, [&](std::byte* dest) {
+        WidenNumbers(type_, {reinterpret_cast<const std::byte*>(plain_), narrow}, dest);
+      });
+    }
+    delta_active_ = false;
   }
   borrowed_ = plain_ && !encoding_.big_endian &&
               std::endian::native == std::endian::little;
