@@ -37,8 +37,8 @@ struct CatalogAccess;
 }
 struct RuntimeOptions {
   std::size_t cpu_threads = 1;
-  // For local files and spilling. Sources, functions and files of the application can wait for as long as they like,
-  // so each of their calls has another thread, which starts when it is needed.
+  // For local files, spilling and an OutputFile. Sources, functions and files that the application reads can wait for as
+  // long as they like, so each of their calls has another thread, which starts when it is needed.
   std::size_t io_threads = 1;
   uint64_t memory_limit = 512 * 1024 * 1024;
   std::filesystem::path spill_directory{};
