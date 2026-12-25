@@ -538,7 +538,7 @@ class Allocation {
   Allocation(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
              std::span<const std::byte> bytes)
       : foreign_ledger_(std::move(ledger)), ledger_(foreign_ledger_.get()), external_owner_(std::move(owner)),
-        data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
+        origin(external_owner_.get()), data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
     if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
     if (bytes.size() != 0 && (external_owner_.use_count() == 0 || !data)) {
       throw EngineError(ErrorCode::Invalid, "imported bytes need an owner and data");
@@ -574,6 +574,7 @@ class Allocation {
   MemoryLedger* const ledger_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   std::shared_ptr<void> external_owner_;
+  const void* origin = this;  // Buffer::Storage
   std::byte* data = nullptr;
   std::size_t size;
   std::size_t alignment_ = 1;
@@ -589,6 +590,11 @@ const std::byte* Buffer::data() const noexcept {
 }
 
 std::size_t Buffer::capacity() const noexcept { return owner_ ? owner_->size : 0; }
+
+Buffer::Storage Buffer::storage() const noexcept {
+  if (!owner_) return {};
+  return {owner_->origin, owner_->data, owner_->size, owner_.use_count() > 1 || owner_->external_owner_.use_count() > 1};
+}
 
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};
@@ -620,6 +626,7 @@ Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
   auto it = owners.find(owner_.get());
   if (it == owners.end()) {
     auto imported = Import(ledger, owner_, {owner_->data, owner_->size});
+    imported.owner_->origin = owner_->origin;
     it = owners.emplace(owner_.get(), std::move(imported)).first;
   }
   return it->second.Slice(offset_, length_);

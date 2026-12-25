@@ -73,11 +73,12 @@ struct TableChanges {
   Table rows;
   std::vector<size_t> columns;  // columns of the table, in order; all of them if there is a new row
   std::vector<bool> updated;    // for each column of the table, whether a change can give a row another value
+  bool join_small = false;      // whether neighboring batches with few rows become one, also if nothing changes there
 };
 // The table with its changes. Rows that stay keep their order, and new ones come behind them. Batches in which
 // nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Neighbors that
-// lose rows are joined, and small ones as well, but no more of those than the statement changes. What would keep an
-// allocation alive of which little is in use is copied. Fails if two changes have the same place.
+// lose rows are joined. A column that would keep an allocation alive of which little is in use is copied. Fails if two
+// changes have the same place.
 Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRunner& run);
 
 // --- UPDATE, DELETE and MERGE --------------------------------------------------
