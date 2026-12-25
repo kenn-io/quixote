@@ -35,7 +35,7 @@ struct SessionState {
   SessionState(uint64_t id, const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit,
                std::shared_ptr<DatabaseCatalog> shared_db = {})
       : id(id), limit(limit), metadata(ledger, sizeof(SessionState)),
-        catalog(std::make_shared<SessionCatalog>(std::move(shared_db))) {}
+        catalog(std::make_shared<SessionCatalog>(std::move(shared_db), ledger)) {}
   uint64_t id;
   uint64_t limit;
   bool closed = false;
@@ -316,6 +316,16 @@ struct RuntimeState : MemoryObserver {
     if (query.published_) return;
     try { throw EngineError(QueryCancelled()); }
     catch (...) { FailLocked(query, std::current_exception()); }
+  }
+
+  std::shared_ptr<QueryBudget> TryReserve(uint64_t bytes) override {
+    std::lock_guard lock(mutex);
+    if (closed || std::ranges::any_of(queries, [](const auto& query) { return query->phase_ == QueryState::Phase::Admission; }))
+      return {};
+    const auto stats = ledger->stats();
+    if (stats.held_bytes >= options.memory_limit || stats.active_reserved_bytes >= options.memory_limit - stats.held_bytes ||
+        bytes > options.memory_limit - stats.held_bytes - stats.active_reserved_bytes) return {};
+    return std::make_shared<QueryBudget>(ledger, bytes);
   }
 
   void AdmitLocked() noexcept {
