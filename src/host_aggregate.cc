@@ -146,7 +146,10 @@ class HostGroupStep {
   ~HostGroupStep() { Release(); }
 
   // Called when nobody needs more results.
-  void Stop() { const Visit visit(*this); }
+  void Stop() {
+    if (settings_.on_visit) settings_.on_visit("stopped");
+    const Visit visit(*this);
+  }
 
   InvokeResult Invoke(QueryState& query, size_t index) {
     const Visit visit(*this);
@@ -168,17 +171,25 @@ class HostGroupStep {
  private:
   bool Ended() const { return output_->stopped || output_->finished; }
   // The query can go on for long after the last result, or after a LIMIT has enough of them. So the last context
-  // that leaves the step after that gives back its memory. Contexts that come later see that it has ended.
+  // that leaves the step after that gives back its memory. It closes the count for that. If another one has come in
+  // since the count was zero, that fails, and the other one tries when it leaves. Who comes in later finds that the
+  // step has ended, which it stays, and does not bring a closed count to zero again.
   class Visit {
    public:
     explicit Visit(HostGroupStep& step) : step_(step) { ++step_.visits_; }
     Visit(const Visit&) = delete;
     Visit& operator=(const Visit&) = delete;
     ~Visit() {
-      if (--step_.visits_ == 0 && step_.Ended() && !step_.released_.exchange(true)) step_.Release();
+      if (--step_.visits_) return;
+      const auto& tell = step_.settings_.on_visit;
+      if (tell) tell("empty");
+      size_t none = 0;
+      if (step_.Ended() && step_.visits_.compare_exchange_strong(none, kClosed)) step_.Release();
+      if (tell) tell("left");
     }
 
    private:
+    static constexpr size_t kClosed = SIZE_MAX / 2;
     HostGroupStep& step_;
   };
   // Destroys the states that are left, and only then frees their places. A state can be in a place of any context.
@@ -600,7 +611,6 @@ class HostGroupStep {
   const std::shared_ptr<OutputState> output_;
   const HostGroupSettings settings_;
   std::atomic<size_t> visits_{0};
-  std::atomic<bool> released_{false};
   std::once_flag started_;
   std::optional<StateMemory> memory_;  // Outlives all states and groups.
   // The places of all states are in here, so this outlives what follows.

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "pipeline.h"
 #include "quixote/aggregate_function.h"
@@ -37,6 +39,9 @@ struct HostGroupSettings {
   uint64_t batch_rows = 0;    // The most rows in one update.
   uint64_t result_bytes = 0;  // The size of the results that a finish is meant to give.
   int merge_in_pairs = 0;     // Whether to merge as for a few groups (1) or as for many (-1).
+  // Called with "empty" when the last context has left the step, before it looks whether the step has ended, with
+  // "left" after that, and with "stopped" when nobody needs more results.
+  std::function<void(std::string_view)> on_visit;
 };
 inline thread_local HostGroupSettings host_group_settings;
 }  // namespace quixote::detail

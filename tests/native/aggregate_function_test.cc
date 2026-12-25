@@ -5,6 +5,7 @@
 // runs both ways and has to give the same rows.
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <iostream>
 #include <list>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -444,6 +446,81 @@ void ALimitEndsTheStates() {
   f.CheckEmpty();
 }
 
+// A state that others can ask about after it is gone.
+struct Living {
+  std::mutex mutex;
+  std::set<const void*> states;
+};
+struct Tracked {
+  explicit Tracked(Living& living) : living(living) {
+    std::lock_guard lock(living.mutex);
+    living.states.insert(this);
+  }
+  Tracked(const Tracked&) = delete;
+  ~Tracked() {
+    std::lock_guard lock(living.mutex);
+    living.states.erase(this);
+  }
+  Living& living;
+};
+
+// A thread leaves the step while no other is in it. Before it looks whether the step has ended, another one comes
+// in and works, and a LIMIT ends the step. The first thread must not free what the other one uses.
+void ALimitWaitsForTheLastThread() {
+  bool reached = false, freed = false;
+  // The threads can also come in another order. Then nothing is shown, and the query runs again.
+  for (int attempt = 0; attempt < 200 && !reached; ++attempt) {
+    Living living;
+    Fixture f;
+    TwoThreads threads(f, 1);
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::set<std::thread::id> reading;
+    std::thread::id leaving, working;
+    bool stopped = false, left = false;
+    detail::host_group_settings = {.merge_in_pairs = -1};
+    detail::host_group_settings.on_visit = [&](std::string_view what) {
+      std::unique_lock lock(mutex);
+      const auto self = std::this_thread::get_id();
+      if (what == "stopped") stopped = true;
+      if (what == "left" && self == leaving) left = true;
+      if (what == "empty" && reading.size() > 1 && !stopped && leaving == std::thread::id{}) {
+        leaving = self;
+        changed.wait(lock, [&] { return stopped; });
+      }
+      changed.notify_all();
+    };
+    f.session.RegisterAggregate("acme_tracked", Aggregate<Tracked>{
+        .arguments = {Type::Int64},
+        .result = Type::Int64,
+        .create = [&](const AggregateRequest&) { return Tracked(living); },
+        .update = [&](const Batch&, AggregateStates<Tracked>) {
+          threads.Updating();
+          std::lock_guard lock(mutex);
+          reading.insert(std::this_thread::get_id());
+        },
+        .merge = [](auto, auto) {},
+        .finish = [&](AggregateStates<const Tracked> states) {
+          std::vector<const void*> mine;
+          for (size_t i = 0; i < states.size(); ++i) mine.push_back(&states[i]);
+          std::unique_lock lock(mutex);
+          if (leaving != std::thread::id{} && working == std::thread::id{}) {
+            working = std::this_thread::get_id();
+            changed.wait(lock, [&] { return left; });
+            reached = true;
+            std::lock_guard look(living.mutex);
+            freed = !std::ranges::all_of(mine, [&](const void* state) { return living.states.contains(state); });
+          }
+          return FixtureBatch(kResult, {Cells(mine.size(), 1)});
+        },
+    });
+    CHECK(f.Run("SELECT id % 6000, acme_tracked(x) FROM many GROUP BY 1 LIMIT 200").num_rows() == 200);
+    detail::host_group_settings = {};
+    CHECK(living.states.empty());
+  }
+  CHECK(reached && !freed);
+}
+
 void MemoryLimit() {
   Fixture f(1 << 20);
   f.session.RegisterAggregate("acme_big", Aggregate<std::pmr::vector<char>>{
@@ -623,7 +700,8 @@ int main(int argc, char** argv) {
       {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
       {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
-      {"ALimitEndsTheStates", ALimitEndsTheStates}, {"StopsEarly", StopsEarly},
+      {"ALimitEndsTheStates", ALimitEndsTheStates}, {"ALimitWaitsForTheLastThread", ALimitWaitsForTheLastThread},
+      {"StopsEarly", StopsEarly},
       {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
       {"WrongResults", WrongResults}, {"Names", Names}, {"Refusals", Refusals}};
   int failed = 0;
