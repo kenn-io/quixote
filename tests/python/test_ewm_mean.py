@@ -78,12 +78,16 @@ def test_nanoseconds_are_subtracted_exactly():
     close(result["mean"].to_pylist(), [0.0, 1 / 1.5])
 
 
+@pytest.mark.parametrize("nulls_from", [0, 15_000, 30_000])
 @pytest.mark.parametrize("threads", [1, 8])
-def test_many_series_beside_other_functions(threads):
+def test_many_series_beside_other_functions(threads, nulls_from):
+    """Chunks before `nulls_from` have no bitmap of nulls. With none at all, the column cannot have nulls either."""
     pick = random.Random(5)
-    rows = [(pick.randrange(300), pick.randrange(10**6), pick.choice([None, pick.gauss(0, 1), pick.gauss(0, 1)])) for _ in range(30_000)]
-    table = pa.table({"n": range(len(rows)), "k": [r[0] for r in rows], "t": [r[1] for r in rows],
-                      "x": pa.array([r[2] for r in rows], pa.float64())})
+    rows = [(pick.randrange(300), pick.randrange(10**6), pick.choice([None, 0.5, -2.0] if n >= nulls_from else [pick.gauss(0, 1)])) for n in range(30_000)]
+    chunks = [pa.array([r[2] for r in rows[at:at + 5000]], pa.float64()) for at in range(0, len(rows), 5000)]
+    assert [chunk.buffers()[0] is None for chunk in chunks] == [at < nulls_from for at in range(0, len(rows), 5000)]
+    fields = [pa.field("n", pa.int64()), pa.field("k", pa.int64()), pa.field("t", pa.int64()), pa.field("x", pa.float64(), nullable=nulls_from < len(rows))]
+    table = pa.table([pa.array(range(len(rows))), pa.array([r[0] for r in rows]), pa.array([r[1] for r in rows]), pa.chunked_array(chunks)], schema=pa.schema(fields))
     session = qe.Session(qe.Runtime(cpu_threads=threads))
     x = qe.col("x")
     result = session.from_arrow(table).window(
