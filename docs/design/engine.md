@@ -320,6 +320,11 @@ outstanding read; only its resulting Cancelled exception is suppressed during
 this successful upstream stop. Other accepted-work failures retain the shared
 first-error policy. C Stream has no interruption callback: an in-flight foreign
 get_next must return before drain can finish, as for explicit cancellation.
+A sink that writes a file therefore starts its last step, which puts the file in
+place, with `QueryState::StartPublish`. It runs once no other task of the query
+runs or is ready to, so a query that reports an error has not replaced a file.
+Only putting the file in place has to wait. A writer that has long work left at
+the end, such as encoding its last rows, does that before, with `StartIO`.
 
 Keep decode batch size, kernel vector size and scheduling quantum independent.
 Start from the qualified 32K-row research setting, then measure their effects

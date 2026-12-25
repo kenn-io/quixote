@@ -70,6 +70,7 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
     std::once_flag begun;
     std::vector<std::atomic<bool>> through(contexts);
     std::atomic<size_t> left = contexts;
+    bool heard = false;  // One wake said both that a batch is there and that the join has ended.
     std::shared_ptr<BudgetState> budget;
     const auto query = RuntimeAccess::Start(session, [&, join = std::move(join)](QueryState& state, size_t index) {
       std::call_once(begun, [&] {
@@ -80,7 +81,7 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
       const auto result = join(state, index);
       {
         std::lock_guard lock(output->mutex);
-        if (output->batch) output->sink_wake = false;
+        if (output->batch && output->sink_wake.exchange(false) && output->finished) heard = true;
         while (const auto batch = output->TakeBatch())
           for (const auto& value : Values(Table::FromBatches(batch->schema(), {*batch}), 2)) values.push_back(value);
       }
@@ -93,7 +94,7 @@ void Join(size_t contexts, uint64_t used, const Freed& freed, const std::functio
     catch (...) { error = std::current_exception(); }
     budget->ReleaseWorking(used);
     CHECK((values == std::vector<Cell>{30, 10}));
-    CHECK(error || (output->finished && output->sink_wake));
+    CHECK(error || (output->finished && (output->sink_wake || heard)));
   }
   CHECK(calls == 1);
   CHECK(runtime->stats().working_live_bytes == 0);

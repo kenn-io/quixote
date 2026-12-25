@@ -5,6 +5,7 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "table_function.h"
 #include "shared_subplan.h"
@@ -251,6 +252,16 @@ struct RuntimeState : MemoryObserver {
       io_ready.Append(query, &QueryState::io_link_);
       query.io_queued_ = true;
     }
+  }
+
+  // Queues the last step of a query once nothing else of it runs or is ready to. Contexts that wait stay so, since
+  // only a task of the query could wake them.
+  void QueuePublishLocked(QueryState& query) noexcept {
+    if (query.publisher_ == SIZE_MAX || query.phase_ != QueryState::Phase::Active || query.pending_ ||
+        query.cpu_ready_ || query.io_ready_) return;
+    query.publisher_ = SIZE_MAX;
+    ++query.io_ready_;
+    RefreshIo(query);
   }
 
   static void UpdateReadyCount(QueryState& query, bool before, bool after) noexcept {
@@ -508,6 +519,7 @@ struct RuntimeState : MemoryObserver {
           lock.lock();
         }
         --query->pending_;
+        QueuePublishLocked(*query);
         return;
       }
       const bool accepted = executor->Submit(std::move(task));
@@ -577,6 +589,7 @@ struct RuntimeState : MemoryObserver {
     --io_inflight;
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
+    QueuePublishLocked(*query);
     Pump(lock, &io_inflight);
   }
 
@@ -676,6 +689,7 @@ struct RuntimeState : MemoryObserver {
                      !context.io_pending && !context.io_running)
       task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
     if (can_handoff) next = ClaimCpuDirectLocked();
+    QueuePublishLocked(*query);
     Pump(lock, cpu_task ? &cpu_inflight : &io_inflight);
     return next;
   }
@@ -736,7 +750,7 @@ struct RuntimeState : MemoryObserver {
         auto& query = *io_ready.first;
         RemoveIo(query);
         std::size_t index = 0;
-        while (index < query.context_count_ && !(*query.contexts_)[index].io_pending) ++index;
+        while (index < query.context_count_ && (!(*query.contexts_)[index].io_pending || index == query.publisher_)) ++index;
         if (query.stream_reads_queued_) LaunchStreamReadLocked(*query.registry_position_);
         else if (index == query.context_count_) {
           try { throw EngineError(ErrorCode::Internal, "runnable I/O query has no pending context"); }
@@ -1053,7 +1067,10 @@ void QueryState::Wake() noexcept {
   runtime_->PumpTasksLocked(lock);
 }
 
-void QueryState::StartIO(std::size_t index, std::function<void()> body) {
+void QueryState::StartIO(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), false); }
+void QueryState::StartPublish(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), true); }
+
+void QueryState::QueueIO(std::size_t index, std::function<void()> body, bool publish) {
   std::unique_lock lock(runtime_->mutex);
   if (phase_ == Phase::Stopping || phase_ == Phase::Finalizing || phase_ == Phase::Done) return;
   if (!contexts_ || index >= contexts_->size()) throw EngineError(ErrorCode::Invalid, "invalid context");
@@ -1065,6 +1082,12 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
   context.io = std::move(body);
   context.io_pending = true;
   IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
+  if (publish) {
+    // This context still runs. When its task ends, and with each one after it, QueuePublishLocked looks again.
+    if (publisher_ != SIZE_MAX) throw EngineError(ErrorCode::Internal, "query publishes twice");
+    publisher_ = index;
+    return;
+  }
   ++io_ready_;
   runtime_->RefreshIo(*this);
   QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
@@ -1085,6 +1108,10 @@ std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
   return index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
 }
 
+bool QueryState::IsLastTask() const noexcept {
+  std::lock_guard lock(runtime_->mutex);
+  return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
+}
 bool QueryState::HasOutstandingIO(std::size_t index) const {
   if (index >= context_count_ || (index >= 64 && !extra_io_ready_.load(std::memory_order_acquire))) return false;
   const auto& word = index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
@@ -1458,6 +1485,17 @@ void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Ty
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
+
+void Session::RegisterAggregate(std::string name, AggregateFunction function) {
+  auto& any = function.any_;
+  if (any.arguments.empty()) throw EngineError(ErrorCode::Invalid, "an aggregate function needs at least one argument");
+  if (!any.create || !any.update || !any.merge || !any.finish)
+    throw EngineError(ErrorCode::Invalid, "an aggregate function needs create, update, merge and finish");
+  sql::CheckFunctionName(*this, name);
+  state_->catalog->RegisterAggregate({std::move(name), std::move(any)});
+}
+
+bool Session::UnregisterAggregate(std::string_view name) { return state_->catalog->UnregisterAggregate(name); }
 
 void Session::RegisterTableFunction(std::string name, TableFunction function) {
   sql::CheckFunctionName(*this, name);
