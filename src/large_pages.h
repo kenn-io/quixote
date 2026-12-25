@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 
 // A program can ask Linux for pages of 2 MiB. If no free block of that size is left, Linux by default
 // stops the thread that touches the memory and moves other pages until there is one. That can take a
@@ -58,33 +60,51 @@ inline bool LargePagesOnRequest(std::string_view enabled) { return enabled.find(
 // into the free blocks once more, whether it is touched by now or not. Another process does not see what this
 // one has asked for and not touched yet. So each takes at most half of the free blocks: two that start at the
 // same moment then have enough, and more than two can still have to wait.
+//
+// A child of fork() inherits this as another thread was just changing it. So it has no lock that could stay
+// taken and nothing to destroy.
 class LargePageAccount {
  public:
+  static constexpr std::size_t kMostBlocks = 1024;  // Any further block does not ask.
   // Returns how many of the bytes the block at `data` can ask for if `free` bytes are in free large blocks.
   // That can be only the first part of them, but not less than any block asks for.
   uint64_t Take(const void* data, uint64_t bytes, uint64_t free) noexcept {
     const auto room = free / 2;
-    std::lock_guard lock(mutex_);
-    const auto taken = std::min(bytes, room - std::min(room, asked_)) & ~(kLargePage - 1);
-    if (taken < std::min(bytes, kLargePagesFrom)) return 0;
-    try { blocks_.emplace(data, taken); } catch (...) { return 0; }
-    asked_ += taken;
-    return taken;
+    auto asked = asked_.load(std::memory_order_relaxed);
+    uint64_t taken;
+    do {
+      taken = std::min(bytes, room - std::min(room, asked)) & ~(kLargePage - 1);
+      if (taken < std::min(bytes, kLargePagesFrom)) return 0;
+    } while (!asked_.compare_exchange_weak(asked, asked + taken, std::memory_order_relaxed));
+    for (auto& block : blocks_) {
+      const void* none = nullptr;
+      if (block.data.load(std::memory_order_relaxed) ||
+          !block.data.compare_exchange_strong(none, data, std::memory_order_acquire, std::memory_order_relaxed)) continue;
+      block.bytes = taken;
+      return taken;
+    }
+    asked_.fetch_sub(taken, std::memory_order_relaxed);
+    return 0;
   }
   // Before the block is freed. Returns for how many bytes it has asked.
   uint64_t GiveBack(const void* data) noexcept {
-    std::lock_guard lock(mutex_);
-    const auto block = blocks_.find(data);
-    if (block == blocks_.end()) return 0;
-    const auto taken = block->second;
-    asked_ -= taken;
-    blocks_.erase(block);
-    return taken;
+    for (auto& block : blocks_) {
+      if (block.data.load(std::memory_order_relaxed) != data) continue;
+      const auto taken = block.bytes;
+      block.data.store(nullptr, std::memory_order_release);
+      asked_.fetch_sub(taken, std::memory_order_relaxed);
+      return taken;
+    }
+    return 0;
   }
 
  private:
-  std::mutex mutex_;  // Taken twice for each block of at least kLargePagesFrom bytes, and for a moment only.
-  std::map<const void*, uint64_t> blocks_;
-  uint64_t asked_ = 0;
+  struct Block {
+    std::atomic<const void*> data{nullptr};
+    uint64_t bytes = 0;  // Belongs to whoever owns the block of memory.
+  };
+  std::array<Block, kMostBlocks> blocks_;
+  std::atomic<uint64_t> asked_{0};
 };
+static_assert(std::is_trivially_destructible_v<LargePageAccount>);
 }  // namespace quixote::detail

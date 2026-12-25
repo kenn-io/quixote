@@ -487,8 +487,7 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
 // the caller then calls MakeRoom.
 bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void* ptr,
                  std::size_t bytes, std::size_t alignment) noexcept {
-  // A forked child may find the lock taken for ever.
-  if (bytes >= kLargePagesFrom && !ledger.IsForkedChild()) ForgetLargePages(ledger, ptr);
+  if (bytes >= kLargePagesFrom) ForgetLargePages(ledger, ptr);
   auto* const pages = ledger.pages.get();
   const bool kept = pages && pages->Owns(ptr);
   if (kept) pages->Free(ptr, bytes);

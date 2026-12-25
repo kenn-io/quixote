@@ -524,6 +524,22 @@ void LargePagesAreAskedForOnce() {
   // Whole large pages only, and no small part of a block.
   CHECK(account.Take(&blocks[0], 100 * MiB, 83 * MiB) == 40 * MiB && account.GiveBack(&blocks[0]) == 40 * MiB);
   CHECK(account.Take(&blocks[0], 100 * MiB, 40 * MiB) == 0);
+
+  // Many threads at once, which also free some while there is room. The table is full at the end.
+  constexpr std::size_t kMost = LargePageAccount::kMostBlocks;
+  std::vector<char> many(kMost + 1);
+  const auto take = [&](std::size_t i) { return account.Take(&many[i], 32 * MiB, UINT64_MAX) == 32 * MiB; };
+  std::vector<std::thread> threads;
+  for (std::size_t t = 0; t < 4; ++t)
+    threads.emplace_back([&, t] {
+      for (std::size_t i = t; i < kMost; i += 4) {
+        CHECK(take(i));
+        if (i < kMost / 2 && i % 3 == 0) CHECK(account.GiveBack(&many[i]) == 32 * MiB && take(i));
+      }
+    });
+  for (auto& thread : threads) thread.join();
+  CHECK(!take(kMost));
+  CHECK(account.GiveBack(&many[7]) == 32 * MiB && take(kMost));
 }
 
 void LargeResourceHandoff() {
