@@ -232,8 +232,9 @@ def test_only_the_length_of_a_text_that_is_searched(one_thread, tmp_path, encodi
 
 def test_one_long_entry_of_which_only_the_length_is_read(one_thread, tmp_path):
     n = 1024
-    path = write(tmp_path / "t.parquet", lambda i: "a" * (1 << 20), n)
-    got = run(one_thread, "SELECT octet_length(s) AS x FROM t WHERE length(s) > 5", path)
+    entry = pa.DictionaryArray.from_arrays(pa.array([0] * n, pa.int32()), ["a" * (1 << 20)])
+    pq.write_table(pa.table({"s": entry}), tmp_path / "t.parquet")
+    got = run(one_thread, "SELECT octet_length(s) AS x FROM t WHERE length(s) > 5", tmp_path / "t.parquet")
     assert rows(got) == [(1 << 20,)] * n and len(got) < 10
 
 
@@ -242,7 +243,7 @@ def test_long_entries_after_a_cheap_dictionary(one_thread, tmp_path):
     make = lambda i: "x" if i < 8 * GROUP else f"{i % 32:04}" * 256
     path = write(tmp_path / "t.parquet", make, 9 * GROUP)
     got = run(one_thread, "SELECT i FROM t WHERE repeat(s, 1024) LIKE '%0001%'", path)
-    assert [i for i, in rows(got)] == [i for i in range(8 * GROUP, 9 * GROUP) if i % 32 == 1]
+    assert [i for i, in rows(got)] == [i for i in range(8 * GROUP, 9 * GROUP) if "0001" in make(i)]
 
 
 def test_a_condition_that_makes_long_texts_of_the_entries(runtime, tmp_path):
