@@ -196,6 +196,8 @@ enum class Op {
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
+// Whether the result of a window function comes from the rows of its frame alone, whatever row it is for.
+bool ReadsFrame(Op op);
 // The reduction that a distinct aggregate applies to each distinct value.
 inline Op BaseAggregateOp(Op op) {
   switch (op) {
@@ -455,10 +457,17 @@ BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partition
                      const std::vector<SortKey>& order, std::span<const FramedExpressions> calls);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
+// Whether computing the expression can fail on a row.
+bool CanFailOnAnyRow(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
 class TopKCutoff;
+// What an aggregate without groups needs to know of a column.
+struct SummaryNeed {
+  bool extremes = false;  // The least and the greatest value.
+  bool count = false;     // How many values are not NULL.
+};
 struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
@@ -481,6 +490,8 @@ struct ScanProjection {
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
+  // One for each output if nothing else is needed of any. The scan may then skip rows and say this about them instead.
+  std::vector<SummaryNeed> summaries;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

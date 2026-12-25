@@ -13,23 +13,36 @@
 #include "value.h"
 
 namespace quixote {
+namespace {
+// The position of a parameter by its name, in any ASCII case.
+size_t Find(const std::vector<std::string>& names, std::string_view parameter) {
+  for (size_t i = 0; i < names.size(); ++i)
+    if (detail::FoldAscii(names[i]) == detail::FoldAscii(parameter)) return i;
+  std::string known;
+  for (const auto& name : names) known += (known.empty() ? "" : ", ") + name;
+  throw EngineError(ErrorCode::Invalid, "the table function has no parameter '" + std::string(parameter) + "', only: " + known);
+}
+}  // namespace
+
 Query detail::TableFunctionAccess::Bind(const BindContext& context, const TableFunction& function,
-                                        std::vector<Value> arguments) {
+                                        const TableFunctionArguments& arguments) {
   auto data = std::make_shared<TableFunctionCallData>();
-  for (const auto& parameter : function.parameters) data->names.push_back(parameter.name);
-  data->arguments = std::move(arguments);
+  for (size_t i = 0; i < arguments.size(); ++i) {
+    const auto& parameter = function.parameters[i];
+    data->names.push_back(parameter.name);
+    data->arguments.push_back(arguments[i].value_or(Value::Null(parameter.type)));
+    data->given.push_back(arguments[i].has_value());
+  }
   return function.bind(context, TableFunctionCall(std::move(data)));
 }
 
 std::span<const Value> TableFunctionCall::arguments() const noexcept { return data_->arguments; }
 
 const Value& TableFunctionCall::operator[](std::string_view parameter) const {
-  for (size_t i = 0; i < data_->names.size(); ++i)
-    if (detail::FoldAscii(data_->names[i]) == detail::FoldAscii(parameter)) return data_->arguments[i];
-  std::string known;
-  for (const auto& name : data_->names) known += (known.empty() ? "" : ", ") + name;
-  throw EngineError(ErrorCode::Invalid, "the table function has no parameter '" + std::string(parameter) + "', only: " + known);
+  return data_->arguments[Find(data_->names, parameter)];
 }
+
+bool TableFunctionCall::given(std::string_view parameter) const { return data_->given[Find(data_->names, parameter)]; }
 }  // namespace quixote
 
 namespace quixote::sql {
@@ -146,6 +159,7 @@ void CheckTableFunction(const std::string& name, const TableFunction& function) 
   };
   if (!function.bind) refuse("its bind function is missing");
   std::set<std::string> names;
+  const TableFunctionParameter* optional = nullptr;  // the first one
   for (const auto& parameter : function.parameters) {
     if (!IsPlainName(parameter.name))
       refuse("the name of a parameter has letters, digits and underscores, and does not start with a digit: '" +
@@ -154,6 +168,10 @@ void CheckTableFunction(const std::string& name, const TableFunction& function) 
       refuse("two parameters have the name '" + parameter.name + "'");
     if (parameter.type.is_nested())
       refuse("parameter '" + parameter.name + "' cannot have the type " + parameter.type.ToString());
+    // Otherwise the first value of a call could go to an optional parameter while a required one has none.
+    if (parameter.optional && !optional) optional = &parameter;
+    if (!parameter.optional && optional)
+      refuse("parameter '" + parameter.name + "' is required, so it cannot follow the optional '" + optional->name + "'");
   }
 }
 
@@ -163,34 +181,76 @@ std::shared_ptr<const detail::HostTableFunction> FindTableFunction(const Planner
   return found == st.catalog.table_functions->end() ? nullptr : found->second;
 }
 
-std::optional<std::vector<Value>> TableFunctionArguments(PlannerState& st, const std::string& name,
-                                                         const TableFunction& function, const TableRefAst& ref) {
+namespace {
+bool HasName(const TableRefAst& ref, size_t argument) {
+  return argument < ref.arg_names.size() && !ref.arg_names[argument].text.empty();
+}
+
+// Which argument of a call each parameter gets, or nothing for one that the call leaves out.
+std::vector<std::optional<size_t>> ArgumentOfEach(const std::string& what, const std::vector<TableFunctionParameter>& parameters,
+                                                  const TableRefAst& ref) {
+  const auto count = [](size_t n) { return std::to_string(n) + (n == 1 ? " argument" : " arguments"); };
+  std::vector<std::optional<size_t>> arguments(parameters.size());
+  for (size_t i = 0; i < ref.func_args.size(); ++i) {
+    auto place = i;
+    if (HasName(ref, i)) {
+      const auto& name = ref.arg_names[i];
+      const auto found = std::ranges::find(parameters, detail::FoldAscii(name.text),
+                                           [](const auto& parameter) { return detail::FoldAscii(parameter.name); });
+      if (found == parameters.end()) {
+        std::string known;
+        for (const auto& parameter : parameters) known += (known.empty() ? ", only: " : ", ") + parameter.name;
+        Fail(name.pos, what + " has no parameter '" + name.text + "'" + known);
+      }
+      place = static_cast<size_t>(found - parameters.begin());
+      if (arguments[place]) Fail(name.pos, what + " gets '" + found->name + "' twice");
+    } else if (i >= parameters.size()) {
+      const bool optional = !parameters.empty() && parameters.back().optional;
+      Fail(ref.pos, what + " takes " + (optional ? "at most " : "") + count(parameters.size()) + ", got " +
+                        std::to_string(ref.func_args.size()));
+    }
+    arguments[place] = i;
+  }
+  std::string missing;
+  for (size_t p = 0; p < parameters.size(); ++p)
+    if (!arguments[p] && !parameters[p].optional) missing += (missing.empty() ? "'" : ", '") + parameters[p].name + "'";
+  if (!missing.empty()) Fail(ref.pos, what + " requires a value for " + missing);
+  return arguments;
+}
+}  // namespace
+
+std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, const std::string& name,
+                                                              const TableFunction& function, const TableRefAst& ref) {
   const auto what = "table function '" + name + "'";
-  const auto& parameters = function.parameters;
   const auto& args = ref.func_args;
-  // Checked before their number: a named argument can stand anywhere.
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto& arg = args[i];
+    // `size = 3` compares, also where an argument may be a column one day. But CURRENT_DATE = ... can be meant so.
+    if (!HasName(ref, i) && arg.kind == ExprKind::Binary && arg.text == "=" && arg.args[0].kind == ExprKind::Column &&
+        arg.args[0].qualifier.empty() && !IsStandaloneExpr(arg.args[0], true))
+      Fail(arg.pos, what + ": write " + arg.args[0].text + " => ... to give an argument by name");
+  }
+  const auto arguments = ArgumentOfEach(what, function.parameters, ref);
   for (const auto& arg : args) {
-    // But CURRENT_DATE = ... compares.
-    if (arg.kind == ExprKind::Binary && arg.text == "=" && arg.args[0].kind == ExprKind::Column && arg.args[0].qualifier.empty() &&
-        !IsStandaloneExpr(arg.args[0], true))
-      Fail(arg.pos, what + " takes its arguments by position; named arguments are not supported", ErrorCode::NotImplemented);
     if (IsStandaloneExpr(arg, true)) continue;
     Fail(arg.pos, what + (ContainsSubquery(arg) ? " cannot take a subquery as an argument"
                                                 : " requires constant arguments, not columns, aggregates or window functions"),
          ErrorCode::NotImplemented);
   }
-  if (args.size() != parameters.size())
-    Fail(ref.pos, what + " requires " + std::to_string(parameters.size()) + (parameters.size() == 1 ? " argument" : " arguments") +
-                      ", got " + std::to_string(args.size()));
 
   bool all_known = true;
-  std::vector<Value> values;
-  for (size_t i = 0; i < args.size(); ++i) {
-    const auto& type = parameters[i].type;
-    const auto pos = args[i].pos;
-    const auto takes = what + " takes " + type.ToString() + " for '" + parameters[i].name + "', ";
+  detail::TableFunctionArguments values(function.parameters.size());
+  // In the order of the declaration. The first use of a parameter of the statement decides its type, and that
+  // must not depend on how the call is written.
+  for (size_t p = 0; p < values.size(); ++p) {
+    if (!arguments[p]) continue;
+    const auto& parameter = function.parameters[p];
+    const auto& type = parameter.type;
+    const auto& arg = args[*arguments[p]];
+    const auto pos = arg.pos;
+    const auto takes = what + " takes " + type.ToString() + " for '" + parameter.name + "', ";
     const auto refs_before = st.param_refs_seen;
-    auto value = BindExpr(st, args[i], {}, nullptr, nullptr, type);
+    auto value = BindExpr(st, arg, {}, nullptr, nullptr, type);
     // An argument with a parameter that has no value yet has a type, but no value either.
     const bool known = st.param_refs_seen == refs_before;
     if (known && !value.is_untyped_null && !value.type.is_nested()) value.expr = Evaluate(st, what, value, pos);
@@ -206,7 +266,7 @@ std::optional<std::vector<Value>> TableFunctionArguments(PlannerState& st, const
     if (!converted)
       Fail(pos, takes + "which cannot hold " + value.type.ToString() + " " + ValueOf(value.expr).ToString() +
                     " exactly; use CAST", ErrorCode::Type);
-    values.push_back(*converted);
+    values[p] = *converted;
   }
   if (!all_known) return std::nullopt;
   return values;
