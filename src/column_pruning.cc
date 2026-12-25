@@ -5,6 +5,7 @@
 #include "window.h"
 #include "iterate.h"
 #include "host_function.h"
+#include "timeseries/window_join.h"
 #include <algorithm>
 #include <cstdint>
 #include <set>
@@ -145,7 +146,8 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
     case StageKind::Project: {
       CollectRefs(stage.predicates, in);
       for (size_t i = 0; i < stage.values.size(); ++i) {
-        if (!kept[i] && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
+        // Reading keys fails only if the values are too many for one batch, which matters only if they are read.
+        if (!kept[i] && stage.values[i]->op != Op::DecodeKey && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
         if (kept[i]) VisitColumnRefs(*stage.values[i], [&](size_t c) { in[c] = 1; });
       }
       break;
@@ -618,6 +620,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       new_join->asof = join.asof;
       new_join->asof->left_time = lmap.slots[join.asof->left_time];
       new_join->asof->right_time = rmap.slots[join.asof->right_time];
+      if (join.asof->aggregates) new_join->asof->aggregates = KeepAggregates(*join.asof->aggregates, rmap.cols);
     }
 
     if (!join.combined.fields.empty()) {

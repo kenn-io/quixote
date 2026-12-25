@@ -18,6 +18,7 @@ class Decoder {
   void StartLiteral(size_t length);
   void StartCopy(size_t length, size_t distance);
   void SnappyTag();
+  void SnappyTags(size_t& quantum);
   void Lz4Sequence();
   std::span<const std::byte> input_;
   std::span<std::byte> output_;

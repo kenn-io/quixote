@@ -39,9 +39,10 @@ if a file it needs was rewritten, replaced or deleted after you built the query,
 or if a file is rewritten in place while the query reads it. To update a file
 that others may be reading, write a new one and rename it over the old one. A
 running query then finishes with the old rows or raises the error, but it never
-mixes the two. To read the new file, build the query again. A name registered
-with a path does that for every statement. One registered with
-`scan_parquet(...)` keeps the files it was built with.
+mixes the two. One change can go unnoticed: a file without rows that got some, if a
+`LIMIT` ends the query before it looks at that file again. To read the new file,
+build the query again. A name registered with a path does that for every statement.
+One registered with `scan_parquet(...)` keeps the files it was built with.
 
 Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if
@@ -56,6 +57,103 @@ it. To replace an existing destination, pass `overwrite=True`.
 
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.
+
+A C++ program can also read a file whose bytes it has in memory, for example after a
+download. Pass a list of `ParquetFile`. Each entry is a path or a file from `MemoryFile`:
+
+```cpp
+auto bytes = std::make_shared<const std::vector<std::byte>>(Download(url));
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet"},
+    {.file = quixote::MemoryFile(*bytes, bytes, url)}}));
+```
+
+The second argument of `MemoryFile` owns the bytes, and each query made from the file keeps
+it alive. The bytes do not count toward `memory_limit` and appear in
+`MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
+it is written: no directory and no pattern.
+
+An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
+write a file again when they delete a few of its rows. They keep the positions of these rows:
+
+```cpp
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet", .hidden = {{0, 3}, {17, 18}}}}));  // Rows 0 to 2, and 17.
+```
+
+Rows count from 0 in each file, and the end of a range is not in it. The ranges are in order
+and do not overlap. A query gives what it would give if the file did not have these rows. A value
+that cannot be cast does no harm in such a row, and the row counts of `EXPLAIN ANALYZE` and of
+a profile leave them out. Each range takes 16 bytes of memory, so a million single rows take
+16 MB. This memory does not count toward `memory_limit`.
+
+The files of such a table are from different times. A column may have had another name when an
+old file was written, or a column that was dropped may have had this name. So name the columns
+of the table and give each its field ID:
+
+```cpp
+session.RegisterQuery("sales", quixote::ScanParquet(session, files, {.columns = {
+    {.name = "id", .type = quixote::Type::Int64, .field_ids = {1}},
+    {.name = "price", .type = quixote::Type::Float64, .field_ids = {9}}}}));
+```
+
+Quixote looks for the IDs in each file and does not care about the names there. A file that has
+no IDs is an error and never a guess. A struct, list or map also needs the IDs of the fields
+inside it: a list has one for its items, and a map has one for its keys and one for its values.
+If you leave out all IDs, the names find the columns. With `columns`, the list of files can be
+empty: the table has no rows then.
+
+Some files of such a table can have no IDs, because another program wrote them before they came
+into the table. The catalog knows what their names mean, and you pass that on with the file:
+
+```cpp
+auto ids = std::make_shared<const quixote::ParquetFieldIds>(
+    quixote::ParquetFieldIds{.by_name = {{{"id"}, 1}, {{"cost"}, 9}}});
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet"}, {.path = "from-spark.parquet", .field_ids = ids}}, {.columns = {
+    {.name = "id", .type = quixote::Type::Int64, .field_ids = {1}},
+    {.name = "price", .type = quixote::Type::Float64, .field_ids = {9}}}}));
+```
+
+This is the name mapping of Iceberg, and it only counts for files without any ID. A mapping of
+DuckLake also counts for files whose own IDs mean something else. Set `.always = true` for it.
+A field that is not in the mapping is no column of the table. The path of a field inside a
+struct has several names, such as `{"address", "city"}`. If the file has a value in `values`
+(see below) for a column that only the mapping finds, that value counts.
+
+A column can be younger than a file. Say with `missing` which value the rows of such a file
+have. If the value is another one for each file, as with the partitions of Hive and of most
+Delta tables, give it with the file:
+
+```cpp
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "country=PT/1.parquet", .values = {{"country", quixote::Value::Utf8("PT")}}},
+    {.path = "country=NZ/1.parquet", .values = {{"country", quixote::Value::Utf8("NZ")}}}}, {.columns = {
+    {.name = "id", .type = quixote::Type::Int64},
+    {.name = "country", .type = quixote::Type::Utf8},
+    {.name = "discount", .type = quixote::Type::Float64, .missing = quixote::Value::Float64(0.0)}}}));
+```
+
+`quixote::Value::Null(type)` stands for NULL. A file that has the column gives its own values,
+unless only a mapping by name finds it there. A file without a column that has no value either
+is an error. A condition on such a column, such as `country = 'PT'`, skips the other files
+without reading their rows. A text can have up to 1 MiB. A struct, list or map cannot be
+missing yet.
+
+A column can also have got a wider type. An older file may have a narrower one if every value
+fits without a decision:
+
+| In the table | In a file |
+| --- | --- |
+| `Int64`, `Int32`, `Int16` | a signed integer with fewer bits |
+| `UInt64`, `UInt32`, `UInt16` | an unsigned integer with fewer bits |
+| `Float64` | `Float32` |
+| `Decimal128(p, s)` | a decimal with fewer digits and the same scale `s` |
+
+This holds for the fields of a struct, list or map too. Any other type is an error, such as a
+date where the table has a timestamp. Scan such files on their own and cast the column.
+
+This part of the interface is experimental.
 
 ## Supported files
 
@@ -78,7 +176,7 @@ query memory limit. Reduce the row group size when writing very large values.
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MICROS) or legacy TIMESTAMP_MICROS | TIMESTAMP(MICROS), preserving the UTC flag |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | TIMESTAMP(MICROS), preserving the UTC flag. Cast other units first: `CAST(t AS TIMESTAMP)` drops the digits after microseconds. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
@@ -112,6 +210,12 @@ files are unsupported.
   group whose latest date is too early. Quixote writes these statistics for
   every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- Bounds of a text also decide conditions on its beginning, such as
+  `left(code, 2) = '17'`. For `substr(name, start, length)`, the smallest and
+  the largest text have to agree on all characters before `start`.
+- If the statistics show that a filter is true for every row that the other
+  filters leave, the scan drops it. It then reads the column only if the query
+  needs it elsewhere, and a damaged page in it stays unnoticed.
 - Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
   A cut minimum is a prefix of the value. A cut maximum is a prefix whose end is
   raised, so it still sorts after the value. If one row group has no such prefix,

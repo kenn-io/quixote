@@ -65,12 +65,23 @@ inline bool InternedGroupKey(Type type) {
   return type.has_byte_offsets() || (type.id() == TypeId::Decimal128 && type.precision() > 18);
 }
 
+// The strings that a text key's dictionary entries have in the pool of a state. A row looks its entry up here, and
+// only the first row of an entry hashes and compares the text.
+struct EntryStrings {
+  explicit EntryStrings(std::pmr::memory_resource* r) : ids(r) {}
+  // The address of a dictionary can be that of an earlier one, but a weak pointer tells them apart, and does not
+  // keep the text of one that the scan is done with.
+  std::weak_ptr<const NestedColumns> dictionary;
+  std::pmr::vector<uint32_t> ids;  // From one; zero for an entry that no row had yet.
+};
+
 struct GroupScratch {
-  explicit GroupScratch(std::pmr::memory_resource* r) : keys(r), valid(r), hashes(r), ids(r) {}
+  explicit GroupScratch(std::pmr::memory_resource* r) : keys(r), valid(r), hashes(r), ids(r), entries(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
   std::pmr::vector<uint32_t> ids;
+  std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
 };
 
 // A context can defer grouping high-cardinality integer rows until replay.

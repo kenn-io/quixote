@@ -93,7 +93,7 @@ def test_spilled_join_rebuilds_partitions_between_probes(tmp_path, workers, n, l
 
 def test_shared_set_operations_and_window_have_deterministic_profiles():
     with qe.Runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
-        values = session.from_arrow(pa.record_batch({"k": [1, 1, 2, 3]}))
+        values = session.from_arrow(pa.record_batch({"k": [1, 1, 2, 3] * 20_000}))  # enough for three threads
         subset = values.filter(qe.col("k") < 3)
         combined = values.intersect(subset).union_all(values.except_(subset))
         query = combined.window(qe.row_number().alias("n"), order_by=["k"])

@@ -293,6 +293,7 @@ void WritesAreRefused() {
   for (const std::string sql : {
            "INSERT INTO feedback.public.reviews VALUES (1, 1)", "UPDATE feedback.public.reviews SET rating = 1",
            "DELETE FROM feedback.public.reviews", "CREATE TABLE feedback.public.x AS SELECT 1 AS a",
+           "MERGE INTO feedback.public.reviews r USING feedback.public.reviews s ON r.id = s.id WHEN MATCHED THEN DELETE",
            "CREATE TABLE IF NOT EXISTS feedback.temp.x AS SELECT 1 AS a", "CREATE VIEW feedback.public.v AS SELECT 1 AS a",
            "CREATE TEMP VIEW feedback.public.v AS SELECT 1 AS a", "DROP TABLE feedback.public.reviews",
            "DROP TABLE IF EXISTS FEEDBACK.public.reviews", "DROP VIEW IF EXISTS feedback.public.v",
@@ -902,6 +903,43 @@ void ACancelNeedsNoMemory() {
   }
 }
 
+// The same goes for a query that runs. The thread that cancels has no memory left.
+void CancellingAQueryNeedsNoMemory() {
+  Fixture f;
+  const auto source = std::make_shared<HeldSource>(true);
+  Planning running([&] { (void)f.session.FromSource(source).Collect(); });
+  source->entered.wait();
+  FailNewAfter(0);
+  f.session.Cancel();
+  FailNewAfter(-1);
+  CHECK(running.Join() == ErrorCode::Cancelled);
+}
+
+// Whenever a cancel comes, a statement ends with the error of the host or as cancelled, and its token says the
+// same. The host can keep the token for work that it still has to stop.
+void TheErrorAgreesWithTheToken() {
+  Fixture f;
+  std::optional<CancelToken> kept;  // of this statement, if it got as far as asking
+  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+    kept = context.cancel();
+    throw ProviderError("no such table there");
+  });
+  std::atomic<bool> over{false};
+  std::thread canceller([&] { while (!over) f.session.Cancel(); });
+  int differ = 0;
+  for (int run = 0; run < 4000; ++run) {
+    bool cancelled = false;
+    kept.reset();
+    try { f.session.Execute("SELECT * FROM remote.s.t"); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+    catch (const ProviderError&) {}
+    differ += kept && cancelled != kept->cancelled();
+  }
+  over = true;
+  canceller.join();
+  if (differ) throw std::runtime_error("different in " + std::to_string(differ) + " runs");
+}
+
 // A statement that only reads decides at its end whether it was cancelled, also if planning ends with an
 // error. One that writes decides it when it publishes.
 void TheEndDecidesForReads() {
@@ -1283,6 +1321,7 @@ int main() {
       {"cancel at any time", CancelAtAnyTime},            {"other lookups", CancelReachesTheOtherLookups},
       {"reads end", TheEndDecidesForReads},               {"first error", AQueryKeepsItsFirstError},
       {"after a cancel", WhatFollowsACancelIsNotHit},     {"no memory", ACancelNeedsNoMemory},
+      {"query without memory", CancellingAQueryNeedsNoMemory}, {"error and token", TheErrorAgreesWithTheToken},
       {"closed", ClosedSessionsStartNoStatement},
       {"objects", CatalogsAreObjects},                    {"script", CancelBetweenTwoStatementsOfAScript},
       {"script stops", ACancelledScriptChangesNothingMore}, {"nested knows", ANestedStatementKnowsBeforeItIsTold},
