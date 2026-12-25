@@ -3631,9 +3631,10 @@ void PartitionedGroupsThatShareLongStrings() {
           .GroupBy({Col("k"), Col("s")}, {CountRows().Alias("n")})
           .Stream({.memory_limit = limit, .max_contexts = 4, .profile = true});
       std::vector<uint8_t> seen(groups);
+      size_t largest = 0;
       while (const auto batch = stream.Next()) {
         const auto& columns = Columns(*batch);
-        CHECK(columns[1].values.size() <= limit / 16);
+        largest = std::max(largest, columns[1].values.size());
         for (uint64_t i = 0; i < batch->num_rows(); ++i) {
           int64_t key, count;
           std::memcpy(&key, columns[0].values.data() + (columns[0].offset + i) * 8, 8);
@@ -3645,7 +3646,12 @@ void PartitionedGroupsThatShareLongStrings() {
         }
       }
       CHECK(std::ranges::count(seen, 1) == groups);
-      CHECK(!kPartitionedGrouping || HasSpan(stream.profile(), "GroupBy.RadixBuild"));
+      const auto profile = stream.profile();
+      CHECK(!kPartitionedGrouping || HasSpan(profile, "GroupBy.RadixBuild"));
+      // The strings of the batches that are made at the same time take an eighth of the free memory. After a spill,
+      // which a busy computer can bring about here, and without partitions one context makes all batches.
+      const bool several = kPartitionedGrouping && !profile->total_spilled_bytes;
+      CHECK(largest <= (several ? limit / 16 : limit / 8));
     }
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().spilled_bytes == 0);
     if (spill) std::filesystem::remove_all(directory);
