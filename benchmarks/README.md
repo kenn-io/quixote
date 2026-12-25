@@ -79,11 +79,11 @@ suites expect the client at `build/clients/clickhouse`:
 
 ```sh
 mkdir -p build/clients && cd build/clients
-release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.2.9-stable
-curl -fLO $release/clickhouse-common-static-26.12.2.9-amd64.tgz
-curl -fL $release/clickhouse-common-static-26.12.2.9-amd64.tgz.sha512 | sha512sum -c
-tar xzf clickhouse-common-static-26.12.2.9-amd64.tgz --strip-components=3 \
-  clickhouse-common-static-26.12.2.9/usr/bin/clickhouse
+release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.7.8-stable
+curl -fLO $release/clickhouse-common-static-26.12.7.8-amd64.tgz
+curl -fL $release/clickhouse-common-static-26.12.7.8-amd64.tgz.sha512 | sha512sum -c
+tar xzf clickhouse-common-static-26.12.7.8-amd64.tgz --strip-components=3 \
+  clickhouse-common-static-26.12.7.8/usr/bin/clickhouse
 ```
 
 Temporary files of all engines go to `build/tmp`, because `/tmp` is in memory on many
