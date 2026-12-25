@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "check.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "controlled_source.h"
 #include "host_defaults.h"
@@ -1879,6 +1880,8 @@ int main() {
     ReleasedWorkerLimitAllowsIndependentProgress();
     SubmittedOwnContextsAndCancellationDoNotStarve();
 #endif
+    // From here on with the own pool too, where time_slice_test looks at when a context gives way.
+    const GiveWayAtOnce at_once;
     CompetingCPUReadiness();
     OwnReadyContextsDoNotCompete();
     AssignedQueryWithReadyContextCompetes();

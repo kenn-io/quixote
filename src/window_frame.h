@@ -51,6 +51,8 @@ class WindowFrames {
   static size_t StartFor(const WindowFunction& function, Type input, size_t first);
   // Adds the state that each context keeps, apart from what grows with a partition.
   static void AddWorking(WorkingBound& bound, const WindowPlan& window);
+  // The most that a function keeps for each row of the partition at hand, besides its results.
+  static size_t BytesPerRow(const WindowFunction& function);
   // The results of one function for `count` rows from `first` on. Their partitions must be complete.
   Column Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,
                   const QueryState& query);
