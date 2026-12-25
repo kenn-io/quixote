@@ -751,8 +751,9 @@ Vector ElementOfColumn(const BoundExpr& expr, const Vector& lists, uint64_t coun
   return result;
 }
 
-// For each row the place of the first of these values in its list that is equal to the wanted one, or -1. The lists begin
-// `start` values after the first one of the column.
+// For each row the place of the first of these values in its list that is equal to the wanted one, or one of these. The
+// lists begin `start` values after the first one of the column.
+constexpr int64_t kNoPlace = -1, kEmptyList = -2;
 void FindPlaces(const Type& type, const Column& column, uint64_t start, const Vector& lists, const Type& wanted_type,
                 const Vector& wanted, uint64_t count, const Selection& selection, int64_t* places) {
   const auto values = ColumnVector(type, column);
@@ -761,9 +762,9 @@ void FindPlaces(const Type& type, const Column& column, uint64_t start, const Ve
     const auto search = [&]<class Offset>() {
       const auto* ends = lists.nested_column->offsets.data();
       ForRows(count, selection, [&](uint64_t row) {
-        places[row] = -1;
         const auto first = static_cast<uint64_t>(LoadOffset<Offset>(ends, lists.offset + row));
         const auto last = static_cast<uint64_t>(LoadOffset<Offset>(ends, lists.offset + row + 1));
+        places[row] = first == last ? kEmptyList : kNoPlace;
         if (first == last || !IsValid(lists, row) || !IsValid(wanted, row)) return;
         const auto value = prepare(row);
         if (!value) return;
@@ -808,7 +809,7 @@ Vector ValueInLists(const BoundExpr& expr, const Vector& lists, const Vector& wa
   FindPlaces(expr.left->type.value_field().type, column.children->columns.front(), 0, lists, expr.right->type, wanted, count, selection, values);
   // An empty list has nothing, also if it is not known what was wanted.
   const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) {
-    return IsValid(lists, row) && (IsValid(wanted, row) || !ListSize({&column, lists.offset - column.offset + row}));
+    return IsValid(lists, row) && (IsValid(wanted, row) || values[row] == kEmptyList);
   });
   ForRows(count, selection, [&](uint64_t row) { values[row] = values[row] >= 0; });
   return {.kind = Vector::Integers, .values = reinterpret_cast<const std::byte*>(values), .validity = validity};
