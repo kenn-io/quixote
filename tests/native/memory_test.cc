@@ -518,13 +518,12 @@ void LargePagesAreAskedForOnce() {
   // The first block is in use now. Nobody knows that, so the two still take the place of what is free.
   CHECK(account.Take(&blocks[2], 2000 * MiB, 4000 * MiB) == 0);
   // It is freed, and so is one that has not asked.
-  account.GiveBack(&blocks[0]);
-  account.GiveBack(&blocks[2]);
+  CHECK(account.GiveBack(&blocks[0]) == 2000 * MiB && account.GiveBack(&blocks[2]) == 0);
   CHECK(account.Take(&blocks[3], 5000 * MiB, 6000 * MiB) == 2000 * MiB);
-  account.GiveBack(&blocks[1]);
-  account.GiveBack(&blocks[3]);
-  // Whole large pages only.
-  CHECK(account.Take(&blocks[0], 100 * MiB, 11 * MiB) == 4 * MiB);
+  CHECK(account.GiveBack(&blocks[1]) == 1000 * MiB && account.GiveBack(&blocks[3]) == 2000 * MiB);
+  // Whole large pages only, and no small part of a block.
+  CHECK(account.Take(&blocks[0], 100 * MiB, 83 * MiB) == 40 * MiB && account.GiveBack(&blocks[0]) == 40 * MiB);
+  CHECK(account.Take(&blocks[0], 100 * MiB, 40 * MiB) == 0);
 }
 
 void LargeResourceHandoff() {

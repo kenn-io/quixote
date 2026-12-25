@@ -61,23 +61,25 @@ inline bool LargePagesOnRequest(std::string_view enabled) { return enabled.find(
 class LargePageAccount {
  public:
   // Returns how many of the bytes the block at `data` can ask for if `free` bytes are in free large blocks.
-  // That can be only the first part of them.
+  // That can be only the first part of them, but not less than any block asks for.
   uint64_t Take(const void* data, uint64_t bytes, uint64_t free) noexcept {
     const auto room = free / 2;
     std::lock_guard lock(mutex_);
     const auto taken = std::min(bytes, room - std::min(room, asked_)) & ~(kLargePage - 1);
-    if (!taken) return 0;
+    if (taken < std::min(bytes, kLargePagesFrom)) return 0;
     try { blocks_.emplace(data, taken); } catch (...) { return 0; }
     asked_ += taken;
     return taken;
   }
-  // Before the block is freed. It need not have asked.
-  void GiveBack(const void* data) noexcept {
+  // Before the block is freed. Returns for how many bytes it has asked.
+  uint64_t GiveBack(const void* data) noexcept {
     std::lock_guard lock(mutex_);
     const auto block = blocks_.find(data);
-    if (block == blocks_.end()) return;
-    asked_ -= block->second;
+    if (block == blocks_.end()) return 0;
+    const auto taken = block->second;
+    asked_ -= taken;
     blocks_.erase(block);
+    return taken;
   }
 
  private:

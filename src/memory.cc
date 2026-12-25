@@ -414,6 +414,10 @@ std::optional<uint64_t> FreeLargeBlocks() noexcept {
   return FreeInLargeBlocks(buddyinfo, node);
 }
 
+uintptr_t NextLargePage(const void* data) noexcept {
+  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
+}
+
 bool SystemGivesLargePagesOnRequest() noexcept {
   static const bool on_request = [] {
     char text[64];
@@ -428,22 +432,33 @@ bool SystemGivesLargePagesOnRequest() noexcept {
 // Leave smaller allocations alone. Rounding both ends inward excludes at
 // most two pages and keeps the hint inside the charged capacity. If there are too few
 // free blocks of 2 MiB, only the first part of the array gets the hint. If the system does
-// not say how many there are, all of it does. Returns whether any part does.
-bool PreferLargePages([[maybe_unused]] MemoryLedger& ledger, [[maybe_unused]] void* ptr,
+// not say how many there are, all of it does.
+void PreferLargePages([[maybe_unused]] MemoryLedger& ledger, [[maybe_unused]] void* ptr,
                       [[maybe_unused]] std::size_t bytes) noexcept {
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
-  if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return false;
-  const auto base = reinterpret_cast<uintptr_t>(ptr);
-  const auto first = (base + kLargePage - 1) & ~(kLargePage - 1);
-  const auto last = (base + bytes) & ~(kLargePage - 1);
+  if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return;
+  const auto first = NextLargePage(ptr), last = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~(kLargePage - 1);
   const int saved_errno = errno;
-  const auto free = FreeLargeBlocks();
-  const auto length = free ? ledger.large_pages.Take(ptr, last - first, *free) : last - first;
-  if (length) (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
+  if (const auto length = ledger.large_pages.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX)))
+    (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
   errno = saved_errno;
-  return length != 0;
-#else
-  return false;
+#endif
+}
+
+// Linux keeps the hint with the addresses, also after their pages have gone back. The next block there
+// may come when no large pages are free. So a block takes its hint back when it is freed, before another
+// one can get its addresses. The large pages that it has stay. There is one call for each block that
+// asked: the system has a limit for the number of address ranges that differ in this, and every small
+// piece that goes back between blocks in use would be one more.
+void ForgetLargePages([[maybe_unused]] MemoryLedger& ledger, [[maybe_unused]] void* ptr) noexcept {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+  const auto length = ledger.large_pages.GiveBack(ptr);
+  if (!length) return;
+  const int saved_errno = errno;
+  // No call only takes the hint back. This one forbids large pages, which is the same where the system
+  // gives them on request only. The engine asks nowhere else.
+  (void)madvise(reinterpret_cast<void*>(NextLargePage(ptr)), length, MADV_NOHUGEPAGE);
+  errno = saved_errno;
 #endif
 }
 
@@ -458,13 +473,13 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
     const auto block = pages->Allocate(bytes);
     if (block.data) {
       ledger.MakeRoom(working);
-      if (block.fresh && array && PreferLargePages(ledger, block.data, bytes)) pages->NoteLargePages();
+      if (block.fresh && array) PreferLargePages(ledger, block.data, bytes);
       return block.data;
     }
   }
   ledger.MakeRoom(working);
   auto* ptr = upstream.allocate(bytes, alignment);
-  if (array && plain) (void)PreferLargePages(ledger, ptr, bytes);
+  if (array && plain) PreferLargePages(ledger, ptr, bytes);
   return ptr;
 }
 
@@ -473,7 +488,7 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
 bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void* ptr,
                  std::size_t bytes, std::size_t alignment) noexcept {
   // A forked child may find the lock taken for ever.
-  if (bytes >= kLargePagesFrom && !ledger.IsForkedChild()) ledger.large_pages.GiveBack(ptr);
+  if (bytes >= kLargePagesFrom && !ledger.IsForkedChild()) ForgetLargePages(ledger, ptr);
   auto* const pages = ledger.pages.get();
   const bool kept = pages && pages->Owns(ptr);
   if (kept) pages->Free(ptr, bytes);

@@ -86,20 +86,38 @@ bool AsksForLargePages(const void* data) {
   throw std::runtime_error("no such address");
 }
 
+std::size_t AddressRanges() {
+  std::ifstream maps("/proc/self/maps");
+  std::size_t count = 0;
+  for (std::string line; std::getline(maps, line);) ++count;
+  return count;
+}
+
 // The system keeps the request with the addresses, also when their pages go back. The next block there
-// may come at a time when no large pages are free.
+// may come at a time when no large pages are free. And it has a limit for ranges that differ in it, so
+// small blocks that go back one by one must not make more of them.
 void AddressesForgetThatTheyAskedForLargePages() {
-  auto heap = PageHeap::Make(Manual(4 * MiB));
-  auto* const block = Take(*heap, 40 * MiB, true);
-  if (::madvise(block, 40 * MiB, MADV_HUGEPAGE) != 0) return;  // This system has none.
-  heap->NoteLargePages();
-  CHECK(AsksForLargePages(block) && AsksForLargePages(block + 39 * MiB));
-  heap->Free(block, 40 * MiB);  // More than the cap, so most of it goes back.
-  heap->MakeRoom(uint64_t{1} << 30);
-  CHECK(heap->kept() == 0);
-  auto* const next = Take(*heap, 40 * MiB, true);
-  CHECK(next == block && !AsksForLargePages(next) && !AsksForLargePages(next + 39 * MiB));
-  heap->Free(next, 40 * MiB);
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->pages = PageHeap::Make(Manual(MiB));
+  constexpr std::size_t kArray = 40 * MiB, kPiece = 256 << 10;
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 29);
+  BudgetResource resource(budget);
+  auto* const block = static_cast<std::byte*>(resource.allocate(kArray, 64));
+  CHECK(ledger->pages->Owns(block));
+  if (!AsksForLargePages(block + kArray / 2)) {  // Perhaps none are free now.
+    if (::madvise(block, kArray, MADV_HUGEPAGE) != 0) return;  // This system has none at all.
+    (void)ledger->large_pages.GiveBack(block);
+    CHECK(ledger->large_pages.Take(block, kArray - 2 * MiB, UINT64_MAX) == kArray - 2 * MiB);
+  }
+  std::vector<void*> pieces;  // Behind the array, where nobody has asked.
+  for (std::size_t i = 0; i < 80; ++i) pieces.push_back(resource.allocate(kPiece, 64));
+  resource.deallocate(block, kArray, 64);
+  CHECK(!AsksForLargePages(block + kArray / 2));
+  const auto ranges = AddressRanges();
+  for (std::size_t i = 0; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
+  CHECK(ledger->pages->kept() <= MiB);
+  CHECK(AddressRanges() <= ranges + 2);
+  for (std::size_t i = 1; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
 }
 #endif
 
