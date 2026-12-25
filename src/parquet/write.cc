@@ -819,6 +819,7 @@ class ColumnEncoder {
       if (use && compression != ParquetCompression::Uncompressed) {
         const auto share = double(deltas.size()) / raw_.size();
         const auto few = std::min<size_t>(raw_.size(), 4096);
+        trial.reserve(few + few / 4);  // Enough for each codec.
         const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression, trial)) / few;
         if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
           const auto coded = CompressedSize(deltas, compression, trial);
