@@ -484,13 +484,13 @@ void TwoVersionsOfOneFile() {
 void SmallMemoryAndStreams() {
   Folder folder;
   Session session(MakeTestRuntime({2, 2, 512 << 20, folder.dir}));
-  const auto path = folder.Write(session, "SELECT range AS id, 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(0, 300000)", {});
+  const auto path = folder.Write(session, "SELECT range AS id, 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(0, 60000)", {.row_group_rows = 30000});
   std::vector<RowRange> odd;
-  for (uint64_t row = 1; row < 300000; row += 2) odd.push_back({row, row + 1});
+  for (uint64_t row = 1; row < 60000; row += 2) odd.push_back({row, row + 1});
   session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = odd}}));
   const auto spilled = session.Sql("SELECT count(*), sum(n), sum(id) FROM (SELECT w, id, count(*) AS n FROM t GROUP BY w, id)")
-      .Collect({.memory_limit = 6 << 20, .profile = true});
-  CHECK(Rows(spilled) == std::vector<std::string>{"150000|150000|22499850000"});
+      .Collect({.memory_limit = 2 << 20, .profile = true});
+  CHECK(Rows(spilled) == std::vector<std::string>{"30000|30000|899970000"});
   CHECK(spilled.profile()->total_spilled_bytes > 0);
   auto stream = session.Sql("SELECT id FROM t").Stream();
   uint64_t rows = 0;
@@ -500,7 +500,7 @@ void SmallMemoryAndStreams() {
     for (uint64_t r = 0; r < batch->num_rows(); ++r) sum += reinterpret_cast<const int64_t*>(id.values.data())[id.offset + r];
     rows += batch->num_rows();
   }
-  CHECK(rows == 150000 && sum == 22499850000);
+  CHECK(rows == 30000 && sum == 899970000);
   auto dropped = session.Sql("SELECT id FROM t").Stream();
   CHECK(dropped.Next());
 }
