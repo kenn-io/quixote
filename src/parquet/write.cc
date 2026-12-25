@@ -795,8 +795,13 @@ class ColumnEncoder {
     return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
   }
 
-  // Writes the page of the dictionary if it makes the column smaller. The numbers and the best other encoding are compared
-  // after compression, for as many values as a page has. The dictionary itself is there already.
+  // What a page costs its readers: the bytes in the file, and a little for each byte that they have to unpack. So a few
+  // bytes less in the file do not outweigh many more to read, as with two short texts that take turns.
+  static double PageCost(size_t compressed, size_t unpacked) { return compressed + unpacked / 32.0; }
+  double PageCost(const Bytes& page, ParquetCompression compression) { return PageCost(CompressedSize(page, compression), page.size()); }
+
+  // Writes the page of the dictionary if the column is better off with it. The numbers and the best other encoding are
+  // compared after compression, for as many values as a page has. The dictionary itself is there already.
   bool ChooseDictionary(std::span<const Slice> slices, uint64_t rows, const Field& field, const ParquetWriteOptions& options) {
     if (numbers_.empty()) return false;
     const auto type = field.type;
@@ -818,13 +823,13 @@ class ColumnEncoder {
     std::shared_ptr<WriteDictionary> none;
     int64_t ignored = 0;
     if (EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain) TryDeltas(type, count, compression);
-    auto other = CompressedSize(raw_, compression);
+    auto other = PageCost(raw_, compression);
     if (type.is_floating() && compression != ParquetCompression::Uncompressed) {
       SplitStreams(raw_, lane, page);
-      other = std::min(other, CompressedSize(page, compression));
+      other = std::min(other, PageCost(page, compression));
     }
     EncodeNumbers(std::span(numbers_).first(count), dictionary_->size(), page);
-    const auto coded = CompressedSize(page, compression);
+    const auto coded = PageCost(page, compression);
     if (coded >= other) return false;
 
     page.clear();
@@ -832,7 +837,7 @@ class ColumnEncoder {
     AppendEntries(*dictionary_, lane, page);
     std::span<const std::byte> payload = page;
     if (compression != ParquetCompression::Uncompressed) payload = compressor_.Encode(compression, page, encoded_);
-    if (payload.size() >= double(other - coded) * numbers_.size() / count) return false;
+    if (PageCost(payload.size(), page.size()) >= (other - coded) * numbers_.size() / count) return false;
     WriteDictionaryPage(dictionary_->size(), page.size(), payload);
     return true;
   }

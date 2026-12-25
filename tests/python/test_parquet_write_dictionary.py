@@ -118,6 +118,15 @@ def test_a_dictionary_is_as_large_as_two_pages_at_most(tmp_path):
     assert [footer.column(i).has_dictionary_page for i in range(3)] == [True, False, True]
 
 
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd"])
+def test_a_few_bytes_do_not_outweigh_the_time_to_read(tmp_path, codec):
+    """After Zstd the texts take some bytes less than the numbers of a dictionary, but they are eight times as many to read."""
+    table = pa.table({"x": ["a" if i % 3 else "b" for i in range(120_000)]})
+    path = tmp_path / "t.parquet"
+    write(path, table, compression=codec)
+    assert pq.read_metadata(path).row_group(0).column(0).has_dictionary_page
+
+
 def test_equal_values_in_a_row_take_little_space(tmp_path):
     table = pa.table({"x": [f"value {i // 400:03}" for i in range(40_000)]})
     path = tmp_path / "t.parquet"
