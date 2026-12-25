@@ -1662,6 +1662,9 @@ struct FooterSchema {
   std::unique_ptr<LeafPlan> plan;
   std::shared_ptr<const FooterColumns::Sources> sources;
   FileLayout layout{};
+  // For each column, what is wrong with the field that a mapping by name has found, if anything is. That is an error
+  // only for a file that has no value for the column. Empty if nothing is wrong.
+  std::vector<std::exception_ptr> refused;
   std::vector<uint8_t> rest;
   size_t prefix = 0, suffix = 0;
   int64_t rows = 0;
@@ -1836,25 +1839,37 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
   auto sources = std::make_shared<FooterColumns::Sources>();
   sources->reserve(selected.size());
+  const auto add_missing = [&] {
+    const auto& column = table->columns()[result.schema.fields.size()];
+    sources->emplace_back(column.type);
+    result.schema.fields.push_back({column.name, column.type});
+    result.encodings.emplace_back();  // Each file can have another value.
+    result.leaves.emplace_back();
+  };
   for (auto index : selected) {
     if (index == absent) {
-      const auto& column = table->columns()[result.schema.fields.size()];
-      sources->emplace_back(column.type);
-      result.schema.fields.push_back({column.name, column.type});
-      result.encodings.emplace_back();  // Each file can have another value.
-      result.leaves.emplace_back();
+      add_missing();
       continue;
     }
     const auto hint = hints_by_name.find(roots[index].field.name);
     std::vector<ValueEncoding> encodings;
     FieldIds ids{plan->element_ids};
     const auto column = result.schema.fields.size();
-    auto field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
-                              encodings, ids);
-    if (table) {
-      const auto& wanted = table->columns()[column];
-      ColumnCheck(wanted, ids.found, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
-      field.type = wanted.type;
+    Field field;
+    try {
+      field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
+                           encodings, ids);
+      if (table) {
+        const auto& wanted = table->columns()[column];
+        ColumnCheck(wanted, ids.found, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
+        field.type = wanted.type;
+      }
+    } catch (const EngineError&) {
+      if (!plan->ids_by_name) throw;
+      schema.refused.resize(selected.size());
+      schema.refused[column] = std::current_exception();
+      add_missing();
+      continue;
     }
     auto& source = sources->emplace_back(field.type);
     if (!field.type.is_nested()) source.stored = encodings.front().stored;
@@ -1957,6 +1972,8 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
   if (table) {
     static const std::map<std::string, Value> none;
     const auto& values = file ? *file->values : none;
+    for (size_t c = 0; c < schema.refused.size(); ++c)
+      if (schema.refused[c] && !values.contains(table->columns()[c].name)) std::rethrow_exception(schema.refused[c]);
     // In a file without field IDs, the value of a partition comes before a field that has the right name.
     const auto has = [&](size_t c) {
       return !(*schema.sources)[c].leaves.empty() && !(schema.plan->ids_by_name && values.contains(table->columns()[c].name));

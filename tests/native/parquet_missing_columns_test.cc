@@ -318,6 +318,29 @@ void AColumnThatCameBackIsNew() {
     Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {file(ids)}, {.columns = columns}); });
 }
 
+// A mapping by name can find a field that is not the column at all. It does not matter if the file has a value for it.
+void AValueStandsForAFieldOfAnyType() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  for (const std::string found : {"CAST(range AS INTEGER)", "struct_pack(a := range, b := 'x')", "CAST(range AS DOUBLE)"}) {
+    const auto path = folder.Write(session, "SELECT range AS id, " + found + " AS country, range * 2 AS n FROM range(0, 1000)");
+    const auto ids = std::make_shared<const ParquetFieldIds>(ParquetFieldIds{.by_name = {{{"id"}, 1}, {{"country"}, 9}, {{"n"}, 3}}});
+    const std::vector<ParquetColumn> columns{{.name = "id", .type = Type::Int64, .field_ids = {1}},
+        {.name = "land", .type = Type::Utf8, .field_ids = {9}, .missing = Value::Utf8("none")}, {.name = "n", .type = Type::Int64, .field_ids = {3}}};
+    // Files with one schema can have different values.
+    std::vector<ParquetFile> files{{.path = path, .values = {{"land", Value::Utf8("PT")}}, .field_ids = ids},
+                                   {.path = path, .values = {{"land", Value::Null(Type::Utf8)}}, .field_ids = ids}};
+    session.RegisterQuery("t", ScanParquet(session, files, {.columns = columns}));
+    CHECK(Ask(session, "SELECT land, count(*), sum(n) FROM t WHERE id >= 500 GROUP BY land ORDER BY land") ==
+          (std::vector<std::string>{"PT|500|749500", "null|500|749500"}));
+    // Without a value, the field counts, and it is wrong. `missing` is only for files that lack the column.
+    files.push_back({.path = path, .field_ids = ids});
+    Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, files, {.columns = columns}); });
+    std::swap(files[0], files[2]);
+    Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, files, {.columns = columns}); });
+  }
+}
+
 void AMistakeIsAnError() {
   Folder folder;
   Session session(MakeTestRuntime());
@@ -357,6 +380,7 @@ int main() {
       {"long text", ALongTextStaysOnce},
       {"no column", AFileCanLackEveryColumn},
       {"new column", AColumnThatCameBackIsNew},
+      {"a value for a field", AValueStandsForAFieldOfAnyType},
       {"mistakes", AMistakeIsAnError},
   };
   int failed = 0;
