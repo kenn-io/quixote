@@ -29,6 +29,7 @@
 #include <deque>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include <numeric>
 #include <ranges>
 #include <variant>
@@ -2187,14 +2188,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   // A stage over a table, a source or another stage that computes texts or nested values, or copies them. Long ones
   // make a batch of the usual number of rows very large, and every context makes one. The same query would then work
-  // with few contexts and fail with many. So all contexts together have a quarter of the limit for what they are
-  // making. The blocks that texts are built in can be half empty, so it can be half of the limit, and the rest stays
-  // for the rest of the query.
+  // with few contexts and fail with many. So a context takes a whole batch only while all that they are making fits
+  // into a quarter of the memory that is free. Beyond that it takes what fits into its share: all shares together are a
+  // quarter of the limit. The blocks that texts are built in can be half empty, so that can be twice as much.
   struct LongTexts {
     std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
     // many times the texts of its rows, and so many bytes for each row.
-    double times = 8, row_bytes = 0;
+    double times = 4, row_bytes = 0;
     // How much of the guess the batches take, and how much of the bytes for each row alone. An expression can cut long
     // texts to a fixed length. The first factor is then very small, and does not tell what comes of short texts.
     double factor = 1, row_factor = 1;
@@ -2205,7 +2206,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       double bytes = 0;                  // The guess for a batch.
       double input = 0, rows = 0;        // What it was for,
       double factor = 1, row_factor = 1; // and with which factors.
-      bool cut = false;                  // Whether the guess has made it smaller.
+      bool cut = false;                  // Whether the guess has made it smaller,
+      bool single = false;               // and whether even one row is too large, so that the others have to make room.
     };
     std::vector<Taken> taken;  // The last batch of each context.
     void Note(const Taken& batch, double made) {
@@ -2226,25 +2228,41 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   void FindLongTexts() {
     if (input_->scan || input_->shared || plan_->aggregate) return;
-    constexpr uint64_t cap = 1 << 20;
     const auto holds_text = [](const Type& type) { return type.has_byte_offsets() || type.is_nested(); };
     LongTexts texts;
     bool found = false;
-    TextSize size;
-    size_t nodes = 10'000;
-    const auto read = [&](const BoundExpr& e, bool copied) {
-      found |= (copied && holds_text(e.type)) || ScratchSlots(e, cap) == cap;
-      size.Add(ComputedText(e, nodes, size));
-      VisitColumnRefs(e, [&](size_t c) {
-        if (holds_text(input_->schema.fields[c].type) && std::ranges::find(texts.columns, c) == texts.columns.end())
-          texts.columns.push_back(static_cast<uint32_t>(c));
-      });
+    // Parts that several expressions share are looked at once. Counted each time, they can be millions.
+    std::unordered_set<const BoundExpr*> seen;
+    const auto look = [&](const auto& self, const BoundExpr& e) -> void {
+      CheckStack();
+      if (e.op == Op::Column) {
+        if (holds_text(input_->schema.fields[e.column].type) && std::ranges::find(texts.columns, e.column) == texts.columns.end())
+          texts.columns.push_back(static_cast<uint32_t>(e.column));
+        return;
+      }
+      found |= OwnsStringBytes(e.op) || (e.op != Op::Literal && (e.type.is_nested() || e.op >= Op::StructPack));
+      const auto part = [&](const auto& operand) {
+        if (operand && (operand.use_count() == 1 || seen.insert(operand.get()).second)) self(self, *operand);
+      };
+      part(e.left);
+      part(e.right);
+      part(e.otherwise);
+      for (const auto& field : e.fields) part(field);
     };
-    for (const auto& predicate : plan_->predicates) read(*predicate, false);
     // A column that is passed on without a filter takes no memory.
-    for (const auto& value : plan_->values)
-      if (value->op != Op::Column || !plan_->predicates.empty()) read(*value, true);
+    const auto copied = [&](const BoundExpr& value) { return value.op != Op::Column || !plan_->predicates.empty(); };
+    for (const auto& predicate : plan_->predicates) look(look, *predicate);
+    for (const auto& value : plan_->values) {
+      if (!copied(*value)) continue;
+      found |= holds_text(value->type);
+      look(look, *value);
+    }
     if (!found) return;
+    TextSize size;
+    size_t nodes = 1000;
+    for (const auto& predicate : plan_->predicates) size.Add(ComputedText(*predicate, nodes, size));
+    for (const auto& value : plan_->values)
+      if (copied(*value)) size.Add(ComputedText(*value, nodes, size));
     // Until the first batch is done, this is a guess. A text can be built, built into another one and copied. An
     // absurd count, perhaps in a branch that no row takes, must not slow down all batches.
     texts.times = std::clamp(3 * size.times, texts.times, 1e9);
@@ -2267,31 +2285,35 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   uint64_t MakingShare() const { return budget_->state()->limit / 4 / locals_.size(); }
 
-  // How many of the next rows this context can take. Zero if it has to wait: a row that is too large for a share
-  // starts only when it has room beside all that the others make and that waits, or when there is nothing else. And
-  // while there is such a row, all others need room beside it too. Called with mutex_ held.
+  // How many of the next rows this context can take. Zero if it has to wait: a row that is too large for a share, and for
+  // the memory that is free, starts only when it has room beside all that the others make and that waits, or when there
+  // is nothing else. And while there is such a row, all others need room beside it too. Called with mutex_ held.
   uint64_t RowsWithRoom(size_t index, uint64_t count) {
     const auto share = static_cast<double>(MakingShare());
+    auto& taken = texts_->taken;
+    double others = 0, last = 0;
+    bool single = false;
+    for (size_t i = 0; i < taken.size(); ++i) {
+      last = std::max(last, taken[i].bytes);
+      if (ordered_.available(i)) continue;
+      others += taken[i].bytes;
+      single |= taken[i].single;
+    }
     double input = 0;
     const auto guess = [&] {
       input = static_cast<double>(InputBytes(*current_, position_, count));
       return texts_->Guess(input, static_cast<double>(count));
     };
+    const auto free = static_cast<double>(budget_->state()->Available()) / 4;
+    const auto fits = [&](double bytes) { return bytes <= share || others + bytes <= free; };
     const auto all = count;
     auto bytes = guess();
-    while (bytes > share && count > 1) {
+    while (!fits(bytes) && count > 1) {
       count = (count + 1) / 2;
       bytes = guess();
     }
-    auto& taken = texts_->taken;
-    double others = 0, largest = 0, last = 0;
-    for (size_t i = 0; i < taken.size(); ++i) {
-      last = std::max(last, taken[i].bytes);
-      if (ordered_.available(i)) continue;
-      others += taken[i].bytes;
-      largest = std::max(largest, taken[i].bytes);
-    }
-    if (bytes > share || largest > share) {
+    const bool too_large = !fits(bytes);
+    if (too_large || single) {
       std::lock_guard output_lock(output_->mutex);
       others += static_cast<double>(output_->Count()) * last;
       if (others > 0 && others + bytes > share * static_cast<double>(taken.size())) {
@@ -2300,7 +2322,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all};
+    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all || too_large, too_large};
     return count;
   }
 
