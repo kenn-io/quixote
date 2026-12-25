@@ -64,10 +64,12 @@ class QueryState {
   void RestrictWorkingMemory(uint64_t additional_bytes);
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
-  // Reads the next batch of a stream or calls a host function, which can take forever. The read belongs to no
-  // context: one that waited for it could not hand on the rows that it holds. `body` wakes the query when there
-  // is something to do.
-  void StartStreamRead(std::function<void()> body);
+  // Runs code of the host, which can wait forever: the next read of a source, a call of a function. Only for a
+  // context that runs. The call has a thread of its own and belongs to no context: one that waited for it could not
+  // hand on the rows that it holds. `body` wakes the query when there is something to do. The query does not end while
+  // `body` runs. If it has ended before, `body` is destroyed without a call. An exception of `body` fails the query.
+  // Throws ResourceLimit if the system gives no thread.
+  void StartHostCall(std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -110,12 +112,6 @@ class QueryState {
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
-  struct StreamRead {
-    std::function<void()> body;
-    ProfileSlot* profile = nullptr;
-  };
-  std::vector<StreamRead> stream_reads_;  // those that have not begun, at most one for each stream or call step
-  std::size_t stream_reads_queued_ = 0;   // how many of these still need an I/O thread
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
   Phase phase_ = Phase::Admission;
@@ -148,7 +144,7 @@ struct RuntimeAccess {
   static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
-      std::unique_ptr<Executor> (*make_cpu)(std::size_t));
+      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads);
   // Cancels the queries that run now and waits for them, but not longer than `wait`. Returns how many
   // tasks are left, at least one for each query. The runtime stays open.
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);

@@ -587,23 +587,20 @@ void ALateCancelPreventsTheCall() {
   // A cancel marks the query and then tells its sources and calls, one after the other. Here the
   // source holds it up until the open has ended.
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
-  Session session(runtime, 16 << 20), other(runtime, 16 << 20);
-  const Batch row = FixtureBatch(kStepInput, {{1}});
-  std::latch opening{1}, release{1}, telling{1}, ended{1};
+  Session session(runtime, 16 << 20);
+  std::latch opening{1}, release{1}, telling{1}, ended{1}, decided{1};
   std::atomic<int> calls{0};
   session.RegisterQuery("t", session.FromSource(std::make_shared<OneBatchSource>(
-      row, [] {}, [&] { telling.count_down(); ended.wait(); })));
+      FixtureBatch(kStepInput, {{1}}), [] {}, [&] { telling.count_down(); ended.wait(); })));
   session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
     opening.count_down();
     release.wait();
-    return std::make_shared<Scripted>([&](const Batch& arguments) {
-      ++calls;
+    // Quixote drops the evaluator without a call, or makes the call.
+    std::shared_ptr<void> dropped(nullptr, [&](void*) { if (!calls) decided.count_down(); });
+    return std::make_shared<Scripted>([&, dropped = std::move(dropped)](const Batch& arguments) {
+      if (!calls++) decided.count_down();
       return arguments;
     });
-  });
-  other.RegisterTable("t", Table::FromBatches(kStepInput, {row}));
-  other.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [] {
-    return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
   });
   auto query = session.Sql("SELECT acme_slow(x) FROM t");
   std::optional<ErrorCode> code;
@@ -612,23 +609,21 @@ void ALateCancelPreventsTheCall() {
   std::thread canceller([&] { session.Cancel(); });
   telling.wait();
   release.count_down();
-  // The only I/O thread makes this call when it is done with the first query.
-  CHECK(other.Sql("SELECT acme_same(x) FROM t").Collect().num_rows() == 1);
+  decided.wait();
   ended.count_down();
   canceller.join();
   reader.join();
   CHECK(code == ErrorCode::Cancelled && calls == 0);
 }
 
-void AWaitingSourceLeavesTheThreadToTheCalls() {
-  // One thread makes the calls and reads the source, which waits after its first row. That row is
-  // enough, so the source must not be read again before both calls are made.
+void OneWorkerReadsNothingAheadOfACall() {
+  // The first row is enough. A single worker does not read on while a call runs, because it can turn
+  // out that nobody needs the read, and an Arrow stream that waits cannot be interrupted.
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session session(runtime, 16 << 20);
-  const auto open = [](const ScanRequest&) {
-    const auto cancelled = std::make_shared<std::latch>(1);
-    return std::make_unique<OneBatchSource>(FixtureBatch(kStepInput, {{1}}), [cancelled] { cancelled->wait(); },
-                                            [cancelled] { cancelled->count_down(); });
+  bool read_on = false;
+  const auto open = [&](const ScanRequest&) {
+    return std::make_unique<OneBatchSource>(FixtureBatch(kStepInput, {{1}}), [&] { read_on = true; }, [] {});
   };
   session.RegisterQuery("t", session.FromSource(kStepInput, open));
   session.RegisterQuery("u", session.FromSource(kStepInput, open));
@@ -640,25 +635,24 @@ void AWaitingSourceLeavesTheThreadToTheCalls() {
   for (const char* sql : {"SELECT y FROM (SELECT acme_second(acme_first(x)) AS y FROM t) WHERE y > 0 LIMIT 1",
                           "SELECT acme_second(acme_first(x)) FROM t UNION ALL SELECT x FROM u LIMIT 1"})
     CHECK(session.Sql(sql).Collect().num_rows() == 1);
+  CHECK(!read_on);
 }
 
 // A cancel hook that waits for the next CPU task to end: another thread cancels two queries, and the hook of
 // the first one keeps it busy. All workers must be busy too, or one of them runs the second hook at once.
-// With `take_io`, this takes the only I/O worker.
+// This takes the only I/O worker.
 class HookInLine {
  public:
-  HookInLine(const std::shared_ptr<Runtime>& runtime, bool take_io, std::function<void()> hook)
+  HookInLine(const std::shared_ptr<Runtime>& runtime, std::function<void()> hook)
       : session_(runtime, 8 << 20), reading_(runtime, 1 << 20), hook_(std::move(hook)) {
-    if (take_io) {
-      std::latch read{1};
-      reader_ = detail::RuntimeAccess::Start(reading_, [&, this, started = false](
-                                                           detail::QueryState& state, std::size_t context) mutable {
-        if (std::exchange(started, true)) return detail::InvokeResult::Finished;
-        state.StartIO(context, [&read, this] { read.count_down(); release_.wait(); });
-        return detail::InvokeResult::Waiting;
-      });
-      read.wait();
-    }
+    std::latch read{1};
+    reader_ = detail::RuntimeAccess::Start(reading_, [&, this, started = false](
+                                                         detail::QueryState& state, std::size_t context) mutable {
+      if (std::exchange(started, true)) return detail::InvokeResult::Finished;
+      state.StartIO(context, [&read, this] { read.count_down(); release_.wait(); });
+      return detail::InvokeResult::Waiting;
+    });
+    read.wait();
     queries_.push_back(Start([this] { busy_.count_down(); release_.wait(); }));
     queries_.push_back(Start([this] {
       hook_();
@@ -667,7 +661,7 @@ class HookInLine {
     }));
   }
   // The read needs a CPU worker to end, so the test has to let one go before.
-  ~HookInLine() { if (reader_) (void)Result(*reader_); }
+  ~HookInLine() { (void)Result(*reader_); }
   void Cancel() {
     canceller_ = std::thread([this] { session_.Cancel(); });
     busy_.wait();
@@ -729,7 +723,7 @@ void AStepWakesOthersWithoutItsLocks() {
     if (ended) lone.channel->finished = true;
     else lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
     lone.channel->producer_blocked = !ended;
-    HookInLine hook(runtime, true, [&] { lone.step.cancel_sources(); });
+    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
 
     std::latch parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
     std::thread::id stepped;
@@ -785,8 +779,7 @@ void AStepFreesBatchesWithoutItsLocks() {
       freed = std::this_thread::get_id();
       return FixtureBatch(kStepInput, {{1, 2}});
     });
-    // The call takes the I/O worker, if there is one to make.
-    HookInLine hook(runtime, empty, [&] { lone.step.cancel_sources(); });
+    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
     bool done = false;
     auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
       if (std::exchange(done, true)) return detail::InvokeResult::Finished;
@@ -956,31 +949,28 @@ void ALimitStopsACallItDoesNotNeed() {
 
 void AStoppedCallGivesItsEvaluatorBack() {
   // The query goes on after the LIMIT in one part of it: another branch, or the side of a join
-  // that waits for this one. With one I/O thread, the later call runs once the first is over.
+  // that waits for this one. The last call there waits until the host has the evaluator back.
+  // The test hangs if that comes only at the end of the query.
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session session(runtime, 16 << 20);
   session.RegisterTable("t", Table::FromBatches(kInput, {FixtureBatch(kInput, {{1}, {1}, {1}}), FixtureBatch(kInput, {{2}, {2}, {1}}),
                                                          FixtureBatch(kInput, {{3}, {3}, {1}})}));
-  std::weak_ptr<FunctionEvaluator> first;
-  bool opened = false, released = false;
+  std::optional<std::latch> returned;
   session.RegisterFunction("acme_first", {Type::Int64}, Type::Int64, [&] {
-    auto evaluator = std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
-    first = evaluator;
-    opened = true;
-    return evaluator;
+    std::shared_ptr<void> gone(nullptr, [&](void*) { returned->count_down(); });
+    return std::make_shared<Scripted>([gone = std::move(gone)](const Batch& arguments) { return arguments; });
   });
   session.RegisterFunction("acme_second", {Type::Int64}, Type::Int64, [&] {
     return std::make_shared<Scripted>([&](const Batch& arguments) {
-      released = opened && first.expired();
+      if (Values(Table::FromBatches(arguments.schema(), {arguments})) == Cells{3}) returned->wait();
       return arguments;
     });
   });
   const std::string limited = "(SELECT * FROM (SELECT acme_first(id) AS s FROM t) WHERE s > 0 LIMIT 1)";
   for (const auto& sql : {"SELECT * FROM " + limited + " UNION ALL SELECT acme_second(id) FROM t",
                           "SELECT b.s FROM (SELECT acme_second(id) AS s FROM t) b LEFT JOIN " + limited + " a ON a.s = b.s"}) {
-    opened = released = false;
+    returned.emplace(1);
     CHECK(session.Sql(sql).Collect().num_rows() >= 3);
-    if (!released) throw std::runtime_error("still kept: " + sql);
   }
 }
 
@@ -1000,9 +990,7 @@ void ALimitSparesLaterBatches() {
   CHECK(seen >= 6 && seen < 20);
 }
 
-void QueriesShareOneIoThread() {
-  // A call holds the I/O thread only while it runs. If it waited for input or for room, the
-  // steps around it could not go on: other calls, and sorts that spill.
+void QueriesCallAndSpillAtTheSameTime() {
   // The engine refuses a spill directory below a symbolic link, which macOS has here.
   const auto directory = std::filesystem::canonical(std::filesystem::temp_directory_path());
   const auto runtime = MakeTestRuntime({2, 1, 64 << 20, directory, 1ULL << 30});
@@ -1259,9 +1247,9 @@ int main() {
       {"lists", ListsOfAGroupReachTheHost},
       {"batches", BatchesStaySmall},                     {"errors", ErrorsFromTheHostReachTheCaller},
       {"cancel", ACancelEndsTheCall},                    {"cancel in open", ACancelDuringOpenPreventsTheCall},
-      {"late cancel", ALateCancelPreventsTheCall},       {"waiting source", AWaitingSourceLeavesTheThreadToTheCalls},
+      {"late cancel", ALateCancelPreventsTheCall},       {"waiting source", OneWorkerReadsNothingAheadOfACall},
       {"limit cancels", ALimitStopsACallItDoesNotNeed},  {"limit spares", ALimitSparesLaterBatches},
-      {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
+      {"calls and spills", QueriesCallAndSpillAtTheSameTime}, {"lifetime", TheSessionLetsGoOfAFunction},
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
       {"wake", AStepWakesOthersWithoutItsLocks},
       {"free", AStepFreesBatchesWithoutItsLocks},

@@ -7,10 +7,11 @@ generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:59:17Z" }
 
 # Runtime and scheduling
 
-`Runtime::Make` creates fixed CPU and I/O pools. Sessions share those pools and
-the admission limit. `Session::Cancel` stops that session's current queries.
+`Runtime::Make` creates fixed CPU and I/O pools. Code of the application that can
+wait has [threads of its own](#threads-for-code-that-waits). Sessions share all of
+them and the admission limit. `Session::Cancel` stops that session's current queries.
 `Session::Close` also rejects new work for that session. `Runtime::Close` stops
-all sessions and drains both executors. Close is idempotent. Blocking waits and
+all sessions and drains all executors. Close is idempotent. Blocking waits and
 close calls belong on external threads. Calling them on this runtime's workers
 raises `Invalid`.
 
@@ -117,6 +118,29 @@ before has just left: 32 threads would rest on six cores, and the first query of
 process would wait for the kernel to spread them. macOS spreads them by itself. No
 thread is bound to a core.
 
+## Threads for code that waits
+
+`open` and `Next()` of a source and `Evaluate()` of a function can wait for as long
+as the application likes. On an I/O thread they would stop every other query that
+needs a file, a source or a function, and even their own. So the I/O pool gets only
+work that ends, and `QueryState::StartHostCall` gives the rest to
+`src/waiting_threads.cc`:
+
+- **No queue.** A call goes to one idle thread or to a new one. If the system gives
+  none, the query fails with `ResourceLimit`. A queue, or a limit on the number,
+  would let one call wait behind another that may never end.
+- **The thread that went idle last takes the next call.** If all took turns, a burst
+  of 100 calls and then one now and then would keep 100 threads.
+- **No thread before the first call.** One ends after two seconds without work. It joins
+  the thread that ended before it, and `Runtime::Close` joins the rest.
+- **A call belongs to its query, not to a context.** The query does not end while the
+  call runs. If the query ends before the thread has begun, the host is not called.
+- **Cleanup.** If a cancelled query waited only for its call, that thread destroys the
+  sources and functions of the query. Their destructors can wait as well.
+
+A source or a call step makes one call at a time. It has one thread, and for moments
+two, because the next call can begin before the thread of the last one is idle.
+
 ## Optional TBB backend
 
 The optional `MakeTbbRuntime` factory (`<quixote/tbb.h>`, `Quixote::tbb`)
@@ -127,8 +151,8 @@ slot, and callers never enter the arena.
 At most 2N task closures are accepted at a time, allowing an invocation to
 submit its successor while its own closure is being destroyed. At most N bodies
 execute concurrently. Drain waits for both closure destruction and invocation
-return. Both backends share the fixed I/O pool and all engine admission
-policies. Quixote uses no process-wide TBB controls or preview leave APIs. The
+return. Both backends share the fixed I/O pool, the threads for code that waits and
+all engine admission policies. Quixote uses no process-wide TBB controls or preview leave APIs. The
 arena's capacity does not cap other host work or TBB's total process-wide thread
 count.
 

@@ -235,7 +235,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
   if (eof_) return true;
   if (std::exchange(reading_, true)) return false;
   lock.unlock();
-  query.StartStreamRead([this, input, &query] {
+  query.StartHostCall([this, input, &query] {
     std::optional<Batch> next;
     try { next = ReadSource(*input->source, query); }
     catch (const EngineError& error) {

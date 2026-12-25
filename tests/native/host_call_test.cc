@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: MIT
+// Sources and functions of the application can wait for as long as they like. Nothing else waits for them.
+// A test that fails here can also hang, until its time limit.
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <cerrno>
+#include <chrono>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <latch>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include "array_fixture.h"
+#include "controlled_source.h"
+#include "executor.h"
+#include "failing_new.h"
+#include "query.h"
+#include "quixote/error.h"
+#include "quixote/interchange.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "runtime.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+using detail::Executor;
+using detail::MakeWaitingThreads;
+
+namespace {
+constexpr uint64_t MiB = 1 << 20;
+using Cells = std::vector<Cell>;
+const Schema kX{{{"x", Type::Int64, false, {}}}, {}};
+
+Batch Row(int64_t x) { return FixtureBatch(kX, {{x}}); }
+
+// Gives `rows`, one batch for each, and then does what the test says.
+class Source : public BatchSource {
+ public:
+  Source(Cells rows, std::function<void()> then, std::function<void()> on_cancel = [] {})
+      : rows_(std::move(rows)), then_(std::move(then)), on_cancel_(std::move(on_cancel)) {}
+  const Schema& schema() const override { return kX; }
+  std::optional<Batch> Next() override {
+    if (next_ < rows_.size()) return Row(*rows_[next_++]);
+    then_();
+    return {};
+  }
+  void RequestCancel() noexcept override { on_cancel_(); }
+
+ private:
+  const Cells rows_;
+  std::size_t next_ = 0;
+  const std::function<void()> then_, on_cancel_;
+};
+
+// Waits in the read after its last row until the query is cancelled or needs no more.
+std::shared_ptr<Source> Waiting(Cells rows, std::shared_ptr<std::latch> reached = std::make_shared<std::latch>(1)) {
+  auto cancelled = std::make_shared<std::latch>(1);
+  return std::make_shared<Source>(std::move(rows), [=] { reached->count_down(); cancelled->wait(); },
+                                  [=] { cancelled->count_down(); });
+}
+
+class Function : public FunctionEvaluator {
+ public:
+  explicit Function(std::function<void()> body = [] {}) : body_(std::move(body)) {}
+  Batch Evaluate(const Batch& arguments) override { body_(); return arguments; }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const std::function<void()> body_;
+};
+void Register(Session& session, const std::string& name) {
+  session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] { return std::make_shared<Function>(); });
+}
+
+template <class F>
+EngineError Fails(F&& run) {
+  try { run(); }
+  catch (const EngineError& error) { return error; }
+  throw std::runtime_error("expected an error");
+}
+
+// A sort that does not fit into the 192 KiB of its session.
+void SortWithFiles(const Session& session) {
+  Cells many;
+  for (int64_t i = 0; i < 60'000; ++i) many.push_back(i * 7919 % 60'000);
+  auto sorted = session.FromTable(Table::FromBatches(kX, {FixtureBatch(kX, {many})})).Sort({{"x"}}).Stream();
+  int64_t expected = 0;
+  while (auto batch = sorted.Next())
+    for (const auto& x : Values(Table::FromBatches(kX, {*batch}))) CHECK(x == expected++);
+  CHECK(expected == 60'000);
+}
+
+void AWaitingSourceStopsNoOtherSession() {
+  // The engine refuses a spill directory below a symbolic link, which macOS has here.
+  const auto directory = std::filesystem::canonical(std::filesystem::temp_directory_path());
+  auto runtime = MakeTestRuntime({2, 1, 64 * MiB, directory, 1ULL << 30});
+  Session waits(runtime, 16 * MiB), other(runtime, 192 << 10);
+  auto reached = std::make_shared<std::latch>(1);
+  auto stream = waits.FromSource(Waiting({}, reached)).Stream();
+  reached->wait();
+
+  Register(other, "acme_same");
+  other.RegisterTable("t", Table::FromBatches(kX, {Row(7)}));
+  CHECK(Values(other.Sql("SELECT acme_same(x) FROM t").Collect()) == Cells{7});
+  CHECK(Values(other.FromSource(std::make_shared<Source>(Cells{1, 2}, [] {})).Select({Col("x").Sum()}).Collect()) == Cells{3});
+  SortWithFiles(other);
+  CHECK(runtime->stats().total_spilled_bytes > 0);
+
+  waits.Cancel();
+  CHECK(Fails([&] { (void)stream.Next(); }).code() == ErrorCode::Cancelled);
+}
+
+void AQueryDoesNotStopItself() {
+  // The source waits after its first row. That row is enough, but both functions have to see it first.
+  for (const std::size_t threads : {1, 2, 4}) {
+    auto runtime = MakeTestRuntime({threads, 1, 64 * MiB});
+    Session session(runtime, 16 * MiB);
+    Register(session, "acme_a");
+    Register(session, "acme_b");
+    session.RegisterQuery("t", session.FromSource(kX, [](const ScanRequest&) { return Waiting({5}); }));
+    CHECK(Values(session.Sql("SELECT y FROM (SELECT acme_b(acme_a(x)) AS y FROM t) WHERE y > 0 LIMIT 1").Collect()) == Cells{5});
+  }
+}
+
+// Counts the calls of the host that a runtime has made, and can hold back or refuse their threads.
+class Observed final : public Executor {
+ public:
+  static inline std::atomic<int> calls{0}, allowed{0};  // `allowed` more calls get a thread.
+  static inline std::atomic<ControlledCall*> hold{nullptr};  // The next thread takes long to start.
+  static inline std::chrono::nanoseconds idle_time{};
+  static std::shared_ptr<Runtime> Make(RuntimeOptions options, std::chrono::nanoseconds idle = std::chrono::seconds(2)) {
+    calls = 0;
+    allowed = 1'000'000;
+    idle_time = idle;
+    return detail::RuntimeAccess::Make(options, MakeTestExecutor,
+                                       []() -> std::unique_ptr<Executor> { return std::make_unique<Observed>(); });
+  }
+  bool Submit(std::function<void()> task) override {
+    ++calls;
+    // As pthread_create() does when the process may have no more threads.
+    if (--allowed < 0) throw std::system_error(EAGAIN, std::generic_category(), "no thread");
+    if (auto* held = hold.exchange(nullptr))
+      return threads_->Submit([held, task = std::move(task)] { (*held)(); task(); });
+    return threads_->Submit(std::move(task));
+  }
+  std::size_t capacity() const noexcept override { return threads_->capacity(); }
+  std::size_t metadata_bytes() const noexcept override { return threads_->metadata_bytes(); }
+  bool IsWorker() const noexcept override { return threads_->IsWorker(); }
+  void Drain() override { threads_->Drain(); }
+  void Close() override { threads_->Close(); }
+
+ private:
+  std::unique_ptr<Executor> threads_ = MakeWaitingThreads(idle_time);
+};
+
+void CheckIdle(Runtime& runtime) {
+  const auto stats = runtime.stats();
+  CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0 && stats.held_bytes == 0);
+}
+
+void ManySessionsWaitAtOnce() {
+  constexpr int kSessions = 40;
+  auto runtime = MakeTestRuntime({2, 1, 64 * MiB});
+  // Each source gives its row only when all of them are inside their read.
+  std::barrier together(kSessions);
+  std::vector<std::unique_ptr<Session>> sessions;
+  std::vector<ResultStream> streams;
+  for (int64_t i = 0; i < kSessions; ++i) {
+    sessions.push_back(std::make_unique<Session>(runtime, MiB));
+    streams.push_back(sessions.back()->FromSource(std::make_shared<Source>(Cells{}, [&] { together.arrive_and_wait(); }))
+                          .Select({CountRows().Alias("rows")}).Stream());
+  }
+  for (auto& stream : streams) CHECK(stream.Next()->num_rows() == 1);
+  streams.clear();
+  CheckIdle(*runtime);
+}
+
+void OrdinaryQueriesNeedNoSuchThread() {
+  const auto directory = std::filesystem::canonical(std::filesystem::temp_directory_path());
+  auto runtime = Observed::Make({2, 1, 64 * MiB, directory, 1ULL << 30});
+  Session session(runtime, 192 << 10);
+  SortWithFiles(session);
+  CHECK(runtime->stats().total_spilled_bytes > 0 && Observed::calls == 0);
+  Register(session, "acme_same");
+  CHECK(session.Sql("SELECT acme_same(1::BIGINT)").Collect().num_rows() == 1 && Observed::calls == 1);
+}
+
+void ACancelWhileTheThreadStarts() {
+  auto runtime = Observed::Make({2, 1, 64 * MiB});
+  Session session(runtime, 16 * MiB);
+  bool opened = false;
+  session.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [&] {
+    opened = true;
+    return std::make_shared<Function>();
+  });
+  session.RegisterTable("t", Table::FromBatches(kX, {Row(7)}));
+  ControlledCall start;
+  Observed::hold = &start;
+  auto stream = session.Sql("SELECT acme_same(x) FROM t").Stream();
+  start.entered.wait();
+  session.Cancel();
+  start.release.count_down();
+  CHECK(Fails([&] { (void)stream.Next(); }).code() == ErrorCode::Cancelled);
+  CHECK(!opened);
+  // The thread is free again.
+  CHECK(Values(session.Sql("SELECT acme_same(x) FROM t").Collect()) == Cells{7});
+}
+
+// The query ends in other ways too while the thread starts. The call never begins, and the query keeps its result.
+void AQueryEndsWhileTheThreadStarts() {
+  enum class End { Finished, Error, OutputTaken };
+  for (const auto end : {End::Finished, End::Error, End::OutputTaken}) {
+    auto runtime = Observed::Make({1, 1, MiB});
+    Session session(runtime, 4096);
+    ControlledCall start;
+    Observed::hold = &start;
+    const auto held = std::make_shared<int>(0);
+    bool called = false;
+    auto query = detail::RuntimeAccess::Start(session, [&, held](detail::QueryState& state, std::size_t) {
+      state.StartHostCall([&, held] { called = true; });
+      if (end == End::Error) throw EngineError(ErrorCode::Type, "the query failed");
+      return end == End::Finished ? detail::InvokeResult::Finished : detail::InvokeResult::Waiting;
+    });
+    start.entered.wait();
+    if (end == End::OutputTaken) query->FinishOutput();
+    while (!query->IsTerminal()) std::this_thread::yield();
+    start.release.count_down();
+    if (end == End::Error) CHECK(Fails([&] { query->Wait(); }).code() == ErrorCode::Type);
+    else query->Wait();
+    query.reset();
+    CHECK(!called && held.use_count() == 1);
+  }
+}
+
+void WithoutAThreadTheQueryFails() {
+  auto runtime = Observed::Make({4, 1, 64 * MiB});
+  Session session(runtime, 32 * MiB);
+  Register(session, "acme_same");
+  // A join of 12 sources, which are all read at the same time.
+  std::string join = "SELECT count(*) FROM s0";
+  for (int i = 0; i < 12; ++i) {
+    const auto name = "s" + std::to_string(i);
+    session.RegisterQuery(name, session.FromSource(kX, [](const ScanRequest&) {
+      return std::make_shared<Source>(Cells{1, 2}, [] {});
+    }));
+    if (i) join += " JOIN " + name + " ON " + name + ".x = s0.x";
+  }
+  CHECK(Values(session.Sql(join).Collect()) == Cells{2});
+  const int needed = Observed::calls;
+  CHECK(needed >= 24);
+  for (const auto& sql : {join, std::string("SELECT acme_same(x) FROM s0")}) {
+    for (int allowed = 0; allowed < (sql == join ? 24 : 3); ++allowed) {
+      Observed::allowed = allowed;
+      const auto error = Fails([&] { (void)session.Sql(sql).Collect(); });
+      CHECK(error.code() == ErrorCode::ResourceLimit);
+      const std::string text = error.what();
+      CHECK(text.starts_with("cannot start a thread for a source or a function of the application: "));
+      CHECK(text.ends_with(std::generic_category().message(EAGAIN)));
+      CheckIdle(*runtime);
+      // The next query tries again.
+      Observed::allowed = 1'000'000;
+      CHECK(Values(session.Sql("SELECT sum(acme_same(x)) FROM s0").Collect()) == Cells{3});
+    }
+  }
+}
+
+void ALongUnionOfSources() {
+  constexpr int kSources = 2'000;
+  auto runtime = Observed::Make({4, 1, 256 * MiB});
+  Session session(runtime, 128 * MiB);
+  std::atomic<int> ended{0};
+  std::vector<Query> sources;
+  for (int i = 0; i < kSources; ++i) {
+    sources.push_back(session.FromSource(kX, [&ended](const ScanRequest&) {
+      return std::make_shared<Source>(Cells{1}, [&ended] { ++ended; });
+    }));
+  }
+  const auto sum = detail::UnionAllInOrder(sources).Select({Col("x").Sum()});
+  CHECK(Values(sum.Collect()) == Cells{kSources});
+  CHECK(ended == kSources);
+  // The limit of the system is met in the middle.
+  Observed::allowed = kSources;
+  CHECK(Fails([&] { (void)sum.Collect(); }).code() == ErrorCode::ResourceLimit);
+  CheckIdle(*runtime);
+}
+
+// The thread of a call cleans up when its query waited only for that. The destructor of a source can wait there, and
+// others need threads meanwhile.
+void ACleanupThatWaitsKeepsOnlyItsThread() {
+  struct Slow : Source {
+    Slow(ControlledCall& call, ControlledCall& destroyed) : Source({}, [&call] { call(); }), destroyed(destroyed) {}
+    ~Slow() override { destroyed(); }
+    ControlledCall& destroyed;
+  };
+  auto runtime = MakeTestRuntime({1, 1, 64 * MiB});
+  Session session(runtime, 16 * MiB), other(runtime, 16 * MiB);
+  Register(other, "acme_same");
+  other.RegisterTable("t", Table::FromBatches(kX, {Row(7)}));
+  ControlledCall call, destroyed;
+  auto stream = session.FromSource(std::make_shared<Slow>(call, destroyed)).Stream();
+  call.entered.wait();
+  session.Cancel();
+  call.release.count_down();
+  destroyed.entered.wait();
+  CHECK(Values(other.Sql("SELECT acme_same(x) FROM t").Collect()) == Cells{7});
+  destroyed.release.count_down();
+  CHECK(Fails([&] { (void)stream.Next(); }).code() == ErrorCode::Cancelled);
+}
+
+// Runs `body` when the thread that called Set() ends, in the destructor of a thread-local object of the host.
+struct AtThreadEnd {
+  ~AtThreadEnd() { if (body) body(); }
+  static void Set(std::function<void()> body) {
+    static thread_local AtThreadEnd end;
+    end.body = std::move(body);
+  }
+  std::function<void()> body;
+};
+
+// A thread that ends is still one of its runtime: whatever the host does there with Quixote does not wait for it.
+void ThreadLocalObjectsOfTheHost() {
+  enum class Use { StartsAQuery, ClosesASession, DropsTheRuntime };
+  for (const auto use : {Use::StartsAQuery, Use::ClosesASession, Use::DropsTheRuntime}) {
+    // Without idle time each thread ends after its call. With it, the end of the runtime ends the thread.
+    for (const auto idle : {std::chrono::hours(0), std::chrono::hours(1)}) {
+      if (idle.count() && use == Use::DropsTheRuntime) continue;  // Then this thread would own the runtime itself.
+      std::latch ended{1};
+      std::optional<ErrorCode> waited;
+      auto runtime = Observed::Make({2, 1, 64 * MiB}, idle);
+      auto session = std::make_shared<Session>(runtime, 16 * MiB);
+      auto inner = std::make_shared<Session>(runtime, 16 * MiB);
+      session->FromSource(std::make_shared<Source>(Cells{1}, [&, runtime, inner] {
+        AtThreadEnd::Set([&, use, runtime = runtime, inner = inner]() mutable {
+          if (use == Use::StartsAQuery) {
+            // It must not wait here. A stream is started and dropped, unless the runtime is closed already.
+            try {
+              const auto query = inner->FromTable(Table::FromBatches(kX, {Row(1)}));
+              auto stream = query.Stream();
+              try { (void)stream.Next(); } catch (const EngineError& error) { waited = error.code(); }
+            } catch (const EngineError& error) { waited = error.code(); }
+          }
+          inner.reset();
+          runtime.reset();
+          ended.count_down();
+        });
+      })).Collect();
+      inner.reset();
+      const std::weak_ptr<Runtime> alive = runtime;
+      if (idle.count()) {
+        // Close() ends the thread and waits for that.
+        session->Close();
+        runtime->Close();
+        CHECK(ended.try_wait());
+      }
+      session.reset();
+      runtime.reset();
+      ended.wait();
+      CHECK(alive.expired());
+      CHECK(waited == (use == Use::StartsAQuery ? std::optional(ErrorCode::Invalid) : std::nullopt));
+    }
+  }
+}
+
+#ifndef _WIN32
+// The child has none of the threads, neither the idle ones nor those that wait in a source.
+void AForkedChildEnds() {
+  auto runtime = MakeTestRuntime({2, 1, 64 * MiB});
+  auto session = std::make_unique<Session>(runtime, 16 * MiB);
+  Register(*session, "acme_same");
+  CHECK(session->Sql("SELECT acme_same(1::BIGINT)").Collect().num_rows() == 1);
+  auto reached = std::make_shared<std::latch>(1);
+  std::optional<ResultStream> stream = session->FromSource(Waiting({}, reached)).Stream();
+  reached->wait();
+  const auto child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    alarm(10);
+    stream.reset();
+    session.reset();
+    runtime->Close();
+    runtime.reset();
+    _exit(0);
+  }
+  int status = 0;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  session->Cancel();
+  CHECK(Fails([&] { (void)stream->Next(); }).code() == ErrorCode::Cancelled);
+}
+#endif
+
+void NoTaskWaitsForAnother() {
+  auto threads = MakeWaitingThreads(std::chrono::hours(1));
+  std::latch together{20};
+  for (int round = 0; round < 2; ++round) {
+    for (int i = 0; i < 10; ++i) CHECK(threads->Submit([&] { together.arrive_and_wait(); }));
+    // The second ten come while the first ten wait, and let them go.
+  }
+  threads->Drain();
+}
+
+void OneThreadTakesWhatOneCanDo() {
+  // After a burst, single tasks go to one thread. The others get none, so they would end after their idle time.
+  auto threads = MakeWaitingThreads(std::chrono::hours(1));
+  std::latch together{8};
+  for (int i = 0; i < 8; ++i) (void)threads->Submit([&] { together.arrive_and_wait(); });
+  threads->Drain();
+  std::set<std::thread::id> used;
+  for (int i = 0; i < 20; ++i) {
+    (void)threads->Submit([&] { used.insert(std::this_thread::get_id()); });
+    threads->Drain();
+  }
+  CHECK(used.size() == 1);
+}
+
+void IdleThreadsEnd() {
+  // Eight threads each, since all tasks run at the same time.
+  std::latch brief_together{8}, lasting_together{8}, ended{8};
+  std::atomic<int> closed{0};
+  {
+    auto brief = MakeWaitingThreads(std::chrono::nanoseconds(0)), lasting = MakeWaitingThreads(std::chrono::hours(1));
+    for (int i = 0; i < 8; ++i) {
+      (void)brief->Submit([&] {
+        AtThreadEnd::Set([&] { ended.count_down(); });
+        brief_together.arrive_and_wait();
+      });
+      (void)lasting->Submit([&] {
+        AtThreadEnd::Set([&] { ++closed; });
+        lasting_together.arrive_and_wait();
+      });
+    }
+    ended.wait();
+    lasting->Drain();
+    CHECK(closed == 0);
+  }
+  // The end of the object ends the others, and waits for them.
+  CHECK(closed == 8);
+}
+
+void ATaskWithoutMemoryLeavesTheRestAlone() {
+  auto threads = MakeWaitingThreads(std::chrono::hours(1));
+  bool ran = false;
+  for (int call = 0; !ran; ++call) {
+    const auto held = std::make_shared<int>(0);
+    const std::function<void()> task = [&ran, held, padding = std::array<char, 64>{}] { ran = !padding[0]; };
+    FailOneNewAfter(call);
+    try { (void)threads->Submit(task); }
+    catch (const std::bad_alloc&) {}
+    FailNewAfter(-1);
+    threads->Drain();
+    CHECK(held.use_count() == 2);  // Here and in `task`.
+    CHECK(call < 20);
+  }
+}
+}  // namespace
+
+int main(int count, char** names) {
+  const std::vector<std::pair<std::string, void (*)()>> tests = {
+      {"sessions", AWaitingSourceStopsNoOtherSession},
+      {"itself", AQueryDoesNotStopItself},
+      {"many", ManySessionsWaitAtOnce},
+      {"ordinary", OrdinaryQueriesNeedNoSuchThread},
+      {"cancel", ACancelWhileTheThreadStarts},
+      {"starting", AQueryEndsWhileTheThreadStarts},
+      {"refused", WithoutAThreadTheQueryFails},
+      {"union", ALongUnionOfSources},
+      {"cleanup", ACleanupThatWaitsKeepsOnlyItsThread},
+      {"thread_local", ThreadLocalObjectsOfTheHost},
+#ifndef _WIN32
+      {"fork", AForkedChildEnds},
+#endif
+      {"tasks", NoTaskWaitsForAnother},
+      {"one", OneThreadTakesWhatOneCanDo},
+      {"idle", IdleThreadsEnd},
+      {"memory", ATaskWithoutMemoryLeavesTheRestAlone},
+  };
+  try {
+    for (const auto& [name, test] : tests)
+      if (count < 2 || name == names[1]) test();
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

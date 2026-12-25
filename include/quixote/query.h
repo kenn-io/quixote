@@ -39,7 +39,7 @@ class QUIXOTE_EXPORT FunctionEvaluator {
   // of rows in the same order. Its name does not matter. Release what you exported from
   // `arguments` before returning, and keep no pointer into it: the memory can hold the data of
   // another query right after. An exception ends the query and reaches its caller unchanged.
-  // This runs on an I/O thread and may wait, but see the guide for what it must not wait for.
+  // This may wait, but see the guide for what it must not wait for.
   virtual Batch Evaluate(const Batch& arguments) = 0;
   // The query needs no more rows or was cancelled. Called at most once, on any thread, also
   // while Evaluate runs or just before it. Must not wait. Make Evaluate return soon, with any
