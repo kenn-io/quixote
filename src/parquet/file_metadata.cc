@@ -2147,6 +2147,28 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
 }
 
+bool FooterColumns::IsFooterOf(const File& file) const {
+  // Behind it come its length and the magic number.
+  std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
+  for (int i = 0; i < 4; ++i) trailer[i] = static_cast<uint8_t>(footer_bytes_ >> (8 * i));
+  const auto size = footer_bytes_ + trailer.size();
+  if (static_cast<uint64_t>(file.size()) < size) return false;
+  auto at = file.size() - static_cast<int64_t>(size);
+  // In pieces, because a footer can be large and this memory has no budget.
+  std::array<uint8_t, 16 << 10> piece;
+  const auto follows = [&](std::span<const uint8_t> expected) {
+    while (!expected.empty()) {
+      const auto bytes = std::span(piece).first(std::min(piece.size(), expected.size()));
+      file.Read(at, std::as_writable_bytes(bytes));
+      if (std::memcmp(bytes.data(), expected.data(), bytes.size())) return false;
+      at += static_cast<int64_t>(bytes.size());
+      expected = expected.subspan(bytes.size());
+    }
+    return true;
+  };
+  return follows({footer_.get(), footer_bytes_}) && follows(trailer);
+}
+
 FooterColumns::~FooterColumns() {
   for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
 }
