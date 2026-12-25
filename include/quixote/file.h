@@ -20,8 +20,9 @@ class QUIXOTE_EXPORT OutputFile {
   // `bytes` are at least one, and valid only during the call. A slow call holds the query back. `cancel` tells
   // when nobody needs the file any more. Return or throw soon after that.
   virtual void Write(std::span<const std::byte> bytes, const CancelToken& cancel) = 0;
-  // The file has all of its bytes. If this returns, the write has succeeded, even if it was cancelled meanwhile. If
-  // it throws, the caller gets this exception, and only the application can know whether there is a file.
+  // The file has all of its bytes, and all other work of the query has ended without an error. If this returns, the
+  // write has succeeded, even if it was cancelled meanwhile. If it throws, the caller gets this exception, and only
+  // the application can know whether there is a file.
   virtual void Finish(const CancelToken& cancel) = 0;
   // The file will never be complete. Runs instead of Finish() and never after it, on any thread, but never while
   // another call is running, and before the caller of the write gets the error.

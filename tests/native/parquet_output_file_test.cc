@@ -466,6 +466,34 @@ void FailingRows(const std::shared_ptr<Runtime>& runtime) {
   CHECK(file->writes == 1);
 }
 
+// After three rows, the LIMIT needs no more of the source, but the read that has begun can still fail. The application
+// must not publish a file for a query that then reports an error, so Finish waits for that read.
+void FinishComesAfterEverythingElse() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto batch = FixtureBatch(schema, {std::vector<Cell>(5, 7)});
+  // Hands on the first rows once the source is at its second read. After the LIMIT there would be none.
+  struct Pass final : FunctionEvaluator {
+    explicit Pass(std::latch& l) : began(l) {}
+    Batch Evaluate(const Batch& arguments) override { began.wait(); return arguments; }
+    void RequestCancel() noexcept override {}
+    std::latch& began;
+  };
+  const auto runtime = MakeTestRuntime({4, 2, 64 << 20});
+  Session session(runtime);
+  std::latch began(1), may_end(1);
+  session.RegisterFunction("acme_pass", {Type::Int64}, Type::Int64, [&] { return std::make_shared<Pass>(began); });
+  const auto source = std::make_shared<FailingSource>(batch, 1, [&] { began.count_down(); may_end.wait(); });
+  const auto file = std::make_shared<MemoryOutput>();
+  std::thread other([&] {
+    began.wait();
+    // Meanwhile the same threads write these. A Finish that did not wait would come before the last of them.
+    for (int i = 0; i < 50; ++i) Write(session.FromTable(Table::FromBatches(schema, {batch})));
+    may_end.count_down();
+  });
+  Fails<HostError>(session.Sql("SELECT acme_pass(x) AS x FROM s LIMIT 3", {{"s", session.FromSource(source)}}), file, {}, "the rows are gone");
+  other.join();
+}
+
 void Cancels(const std::shared_ptr<Runtime>& runtime) {
   Session session(runtime);
   const auto query = session.Sql("SELECT n FROM generate_series(1, 50000) AS g(n)");
@@ -576,6 +604,7 @@ int main() {
     FailingCalls(session);
   }
   FailingRows(MakeTestRuntime({4, 2, 64 << 20}));
+  FinishComesAfterEverythingElse();
   Cancels(runtime);
   FromAThreadOfTheRuntime();
   for (const size_t threads : {1, 4}) SlowFile(threads);
