@@ -4,12 +4,14 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
 #include "quixote/batch.h"
+#include "quixote/cancel_token.h"
 #include "quixote/expression.h"
 #include "quixote/runtime.h"
 #include "quixote/value.h"
@@ -50,6 +52,20 @@ class QUIXOTE_EXPORT FunctionEvaluator {
   friend struct detail::CallPlan;
   std::atomic<bool> used_{false};
 };
+// EXPERIMENTAL: this and ScalarFunction can still change. What one execution of a call gets.
+struct CallRequest {
+  // Is cancelled as soon as the query needs no more rows or was cancelled, also while
+  // ScalarFunction::open runs. FunctionEvaluator::RequestCancel tells the same, but only once
+  // there is an evaluator, so watching one of the two is enough.
+  CancelToken cancel = {};
+};
+// What Session::RegisterFunction registers.
+struct ScalarFunction {
+  std::vector<Type> arguments;
+  Type result;
+  // Returns a new evaluator each time. May wait, for example to connect.
+  std::function<std::shared_ptr<FunctionEvaluator>(const CallRequest& request)> open;
+};
 // What one execution needs from a table registered with
 // Session::FromSource(schema, open).
 struct ScanRequest {
@@ -82,6 +98,11 @@ struct ScanRequest {
     std::vector<Value> none_of;    // The value is none of these. There can be more that cannot pass.
   };
   std::vector<Filter> filters;     // At most one for each column. A row must pass all of them.
+
+  // EXPERIMENTAL: this can still change. Is cancelled as soon as the query needs no more rows or
+  // was cancelled, also while `open` runs. BatchSource::RequestCancel tells the same, but only once
+  // there is a source, so watching one of the two is enough.
+  CancelToken cancel = {};
 
   // The schema that the source must have: `columns` of the registered schema, with its metadata.
   QUIXOTE_EXPORT Schema Project(const Schema& registered) const;
@@ -130,6 +151,14 @@ struct AsofOptions {
   FrameBound within;
   std::string right_suffix = "_right";
 };
+// The times around that of a row whose rows Query::WindowJoin aggregates. An offset is a distance from the
+// row's own time, negative before it: an integer, or a pair such as {-5, "minute"}. Without an offset the
+// range has no end on that side. Months have no fixed length and are rejected.
+struct TimeRange {
+  FrameBound start, end;
+  // Whether rows exactly at the end points count.
+  bool include_start = true, include_end = true;
+};
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
 class QUIXOTE_EXPORT ResultStream {
@@ -169,6 +198,11 @@ class QUIXOTE_EXPORT Query {
   // `right` has to fit in memory, but needs no order.
   Query AsofJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                  std::string left_time, std::string right_time, AsofOptions options = {}) const;
+  // Adds to each row named aggregates over the rows of `right` with equal keys whose time lies in `range`
+  // around its own. Keeps all rows in their order. FirstValue() and LastValue() take rows in the order of
+  // time. `right` has to fit in memory, but needs no order.
+  Query WindowJoin(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                   std::string left_time, std::string right_time, std::vector<Expr> aggregates, TimeRange range) const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions, WindowFrame frame = {}) const;
   Query Limit(uint64_t rows, uint64_t offset = 0) const;

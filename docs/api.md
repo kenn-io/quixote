@@ -132,7 +132,9 @@ one-shot source. `PruneColumns` collects the columns that all readers need and
 replaces the leaf with one execution-local source of the narrowed schema
 (`table_source.cc`). That source calls `open` in its first `Next()`, claims the
 returned `BatchSource`, checks its schema and passes on at most one
-`RequestCancel()`, also when the cancel arrives during the open. It drops the
+`RequestCancel()`, also when the cancel arrives during the open. The host hears of that
+one through `ScanRequest::cancel`, a token of this source alone, which is told first and
+no more after the source has ended. `CallStep` does the same for a function. It drops the
 host's source on the thread of the call at end of stream or on an error. The pipelines
 see an ordinary one-shot source. Its buffers are borrowed and not charged to Q,
 except where an operator copies them, such as for a second reader or the text keys
@@ -178,9 +180,7 @@ Caller-owned inputs and expression plans remain outside the execution budget;
 see `memory.md` and `runtime.md` for the accounting scope.
 
 Execution uses portable [batch kernels](kernels.md). The optional
-[Parquet component](parquet.md) feeds the same query pipeline. Performance
-measurements and their scope are recorded in the development ledger separately
-from these API correctness checks.
+[Parquet component](parquet.md) feeds the same query pipeline.
 
 `Query::Limit(uint64_t rows)` keeps the first rows at that point in the plan.
 Filter/Select/GroupBy after it start a new stage, preserving operator order.

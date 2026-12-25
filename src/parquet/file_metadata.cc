@@ -857,8 +857,8 @@ bool ContradictoryRanges(const ScanProjection& projection) {
 }
 
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-                           std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
@@ -868,8 +868,8 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
 }
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  return !Excluding(file, group, filters, predicates);
+              std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  return !Excluding(file, group, filters, predicates, kept);
 }
 
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr) {
@@ -927,13 +927,15 @@ static bool BoundsFit(const ColumnRange& stats, ValueEncoding encoding, Type typ
   return true;
 }
 
-bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr) {
+bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr,
+                 GroupStats* kept) {
+  const auto stats_of = [&](size_t c) { return kept ? kept->Column(c) : group.Column(c); };
   // A NULL from a column, a bound or a list can make the condition NULL, and that is not false.
   const auto unsure = [&](const auto& self, const BoundExpr& e) -> bool {
     CheckStack();
     if (e.op == Op::Column) {
       const auto c = columns[e.column];
-      const auto stats = group.Column(c);
+      const auto stats = stats_of(c);
       return stats.null_count > 0 || (stats.null_count < 0 && file.schema.fields[c].nullable) ||
              !BoundsFit(stats, file.encodings[c], file.schema.fields[c].type);
     }
@@ -941,7 +943,7 @@ bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const 
            (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise));
   };
   if (unsure(unsure, expr)) return false;
-  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return group.Column(columns[slot]); });
+  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return stats_of(columns[slot]); });
   return possible && !*possible;
 }
 
@@ -1250,6 +1252,7 @@ struct Chunk {
   std::optional<int32_t> offset_index_length, column_index_length;
   std::optional<int64_t> string_bytes;
   std::optional<ChunkStatistics> statistics;
+  int64_t data_pages = 0;  // Zero if the writer does not say.
 };
 // What the first pass needs from every chunk, selected or not.
 struct ChunkCheck {
@@ -1386,6 +1389,22 @@ class GroupDecoder {
     if (!has_offset) Missing();
   }
 
+  // For each type and encoding of pages, how many there are.
+  static void ReadPageCounts(In& in, Chunk& chunk) {
+    const auto elements = in.Sequence();
+    for (uint32_t i = 0; i < elements.count; ++i) {
+      int32_t page_type = -1, count = 0;
+      int16_t id = 0;
+      for (auto type = in.Field(id); type != In::Stop; type = in.Field(id)) {
+        if (type == In::I32 && id == 1) page_type = in.Int32();
+        else if (type == In::I32 && id == 3) count = in.Int32();
+        else in.SkipField(type);
+      }
+      if (count > 0 && (page_type == format::PageType::DATA_PAGE || page_type == format::PageType::DATA_PAGE_V2))
+        chunk.data_pages += count;
+    }
+  }
+
   template <bool Keep, class T>
   [[gnu::always_inline]] static void Integer(In& in, T& out) {
     if constexpr (!Keep) in.SkipInteger();
@@ -1430,7 +1449,11 @@ class GroupDecoder {
         case 5: Integer<Keep>(in, chunk.num_values); required |= 16; break;
         case 6: Integer<Keep>(in, chunk.uncompressed_bytes); required |= 32; break;
         case 7: Integer<Keep>(in, chunk.compressed_bytes); required |= 64; break;
-        case 8: case 13: in.SkipStructs(); break;
+        case 8: in.SkipStructs(); break;
+        case 13:
+          if (Keep) ReadPageCounts(in, chunk);
+          else in.SkipStructs();
+          break;
         case 9: Integer<Keep>(in, chunk.data_page_offset); required |= 128; break;
         case 10: Integer<Keep>(in, chunk.index_page_offset); break;
         case 11: Integer<Keep>(in, chunk.dictionary_page_offset); break;
@@ -2143,6 +2166,28 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
 }
 
+bool FooterColumns::IsFooterOf(const File& file) const {
+  // Behind it come its length and the magic number.
+  std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
+  for (int i = 0; i < 4; ++i) trailer[i] = static_cast<uint8_t>(footer_bytes_ >> (8 * i));
+  const auto size = footer_bytes_ + trailer.size();
+  if (static_cast<uint64_t>(file.size()) < size) return false;
+  auto at = file.size() - static_cast<int64_t>(size);
+  // In pieces, because a footer can be large and this memory has no budget.
+  std::array<uint8_t, 16 << 10> piece;
+  const auto follows = [&](std::span<const uint8_t> expected) {
+    while (!expected.empty()) {
+      const auto bytes = std::span(piece).first(std::min(piece.size(), expected.size()));
+      file.Read(at, std::as_writable_bytes(bytes));
+      if (std::memcmp(bytes.data(), expected.data(), bytes.size())) return false;
+      at += static_cast<int64_t>(bytes.size());
+      expected = expected.subspan(bytes.size());
+    }
+    return true;
+  };
+  return follows({footer_.get(), footer_bytes_}) && follows(trailer);
+}
+
 FooterColumns::~FooterColumns() {
   for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
 }
@@ -2185,6 +2230,41 @@ std::vector<ColumnRange> FooterColumns::Nested(size_t c, size_t group) const {
   for (const auto& leaf : (*sources_)[c].leaves)
     leaves.push_back(MakeRange(GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_})));
   return leaves;
+}
+
+FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
+  // An entry of the offset index has two positions, a size and their field headers.
+  constexpr double kIndexEntryBytes = 14, kUsualPageBytes = 1 << 20;
+  const auto& type = (*sources_)[c].type;
+  Extent extent;
+  for (const auto& leaf : (*sources_)[c].leaves) {
+    const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
+    const auto plain = static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes, 0));
+    const double pages = chunk.data_pages ? static_cast<double>(chunk.data_pages) :
+        chunk.offset_index_length ? *chunk.offset_index_length / kIndexEntryBytes : plain / kUsualPageBytes;
+    extent.compressed += static_cast<double>(std::max<int64_t>(chunk.compressed_bytes, 0));
+    extent.plain += plain;
+    // The encoded size says little about the decoded one: a dictionary has each value once.
+    const auto values = static_cast<double>(std::max<int64_t>(chunk.num_values, 0));
+    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY : type.has_byte_offsets();
+    double decoded = values * (text ? 9 : 1);  // A bit for NULL, and an offset.
+    double most = 0;
+    if (!text) {
+      decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
+    } else if (chunk.string_bytes) {
+      decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
+    } else if (chunk.literal_strings) {
+      decoded += plain;
+    } else {
+      // A guess, and what is certain: a text is at most as long as all that is encoded.
+      decoded += std::max(plain, values * 32);
+      most = values * plain;
+    }
+    extent.decoded += decoded;
+    extent.most_decoded += std::max(decoded, most);
+    extent.pages = std::max(extent.pages, std::min(pages, static_cast<double>(rows_[group])));
+  }
+  return extent;
 }
 
 void FooterColumns::Keep(size_t c) const {

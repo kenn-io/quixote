@@ -65,6 +65,11 @@ class SeriesIndex {
   bool distributed() const { return !rows_.empty(); }
 
   size_t series() const { return ranges_.size(); }
+  // The rows in source order, and the number of rows before each batch.
+  std::span<const Batch> batches() const { return batches_; }
+  std::span<const uint32_t> starts() const { return starts_; }
+  // The number of positions.
+  uint32_t size() const { return distributed() ? static_cast<uint32_t>(rows_.size()) : size_; }
   Range range(uint32_t series) const { return ranges_[series]; }
   std::span<const int64_t> times() const { return times_; }
   // The series with the keys of some rows of another table, or `none`. `keys` are its key columns.

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <memory>
 
 namespace quixote::detail {
@@ -24,7 +25,9 @@ class Executor {
 };
 std::unique_ptr<Executor> MakeThreadPool(std::size_t workers);
 // For tasks that can wait as long as they like. It has no thread before the first task and as many as run at the same
-// time after that. One without work for `idle_time` ends, by default two seconds.
-std::unique_ptr<Executor> MakeWaitingThreads(std::chrono::nanoseconds idle_time);
+// time after that, unless the system gives no more. One without work for `idle_time` ends, by default two seconds. A test
+// can say after how many threads the system gives none.
+std::unique_ptr<Executor> MakeWaitingThreads(std::chrono::nanoseconds idle_time,
+                                             std::size_t most = std::numeric_limits<std::size_t>::max());
 std::unique_ptr<Executor> MakeWaitingThreads();
 }  // namespace quixote::detail

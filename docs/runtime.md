@@ -42,6 +42,13 @@ during invocation sets a pending flag, so returning waiting neither loses that
 wake nor starts two invocations of the same context. A context cannot resume
 while its I/O is pending or running.
 
+A wake starts all contexts that wait. One that finds nothing to do waits again,
+until the next wake. If a wake is missing, the query can stand still, but only if
+its steps run in an unlucky order. A test of a change to the wakes therefore
+chooses the order itself: with `tests/support/chosen_order.h` no thread runs on
+its own, and a query that has no step left before it has finished is an error.
+See `tests/native/stage_wakes_test.cc`.
+
 Invocation descriptors, I/O descriptors, and reusable scratch use budgeted PMR
 storage. All context descriptors must fit before any invocation starts. A
 one-shot source is claimed only after shared pipeline control storage succeeds,
@@ -126,11 +133,20 @@ needs a file, a source or a function, and even their own. So the I/O pool gets o
 work that ends, and `QueryState::StartHostCall` gives the rest to
 `src/waiting_threads.cc`:
 
-- **No queue.** A call goes to one idle thread or to a new one. If the system gives
-  none, the query fails with `ResourceLimit`. A queue, or a limit on the number,
-  would let one call wait behind another that may never end.
-- **The thread that went idle last takes the next call.** If all took turns, a burst
-  of 100 calls and then one now and then would keep 100 threads.
+- **No call waits behind another.** It goes to a thread that has none, or to a new one.
+  The engine sets no limit on the number, because a call could then wait behind another
+  that may never end.
+- **If the system gives no more threads,** for example in a container with a limit, calls
+  do stand in line for the threads that are there. A query that needs two calls at the same
+  time can then wait until it is cancelled, if there is only one thread, as on a single I/O
+  thread. A cancelled query waits until its call has had its turn. Only without any thread
+  does a query fail, with `ResourceLimit`.
+- **Which thread.** One that has finished a call looks for the next one for 20 µs before it
+  goes to sleep, so it comes first. Then comes the one that went to sleep last. If all took
+  turns, a burst of 100 calls and then one now and then would keep 100 threads.
+- **Another thread may take the call first.** On a busy machine, the chosen one can stand
+  in line for a core. Any thread without a call then takes that one before it sleeps.
+  Without this, sources that answer at once took up to five times as long there.
 - **No thread before the first call.** One ends after two seconds without work and joins
   those that have ended before. It leaves out a thread that is still in the destructor of
   a thread-local object of the host, since that can wait too. `Runtime::Close` joins the
@@ -140,8 +156,11 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 - **Cleanup.** If a cancelled query waited only for its call, that thread destroys the
   sources and functions of the query. Their destructors can wait as well.
 
-A source or a call step makes one call at a time. It has one thread, and for moments
-two, because the next call can begin before the thread of the last one is idle.
+A source or a call step makes one call at a time. It mostly needs one thread, and for
+moments two, because the next call can begin before the thread of the last one sleeps. On
+a busy machine it can be more, up to about 15 in a test. So a `UNION ALL` of 300 sources,
+which are read one after the other, takes two threads, a scan of 1,000 files 16, and 32
+queries with a source each about 35.
 
 ## Optional TBB backend
 

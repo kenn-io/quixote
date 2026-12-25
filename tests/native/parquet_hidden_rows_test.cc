@@ -220,7 +220,8 @@ const std::string kOther = "SELECT range AS id, range % 17 AS v FROM range(0, 12
 
 void EveryQueryLeavesThemOut() {
   Folder folder;
-  Session one(MakeTestRuntime({1, 1, 512 << 20})), four(MakeTestRuntime({4, 2, 512 << 20}));
+  // Four threads have enough memory to read ahead.
+  Session one(MakeTestRuntime({1, 1, 512 << 20})), four(MakeTestRuntime({4, 2, 1 << 30}), 512 << 20);
   for (auto* session : {&one, &four}) session->Execute("CREATE TABLE u AS " + kOther);
   for (const auto& pattern : kPatterns) {
     const auto whole = folder.Write(four, Data(pattern.sql, 0, kRows, false));
@@ -505,6 +506,24 @@ void SmallMemoryAndStreams() {
   CHECK(dropped.Next());
 }
 
+// A limit needs more rows of the file than it gives, whatever the threads may read ahead.
+void LimitsBehindHiddenRows() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 1 << 30}), 512 << 20);  // Enough for the threads to read ahead.
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 60000)");
+  for (const auto& hidden : std::vector<std::vector<RowRange>>{{{0, 5}}, {{0, 2999}}, {{0, 20000}}, {{3, 30000}, {30004, 59998}}}) {
+    session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = hidden}}));
+    std::vector<std::string> all;
+    for (uint64_t row = 0; row < 60000; ++row)
+      if (std::ranges::none_of(hidden, [&](const auto& range) { return range.begin <= row && row < range.end; })) all.push_back(std::to_string(row));
+    for (const auto& [limit, offset] : {std::pair{1, 0}, {5, 0}, {4, 3}, {9, 0}, {10, 0}}) {
+      const auto got = Rows(session.Sql("SELECT id FROM t LIMIT " + std::to_string(limit) + " OFFSET " + std::to_string(offset)).Collect({.max_contexts = 4}));
+      const auto from = std::min<size_t>(offset, all.size()), to = std::min<size_t>(offset + limit, all.size());
+      CHECK(got == std::vector<std::string>(all.begin() + from, all.begin() + to));
+    }
+  }
+}
+
 // Groups that are hidden as a whole are not read, and no count shows hidden rows.
 void WhatAProfileShows() {
   Folder folder;
@@ -581,6 +600,7 @@ int main(int argc, char** argv) {
       {"long list", ALongListBesideHiddenRows},
       {"two versions", TwoVersionsOfOneFile},
       {"small memory", SmallMemoryAndStreams},
+      {"limits", LimitsBehindHiddenRows},
       {"profile", WhatAProfileShows},
       {"join filter", WhatAJoinFilterCounts},
       {"mistakes", MistakesAreErrors},

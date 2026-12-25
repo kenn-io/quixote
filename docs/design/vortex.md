@@ -249,8 +249,8 @@ on-disk Vortex encodings and Parquet page encodings, and includes Quixote's
 strongest applicable Parquet path as the control. All experiments follow the
 measurement rules in `AGENTS.md`: two independent seven-block series on Linux
 x86-64 and Apple Silicon, recipes under `scripts/experiment.py`, frozen
-evidence, and adverse results kept. Each result goes into
-`docs/development-progress.md`.
+evidence, and adverse results kept. Each result goes into the text of its pull
+request.
 
 ### E1: sparse row fetch
 

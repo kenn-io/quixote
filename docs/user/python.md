@@ -186,6 +186,12 @@ each trade. Every trade stays, also without a quote. Neither table has to be sor
 See [the latest row at a time](semantics.md#the-latest-row-at-a-time) for ties,
 nulls and looking forward.
 
+To aggregate all rows around a time instead of taking one, use `window_join`:
+
+```python
+--8<-- "examples/window_join.py"
+```
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.
