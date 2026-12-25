@@ -135,10 +135,11 @@ char* BuiltText::Allocate(size_t size) {
   return block.data() + at;
 }
 
-void BuiltText::Clear() {
+void BuiltText::Clear(size_t keep) {
   if (blocks_.empty()) return;
+  for (const auto& block : blocks_) forgotten_ += block.size();
   // The last block is the largest of the doubling ones. One made for a single long string is not kept.
-  if (blocks_.back().capacity() > kLastBlock) {
+  if (blocks_.back().capacity() > keep) {
     blocks_.clear();
     return;
   }

@@ -174,17 +174,20 @@ class BuiltText {
     std::memcpy(bytes, text.data(), text.size());
     return {bytes, text.size()};
   }
-  // Forgets the strings and keeps one block for the next batch.
-  void Clear();
+  // Forgets the strings and keeps one block for the next batch, if it has no more than `keep` bytes.
+  void Clear(size_t keep = kLastBlock);
+  // The length of all strings that were forgotten since the last call.
+  uint64_t TakeForgotten() { return std::exchange(forgotten_, 0); }
   uint64_t Bytes() const {
     uint64_t bytes = 0;
     for (const auto& block : blocks_) bytes += block.capacity();
     return bytes;
   }
- private:
   // Blocks double from the first size to the last; a longer string gets a block to itself.
   static constexpr size_t kFirstBlock = 4096, kLastBlock = size_t{1} << 20;
+ private:
   std::pmr::vector<std::pmr::vector<char>> blocks_;
+  uint64_t forgotten_ = 0;
 };
 
 struct NestedScratch;
@@ -201,10 +204,11 @@ struct KernelScratch {
     // The strings this slot's expression built, and one it is building.
     BuiltText built;
     std::pmr::string building;
-    // Before a batch of built strings. A very long string's storage is not kept.
-    void ResetBuilt() {
-      built.Clear();
-      if (building.capacity() > (size_t{1} << 20)) std::pmr::string(building.get_allocator()).swap(building);
+    // Before a batch of built strings, or after one if others need the memory. A very long string's storage is
+    // not kept.
+    void ResetBuilt(size_t keep = BuiltText::kLastBlock) {
+      built.Clear(keep);
+      if (building.capacity() > keep) std::pmr::string(building.get_allocator()).swap(building);
     }
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;

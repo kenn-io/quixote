@@ -100,11 +100,12 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
-Sorts, the keys of a window, `min` and `max`, and comparisons with `<` or `between`,
-`greatest` and `least` order them element by element, and structs field by field. A shorter list goes before a longer one that starts the
-same, and a map is a list of its entries. A null inside a value is greater than
-anything else, whatever `NULLS FIRST` says about values that are null as a whole.
-`min` and `max` return 0.0 for -0.0 inside such a value.
+Sorts, the keys of a window, `min` and `max`, `greatest` and `least`, and
+comparisons with `<` or `between` order them element by element, and structs field
+by field. A shorter list goes before a longer one that starts the same, and a map
+is a list of its entries. A null inside a value is greater than anything else,
+whatever `NULLS FIRST` says about values that are null as a whole. `min` and `max`
+return 0.0 for -0.0 inside such a value.
 
 Nested types support up to 32 levels, including the entries struct in a map.
 Join by a scalar key to carry nested data through a query.
@@ -112,7 +113,8 @@ Join by a scalar key to carry nested data through a query.
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
-limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+limit. Values that exceed it only together mostly go into several batches. If they
+get into one array, both casts fail.
 Casts between text and binary types keep the bytes, as in Arrow. A cast to text
 raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
 A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
