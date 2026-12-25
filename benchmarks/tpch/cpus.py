@@ -282,6 +282,21 @@ def shared_machine(lock: Path | None, limit: float | None, settle_timeout: float
         yield {**env, "BENCHMARK_LOCK_FD": str(file.fileno())}, (file.fileno(),)
 
 
+# How far the record of other programs beside one query can be off on 64 cores, in CPU seconds. The system counts
+# in steps of 10 ms on each processor, so beside a very short query it says little.
+UNSURE_S = 0.3
+
+
+def disturbed_queries(report: dict, limit: float) -> list[str]:
+    """The queries beside which other programs used more than twice `limit` CPUs.
+
+    A load of others can also make a short query faster: with more than five busy processors beside it, TPC-H SF 1
+    took a fifth less time on one of our machines. That is too short to show over 20 seconds.
+    """
+    turns = report.get("turns") or [{"query": q["query"], **(q.get("turn") or {})} for q in report["queries"]]
+    return list(dict.fromkeys(str(t.get("query")) for t in turns if t.get("other_cpu_s", 0.0) > 2 * limit * t.get("wall_s", 0.0) + UNSURE_S))
+
+
 def busiest_stretch(report: dict, seconds: float = 20.0) -> float | None:
     """The most CPUs that other processes used on average over queries in a row that took `seconds` or more together.
 
