@@ -73,9 +73,9 @@ DuckDB, DataFusion and Quixote. Polars and chDB map files into memory, and
 
 Polars has no client of its own. For ClickHouse, `clickhouse-local` is the
 client. chDB puts the same engine into a Python library, in a build of its own. The
-two differ more than we expected: with ClickHouse 26.11.1 in both, chDB 4.5.1 took 52 s
-and `clickhouse-local` 31 s on TPC-H SF 100 at 64 threads. So we measure both. The
-suites expect the client at `build/clients/clickhouse`:
+two can differ: with ClickHouse 26.11.1 in both, chDB 4.5.1 took 52 s and `clickhouse-local`
+31 s on TPC-H SF 100 at 64 threads. chDB 4.6.0 contains ClickHouse 26.12.1 and takes 32 s. So
+we measure both. The suites expect the client at `build/clients/clickhouse`:
 
 ```sh
 mkdir -p build/clients && cd build/clients
