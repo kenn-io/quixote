@@ -6,6 +6,26 @@
 #include "string_ops_view.h"
 
 namespace quixote::detail {
+namespace {
+// Computes an integer key as the grouping does, which often needs no memory for the values. Not inlined, because so much
+// code beside the other loops changes how these are compiled.
+[[gnu::noinline]] void MarkComputedChanges(KernelScratch& scratch, const BoundExpr& key, std::span<const Column> input,
+                                           uint64_t begin, uint64_t count, Selection selection, std::span<uint8_t> changed) {
+  VisitExpression(scratch, key, input, begin, count, selection, [&](auto get, auto valid) {
+    int64_t previous = 0;
+    bool present = false;
+    for (size_t r = 0; r < changed.size(); ++r) {
+      const uint64_t row = selection ? (*selection)[r] : r;
+      const bool here = valid(row);
+      const int64_t value = here ? get(row) : 0;
+      changed[r] |= value != previous || here != present;
+      previous = value;
+      present = here;
+    }
+  });
+}
+}  // namespace
+
 void MarkKeyChanges(KernelScratch& scratch, std::span<const std::shared_ptr<const BoundExpr>> keys, std::span<const Column> input,
                     uint64_t begin, uint64_t count, Selection selection, std::span<uint8_t> changed) {
   const auto row_at = [&](size_t r) { return selection ? size_t((*selection)[r]) : r; };
@@ -38,19 +58,7 @@ void MarkKeyChanges(KernelScratch& scratch, std::span<const std::shared_ptr<cons
       continue;
     }
     if (key->op != Op::Column && !InternedGroupKey(type) && !type.is_floating() && type.id() != TypeId::Decimal128) {
-      // As the grouping computes such a key, which often needs no memory for the values.
-      VisitExpression(scratch, *key, input, begin, count, selection, [&](auto get, auto valid) {
-        int64_t previous = 0;
-        bool present = false;
-        for (size_t r = 0; r < changed.size(); ++r) {
-          const auto row = row_at(r);
-          const bool here = valid(row);
-          const int64_t value = here ? get(row) : 0;
-          changed[r] |= value != previous || here != present;
-          previous = value;
-          present = here;
-        }
-      });
+      MarkComputedChanges(scratch, *key, input, begin, count, selection, changed);
       continue;
     }
     scratch.next = 0;
