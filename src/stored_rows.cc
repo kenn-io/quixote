@@ -60,8 +60,14 @@ class RowStore {
       if (!source_) break;
       took = true;
       if (source_->num_rows()) {
-        batches_->push_back(OwnPiece(budget, frame_bytes));
-        waiting_bytes_ += RangeBytes(batches_->back(), 0, batches_->back().num_rows());
+        auto piece = OwnPiece(budget, frame_bytes);
+        const auto rows = piece.num_rows();
+        waiting_bytes_ += RangeBytes(piece, 0, rows);
+        // Rows without columns have nothing to write, but each small batch of them takes some bytes.
+        if (Columns(piece).empty() && !batches_->empty() && batches_->back().num_rows() + rows <= kFrameRows)
+          batches_->back() = MakeSinkBatch(budget, piece.schema(), batches_->back().num_rows() + rows, {});
+        else
+          batches_->push_back(std::move(piece));
       }
       if (source_row_ == source_->num_rows()) {
         copied.swap(source_);

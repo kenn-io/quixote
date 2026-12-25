@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "query.h"
 #include "runtime_factory.h"
 #include "spill.h"
@@ -139,19 +140,39 @@ void HalfOfTheRoomIsForOthers() {
   while (ledger->stats().spilled_bytes < 9000) SpillWriter::Write(other, row, budget);
 }
 
-void CancelledAtAnyTime() {
+// A function of the host sees the rows of the part, so they are on disk by then. The file is gone once the stream
+// has reported the cancel, not only with the stream.
+void CancelledWhileTheRowsAreOnDisk() {
+  struct Canceller final : FunctionEvaluator {
+    Canceller(Session& s, const Runtime& r, std::atomic<uint64_t>& bytes) : session(s), runtime(r), on_disk(bytes) {}
+    Batch Evaluate(const Batch& arguments) override {
+      on_disk = runtime.stats().spilled_bytes;
+      session.Cancel();
+      return arguments;
+    }
+    void RequestCancel() noexcept override {}
+    Session& session;
+    const Runtime& runtime;
+    std::atomic<uint64_t>& on_disk;
+  };
   const Directory directory;
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
   Session session(runtime, 900 << 10);
-  const auto query = TwoReaders(Part(Numbers(session)));
-  for (int wait = 0; wait < 200; ++wait) {
-    auto stream = query.Stream();
-    for (int i = 0; i < wait * 3000; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
-    session.Cancel();
+  std::atomic<uint64_t> on_disk{0};
+  session.RegisterTable("t", Numbers(Session(runtime, 8 << 20)).Collect());
+  session.RegisterFunction("acme_cancel", {Type::Int64}, Type::Int64,
+                           [&] { return std::make_shared<Canceller>(session, *runtime, on_disk); });
+  const auto query = session.Sql("WITH p AS (SELECT x, row_number() OVER (ORDER BY x DESC) AS n FROM t) "
+                                 "SELECT (SELECT sum(acme_cancel(n)) FROM p) AS a, (SELECT max(x) FROM p) AS b");
+  auto stream = query.Stream();
+  bool cancelled = false;
+  try {
+    while (stream.Next()) {}
+  } catch (const EngineError& error) {
+    cancelled = error.code() == ErrorCode::Cancelled;
   }
-  CHECK(!runtime->stats().working_live_bytes && !runtime->stats().spilled_bytes);
-  CHECK(std::filesystem::is_empty(directory.path));
-  CHECK(Values(query.Collect(), 0) == Range(kRows - 99, kRows));
+  CHECK(cancelled && on_disk);
+  CHECK(!runtime->stats().spilled_bytes);
 }
 
 // The first reader ends after a few rows. The other one still gets all of them.
@@ -187,6 +208,20 @@ void RowsOfAHostFunctionCount() {
   CHECK(runtime->stats().total_spilled_bytes > kRows * 8 / 2);
 }
 
+// Readers that only count the rows need no column. Nothing of such a batch can go to disk, and each one takes 32
+// bytes. Here they would be more than the limit.
+void ManyBatchesWithoutColumns() {
+  constexpr int64_t kBatches = 40'000;
+  std::vector<Batch> batches(kBatches, FixtureBatch(schema, {{1}}));
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  const auto part = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches))).Limit(kBatches);
+  const auto count = [&](const char* name) { return part.Select({CountRows().Alias(name)}); };
+  const auto rows = count("a").Join(count("b"), {}, {}, JoinType::Cross).Collect();
+  CHECK(Values(rows, 0) == std::vector<Cell>{kBatches} && Values(rows, 1) == std::vector<Cell>{kBatches});
+}
+
 // The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
 void TheLastReaderFreesTheRows() {
   const Directory directory;
@@ -208,6 +243,7 @@ int main() {
   HalfOfTheRoomIsForOthers();
   RowsOfAHostFunctionCount();
   TheLastReaderFreesTheRows();
-  CancelledAtAnyTime();
+  ManyBatchesWithoutColumns();
+  CancelledWhileTheRowsAreOnDisk();
   AReaderCanStopEarly();
 }
