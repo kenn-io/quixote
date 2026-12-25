@@ -915,6 +915,9 @@ class Writer final : public QuerySink {
     if (written_) return InvokeResult::Finished;
     std::shared_ptr<Chunk> chunk;
     {
+      // The last reference to a batch can call a release function of the application, which can do anything. So it
+      // goes without the lock.
+      std::pmr::vector<Slice> used(resource_.get());
       std::lock_guard lock(mutex_);
       if (footer_ready_) {
         chunk = TakeChunk(encoders_[0], true);
@@ -950,7 +953,7 @@ class Writer final : public QuerySink {
             ProfileSlot::Add(op->op.row_groups_total, 1);
           }
           group_rows_.push_back(group.rows);
-          group.slices.clear();
+          used.swap(group.slices);
           group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
