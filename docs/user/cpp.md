@@ -75,6 +75,7 @@ the query uses them.
   `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
+  `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
   cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
@@ -464,11 +465,15 @@ The program prints `most=2`.
   belong to the session. `UnregisterFunction(name)` removes one, and queries that are
   already planned keep it.
 
-### Combine the values of a group
+### Register your own aggregate
 
-If SQL cannot combine your values, such as sketches of distinct users, collect them with
-`list()` and give the list to your own function. This works for small groups. A way to
-register your own aggregate is planned.
+This feature is experimental and can still change.
+
+`Session::RegisterAggregate` lets SQL call an aggregate function that your application
+defines, for values that SQL cannot combine, such as sketches of distinct users. You name
+a type for what the function keeps for one group, its state, and give four functions that
+make a state, add rows, merge two states and return results. Quixote finds the groups,
+stores the states and calls you with whole batches.
 
 ```cpp
 --8<-- "examples/cpp/merge_sets.cc"
@@ -476,18 +481,38 @@ register your own aggregate is planned.
 
 The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
 
-- **Subquery.** Compute the list in a subquery, as here. `acme_merge_sets(list(users))` in one
-  `SELECT` is an error.
-- **Order.** The values come in any order, and it can change from run to run. If your result
-  depends on it, use `list(users ORDER BY ...)` with keys that no two rows share.
-- **Nulls.** `list()` keeps them. Without `GROUP BY`, a query of no rows gives one list that is
-  null itself. The function here returns null if it finds no set, as `sum()` does.
-- **Memory.** All values of a group are in memory at once, and the query needs room to work
-  beside them. For its memory limit, allow ten times the size of the largest group and 100
-  bytes for each of its values. Set `RuntimeOptions::spill_directory`, so that the values
-  of other groups can go to disk. One group can have 2 GiB at most.
-- **Speed.** A query calls your function on one thread, one batch after the other. The
-  other cores do not help with the merge.
+- **Where you can call it.** Wherever SQL allows an aggregate, also beside built-in ones,
+  with `FILTER`, in `HAVING` and `ORDER BY`, with `ROLLUP`, and without `GROUP BY`.
+- **Where you cannot.** `DISTINCT` or `ORDER BY` inside the call, `OVER`, a stored view, a
+  subquery without `GROUP BY` that reads columns of the outer query, and a `SELECT` that also
+  has `count`, `sum` or `avg` with `DISTINCT` report an error. To call one of your scalar
+  functions on the result, group in a subquery first.
+- **Order.** Threads group their rows independently of each other and merge their states at
+  the end. Rows and merges come in an order that changes from run to run, so the result
+  should not depend on it.
+- **States.** A state never moves in memory. No two threads use it at the same time, but the
+  thread can change. Calls with other states can run meanwhile, so guard what your functions
+  share. After `merge`, the states in `from` are destroyed, so you can move their contents.
+- **Waiting.** The functions run on the threads that do the query's work. They must not wait
+  for a server, a lock that is held for long, or another query.
+- **Nulls and empty groups.** Null arguments are passed on. A group whose rows a `FILTER`
+  drops has a state that has seen no row. So has a query without `GROUP BY` that reads no
+  rows.
+- **Constant arguments.** The precision in `acme_sketch(12, users)` arrives as a column with
+  the same value in each row.
+- **Memory.** What you allocate from `AggregateRequest::memory` counts against the query's
+  limit, and memory from elsewhere does not. Keep the pointer only in the state, because it
+  is valid as long as the state. Each thread has states of its own for the
+  groups it sees, so with many groups there can be several states for each. A query that
+  exceeds its limit ends with an error, because states cannot go to temporary files.
+  `list(x)` in a subquery and a scalar function that takes the list can use them.
+- **Results.** Return one column with a row for each state. `finish` can be called again for
+  the same states, so do not change them. Quixote copies your result.
+- **Errors and cancelling.** An exception in any function ends the query and reaches the
+  caller unchanged. Quixote looks for a cancel between two calls, but `create` can run up to
+  256 times before that.
+- **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
+  function and an aggregate.
 
 ## Profile and memory stats
 

@@ -5,6 +5,7 @@
 #include "query.h"
 #include "spill.h"
 #include "sql/catalog.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "table_function.h"
 #include "shared_subplan.h"
@@ -1532,6 +1533,17 @@ void Session::RegisterFunction(std::string name, ScalarFunction function) {
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
+
+void Session::RegisterAggregate(std::string name, AggregateFunction function) {
+  auto& any = function.any_;
+  if (any.arguments.empty()) throw EngineError(ErrorCode::Invalid, "an aggregate function needs at least one argument");
+  if (!any.create || !any.update || !any.merge || !any.finish)
+    throw EngineError(ErrorCode::Invalid, "an aggregate function needs create, update, merge and finish");
+  sql::CheckFunctionName(*this, name);
+  state_->catalog->RegisterAggregate({std::move(name), std::move(any)});
+}
+
+bool Session::UnregisterAggregate(std::string_view name) { return state_->catalog->UnregisterAggregate(name); }
 
 void Session::RegisterTableFunction(std::string name, TableFunction function) {
   sql::CheckFunctionName(*this, name);
