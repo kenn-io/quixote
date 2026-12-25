@@ -4,12 +4,40 @@ We run each query once before we time it, so that every engine starts warm.
 `clickhouse-local` 26.11.1 then ran Q9 of TPC-H SF 100 with another plan than the
 first time, and on a laptop that plan took twelve times as long. We wanted to know why.
 
-**ClickHouse 26.12.2 no longer shows this.** The later runs of Q9 now take 2.0 s with the
-remembered sizes and 2.2 s without (64 threads on the server below), where 26.11.1 took
-6.7 s and 4.1 s. On a mini-PC with 28 GB they take 21 to 25 s, down from 136 to 142 s.
-Over all 22 queries the remembered sizes now help: 30.1 s, against 31.5 s without. So we
-run 26.12.2 with its defaults. The measurements are in `26.12.2/`. Everything below is
-about 26.11.1.
+**Corrected on 25 December 2026. ClickHouse 26.12 still does it, but only in some sessions.** We
+had written here that it was gone, after one session on each of two machines. That was too few for
+something that comes and goes. In 5 of 26 sessions with 26.12.2 and 1 of 2 with 26.12.7 all timed
+runs of Q9 got the slow plan. A session is one process that runs Q9 once untimed and three times
+timed. The middle one of the three, for every session:
+
+| Machine, threads, files | Usual | Slow |
+| --- | ---: | ---: |
+| Server, 64, `v1`, 26.12.2 | 2.0, 2.0, 2.0 s | 5.7 s |
+| Server, 64, `v1`, 26.12.7 | 1.9 s | 5.7 s |
+| Server, 64, `v2`, 26.12.2 | 1.6, 1.6, 1.6 s | |
+| Server, 32, `v1`, 26.12.2 | 2.8, 2.9 s | |
+| Server, 32, `v2`, 26.12.2 | 2.1 s | 8.1, 8.1 s |
+| Server, 16, `v1`, 26.12.2 | 5.0 s | |
+| Server, 16, `v2`, 26.12.2 | 3.5, 3.5 s | |
+| Server, 8, `v1`, 26.12.2 | 9.3, 9.3 s | 31.6 s |
+| Server, 8, `v2`, 26.12.2 | 6.3, 6.4 s | |
+| Mini-PC, 12, `v1`, 26.12.2 | 9.2, 24.3 s | 142.4 s |
+| Mini-PC, 12, `v2`, 26.12.2 | 7.1, 22.4, 22.4 s | |
+
+`q9-by-session.json` has all of them. On the mini-PC the files and the engine do not fit into the
+memory together, so the usual times differ there as well. We still run ClickHouse with its
+defaults, because without the remembered sizes it is not faster over the whole suite: 31.4 and
+31.4 s, against 33.6 and 29.9 s with them (26.12.7, 64 threads, `v1`).
+
+What we had written on 22 December:
+
+> ~~**ClickHouse 26.12.2 no longer shows this.**~~ The later runs of Q9 now take 2.0 s with the
+> remembered sizes and 2.2 s without (64 threads on the server below), where 26.11.1 took
+> 6.7 s and 4.1 s. On a mini-PC with 28 GB they take 21 to 25 s, down from 136 to 142 s.
+> Over all 22 queries the remembered sizes now help: 30.1 s, against 31.5 s without. So we
+> run 26.12.2 with its defaults. The measurements are in `26.12.2/`.
+
+Everything below is about 26.11.1.
 
 **chDB 4.5.1 contains 26.11.1, and we run it with its defaults, too.** A single query can
 become slower, but all of TPC-H SF 100 becomes faster on two of three machines. Two rounds
