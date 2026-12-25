@@ -4496,18 +4496,6 @@ int64_t CountTrue(const Table& table, size_t column) {
   return count;
 }
 
-// The table's leading columns under `schema`, which may rename them or require
-// non-null values; a null in a required column fails. No column data is copied.
-Table WithSchema(const Table& table, const Schema& schema) {
-  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), UINT64_MAX);
-  std::vector<Batch> batches;
-  batches.reserve(table.batches().size());
-  for (const auto& batch : table.batches())
-    batches.push_back(
-        detail::MakeBatch(budget, schema, batch.num_rows(), detail::Columns(batch).first(schema.fields.size())));
-  return Table::FromBatches(schema, std::move(batches));
-}
-
 struct StoredTable {
   DdlTarget target;
   Table table;           // the version this statement reads
@@ -5060,7 +5048,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     try {
       const Table collected = collect(planned, options);
       if (prepared.hit_column) affected = CountTrue(collected, read.schema().fields.size());
-      rows = WithSchema(collected, read.schema());
+      rows = detail::WithSchema(collected, read.schema());
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled) throw;
       throw EngineError(e.code(), std::string(deleting ? "DELETE from " : "UPDATE ") + table_name + ": " + e.what());
@@ -5085,7 +5073,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     const auto prepared = plan([&](PlannerState& st) { return PrepareInsert(*cat, st, *ins); });
     std::optional<Table> rows;
     try {
-      rows = WithSchema(collect(prepared.query, options), prepared.schema);
+      rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled) throw;
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());

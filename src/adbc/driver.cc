@@ -961,8 +961,16 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
                   : st.mode == IngestMode::CreateAppend ? Mode::CreateAppend : Mode::Create;
   Table data = ToTable(*st.bound);  // a copy: the binding stays usable if ingest fails
   const auto rows = static_cast<int64_t>(data.num_rows());
-  switch (catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
-                          [&] { return operation.Cancelled(); })) {
+  const auto status = [&] {
+    try {
+      return catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
+                             [&] { return operation.Cancelled(); });
+    } catch (const EngineError& e) {
+      if (e.code() != ErrorCode::Invalid) throw;
+      throw EngineError(e.code(), "ingest into " + *st.target_table + ": " + e.what());
+    }
+  }();
+  switch (status) {
     case detail::DatabaseCatalog::IngestStatus::Ok: break;
     case detail::DatabaseCatalog::IngestStatus::Cancelled:
       Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");

@@ -129,6 +129,7 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  // Appended data must have the schema of the table. SessionCatalog::Ingest gives it that schema.
   // `retired`, when given, receives the replaced version so the caller can release it
   // (and any foreign data it holds) after its own locks.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
@@ -216,6 +217,8 @@ class SessionCatalog {
                  const std::function<bool()>& cancelled = {});
   // INSERT, bulk ingest, UPDATE and DELETE publish through the session as CREATE and
   // DROP do, so a closed session cannot change a shared catalog.
+  // Rows appended to a table take its schema: they may differ in which fields may be null and in metadata. A null
+  // where the table allows none throws Invalid.
   DatabaseCatalog::IngestStatus Ingest(DatabaseCatalog& target, std::string schema, std::string name, Table data,
                                        DatabaseCatalog::IngestMode mode, const std::function<bool()>& cancelled = {});
   DatabaseCatalog::RewriteStatus Rewrite(DatabaseCatalog& target, std::string_view schema, std::string_view name,

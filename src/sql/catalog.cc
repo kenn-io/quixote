@@ -178,21 +178,12 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
-  const auto& lhs = existing->table.schema();
-  const auto& rhs = data.schema();
-  if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
-  Schema merged = lhs;
-  for (size_t i = 0; i < lhs.fields.size(); ++i) {
-    // The stored batches keep their schema, so nullable data cannot join a non-null column.
-    if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type ||
-        (rhs.fields[i].nullable && !lhs.fields[i].nullable))
-      return IngestStatus::SchemaMismatch;
-  }
+  if (existing->table.schema() != data.schema()) return IngestStatus::SchemaMismatch;
   std::vector<Batch> combined;
   combined.reserve(existing->table.batches().size() + data.batches().size());
   for (const auto& b : existing->table.batches()) combined.push_back(b);
   for (const auto& b : data.batches()) combined.push_back(b);
-  return publish(Table::FromBatches(std::move(merged), std::move(combined)));
+  return publish(Table::FromBatches(existing->table.schema(), std::move(combined)));
 }
 
 uint64_t NextCatalogVersion() noexcept {
@@ -303,10 +294,26 @@ bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPa
 DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, std::string schema, std::string name,
                                                     Table data, DatabaseCatalog::IngestMode mode,
                                                     const std::function<bool()>& cancelled) {
-  DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
-  std::lock_guard admission(admission_);
-  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired);
+  using Mode = DatabaseCatalog::IngestMode;
+  const bool appends = mode == Mode::Append || mode == Mode::CreateAppend;
+  for (;;) {
+    // Rows for a stored table take its schema. That looks for nulls, so it happens before the locks.
+    const auto stored = appends ? target.Lookup(schema, name) : std::nullopt;
+    const auto* table = stored ? std::get_if<TableCatalogEntry>(&stored->payload) : nullptr;
+    const auto* columns = table ? &table->table.schema() : nullptr;
+    const bool conform = columns && *columns != data.schema() && SameColumns(*columns, data.schema());
+    const Table rows = conform ? WithSchema(data, *columns) : data;
+    DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
+    {
+      std::lock_guard admission(admission_);
+      if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+      const auto status = target.IngestTable(schema, name, rows, mode, cancelled, &retired);
+      if (status != DatabaseCatalog::IngestStatus::SchemaMismatch) return status;
+    }
+    // Another session can have created or replaced the table meanwhile. Then its present columns count.
+    const auto now = target.Lookup(schema, name);
+    if ((now ? now->version : 0) == (stored ? stored->version : 0)) return DatabaseCatalog::IngestStatus::SchemaMismatch;
+  }
 }
 
 DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, std::string_view schema,

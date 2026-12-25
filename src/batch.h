@@ -55,6 +55,12 @@ std::span<const Column> Columns(const Batch& batch);
 void ExportBatch(const Batch& batch);
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches);
+// Whether rows of `from` can be rows of `to`: the names and types are the same, also inside structs. Which fields may
+// be null, metadata, and the name for the elements of a list say nothing about that.
+bool SameColumns(const Schema& to, const Schema& from);
+// The table's leading columns under `schema`, with its names, metadata and null rules. The types must be the same but
+// for these. A null where `schema` allows none throws. No column data is copied.
+Table WithSchema(const Table& table, const Schema& schema);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
 void ExportTableBuffers(const Table& table);
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
