@@ -842,16 +842,21 @@ class ColumnEncoder {
   }
 
   // What a page costs with the best other encoding. Values that are words have to be in raw_, which changes.
+  // Readers only copy words that are plain and that the codec does not make smaller. With a dictionary they have to look
+  // up each one. So it has to save a third there, and such a page counts for less than it has.
   double OtherCost(Type type, const PageValues& values, ParquetCompression compression) {
     Bytes page(raw_.get_allocator());
     std::shared_ptr<WriteDictionary> none;
     int64_t ignored = 0;
-    if (EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain)
-      TryDeltas(type, values.size(), compression);
-    const auto cost = PageCost(raw_, compression);
-    if (!type.is_floating() || compression == ParquetCompression::Uncompressed) return cost;
-    SplitStreams(raw_, values.lane, page);
-    return std::min(cost, PageCost(page, compression));
+    const bool plain = EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain &&
+                       !TryDeltas(type, values.size(), compression);
+    const auto size = raw_.size(), compressed = CompressedSize(raw_, compression);
+    if (type.is_floating() && compression != ParquetCompression::Uncompressed) {
+      SplitStreams(raw_, values.lane, page);
+      const auto split = CompressedSize(page, compression);
+      if (split < compressed) return PageCost(split, size);
+    }
+    return PageCost(compressed, size) * (plain && values.lane && compressed == size ? 2 / 3.0 : 1);
   }
   // What the numbers of the same page cost, and the dictionary.
   double NumbersCost(ParquetCompression compression) {
@@ -869,8 +874,11 @@ class ColumnEncoder {
   // bytes less in the file do not outweigh many more to read, as with two short texts that take turns.
   static double PageCost(size_t compressed, size_t unpacked) { return compressed + unpacked / 32.0; }
   double PageCost(const Bytes& page, ParquetCompression compression) {
+    return PageCost(CompressedSize(page, compression), page.size());
+  }
+  size_t CompressedSize(const Bytes& page, ParquetCompression compression) {
     Bytes trial(page.get_allocator());
-    return PageCost(CompressedSize(page, compression, trial), page.size());
+    return CompressedSize(page, compression, trial);
   }
 
   // Writes the page of the dictionary if the column is better off with it. The numbers and the best other encoding are

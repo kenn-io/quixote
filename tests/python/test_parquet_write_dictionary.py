@@ -149,6 +149,18 @@ def test_a_dictionary_is_as_large_as_two_pages_at_most(tmp_path):
     assert [footer.column(i).has_dictionary_page for i in range(3)] == [True, False, True]
 
 
+@pytest.mark.parametrize("codec", ["uncompressed", "zstd"])
+def test_a_dictionary_saves_a_third_where_readers_only_copy(tmp_path, codec):
+    """The codec does not make these numbers smaller. Dictionaries with 1000 and 1500 of them save 44 and 28 percent."""
+    generator, rows = random.Random(6), 4000
+    table = pa.table({str(n): pa.array(generator.choices([generator.getrandbits(32) for _ in range(n)], k=rows), pa.uint32())
+                      for n in (1000, 1500)})
+    path = tmp_path / "t.parquet"
+    write(path, table, compression=codec, page_rows=1000)
+    footer = pq.read_metadata(path).row_group(0)
+    assert [footer.column(i).has_dictionary_page for i in range(2)] == [True, False]
+
+
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd"])
 def test_a_few_bytes_do_not_outweigh_the_time_to_read(tmp_path, codec):
     """After Zstd the texts take some bytes less than the numbers of a dictionary, but they are eight times as many to read."""
