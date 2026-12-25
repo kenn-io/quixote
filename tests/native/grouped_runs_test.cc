@@ -131,6 +131,9 @@ void RowsOfARunStillJoin() {
   for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i / 4 % 32;
   const auto again = Partition(added, kSchema, columns);
   CHECK(again.staged == 32 && again.groups.size() == 32 && again.groups.at({5}) == (std::vector<Cell>{128, 640}));
+  // A third run of 100 rows no longer fits with the two before it.
+  for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i / 100 % 2;
+  CHECK(Partition(added, kSchema, columns).groups == (std::map<std::vector<Cell>, std::vector<Cell>>{{{0}, {2096, 0}}, {{1}, {2000, 2000}}}));
 }
 
 // A batch that starts with long runs and goes on without any is searched as rarely as one that has none.

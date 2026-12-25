@@ -239,6 +239,19 @@ void CombinationsThatDoNotRepeat() {
   };
   CHECK(peak(true, 1) == peak(true, int64_t{1} << 40));
   peak(false, 1);
+  // No batch repeats a combination, but each has those of the first one. The next look after that finds it out.
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  std::optional<GroupState> groups;
+  std::vector<Cell> keys;
+  for (int64_t n = 0; n < 2000; ++n) keys.push_back(n);
+  const auto computed = BindGroupBy(BindInput(kSchema), {Col("i").Add(Lit(int64_t{1})), Col("j")}, {CountRows().Alias("c")});
+  std::vector<bool> tables;
+  for (size_t batch = 0; batch < 4; ++batch) {
+    Accumulate(memory, scratch, computed, groups, keys);
+    tables.push_back(!groups->scratch.small_keys.groups.empty());
+  }
+  CHECK(tables == (std::vector<bool>{false, false, true, true}) && groups->size() == 2000);
 }
 
 // Batches whose values go back and forth between two ranges soon share one table for both.

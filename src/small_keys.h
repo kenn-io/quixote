@@ -31,6 +31,9 @@ struct SmallKeys {
   // The first row at a place costs more than this saves for another one. So a table must have had several rows for each
   // place that it used before another one may follow it. Else, or after it was given up, the next batches go another way.
   uint64_t rows = 0, first_rows = 0;
+  // Of the batch before this one, and the groups that there were when it came. If it brought few new ones, its rows
+  // repeated combinations of earlier batches.
+  uint64_t last_rows = 0, last_groups = 0;
   RunGauge gauge{64};
   bool Paid() const { return first_rows * 3 < rows; }
   void GiveUp() {

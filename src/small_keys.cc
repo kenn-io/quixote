@@ -99,7 +99,7 @@ bool TakesLittle(const KernelScratch& scratch, uint64_t numbers) {
 // Computes the place of each row in `ids`, and makes a table that has all of them. False if the keys take too many
 // values. A key that cannot be computed also only means that the caller goes another way, which finds the same fault.
 bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
-                uint64_t count, Selection selection, SmallKeys& known, std::span<uint32_t> ids) {
+                uint64_t count, Selection selection, SmallKeys& known, bool repeated, std::span<uint32_t> ids) {
   const size_t keys = plan.keys.size();
   std::array<const Column*, SmallKeys::kMostKeys> texts{};
   // The table is cleared for each new dictionary, so it must be small beside the rows too.
@@ -185,9 +185,9 @@ bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     }
     return fits;
   };
-  // Where hardly any row repeats an earlier place, a table only costs time and memory. Its predecessor can have shown
-  // already that they do.
-  if (known.groups.empty() && !known.Paid()) {
+  // Where hardly any row repeats an earlier place, a table only costs time and memory. The table or the batch before can
+  // have shown already that they do.
+  if (known.groups.empty() && !known.Paid() && !repeated) {
     place(sample);
     if (!Repeat(sample)) return give_up();
   }
@@ -208,9 +208,13 @@ bool MapSmallKeys(KernelScratch& scratch, const BoundPlan& plan, std::span<const
   auto& all_ids = groups.scratch.ids;
   const std::span ids(all_ids.data(), selection ? selection->size() : count);
   if (plan.keys.size() > SmallKeys::kMostKeys) return false;
+  const uint64_t size = groups.size();
+  const bool repeated = size >= known.last_groups && (size - known.last_groups) * 3 < known.last_rows;
+  known.last_groups = size;
+  known.last_rows = ids.size();
   size_t added = 0;
   try {
-    if (!FindPlaces(scratch, plan, input, begin, count, selection, known, ids)) return false;
+    if (!FindPlaces(scratch, plan, input, begin, count, selection, known, repeated, ids)) return false;
     for (const auto place : ids) {
       if (known.groups[place]) continue;
       known.groups[place] = kNew;
