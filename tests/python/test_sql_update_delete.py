@@ -165,52 +165,48 @@ def test_another_change_meanwhile_fails_the_statement(session, statement):
     assert rows_of(session) == [(1,), (7,)]
 
 
-# Columns that do not change are shared, so only the others have to fit.
-def test_the_memory_limit(session):
-    rows = pa.table({"k": range(4096), "v": ["a" * 256] * 4096})
-    batches = pa.RecordBatchReader.from_batches(rows.schema, rows.to_batches(max_chunksize=512))
-    session.execute("CREATE TABLE t AS SELECT * FROM s", tables={"s": batches})
-    with pytest.raises(qe.ResourceLimitError):
-        session.execute("UPDATE t SET v = v || 'b'", memory_limit=700_000)
-    assert rows_of(session, "SELECT count(*), max(length(v)) FROM t") == [(4096, 256)]
-    session.execute("UPDATE t SET k = k + 1", memory_limit=700_000)
-    assert rows_of(session, "SELECT sum(k), max(length(v)) FROM t") == [(4096 * 4097 // 2, 256)]
-
-
 def store(session, rows, rows_in_a_batch):
+    rows = pa.table(rows)
     batches = pa.RecordBatchReader.from_batches(rows.schema, rows.to_batches(max_chunksize=rows_in_a_batch))
     session.execute("CREATE TABLE t AS SELECT * FROM s", tables={"s": batches})
 
 
-# What a statement holds from one of its steps to the next counts, too: the places of all rows while it looks for
-# the changes, and the changes, with what each small batch of them needs, while it writes the new version.
+# The limits below lie well between what a statement needs and what it would need if it forgot something.
 @pytest.mark.parametrize(
     ("rows", "rows_in_a_batch", "statement", "too_little"),
     [
-        ({"k": range(32768)}, 32768, "DELETE FROM t WHERE k <> 17", 400_000),
-        ({"k": range(2000), "v": ["a" * 400] * 2000}, 2, "UPDATE t SET v = 'b' WHERE k % 2 = 0", 700_000),
+        # The places of all rows, while it looks for the changes.
+        ({"k": range(4096)}, 4096, "DELETE FROM t WHERE k <> 17", 65_000),
+        # The changes, with what each small batch of them needs, while it writes the new version.
+        ({"k": range(400), "v": ["a" * 400] * 400}, 2, "UPDATE t SET v = 'b' WHERE k % 2 = 0", 180_000),
+        # Both the values that it has computed and the batches that it makes.
+        ({"k": range(512), "v": ["a" * 256] * 512}, 64, "UPDATE t SET v = v || 'b'", 230_000),
     ],
 )
 def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_batch, statement, too_little):
-    store(session, pa.table(rows), rows_in_a_batch)
+    store(session, rows, rows_in_a_batch)
     before = rows_of(session)
     with pytest.raises(qe.ResourceLimitError):
         session.execute(statement, memory_limit=too_little)
     assert rows_of(session) == before
-    session.execute(statement, memory_limit=8 << 20)
+    session.execute(statement, memory_limit=1 << 20)
     assert rows_of(session) != before
 
 
-# A column that takes the values of another one shares them.
-def test_values_that_the_table_has_take_no_memory(session):
-    store(session, pa.table({"k": range(4096), "v": ["a" * 256] * 4096, "w": ["b"] * 4096}), 4096)
-    session.execute("UPDATE t SET w = v", memory_limit=700_000)
-    assert rows_of(session, "SELECT count(*), min(length(w)), max(length(v)) FROM t WHERE v = w") == [(4096, 256, 256)]
+# Texts of 128 KiB that a statement does not change, or that another column already has, take none of it.
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [("UPDATE t SET k = k + 512", (512 * 512 + 511 * 256, 1)), ("UPDATE t SET w = v", (511 * 256, 256))],
+)
+def test_values_that_the_table_has_take_no_memory(session, statement, expected):
+    store(session, {"k": range(512), "v": ["a" * 256] * 512, "w": ["b"] * 512}, 512)
+    session.execute(statement, memory_limit=100_000)
+    assert rows_of(session, "SELECT sum(k), max(length(w)) FROM t") == [expected]
 
 
 # A table that was filled row by row does not stay that way. Each batch would cost every later query.
 def test_tiny_batches_are_joined(session):
-    store(session, pa.table({"k": range(6), "v": range(6)}), 1)
+    store(session, {"k": range(6), "v": range(6)}, 1)
     session.execute("DELETE FROM t WHERE k = 4")
     session.execute("UPDATE t SET v = -1 WHERE k = 3")
     assert rows_of(session) == [(0, 0), (1, 1), (2, 2), (3, -1), (5, 5)]

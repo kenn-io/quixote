@@ -163,9 +163,13 @@ class NewVersion {
           if (change) behind = change->batch() + 1;
           from.push_back(change ? detail::SortRow{pieces.size() + change->batch() - first_batch, change->row()} : detail::SortRow{p, row});
         });
-        for (const auto& p : pieces) sources.push_back(Some(budget, updated_, table_.batches()[p.batch], updated_at_, true));
-        for (auto b = first_batch; b < behind; ++b)
-          sources.push_back(Some(budget, updated_, changes_.rows.batches()[b], updated_at_, false));
+        for (const auto& p : pieces) sources.push_back(OldRows(budget, updated_, p, updated_at_));
+        for (auto b = first_batch; b < behind; ++b) {
+          const auto& batch = changes_.rows.batches()[b];
+          std::vector<Column> values;
+          for (const auto& [column, at] : updated_at_) values.push_back(detail::Columns(batch)[at]);
+          sources.push_back(detail::MakeBatch(budget, updated_, batch.num_rows(), values));
+        }
         gather(updated_, updated_at_, from);
       }
     }
@@ -173,7 +177,7 @@ class NewVersion {
       std::pmr::vector<detail::SortRow> from(&scratch);
       from.reserve(rows);
       ForEachRow(pieces, [&](size_t p, uint64_t row, const ChangeCursor*) { from.push_back({p, row}); });
-      for (const auto& p : pieces) sources.push_back(Some(budget, others_, table_.batches()[p.batch], others_at_, true));
+      for (const auto& p : pieces) sources.push_back(OldRows(budget, others_, p, others_at_));
       gather(others_, others_at_, from);
     }
     return detail::MakeBatch(budget, table_.schema(), rows, columns);
@@ -207,29 +211,30 @@ class NewVersion {
     return changed;
   }
 
-  // Calls `f` for each row that stays, with the number of its piece, its row in the batch, and its change or null.
+  // Calls `f` for each row that stays, with the number of its piece, its row in that, and its change or null.
   template <class F>
   static void ForEachRow(std::span<const Piece> pieces, const F& f) {
     for (size_t p = 0; p < pieces.size(); ++p) {
       const auto& piece = pieces[p];
       if (!piece.changes) {
-        for (uint64_t i = 0; i < piece.rows; ++i) f(p, piece.begin + i, nullptr);
+        for (uint64_t i = 0; i < piece.rows; ++i) f(p, i, nullptr);
         continue;
       }
       auto change = piece.changes->first;
       for (uint64_t i = 0; i < piece.rows; ++i) {
         const bool changes = !(change == piece.changes->second) && change.place() == piece.first + i;
-        if (!changes || !change.Removes()) f(p, piece.begin + i, changes ? &change : nullptr);
+        if (!changes || !change.Removes()) f(p, i, changes ? &change : nullptr);
         if (changes) change.Next();
       }
     }
   }
 
-  static Batch Some(const std::shared_ptr<detail::QueryBudget>& budget, const Schema& schema, const Batch& batch,
-                    const Places& at, bool of_table) {
+  // Some columns of a piece as it was. Not of the whole batch, which can be large and is checked when one is made.
+  Batch OldRows(const std::shared_ptr<detail::QueryBudget>& budget, const Schema& schema, const Piece& piece, const Places& at) const {
+    const auto all = SliceColumns(table_.batches()[piece.batch], piece.begin);
     std::vector<Column> columns;
-    for (const auto& [in_table, in_changes] : at) columns.push_back(detail::Columns(batch)[of_table ? in_table : in_changes]);
-    return detail::MakeBatch(budget, schema, batch.num_rows(), columns);
+    for (const auto& [column, in_changes] : at) columns.push_back(all[column]);
+    return detail::MakeBatch(budget, schema, piece.rows, columns);
   }
 
   const Table& table_;
@@ -346,15 +351,17 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
   // The changes are still there while the new batches are made. New rows alone need no copy.
   uint64_t taken = 0;
   if (copies) {
-    // Values that the table has already, as after SET a = b, take no memory of their own.
-    std::unordered_set<const std::byte*> stored{nullptr};
+    // Values that the table has already, as after SET a = b, take no memory of their own. A text is found by its
+    // offsets, which it has also if it is empty.
+    const auto storage = [](const Column& c) { return c.offsets.size() ? c.offsets.data() : c.values.data(); };
+    std::unordered_set<const std::byte*> stored;
     for (const auto& batch : old)
-      for (const auto& column : detail::Columns(batch)) stored.insert(column.values.data());
+      for (const auto& column : detail::Columns(batch)) stored.insert(storage(column));
     const auto& fields = changes.rows.schema().fields;
     for (const auto& batch : added) {
       const auto columns = detail::Columns(batch);
       for (size_t c = 0; c < fields.size(); ++c) {
-        const bool shared = !fields[c].type.is_nested() && stored.contains(columns[c].values.data());
+        const bool shared = !fields[c].type.is_nested() && stored.contains(storage(columns[c]));
         taken += sizeof(Column) + (shared ? 0 : detail::ColumnRangeBytes(fields[c].type, columns[c], 0, batch.num_rows()));
       }
     }
