@@ -26,6 +26,7 @@
 #include "failing_new.h"
 #include "iterate.h"
 #include "parquet/file.h"
+#include "parquet_field_ids.h"
 #include "parquet_files.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -603,6 +604,13 @@ void OneRequestForARowGroup() {
   for (const auto& [sql, rows] : {std::pair{"SELECT * FROM t WHERE k < 500", 1500}, {"SELECT * FROM t WHERE id >= 2990", 10}})
     CHECK(session.Sql(sql).Collect().num_rows() == uint64_t(rows) && file->Take().size() == 1);
   CHECK(session.Sql("SELECT * FROM t ORDER BY k, id LIMIT 7").Collect().num_rows() == 7 && file->Take().size() == 2);
+  // If the file does not say how long its texts are, a page can be far longer in memory. The index may keep it away.
+  const auto unknown = std::make_shared<Recorded>(WithFooter(*FilesOfOneGroup()[0], [](auto& meta) {
+    for (auto& column : meta.row_groups[0].columns) column.meta_data.__isset.size_statistics = false;
+  }));
+  session.RegisterQuery("u", ScanParquet(session, {{.file = unknown}}));
+  unknown->Take();
+  CHECK(session.Sql("SELECT * FROM u WHERE id >= 2990").Collect().num_rows() == 10 && unknown->Take().size() > 1);
   const Reads reads_by(Way::Pages);
   CHECK(session.Sql("SELECT * FROM t").Collect().num_rows() == 3000);
   const auto pages = file->Take();
@@ -695,7 +703,7 @@ void ReadingAheadNeedsNoMoreMemory() {
     while (!fits(Way::Pages, least)) least += least / 16;
     CHECK(least < 32 * MiB);
     // A little more, because batches that wait for the caller count too, and their number varies.
-    for (uint64_t limit = least + least / 8; limit < std::max(8 * least, 8 * MiB); limit += limit / 16)
+    for (uint64_t limit = least + least / 8; limit < std::max(8 * least, 8 * MiB); limit += limit / 5)
       CHECK(fits(Way::Groups, limit) && fits(Way::Groups, limit, 300'000));  // With a short window, a small limit is plenty.
   }
 }

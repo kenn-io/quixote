@@ -3077,8 +3077,9 @@ void State::RequestCancel() noexcept {
 // Whether all columns of the row group cost less than a look at its index, which would be a request of its own. Only for
 // a query with plenty of memory: the index can keep a page away that is short in the file and long in memory, and how
 // long depends on its encoding. So every column counts with its pages and 16 bytes for each row, which is enough for
-// the values or offsets and what a decoder needs beside them. A context that has only a part of the group needs the
-// index to find that.
+// the values or offsets and what a decoder needs beside them. The file must say how long its texts are, because some
+// encodings leave out what a text has in common with the one before. A context that has only a part of the group needs
+// the index to find that.
 bool State::SkipsIndex(const Context& context) const {
   constexpr int64_t kRowBytes = 16;
   const auto& limits = HostReadAhead();
@@ -3090,6 +3091,7 @@ bool State::SkipsIndex(const Context& context) const {
     if (group.Constant(c)) continue;
     const auto& column = group.Column(c);
     if (column.uncompressed_bytes < 0 || group.rows > memory / kRowBytes) return false;
+    if (context.layout->schema.fields[c].type.has_byte_offsets() && column.logical_string_bytes < 0) return false;
     bytes -= column.length;
     memory -= group.rows * kRowBytes;
     if (bytes < 0 || column.uncompressed_bytes > memory || column.logical_string_bytes > memory) return false;
