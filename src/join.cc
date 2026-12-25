@@ -3980,6 +3980,7 @@ class JoinState {
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
   // Set under mutex_ when the join has published its last rows.
   bool ended_ = false;
+  std::atomic<bool> broken_{false};  // After an error, see StateLock.
   bool filter_non_throwing_ = false;
   enum class BuildPhase : uint8_t {
     Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
@@ -3996,7 +3997,6 @@ class JoinState {
   std::atomic<size_t> filter_zero_tasks_{0}, next_filter_zero_{0}, completed_filter_zero_{0};
   std::atomic<size_t> filter_insert_tasks_{0}, next_filter_insert_{0}, completed_filter_insert_{0};
   std::mutex mutex_;
-  std::atomic<bool> broken_{false};  // See StateLock.
   bool deferred_keys_ = false;
   bool filter_only_ = false;
   JoinBounds bounds_;
