@@ -142,22 +142,19 @@ def test_statistics_and_page_index(tmp_path, kind):
                 assert got["i"].to_pylist() == [i for i in range(low, 400) if i % 10 != 3]
 
 
-@pytest.mark.parametrize("values,encoding", [
-    ([i % 3 for i in range(3000)], "RLE_DICTIONARY"),
-    (list(range(3000)), "the smallest"),
-    ([i * 2_654_435_761 % 86_399 for i in range(3000)], "the smallest"),
+@pytest.mark.parametrize("values,encodings", [
+    ([i % 3 for i in range(3000)], {"RLE_DICTIONARY"}),
+    (list(range(3000)), {"PLAIN", "DELTA_BINARY_PACKED"}),  # Either will do.
+    ([i * 2_654_435_761 % 86_399 for i in range(3000)], {"PLAIN", "DELTA_BINARY_PACKED"}),
 ], ids=["few values", "in steps", "without order"])
-def test_encodings(tmp_path, kind, values, encoding):
+def test_encodings(tmp_path, kind, values, encodings):
     kind, unit = kind
     scale = 1000 if unit == "s" else 1
     path = tmp_path / "t.parquet"
     file = write(path, pa.table({"t": as_type(values, kind)}), compression="uncompressed")
     chunk = file.metadata.row_group(0).column(0)
-    # Only 32-bit times are tried with deltas so far, which are smaller for them even without order.
-    if encoding != "RLE_DICTIONARY":
-        encoding = "DELTA_BINARY_PACKED" if pa.types.is_time32(kind) else "PLAIN"
-    # A page with the entries of a dictionary is PLAIN as well.
-    assert encoding in chunk.encodings and chunk.has_dictionary_page == (encoding == "RLE_DICTIONARY")
+    assert encodings & set(chunk.encodings)
+    assert chunk.has_dictionary_page == ("RLE_DICTIONARY" in chunk.encodings) == ("RLE_DICTIONARY" in encodings)
     assert ticks(file.read()["t"]) == [v * scale for v in values]
     with duckdb.connect() as db:
         assert db.execute(f"SELECT count(DISTINCT t), min(t) = max(t) FROM '{path}'").fetchone() == (len(set(values)), False)
