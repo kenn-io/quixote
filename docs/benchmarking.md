@@ -42,8 +42,9 @@ pays for fresh memory, for starting threads and for loading code. These numbers 
 the causes apart:
 
 - DuckDB with and without its cache for footers, in both conditions.
-- Quixote with file paths, whose footers it reads for every query, and with opened scans,
-  whose footers it keeps. Also in both conditions.
+- Quixote 0.5.1 with file paths, whose footers it reads for every query, and with opened
+  scans, whose footers it keeps. Also in both conditions. Later versions keep the footers
+  in both cases, and open the files of a path for every query to see if they have changed.
 - The time for planning, where an engine reports it.
 - How often each engine opens a file and reads a footer. We count that with `strace` in a
   separate run without a timer.

@@ -261,17 +261,15 @@ detail::FileFormatSqlHooks FormatHooks(PlannerState& st, std::string_view format
 }
 
 // Each reference gets its own query node, so sharing a scan does not make its readers
-// look like one repeated subplan.
+// look like one repeated subplan. `kept` belongs to a registered table.
 Query ScanFiles(PlannerState& st, const detail::FileFormatSqlHooks& hooks, const std::string& format,
-                const std::vector<std::string>& paths) {
+                const std::vector<std::string>& paths, detail::KeptFiles::Place* kept = nullptr) {
   auto& opened = st.file_scans[{format, paths}];
   if (auto scan = opened.lock()) return detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(scan));
-  auto& left_open = st.statement.left_open;
-  if (!left_open) left_open = detail::CatalogAccess::Get(st.session)->TakeOpened();
-  std::shared_ptr<const detail::OpenedFiles> left;
-  if (left_open)
-    if (const auto it = left_open->find({format, paths}); it != left_open->end()) left = it->second;
-  Query q = hooks.scan(st.session, paths, left);
+  const auto before = kept ? kept->Get() : nullptr;
+  auto files = before;
+  Query q = hooks.scan(st.session, paths, files);
+  if (kept && files != before) kept->Put(std::move(files));
   opened = detail::QueryAccess::Data(q).input->scan;
   return q;
 }
@@ -461,7 +459,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
   if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(st.session.FromTable(t->table));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) return read(r->query);
   if (const auto* p = std::get_if<detail::FileCatalogEntry>(&obj.payload)) {
-    return read(ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths));
+    return read(ScanFiles(st, FormatHooks(st, p->format, pos), p->format, p->paths, p->kept.get()));
   }
   const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
   const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +

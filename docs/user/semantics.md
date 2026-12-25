@@ -591,8 +591,8 @@ page, dictionary or group table can exhaust the budget even when streaming.
 
 `runtime.stats()` / C++ `MemoryStats` expose `active_reserved_bytes`,
 `working_live_bytes`, `held_bytes`, `imported_logical_bytes` and
-`metadata_logical_bytes`. Logical imported/metadata totals are not RSS or unique
-physical bytes. The lifetime peaks for working, reserved and held memory are
+`metadata_logical_bytes`, which includes the footers that registered Parquet
+tables keep. Logical imported/metadata totals are not RSS or unique physical bytes. The lifetime peaks for working, reserved and held memory are
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes`. These
 maxima can occur at different times. `kept_bytes` is freed memory that the
 runtime keeps for its next queries. It counts towards the runtime's

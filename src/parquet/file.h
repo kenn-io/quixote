@@ -38,8 +38,8 @@ inline constexpr uint32_t kRangeRows = 65536;
 std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File>, std::shared_ptr<MemoryLedger>,
     std::optional<std::vector<std::string>> columns = std::nullopt, uint32_t range_rows = kRangeRows,
     const Share& = {});
-// RegisterParquet at another time than now. The first statement gets the footers of files that have
-// not changed for a while, and a test cannot wait for that.
-void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
-                       std::chrono::system_clock::time_point now);
+// A table keeps the footer of a file that has not changed for so long before it was opened. Some file systems
+// count time in steps, so soon after a change the file could change again without a new time. Tests cannot wait
+// for that, so they change this.
+std::atomic<std::chrono::seconds>& SettleTime();
 }  // namespace quixote::detail::parquet_scan

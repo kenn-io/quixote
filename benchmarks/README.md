@@ -109,9 +109,10 @@ The bot that comments on pull requests, `benchmarks/tpch/pr_smoke.py`, takes the
 with `--machine-lock`. It holds it for a whole comparison, with its builds. A warm session
 that goes on after that has to read its files into memory again.
 
-`quixote-sql` registers Parquet paths and reads their footers for every query.
-`quixote-sql-open` registers opened scans, which keep their footers in memory
-like DuckDB's metadata cache does. In a warm session it also opens the files before the
+`quixote-sql` registers Parquet paths. It keeps their footers in memory like DuckDB's
+metadata cache does, and opens the files for each query to see if they have changed.
+Release 0.5.1 read the footers for every query. `quixote-sql-open` registers opened scans,
+which keep their footers too. In a warm session it also opens the files before the
 timer starts; the other engines open them for each query, which takes them very little
 time. `quixote-sql-open-keys` also declares the
 primary keys of the TPC-H specification, which Quixote then trusts without

@@ -2,6 +2,7 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "failing_new.h"
+#include "memory.h"
 #include "parquet/file.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -12,7 +13,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -21,19 +21,18 @@
 #include <unistd.h>
 #endif
 
-// The first statement after RegisterParquet uses the footers that the registration read.
+// Statements use the footers that a registered table has kept from its registration or an earlier statement.
 using namespace quixote;
 namespace fs = std::filesystem;
 
 namespace {
-using Clock = std::chrono::system_clock;
-using detail::parquet_scan::RegisterParquetAt;
+using detail::KeptFiles;
 
-// A file counts as settled some time after it was written. The tests move the clock instead of waiting.
-Clock::time_point Later() { return Clock::now() + std::chrono::hours(1); }
+// The files of the tests were just written. Their footers are kept all the same, or not at all.
+void KeepNewFiles(bool keep) { detail::parquet_scan::SettleTime() = std::chrono::hours(keep ? -1 : 1); }
 
 struct Fixture {
-  fs::path dir = MakeTestDirectory("quixote-first-statement");
+  fs::path dir = MakeTestDirectory("quixote-kept-footers");
   std::shared_ptr<Runtime> runtime = MakeTestRuntime({2, 1, 64 << 20});
   std::optional<Session> session{std::in_place, runtime, 32 << 20};
   uint64_t before = held();
@@ -42,6 +41,7 @@ struct Fixture {
     fs::remove_all(dir);
   }
   uint64_t held() const { return runtime->stats().metadata_logical_bytes; }
+  uint64_t kept() const { return detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(*session))->kept_files.bytes(); }
   std::string Path(const std::string& name) const { return (dir / name).string(); }
   // `rows` numbers from `start` on. Numbers of one length give files of one size. Small row groups
   // make a long footer with few rows.
@@ -110,28 +110,21 @@ void ReadsFootersOnce(size_t count) {
   f.before = f.held();
   const auto open = OpenFiles();
   const auto unread = BytesRead();
-  RegisterParquetAt(*f.session, "t", paths, Later());
+  RegisterParquet(*f.session, "t", paths);
   if (const auto end = BytesRead(); unread && end) CHECK(*end - *unread >= footers && *end - *unread < 2 * footers);
   CHECK(f.held() > f.before && OpenFiles() == open);
-  const auto start = BytesRead();
-  {
+  for (int statement = 0; statement < 3; ++statement) {
+    const auto start = BytesRead();
     const auto query = f.session->Sql("SELECT min(v), max(v) FROM t");
     if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 500);
     const auto result = query.Collect();
     CHECK(Values(result, 0)[0] == 1000 && Values(result, 1)[0] == int64_t(1000 * count + 29));
   }
-  CHECK(f.held() == f.before);
-  // From then on every statement reads them itself.
-  const auto again = BytesRead();
-  {
-    const auto query = f.session->Sql("SELECT min(v) FROM t");
-    if (const auto end = BytesRead(); again && end) CHECK(*end - *again >= footers && *end - *again < 2 * footers);
-    CHECK(Values(query.Collect())[0] == 1000);
-  }
-  CHECK(f.held() == f.before);
+  CHECK(OpenFiles() == open);
+  CHECK(f.session->Unregister("t") && f.held() == f.before);
 }
 
-// The last file changes between the registration and the first statement.
+// The last file changes between two statements.
 void SeesNewFiles(size_t count) {
   enum Change { Rewritten, Replaced, Shorter, Deleted };
   for (const auto change : {Rewritten, Replaced, Shorter, Deleted}) {
@@ -139,8 +132,8 @@ void SeesNewFiles(size_t count) {
     const auto paths = Files(f, count);
     for (const auto& path : paths) f.Write(path, 5000);
     f.before = f.held();
-    RegisterParquetAt(*f.session, "t", paths, Later());
-    CHECK(f.held() > f.before);
+    RegisterParquet(*f.session, "t", paths);
+    CHECK(f.Below(2000) == 0 && f.kept() > 0);
     const auto& last = paths.back();
     const auto other = f.Path("other");
     f.Write(other, 1000, change == Shorter ? 100 : 300);
@@ -163,7 +156,14 @@ void SeesNewFiles(size_t count) {
       CHECK(failed);
     } else {
       CHECK(f.Below(2000) == (change == Shorter ? 100 : 300));
+      // The new footers have taken the place of the old ones.
+      const auto kept = f.kept();
+      const auto start = BytesRead();
+      const auto query = f.session->Sql("SELECT min(v) FROM t");
+      if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 500);
+      CHECK(*Values(query.Collect())[0] == 1000 && kept > 0);
     }
+    f.session->Unregister("t");
     CHECK(f.held() == f.before);
   }
 }
@@ -172,42 +172,60 @@ void SeesNewFiles(size_t count) {
 void LeavesNewFilesAlone(size_t count) {
   Fixture f;
   const auto paths = Files(f, count);
-  const auto start = Clock::now();
   for (const auto& path : paths) f.Write(path, 1000);
   f.before = f.held();
-  const auto second = start + std::chrono::seconds(1);  // No file is older than this by two seconds.
-  RegisterParquetAt(*f.session, "t", paths, second);
-  CHECK(f.held() == f.before);
-  // What an earlier registration has left is out of date.
-  RegisterParquetAt(*f.session, "t", paths, Later());
-  CHECK(f.held() > f.before);
-  RegisterParquetAt(*f.session, "t", paths, second);
-  CHECK(f.held() == f.before && f.Below(2000) == int64_t(300 * count));
+  KeepNewFiles(false);
+  RegisterParquet(*f.session, "t", paths);
+  CHECK(f.held() == f.before && f.Below(2000) == int64_t(300 * count) && f.held() == f.before);
+  // Later, a statement that reads the footers leaves them for the next ones.
+  KeepNewFiles(true);
+  CHECK(f.Below(2000) == int64_t(300 * count) && f.kept() > 0);
 }
 
-void NothingStays() {
+void GoesWithTheTable() {
   Fixture f;
   f.Write(f.Path("a"), 1000);
   f.Write(f.Path("b"), 2000);
   f.before = f.held();
-  const auto put = [&](const char* name) { RegisterParquetAt(*f.session, name, {f.Path(name)}, Later()); };
-  // The first statement drops what it does not read.
+  const auto put = [&](const char* name) { RegisterParquet(*f.session, name, f.Path(name)); };
   put("a");
   const auto one = f.held();
   put("b");
-  CHECK(f.held() > one && f.Smallest("b") == 2000 && f.held() == f.before && f.Smallest("a") == 1000);
-  // Registering again replaces what was there.
+  CHECK(f.held() > one && f.Smallest("b") == 2000 && f.Smallest("a") == 1000);
+  CHECK(f.session->Unregister("b") && f.held() == one);
   put("a");
   CHECK(f.held() == one);
-  put("a");
-  CHECK(f.held() == one);
-  // A statement that fails has taken it as well.
   bool failed = false;
   try { f.session->Sql("SELECT missing FROM a"); } catch (const EngineError&) { failed = true; }
-  CHECK(failed && f.held() == f.before);
+  CHECK(failed && f.held() == one);
+  // A file that nobody has registered leaves nothing.
+  CHECK(*Values(f.session->Sql("SELECT min(v) FROM read_parquet('" + f.Path("b") + "')").Collect())[0] == 2000);
+  CHECK(f.held() == one);
+  // A query keeps what it has begun with.
+  const auto query = f.session->Sql("SELECT min(v) FROM a");
+  CHECK(f.session->Unregister("a") && f.kept() == 0 && *Values(query.Collect())[0] == 1000);
   put("a");
   f.session->Close();
-  CHECK(f.held() == f.before);
+  CHECK(f.runtime->stats().metadata_logical_bytes <= one);
+}
+
+// The connections of one database read its tables, and what one has read serves the others.
+void SessionsShareATable() {
+  Fixture f;
+  f.Write(f.Path("t"), 1000, 30, 2);
+  const auto database = std::make_shared<detail::DatabaseCatalog>();
+  auto first = detail::CatalogAccess::NewSession(f.runtime, 32 << 20, database);
+  auto second = detail::CatalogAccess::NewSession(f.runtime, 32 << 20, database);
+  EnableParquetSql(*second);
+  KeepNewFiles(false);
+  RegisterParquet(*first, "t", f.Path("t"));
+  KeepNewFiles(true);
+  CHECK(f.kept() == 0 && *Values(first->Sql("SELECT min(v) FROM t").Collect())[0] == 1000 && f.kept() > 0);
+  first.reset();
+  const auto start = BytesRead();
+  const auto query = second->Sql("SELECT min(v) FROM t");
+  if (const auto end = BytesRead(); start && end) CHECK(*end - *start < 500);
+  CHECK(*Values(query.Collect())[0] == 1000);
 }
 
 // The same relative path means another file in another folder.
@@ -220,7 +238,7 @@ void FollowsTheWorkingDirectory(size_t count) {
     for (const auto& name : names) f.Write((f.dir / folder / name).string(), folder[0] == 'o' ? 5000 : 1000);
   }
   const WorkingDirectory one(f.dir / "one");
-  RegisterParquetAt(*f.session, "t", names, Later());
+  RegisterParquet(*f.session, "t", names);
   const WorkingDirectory two(f.dir / "two");
   CHECK(f.Below(2000) == int64_t(300 * count));
 }
@@ -234,87 +252,26 @@ void FollowsAFolderThatMoves(size_t count) {
   fs::create_directory(f.dir / "one");
   for (const auto& name : names) f.Write((f.dir / "one" / name).string(), 1000);
   const WorkingDirectory one(f.dir / "one");
-  RegisterParquetAt(*f.session, "t", names, Later());
+  RegisterParquet(*f.session, "t", names);
   fs::rename(f.dir / "one", f.dir / "two");
   CHECK(f.Below(2000) == int64_t(300 * count));
 }
 #endif
 
-// Takes a look while a statement reads its rows.
-class Watching final : public BatchSource {
- public:
-  Watching(Schema schema, std::function<void()> look) : schema_(std::move(schema)), look_(std::move(look)) {}
-  const Schema& schema() const override { return schema_; }
-  std::optional<Batch> Next() override { look_(); return {}; }
-  void RequestCancel() noexcept override {}
- private:
-  Schema schema_;
-  std::function<void()> look_;
-};
-
-// Statements that plan and run in one step must not hold what they do not read while they run.
-void LongStatementsDropTheRest() {
-  Fixture f;
-  f.Write(f.Path("read"), 1000);
-  f.Write(f.Path("unread"), 1000);
-  f.session->Execute("CREATE TABLE copied (v BIGINT)");
-  const auto catalog = detail::CatalogAccess::Get(*f.session);
-  const std::string rows = "SELECT v FROM read UNION ALL SELECT v FROM watching";
-  for (const auto& statement : std::vector<std::string>{"CREATE TABLE made AS " + rows, "INSERT INTO copied " + rows,
-                                                        "COPY (" + rows + ") TO '" + f.Path("out") + "' (FORMAT PARQUET)"}) {
-    for (const char* name : {"read", "unread"}) RegisterParquetAt(*f.session, name, {f.Path(name)}, Later());
-    // Look at what the session holds, and put it back.
-    std::weak_ptr<const detail::OpenedFiles> unread;
-    const auto left = catalog->TakeOpened();
-    for (auto& [key, files] : *left) {
-      if (key.second.front() == f.Path("unread")) unread = files;
-      catalog->LeaveOpened(key.first, key.second, std::move(files));
-    }
-    CHECK(!unread.expired());
-    bool ran = false;
-    const Schema schema{{{"v", Type::Int64, false, {}}}, {}};
-    const auto look = [&] { ran = unread.expired(); };
-    f.session->Execute(statement, {{"watching", f.session->FromSource(std::make_shared<Watching>(schema, look))}});
-    CHECK(ran);
-  }
-}
-
-// INSERT plans a SELECT * once to count its columns, and then again.
-void PlansTwiceReadsOnce() {
-  Fixture f;
-  f.Write(f.Path("t"), 1000, 30, 2);
-  f.session->Execute("CREATE TABLE copied (v BIGINT)");
-  f.before = f.held();
-  RegisterParquetAt(*f.session, "t", {f.Path("t")}, Later());
-  const auto footer = FooterBytes(f.Path("t"));
-  const auto run = [&] {
-    const auto start = BytesRead();
-    CHECK(f.session->Execute("INSERT INTO copied SELECT * FROM t").rows_affected == 30);
-    const auto end = BytesRead();
-    return start && end ? std::optional(*end - *start) : std::nullopt;
-  };
-  const auto first = run(), second = run();
-  if (first && second) CHECK(*second - *first >= 2 * footer && *second - *first < 3 * footer);  // The second one reads it twice.
-}
-
-void CountsItsFooters() {
+// To plan a join, the scan unpacks the bounds of a filtered column for all row groups. They stay, too.
+void CountsWhatItUnpacks() {
   Fixture f;
   const auto paths = Files(f, 3);
-  for (const auto& path : paths) f.Write(path, 1000);
+  for (const auto& path : paths) f.Write(path, 1000, 300, 1);
   f.before = f.held();
-  for (const auto& given : {paths, {paths.front()}}) {
-    RegisterParquetAt(*f.session, "t", given, Later());
-    const auto held = f.held() - f.before;
-    auto left = detail::CatalogAccess::Get(*f.session)->TakeOpened();
-    CHECK(left && left->size() == 1);
-    const auto bytes = left->begin()->second->bytes();
-    CHECK(bytes == given.size() * FooterBytes(paths.front()) && bytes <= held);
-    left.reset();
-    CHECK(f.held() == f.before);
-  }
+  RegisterParquet(*f.session, "t", paths);
+  const auto footers = f.kept();
+  CHECK(footers >= 3 * FooterBytes(paths.front()) && footers == f.held() - f.before);
+  const char* join = "SELECT count(*) FROM t AS a JOIN t AS b ON a.v = b.v WHERE a.v < 1100";
+  CHECK(*Values(f.session->Sql(join).Collect())[0] == 100 * 3 * 3 && f.held() - f.before > footers);
+  f.session->Sql("SELECT v FROM t");  // The next statement looks at the size again.
+  CHECK(f.kept() == f.held() - f.before);
 }
-
-bool Empty(const std::unique_ptr<detail::OpenedFilesMap>& files) { return !files || files->empty(); }
 
 // Without memory at any point, the name reads either the old files or the new ones, as the
 // registration says.
@@ -324,10 +281,10 @@ void FailsBeforeTheNameChanges() {
   f.Write(f.Path("new"), 1000);
   bool failed = true;
   for (int n = 0; failed && n < 5000; ++n) {
-    RegisterParquetAt(*f.session, "t", {f.Path("old")}, Later());
+    RegisterParquet(*f.session, "t", f.Path("old"));
     failed = false;
     FailNewAfter(n);
-    try { RegisterParquetAt(*f.session, "t", {f.Path("new")}, Later()); }
+    try { RegisterParquet(*f.session, "t", f.Path("new")); }
     catch (const std::exception&) { failed = true; }
     FailNewAfter(-1);
     CHECK(f.Below(2000) == (failed ? 0 : 300));
@@ -336,11 +293,12 @@ void FailsBeforeTheNameChanges() {
 }
 
 // Linux keeps a file in memory that was just written. The first one that is not there makes the
-// registration open the next ones ahead. macOS always does.
-void Forget([[maybe_unused]] const std::string& path) {
+// registration open the next ones ahead. macOS always does. Linux forgets only what is on the disk,
+// and writing it there can take long on a busy one, so the test does that once.
+void Forget([[maybe_unused]] const std::string& path, [[maybe_unused]] bool write) {
 #if defined(__linux__)
   const int file = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-  CHECK(file >= 0 && ::fsync(file) == 0);
+  CHECK(file >= 0 && (!write || ::fsync(file) == 0));
   CHECK(::posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) == 0);
   ::close(file);
 #endif
@@ -354,11 +312,11 @@ void NoFileIsLeftOut() {
   bool short_of_memory = true;
   size_t succeeded = 0;
   for (int n = 0; short_of_memory && n < 5000; ++n) {
-    Forget(paths.front());
+    Forget(paths.front(), n == 0);
     const auto before = FailedNewCount();
     bool failed = false;
     FailOneNewAfter(n);
-    try { RegisterParquetAt(*f.session, "t", paths, Later()); }
+    try { RegisterParquet(*f.session, "t", paths); }
     catch (const std::exception&) { failed = true; }
     FailNewAfter(-1);
     short_of_memory = FailedNewCount() != before;
@@ -372,33 +330,62 @@ void NoFileIsLeftOut() {
 #endif
 }
 
-void KeepsToTheLimit() {
-  struct Fake final : detail::OpenedFiles {
-    explicit Fake(uint64_t size) : size(size) {}
-    uint64_t bytes() const override { return size; }
-    uint64_t size;
-  };
-  constexpr auto most = detail::SessionCatalog::kMostOpenedBytes;
-  detail::SessionCatalog catalog;
-  const auto leave = [&](const char* path, uint64_t size) { catalog.LeaveOpened("parquet", {path}, std::make_shared<Fake>(size)); };
-  leave("a", most / 2);
-  leave("b", most / 2 + 1);  // Too much together with the first.
-  leave("c", most / 2);
-  auto taken = catalog.TakeOpened();
-  CHECK(taken && taken->size() == 2 && taken->contains({"parquet", {"a"}}) && taken->contains({"parquet", {"c"}}));
-  CHECK(Empty(catalog.TakeOpened()));
-  leave("a", most);
-  CHECK(catalog.TakeOpened()->size() == 1);
-  leave("a", most);
-  leave("a", most + 1);  // Replaces the first, and is too large itself.
-  CHECK(Empty(catalog.TakeOpened()));
-  catalog.Close();
-  leave("a", 1);
-  CHECK(Empty(catalog.TakeOpened()));
+struct Fake final : detail::OpenedFiles {
+  explicit Fake(uint64_t size) : size(size) {}
+  uint64_t bytes() const override { return size; }
+  uint64_t size;
+};
+
+void DropsTheLeastRecentlyUsed() {
+  constexpr auto most = KeptFiles::kMostBytes;
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  KeptFiles::Place a(ledger), b(ledger);
+  std::optional<KeptFiles::Place> c(std::in_place, ledger);
+  const auto put = [](KeptFiles::Place& place, uint64_t size) { place.Put(std::make_shared<Fake>(size)); };
+  put(a, most / 2);
+  put(b, most / 2);
+  CHECK(a.Get() && ledger->kept_files.bytes() == most);
+  put(*c, 1);
+  CHECK(a.Get() && !b.Get() && c->Get() && ledger->kept_files.bytes() == most / 2 + 1);
+  // What is too large itself takes nobody's place, and what was there before is out of date.
+  put(a, most + 1);
+  CHECK(!a.Get() && c->Get() && ledger->kept_files.bytes() == 1);
+  // Files that grow count again when they are used.
+  const auto growing = std::make_shared<Fake>(1);
+  b.Put(growing);
+  growing->size = most;
+  CHECK(b.Get() == growing && !c->Get() && ledger->kept_files.bytes() == most);
+  b.Put({});
+  put(*c, 5);
+  c.reset();
+  CHECK(!b.Get() && ledger->kept_files.bytes() == 0);
+}
+
+void MakesRoomForOthers() {
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  ledger->memory_limit = 100;
+  KeptFiles::Place a(ledger), b(ledger);
+  a.Put(std::make_shared<Fake>(30));
+  b.Put(std::make_shared<Fake>(30));
+  ledger->MakeRoom(40);
+  CHECK(ledger->kept_files.bytes() == 60);
+  ledger->held = 10;
+  ledger->MakeRoom(40);
+  CHECK(!a.Get() && b.Get() && ledger->kept_files.bytes() == 30);
+  ledger->working_live = 80;
+  a.Put(std::make_shared<Fake>(11));
+  CHECK(!a.Get());
+  a.Put(std::make_shared<Fake>(10));
+  CHECK(a.Get() && !b.Get());
+  ledger->MakeRoom(200);
+  CHECK(ledger->kept_files.bytes() == 0);
+  ledger->held = 0;
+  ledger->working_live = 0;
 }
 }  // namespace
 
 int main() {
+  KeepNewFiles(true);
   for (const size_t count : {1, 3}) {
     ReadsFootersOnce(count);
     SeesNewFiles(count);
@@ -408,11 +395,11 @@ int main() {
     FollowsAFolderThatMoves(count);
 #endif
   }
-  NothingStays();
-  LongStatementsDropTheRest();
-  PlansTwiceReadsOnce();
-  CountsItsFooters();
+  GoesWithTheTable();
+  SessionsShareATable();
+  CountsWhatItUnpacks();
   FailsBeforeTheNameChanges();
   NoFileIsLeftOut();
-  KeepsToTheLimit();
+  DropsTheLeastRecentlyUsed();
+  MakesRoomForOthers();
 }

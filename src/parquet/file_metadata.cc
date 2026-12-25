@@ -1818,9 +1818,10 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                              std::vector<uint32_t> positions, std::shared_ptr<MemoryLedger> ledger)
     : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
       rows_(std::move(rows)), positions_(std::move(positions)), slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
-      ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
-  if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
-                                            positions_.capacity() * sizeof(uint32_t));
+      ledger_(std::move(ledger)),
+      bytes_(footer_bytes_ + rows_.capacity() * sizeof(int64_t) + positions_.capacity() * sizeof(uint32_t)),
+      columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
+  if (ledger_) charge_.emplace(ledger_, bytes());
 }
 
 FooterColumns::~FooterColumns() {
@@ -1868,12 +1869,14 @@ void FooterColumns::Keep(size_t c) const {
       column->bounds.insert(column->bounds.end(), (*bound)->begin(), (*bound)->end());
       *bound = std::string_view(at, (*bound)->size());
     }
-  if (ledger_)
-    column->charge.emplace(ledger_, sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange) + bytes);
+  bytes += sizeof(Column) + column->ranges.capacity() * sizeof(ColumnRange);
+  if (ledger_) column->charge.emplace(ledger_, bytes);
   // Another thread may have kept the column in the meantime. Then drop this copy.
   const Column* none = nullptr;
-  if (columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed))
+  if (columns_[c].compare_exchange_strong(none, column.get(), std::memory_order_release, std::memory_order_relaxed)) {
     column.release();
+    bytes_.fetch_add(bytes, std::memory_order_relaxed);
+  }
 }
 
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,

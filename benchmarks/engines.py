@@ -15,8 +15,9 @@ min_count_to_compile settings for ClickHouse. If you know a better setting for
 one of these engines, please tell us.
 
 What an engine keeps from one query to the next is listed with it, because we run
-each query once before we time it. Quixote keeps footers if a program registers an
-opened scan (`quixote-sql-open`), and nothing if it registers a path (`quixote-sql`).
+each query once before we time it. Quixote keeps footers if a program registers a path
+(`quixote-sql`) or an opened scan (`quixote-sql-open`). Its release 0.5.1 kept nothing
+for a path.
 """
 from __future__ import annotations
 

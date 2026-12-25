@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <memory>
@@ -16,6 +17,7 @@
 
 #include "quixote/memory.h"
 #include "quixote/error.h"
+#include "kept_files.h"
 #include "page_heap.h"
 
 namespace quixote::detail {
@@ -38,13 +40,24 @@ struct MemoryLedger {
   // Only the ledger of a runtime has one. Every allocation and every free reads this pointer
   // and the epoch above, so nothing that changes often shares their cache line.
   std::unique_ptr<PageHeap> pages;
+  uint64_t memory_limit = UINT64_MAX;  // For used, held and kept memory. Set before the first use.
   // Whoever has added to used or held memory calls this before the memory is used, so that kept
-  // pages go back first, and whoever has freed a block of the heap calls it after that.
+  // pages go back first, and then what tables keep about their files. Whoever has freed a block
+  // of the heap calls it after that.
   // `working` is what `working_live` was right after the change. The last one to change it sees
   // what all others have added. Do not read it again for this: every allocation changes it, so
   // with many threads each more reading moves its cache line once more and slows all of them.
-  void MakeRoom(uint64_t working) const noexcept {
-    if (pages) pages->MakeRoom(working + held.load(std::memory_order_seq_cst));
+  void MakeRoom(uint64_t working) noexcept {
+    const auto files = kept_files.bytes();
+    if (!pages && !files) return;
+    const auto others = working + held.load(std::memory_order_seq_cst);
+    if (pages) pages->MakeRoom(others + files);
+    if (files && others + files > memory_limit) kept_files.Trim(memory_limit - std::min(others, memory_limit));
+  }
+  // The most that tables may keep about their files now.
+  uint64_t RoomForFiles() const noexcept {
+    const auto others = working_live.load(std::memory_order_relaxed) + held.load(std::memory_order_relaxed);
+    return std::min(KeptFiles::kMostBytes, memory_limit - std::min(others, memory_limit));
   }
   bool IsForkedChild() const noexcept {
     return owner_fork_epoch != CurrentForkEpoch();
@@ -71,6 +84,7 @@ struct MemoryLedger {
   // Changes under the mutex.
   alignas(64) std::atomic<uint64_t> held{0};
   std::weak_ptr<MemoryObserver> observer;
+  alignas(64) KeptFiles kept_files;
 };
 
 // A pointer that does not count itself. For a member of an object that keeps `owner` alive in

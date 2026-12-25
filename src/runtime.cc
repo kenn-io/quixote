@@ -1335,6 +1335,7 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
   if (!options.spill_directory.empty())
     state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
   state->ledger->max_spill_bytes = options.max_spill_bytes;
+  state->ledger->memory_limit = options.memory_limit;
   state->ledger->pages = detail::PageHeap::Make({
       .cap = std::min(options.kept_memory_limit.value_or(detail::PageHeap::DefaultCap(options.memory_limit)),
                       options.memory_limit),
@@ -1539,9 +1540,12 @@ void CatalogAccess::SetFormatHooks(Session& session, std::string format, FileFor
   session.state_->catalog->SetFormatHooks(std::move(format), std::move(hooks));
 }
 void CatalogAccess::RegisterFileEntry(Session& session, std::string format, std::string name,
-                                      std::vector<std::string> paths, Schema schema, bool temporary) {
+                                      std::vector<std::string> paths, Schema schema, bool temporary,
+                                      std::shared_ptr<const OpenedFiles> opened) {
+  auto kept = std::make_shared<KeptFiles::Place>(session.runtime_->state_->ledger);
+  kept->Put(std::move(opened));
   session.state_->catalog->Register(temporary, std::move(name),
-                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema)});
+                                    FileCatalogEntry{std::move(format), std::move(paths), std::move(schema), std::move(kept)});
 }
 }  // namespace detail
 }  // namespace quixote

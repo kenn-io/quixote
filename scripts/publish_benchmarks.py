@@ -61,12 +61,13 @@ MEANS = {FIRST_RUN: "Each query runs in a new process. The time includes registe
 # Label, settings, and what stays in memory between queries.
 OURS = {
     "quixote": ("Quixote plans", "hand-written plans", "nothing"),
-    "quixote-sql": ("Quixote SQL", "default settings", "nothing"),
+    "quixote-sql": ("Quixote SQL", "default settings", "footers"),
     "quixote-sql-open": ("Quixote SQL", "opened scans", "footers"),
     "quixote-sql-open-keys": ("Quixote SQL with declared keys", "opened scans, declared primary keys", "footers"),
     "polars": ("Polars plans", "hand-written lazy queries", "nothing"),
     "acero": ("Acero plans", "hand-written plans", "nothing"),
 }
+KEPT_BEFORE = {"quixote-sql@0.5.1": "nothing"}  # Releases that kept something else than the commit of main.
 
 
 def _label(engine: str) -> str:
@@ -450,6 +451,7 @@ class Pages:
                 name = engine.split("@")[0]
                 if name in OURS:
                     _, settings, keeps = OURS[name]
+                    keeps = KEPT_BEFORE.get(engine, keeps)
                 else:
                     c = CONFIGURATIONS[name]
                     settings, keeps = f"[{c.settings}]({c.link})" if c.link else c.settings, c.keeps

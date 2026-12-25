@@ -171,6 +171,14 @@ def test_a_table_or_chart_without_one_condition_is_refused(data: Path):
         publish.charts_of(summary)
 
 
+def test_the_release_kept_no_footers_for_a_path(data: Path):
+    summary, table = publish.collect(data), f"{WARM}/v1"
+    engines = summary["tables"][table]["engines"]
+    engines["quixote-sql"], engines["quixote-sql@0.5.1"] = engines[OPENED], engines[RELEASE]
+    lines = [line for line in publish.render(f"settings {table} 64", summary).splitlines() if "| Quixote SQL" in line and "| default settings |" in line]
+    assert [line.split(" | ")[2] for line in lines] == ["footers", "nothing"]
+
+
 def test_other_markers(data: Path):
     summary, table = publish.collect(data), f"{WARM}/v1"
     assert publish.render(f"time clickbench/epyc-7763/warm-session/v1 64 {CACHED}", summary) == "6.51 s"

@@ -43,9 +43,15 @@ mixes the two. To read the new file, build the query again. A name registered
 with a path does that for every statement. One registered with
 `scan_parquet(...)` keeps the files it was built with.
 
-Registering a path reads the footers as well. The session keeps them, up to
-64 MiB, until its next statement that reads files. That statement uses them if
-the files have not changed, and drops the rest.
+Registering a path reads the footers as well, and the table keeps them for all
+statements. Each statement still opens every file of the table. If a file has
+changed, the statement reads the footers again. Files that changed less than two
+seconds ago are read again each time, because they could change once more without
+a trace. The tables of a runtime keep at most 64 MiB of footers together, and
+only what fits within `memory_limit` beside the memory that queries use and
+results hold. The footers that no statement has used for the longest time go
+first. `read_parquet(...)` and file names in `FROM` read the footers for every
+statement.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows

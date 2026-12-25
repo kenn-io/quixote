@@ -68,7 +68,8 @@ class FooterColumns {
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
-  size_t footer_bytes() const { return footer_bytes_; }
+  // The footer and what was decoded of it. Grows with the columns that Keep has decoded.
+  size_t bytes() const { return bytes_.load(std::memory_order_relaxed); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
     const auto* kept = columns_[column].load(std::memory_order_acquire);
@@ -96,6 +97,7 @@ class FooterColumns {
   std::vector<uint32_t> positions_;
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
+  mutable std::atomic<size_t> bytes_;
   std::optional<MetadataCharge> charge_;
   std::unique_ptr<std::atomic<const Column*>[]> columns_;
 };

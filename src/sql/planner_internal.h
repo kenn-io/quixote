@@ -232,8 +232,6 @@ struct StatementState {
   // The wall clock in UTC, for current_date, now() and so on.
   const int64_t time_us;
   detail::HostTables host_tables;
-  // What registering files has left for the first statement that reads any.
-  std::unique_ptr<detail::OpenedFilesMap> left_open;
 
  private:
   StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
