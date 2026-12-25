@@ -428,15 +428,17 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     } else parts.push_back(items);
   } else {
     part_rows = selection;
-    // A struct that is null can hide long lists in a column. Then the casts look only at the other rows.
+    // A struct that is null can hide long lists in its fields. Then the casts look only at the other rows. Fields
+    // that an earlier cast left as they were do not know about the struct either.
     const auto hides = [&](size_t field) {
       const auto& type = from.fields()[field].type;
       if (!type.is_nested()) return false;
-      const auto values = ColumnVector(type, value.nested_column->children->columns[field], value.offset);
+      const auto values = value.packed_fields ? value.packed_fields[field]
+                                              : ColumnVector(type, value.nested_column->children->columns[field], value.offset);
       for (uint64_t row = 0; row < count; ++row) if (!IsValid(value, row) && IsValid(values, row)) return true;
       return false;
     };
-    if (value.nested_column && value.validity && std::ranges::any_of(std::views::iota(size_t{0}, from.fields().size()), hides)) {
+    if ((value.nested_column || value.packed_fields) && value.validity && std::ranges::any_of(std::views::iota(size_t{0}, from.fields().size()), hides)) {
       present.reserve(selection ? selection->size() : count);
       each_row([&](uint64_t row) { present.push_back(static_cast<uint32_t>(row)); });
       part_rows = present;

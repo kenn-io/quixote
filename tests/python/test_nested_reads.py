@@ -110,7 +110,9 @@ def test_lists_without_any_element(session):
     assert read(session, "v[1].x", pa.array([[], None], pa.list_(pa.struct([("x", pa.int64())])))) == [None] * 2
 
 
-@pytest.mark.parametrize("sql", ["CAST(s.l AS {})", "CAST(s.a AS STRUCT(l {})).l", "CAST(s.a.l AS {})", "CAST(s AS STRUCT(a STRUCT(l {0}), l {0})).a.l"])
+@pytest.mark.parametrize("sql", ["CAST(s.l AS {})", "CAST(s.a AS STRUCT(l {})).l", "CAST(s.a.l AS {})", "CAST(s AS STRUCT(a STRUCT(l {0}), l {0})).a.l",
+                                 "CAST(CAST(s.a AS STRUCT(l {1}, x BIGINT)) AS STRUCT(l {0})).l",
+                                 "CAST(CAST(s AS STRUCT(a STRUCT(l {1}, x BIGINT))) AS STRUCT(a STRUCT(l {0}))).a.l"])
 @pytest.mark.parametrize("own_nulls", [False, True], ids=["", "own-nulls"])
 @pytest.mark.parametrize("deep", [False, True], ids=["list", "list-of-lists"])
 def test_a_cast_leaves_out_what_a_null_hides(session, sql, own_nulls, deep):
@@ -126,7 +128,7 @@ def test_a_cast_leaves_out_what_a_null_hides(session, sql, own_nulls, deep):
     inner = pa.StructArray.from_arrays([lists], ["l"])
     null = pa.array([i == 0 for i in range(len(lists))])
     session.register("t", pa.table({"s": pa.StructArray.from_arrays([inner, lists], ["a", "l"], mask=null)}))
-    rows = session.sql(f"SELECT {sql.format(typ)} AS x FROM t").to_arrow(memory_limit="128 KiB")
+    rows = session.sql(f"SELECT {sql.format(typ, typ.replace('BIGINT', 'INTEGER'))} AS x FROM t").to_arrow(memory_limit="128 KiB")
     assert rows["x"].to_pylist() == want
 
 
