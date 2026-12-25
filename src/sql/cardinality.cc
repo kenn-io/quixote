@@ -750,6 +750,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     const size_t left_n = left.col_ndv.size();
     auto combined_ndv = [&](size_t idx) -> std::optional<double> {
       if (idx < left_n) return left.col_ndv[idx];
+      if (j.asof && j.asof->aggregates) return std::nullopt;  // Computed values, and not those of the column.
       if (idx - left_n < right.col_ndv.size()) return right.col_ndv[idx - left_n];
       return std::nullopt;
     };
