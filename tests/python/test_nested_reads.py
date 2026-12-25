@@ -97,6 +97,13 @@ def test_lists_without_any_element(session):
     assert read(session, "v[1].x", pa.array([[], None], pa.list_(pa.struct([("x", pa.int64())])))) == [None] * 2
 
 
+def test_a_missing_element_shows_no_other_row(session):
+    session.register("t", pa.table({"l": pa.array([[41], []], pa.list_(pa.int64())), "i": [0, 1]}))
+    result = session.sql("SELECT l[1] AS x FROM t WHERE i = 1").to_arrow()["x"].combine_chunks()
+    assert result.to_pylist() == [None]
+    assert pa.Array.from_buffers(pa.int64(), 1, [None, result.buffers()[1]], offset=result.offset).to_pylist() == [0]
+
+
 def test_reads_in_keys_and_aggregates(session):
     column = pa.StructArray.from_arrays([pa.array(["a", "b", "a", "b", "c"]), pa.array([[1], [2, 5], [3], [4], []])], ["k", "l"],
                                         mask=pa.array([False, False, False, True, False]))

@@ -532,34 +532,40 @@ const uint8_t* StoreValid(uint64_t count, const Selection& selection, std::pmr::
 // Other nested vectors are rows of a column, encoded, or parts of other vectors.
 bool IsNestedColumn(const Vector& v) { return v.nested_column && !v.nested_rows && !v.packed_fields && !v.errors; }
 
-// The value at(row) of `column` for each row.
+// The value at(row) of `column` for each row, or nothing where that is negative. Then a zero is stored, and not some
+// other value, which could be from a row that a filter removed.
 template <class At>
 Vector TakeValues(const Type& type, const Column& column, uint64_t count, const Selection& selection,
                   KernelScratch::Slot& out, NestedScratch& nested, const At& at) {
   const auto values = ColumnVector(type, column);
+  const auto take = [&](uint64_t row, const auto& read) {
+    const int64_t i = at(row);
+    const auto value = read(static_cast<uint64_t>(std::max<int64_t>(i, 0)));
+    return i < 0 ? decltype(read(0)){} : value;
+  };
   Vector result{.kind = type == Type::UInt64 ? Vector::UInt64 : Vector::Integers};
   if (type.is_nested()) {
     nested.rows.resize(count);
-    ForRows(count, selection, [&](uint64_t row) { nested.rows[row] = {&column, at(row)}; });
+    ForRows(count, selection, [&](uint64_t row) { nested.rows[row] = {&column, take(row, [](uint64_t i) { return i; })}; });
     result = {.nested_rows = nested.rows.data()};
   } else if (type.has_byte_offsets()) {
     out.strings.resize(count);
     const auto* bytes = reinterpret_cast<const char*>(column.values.data());
-    ForRows(count, selection, [&](uint64_t row) {
-      const auto i = column.offset + at(row);
-      const auto first = StringOffset(column, i);
-      out.strings[row] = {bytes + first, static_cast<size_t>(StringOffset(column, i + 1) - first)};
-    });
+    const auto text = [&](uint64_t i) {
+      const auto first = StringOffset(column, column.offset + i);
+      return std::string_view(bytes + first, static_cast<size_t>(StringOffset(column, column.offset + i + 1) - first));
+    };
+    ForRows(count, selection, [&](uint64_t row) { out.strings[row] = take(row, text); });
     result = {.strings = out.strings.data()};
   } else if (type.id() == TypeId::Decimal128) {
     out.decimals.resize(count);
-    ForRows(count, selection, [&](uint64_t row) { out.decimals[row] = ReadLane(values, at(row)); });
+    ForRows(count, selection, [&](uint64_t row) { out.decimals[row] = take(row, [&](uint64_t i) { return ReadLane(values, i); }); });
     result.kind = Vector::Decimal128;
     result.values = reinterpret_cast<const std::byte*>(out.decimals.data());
   } else {
     out.values.resize(count);
     VisitTypedValues(type, values, [&](const auto& value) {
-      ForRows(count, selection, [&](uint64_t row) { out.values[row] = static_cast<int64_t>(value(at(row))); });
+      ForRows(count, selection, [&](uint64_t row) { out.values[row] = static_cast<int64_t>(take(row, value)); });
     });
     result.values = reinterpret_cast<const std::byte*>(out.values.data());
   }
@@ -579,7 +585,7 @@ Vector FieldOfColumn(const BoundExpr& expr, const Vector& structs, uint64_t coun
     return field;
   }
   const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, row); });
-  auto result = TakeValues(expr.type, column, count, selection, out, nested, [first = structs.offset](uint64_t row) { return first + row; });
+  auto result = TakeValues(expr.type, column, count, selection, out, nested, [first = structs.offset](uint64_t row) { return static_cast<int64_t>(first + row); });
   result.validity = validity;
   return result;
 }
@@ -598,8 +604,10 @@ std::optional<Vector> FieldOfRows(const BoundExpr& expr, const Vector& structs, 
   if (!source || !one) return {};
   const auto& column = source->children->columns[expr.column];
   const auto field = ColumnVector(expr.type, column);
-  const auto at = [&](uint64_t row) { return IsValid(structs, row) ? source->offset + structs.nested_rows[row].row : 0; };
-  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, at(row)); });
+  const auto at = [&](uint64_t row) {
+    return IsValid(structs, row) ? static_cast<int64_t>(source->offset + structs.nested_rows[row].row) : -1;
+  };
+  const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, static_cast<uint64_t>(at(row))); });
   auto result = TakeValues(expr.type, column, count, selection, out, nested, at);
   result.validity = validity;
   return result;
@@ -626,9 +634,7 @@ Vector ElementOfColumn(const BoundExpr& expr, const Vector& lists, uint64_t coun
   const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) {
     return places[row] >= 0 && IsValid(lists, row) && IsValid(items, static_cast<uint64_t>(places[row]));
   });
-  // A row without an element reads the first one of all lists, which is not looked at.
-  auto result = TakeValues(expr.type, column, count, selection, out, nested,
-                           [&](uint64_t row) { return static_cast<uint64_t>(std::max<int64_t>(places[row], 0)); });
+  auto result = TakeValues(expr.type, column, count, selection, out, nested, [&](uint64_t row) { return places[row]; });
   result.validity = validity;
   return result;
 }
