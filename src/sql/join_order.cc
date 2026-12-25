@@ -706,6 +706,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
       }
 
+      // Nine tables with one common key have 18,000 pairs to look at, so they share this list.
+      std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
       auto eval_directed = [&](uint32_t probe_l, uint32_t build_l) {
         const auto& P = dp[probe_l];
         const auto& B = dp[build_l];
@@ -714,7 +716,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         const uint32_t g2 = local_to_global[build_l];
         const uint32_t gunion = g1 | g2;
 
-        std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
+        key_ndvs.clear();
         for (const auto& ec : equiv_classes) {
           if ((ec.leaf_mask & g1) && (ec.leaf_mask & g2)) {
             std::optional<double> nl, nr;
