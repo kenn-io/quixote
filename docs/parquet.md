@@ -34,7 +34,7 @@ A stage cancels the token of its reads when its own `LIMIT` has enough rows, whe
 stage stops it and when the query ends. What the application throws after that counts
 for nothing. A context that waits for the application holds no thread. With one context for each CPU
 thread, a slow store would mostly have nothing to do. So a query that reads such files gets
-up to 32 contexts (`InputContexts`), but no more than there are row groups to read
+up to 32 contexts (`QueryContexts`), but no more than there are row groups to read
 (`HostReads`), and 32 MiB of its limit for each. A query keeps its usual number if a `LIMIT`
 can stop any part of it early. With more than 8 queries in a runtime, each gets fewer, because
 every read that waits keeps a thread waiting.

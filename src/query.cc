@@ -90,6 +90,12 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
     const auto rows = data.input->table->num_rows();
     contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / 32768 + (rows % 32768 != 0)));
   }
+  return contexts;
+}
+
+// What the input asks for, or more if the application reads files of the query.
+std::size_t QueryContexts(const QueryData& data, ExecutionOptions options) {
+  const auto contexts = InputContexts(data, options);
   // A context that waits for the application holds no thread. With one for each thread, a slow store would mostly
   // have nothing to do. But each needs memory for what it decodes and for its part of the result.
   constexpr uint64_t kMostReads = 32, kContextBytes = 32 << 20;
@@ -106,7 +112,7 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
                                            bool collect) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto contexts = InputContexts(data, options);
+  const auto contexts = QueryContexts(data, options);
   auto execution = std::make_unique<StreamData>();
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
@@ -571,7 +577,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
                                      SinkOverlap overlap) {
   const auto& data = *query.data_;
   RuntimeAccess::CheckProcess(data.binding);
-  const auto producers = InputContexts(data, options);
+  const auto producers = QueryContexts(data, options);
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
   preparations = std::min({preparations, capacity, options.max_contexts.value_or(capacity)});
   if (!factory || !preparations || preparations == std::numeric_limits<std::size_t>::max() ||
