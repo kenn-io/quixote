@@ -299,6 +299,12 @@ void LimitsOfConvertedTypes(Session& session) {
   const auto info = Write(rows.Select({Col("d").Cast(Type::Date64()).Alias("d")})).info.columns.at(0);
   CHECK(info.type == Type::Date64() && info.min->type() == Type::Date64());
   CHECK(info.min->as_int64() == -2 * 86'400'000LL && info.max->as_int64() == 19782 * 86'400'000LL && info.min_exact);
+
+  // A file has no seconds, so a writer that takes them stores milliseconds.
+  try {
+    const auto seconds = Write(session.Sql("SELECT CAST(d AS TIMESTAMP(0)) AS s FROM (VALUES (DATE '1969-12-30'), (DATE '2024-02-29')) AS v(d)")).info.columns.at(0);
+    CHECK(seconds.min->as_int64() == -2 * 86'400LL && seconds.max->as_int64() == 19782 * 86'400LL);
+  } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Unsupported); }
 }
 
 // Each stored part has an entry and an ID of its own. The groups that Parquet puts inside lists and maps have none.

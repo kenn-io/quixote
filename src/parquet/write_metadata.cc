@@ -287,8 +287,10 @@ Value BoundValue(const Type& type, std::string_view bytes) {
   if (type.id() == TypeId::Decimal128)
     return Value::Decimal(type, static_cast<int64_t>(number >> 64), static_cast<uint64_t>(number));
   if (type.integer_bits()) return Value::Integer(type, static_cast<int64_t>(number));
-  // The file has days for both types of dates.
-  return Value::Temporal(type, static_cast<int64_t>(number) * (type == Type::Date64() ? 86'400'000 : 1));
+  // The file has days for both types of dates, and milliseconds in place of seconds.
+  if (type == Type::Date64()) return Value::Temporal(type, static_cast<int64_t>(number) * 86'400'000);
+  const bool seconds = !type.is_date() && type.unit() == TimeUnit::Second;
+  return Value::Temporal(type, static_cast<int64_t>(number) / (seconds ? 1000 : 1));
 }
 }
 
