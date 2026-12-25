@@ -23,6 +23,7 @@
 #include "check.h"
 #include "controlled_source.h"
 #include "executor.h"
+#include "failing_new.h"
 #include "iterate.h"
 #include "parquet/file.h"
 #include "parquet_files.h"
@@ -789,6 +790,24 @@ void ClosingWaitsForTheHelpers() {
   CHECK(!SlowToSubmit::closed_too_early);
 }
 
+// A runtime can be closed after planning has failed at any allocation.
+void ClosingFollowsAFailedPlan() {
+  const auto files = Remotes([](const CancelToken&) {});
+  bool failed = true;
+  for (int n = 0; failed; ++n) {
+    const auto runtime = MakeTestRuntime({1, 1, 256 * MiB});
+    Session session(runtime, 64 * MiB);
+    const int before = FailedNewCount();
+    FailOneNewAfter(n);
+    try { (void)ScanParquet(session, files); }
+    catch (const std::bad_alloc&) {}
+    catch (const EngineError&) {}
+    FailNewAfter(-1);
+    failed = FailedNewCount() > before;
+    runtime->Close();
+  }
+}
+
 void SizesAreChecked() {
   Session session(MakeTestRuntime());
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.file = std::make_shared<Huge>()}}); });
@@ -852,6 +871,7 @@ int main(int count, char** names) {
       {"one row", OneRowNeedsNoLaterRequest},
       {"token", ATokenAgreesWithItsCallback},
       {"closing", ClosingWaitsForTheHelpers},
+      {"closing after a failure", ClosingFollowsAFailedPlan},
       {"small limits", ASmallLimitIsAnErrorOrEnough},
   };
   int failed = 0;

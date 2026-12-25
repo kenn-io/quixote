@@ -46,8 +46,10 @@ than what is wanted (64 KiB are always allowed). A context can have several requ
 there as they take those of a local file from the page cache (`ReadAvailable`). A window goes
 when all that the scan can still need has been taken from it, or at the end of the row group.
 Windows are `SpareMemory`: before an allocation of the query fails, the query takes them all
-back and tries again. The scan then asks the application once more for what it lost. So
-reading ahead makes no query fail that would run page by page. A context only waits for
+back and tries again. The scan then asks the application once more for what it lost. Only a
+request that still runs cannot give its memory back, because the application writes there. It
+got at most a quarter of what was free. So with several contexts, a query that needs nearly
+all of its limit can still fail where a scan page by page would not. A context only waits for
 requests that have some bytes of the pages it waits for. What comes later in the row group
 would hold back its rows. The page index is skipped if all columns of the row group together
 cost less than its request.

@@ -1351,16 +1351,23 @@ static void ShareOn(Executor* waiting, std::size_t helpers, const std::function<
 }
 void RuntimeAccess::ShareWaiting(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work) {
   // No query keeps the runtime open here. So Close() waits until all helpers have been asked for.
-  auto& state = *binding.runtime->state_;
-  {
-    std::lock_guard lock(state.mutex);
-    if (state.closed) helpers = 0;
-    ++state.asking_helpers;
-  }
-  ShareOn(state.waiting.get(), helpers, work, {}, [&] {
-    std::lock_guard lock(state.mutex);
-    if (!--state.asking_helpers) state.changed.notify_all();
-  });
+  struct Asking {
+    explicit Asking(RuntimeState& state) : state(&state) {
+      std::lock_guard lock(state.mutex);
+      closed = state.closed;
+      ++state.asking_helpers;
+    }
+    ~Asking() { End(); }
+    void End() noexcept {
+      if (!state) return;
+      std::lock_guard lock(state->mutex);
+      if (!--state->asking_helpers) state->changed.notify_all();
+      state = nullptr;
+    }
+    RuntimeState* state;
+    bool closed;
+  } asking(*binding.runtime->state_);
+  ShareOn(asking.state->waiting.get(), asking.closed ? 0 : helpers, work, {}, [&] { asking.End(); });
 }
 void QueryState::ShareHostCall(std::size_t helpers, const std::function<void()>& work) {
   ShareOn(runtime_->waiting.get(), helpers, work, profiler, [] {});
