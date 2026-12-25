@@ -689,13 +689,15 @@ class WindowState {
       warm_.push_back(WindowFrames::StartFor(function, TypeOf(input_.schema, function), first));
   }
 
-  // Adds up the rows of the range by themselves, some at a time. With `peers` it also finds their
-  // peer groups, and the range must consist of whole ones. True once all rows are done.
-  bool Measure(const QueryState& query, bool peers, RowTotals& totals) {
+  // Looks at the rows of the range by themselves, some at a time. Adds them up if there are `totals`. With `peers` it
+  // also finds their peer groups, and the range must consist of whole ones. True once all rows are done.
+  bool Measure(const QueryState& query, bool peers, RowTotals* totals) {
     CheckCancelled(query);
     if (measured_ == position_) {
-      totals.groups = 0;
-      std::ranges::fill(totals.states, AggregateState{});
+      if (totals) {
+        totals->groups = 0;
+        std::ranges::fill(totals->states, AggregateState{});
+      }
       if (peers) peers_.clear();
       if (peers && position_) peers_.push_back(0);  // The rows before the range.
     }
@@ -719,15 +721,15 @@ class WindowState {
       for (size_t i = 0; i < count; ++i) {
         if (!changed_[i]) continue;
         peers_.push_back(measured_ + i);
-        ++totals.groups;
+        if (totals) ++totals->groups;
       }
     }
-    for (size_t f = 0; f < spec_.functions.size(); ++f) {
+    for (size_t f = 0; totals && f < spec_.functions.size(); ++f) {
       const auto& function = spec_.functions[f];
       if (!Accumulates(function)) continue;
       const auto type = TypeOf(input_.schema, function);
       const auto& column = columns[function.column];
-      AccumulateSlice(function, type, column, ColumnVector(type, column), local, count, totals.states[f]);
+      AccumulateSlice(function, type, column, ColumnVector(type, column), local, count, totals->states[f]);
     }
     measured_ += count;
     if (measured_ < stop_) return false;
@@ -1811,7 +1813,7 @@ class RowWindows : public WindowRanges {
         needs_(needs), reach_{needs.reach.before, std::max<size_t>(needs.reach.after, needs.peers)}, rows_(chunk),
         need_(range_bytes), held_(resource_.get()), starts_(resource_.get()),
         before_(resource_.get(), plan.window->functions.size()), chain_(resource_.get()) {
-    if (!needs_.totals && !needs_.peers) return;
+    if (!needs_.totals) return;
     chain_.reserve(contexts);
     for (size_t i = 0; i < contexts; ++i) chain_.emplace_back(resource_.get(), plan.window->functions.size());
   }
@@ -1864,7 +1866,7 @@ class RowWindows : public WindowRanges {
   }
 
  private:
-  // A place in the chain of totals, by ordinal.
+  // A place in the chain of totals, by ordinal. Without running totals there is no chain.
   struct Link {
     Link(BudgetResource* resource, size_t functions) : totals(resource, functions) {}
     RowTotals totals;
@@ -1920,7 +1922,7 @@ class RowWindows : public WindowRanges {
           for (const auto& one : std::span(held_).first(held)) bytes += TextBytes(one, one.num_rows());
           need_ = std::max(need_, bytes);
           job.at_once = Room() / 2 < need_;
-          job.prepared = chain_.empty();
+          job.prepared = !needs_.totals && !needs_.peers;
         }
         rows_ = chunk_;
         if (job.last) Release(received_);
@@ -1940,8 +1942,11 @@ class RowWindows : public WindowRanges {
 
   bool Prepare(QueryState& query, Job& job) override {
     if (job.prepared) return false;
-    job.prepared = job.state->Measure(query, needs_.peers, chain_[job.ordinal % chain_.size()].totals);
-    if (job.prepared && needs_.totals) Chain(query, job);
+    // No other range uses this place yet. The ranges after this one cannot leave without its totals, and each context has
+    // at most one range. So the next one with this place is only taken when this one has been measured.
+    auto* totals = needs_.totals ? &chain_[job.ordinal % chain_.size()].totals : nullptr;
+    job.prepared = job.state->Measure(query, needs_.peers, totals);
+    if (job.prepared && totals) Chain(query, job);
     return true;
   }
 

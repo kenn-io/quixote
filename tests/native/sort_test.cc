@@ -1393,6 +1393,36 @@ void RunningTotalsBelowAGrouping() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Ranks, for the thread sanitizer. The first rows are equal, so they are one large range. Its context needs many steps to
+// look at them. Meanwhile many other ranges finish, or wait if the rank needs a running total, as a dense one does.
+void RanksBelowAGrouping(bool dense) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  // The estimate for the large range counts 32 MiB for five rows. With less than this only one range could be open.
+  constexpr uint64_t kLimit = uint64_t{1} << 42;
+  auto runtime = MakeTestRuntime({8, 1, kLimit});
+  Session session(runtime, kLimit);
+  const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kEqual = 20'000, kPairs = 500;
+  std::vector<Cell> v(kEqual, 0);
+  int64_t sum = kEqual;  // Of the ranks. The first group has rank 1.
+  for (int64_t pair = 1; pair <= kPairs; ++pair) {
+    v.insert(v.end(), 2, pair);
+    sum += 2 * (dense ? pair + 1 : kEqual + 2 * pair - 1);
+  }
+  const auto rows = v.size();
+  const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(rows, 1), std::move(v)})});
+  for (size_t round = 0; round < 20; ++round) {
+    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"v"}}, {(dense ? DenseRank() : Rank()).Alias("r"), Col("v").Lag().Alias("before")})
+        .GroupBy({Col("one")}, {Col("r").Sum(), Col("r").CountDistinct(), Col("before").Count()}).Collect();
+    CHECK(Values(result, 1) == (std::vector<Cell>{sum}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{1 + kPairs}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{int64_t(rows) - 1}));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // A partition that fills several batches is a range too. The context that takes it leaves the input
 // after it to the others. That does not hold for a function that can write a long string for every
 // row: nobody knows what memory that needs, so its context takes all that follows.
@@ -3937,6 +3967,7 @@ int main() {
     WindowRangesLeaveInAnyOrder(partitioned, 1);
   }
   RunningTotalsBelowAGrouping();
+  for (const bool dense : {false, true}) RanksBelowAGrouping(dense);
   LargePartitionLeavesTheRestToOthers(false);
   LargePartitionLeavesTheRestToOthers(true);
   LargePartitionNeedsRoomForItsFunctions(true);
