@@ -323,9 +323,8 @@ The program prints `copied=2` and `refused, orders=4`.
   required one only takes rows from a column that has it too.
 - **Memory.** The input can be larger than memory, because the query waits while you are in
   `Insert`. If you keep a batch, its memory counts toward the limit of the runtime.
-- **Small batches.** Batches come as the query makes them. `INSERT ... VALUES` gives each row
-  in a batch of its own. If each of your calls to a server or each file has a cost, collect
-  rows first.
+- **Small batches.** Batches come as the query makes them, and one can have a single row. If
+  each of your calls to a server or each file has a cost, collect rows first.
 - **What `Insert` must not do.** The query is still running and keeps its memory. So
   `Execute`, `Collect()` and `ResultStream::Next()` on the same runtime fail with an error in
   there. Do not wait for another thread that calls them, or for something that a source of the
