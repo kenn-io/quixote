@@ -4,12 +4,14 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
 #include "quixote/batch.h"
+#include "quixote/cancel_token.h"
 #include "quixote/expression.h"
 #include "quixote/runtime.h"
 #include "quixote/value.h"
@@ -50,6 +52,20 @@ class QUIXOTE_EXPORT FunctionEvaluator {
   friend struct detail::CallPlan;
   std::atomic<bool> used_{false};
 };
+// EXPERIMENTAL: this and ScalarFunction can still change. What one execution of a call gets.
+struct CallRequest {
+  // Is cancelled as soon as the query needs no more rows or was cancelled, also while
+  // ScalarFunction::open runs. FunctionEvaluator::RequestCancel tells the same, but only once
+  // there is an evaluator, so watching one of the two is enough.
+  CancelToken cancel = {};
+};
+// What Session::RegisterFunction registers.
+struct ScalarFunction {
+  std::vector<Type> arguments;
+  Type result;
+  // Returns a new evaluator each time. May wait, for example to connect.
+  std::function<std::shared_ptr<FunctionEvaluator>(const CallRequest& request)> open;
+};
 // What one execution needs from a table registered with
 // Session::FromSource(schema, open).
 struct ScanRequest {
@@ -82,6 +98,11 @@ struct ScanRequest {
     std::vector<Value> none_of;    // The value is none of these. There can be more that cannot pass.
   };
   std::vector<Filter> filters;     // At most one for each column. A row must pass all of them.
+
+  // EXPERIMENTAL: this can still change. Is cancelled as soon as the query needs no more rows or
+  // was cancelled, also while `open` runs. BatchSource::RequestCancel tells the same, but only once
+  // there is a source, so watching one of the two is enough.
+  CancelToken cancel = {};
 
   // The schema that the source must have: `columns` of the registered schema, with its metadata.
   QUIXOTE_EXPORT Schema Project(const Schema& registered) const;

@@ -1454,12 +1454,11 @@ void Session::RegisterCatalog(std::string name,
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
 
-void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
-                               detail::OpenEvaluator open) {
-  if (arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
-  if (!open) throw EngineError(ErrorCode::Invalid, "missing host function");
+void Session::RegisterFunction(std::string name, ScalarFunction function) {
+  if (function.arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
+  if (!function.open) throw EngineError(ErrorCode::Invalid, "missing host function");
   sql::CheckFunctionName(*this, name);
-  state_->catalog->RegisterFunction({std::move(name), std::move(arguments), std::move(result), std::move(open)});
+  state_->catalog->RegisterFunction({std::move(function), std::move(name)});
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }

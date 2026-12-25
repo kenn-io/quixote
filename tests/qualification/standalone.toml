@@ -72,6 +72,7 @@ catalog_function_test = ["catalog_function"]
 table_function_test = ["table_function"]
 cancel_token_test = ["cancel_token"]
 scalar_function_test = ["scalar_function"]
+host_cancel_test = ["host_cancel"]
 parallel_test = ["parallel"]
 scan_test = ["scan"]
 grouping_test = [

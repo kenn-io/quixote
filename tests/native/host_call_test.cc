@@ -83,7 +83,7 @@ class Function : public FunctionEvaluator {
   const std::function<void()> body_;
 };
 void Register(Session& session, const std::string& name) {
-  session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] { return std::make_shared<Function>(); });
+  session.RegisterFunction(name, {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Function>(); }});
 }
 
 template <class F>
@@ -205,10 +205,10 @@ void ACancelWhileTheThreadStarts() {
   auto runtime = Observed::Make({2, 1, 64 * MiB});
   Session session(runtime, 16 * MiB);
   bool opened = false;
-  session.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [&] {
+  session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
     opened = true;
     return std::make_shared<Function>();
-  });
+  }});
   session.RegisterTable("t", Table::FromBatches(kX, {Row(7)}));
   ControlledCall start;
   Observed::hold = &start;
