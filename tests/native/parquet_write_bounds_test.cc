@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "check.h"
 #include "array_fixture.h"
+#include "parquet/file.h"
 #include "parquet/write_metadata.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/parquet.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
@@ -104,6 +107,50 @@ void BoundsOutliveTheirGroups() {
   }
 }
 
+// The bounds answer a row group that lies inside a range. Threads share the ones at its ends, which have to be read.
+void ThreadsShareOnlyGroupsThatAreRead() {
+  const auto dir = MakeTestDirectory("quixote-answered-groups");
+  struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
+  const auto path = (dir / "t.parquet").string();
+  constexpr int64_t rows = 256, group_rows = 64, range_rows = 16;
+  const Schema schema{{{"id", Type::Int64, false, {}}, {"x", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> ids, values;
+  for (int64_t i = 0; i < rows; ++i) {
+    ids.push_back(i);
+    values.push_back(i % 9 ? Cell{i * 37 % 251} : Cell{});
+  }
+  Session session(MakeTestRuntime({4, 2, 256 << 20}), 128 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {ids, values})})), path,
+               {.row_group_rows = group_rows, .page_rows = 8});
+  for (const auto& [from, to, read] : {std::tuple{20, 256, 1}, {20, 200, 2}, {64, 192, 0}, {0, 256, 0}, {130, 140, 1}}) {
+    int64_t count = 0, present = 0;
+    Cell least, greatest;
+    for (int64_t i = from; i < to; ++i) {
+      ++count;
+      if (!values[i]) continue;
+      ++present;
+      least = least ? std::min(*least, *values[i]) : *values[i];
+      greatest = greatest ? std::max(*greatest, *values[i]) : *values[i];
+    }
+    auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, range_rows);
+    const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan))
+        .Filter(Col("id").GreaterEqual(Lit(int64_t{from})).And(Col("id").Less(Lit(int64_t{to}))))
+        .Select({CountRows(), Col("x").Count(), Col("x").Min(), Col("x").Max()}).Collect({.max_contexts = 4, .profile = true});
+    CHECK(Values(result) == (std::vector<Cell>{count}) && Values(result, 1) == (std::vector<Cell>{present}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{least}) && Values(result, 3) == (std::vector<Cell>{greatest}));
+    // The four contexts share the row groups that are left: one alone, or two with two contexts for each.
+    const auto profile = result.profile();
+    CHECK(std::ranges::count_if(profile->spans, [](const auto& span) { return span.name == "ParquetScan.RowRange"; }) == (read ? 4 : 0));
+    const auto op = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
+    CHECK(op != profile->operators.end() && op->row_groups_total == 4 && op->row_groups_pruned == uint64_t(4 - read));
+  }
+  // A filter without a column has nothing that statistics could say.
+  for (const bool all : {true, false}) {
+    const auto counted = ScanParquet(session, path).Filter(Lit(!all).Not()).Select({CountRows()}).Collect();
+    CHECK(Values(counted) == (std::vector<Cell>{all ? rows : 0}));
+  }
+}
+
 // A row group with nothing but empty text has bounds of no bytes. A join on text
 // whose build side holds a join must not read them as numbers.
 void JoinOnEmptyText() {
@@ -139,5 +186,6 @@ void JoinOnEmptyText() {
 int main() {
   CutByteBounds();
   BoundsOutliveTheirGroups();
+  ThreadsShareOnlyGroupsThatAreRead();
   JoinOnEmptyText();
 }

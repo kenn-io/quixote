@@ -110,17 +110,12 @@ def test_files_with_and_without_statistics(session):
         assert ask(session, query.format("mixed"), contexts)[0].equals(ask(session, query.format("memory_twice"))[0])
 
 
-def test_threads_share_only_row_groups_that_are_read(tmp_path):
-    # Threads share row groups of more than 65,536 rows. The first of these is cut, and the second lies inside.
-    group = 70_000
-    table = pa.table({"id": pa.array(range(2 * group), pa.int64()), "value": pa.array([i * 7919 % 100_003 for i in range(2 * group)], pa.int64())})
-    pq.write_table(table, tmp_path / "t.parquet", row_group_size=group, use_dictionary=False)
-    with make_runtime(cpu_threads=4, io_threads=2) as runtime, qe.Session(runtime) as session:
-        session.register("t", tmp_path / "t.parquet")
-        result = session.sql("SELECT count(*) AS n, min(value) AS a, max(value) AS b FROM t WHERE id >= 20000").collect(profile=True, max_contexts=4)
-        values = table["value"][20_000:].to_pylist()
-        assert pa.table(result).to_pylist() == [{"n": len(values), "a": min(values), "b": max(values)}]
-        assert sum(span["name"] == "ParquetScan.RowRange" for span in result.profile.spans) == 2
+def test_filters_without_a_column(session):
+    query = session.sql("SELECT * FROM plain")
+    for condition, rows in ((~qe.lit(False), ROWS), (qe.lit(1) < qe.lit(2), ROWS), (qe.lit(1) > qe.lit(2), 0)):
+        assert pa.table(query.filter(condition).select(qe.count_rows().alias("n")).collect()).to_pylist() == [{"n": rows}]
+        answer = pa.table(query.filter(condition).select(qe.count_rows().alias("n"), qe.col("id").max().alias("a")).collect())
+        assert answer.to_pylist() == [{"n": rows, "a": ROWS - 1 if rows else None}]
 
 
 def test_the_profile_counts_the_rows_all_the_same(session):

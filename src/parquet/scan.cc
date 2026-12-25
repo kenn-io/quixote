@@ -1185,8 +1185,9 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   if (!plan.positions && !plan.coverage && !plan.reuse && projection.summaries && keys.empty() && BindNegations()) {
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       summaries_.push_back({projection.outputs[i], (*projection.summaries)[i]});
-    // The number of rows alone asks nothing of any column, so the first filter column can stand for that.
-    if (summaries_.empty()) summaries_.push_back({selected_.front(), {}});
+    // The number of rows alone asks nothing of any column, so the first filter column can stand for that. A filter such
+    // as `NOT false` has none, and then the rows are counted as usual.
+    if (summaries_.empty() && !selected_.empty()) summaries_.push_back({selected_.front(), {}});
   }
   const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
   // The footers settle some queries without a look at the data: which row groups can
