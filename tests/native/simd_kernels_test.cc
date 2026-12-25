@@ -98,6 +98,34 @@ void CheckLiteralSearch() {
   }
 }
 
+void CheckLiteralSearchIgnoringCase() {
+  GuardPage page;
+  const auto search = NativeLiteralSearch(true);
+  auto lower = [](std::string_view text) {
+    std::string result(text);
+    for (auto& c : result) if (c >= 'A' && c <= 'Z') c += 32;
+    return result;
+  };
+  // Neighbours of the letters, and bytes that differ from a letter or a sign by the case bit alone.
+  constexpr std::string_view bytes = "aAzZaAzZ@`[{\r-\xe1\xc1";
+  static_assert(bytes.size() == 16);
+  uint32_t state = 1;
+  for (size_t length = 0; length <= 140; ++length) {
+    auto* begin = reinterpret_cast<char*>(page.end) - length;
+    const std::string_view text(begin, length);
+    for (int round = 0; round < 8; ++round) {
+      for (size_t i = 0; i < length; ++i) begin[i] = bytes[(state = state * 1664525 + 1013904223) >> 16 & 15];
+      const auto folded = lower(text);
+      for (std::string_view needle : {"", "a", "z", "@", "`", "[", "{", "-", "az", "a-", "@a", "`a", "za@", "a[z{"})
+        CHECK(search(text, needle) == folded.find(needle));
+      if (length >= 5) {
+        const auto at = state % (length - 4);
+        CHECK(search(text, lower(text.substr(at, 5))) == folded.find(folded.substr(at, 5)));
+      }
+    }
+  }
+}
+
 template <class T> void CheckFilters() {
   GuardPage data, bits, indices;
   constexpr T low = std::numeric_limits<T>::min(), high = std::numeric_limits<T>::max();
@@ -480,6 +508,7 @@ int main() {
 #endif
   CheckUtf8Length();
   CheckLiteralSearch();
+  CheckLiteralSearchIgnoringCase();
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
   CheckPackedIndices();
 #endif

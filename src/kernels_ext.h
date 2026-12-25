@@ -55,6 +55,15 @@ inline bool FitsInteger(Int128 value, Type type) {
   const auto minimum = IntegerMinimum(type);
   return value >= minimum && value <= minimum + (Int128{1} << type.integer_bits()) - 1;
 }
+inline double RoundHalfToEven(double x) noexcept {
+  // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
+  if (!std::isfinite(x) || std::fabs(x) >= 0x1p52) return x;
+  const double lo = std::floor(x);
+  const double frac = x - lo;
+  if (frac > 0.5) return lo + 1.0;
+  if (frac < 0.5) return lo;
+  return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
+}
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
 // Parts of dates and timestamps, their truncation to years, quarters and months, intervals added to them, and their
 // differences. False for all others.
@@ -73,10 +82,10 @@ bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uin
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
-// Evaluates an operator on whole numbers, or returns false if it is not one that integer_ops.cc has.
+// Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.
 // `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
 // set, or it is null for an operator that cannot fail.
-bool EvaluateIntegers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
+bool EvaluateNumbers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
                       int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);
@@ -136,6 +145,16 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
 // The same for a decimal, if all of these rows fit 64 bits.
 bool LoadDecimals(const Vector&, const LaneRows&, LaneBlock& to);
+// The same lanes, where they are in memory if possible, and otherwise in `space`.
+inline const int64_t* LanesOf(const Vector& from, const LaneRows& rows, LaneBlock& space) {
+  // A constant has no memory to compute an address in.
+  if (from.kind == Vector::Integers && !rows.selected) {
+    const auto* values = from.values + (from.offset + rows.begin) * sizeof(int64_t);
+    if (reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) return reinterpret_cast<const int64_t*>(values);
+  }
+  LoadLanes(from, rows, space);
+  return space.data();
+}
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
