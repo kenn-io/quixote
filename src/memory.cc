@@ -27,6 +27,30 @@ namespace quixote::detail {
 constinit LargePageAccount large_page_account;
 
 namespace {
+[[maybe_unused]] uintptr_t NextLargePage(const void* data) noexcept {
+  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
+}
+}  // namespace
+
+uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexcept {
+#if defined(__linux__) && defined(__x86_64__)
+  constexpr uint64_t kPlaces = 8;
+  const int saved_errno = errno;
+  uint64_t untouched = 0;
+  for (uint64_t i = 0; i < kPlaces; ++i) {
+    // In the middle of each eighth. It fails if another thread has just given the memory back.
+    const auto at = (NextLargePage(data) + (2 * i + 1) * (bytes / (2 * kPlaces))) & ~uintptr_t{4095};
+    unsigned char resident = 0;
+    if (::mincore(reinterpret_cast<void*>(at), 1, &resident) == 0 && !(resident & 1)) ++untouched;
+  }
+  errno = saved_errno;
+  return bytes / kPlaces * untouched;
+#else
+  return bytes;
+#endif
+}
+
+namespace {
 
 #ifndef _WIN32
 std::atomic<uint64_t> g_fork_epoch{0};
@@ -417,10 +441,6 @@ std::optional<uint64_t> FreeLargeBlocks() noexcept {
   return FreeInLargeBlocks(buddyinfo, node);
 }
 
-uintptr_t NextLargePage(const void* data) noexcept {
-  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
-}
-
 bool SystemGivesLargePagesOnRequest() noexcept {
   static const bool on_request = [] {
     char text[64];
@@ -441,7 +461,7 @@ void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t b
   if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return;
   const auto first = NextLargePage(ptr), last = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~(kLargePage - 1);
   const int saved_errno = errno;
-  if (const auto length = large_page_account.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX)))
+  if (const auto length = large_page_account.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX), UntouchedBytes))
     (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
   errno = saved_errno;
 #endif

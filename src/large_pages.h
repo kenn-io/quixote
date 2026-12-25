@@ -56,10 +56,10 @@ inline std::optional<uint64_t> FreeInLargeBlocks(std::string_view buddyinfo, uns
 inline bool LargePagesOnRequest(std::string_view enabled) { return enabled.find("[madvise]") != enabled.npos; }
 
 // The large pages that a process has asked for and not given back. Memory leaves the free blocks only when
-// somebody touches it, which can be long after it was allocated. So all that a process has asked for has to fit
-// into the free blocks once more, whether it is touched by now or not. Another process does not see what this
-// one has asked for and not touched yet. So each takes at most half of the free blocks: two that start at the
-// same moment then have enough, and more than two can still have to wait.
+// somebody touches it, which can be long after it was allocated. So what a process has asked for and not
+// touched yet has to fit into the free blocks beside the next block. Another process does not see that. So
+// each takes at most half of the free blocks: two that start at the same moment then have enough, and more
+// than two can still have to wait.
 //
 // A child of fork() inherits this as another thread was just changing it. So it has no lock that could stay
 // taken and nothing to destroy.
@@ -67,10 +67,16 @@ class LargePageAccount {
  public:
   static constexpr std::size_t kMostBlocks = 1024;  // Any further block does not ask.
   // Returns how many of the bytes the block at `data` can ask for if `free` bytes are in free large blocks.
-  // That can be only the first part of them, but not less than any block asks for.
-  uint64_t Take(const void* data, uint64_t bytes, uint64_t free) noexcept {
+  // That can be only the first part of them, but not less than any block asks for. If not all of it fits,
+  // `untouched` tells first how many bytes of another block, given like this one, nobody has touched yet.
+  template <class Untouched>
+  uint64_t Take(const void* data, uint64_t bytes, uint64_t free, Untouched untouched) noexcept {
     const auto room = free / 2;
     auto asked = asked_.load(std::memory_order_relaxed);
+    if (asked && bytes > room - std::min(room, asked)) {
+      Recount(untouched);
+      asked = asked_.load(std::memory_order_relaxed);
+    }
     uint64_t taken;
     do {
       taken = std::min(bytes, room - std::min(room, asked)) & ~(kLargePage - 1);
@@ -80,7 +86,8 @@ class LargePageAccount {
       const void* none = nullptr;
       if (block.data.load(std::memory_order_relaxed) ||
           !block.data.compare_exchange_strong(none, data, std::memory_order_acquire, std::memory_order_relaxed)) continue;
-      block.bytes = taken;
+      block.bytes.store(taken, std::memory_order_relaxed);
+      block.untouched.store(taken, std::memory_order_release);
       return taken;
     }
     asked_.fetch_sub(taken, std::memory_order_relaxed);
@@ -90,9 +97,9 @@ class LargePageAccount {
   uint64_t GiveBack(const void* data) noexcept {
     for (auto& block : blocks_) {
       if (block.data.load(std::memory_order_relaxed) != data) continue;
-      const auto taken = block.bytes;
+      const auto taken = block.bytes.load(std::memory_order_relaxed);
+      asked_.fetch_sub(block.untouched.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
       block.data.store(nullptr, std::memory_order_release);
-      asked_.fetch_sub(taken, std::memory_order_relaxed);
       return taken;
     }
     return 0;
@@ -101,13 +108,30 @@ class LargePageAccount {
  private:
   struct Block {
     std::atomic<const void*> data{nullptr};
-    uint64_t bytes = 0;  // Belongs to whoever owns the block of memory.
+    std::atomic<uint64_t> bytes{0}, untouched{0};
   };
+  // Another thread can free a block meanwhile, and its place can go to the next one. That one then counts for
+  // too little until it is freed, but `asked_` stays the sum of what the blocks count for.
+  template <class Untouched>
+  void Recount(Untouched untouched) noexcept {
+    for (auto& block : blocks_) {
+      auto before = block.untouched.load(std::memory_order_acquire);
+      const auto* const data = block.data.load(std::memory_order_relaxed);
+      if (!before || !data) continue;
+      const uint64_t now = untouched(data, block.bytes.load(std::memory_order_relaxed));
+      if (now < before && block.untouched.compare_exchange_strong(before, now, std::memory_order_relaxed))
+        asked_.fetch_sub(before - now, std::memory_order_relaxed);
+    }
+  }
   std::array<Block, kMostBlocks> blocks_;
-  std::atomic<uint64_t> asked_{0};
+  std::atomic<uint64_t> asked_{0};  // The sum of the untouched bytes.
 };
 static_assert(std::is_trivially_destructible_v<LargePageAccount>);
 
 // The one of this process. Runtimes share it, as they share the free blocks of the machine.
 extern constinit LargePageAccount large_page_account;
+
+// About how many bytes of the large pages, for which the block at `data` has asked, nobody has touched yet.
+// It looks at a few places only.
+uint64_t UntouchedBytes(const void* data, uint64_t bytes) noexcept;
 }  // namespace quixote::detail

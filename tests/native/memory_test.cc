@@ -509,37 +509,57 @@ void FreeLargeBlocksOfANode() {
 
 void LargePagesAreAskedForOnce() {
   constexpr uint64_t MiB = 1 << 20;
-  LargePageAccount account;
+  LargePageAccount shared;
   const char blocks[4]{};
+  std::size_t in_use = 0;  // The first ones, from beginning to end.
+  struct {
+    LargePageAccount& shared;
+    const char* blocks;
+    std::size_t& in_use;
+    uint64_t Take(const char* data, uint64_t bytes, uint64_t free) {
+      return shared.Take(data, bytes, free, [&](const void* other, uint64_t size) {
+        return static_cast<const char*>(other) < blocks + in_use ? 0 : size;
+      });
+    }
+    uint64_t GiveBack(const char* data) { return shared.GiveBack(data); }
+  } account{shared, blocks, in_use};
   // Half of 6,000 MiB, in two parts. The memory still counts as free until it is used.
   CHECK(account.Take(&blocks[0], 2000 * MiB, 6000 * MiB) == 2000 * MiB);
   CHECK(account.Take(&blocks[1], 2000 * MiB, 6000 * MiB) == 1000 * MiB);
   CHECK(account.Take(&blocks[2], 2000 * MiB, 6000 * MiB) == 0);
-  // The first block is in use now. Nobody knows that, so the two still take the place of what is free.
-  CHECK(account.Take(&blocks[2], 2000 * MiB, 4000 * MiB) == 0);
-  // It is freed, and so is one that has not asked.
-  CHECK(account.GiveBack(&blocks[0]) == 2000 * MiB && account.GiveBack(&blocks[2]) == 0);
-  CHECK(account.Take(&blocks[3], 5000 * MiB, 6000 * MiB) == 2000 * MiB);
-  CHECK(account.GiveBack(&blocks[1]) == 1000 * MiB && account.GiveBack(&blocks[3]) == 2000 * MiB);
+  // The first block is in use now. It has left the free ones, and only the second one still needs some of them.
+  in_use = 1;
+  CHECK(account.Take(&blocks[2], 2000 * MiB, 4000 * MiB) == 1000 * MiB);
+  CHECK(account.Take(&blocks[3], 2000 * MiB, 4000 * MiB) == 0);
+  // A block gives back all that it has asked for, used or not. One that has not asked gives nothing back.
+  CHECK(account.GiveBack(&blocks[0]) == 2000 * MiB && account.GiveBack(&blocks[3]) == 0);
+  CHECK(account.Take(&blocks[3], 5000 * MiB, 6000 * MiB) == 1000 * MiB);
+  CHECK(account.GiveBack(&blocks[2]) == 1000 * MiB);
+  CHECK(account.GiveBack(&blocks[1]) == 1000 * MiB && account.GiveBack(&blocks[3]) == 1000 * MiB);
+  // Nothing is left behind.
+  CHECK(account.Take(&blocks[3], 3000 * MiB, 6000 * MiB) == 3000 * MiB && account.GiveBack(&blocks[3]) == 3000 * MiB);
   // Whole large pages only, and no small part of a block.
   CHECK(account.Take(&blocks[0], 100 * MiB, 83 * MiB) == 40 * MiB && account.GiveBack(&blocks[0]) == 40 * MiB);
   CHECK(account.Take(&blocks[0], 100 * MiB, 40 * MiB) == 0);
 
-  // Many threads at once, which also free some while there is room. The table is full at the end.
+  // Many threads at once. Some blocks are freed while others are counted again, because there is no room for one more.
   constexpr std::size_t kMost = LargePageAccount::kMostBlocks;
   std::vector<char> many(kMost + 1);
-  const auto take = [&](std::size_t i) { return account.Take(&many[i], 32 * MiB, UINT64_MAX) == 32 * MiB; };
+  const auto half = [](const void*, uint64_t bytes) { return bytes / 2; };
+  const auto take = [&](std::size_t i) { return shared.Take(&many[i], 32 * MiB, UINT64_MAX, half) == 32 * MiB; };
   std::vector<std::thread> threads;
   for (std::size_t t = 0; t < 4; ++t)
     threads.emplace_back([&, t] {
       for (std::size_t i = t; i < kMost; i += 4) {
         CHECK(take(i));
-        if (i < kMost / 2 && i % 3 == 0) CHECK(account.GiveBack(&many[i]) == 32 * MiB && take(i));
+        if (i % 16 == t) CHECK(shared.Take(&many[kMost], 32 * MiB, 0, half) == 0);
+        if (i < kMost / 2 && i % 3 == 0) CHECK(shared.GiveBack(&many[i]) == 32 * MiB && take(i));
       }
     });
   for (auto& thread : threads) thread.join();
-  CHECK(!take(kMost));
-  CHECK(account.GiveBack(&many[7]) == 32 * MiB && take(kMost));
+  CHECK(!take(kMost));  // The table is full.
+  for (std::size_t i = 0; i < kMost; ++i) CHECK(shared.GiveBack(&many[i]) == 32 * MiB);
+  CHECK(shared.Take(&many[0], 32 * MiB, 64 * MiB, [](const void*, uint64_t) -> uint64_t { throw std::logic_error("none is left"); }) == 32 * MiB);
 }
 
 void LargeResourceHandoff() {

@@ -104,7 +104,7 @@ void AddressesForgetThatTheyAskedForLargePages() {
   if (!HasFlag(block + kArray / 2, "hg")) {  // Perhaps none are free now.
     if (::madvise(block, kArray, MADV_HUGEPAGE) != 0) return;  // This system has none at all.
     (void)large_page_account.GiveBack(block);
-    CHECK(large_page_account.Take(block, kArray - 2 * MiB, UINT64_MAX) == kArray - 2 * MiB);
+    CHECK(large_page_account.Take(block, kArray - 2 * MiB, UINT64_MAX, UntouchedBytes) == kArray - 2 * MiB);
   }
   std::array<void*, 16> pieces;  // Behind the array, where nobody has asked.
   for (auto& piece : pieces) piece = resource.allocate(kPiece, 64);
@@ -115,6 +115,22 @@ void AddressesForgetThatTheyAskedForLargePages() {
   CHECK(ledger->pages->kept() == 0);
   for (std::size_t i = 0; i < pieces.size(); i += 2) CHECK(!HasFlag(pieces[i], "nh"));
   for (std::size_t i = 1; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
+}
+
+// What a block has asked for stops counting when it is used, which the system has to know.
+void TouchedMemoryIsSeen() {
+  constexpr std::size_t kArray = 34 * MiB;  // Has 32 MiB in whole large pages.
+  auto ledger = std::make_shared<MemoryLedger>();
+  ledger->pages = PageHeap::Make(Manual(MiB));
+  const auto budget = std::make_shared<QueryBudget>(ledger, uint64_t{1} << 29);
+  BudgetResource resource(budget);
+  auto* const block = static_cast<std::byte*>(resource.allocate(kArray, 64));
+  CHECK(UntouchedBytes(block, 32 * MiB) == 32 * MiB);
+  std::memset(block, 1, kArray / 2);
+  CHECK(UntouchedBytes(block, 32 * MiB) == 16 * MiB);
+  std::memset(block, 1, kArray);
+  CHECK(UntouchedBytes(block, 32 * MiB) == 0);
+  resource.deallocate(block, kArray, 64);
 }
 #endif
 
@@ -689,6 +705,7 @@ int main() {
     ReleasedPagesLeaveTheProcess();
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
     AddressesForgetThatTheyAskedForLargePages();
+    TouchedMemoryIsSeen();
 #endif
     IdleMemoryGoesBack();
     IdleThreadGivesMemoryBack();
