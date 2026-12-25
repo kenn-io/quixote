@@ -52,6 +52,7 @@ from benchmarks.tpch.cpus import (
     allowed_cpus,
     background_cpus,
     busiest_stretch,
+    disturbed_queries,
     busy_cpu_seconds,
     children_cpu_seconds,
     socket_cpus,
@@ -489,11 +490,15 @@ def is_recorded_report(path: Path, engine: str, threads: int, manifest: dict) ->
 
 
 def disturbance(report: dict, limit: float | None) -> str:
-    """What other programs did during this run, if it was more than `limit` CPUs over any 20 seconds."""
+    """What other programs did during this run, if it was more than `limit` CPUs over any 20 seconds, or twice that beside one query."""
     most = busiest_stretch(report)
-    if limit is None or most is None or most <= limit:
+    if limit is None or most is None:
         return ""
-    return f"other programs kept {most:.2f} of the socket's CPUs busy over 20 seconds (limit {limit:g}); measure this again"
+    if most > limit:
+        return f"other programs kept {most:.2f} of the socket's CPUs busy over 20 seconds (limit {limit:g}); measure this again"
+    if queries := disturbed_queries(report, limit):
+        return f"other programs kept more than {2 * limit:g} of the socket's CPUs busy beside {', '.join(queries)}; measure this again"
+    return ""
 
 
 def exit_with(failed: list[str], slowed: list[str]) -> None:

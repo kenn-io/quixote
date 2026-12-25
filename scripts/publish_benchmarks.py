@@ -45,6 +45,7 @@ from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
 from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
+from benchmarks.tpch.cpus import disturbed_queries  # noqa: E402
 
 ASSETS = ROOT / "docs" / "user" / "assets"
 SUMMARY = ASSETS / "benchmarks.json"
@@ -141,6 +142,8 @@ def _load(directory: Path, older: dict[str, dict]) -> dict:
                 raise ValueError(f"{directory}: {engine} has no record of other programs during each query; run the suite with --lock")
             if (most or 0.0) > machine.background_cpus:
                 raise ValueError(f"{directory}: other programs kept {most:.2f} CPUs busy for 20 seconds beside {engine}")
+            if queries := disturbed_queries(report, machine.background_cpus):
+                raise ValueError(f"{directory}: other programs were too busy beside {', '.join(queries)} of {engine}")
     if any((run.get("environment") or run.get("host_env") or {}).get("temporary_file_system") in ("tmpfs", "ramfs") for run in suite["runs"]):
         raise ValueError(f"{directory}: temporary files went into memory, so a query that needs them had less memory than another")
     files = (suite.get("rewrite") or {}).get("parquet_version")
