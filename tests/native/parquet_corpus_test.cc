@@ -257,7 +257,7 @@ void SettledRowRanges(const std::filesystem::path& root) {
           .Select({CountRows().Alias("n"), Col("y").Sum().Alias("s")}).Collect({.max_contexts = 4, .profile = true});
       int64_t rows = 0, sum = 0;
       for (int64_t x = 0; x < 4096; ++x) if (passes(x)) { ++rows; sum += x % 7 ? x % 11 - 5 : 0; }
-      CHECK(Values(result) == std::vector<Cell>{rows} && Values(result, 1) == std::vector<Cell>{sum});
+      CHECK(Values(result) == std::vector{Cell(rows)} && Values(result, 1) == std::vector{Cell(sum)});
       const auto profile = result.profile();
       CHECK(std::ranges::count(profile->spans, "ParquetScan.RowRange", &TraceSpan::name) >= 4);  // At least two for each.
       return std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name)->pages_total;
