@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
 #include "quixote/query.h"
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <vector>
 
 namespace quixote::detail::interop {
@@ -41,7 +43,7 @@ class ImportedStream final : public BatchSource {
   std::optional<Batch> Next() override {
     // Declared first, so that they release after mutex_ is unlocked.
     Detached detached;
-    Owned<ArrowArray> next;
+    Owned<ArrowArray> next, part;
     std::lock_guard lock(mutex_);
     // A cancel that arrives while this call holds the stream leaves the
     // release to it. Clearing reading_ before the last look at cancelled_
@@ -64,7 +66,6 @@ class ImportedStream final : public BatchSource {
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }
       if (!columns_) return ReadArray(&c_schema.value, &next.value);
-      Owned<ArrowArray> part;
       TakeColumns(next, part);
       auto part_schema = c_schema.value;  // Not an owner.
       part_schema.n_children = static_cast<int64_t>(schemas_.size());
@@ -233,7 +234,10 @@ bool HasColumns(const BatchSource& source) {
 }
 std::shared_ptr<BatchSource> SelectColumns(const std::shared_ptr<BatchSource>& source, std::span<const std::size_t> columns) {
   auto* stream = dynamic_cast<ImportedStream*>(source.get());
-  return stream ? std::make_shared<ImportedStream>(*stream, columns) : nullptr;
+  if (!stream) return nullptr;
+  // If a query reads the stream as it is, there is nothing to take out of each batch.
+  if (std::ranges::equal(columns, std::views::iota(std::size_t{0}, stream->schema().fields.size()))) return source;
+  return std::make_shared<ImportedStream>(*stream, columns);
 }
 }  // namespace quixote::detail::interop
 

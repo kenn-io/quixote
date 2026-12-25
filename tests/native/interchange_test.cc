@@ -286,8 +286,19 @@ void SelectedColumns() {
   CHECK(Values(read) == (std::vector<Cell>{5, 6, 9}) && Values(read, 1) == (std::vector<Cell>{{}, 4, 8}));
   const auto none = open({});
   CHECK(none->Next()->num_rows() == 2 && none->Next()->num_rows() == 1 && !none->Next());
+  // All columns in order are the stream itself. In another order they are not.
+  ArrowArrayStream all{};
+  ExportTable(table, &all);
+  const auto whole = ImportStream(&all);
+  CHECK(SelectColumns(whole, std::array<size_t, 3>{0, 1, 2}) == whole && HasColumns(*whole));
+  CHECK(whole->Next()->schema() == schema && whole->Next()->num_rows() == 1 && !whole->Next());
+  const auto turned = open({0, 2, 1});
+  const auto rows = Table::FromBatches(turned->schema(), {*turned->Next(), *turned->Next()});
+  CHECK(Values(rows, 1) == (std::vector<Cell>{5, 6, 9}) && Values(rows, 2) == (std::vector<Cell>{{}, 4, 8}));
 
-  for (const bool damaged : {false, true}) {
+  // The only column of a stream, which is the stream itself, and none of it.
+  const std::array<size_t, 1> only{0};
+  for (const auto columns : {std::span<const size_t>(only), std::span<const size_t>()}) for (const bool damaged : {false, true}) {
     auto counts = std::make_shared<CCounts>();
     ArrowArrayStream stream{};
     ProduceStream(&stream, counts);
@@ -300,7 +311,8 @@ void SelectedColumns() {
         return status;
       });
     }
-    const auto source = SelectColumns(ImportStream(&stream), std::array<size_t, 1>{0});
+    const auto source = SelectColumns(ImportStream(&stream), columns);
+    CHECK(source->schema().fields.size() == columns.size());
     bool rejected = false;
     int batches = 0;
     try { while (source->Next()) ++batches; }
@@ -309,18 +321,22 @@ void SelectedColumns() {
     CHECK(counts->arrays == (damaged ? 1 : 2) && counts->streams == 1);
   }
   // A cancel before the first read releases the stream at once.
-  auto counts = std::make_shared<CCounts>();
-  ArrowArrayStream stream{};
-  ProduceStream(&stream, counts);
-  const auto source = SelectColumns(ImportStream(&stream), std::array<size_t, 1>{0});
-  source->RequestCancel();
-  CHECK(counts->streams == 1 && counts->pulls == 0);
+  for (const auto columns : {std::span<const size_t>(only), std::span<const size_t>()}) {
+    auto counts = std::make_shared<CCounts>();
+    ArrowArrayStream stream{};
+    ProduceStream(&stream, counts);
+    const auto source = SelectColumns(ImportStream(&stream), columns);
+    source->RequestCancel();
+    CHECK(counts->streams == 1 && counts->pulls == 0);
+  }
 }
 
 // A producer of batches with three texts that counts the release of each part. The second batch can have a wrong offset
 // in its last column.
 struct CountedParts {
   std::atomic<int> batches{0}, columns[3]{}, made{0};
+  BatchSource* reader = nullptr;  // The release of a batch reads from it, if it is set.
+  int refused = 0;
 };
 struct CountedBatch {
   std::shared_ptr<CountedParts> counts;
@@ -360,6 +376,8 @@ void ProduceCounted(ArrowArrayStream* out, std::shared_ptr<CountedParts> counts,
       for (auto& column : owned->columns) if (column.release) column.release(&column);
       ++owned->counts->batches;
       root->release = nullptr;
+      if (!owned->counts->reader) return;
+      try { (void)owned->counts->reader->Next(); } catch (const EngineError&) { ++owned->counts->refused; }
     }, batch.get()};
     batch.release();
     return 0;
@@ -404,6 +422,21 @@ void EachPartOfAStreamIsReleasedOnce() {
     CHECK(counts->batches == made && counts->columns[0] == made && counts->columns[1] == made && counts->columns[2] == made);
   }
   runtime->Close();
+}
+
+// The release of a batch that cannot be imported may use the stream, so it runs when no read holds it any more.
+void ReleaseOfARejectedBatchReadsTheStream() {
+  using namespace quixote::detail::interop;
+  const auto counts = std::make_shared<CountedParts>();
+  ArrowArrayStream stream{};
+  ProduceCounted(&stream, counts, true);
+  const auto source = SelectColumns(ImportStream(&stream), std::array<size_t, 1>{2});
+  const auto first = source->Next();
+  counts->reader = source.get();
+  bool rejected = false;
+  try { (void)source->Next(); } catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+  counts->reader = nullptr;
+  CHECK(rejected && counts->refused == 1 && counts->made == 2 && counts->batches == 1 && first->num_rows() == 3);
 }
 
 void PrimitiveAndEmpty() {
@@ -1487,7 +1520,7 @@ int main() {
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
   converted::MapDictionaryKeyNullability();
-  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); EachPartOfAStreamIsReleasedOnce(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); EachPartOfAStreamIsReleasedOnce(); ReleaseOfARejectedBatchReadsTheStream(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); LimitReleasesForeignInputOutsidePublication(); }
