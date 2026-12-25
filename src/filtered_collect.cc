@@ -13,7 +13,7 @@ namespace {
 constexpr uint64_t kRowsPerInvocation = 32768;
 constexpr uint64_t kOutputBytes = 1 << 20;
 constexpr uint64_t kOutputRows = kOutputBytes / sizeof(int64_t);
-// After a batch had to be cut in half, so many must fit before the next ones get larger again.
+// After a batch was too large, so many must fit before the next ones get larger again.
 constexpr int kBatchesBeforeGrowth = 4;
 
 class FilteredCollect {
@@ -99,6 +99,7 @@ class FilteredCollect {
     const auto count = std::min({local.max_rows, local.remaining,
                                  batch.num_rows() - local.begin});
     const auto columns = Columns(batch);
+    { ProfileScope scan(output_->scan_op); }  // Comes before the filter in the profile.
     if (coalesced_) {
       ProjectCoalesced(local, columns, count);
     } else {
@@ -114,20 +115,24 @@ class FilteredCollect {
                 *plan_, columns, local.begin, count, Selection{selection});
         } catch (const EngineError& error) {
           // Texts that the expressions build can be too large for so many rows. The rows belong to this context, and
-          // nothing outside of it has happened yet. So it takes them again, half as many at a time.
+          // nothing outside of it has happened yet. So it takes them again, a quarter of them at a time.
           if (error.code() != ErrorCode::ResourceLimit || count == 1) throw;
-          FreeTexts(local);
-          local.max_rows = count / 2;
+          FreeScratch(local);
+          local.max_rows = std::max<uint64_t>(count / 4, 1);
           local.fitting = 0;
           return InvokeResult::Ready;
         }
-        if (local.max_rows < kRowsPerInvocation) {
-          // The others need the memory. And without larger batches again, one long text would slow down all that follow.
-          FreeTexts(local);
-          if (++local.fitting == kBatchesBeforeGrowth) {
-            local.max_rows = std::min(2 * local.max_rows, kRowsPerInvocation);
-            local.fitting = 0;
-          }
+        // The other contexts need the memory of long texts.
+        const bool cut = local.max_rows < kRowsPerInvocation;
+        for (auto& slot : local.scratch.slots) {
+          if (cut) slot.ResetBuilt(0);
+          else slot.ResetBuilt();
+          slot.strings.clear();
+        }
+        // Without larger batches again, one long text would slow down all that follow.
+        if (cut && ++local.fitting == kBatchesBeforeGrowth) {
+          local.max_rows = std::min(2 * local.max_rows, kRowsPerInvocation);
+          local.fitting = 0;
         }
       }
       if (result) {
@@ -140,7 +145,6 @@ class FilteredCollect {
       }
     }
     if (output_->scan_op) {
-      ProfileScope scan(output_->scan_op);
       output_->scan_op->Input(count);
       output_->scan_op->Output(count);
       output_->filter_op->Input(count);
@@ -167,11 +171,9 @@ class FilteredCollect {
     uint64_t filled = 0, copied = 0;
   };
 
-  static void FreeTexts(Local& local) {
-    for (auto& slot : local.scratch.slots) {
-      slot.ResetBuilt(0);
-      slot.strings.clear();
-    }
+  void FreeScratch(Local& local) {
+    local.scratch = KernelScratch(resource_.get());
+    std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
   }
 
   void PushBatch(Local& local, MutableBuffer values, uint64_t rows) {
@@ -240,6 +242,7 @@ class FilteredCollect {
 
   InvokeResult Complete(Local& local) {
     local.done = true;
+    FreeScratch(local);
     // The last context acquires all other contexts' completed output here.
     std::lock_guard lock(finish_mutex_);
     if (++finished_ == locals_.size()) {

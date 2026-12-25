@@ -234,6 +234,29 @@ def test_collected_rows_of_one_batch(threads):
         assert filtered["rows_in"] == n and filtered["batches_in"] < 200 * threads
 
 
+def test_collected_batches_leave_room_for_others():
+    """A row can take most of the limit, so whatever a batch before it needed must be free again."""
+    n, long = 65_536, 5 << 20
+    query = "SELECT length(repeat('x', c)) AS x FROM t WHERE c > 0"
+    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as session:
+        def collect(counts, contexts):
+            batch = pa.record_batch([pa.array(counts, pa.int64())], names=["c"])
+            return rows(session.sql(query, tables={"t": batch}).collect(memory_limit="8 MiB", max_contexts=contexts).to_arrow().to_batches())
+        # One context is done before the other one gets to its long text.
+        assert collect([long if i % 32_768 == 0 else 0 for i in range(n)], 2) == [(long,)] * 2
+        # The first attempt makes room for 32,768 texts, and then the long one does not fit beside it.
+        assert collect([8_000_000 if i == 0 else 0 for i in range(n // 2)], 1) == [(8_000_000,)]
+
+
+def test_a_padding_is_not_repeated(runtime):
+    """The padding is not in the result of rpad. Texts of 128 letters there must not make the guess for the rest far too high."""
+    data = pa.table({"p": ["-" * 128] * 4096 + ["-"] * 8192})
+    with qe.Session(runtime) as session:
+        query = session.sql("SELECT length(repeat(rpad('x', 2, p), 1024)) AS x FROM t", tables={"t": data})
+        with query.stream(memory_limit="8 MiB", max_contexts=1) as stream:
+            assert rows(pa.record_batch(batch) for batch in stream) == [(2048,)] * 12_288
+
+
 def test_other_batches_stay_whole(runtime, table, words):
     """What does not take much memory is taken as before, whatever else is in the table."""
     whole = ROWS // BATCH
