@@ -444,7 +444,8 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 }
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage) {
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
+    const QueryState* query) {
   return BuildBatch(budget, plan.schema, 1, [&](size_t c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;
@@ -453,7 +454,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     if (expr.type.is_nested() && KeepsKey(expr.op)) {
       return DecodeKeys(budget, expr.type, 1, [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
-      });
+      }, query);
     }
     if (expr.type.is_nested()) {
       return PackCells(budget, expr.type, 1, [&](size_t) {

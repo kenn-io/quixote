@@ -532,7 +532,7 @@ Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
 }
 
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query) {
   auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
@@ -544,7 +544,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
       columns.push_back(DecodeKeys(budget, field.type, count, [&](size_t r) -> StringValue {
         const auto& a = state[r*aggregates];
         return a.count ? StringValue(groups.aggregate_storage.strings[a.sum]) : std::nullopt;
-      }));
+      }, query));
       continue;
     }
     if (field.type.is_nested()) {

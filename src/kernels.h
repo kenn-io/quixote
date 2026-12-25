@@ -250,8 +250,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
+// A long list or text can take a while to build. With a query, both functions stop when that is cancelled.
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage);
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
+    const QueryState* query = nullptr);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero
@@ -259,5 +261,5 @@ void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,
                    const GroupState& tuples, size_t begin, size_t count);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
-    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count);
+    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr);
 }  // namespace quixote::detail
