@@ -1,4 +1,7 @@
 """A condition on the keys of a grouping also runs below it, where that gives the same rows and the same errors."""
+import decimal
+import os
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -10,20 +13,21 @@ ROWS = 200
 
 
 @pytest.fixture(scope="module")
-def session(tmp_path_factory):
-    path = tmp_path_factory.mktemp("filters") / "sorted.parquet"
-    sales = pa.table({
+def sales():
+    return pa.table({
         "day": pa.array([None if i % 25 == 24 else i % 25 for i in range(ROWS)], pa.int64()),
         "shop": pa.array([i % 4 for i in range(ROWS)], pa.int64()),
         "price": pa.array(range(ROWS), pa.int64()),
         "zero": pa.array([0.0 if i % 2 else -0.0 for i in range(ROWS)]),
         "text": pa.array(["x" if i % 25 == 7 else "5" for i in range(ROWS)]),
     })
-    pq.write_table(sales.sort_by("day"), path, row_group_size=20)
+
+
+@pytest.fixture(scope="module")
+def session(sales):
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
         s.register("sales", s.from_arrow(sales).collect())
         s.register("days", s.from_arrow(pa.table({"day": range(25), "week": [d // 7 for d in range(25)]})).collect())
-        s.register("sorted", path)
         yield s
 
 
@@ -74,7 +78,11 @@ def test_a_query_built_in_python_does_the_same(session):
     assert run(daily.filter((qe.col("day") == 5) & (qe.col("n") > 0))) == ([(5, 8)], [8])
 
 
-def test_the_scan_leaves_out_row_groups(session):
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_the_scan_leaves_out_row_groups(session, sales, tmp_path):
+    path = tmp_path / "sorted.parquet"
+    pq.write_table(sales.sort_by("day"), path, row_group_size=20)
+    session.register("sorted", path)
     result = session.sql("SELECT * FROM (SELECT day, count(*) AS n FROM sorted GROUP BY day) WHERE day = 5").collect(profile=True)
     assert pa.table(result)["n"].to_pylist() == [8]
     scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
@@ -96,6 +104,9 @@ ABOVE = {
     # No sale has day 24, but some have no day at all, and then nobody knows.
     "not_in": (f"SELECT day FROM days WHERE day = 24 AND day NOT IN (SELECT day FROM ({DAILY}))", []),
     "not_exists": (f"SELECT day FROM days WHERE day = 24 AND NOT EXISTS (SELECT 1 FROM ({DAILY}) d WHERE d.day = days.day)", [(24,)]),
+    # This count is a row without any input, so what holds for the input says nothing about it.
+    "a_count_of_nothing": (
+        f"SELECT c.n, d.day FROM (SELECT count(*) AS n FROM sales WHERE false) c JOIN ({DAILY}) d ON c.n = d.day", [(0, 0)]),
     # Not a key.
     "an_aggregate": (f"SELECT day FROM ({DAILY}) WHERE total = {DAY_5[1]}", [(5,)]),
 }
@@ -111,6 +122,14 @@ def test_one_group_of_both_zeros_stays_one(session):
     # atan2 tells 0.0 from -0.0. The group shows one of them, and either all of its rows count or none.
     rows, grouped = run(session.sql("SELECT n FROM (SELECT zero, count(*) AS n FROM sales GROUP BY zero) WHERE atan2(zero, -1.0) > 0"))
     assert rows in ([], [(ROWS,)]) and grouped == [ROWS]
+
+
+def test_a_sum_that_is_too_large_still_fails(session):
+    most = decimal.Decimal(10**38 - 1)
+    amounts = pa.table({"day": [1, 1, 2], "price": pa.array([most, most, decimal.Decimal(1)], pa.decimal128(38, 0))})
+    query = session.from_arrow(amounts).group_by("day").agg(qe.col("price").sum().alias("s"))
+    with pytest.raises((ValueError, ArithmeticError), match="overflow"):
+        query.filter(qe.col("day") == 2).collect()
 
 
 def test_a_condition_on_an_aggregate_still_guards_one_that_can_fail(session):

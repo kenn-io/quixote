@@ -32,11 +32,16 @@ bool CanSkip(const std::vector<ExprPtr>& exprs) {
 }
 
 // The condition over other columns, where `column` tells the new number of each, or none if it has no such column.
+// A condition without any column stays where it is. It says nothing about a key, and an aggregate without keys gives
+// a row also for an input that has none.
 template <class F>
 std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column) {
-  bool all = true;
-  VisitColumnRefs(*condition, [&](size_t c) { all = all && column(c); });
-  if (!all) return {};
+  bool any = false, all = true;
+  VisitColumnRefs(*condition, [&](size_t c) {
+    any = true;
+    all = all && column(c);
+  });
+  if (!any || !all) return {};
   return RemapColumns(condition, [&](size_t c) { return *column(c); });
 }
 
@@ -116,7 +121,17 @@ class Pusher {
   // Whether the stage gives the same for the rows that stay if others are missing, and cannot fail for these.
   static bool LetsThrough(const BoundPlan& stage) {
     if (stage.ExtendsRows() || stage.single_row || stage.row_limit) return false;
-    return !stage.order.empty() || (stage.aggregate ? !GroupingCanFail(stage) : CanSkip(stage.values));
+    if (!stage.order.empty()) return true;
+    if (!stage.aggregate) return CanSkip(stage.values);
+    return !stage.keys.empty() && !GroupingCanFail(stage) && std::ranges::none_of(stage.values, SumCanOverflow);
+  }
+
+  // Whether a sum fails if it gets too large. Whole numbers wrap instead, and doubles become infinite. For a decimal
+  // it takes a trillion rows of the largest values, unless its type has more digits than that leaves.
+  static bool SumCanOverflow(const std::shared_ptr<const BoundExpr>& value) {
+    const auto op = BaseAggregateOp(value->op);
+    return op == Op::Sum && value->type.id() == TypeId::Decimal128 &&
+           (value->left->type.id() != TypeId::Decimal128 || value->left->type.precision() + 12 > value->type.precision());
   }
 
   // The condition on the rows that the stage reads. None if it says something else there.
@@ -209,6 +224,7 @@ class Pusher {
     for (const auto* stage = &plan; stage && !stage->ExtendsRows(); stage = stage->upstream.get()) stages.push_back(stage);
     std::vector<ExprPtr> known;
     for (const auto* stage : std::views::reverse(stages)) {
+      if (stage->single_row) known.clear();  // It gives a row of nulls if it gets none.
       if (!Computes(*stage)) continue;  // It passes the columns on.
       Conditions own;
       for (const auto& predicate : stage->predicates) AddConjuncts(predicate, own);
