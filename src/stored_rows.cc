@@ -105,9 +105,8 @@ class RowStore {
       if (!to_disk_ && Short(*budget->state()) && waiting_bytes_ > budget->state()->Available() / 4) {
         to_disk_ = true;
         collecting_.store(false, std::memory_order_release);
-        // From now on, rows that wait in the channel only take memory.
         std::lock_guard from_lock(from_->mutex);
-        from_->max_buffered = 1;
+        from_->one_at_a_time = true;
       }
       if (copied && !Charged(*copied, *budget)) break;
       copied.reset();

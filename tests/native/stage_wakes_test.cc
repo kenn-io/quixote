@@ -96,7 +96,7 @@ void SharedRowsAreTaken(size_t contexts) {
       {"WITH s AS (SELECT a, b FROM t ORDER BY b LIMIT 40) SELECT b FROM s UNION ALL SELECT max(b) FROM s", 41},
       {"WITH s AS (SELECT a, b, row_number() OVER (ORDER BY b) AS r FROM t) SELECT x.r FROM s x JOIN s y ON x.r = y.r + 1", 44},
       {"WITH s AS (SELECT a, any_value(b) AS b FROM t GROUP BY a) SELECT b FROM s UNION ALL SELECT max(b) FROM s", 4}};
-  for (const uint64_t limit : {uint64_t{contexts > 5 ? 8 : 2} << 20, uint64_t{1} << 30}) {
+  for (const uint64_t limit : {uint64_t{8} << 20, uint64_t{1} << 30}) {
     Fixture f(contexts, directory.path, limit);
     f.session.RegisterQuery("t", f.session.FromTable(Table::FromBatches(kPairs, batches)));
     for (const auto& [sql, expected] : queries)

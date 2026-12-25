@@ -280,19 +280,19 @@ void AMissedContextIsMadeUpFor() {
   CHECK(returned == 2 && results[0] == InvokeResult::Waiting && results[1] == InvokeResult::Ready);
 }
 
-// Four threads of two readers have each read frames of 512 KiB. They must not keep the last one for the rest of the query.
+// Four threads of two readers have each read frames of 128 KiB. They must not keep the last one for the rest of the query.
 void AReaderLetsGoOfItsLastRows() {
   const Directory directory;
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
   Session unlimited(runtime, 48 << 20);
-  const auto texts = unlimited.Sql("SELECT x, lpad(CAST(x AS VARCHAR), 500, '-') AS t FROM n", {{"n", Numbers(unlimited)}}).Collect();
-  Session session(runtime, 16 << 20);
+  const auto texts = unlimited.Sql("SELECT x, lpad(CAST(x AS VARCHAR), 100, '-') AS t FROM n", {{"n", Numbers(unlimited)}}).Collect();
+  Session session(runtime, 4 << 20);
   auto stream = session.Sql("WITH p AS (SELECT t FROM texts LIMIT 40000) "
                             "SELECT n.x, a.m, b.m FROM n, (SELECT count(t) AS m FROM p) AS a, (SELECT max(length(t)) AS m FROM p) AS b",
                             {{"n", Numbers(session)}, {"texts", session.FromTable(texts)}}).Stream();
   CHECK(stream.Next());
   const auto stats = runtime->stats();
-  CHECK(stats.total_spilled_bytes > 0 && stats.working_live_bytes < 2 << 20);
+  CHECK(stats.total_spilled_bytes > 0 && stats.working_live_bytes < 1200 << 10);
 }
 
 // The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.

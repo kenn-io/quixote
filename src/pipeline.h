@@ -80,7 +80,7 @@ struct OutputState {
   size_t Unread() const noexcept { return keeps_rows ? 0 : Count(); }
   bool Full() const noexcept {
     if (!batch) return false;
-    return Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
+    return one_at_a_time || Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
   }
   InvokeResult BlockProducer() noexcept {
     producer_blocked = true;
@@ -143,6 +143,8 @@ struct OutputState {
   // The next stage keeps all batches. See OwnIfRoom, which counts in `copying` the bytes that contexts copy now.
   bool keeps_rows = false;
   std::atomic<uint64_t> copying{0};
+  // That stage sets this with the lock held once memory is short. From then on a batch in here only takes memory.
+  bool one_at_a_time = false;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
