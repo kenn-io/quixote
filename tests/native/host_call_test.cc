@@ -142,6 +142,8 @@ class Observed final : public Executor {
   static inline std::atomic<int> calls{0}, allowed{0};  // `allowed` more calls get a thread.
   static inline std::atomic<ControlledCall*> hold{nullptr};  // The next thread takes long to start.
   static inline std::chrono::nanoseconds idle_time{};
+  static inline Observed* last = nullptr;
+  Observed() { last = this; }
   static std::shared_ptr<Runtime> Make(RuntimeOptions options, std::chrono::nanoseconds idle = std::chrono::seconds(2)) {
     calls = 0;
     allowed = 1'000'000;
@@ -376,29 +378,52 @@ void ThreadLocalObjectsOfTheHost() {
 }
 
 #ifndef _WIN32
-// The child has none of the threads, neither the idle ones nor those that wait in a source.
+// The child has none of the threads, neither the idle ones nor those that wait in a source. Three threads use the waiting
+// threads of the runtime all the time, so one of them often holds their lock when the process forks.
 void AForkedChildEnds() {
-  auto runtime = MakeTestRuntime({2, 1, 64 * MiB});
-  auto session = std::make_unique<Session>(runtime, 16 * MiB);
-  Register(*session, "acme_same");
-  CHECK(session->Sql("SELECT acme_same(1::BIGINT)").Collect().num_rows() == 1);
-  auto reached = std::make_shared<std::latch>(1);
-  std::optional<ResultStream> stream = session->FromSource(Waiting({}, reached)).Stream();
-  reached->wait();
-  const auto child = fork();
-  CHECK(child >= 0);
-  if (child == 0) {
-    alarm(10);
-    stream.reset();
-    session.reset();
-    runtime->Close();
-    runtime.reset();
-    _exit(0);
+  for (const bool waits : {false, true}) {  // A query that runs keeps the runtime in the child.
+    auto runtime = Observed::Make({2, 1, 64 * MiB}, std::chrono::hours(1));
+    auto session = std::make_unique<Session>(runtime, 16 * MiB);
+    auto reached = std::make_shared<std::latch>(1);
+    std::optional<ResultStream> stream;
+    if (waits) {
+      stream = session->FromSource(Waiting({}, reached)).Stream();
+      reached->wait();
+    }
+    std::atomic<bool> stop{false};
+    std::latch begun{3};
+    std::vector<std::thread> busy;
+    for (int i = 0; i < 3; ++i) {
+      busy.emplace_back([&, threads = Observed::last] {
+        begun.count_down();
+        while (!stop) {
+          std::latch done{1};
+          (void)threads->Submit([&] { done.count_down(); });
+          done.wait();
+        }
+      });
+    }
+    begun.wait();
+    bool ended = true;
+    for (int i = 0; i < 40 && ended; ++i) {
+      const auto child = fork();
+      if (child == 0) {
+        alarm(10);
+        stream.reset();
+        session.reset();
+        runtime->Close();
+        runtime.reset();
+        _exit(0);
+      }
+      int status = 0;
+      ended = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    stop = true;
+    for (auto& thread : busy) thread.join();
+    CHECK(ended);
+    session->Cancel();
+    if (stream) CHECK(Fails([&] { (void)stream->Next(); }).code() == ErrorCode::Cancelled);
   }
-  int status = 0;
-  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-  session->Cancel();
-  CHECK(Fails([&] { (void)stream->Next(); }).code() == ErrorCode::Cancelled);
 }
 #endif
 
