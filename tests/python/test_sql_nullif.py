@@ -61,6 +61,13 @@ def test_nullif_of_literals_and_of_a_null(session):
     assert row.to_pylist() == [{"a": 10, "b": "10", "c": D("2.5"), "d": None, "e": None}]
 
 
+def test_nullif_with_a_constant_of_more_than_64_bits(session):
+    # Its lower 64 bits are 1, like the first number.
+    table = pa.table({"d": pa.array([D("0.01"), D("5.00")], pa.decimal128(9, 2)), "w": pa.array([D("0.01"), D("184467440737095516.17")], pa.decimal128(20, 2))})
+    rows = session.sql("SELECT nullif(0.01, 184467440737095516.17) AS a, nullif(d, 184467440737095516.17) AS b, nullif(d, w) AS c, nullif(w, 184467440737095516.17) AS e, nullif(w, 0.01) AS f FROM u", tables={"u": table})
+    assert pa.table(rows.collect()).to_pydict() == {"a": [D("0.01")] * 2, "b": [D("0.01"), D("5.00")], "c": [None, D("5.00")], "e": [D("0.01"), None], "f": [None, D("184467440737095516.17")]}
+
+
 def test_nullif_with_a_day_that_nanoseconds_do_not_reach(session):
     rows = pa.table(session.sql("SELECT nullif(ts::TIMESTAMP_NS, DATE '9999-12-31') = ts AS a, nullif(ts::TIMESTAMP_NS, DATE '2024-01-01') IS NULL AS b FROM t ORDER BY id").collect())
     assert rows.to_pydict() == {"a": [True, True, None], "b": [True, False, True]}
