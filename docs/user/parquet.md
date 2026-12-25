@@ -57,6 +57,34 @@ it. To replace an existing destination, pass `overwrite=True`.
 In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.
 
+### Write to your own storage
+
+A C++ program can take the bytes itself, for example to upload them. Derive a class from `OutputFile` and give an
+object of it to `WriteParquet` instead of a path. You get back what a catalog wants to know about the file.
+
+```cpp
+--8<-- "examples/cpp/parquet_upload.cc"
+```
+
+The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` and
+`price: id=2 nulls=1 from 7.25 to 20.50`. This interface is new and can still change.
+
+- **Calls.** `Write` and `Finish` run on an I/O thread, one after the other. If one is slow, the query waits, and its
+  memory does not grow. But other queries need I/O threads too: give the runtime one more than you have uploads at the
+  same time (`RuntimeOptions::io_threads`). Neither call may wait for another query of the same runtime.
+- **Errors.** Every write ends with one call of `Finish` or one of `Abandon`, also if it fails before the first byte.
+  Your own exception reaches the caller of `WriteParquet` unchanged. If `Finish` throws, `Abandon` is not called: only
+  you can find out whether the file is there.
+- **Cancel.** The token tells when nobody needs the file any more. Stop waiting then. Once `Finish` has returned, the
+  file counts as written, even if a cancel came at the same time.
+- **Skip files.** No value lies outside `min` and `max`, so a query for larger values can skip the file. There is one
+  exception. The limits do not count NaN, and `price > 5` is true for NaN, so look at `nans` first. Without a limit you
+  know nothing. `min_exact` and `max_exact` say whether the column has this very value: texts of more than 256 bytes
+  have a shorter limit, and limits of floating-point numbers are never exact.
+- **Field IDs.** `field_ids` numbers the columns, so that a lake finds them after a rename. Give one list for each
+  column: its own ID, then those of the fields inside it. A list has two IDs, and a map three.
+- **Disk.** The writer keeps page indexes in a temporary file on the local disk until the end.
+
 ## Supported files
 
 Struct, List, LargeList and Map can contain any supported scalar or nested
