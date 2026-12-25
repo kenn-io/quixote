@@ -129,11 +129,12 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 - **No call waits behind another.** It goes to a thread that has none, or to a new one.
   If the system gives none, the query fails with `ResourceLimit`. A limit on the number
   would let one call wait behind another that may never end.
-- **Another thread may take it first.** On a busy machine, the one that was woken can stand
+- **Which thread.** One that has finished its last call less than 20 µs ago need not go
+  to sleep in between, so it comes first. Then comes the one that went to sleep last. If
+  all took turns, a burst of 100 calls and then one now and then would keep 100 threads.
+- **Another thread may take the call first.** On a busy machine, the chosen one can stand
   in line for a core. A thread that has just finished its own call then takes that one.
   Without this, sources that answer at once took up to five times as long there.
-- **The thread that went to sleep last is woken first.** If all took turns, a burst
-  of 100 calls and then one now and then would keep 100 threads.
 - **No thread before the first call.** One ends after two seconds without work and joins
   those that have ended before. It leaves out a thread that is still in the destructor of
   a thread-local object of the host, since that can wait too. `Runtime::Close` joins the

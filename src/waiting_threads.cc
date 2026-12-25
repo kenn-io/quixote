@@ -3,6 +3,7 @@
 #include "worker_thread.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <limits>
 #include <memory>
@@ -16,10 +17,11 @@ namespace quixote::detail {
 namespace {
 using Task = std::function<void()>;
 
-// Each task is given to a thread that is not at work, or to a new one. So none waits behind another. It stays there until
-// that thread looks, and any other that has finished its own task before may take it. On a busy machine a thread can stand
-// in line for long, and many short tasks need fewer threads this way. The thread that went to sleep last is the first to
-// be given one. If they took turns, a burst of 100 tasks and then one now and then would keep all 100 awake.
+// Each task is given to a thread that has none, or to a new one. So none waits behind another. It stays there until that
+// thread looks, and any other that finishes its own task before may take it.
+// The best one is a thread that has only just finished, since it need not go to sleep. But on a busy machine it can stand in
+// line for a core for long, so soon after that a sleeping one is better. Of these, the one that went to sleep last comes
+// first. If they took turns, a burst of 100 tasks and then one now and then would keep all 100 awake.
 class WaitingThreads final : public Executor {
  public:
   explicit WaitingThreads(std::chrono::nanoseconds idle_time) : idle_time_(idle_time) {}
@@ -31,7 +33,8 @@ class WaitingThreads final : public Executor {
     {
       std::lock_guard lock(mutex_);
       if (closed_) return false;
-      auto& free = idle_.first || count_ < kFew ? idle_ : looking_;
+      const auto* const last = looking_.first;
+      auto& free = last && std::chrono::steady_clock::now() - last->finished < kJustFinished ? looking_ : idle_;
       if (auto* const thread = free.first) {
         free.Remove(*thread);
         working_.Add(*thread);
@@ -46,7 +49,6 @@ class WaitingThreads final : public Executor {
     thread->task.swap(task);
     {
       std::lock_guard lock(mutex_);
-      ++count_;
       working_.Add(*thread);
     }
     // Without the lock, because this can take long on a busy machine.
@@ -54,7 +56,6 @@ class WaitingThreads final : public Executor {
       thread->worker.emplace([this, &thread = *thread] { Run(thread); });
     } catch (...) {
       std::lock_guard lock(mutex_);
-      --count_;
       working_.Remove(*thread);
       if (Settled()) settled_.notify_all();
       throw;
@@ -86,16 +87,17 @@ class WaitingThreads final : public Executor {
   }
 
  private:
-  // Up to this number a new thread starts although one has just finished its task. On a busy machine, that one can have to
-  // wait for a core before it looks.
-  static constexpr std::size_t kFew = 4;
+  // Chosen by measurement: with 5 us, eight sources that answer at once took longer on a quiet machine. With 100 us they
+  // took the same.
+  static constexpr std::chrono::microseconds kJustFinished{20};
 
   struct Thread {
     std::optional<Worker> worker;
     bool has_worker = false;        // `worker` is complete. The thread can run, and even end, before that.
     std::atomic<bool> gone{false};  // Its thread-local objects are destroyed.
     std::condition_variable ready;
-    bool called = false;            // It was given a task, which can be gone when it looks.
+    std::chrono::steady_clock::time_point finished;  // While it is in `looking_`: since when.
+    bool called = false;  // It was given a task, which can be gone when it looks.
     Task task;  // Always swapped: in libc++ a moved function can keep a copy of its captures.
     Thread *before = nullptr, *after = nullptr, *given_after = nullptr;
   };
@@ -168,6 +170,7 @@ class WaitingThreads final : public Executor {
       working_.Remove(self);
       if (!std::exchange(looked, true)) {
         // A source with small batches has the next task already. Then this thread need not go to sleep.
+        self.finished = std::chrono::steady_clock::now();
         looking_.Add(self);
         lock.unlock();
         std::this_thread::yield();
@@ -194,7 +197,6 @@ class WaitingThreads final : public Executor {
   // thread that ends, or to Close(). If it were joined here, all later threads would pile up behind it.
   void End(Thread& self, std::unique_lock<std::mutex>& lock) noexcept {
     idle_.Remove(self);
-    --count_;
     List gone;
     for (auto* thread = ended_.first; thread;) {
       auto* const next = thread->after;
@@ -216,7 +218,6 @@ class WaitingThreads final : public Executor {
   // first one is the last that came.
   List working_, looking_, idle_, ended_;
   Given given_;
-  std::size_t count_ = 0;  // Of all but the last of these.
   bool closed_ = false;
   std::condition_variable settled_;
   std::once_flag close_;
