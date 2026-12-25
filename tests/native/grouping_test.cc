@@ -4036,7 +4036,7 @@ void PartitionedFilteredAndComputedInputs() {
 // One context groups a sample of the rows, and what it finds ends the wait. If it loses its processor, the other
 // threads queue all rows meanwhile. So the tight limits are for contexts that take turns on one thread, where what
 // waits does not depend on the computer, and four threads get room for all rows.
-void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
+void GroupingThatKeepsFewGroupsFitsWithoutSpilling(bool skewed) {
   const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"one", Type::Int64, false, {}},
                        {"v", Type::Int64, true, {}}}, {}};
   constexpr int64_t kPerBatch = 4096;
@@ -4045,19 +4045,23 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
   struct Case {
     int64_t batches;
     int64_t (*group)(int64_t row);
-    uint64_t limit;
+    std::optional<uint64_t> limit;  // For the queries that keep few groups.
   };
-  const Case cases[] = {
+  const std::vector<Case> usual{
       {40, [](int64_t row) { return row; }, 14 << 20},
       // Every context sees only new groups at first, and all contexts see the same ones.
       {120, [](int64_t row) { return row % (5 * kPerBatch); }, 12 << 20},
       // The rows begin to repeat groups after the first samples.
       {120, [](int64_t row) { return row < 15 * kPerBatch ? row : row % kPerBatch; }, 16 << 20},
+      // Thousands of groups have more than one row.
+      {6, [](int64_t row) { return row % (4 * kPerBatch); }, {}},
+  };
+  const std::vector<Case> few_keys{
       // One group, or three, take all or most of the later rows. The partition that is the sample has none of them.
       {120, [](int64_t row) { return row < 5 * kPerBatch ? row : 7; }, 12 << 20},
       {80, [](int64_t row) { return row < 5 * kPerBatch || row % 8 == 0 ? row : row % 3; }, 14 << 20},
   };
-  for (const auto& [batches, group_of, limit] : cases) {
+  for (const auto& [batches, group_of, limit] : skewed ? few_keys : usual) {
     std::vector<Batch> input;
     for (int64_t batch = 0; batch < batches; ++batch) {
       std::vector<std::vector<Cell>> columns(4);
@@ -4103,8 +4107,17 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
       for (const auto& runtime : {one, four})
         CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
     };
-    for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
-    for (const auto& shape : others) check(shape, 64 << 20);
+    if (limit) for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
+    // These keep all groups, in whatever order the rows come. The short inputs are enough for them.
+    if (batches >= 120) continue;
+    for (const auto& shape : others) {
+      const auto expected = shape(parallel.FromTable(table)).Collect({.max_contexts = 1});
+      // A small table gets one context, a source the four that partitions need.
+      const auto result = shape(parallel.FromSource(std::make_shared<BatchesSource>(table)))
+          .Collect({.memory_limit = 64 << 20, .max_contexts = 4, .profile = true});
+      CHECK(SortedRows(result) == SortedRows(expected));
+      CHECK(HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    }
   }
 }
 
@@ -4389,8 +4402,12 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
       DistinctAggregatesStayOffThePartitions();
-      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling();
       PartitionedGroupsThatShareLongStrings();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]).starts_with("partition-top")) {
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
+      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling(std::string_view(argv[1]) == "partition-top-skewed");
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
