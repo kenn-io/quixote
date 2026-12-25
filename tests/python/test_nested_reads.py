@@ -110,16 +110,24 @@ def test_lists_without_any_element(session):
     assert read(session, "v[1].x", pa.array([[], None], pa.list_(pa.struct([("x", pa.int64())])))) == [None] * 2
 
 
-@pytest.mark.parametrize("sql", ["CAST(s.l AS BIGINT[])", "CAST(s.a AS STRUCT(l BIGINT[])).l", "CAST(s AS STRUCT(a STRUCT(l BIGINT[]), l BIGINT[])).a.l"])
-def test_a_cast_leaves_out_what_a_null_hides(session, sql):
-    # The null has elements in storage, which take more than the limit once they are cast.
+@pytest.mark.parametrize("sql", ["CAST(s.l AS {})", "CAST(s.a AS STRUCT(l {})).l", "CAST(s.a.l AS {})", "CAST(s AS STRUCT(a STRUCT(l {0}), l {0})).a.l"])
+@pytest.mark.parametrize("own_nulls", [False, True], ids=["", "own-nulls"])
+@pytest.mark.parametrize("deep", [False, True], ids=["list", "list-of-lists"])
+def test_a_cast_leaves_out_what_a_null_hides(session, sql, own_nulls, deep):
+    # The struct that is null has elements in storage, which take more than the limit once they are cast.
     hidden = 40_000
-    values, ends = pa.nulls(hidden + 2, pa.int32()).fill_null(5), pa.array([0, hidden, hidden + 2], pa.int32())
-    lists = pa.ListArray.from_arrays(ends, values)
+    lists = pa.ListArray.from_arrays(pa.array([0, hidden, hidden + 2], pa.int32()), pa.nulls(hidden + 2, pa.int32()).fill_null(5))
+    if deep:
+        lists = pa.ListArray.from_arrays(pa.array([0, 1, 1, 2, 2], pa.int32()), lists, mask=pa.array([False, False, False, own_nulls]))
+        want, typ = [None, [], [[5, 5]], None if own_nulls else []], "BIGINT[][]"
+    else:
+        lists = pa.concat_arrays([lists, pa.array([None if own_nulls else []], lists.type)])
+        want, typ = [None, [5, 5], None if own_nulls else []], "BIGINT[]"
     inner = pa.StructArray.from_arrays([lists], ["l"])
-    session.register("t", pa.table({"s": pa.StructArray.from_arrays([inner, lists], ["a", "l"], mask=pa.array([True, False]))}))
-    rows = session.sql(f"SELECT {sql} AS x FROM t").to_arrow(memory_limit="128 KiB")
-    assert rows["x"].to_pylist() == [None, [5, 5]]
+    null = pa.array([i == 0 for i in range(len(lists))])
+    session.register("t", pa.table({"s": pa.StructArray.from_arrays([inner, lists], ["a", "l"], mask=null)}))
+    rows = session.sql(f"SELECT {sql.format(typ)} AS x FROM t").to_arrow(memory_limit="128 KiB")
+    assert rows["x"].to_pylist() == want
 
 
 def test_a_missing_element_shows_no_other_row(session):

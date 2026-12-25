@@ -4,6 +4,7 @@
 #include "kernels_visit.h"
 #include "nested_copy.h"
 #include <algorithm>
+#include <ranges>
 
 namespace quixote::detail {
 CellValue CellAt(const Type& type, const Vector& v, uint64_t row) {
@@ -327,21 +328,12 @@ bool ReadsPart(const BoundExpr& cast, size_t part) {
   return cast.op == Op::CastPart ? cast.column == part : cast.left && ReadsPart(*cast.left, part);
 }
 
-// The column of a field, seen from a column of structs. A row has the same number in both. The nulls of the structs
-// come with it if the field has none of its own, so that nobody works on what they hide.
-Vector FieldView(const Type& type, const Vector& structs, size_t field) {
-  auto view = ColumnVector(type, structs.nested_column->children->columns[field], structs.offset);
-  // A reader of texts looks at the nulls of the column itself.
-  if (!view.validity && view.offset == structs.offset && !type.has_byte_offsets()) view.validity = structs.validity;
-  return view;
-}
-
 // A field of `count` structs, row for row.
 Vector FieldVector(KernelScratch& scratch, const Type& type, const Vector& structs, size_t field,
                    uint64_t count, Selection selection) {
   const auto& part = type.fields()[field].type;
   if (structs.packed_fields) return structs.packed_fields[field];
-  if (structs.nested_column) return FieldView(part, structs, field);
+  if (structs.nested_column) return ColumnVector(part, structs.nested_column->children->columns[field], structs.offset);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   CellVector cells(scratch, slot, part, count);
@@ -381,6 +373,9 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
   };
   auto* resource = scratch.slots.get_allocator().resource();
   std::pmr::vector<Vector> parts(resource);
+  // The parts that somebody can see, if they are nested and others are not seen. Those can be very long.
+  std::pmr::vector<uint32_t> present(resource);
+  Selection part_rows;
   nested.rows.assign(count, {});
   uint64_t elements = 0;
   if (lists) {
@@ -390,20 +385,29 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     // NULL, these are collected first, so that the others cost neither time nor memory. A column without rows may
     // have no offsets.
     const auto* column = count ? value.nested_column : nullptr;
-    const auto first = column ? StringOffset(*column, value.offset) : 0;
+    const auto start = [&](uint64_t row) { return static_cast<uint64_t>(StringOffset(*column, value.offset + row)); };
+    const auto first = column ? start(0) : 0;
+    bool hidden = false;
     if (column) {
-      elements = StringOffset(*column, value.offset + count) - first;
+      elements = start(count) - first;
       uint64_t wanted = 0;
-      const bool all = !selection && !value.validity;
-      if (!all) each_row([&](uint64_t row) { wanted += ListSize(CellAt(from, value, row).nested); });
-      if (!all && wanted < elements / 2) column = nullptr;
+      each_row([&](uint64_t row) {
+        const auto begin = start(row), size = start(row + 1) - begin;
+        nested.rows[row] = {.row = begin - first, .size = size};
+        wanted += size;
+      });
+      hidden = wanted < elements;
+      if (2 * wanted < elements) column = nullptr;
     }
     if (column) {
       items = ColumnVector(item, column->children->columns[0], first);
-      each_row([&](uint64_t row) {
-        const auto start = StringOffset(*column, value.offset + row);
-        nested.rows[row] = {.row = uint64_t(start - first), .size = uint64_t(StringOffset(*column, value.offset + row + 1) - start)};
-      });
+      if (hidden && item.is_nested() && elements <= UINT32_MAX) {
+        each_row([&](uint64_t row) {
+          const auto& list = nested.rows[row];
+          for (uint64_t i = 0; i < list.size; ++i) present.push_back(static_cast<uint32_t>(list.row + i));
+        });
+        part_rows = present;
+      }
     } else {
       elements = 0;
       each_row([&](uint64_t row) {
@@ -423,12 +427,26 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
       for (size_t field = 0; field < 2; ++field) parts.push_back(FieldVector(scratch, item, items, field, elements, {}));
     } else parts.push_back(items);
   } else {
+    part_rows = selection;
+    // A struct that is null can hide long lists in a column. Then the casts look only at the other rows.
+    const auto hides = [&](size_t field) {
+      const auto& type = from.fields()[field].type;
+      if (!type.is_nested()) return false;
+      const auto values = ColumnVector(type, value.nested_column->children->columns[field], value.offset);
+      for (uint64_t row = 0; row < count; ++row) if (!IsValid(value, row) && IsValid(values, row)) return true;
+      return false;
+    };
+    if (value.nested_column && value.validity && std::ranges::any_of(std::views::iota(size_t{0}, from.fields().size()), hides)) {
+      present.reserve(selection ? selection->size() : count);
+      each_row([&](uint64_t row) { present.push_back(static_cast<uint32_t>(row)); });
+      part_rows = present;
+    }
     parts.resize(from.fields().size());
     for (size_t field = 0; field < parts.size(); ++field)
       if (std::ranges::any_of(expr.part_casts, [&](const auto& cast) { return ReadsPart(*cast, field); }))
-        parts[field] = FieldVector(scratch, from, value, field, count, selection);
+        parts[field] = FieldVector(scratch, from, value, field, count, part_rows);
   }
-  EvaluateParts(scratch, expr, parts.data(), lists ? elements : count, lists ? Selection{} : selection, nested.fields);
+  EvaluateParts(scratch, expr, parts.data(), lists ? elements : count, part_rows, nested.fields);
 
   auto& out = scratch.slots[slot];
   out.validity.assign((count + 7) / 8, 0);
@@ -583,13 +601,18 @@ Vector TakeValues(const Type& type, const Column& column, uint64_t count, const 
   return result;
 }
 
-// A field of a column of structs, for a reader that sees only the field. So it needs all nulls of the structs.
+// A field of a column of structs. Its values lie in a column already, and a row has the same number in both. But who
+// reads only the field needs the nulls of the structs as well.
 Vector FieldOfColumn(const BoundExpr& expr, const Vector& structs, uint64_t count, const Selection& selection,
                      KernelScratch::Slot& out, NestedScratch& nested) {
-  const auto field = FieldView(expr.type, structs, expr.column);
-  // The same bitmap has other nulls from another offset on.
-  if (!structs.validity || (field.validity == structs.validity && field.offset == structs.offset)) return field;
   const auto& column = structs.nested_column->children->columns[expr.column];
+  auto field = ColumnVector(expr.type, column, structs.offset);
+  if (!structs.validity) return field;
+  // A reader of texts looks at the nulls of the column itself.
+  if (!field.validity && field.offset == structs.offset && !expr.type.has_byte_offsets()) {
+    field.validity = structs.validity;
+    return field;
+  }
   const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, row); });
   auto result = TakeValues(expr.type, column, count, selection, out, nested, [first = structs.offset](uint64_t row) { return static_cast<int64_t>(first + row); });
   result.validity = validity;
