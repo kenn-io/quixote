@@ -11,6 +11,7 @@
 #include "simd_filter.h"
 #include "kernels_ext.h"
 #include "spill.h"
+#include "state_lock.h"
 #include "swiss_table.h"
 #include "text_hash.h"
 #include "utf8.h"
@@ -3397,8 +3398,8 @@ class JoinState {
         std::optional<Batch> batch;
         // Serialize channel removal and append so the index retains build order.
         // A context decoding the next scan batch need not drain this one first.
-        std::unique_lock append(mutex_, std::try_to_lock);
-        if (!append || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
+        StateLock append(mutex_, broken_, std::try_to_lock);
+        if (!append || broken_ || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
           return InvokeResult::Waiting;
         const bool defer_keys = locals_.size() > 1 && (store_->HasHashedKeys() ||
             (!resource_->ledger()->spill && store_->CanDeferIntegerKeys()));
@@ -3648,7 +3649,8 @@ class JoinState {
     }
     // Freed after the lock and the wake, as above.
     std::optional<Batch> probed;
-    std::unique_lock lock(mutex_);
+    StateLock lock(mutex_, broken_);
+    if (broken_) return InvokeResult::Waiting;
     if (ended_) return InvokeResult::Finished;
     // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
     if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
@@ -3978,6 +3980,7 @@ class JoinState {
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
   // Set under mutex_ when the join has published its last rows.
   bool ended_ = false;
+  std::atomic<bool> broken_{false};  // After an error, see StateLock.
   bool filter_non_throwing_ = false;
   enum class BuildPhase : uint8_t {
     Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
@@ -4012,11 +4015,12 @@ class SpillableJoinState final : public JoinState {
   InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (in_memory_) return JoinState::Invoke(query, index, left, right, output, built, filters);
-    std::unique_lock lock(mutex_, std::defer_lock);
+    StateLock lock(mutex_, broken_, std::defer_lock);
     // During replay only the owner of the next range can publish it. That
     // worker must observe the current output slot even if a peer holds the lock.
     if (built) lock.lock();
     else if (!lock.try_lock()) return InvokeResult::Waiting;
+    if (broken_) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
     if (built) return grace_.Replay(query, index, left, output, local, lock);
