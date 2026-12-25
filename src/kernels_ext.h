@@ -42,6 +42,8 @@ int64_t FloatKey(Float value) {
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&, const QueryState* query = nullptr);
 // CASE, COALESCE, GREATEST, LEAST and NULLIF, or false for an operator or types that EvaluateExprOp has to do.
+// Whether the operator computes blocks of rows, and not one row after the other, which takes many times as long.
+bool RunsInBlocks(Op op);
 bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, const Vector& other, uint64_t count,
                     Selection, KernelScratch::Slot&, Vector& result);
 // The rows for which to compute an operand of CASE, COALESCE, AND or OR once `decides`, the first one, is known:
