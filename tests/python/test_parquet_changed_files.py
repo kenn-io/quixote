@@ -154,7 +154,6 @@ def test_another_name_or_mode_does_not_fail_the_query(tmp_path, session, count, 
         planned.collect()
 
 
-@pytest.mark.skipif(sys.platform == "win32" or not getattr(os, "geteuid", lambda: 1)(), reason="needs a mode that this user has to obey")
 @pytest.mark.parametrize("statement", STATEMENTS)
 def test_a_scan_of_one_file_keeps_it_open(tmp_path, session, statement):
     """So it goes on when nobody may open the file any more, but still sees that there are other data in it."""
@@ -170,6 +169,7 @@ def test_a_scan_of_one_file_keeps_it_open(tmp_path, session, statement):
     path.chmod(0)
     with pytest.raises(OSError, match=CHANGED):
         planned.collect()
+    path.chmod(0o600)
 
 
 def test_the_whole_of_a_large_footer_counts(tmp_path, session):
