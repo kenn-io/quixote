@@ -71,8 +71,9 @@ MemoryStats Idle(const Runtime& runtime) {
 }
 
 #if defined(__linux__)
-// Whether the system has been asked for large pages at this address.
-bool AsksForLargePages(const void* data) {
+// Whether the system keeps this flag with the address: "hg" where it has been asked for large pages, and "nh"
+// where it has been told to give none.
+bool HasFlag(const void* data, const std::string& flag) {
   std::ifstream maps("/proc/self/smaps");
   bool here = false;
   for (std::string line; std::getline(maps, line);) {
@@ -81,21 +82,15 @@ bool AsksForLargePages(const void* data) {
     if (dash != std::string::npos && dash < line.find(' ') && line.find(':') > dash) {
       const auto from = std::stoull(line, &end, 16), to = std::stoull(line.substr(dash + 1), &last, 16);
       here = from <= reinterpret_cast<uintptr_t>(data) && reinterpret_cast<uintptr_t>(data) < to;
-    } else if (here && line.starts_with("VmFlags:")) return (line + ' ').find(" hg ") != std::string::npos;
+    } else if (here && line.starts_with("VmFlags:")) return (line + ' ').find(' ' + flag + ' ') != std::string::npos;
   }
   throw std::runtime_error("no such address");
 }
 
-std::size_t AddressRanges() {
-  std::ifstream maps("/proc/self/maps");
-  std::size_t count = 0;
-  for (std::string line; std::getline(maps, line);) ++count;
-  return count;
-}
-
 // The system keeps the request with the addresses, also when their pages go back. The next block there
-// may come at a time when no large pages are free. And it has a limit for ranges that differ in it, so
-// small blocks that go back one by one must not make more of them.
+// may come at a time when no large pages are free. But only the block that has asked changes anything: the
+// system has a limit for the number of ranges that differ in this, and small blocks between others in use would
+// each make one.
 void AddressesForgetThatTheyAskedForLargePages() {
   auto ledger = std::make_shared<MemoryLedger>();
   ledger->pages = PageHeap::Make(Manual(MiB));
@@ -104,19 +99,19 @@ void AddressesForgetThatTheyAskedForLargePages() {
   BudgetResource resource(budget);
   auto* const block = static_cast<std::byte*>(resource.allocate(kArray, 64));
   CHECK(ledger->pages->Owns(block));
-  if (!AsksForLargePages(block + kArray / 2)) {  // Perhaps none are free now.
+  if (!HasFlag(block + kArray / 2, "hg")) {  // Perhaps none are free now.
     if (::madvise(block, kArray, MADV_HUGEPAGE) != 0) return;  // This system has none at all.
     (void)ledger->large_pages.GiveBack(block);
     CHECK(ledger->large_pages.Take(block, kArray - 2 * MiB, UINT64_MAX) == kArray - 2 * MiB);
   }
-  std::vector<void*> pieces;  // Behind the array, where nobody has asked.
-  for (std::size_t i = 0; i < 80; ++i) pieces.push_back(resource.allocate(kPiece, 64));
+  std::array<void*, 16> pieces;  // Behind the array, where nobody has asked.
+  for (auto& piece : pieces) piece = resource.allocate(kPiece, 64);
   resource.deallocate(block, kArray, 64);
-  CHECK(!AsksForLargePages(block + kArray / 2));
-  const auto ranges = AddressRanges();
+  CHECK(!HasFlag(block + kArray / 2, "hg"));
   for (std::size_t i = 0; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
-  CHECK(ledger->pages->kept() <= MiB);
-  CHECK(AddressRanges() <= ranges + 2);
+  ledger->pages->MakeRoom(uint64_t{1} << 30);
+  CHECK(ledger->pages->kept() == 0);
+  for (std::size_t i = 0; i < pieces.size(); i += 2) CHECK(!HasFlag(pieces[i], "nh"));
   for (std::size_t i = 1; i < pieces.size(); i += 2) resource.deallocate(pieces[i], kPiece, 64);
 }
 #endif
