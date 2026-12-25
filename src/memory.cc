@@ -605,6 +605,10 @@ bool Buffer::ChargedTo(const QueryBudget& budget) const noexcept {
   return !owner_ || owner_->state_ == budget.state();
 }
 
+bool Buffer::ChargedTo(const BudgetResource& resource) const noexcept {
+  return !owner_ || owner_->state_ == resource.state_;
+}
+
 Buffer Buffer::Slice(std::size_t offset, std::size_t length) const {
   if (offset > length_ || length > length_ - offset) {
     throw EngineError(ErrorCode::Invalid, "buffer slice is out of bounds");

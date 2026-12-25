@@ -441,9 +441,16 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
 }
 
 std::span<const Column> Columns(const Batch& batch) { return BatchAccess::Get(batch).columns; }
-bool Column::ChargedTo(const QueryBudget& budget) const {
-  return values.ChargedTo(budget) && validity.ChargedTo(budget) && offsets.ChargedTo(budget) &&
-         (!children || std::ranges::all_of(children->columns, [&](const Column& c) { return c.ChargedTo(budget); }));
+namespace {
+bool Charged(const Column& column, const auto& budget) {
+  return column.values.ChargedTo(budget) && column.validity.ChargedTo(budget) && column.offsets.ChargedTo(budget) &&
+         (!column.children || std::ranges::all_of(column.children->columns, [&](const Column& c) { return Charged(c, budget); }));
+}
+}  // namespace
+bool Column::ChargedTo(const QueryBudget& budget) const { return Charged(*this, budget); }
+bool HasOwnStorage(const Batch& batch, size_t column) {
+  const auto& data = BatchAccess::Get(batch);
+  return Charged(data.columns[column], *data.resource);
 }
 void RequireCanonicalBatch(const Batch& batch) {
   for (const auto& column : Columns(batch))

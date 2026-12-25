@@ -139,6 +139,7 @@ class NewVersion {
     for (size_t c = 0, at = 2; c < changes.updated.size(); ++c) {
       const bool has_values = std::ranges::find(changes.columns, c) != changes.columns.end();
       if (changes.updated[c]) {
+        new_storage_ = new_storage_ && std::ranges::all_of(changes.rows.batches(), [&](const Batch& b) { return detail::HasOwnStorage(b, at); });
         updated_.fields.push_back(table.schema().fields[c]);
         updated_.fields.back().nullable = true;  // checked when the batch gets its schema
         updated_at_.emplace_back(c, at);
@@ -149,6 +150,9 @@ class NewVersion {
       at += has_values;
     }
   }
+
+  // Whether no new value is in the storage of the old version, as those of SET a = b are.
+  bool new_storage() const { return new_storage_; }
 
   // The rows of one or more pieces with their changes, as one batch.
   Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces) const {
@@ -172,7 +176,7 @@ class NewVersion {
     if (!updated_at_.empty()) {
       const auto first_change = std::ranges::find_if(pieces, [](const Piece& p) { return p.changes.has_value(); });
       const auto* begin = first_change == pieces.end() ? nullptr : &first_change->changes->first;
-      if (same && begin && changed == rows && begin->row() + changed <= changes_.rows.batches()[begin->batch()].num_rows()) {
+      if (same && begin && changed == rows && (!piece.copy || new_storage_) && begin->row() + changed <= changes_.rows.batches()[begin->batch()].num_rows()) {
         // Every row changes, and the new values lie side by side.
         const auto values = SliceColumns(changes_.rows.batches()[begin->batch()], begin->row());
         for (const auto& [column, at] : updated_at_) columns[column] = values[at];
@@ -263,6 +267,7 @@ class NewVersion {
   const TableChanges& changes_;
   Schema updated_, others_;  // the columns that get other values, and those that do not
   Places updated_at_, others_at_;
+  bool new_storage_ = true;
 };
 }  // namespace
 
@@ -439,7 +444,8 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
   for (auto& part : parts)
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
   auto next = Table::FromBatches(table.schema(), std::move(out));
-  detail::SetSpareBytes(next, spare);
+  // The next statement has to add up again if new values are in storage that this one took for gone.
+  detail::SetSpareBytes(next, version.new_storage() ? spare : 0);
   return next;
 }
 

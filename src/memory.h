@@ -172,6 +172,7 @@ class BudgetResource : public std::pmr::memory_resource {
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
   void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
   bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
+  friend class Buffer;
   std::shared_ptr<BudgetState> state_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   MetadataCharge metadata_;
@@ -227,6 +228,7 @@ class Buffer {
   };
   Storage storage() const noexcept;
   bool ChargedTo(const QueryBudget& budget) const noexcept;
+  bool ChargedTo(const BudgetResource& resource) const noexcept;  // to the budget of the resource
   Buffer Slice(std::size_t offset, std::size_t length) const;
   // Detach a view from a larger allocation before retaining it by visible size.
   void Compact(const std::shared_ptr<QueryBudget>& budget);

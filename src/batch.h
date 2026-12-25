@@ -52,6 +52,8 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
                     uint64_t rows, std::span<const Column> columns);
 void RequireCanonicalBatch(const Batch&);
 std::span<const Column> Columns(const Batch& batch);
+// Whether the query that made the batch also made the storage of a column, and did not take it from a table.
+bool HasOwnStorage(const Batch& batch, size_t column);
 // Both return the bytes that the caller holds now and did not before (Buffer::Export).
 uint64_t ExportBatch(const Batch& batch);
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,

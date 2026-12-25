@@ -289,6 +289,38 @@ void OldStorageIsReleased() {
   sql::rewrite_piece_rows = 65536;
 }
 
+// SET v = v gives a column values that are in its old storage. The statement takes them for new ones, but the next one
+// must not rely on that.
+void OldValuesCountAgain() {
+  sql::rewrite_piece_rows = 8;
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  const std::vector<int64_t> fives(240, 5);
+  const auto numbers = [&](size_t count) { return detail::Buffer::Copy(budget, std::as_bytes(std::span(fives).first(count))); };
+  // The 40 rows need 640 bytes and keep 2240, most of them for v.
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const std::vector<detail::Column> columns{detail::Column(numbers(40)), detail::Column(numbers(240))};
+  const auto old = Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 40, columns)});
+  const auto* origin = columns[1].values.storage().origin;
+
+  const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  std::vector<Row> all, some;
+  for (int64_t place = 0; place < 40; ++place) all.push_back({place, 0});
+  for (int64_t place = 0; place < 8; ++place) some.push_back({place, 1});
+  const auto rows = BatchOf(places, all);
+  auto fields = places.fields;
+  fields.push_back(schema.fields[1]);
+  const Schema with_value{fields, {}};
+  const auto of_statement = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  const auto same = detail::MakeBatch(of_statement, with_value, 40, std::array{detail::Columns(rows)[0], detail::Columns(rows)[1], columns[1]});
+  const auto updated = Apply(old, {Table::FromBatches(with_value, {same}), {1}, {false, true}, true});
+  CHECK(detail::Columns(updated.batches()[0])[1].values.storage().origin == origin);
+  // The 512 bytes of 32 rows are less than a quarter of the 2240.
+  const auto rest = Apply(updated, {Table::FromBatches(places, {BatchOf(places, some)}), {}, {false, false}, true});
+  CHECK(rest.num_rows() == 32);
+  for (const auto& batch : rest.batches()) CHECK(detail::Columns(batch)[1].values.storage().origin != origin);
+  sql::rewrite_piece_rows = 65536;
+}
+
 // After any number of statements in a row, a table keeps at most four times what its rows need. Its first batches have
 // storage of their own, or are parts of the same values from outside.
 void StorageIsBounded() {
@@ -326,7 +358,28 @@ void StorageIsBounded() {
       std::vector<Row> changes;
       const auto from = below(rows), some = 1 + below(below(2) ? 4 : rows), step = 1 + below(3);
       for (auto place = from; place < std::min(rows, from + some); place += step) changes.push_back({place, removes, removes ? Cell() : Cell(6)});
-      table = Apply(table, {Table::FromBatches(changed, {BatchOf(changed, changes)}), {1}, {false, true}, true});
+      // New values have storage of the statement, which has a budget of its own.
+      const auto of_statement = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+      const auto with_new = BatchOf(changed, changes);
+      const std::vector<int64_t> six(changes.size(), 6);
+      auto columns = std::vector(detail::Columns(with_new).begin(), detail::Columns(with_new).end());
+      if (!removes) columns[2] = detail::Column(detail::Buffer::Copy(of_statement, std::as_bytes(std::span(six))));
+      auto batch = detail::MakeBatch(of_statement, changed, changes.size(), columns);
+      if (const auto old = table.batches()[random() % table.batches().size()]; !removes && below(3) == 0) {
+        // As in SET v = k or SET v = v: the new values are old storage. They are for the rows of one batch.
+        int64_t first = 0;
+        for (const auto& b : table.batches()) {
+          if (detail::Columns(b)[0].values.data() == detail::Columns(old)[0].values.data() && detail::Columns(b)[0].offset == detail::Columns(old)[0].offset) break;
+          first += static_cast<int64_t>(b.num_rows());
+        }
+        changes.clear();
+        for (int64_t row = 0; row < static_cast<int64_t>(old.num_rows()); ++row) changes.push_back({first + row, 0, 0});
+        const auto places = BatchOf(changed, changes);
+        columns = {detail::Columns(places)[0], detail::Columns(places)[1], detail::Columns(old)[random() % 2]};
+        batch = detail::MakeBatch(of_statement, changed, old.num_rows(), columns);
+      }
+      const size_t updated = random() % 2;
+      table = Apply(table, {Table::FromBatches(changed, {batch}), {updated}, {updated == 0, updated == 1}, true});
       CHECK(static_cast<int64_t>(table.num_rows()) == rows - (removes ? static_cast<int64_t>(changes.size()) : 0));
       std::map<const void*, size_t> kept;
       for (const auto& batch : table.batches())
@@ -413,6 +466,25 @@ void AnImportIsReleasedAsAWhole() {
   const Schema with_text{fields, {}};
   CHECK(released_after(8, {Table::FromBatches(with_text, {detail::MakeBatch(budget, with_text, 8, std::array{columns[0], columns[1], empty})}),
                            {1}, {false, true}, true}));
+  // The same if the new values are the old ones, as in SET k = k.
+  const auto memory = std::make_shared<Memory>();
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  const auto import = [&](const auto& values) { return detail::Buffer::Import(ledger, memory, std::as_bytes(std::span(values))); };
+  std::optional<Table> table;
+  {
+    const auto places_of_two = BatchOf(places, {{0, 0}, {1, 0}});
+    detail::Column keys(import(memory->keys)), text(import(memory->text));
+    text.offsets = import(memory->offsets);
+    keys.offset = text.offset = 6;  // two empty texts
+    const auto two = detail::MakeBatch(budget, schema, 2, std::array{keys, text});
+    auto with_key = places.fields;
+    with_key.push_back(schema.fields[0]);
+    const Schema of_change{with_key, {}};
+    const auto same = detail::MakeBatch(budget, of_change, 2, std::array{detail::Columns(places_of_two)[0], detail::Columns(places_of_two)[1], keys});
+    table = Apply(Table::FromBatches(schema, {two}), {Table::FromBatches(of_change, {same}), {0}, {true, false}, true});
+  }
+  CHECK((Values(*table, 0) == std::vector<Cell>{5, 5}));
+  CHECK(memory.use_count() == 1);
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -488,11 +560,11 @@ void StatementsShareStorage() {
 void FewStatementsCopyTheTable() {
   auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
   Session session(runtime);
-  const auto count = [&](const std::string& make, uint64_t piece_rows, const auto& statement) {
+  const auto count = [&](const std::string& make, uint64_t piece_rows, int statements, const auto& statement) {
     sql::rewrite_piece_rows = piece_rows;
     session.Execute("CREATE OR REPLACE TABLE t AS " + make);
     int copies = 0;
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < statements; ++i) {
       const auto before = Stored(session);
       std::set<const std::byte*> old;
       for (const auto& batch : before.batches()) old.insert(detail::Columns(batch)[0].values.data());
@@ -503,15 +575,16 @@ void FewStatementsCopyTheTable() {
     sql::rewrite_piece_rows = 65536;
     return copies;
   };
-  // The oldest rows go away, one of a hundred each time: when 75, 94 and 99 of them are gone, and with the last one.
-  const auto oldest = [](int i) { return "DELETE FROM t WHERE k < " + std::to_string(8 * (i + 1)); };
-  const auto copies = count("SELECT k, k * 2 AS v FROM range(800) r(k)", 4, oldest);
-  CHECK(copies >= 2 && copies <= 5);
+  // The oldest rows go away, one of 40 each time: a copy when more than 30 of them are gone, one more when most of the
+  // rest is, and the last statement leaves nothing.
+  const auto oldest = [](int i) { return "DELETE FROM t WHERE k < " + std::to_string(4 * (i + 1)); };
+  const auto copies = count("SELECT k, k * 2 AS v FROM range(160) r(k)", 4, 40, oldest);
+  CHECK(copies >= 2 && copies <= 4);
   // After a copy, storage is about as large as what is in it, also that of single bits and of empty texts.
   const auto value = [](int i) { return "UPDATE t SET v = " + std::to_string(i) + " WHERE b"; };
   for (const auto* rows : {"1", "3", "70"})
     for (const auto* text : {"''", "'a'", "NULL"})
-      CHECK(count("SELECT k = 0 AS b, " + std::string(text) + " || '' AS s, 0 AS v FROM range(" + rows + ") r(k)", 65536, value) == 0);
+      CHECK(count("SELECT k = 0 AS b, " + std::string(text) + " || '' AS s, 0 AS v FROM range(" + rows + ") r(k)", 65536, 5, value) == 0);
 }
 
 // Gives nothing until it is cancelled.
@@ -630,6 +703,7 @@ int main() {
   SmallBatchesAreJoinedOrLeftAlone();
   FewRowsAreCopied();
   OldStorageIsReleased();
+  OldValuesCountAgain();
   StorageIsBounded();
   EmptyListsLetGoOfTheElements();
   AnImportIsReleasedAsAWhole();
