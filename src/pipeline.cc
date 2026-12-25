@@ -648,6 +648,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
+    if (input_->table) input_rows_ = input_->table->num_rows();
+    else if (const auto rows = input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -1381,7 +1383,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
                                      std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
-                                     groups_.size())) {
+                                     groups_.size(), input_rows_ / groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
@@ -4123,6 +4125,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
+  uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }

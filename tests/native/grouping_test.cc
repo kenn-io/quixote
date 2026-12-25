@@ -1012,7 +1012,7 @@ void DenseCountPartials() {
         (Rows{{0, 2}, {1, 65538}, {65535, 4}, {65536, 4}, {65537, 2}, {120000, 2}}));
 }
 
-// A batch with few rows can have too wide a range for arrays. Its groups move into them with the next large one.
+// A batch with few rows can have too few groups for its range. They move into arrays with the next large batch.
 void DenseCountsAfterASmallBatch() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, true}}};
@@ -1031,25 +1031,74 @@ void DenseCountsAfterASmallBatch() {
       AccumulateGroups(scratch, plan, columns, 0, rows, {}, groups);
       return false;
     };
-    // Key 7 has only a NULL, and key 1,400,000 comes again below.
-    CHECK(!add({1'400'000, 7, 1'400'000}, {1, {}, 1}));
-    CHECK(!add({1'300'000, 9}, {1, 1}));
+    // Key 7 has only a NULL, and key 280,000 comes again below.
+    CHECK(!add({280'000, 7, 280'000}, {1, {}, 1}));
+    CHECK(!add({279'000, 9}, {1, 1}));
     CHECK(groups.size() == 4 && !groups.DistinctWords());
     std::vector<Cell> keys, values;
-    for (int64_t i = 0; i < 200; ++i) {
-      keys.push_back(i * 7000 + 1000);
+    for (int64_t i = 0; i < 1200; ++i) {
+      keys.push_back(i * 233 + 100);
       values.push_back(1);
     }
-    keys.push_back(1'400'000);
+    keys.push_back(280'000);
     values.push_back(1);
     CHECK(add(keys, values));
-    CHECK(groups.size() == 204 && groups.DistinctWords());
+    CHECK(groups.size() == 1204 && groups.DistinctWords());
     CHECK(add({7, 9}, {1, 1}));
-    Rows expected{{1'400'000, 3}, {1'300'000, 1}, {7, nulls ? 1 : 2}, {9, 2}};
-    for (int64_t i = 0; i < 200; ++i) expected.push_back({i * 7000 + 1000, 1});
+    Rows expected{{280'000, 3}, {279'000, 1}, {7, nulls ? 1 : 2}, {9, 2}};
+    for (int64_t i = 0; i < 1200; ++i) expected.push_back({i * 233 + 100, 1});
     std::sort(expected.begin(), expected.end());
     const auto batch = groups.EmitDistinct(budget, 0, groups.DistinctWords());
     CHECK(SortedRows(Table::FromBatches(batch.schema(), {batch})) == expected);
+  }
+}
+
+// Arrays take memory for every key in the range. Two keys far apart must not get any, however many rows they have. Keys
+// that go on filling a range get them as soon as there are enough.
+void DenseCountsNeedEnoughGroups() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false}}};
+  for (const bool count : {true, false}) {
+    const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, count ? std::vector<Expr>{CountRows()} : std::vector<Expr>{});
+    const auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 1 << 30);
+    BudgetResource resource(budget);
+    KernelScratch scratch(&resource);
+    GroupState sparse(&resource, plan, &resource), filling(&resource, plan, &resource);
+    const auto add = [&](GroupState& groups, const std::vector<Cell>& keys, uint64_t input_rows = 0, size_t contexts = 1) {
+      const auto batch = FixtureBatch(schema, {keys});
+      auto column = Columns(batch)[0];
+      column.validity = {};
+      if (groups.AccumulateDense({&column, 1}, 0, keys.size(), {}, 512 << 20, contexts, input_rows)) return true;
+      AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
+      return false;
+    };
+    for (const size_t rows : {2, 8192, 8192, 8192}) {
+      std::vector<Cell> two;
+      for (size_t i = 0; i < rows; ++i) two.push_back(i % 2 ? 100'000'000 : 0);
+      CHECK(!add(sparse, two));
+    }
+    CHECK(sparse.size() == 2 && ledger->stats().peak_working_bytes < 1 << 20);
+    // A thousand new keys in each batch, in a range that needs nearly two thousand.
+    std::vector<bool> arrays;
+    for (int64_t batch = 0; batch < 5; ++batch) {
+      std::vector<Cell> keys;
+      for (int64_t i = 0; i < 1000; ++i) keys.push_back((batch * 1000 + i) * 7919 % 5000 * (count ? 200 : 1600));
+      arrays.push_back(add(filling, keys));
+    }
+    CHECK(arrays == (std::vector<bool>{false, false, true, true, true}) && filling.size() == 5000 && filling.DistinctWords());
+    // So many different keys in the first rows promise enough groups, if enough rows are to come.
+    // Many contexts have no counters at first and need fewer groups for them.
+    std::vector<Cell> keys;
+    for (int64_t i = 0; i < 1000; ++i) keys.push_back(i * (count ? 1000 : 8000));
+    const auto at_once = [&](uint64_t input_rows, size_t contexts) {
+      GroupState groups(&resource, plan, &resource);
+      return add(groups, keys, input_rows, contexts);
+    };
+    CHECK(!at_once(1900, 1) && at_once(2000, 1) && at_once(0, 17) == count);
+    // Two rows promise nothing, whatever is to come. Arrays for the range between them would be too small for the rest.
+    GroupState late(&resource, plan, &resource);
+    CHECK(!add(late, {304'000, 600'000}, 1'000'000) && add(late, keys, 1'000'000) && late.size() == 1000);
   }
 }
 
@@ -1071,13 +1120,13 @@ void DenseCountsNeverTakeANullKey() {
       AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
       return false;
     };
-    // The one with the NULL is smaller than the first, which has too few rows for its range.
-    CHECK(!add({1'400'000, 5, 1'300'000}));
+    // The one with the NULL is smaller than the first, which has too few groups for its range.
+    CHECK(!add({280'000, 5, 270'000}));
     CHECK(!add({{}, 0}));
     std::vector<Cell> many;
-    for (int64_t i = 0; i < 200; ++i) many.push_back(i * 7000);
+    for (int64_t i = 0; i < 1200; ++i) many.push_back(i * 233);
     CHECK(!add(many));
-    CHECK(groups.size() == 3 + 2 + 199 && !groups.DistinctWords());
+    CHECK(groups.size() == 3 + 2 + 1199 && !groups.DistinctWords());
     const auto rows = SortedRows(Table::FromBatches(plan.schema, {ReduceGroups(budget, &resource, plan, groups, 0, groups.size())}));
     CHECK(std::ranges::count_if(rows, [](const auto& row) { return !row[0]; }) == 1);
     if (count) CHECK(std::ranges::find(rows, std::vector<Cell>{0, 2}) != rows.end());
@@ -1102,19 +1151,19 @@ void DenseCountsNeverTakeALargeCount() {
       AccumulateGroups(scratch, plan, {&column, 1}, 0, keys.size(), {}, groups);
       return false;
     };
-    // 91 rows are too few for this range, and 90 of them have the same key.
+    // Two groups are too few for this range, and 90 of the 91 rows have the same key.
     std::vector<Cell> few(91, 5), many;
-    few[0] = 1'500'000;
+    few[0] = 280'000;
     for (int64_t i = 0; i < batches; ++i) CHECK(!add(few));
-    for (int64_t i = 0; i < 200; ++i) many.push_back(i * 7000 + 1);
+    for (int64_t i = 0; i < 1200; ++i) many.push_back(i * 233 + 1);
     const bool fits = batches * 90 <= UINT16_MAX;
     CHECK(add(many) == fits && (groups.DistinctWords() != 0) == fits);
-    CHECK(groups.size() == 202);
+    CHECK(groups.size() == 1202);
     const auto rows = fits ? groups.EmitDistinct(budget, 0, groups.DistinctWords())
                            : ReduceGroups(budget, &resource, plan, groups, 0, groups.size());
     const auto sorted = SortedRows(Table::FromBatches(rows.schema(), {rows}));
     CHECK(sorted[0] == (std::vector<Cell>{1, 1}) && sorted[1] == (std::vector<Cell>{5, batches * 90}));
-    CHECK(sorted.back() == (std::vector<Cell>{1'500'000, batches}));
+    CHECK(sorted.back() == (std::vector<Cell>{280'000, batches}));
   }
 }
 
@@ -1507,7 +1556,7 @@ void SmallBatchesAtGroupMerge() {
   const auto path = MakeTestDirectory("quixote-small-batches");
   constexpr size_t limit = 96 << 20, headroom = 96 << 10;
   struct Case { size_t contexts, small_batches; bool to_disk; };
-  for (const auto [contexts, small_batches, to_disk] : {Case{3, 1, false}, Case{3, 100, true}, Case{24, 1, true}}) {
+  for (const auto [contexts, small_batches, to_disk] : {Case{3, 1, false}, Case{3, 48, true}, Case{24, 1, true}}) {
     std::vector<Batch> batches;
     std::map<int64_t, int64_t> counts;
     for (size_t context = 0; context < contexts; ++context) {
@@ -4708,6 +4757,7 @@ int main(int argc, char** argv) {
     CountsStayWithoutMemoryForATable();
     DenseCountPartials();
     DenseCountsAfterASmallBatch();
+    DenseCountsNeedEnoughGroups();
     DenseCountsNeverTakeANullKey();
     DenseCountsNeverTakeALargeCount();
     DenseCountsTakeAHashTable();

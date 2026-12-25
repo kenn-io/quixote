@@ -290,7 +290,7 @@ class GroupState {
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts);
+                       size_t contexts, uint64_t input_rows = 0);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
@@ -473,8 +473,13 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
-  // The rows of the largest batch that had too few for these arrays, or zero if they were not tried or given up.
-  size_t refused_rows_ = 0;
+  // Of the batch that these arrays were last refused for: its rows, the groups that there must be more of before it is
+  // worth to ask again, and the range of all keys as far as it was known. No rows if the arrays were not tried or cannot
+  // come any more.
+  size_t refused_rows_ = 0, refused_groups_ = 0;
+  int64_t refused_low_ = 0, refused_high_ = 0;
+  template <class Read>
+  bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
   // The arrays start with the groups that the hash table has.
   void StartDense(size_t words, bool blocks);
   bool FitsCounters() const;
