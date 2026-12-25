@@ -4978,8 +4978,8 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     std::optional<Table> rows;
     int64_t affected = 0;
     try {
-      // UPDATE and DELETE number all rows of the table, so they can join small batches as well. A MERGE of a few rows
-      // should not pay for that.
+      // UPDATE and DELETE read the whole table, so they can tidy it up as well. A MERGE of a few rows should not pay for
+      // that.
       const TableChanges changes{run.collect(*planned), prepared.columns, prepared.updated, !std::holds_alternative<MergeAst>(stmt.body)};
       planned.reset();  // It has the places of all rows, but the changes can share them, so they still count.
       affected = static_cast<int64_t>(changes.rows.num_rows());

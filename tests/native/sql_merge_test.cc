@@ -6,6 +6,8 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <set>
+#include <utility>
 
 #include "array_fixture.h"
 #include "quixote/error.h"
@@ -128,7 +130,7 @@ void RandomChanges() {
     for (const auto& batch : batches) {
       const auto begin = touched.begin() + static_cast<std::ptrdiff_t>(place), end = begin + static_cast<std::ptrdiff_t>(batch.num_rows());
       place += batch.num_rows();
-      if (batch.num_rows() < 2 || piece_rows != 4) continue;
+      if (batch.num_rows() < 2 || piece_rows != 4 || changes.tidy) continue;
       if (std::find(begin, end, true) == end) {
         const auto same = now.find(Storage(batch, 0));
         CHECK(same != now.end() && same->second->num_rows() == batch.num_rows());
@@ -137,13 +139,13 @@ void RandomChanges() {
       }
     }
     const bool removes = std::ranges::any_of(rows, [](const Row& row) { return row[1] == 1; });
-    if (!removes && !old.empty() && !changes.updated[0] && piece_rows == 4) {
+    if (!removes && !old.empty() && !changes.updated[0] && piece_rows == 4 && !changes.tidy) {
       CHECK(batches.front().num_rows() < 2 || now.contains(Storage(batches.front(), 0)));
       ++columns_shared;
     }
     gone += removes;
   }
-  CHECK(whole > 100 && columns_shared > 100 && gone > 100);  // each of these cases came up
+  CHECK(whole > 100 && columns_shared > 50 && gone > 100);  // each of these cases came up
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -213,8 +215,8 @@ void SmallBatchesAreJoinedOrLeftAlone() {
   };
   const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}, {"k", Type::Int64, true, {}},
                        {"v", Type::Int64, true, {}}, {"w", Type::Int64, true, {}}}, {}};
-  const auto apply = [&](const std::vector<Batch>& rows, bool join_small) {
-    return Apply(table, {Table::FromBatches(schema, rows), {0, 1, 2}, {false, true, false}, join_small});
+  const auto apply = [&](const std::vector<Batch>& rows, bool tidy) {
+    return Apply(table, {Table::FromBatches(schema, rows), {0, 1, 2}, {false, true, false}, tidy});
   };
   const auto added = apply({BatchOf(schema, {{{}, 0, 9, 9, 9}})}, false);
   CHECK(added.num_rows() == 41 && shared(added) == 10);
@@ -251,9 +253,9 @@ void FewRowsAreCopied() {
   sql::rewrite_piece_rows = 65536;
 }
 
-// The rest of a large batch does not keep its storage, however many statements took the other rows away, and also if
-// the last one did not touch the rows that stay. Where all of the storage is in use, nothing is copied.
-void RestsLetGoOfTheirStorage() {
+// What a DELETE leaves of a table does not keep its old storage, however many statements took the other rows away, and
+// also if the last one did not touch the rows that stay. As long as they need a quarter of it, nothing is copied.
+void OldStorageIsReleased() {
   sql::rewrite_piece_rows = 4;
   std::vector<Row> rows;
   for (int64_t k = 0; k < 40; ++k) rows.push_back({k, k, k});
@@ -263,10 +265,10 @@ void RestsLetGoOfTheirStorage() {
     return std::ranges::count_if(table.batches(), [&](const Batch& b) { return Storage(b, 0) >= begin && Storage(b, 0) < begin + 40 * 8; });
   };
   const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
-  const auto remove = [&](const Table& table, int64_t from, int64_t to) {
+  const auto remove = [&](const Table& table, int64_t from, int64_t to, bool tidy = true) {
     std::vector<Row> changes;
     for (auto place = from; place < to; ++place) changes.push_back({place, 1});
-    return Apply(table, {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}});
+    return Apply(table, {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}, tidy});
   };
   const auto split = remove(Table::FromBatches(kSchema, {large}), 20, 24);
   CHECK(split.num_rows() == 36 && split.batches().size() == 2 && pinned(split) == 2);
@@ -274,33 +276,16 @@ void RestsLetGoOfTheirStorage() {
   CHECK(half.num_rows() == 16 && pinned(half) == 1);
   const auto rest = remove(half, 0, 8);
   CHECK((RowsOf(rest) == std::vector<Row>(rows.begin() + 32, rows.end())));
-  CHECK(pinned(rest) == 0);
+  CHECK(pinned(rest) == 0 && rest.batches().size() == 2);
   // Three statements that leave the last rows alone, which are a batch of their own from the first one on.
   auto table = remove(Table::FromBatches(kSchema, {large}), 32, 36);
   table = remove(table, 0, 16);
   CHECK(pinned(table) == 2);
+  const auto merged = remove(table, 0, 16, false);  // a MERGE does not look at that
+  CHECK(pinned(merged) == 1);
   table = remove(table, 0, 16);
   CHECK((RowsOf(table) == std::vector<Row>(rows.begin() + 36, rows.end())));
   CHECK(pinned(table) == 0);
-
-  // A row that gets a new value, where nearly all others go away, does not share its other columns.
-  const Schema with_value{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}, {"v", Type::Int64, true, {}}}, {}};
-  std::vector<Row> merged;
-  for (int64_t place = 0; place < 33; ++place) merged.push_back({place, 1, {}});
-  merged.push_back({39, 0, -1});
-  const auto tail = Apply(Table::FromBatches(kSchema, {large}),
-                          {Table::FromBatches(with_value, {BatchOf(with_value, merged)}), {1}, {false, true, false}});
-  CHECK(tail.num_rows() == 7 && RowsOf(tail)[6] == (Row{39, -1, 39}));
-  CHECK(tail.batches().size() == 2 && pinned(tail) == 0);
-
-  // New values let go of the old ones in the same way, but the other columns are still in use.
-  std::vector<Row> values;
-  for (int64_t place = 0; place < 36; ++place) values.push_back({place, 0, -1});
-  const auto updated = Apply(Table::FromBatches(kSchema, {large}),
-                             {Table::FromBatches(with_value, {BatchOf(with_value, values)}), {1}, {false, true, false}});
-  CHECK(updated.num_rows() == 40 && *RowsOf(updated)[35][1] == -1 && *RowsOf(updated)[36][1] == 36);
-  CHECK(pinned(updated) == 10);
-  for (const auto& b : updated.batches()) CHECK(Storage(b, 1) < Storage(large, 1) || Storage(b, 1) >= Storage(large, 1) + 40 * 8);
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -316,14 +301,14 @@ void EmptyListsLetGoOfTheElements() {
   const Schema schema{{{"l", type, true, {}}}, {}};
   const auto table = Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 8, std::span(&lists, 1))});
   const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
-  const auto rest = Apply(table, {Table::FromBatches(places, {BatchOf(places, {{0, 1}, {1, 1}, {2, 1}, {3, 1}})}), {}, {false}});
+  const auto rest = Apply(table, {Table::FromBatches(places, {BatchOf(places, {{0, 1}, {1, 1}, {2, 1}, {3, 1}})}), {}, {false}, true});
   CHECK(rest.num_rows() == 4 && rest.batches().size() == 1);
-  CHECK(detail::Columns(rest.batches()[0])[0].children->columns[0].values.capacity() < 1000);
+  CHECK(detail::Columns(rest.batches()[0])[0].children->columns[0].values.storage().bytes < 1000);
   sql::rewrite_piece_rows = 65536;
 }
 
-// What came from outside goes away as a whole. So a column of it that is half in use has to be copied, too, if the others
-// have only a small part in use.
+// What came from outside goes away as a whole. So a short column of it must not stay in use when the long one beside it
+// is gone, or when other batches of the same import are.
 void AnImportIsReleasedAsAWhole() {
   sql::rewrite_piece_rows = 4;
   struct Memory {
@@ -332,30 +317,47 @@ void AnImportIsReleasedAsAWhole() {
     std::vector<char> text = std::vector<char>(2000, 'x');
   };
   const Schema schema{{{"k", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
-  const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
-  const auto released_after = [&](int64_t first) {
+  const auto released_after = [&](uint64_t rows_in_a_batch, const sql::TableChanges& changes) {
     const auto memory = std::make_shared<Memory>();
-    std::optional<Table> table;
+    std::vector<Batch> batches;
     {
       const auto ledger = std::make_shared<detail::MemoryLedger>();
       const auto budget = std::make_shared<detail::QueryBudget>(ledger, uint64_t{1} << 20);
       const auto import = [&](const auto& values) { return detail::Buffer::Import(ledger, memory, std::as_bytes(std::span(values))); };
-      detail::Column text(import(memory->text));
+      detail::Column keys(import(memory->keys)), text(import(memory->text));
       text.offsets = import(memory->offsets);
-      const std::vector<detail::Column> columns{detail::Column(import(memory->keys)), text};
       // A stored table has views for the ledger of its own runtime.
       detail::BudgetResource scratch(budget);
       const auto other = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
-      table = Table::FromBatches(schema, {detail::ImportBatch(other, &scratch, detail::MakeBatch(budget, schema, 8, columns))});
+      for (keys.offset = text.offset = 0; keys.offset < 8; keys.offset = text.offset += rows_in_a_batch)
+        batches.push_back(detail::ImportBatch(other, &scratch, detail::MakeBatch(budget, schema, rows_in_a_batch, std::array{keys, text})));
     }
-    std::vector<Row> removed;
-    for (auto place = first; place < first + 4; ++place) removed.push_back({place, 1});
-    table = Apply(*table, {Table::FromBatches(places, {BatchOf(places, removed)}), {}, {false, false}});
-    CHECK(table->num_rows() == 4 && Values(*table, 0) == std::vector<Cell>(4, 5));
+    const auto next = Apply(Table::FromBatches(schema, std::exchange(batches, {})), changes);
+    CHECK(next.num_rows() >= 4 && Values(next, 0) == std::vector<Cell>(next.num_rows(), 5));
     return memory.use_count() == 1;
   };
-  CHECK(released_after(0));   // the empty texts stay
-  CHECK(!released_after(4));  // the long ones, which are nearly all
+  const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  const auto remove = [&](int64_t first) {
+    std::vector<Row> removed;
+    for (auto place = first; place < first + 4; ++place) removed.push_back({place, 1});
+    return sql::TableChanges{Table::FromBatches(places, {BatchOf(places, removed)}), {}, {false, false}, true};
+  };
+  for (const uint64_t rows_in_a_batch : {8, 4}) {
+    CHECK(released_after(rows_in_a_batch, remove(0)));   // the empty texts stay
+    CHECK(!released_after(rows_in_a_batch, remove(4)));  // the long ones, which are nearly all
+  }
+  // Every text gets a new value, and only the short column is shared.
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  const auto change = BatchOf(places, {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}});
+  const auto columns = detail::Columns(change);
+  detail::Column empty;
+  const std::vector<int32_t> zeros(9);
+  empty.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(zeros)));
+  auto fields = places.fields;
+  fields.push_back(schema.fields[1]);
+  const Schema with_text{fields, {}};
+  CHECK(released_after(8, {Table::FromBatches(with_text, {detail::MakeBatch(budget, with_text, 8, std::array{columns[0], columns[1], empty})}),
+                           {1}, {false, true}, true}));
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -427,42 +429,34 @@ void StatementsShareStorage() {
   sql::rewrite_piece_rows = 65536;
 }
 
-// Which columns of a small rest are copied depends on how much of the storage of each one is still in use.
-void EachColumnLetsGoOfItsStorage() {
-  sql::rewrite_piece_rows = 64;
+// Many statements in a row copy a table only when most of its storage has become useless, and not each time.
+void FewStatementsCopyTheTable() {
   auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
   Session session(runtime);
-  const auto column = [](const Table& table, size_t batch, size_t c) { return detail::Columns(table.batches()[batch])[c]; };
-  // Nothing of the long texts is in use behind the first 64 rows, but half of the numbers.
-  session.Execute("CREATE TABLE t AS SELECT k, CASE WHEN k < 64 THEN repeat('x', 500) ELSE '' END AS s FROM range(128) r(k)");
-  const auto before = Stored(session);
-  CHECK(before.batches().size() == 1);
-  CHECK(column(before, 0, 1).values.capacity() >= 32000);
-  CHECK(session.Execute("DELETE FROM t WHERE k < 64").rows_affected == 64);
-  const auto rest = Stored(session);
-  CHECK(rest.num_rows() == 64 && rest.batches().size() == 1);
-  CHECK(column(rest, 0, 0).values.storage().origin == column(before, 0, 0).values.storage().origin);
-  CHECK(column(rest, 0, 1).values.capacity() < 1000);
-
-  // One bit of a large bitmap is less than a byte.
-  session.Execute("CREATE OR REPLACE TABLE t AS SELECT k = 4096 AS b FROM range(4097) r(k)");
-  const auto bits = column(Stored(session), 0, 0).values;
-  CHECK(session.Execute("DELETE FROM t WHERE NOT b").rows_affected == 4096);
-  CHECK(Stored(session).num_rows() == 1 && column(Stored(session), 0, 0).values.storage().origin != bits.storage().origin);
-
-  // The last 8 numbers are copied, because the others get new values, but not the long texts beside them.
-  session.Execute("CREATE OR REPLACE TABLE t AS SELECT k, k * 2 AS v, CASE WHEN k < 64 THEN '' ELSE repeat('x', 500) END AS s FROM range(72) r(k)");
-  const auto wide = Stored(session);
-  CHECK(wide.batches().size() == 1);
-  CHECK(session.Execute("UPDATE t SET v = -1 WHERE k = 3").rows_affected == 1);
-  const auto next = Stored(session);
-  CHECK(next.num_rows() == 72 && next.batches().size() == 2);
-  for (size_t b = 0; b < 2; ++b) {
-    CHECK(column(next, b, 0).values.storage().origin == column(wide, 0, 0).values.storage().origin);
-    CHECK(column(next, b, 1).values.storage().origin != column(wide, 0, 1).values.storage().origin);
-    CHECK(column(next, b, 2).values.storage().origin == column(wide, 0, 2).values.storage().origin);
-  }
-  sql::rewrite_piece_rows = 65536;
+  const auto count = [&](const std::string& make, uint64_t piece_rows, const auto& statement) {
+    sql::rewrite_piece_rows = piece_rows;
+    session.Execute("CREATE OR REPLACE TABLE t AS " + make);
+    int copies = 0;
+    for (int i = 0; i < 100; ++i) {
+      const auto before = Stored(session);
+      std::set<const std::byte*> old;
+      for (const auto& batch : before.batches()) old.insert(detail::Columns(batch)[0].values.data());
+      session.Execute(statement(i));
+      const auto after = Stored(session);
+      copies += std::ranges::none_of(after.batches(), [&](const Batch& b) { return old.contains(detail::Columns(b)[0].values.data()); });
+    }
+    sql::rewrite_piece_rows = 65536;
+    return copies;
+  };
+  // The oldest rows go away, one of a hundred each time: when 75, 94 and 99 of them are gone, and with the last one.
+  const auto oldest = [](int i) { return "DELETE FROM t WHERE k < " + std::to_string(8 * (i + 1)); };
+  const auto copies = count("SELECT k, k * 2 AS v FROM range(800) r(k)", 4, oldest);
+  CHECK(copies >= 2 && copies <= 5);
+  // After a copy, storage is about as large as what is in it, also that of single bits and of empty texts.
+  const auto value = [](int i) { return "UPDATE t SET v = " + std::to_string(i) + " WHERE b"; };
+  for (const auto* rows : {"1", "3", "70"})
+    for (const auto* text : {"''", "'a'", "NULL"})
+      CHECK(count("SELECT k = 0 AS b, " + std::string(text) + " || '' AS s, 0 AS v FROM range(" + rows + ") r(k)", 65536, value) == 0);
 }
 
 // Gives nothing until it is cancelled.
@@ -610,12 +604,12 @@ int main() {
   NearlyEmptyBatchesAreJoined();
   SmallBatchesAreJoinedOrLeftAlone();
   FewRowsAreCopied();
-  RestsLetGoOfTheirStorage();
+  OldStorageIsReleased();
   EmptyListsLetGoOfTheElements();
   AnImportIsReleasedAsAWhole();
   ChangesThatDoNotFit();
   StatementsShareStorage();
-  EachColumnLetsGoOfItsStorage();
+  FewStatementsCopyTheTable();
   AnEarlyEndChangesNothing();
   ASourceCannotRunOne();
   AnErrorOfTheApplicationStaysAsItIs();

@@ -166,6 +166,7 @@ class BudgetResource : public std::pmr::memory_resource {
   explicit BudgetResource(const std::shared_ptr<QueryBudget>& budget,
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
   uint64_t Export();  // as for a Buffer
+  bool SameBudget(const BudgetResource& other) const noexcept { return state_ == other.state_; }
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
@@ -223,7 +224,6 @@ class Buffer {
     const void* origin = nullptr;
     const void* data = nullptr;  // the part of it that this view keeps alive, with `bytes`
     std::size_t bytes = 0;
-    bool shared = false;         // whether another view has it, too
   };
   Storage storage() const noexcept;
   bool ChargedTo(const QueryBudget& budget) const noexcept;

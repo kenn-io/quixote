@@ -593,7 +593,7 @@ std::size_t Buffer::capacity() const noexcept { return owner_ ? owner_->size : 0
 
 Buffer::Storage Buffer::storage() const noexcept {
   if (!owner_) return {};
-  return {owner_->origin, owner_->data, owner_->size, owner_.use_count() > 1 || owner_->external_owner_.use_count() > 1};
+  return {owner_->origin, owner_->data, owner_->size};
 }
 
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {

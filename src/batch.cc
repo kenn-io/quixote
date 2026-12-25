@@ -510,7 +510,9 @@ uint64_t ExportBatch(const Batch& batch) {
     bytes += column.values.Export() + column.validity.Export() + column.offsets.Export();
     if (column.children) {
       for (const auto& c : column.children->columns) self(self, c);
-      bytes += column.children->resource->Export();
+      // Those of a table that came straight from Arrow were never exported, but they are not of this query.
+      const auto described = column.children->resource->Export();
+      if (column.children->resource->SameBudget(*data.resource)) bytes += described;
     }
   };
   for (const auto& col : data.columns) visit(visit, col);
