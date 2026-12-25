@@ -1829,10 +1829,20 @@ bool FooterColumns::IsFooterOf(const File& file) const {
   for (int i = 0; i < 4; ++i) trailer[i] = static_cast<uint8_t>(footer_bytes_ >> (8 * i));
   const auto size = footer_bytes_ + trailer.size();
   if (static_cast<uint64_t>(file.size()) < size) return false;
-  const auto end = std::make_unique_for_overwrite<uint8_t[]>(size);
-  file.Read(file.size() - static_cast<int64_t>(size), std::as_writable_bytes(std::span(end.get(), size)));
-  return !std::memcmp(end.get(), footer_.get(), footer_bytes_) &&
-         !std::memcmp(end.get() + footer_bytes_, trailer.data(), trailer.size());
+  auto at = file.size() - static_cast<int64_t>(size);
+  // In pieces, because a footer can be large and this memory has no budget.
+  std::array<uint8_t, 16 << 10> piece;
+  const auto follows = [&](std::span<const uint8_t> expected) {
+    while (!expected.empty()) {
+      const auto bytes = std::span(piece).first(std::min(piece.size(), expected.size()));
+      file.Read(at, std::as_writable_bytes(bytes));
+      if (std::memcmp(bytes.data(), expected.data(), bytes.size())) return false;
+      at += static_cast<int64_t>(bytes.size());
+      expected = expected.subspan(bytes.size());
+    }
+    return true;
+  };
+  return follows({footer_.get(), footer_bytes_}) && follows(trailer);
 }
 
 FooterColumns::~FooterColumns() {

@@ -287,9 +287,10 @@ void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const F
   if (!Untouched(file.version(), planned) && !footer.IsFooterOf(file)) FileChanged();
 }
 
-// Whether the path still leads to that file. Anything else there is not opened: a named pipe would wait for its writer.
+// Whether the path still leads to that file. Anything else there is not opened, and opening does not wait: a named pipe
+// would do so for its writer.
 void CheckPath(const std::string& path, const LocalFile::Version& planned, const FooterColumns& footer) {
-  if (!Untouched(LocalFile::VersionAt(path), planned)) CheckFile(LocalFile(path), planned, footer);
+  if (!Untouched(LocalFile::VersionAt(path), planned)) CheckFile(LocalFile(path, false), planned, footer);
 }
 
 class Plan;

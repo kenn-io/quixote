@@ -154,6 +154,25 @@ def test_another_name_or_mode_does_not_fail_the_query(tmp_path, session, count, 
         planned.collect()
 
 
+def test_the_whole_of_a_large_footer_counts(tmp_path, session):
+    """It is compared in pieces. Only a byte far from its ends differs in the second file."""
+    paths = [tmp_path / name for name in ("a", "b")]
+    for path, note in zip(paths, ("x", "y")):
+        schema = pa.schema([("a", pa.int64())], metadata={"note": "-" * 40_000 + note + "-" * 40_000})
+        pq.write_table(pa.table({"a": range(10)}, schema=schema), path)
+    path, other = paths
+    query = session.scan_parquet(path)
+    add_link(path)
+    assert query.collect().num_rows == 10
+    before = path.stat()
+    with open(path, "r+b") as file:
+        file.write(other.read_bytes())
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_size == before.st_size
+    with pytest.raises(OSError, match=CHANGED):
+        query.collect()
+
+
 @pytest.mark.parametrize("count", [1, 3])
 def test_a_registered_path_reads_the_file_that_is_there(tmp_path, session, count):
     paths = make_files(tmp_path, count)
