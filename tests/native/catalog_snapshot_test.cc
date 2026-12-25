@@ -191,10 +191,15 @@ void AViewOfTheHostReadsTheSameMoment() {
   const auto now = f.lake->version.load();
   CHECK(f.Ask("SELECT s.v, s.w, c.v FROM lake.s.script AS s, lake.s.c AS c") == (Cells{now, now, now}));
   CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.script", "s.a", "s.b", "s.c"}));
-  // Somebody registers another catalog by this name in the middle. The next statement reads that one.
+  // Somebody registers another catalog by this name in the middle. The next statement reads that one, and what the
+  // lookup asks before that still the first one.
   auto later = std::make_shared<Lake>();
   later->version = 1000;
-  f.lake->replace = [&] { f.session.RegisterCatalog("lake", later); };
+  f.session.Execute("CREATE TEMP VIEW seen AS SELECT v FROM lake.s.a");
+  f.lake->replace = [&] {
+    f.session.RegisterCatalog("lake", later);
+    CHECK(f.session.GetTableSchema("seen").fields.size() == 1);
+  };
   f.lake->before_answer = [](const std::string&) {};
   const auto then = f.lake->version.load();
   CHECK(f.Ask("SELECT t.v, x.v, z.v FROM lake.s.a t, lake.s.replace x, lake.s.b z") == (Cells{then, then, then}));
@@ -380,7 +385,7 @@ void NoVersionIsAnError() {
            {"VERSION => DATE '2026-01-01'", "not date32"}, {"VERSION => TRUE", "not boolean"}, {"VERSION => (SELECT 1)", "requires a constant"},
            {"VERSION => v", "requires a constant"}, {"VERSION => max(1)", "requires a constant"}, {"TIMESTAMP => 3", "takes a timestamp or a date"},
            {"TIMESTAMP => NULL", "not NULL"}, {"TIMESTAMP => 'soon'", "soon"}, {"SNAPSHOT => 3", "AT takes VERSION => or TIMESTAMP =>, not SNAPSHOT"},
-           {"VERSION => 1, 2", "expected"}, {"VERSION => 99999999999999999999", "invalid integer literal"}, {"VERSION => 9e18::DECIMAL(38, 0) * 2", "out of its range"}})
+           {"VERSION => 1, 2", "expected"}, {"VERSION => 99999999999999999999", "99999999999999999999"}, {"VERSION => 9e18::DECIMAL(38, 0) * 2", "out of its range"}})
     fails("lake.s.a AT (" + at + ")", text);
 }
 

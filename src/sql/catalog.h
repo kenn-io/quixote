@@ -327,9 +327,8 @@ namespace quixote::sql {
 void CheckFunctionName(const Session& session, const std::string& name);
 // Fails unless SQL could call `function`, apart from its name.
 void CheckTableFunction(const std::string& name, const TableFunction& function);
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement,
-                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
-                                  bool is_temp);
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& statement, detail::CatalogSnapshot snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp);
 // The same for a list of tables, which must not ask the host. A view that reads a host catalog or a table
 // function does not plan without it, so this throws, and the caller lists it with the columns from its creation.
 Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
