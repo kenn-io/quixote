@@ -3,13 +3,17 @@
 #include "batches_source.h"
 #include "query.h"
 #include "runtime_factory.h"
+#include "runtime.h"
 #include "spill.h"
+#include "stored_rows.h"
 #include "test_platform.h"
 #include "utf8.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <iterator>
+#include <mutex>
 #include <numeric>
 
 using namespace quixote;
@@ -241,6 +245,55 @@ void ManySmallBatches() {
   CHECK(runtime->stats().total_spilled_bytes > 0);
 }
 
+// The rows take half of the limit, and what is left is enough for a thread. Disk would only cost time.
+void RowsThatFitStayInMemory() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 8 << 20);
+  const auto rows = session.Sql("WITH p AS (SELECT x, lpad(CAST(x AS VARCHAR), 100, '-') AS t FROM n LIMIT 40000) "
+                                "SELECT sum(length(t)) AS s FROM p UNION ALL SELECT sum(x) FROM p", {{"n", Numbers(session)}}).Collect();
+  CHECK(Values(rows) == (std::vector<Cell>{kRows * 100, kRows * (kRows - 1) / 2}));
+  CHECK(!runtime->stats().total_spilled_bytes);
+}
+
+// A thread adds rows and then asks the store to take them. If another one is in there, which may have looked before, the
+// first one goes on. So the other one has to look again, or nobody takes these rows.
+void AMissedContextIsMadeUpFor() {
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 1 << 20);  // too little to leave the rows in the channel
+  const auto rows = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  const auto store = StoreRows(rows, part, schema, 2);
+  std::atomic<int> returned{0};
+  std::array<InvokeResult, 2> results{};
+  std::unique_lock channel(rows->mutex);
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto result = store(state, index);  // the first one waits for the lock of the channel in there
+    results[returned.fetch_add(1)] = result;
+    returned.notify_all();
+    return InvokeResult::Finished;
+  }, {}, {}, 2);
+  returned.wait(0);
+  channel.unlock();
+  query->Wait();
+  CHECK(returned == 2 && results[0] == InvokeResult::Waiting && results[1] == InvokeResult::Ready);
+}
+
+// Four threads of two readers have each read frames of 512 KiB. They must not keep the last one for the rest of the query.
+void AReaderLetsGoOfItsLastRows() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session unlimited(runtime, 48 << 20);
+  const auto texts = unlimited.Sql("SELECT x, lpad(CAST(x AS VARCHAR), 500, '-') AS t FROM n", {{"n", Numbers(unlimited)}}).Collect();
+  Session session(runtime, 16 << 20);
+  auto stream = session.Sql("WITH p AS (SELECT t FROM texts LIMIT 40000) "
+                            "SELECT n.x, a.m, b.m FROM n, (SELECT count(t) AS m FROM p) AS a, (SELECT max(length(t)) AS m FROM p) AS b",
+                            {{"n", Numbers(session)}, {"texts", session.FromTable(texts)}}).Stream();
+  CHECK(stream.Next());
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.working_live_bytes < 2 << 20);
+}
+
 // The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
 void TheLastReaderFreesTheRows() {
   const Directory directory;
@@ -261,6 +314,9 @@ int main() {
   AFullDiskIsNoError();
   HalfOfTheRoomIsForOthers();
   RowsOfAHostFunctionCount();
+  RowsThatFitStayInMemory();
+  AMissedContextIsMadeUpFor();
+  AReaderLetsGoOfItsLastRows();
   TheLastReaderFreesTheRows();
   ManySmallBatches();
   CancelledWhileTheRowsAreOnDisk();

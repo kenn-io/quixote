@@ -1059,7 +1059,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // unfiltered batch, in however many small batches that takes.
         slot = ordered_.FreeSlot(index, filtered_ ? locals_.size() * uint64_t{32768} : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
-        bool full = !ahead_ && ordered_.full(output_->Count() + in_flight);
+        bool full = !ahead_ && ordered_.full(output_->Unread() + in_flight);
         if (ahead_ && scan_) {
           const auto next = scan_->NextOrdinal(index);
           // This context has read its last rows, or the consumer stops before it gets to the next ones.
@@ -1071,7 +1071,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // With little memory left there are no more batches than contexts, as in a scan that does not read
           // ahead. But the rows whose turn comes next always go on.
           full = !filtered_ && next && *next != ordered_.next() && !HasRoom() &&
-                 ordered_.count() + output_->Count() + in_flight >= locals_.size();
+                 ordered_.count() + output_->Unread() + in_flight >= locals_.size();
         }
         if (slot == SIZE_MAX || full) {
           ordered_waiting_ = true;
@@ -1427,7 +1427,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
         else if (output_->keeps_rows)
-          result = OwnIfRoom(budget_, resource_.get(), std::move(*result), locals_.size());
+          result = OwnIfRoom(budget_, resource_.get(), std::move(*result), output_->copying);
       }
     }
     if (held_) {
@@ -5745,15 +5745,12 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     if (spill_enabled && !round && !part->in_memory) {
       auto rows = Channel(output->profiler);
       rows->keeps_rows = true;
-      if (contexts > 1 && limit / contexts >= (64U << 20)) {
-        rows->max_buffered = std::min<size_t>(contexts, 32);
-        rows->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
-      }
+      rows->max_buffered = std::max<size_t>(64, 2 * contexts);
       const auto begin = stages->size();
       AppendStages(*stages, producer.input, producer.plan, rows, false, contexts, limit, {}, spill_enabled);
       part->output->op = rows->op;
       rows->consumer = stages->size();
-      stages->push_back({StoreRows(rows, part, producer.plan->schema), part->output, begin});
+      stages->push_back({StoreRows(rows, part, producer.plan->schema, contexts), part->output, begin});
     } else {
       AppendStages(*stages, producer.input, producer.plan, part->output, true, contexts, limit, {}, spill_enabled);
     }
@@ -5829,7 +5826,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         StopUnreadParts(*stages);
         query.Wake();
       }
-      const bool published = !last && stage.output->sink_wake.exchange(false);
+      // A stage that keeps all rows can take them later. Contexts ask it whenever they look for work.
+      const bool published = !last && stage.output->sink_wake.exchange(false) && !stage.output->keeps_rows;
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();

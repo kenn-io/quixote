@@ -75,6 +75,8 @@ struct OutputState {
   // The channel mutex protects batch and extra. Only consumers using TakeBatch
   // enable max_buffered > 1, and all buffered batches retain their working charge.
   size_t Count() const noexcept { return size_t(batch.has_value()) + extra_count; }
+  // The batches that the producer is ahead of the next stage. One that keeps all rows can leave them here.
+  size_t Unread() const noexcept { return keeps_rows ? 0 : Count(); }
   bool Full() const noexcept {
     if (!batch) return false;
     return Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
@@ -137,8 +139,9 @@ struct OutputState {
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
-  // The next stage keeps all batches. See OwnIfRoom.
+  // The next stage keeps all batches. See OwnIfRoom, which counts in `copying` the bytes that contexts copy now.
   bool keeps_rows = false;
+  std::atomic<uint64_t> copying{0};
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
