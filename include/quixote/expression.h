@@ -232,6 +232,8 @@ class QUIXOTE_EXPORT Expr {
   std::shared_ptr<const detail::ExprNode> node_;
 };
 QUIXOTE_EXPORT Expr StructPack(std::vector<std::pair<std::string, Expr>> fields);
+// A list of these values in each row. No values give an empty list of Int32, which a cast makes any other.
+QUIXOTE_EXPORT Expr ListPack(std::vector<Expr> values);
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);
