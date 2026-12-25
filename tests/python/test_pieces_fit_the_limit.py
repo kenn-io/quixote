@@ -28,6 +28,14 @@ def table():
     ("SELECT m * 2 AS a, m + u AS b FROM p", 3),
     ("SELECT sum(u), sum(k * 2), sum(m * 3), sum(length(upper(t))) FROM p", 1),
     ("SELECT count(*) FROM p WHERE k % 7 > 0 AND t > 'a text of a usual length 5'", 1),
+    # Each step has its own places. With one in each, none may wait for another one.
+    ("SELECT a.u, upper(a.t) AS t, b.v FROM p AS a JOIN (SELECT u, upper(v) AS v FROM p WHERE u % 50 = 0) AS b "
+     "ON a.u = b.u WHERE a.k % 3 > 0", 3),
+    ("WITH c AS (SELECT u, upper(t) AS t FROM p WHERE k % 9 = 0 LIMIT 15000) "
+     "SELECT x.u, y.t FROM c AS x JOIN c AS y ON x.u = y.u WHERE length(x.t) > 5", 8),
+    ("SELECT u, upper(t) AS t FROM p WHERE k % 5 > 0 ORDER BY k LIMIT 20", 2),
+    ("SELECT u, upper(t) AS t FROM p WHERE k % 5 > 0 LIMIT 90000", 2),
+    ("SELECT upper(t) AS t FROM p WHERE k % 5 > 0 UNION ALL SELECT upper(v) FROM p WHERE u % 3 = 0", 3),
 ])
 def test_many_threads_fit(query, limit):
     with make_runtime(cpu_threads=16) as runtime:

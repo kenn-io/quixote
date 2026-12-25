@@ -1776,14 +1776,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t PieceRows() const {
     if (!tight_) return kPieceRows;
     const auto fit = shared_bytes_ / RowBytes();
-    if (!plan_->aggregate) return std::clamp<uint64_t>(fit, 64, kPieceRows);
+    if (!plan_->aggregate) {
+      // If later rows are longer, more contexts can be at work than there are places now. They take fewer rows.
+      const auto taken = places_taken_.load(std::memory_order_relaxed);
+      return std::clamp<uint64_t>(fit / std::max<uint64_t>(taken, 1), 64, kPieceRows);
+    }
     return std::clamp<uint64_t>(fit / context_count_, std::clamp<uint64_t>(fit, 64, 1024), kPieceRows);
   }
   // Whether this context may take rows. Once it may, it always can: rows that wait for its own may be ready. At the
   // end of the input each context has to see that there are no more.
   bool MayTakeRows(Local& local) {
     if (!tight_ || local.takes_rows || finished_inputs_.load(std::memory_order_acquire)) return true;
-    const auto places = shared_bytes_ / RowBytes() / PieceRows();
+    const auto places = shared_bytes_ / RowBytes() / (plan_->aggregate ? PieceRows() : kPieceRows);
     auto taken = places_taken_.load(std::memory_order_relaxed);
     do {
       if (taken && taken >= places) return false;
