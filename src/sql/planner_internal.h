@@ -387,10 +387,11 @@ bool IsPlainName(std::string_view name);
 
 // Functions of the host in FROM (implemented in table_functions.cc). The function by this name, or null.
 std::shared_ptr<const detail::HostTableFunction> FindTableFunction(const PlannerState& st, std::string_view name);
-// The arguments of the call `ref`, of the types that `function` declares. Nothing if one depends on
-// a parameter without a value, whose type is then recorded.
-std::optional<std::vector<Value>> TableFunctionArguments(PlannerState& st, const std::string& name,
-                                                         const TableFunction& function, const TableRefAst& ref);
+// The arguments of the call `ref` in the order and of the types that `function` declares, whether the call
+// gives them by position or by name. Nothing if one depends on a parameter of the statement without a value,
+// whose type is then recorded.
+std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, const std::string& name,
+                                                              const TableFunction& function, const TableRefAst& ref);
 
 // A SELECT while it is planned, for the subqueries in it.
 struct PlannedSelect {
