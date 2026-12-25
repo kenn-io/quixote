@@ -106,7 +106,8 @@ Sort and join by a scalar key to carry nested data through a query.
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
-limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+limit. Values that exceed it only together mostly go into several batches. If they
+get into one array, both casts fail.
 Casts between text and binary types keep the bytes, as in Arrow. A cast to text
 raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
 A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
