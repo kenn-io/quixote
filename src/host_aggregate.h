@@ -38,9 +38,11 @@ PreparedPipeline MakeHostGroupPipeline(std::shared_ptr<Input> input, std::shared
 struct HostGroupSettings {
   uint64_t batch_rows = 0;    // The most rows in one update.
   uint64_t result_bytes = 0;  // The size of the results that a finish is meant to give.
+  uint64_t first_groups = 0;  // How many groups the first finish of a part is about.
   int merge_in_pairs = 0;     // Whether to merge as for a few groups (1) or as for many (-1).
-  // Called with "empty" when the last context has left the step, before it looks whether the step has ended, with
-  // "left" after that, and with "stopped" when nobody needs more results.
+  // Called with "in" when a context has found that the query goes on, or with "last" if there are no more batches
+  // then. With "empty" when the last context has left the step, before it looks whether the step has ended, with
+  // "out" after that and at the end of any other visit, and with "stopped" when nobody needs more results.
   std::function<void(std::string_view)> on_visit;
 };
 inline thread_local HostGroupSettings host_group_settings;

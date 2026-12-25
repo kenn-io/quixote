@@ -396,6 +396,65 @@ void StopsEarly() {
   CHECK(f.host.finishes < 6000);
 }
 
+// Three large batches, and then an end that waits for `before_end`.
+struct LateEnd : BatchSource {
+  explicit LateEnd(std::function<void()> before_end) : before_end(std::move(before_end)) {}
+  const Schema& schema() const override { return kResult; }
+  std::optional<Batch> Next() override {
+    if (batches++ < 3) return FixtureBatch(kResult, {Cells(32768, 1)});
+    before_end();
+    return {};
+  }
+  void RequestCancel() noexcept override {}
+  std::function<void()> before_end;
+  int batches = 0;
+};
+
+// A cancel stops a thread that makes the states of a group, so the second call has none. Another thread has seen
+// before that the query goes on. When it finds that all rows are read, it must not merge what is missing.
+void CancelBeforeTheMerge() {
+  // Which of the two comes first in the merge differs from run to run.
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    Fixture f;
+    detail::host_group_settings = {.merge_in_pairs = attempt % 5 ? 1 : -1};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread::id first, second;
+    bool held = false, cancelled = false;
+    f.session.RegisterQuery("source", f.session.FromSource(std::make_shared<LateEnd>([&] {
+      std::unique_lock lock(mutex);
+      changed.wait(lock, [&] { return second != std::thread::id{}; });
+    })));
+    detail::host_group_settings.on_visit = [&](std::string_view what) {
+      std::unique_lock lock(mutex);
+      const auto self = std::this_thread::get_id();
+      if (what == "last" && !held) {
+        held = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return cancelled; });
+      }
+      if (what == "out" && self == second && held) cancelled = true;
+      changed.notify_all();
+    };
+    f.host.on_call = [&](const std::string& name) {
+      std::unique_lock lock(mutex);
+      const auto self = std::this_thread::get_id();
+      if (name == "create" && first == std::thread::id{}) first = self;
+      if (name == "create" && self != first && second == std::thread::id{}) {
+        second = self;
+        changed.notify_all();
+        changed.wait(lock, [&] { return held; });
+        lock.unlock();
+        f.session.Cancel();
+      }
+    };
+    (void)ErrorOf([&] { (void)f.Run("SELECT acme_sum(result), acme_sum(result + 1) FROM source", 2); }, ErrorCode::Cancelled);
+    CHECK(cancelled);
+    f.host.on_call = {};
+    f.CheckEmpty();
+  }
+}
+
 // After a cancel, the host is not asked for the results of the next aggregate, nor for thousands of states.
 void CancelStopsTheCalls() {
   for (const std::string where : {"create", "finish"}) {
@@ -483,7 +542,7 @@ void ALimitWaitsForTheLastThread() {
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
       if (what == "stopped") stopped = true;
-      if (what == "left" && self == leaving) left = true;
+      if (what == "out" && self == leaving && stopped) left = true;
       if (what == "empty" && reading.size() > 1 && !stopped && leaving == std::thread::id{}) {
         leaving = self;
         changed.wait(lock, [&] { return stopped; });
@@ -598,7 +657,7 @@ Batch TextResult(size_t rows, size_t length) {
 // When the copy of a result does not fit, Quixote asks for fewer groups at a time, and for some of them again.
 // An error of the host is final, also one about memory.
 void ResultsAreAskedForAgain() {
-  Fixture f(3 << 20);
+  Fixture f(256 << 10);
   std::atomic<size_t> asked{0}, most{0};
   auto text = Aggregate<int>{
       .arguments = {Type::Int64},
@@ -609,14 +668,15 @@ void ResultsAreAskedForAgain() {
       .finish = [&](AggregateStates<const int> states) {
         asked += states.size();
         most = std::max(most.load(), states.size());
-        return TextResult(states.size(), 10000);
+        return TextResult(states.size(), 8000);
       },
   };
   f.session.RegisterAggregate("acme_text", text);
-  detail::host_group_settings = {.result_bytes = 1 << 30, .merge_in_pairs = 1};
-  const auto rows = f.Run("SELECT count(*), sum(length(r)) FROM (SELECT id % 1000, acme_text(x) AS r FROM t GROUP BY 1)", 1);
-  CHECK(Read(rows, true) == (Rows{{1000, 10000000}}));
-  CHECK(asked > 1000 && most > 100);
+  // The first range has all groups, and their results take twice the memory of the query.
+  detail::host_group_settings = {.result_bytes = 1 << 20, .first_groups = 64};
+  const auto rows = f.Run("SELECT count(*), sum(length(r)) FROM (SELECT id % 64, acme_text(x) AS r FROM t GROUP BY 1)", 1);
+  CHECK(Read(rows, true) == (Rows{{64, 512000}}));
+  CHECK(asked > 64 && most == 64);
 
   std::atomic<int> refused{0};
   text.finish = [&](AggregateStates<const int>) -> Batch {
@@ -699,7 +759,7 @@ int main(int argc, char** argv) {
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
       {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
-      {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
+      {"CancelBeforeTheMerge", CancelBeforeTheMerge}, {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
       {"ALimitEndsTheStates", ALimitEndsTheStates}, {"ALimitWaitsForTheLastThread", ALimitWaitsForTheLastThread},
       {"StopsEarly", StopsEarly},
       {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},

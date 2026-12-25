@@ -155,6 +155,7 @@ class HostGroupStep {
     const Visit visit(*this);
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (Ended()) return InvokeResult::Finished;
+    if (settings_.on_visit) settings_.on_visit(input_->channel->finished ? "last" : "in");
     std::call_once(started_, [&] { memory_.emplace(query.budget(), step_); });
     auto& context = contexts_[index];
     switch (phase_.load(std::memory_order_acquire)) {
@@ -180,12 +181,13 @@ class HostGroupStep {
     Visit(const Visit&) = delete;
     Visit& operator=(const Visit&) = delete;
     ~Visit() {
-      if (--step_.visits_) return;
       const auto& tell = step_.settings_.on_visit;
-      if (tell) tell("empty");
-      size_t none = 0;
-      if (step_.Ended() && step_.visits_.compare_exchange_strong(none, kClosed)) step_.Release();
-      if (tell) tell("left");
+      if (!--step_.visits_) {
+        if (tell) tell("empty");
+        size_t none = 0;
+        if (step_.Ended() && step_.visits_.compare_exchange_strong(none, kClosed)) step_.Release();
+      }
+      if (tell) tell("out");
     }
 
    private:
@@ -233,7 +235,7 @@ class HostGroupStep {
     // The part of all groups that it puts together and hands out.
     std::unique_ptr<Groups> part;
     size_t number = 0, next_source = 0, sources = 0, merged = 0;
-    size_t published = 0, range = 64;
+    size_t published = 0, range = 0;
     std::optional<Batch> ready;
   };
 
@@ -276,6 +278,9 @@ class HostGroupStep {
     }
     if (wake) query.Wake();
     if (all_read) {
+      // A context that leaves its batch because the query ends can leave groups without states. It has seen that
+      // before it stopped reading, so this context sees it too.
+      if (query.IsTerminal()) return InvokeResult::Cancelled;
       PlanMerge(query);
       query.Wake();
       return InvokeResult::Ready;
@@ -447,6 +452,7 @@ class HostGroupStep {
       const bool whole = whole_ != nullptr;
       context.part = whole ? std::move(whole_) : MakeGroups();
       context.sources = whole ? 0 : sources_.size();
+      context.range = settings_.first_groups ? settings_.first_groups : 64;
       return {};
     }
     auto& pile = (*piles_)[context.pile];
