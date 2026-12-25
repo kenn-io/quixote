@@ -607,6 +607,14 @@ struct GroupOutput {
 
 bool IsLong(const Type& type) { return type.has_byte_offsets() || type.is_nested(); }
 
+bool MakesLongValues(const BoundExpr& expr) {
+  CheckStack();
+  if (expr.op != Op::Column && expr.op != Op::Literal && IsLong(expr.type)) return true;
+  for (const auto* part : {expr.left.get(), expr.right.get(), expr.otherwise.get()})
+    if (part && MakesLongValues(*part)) return true;
+  return std::ranges::any_of(expr.fields, [](const auto& field) { return MakesLongValues(*field); });
+}
+
 // Adds up `length` of all columns with long values that an expression reads.
 template <class Length>
 uint64_t LongBytes(const BoundExpr& expr, const Length& length) {
@@ -638,12 +646,17 @@ RowGuess GuessRow(const BoundPlan& plan, const Length& length) {
     // A filter gathers the columns that it hands on. While a context makes a batch, the last one is still on its way.
     if (!plan.aggregate && (computed || !plan.predicates.empty())) guess.made += 2 * (width + (IsLong(value->type) ? text : 0));
   }
-  if (!plan.predicates.empty()) guess.scratch += 12;  // the selection and a value to test
   return guess;
 }
 // Before the first rows. Few texts are longer.
-RowGuess GuessRow(const BoundPlan& plan) {
-  return GuessRow(plan, [](const BoundExpr&) { return uint64_t{256}; });
+constexpr auto kGuessLength = [](const BoundExpr&) { return uint64_t{256}; };
+
+// About what the filter takes for each row that it reads: the selection, and the values that it computes.
+uint64_t FilterRowBytes(const BoundPlan& plan) {
+  uint64_t computed = 8;
+  for (const auto& predicate : plan.predicates)
+    if (MakesLongValues(*predicate)) computed = 16 + LongBytes(*predicate, kGuessLength);
+  return plan.predicates.empty() ? 0 : 4 + computed;
 }
 
 class Pipeline : public std::enable_shared_from_this<Pipeline> {
@@ -679,10 +692,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                     !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
-        context_count_(contexts), guess_row_bytes_(GuessRow(*plan_).bytes()),
-        // With long texts a row can take more than the guess.
-        tight_(guess_row_bytes_ && RowsShare() / output_->making->steps / contexts /
-               (guess_row_bytes_ >= 256 ? 4 * guess_row_bytes_ : guess_row_bytes_) < kPieceRows),
+        context_count_(contexts), guess_row_bytes_(GuessRow(*plan_, kGuessLength).bytes()), filter_row_bytes_(FilterRowBytes(*plan_)),
+        // With long texts a row can take more than the guess. Positions of rows are few bytes, and refer to a whole range.
+        tight_(guess_row_bytes_ && !plan_->emit_row_position && RowsShare() / output_->making->steps / contexts /
+               ((guess_row_bytes_ >= 256 ? 4 * guess_row_bytes_ : guess_row_bytes_) + filter_row_bytes_) < kPieceRows),
+        makes_parts_(tight_ && !plan_->aggregate), part_bytes_seen_(std::min(PartBytes(), kPieceRows * guess_row_bytes_)),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), replay_(std::move(replay)) {
@@ -1085,9 +1099,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, scan_ahead_ ? locals_.size() * uint64_t{32768} : 0);
+        // With little memory there is room for one batch of each.
+        slot = ordered_.FreeSlot(index, scan_ahead_ && !makes_parts_ ? locals_.size() * uint64_t{32768} : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
-        if (slot == SIZE_MAX || ordered_.full(output_->Count() + in_flight)) {
+        if (slot == SIZE_MAX || (!locals_[index].rest.any && ordered_.full(output_->Count() + in_flight))) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
           return InvokeResult::Waiting;
@@ -1095,19 +1110,21 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       // Batches still in flight finish before an early end of input counts.
       if (eof_ && Page() && (scan_ || (replay_ && !spillable))) return InvokeResult::Waiting;
-      if (!spillable && !eof_ && !MayTakeRows(locals_[index])) return InvokeResult::Waiting;
-      if (scan_) {
+      if (!spillable && !eof_ && !MayTakeRows(query, locals_[index])) return InvokeResult::Waiting;
+      if (locals_[index].rest.any) {
+        // It has taken its rows already and still counts as active.
+      } else if (scan_) {
         if (locals_[index].finished) return InvokeResult::Waiting;
       } else if (replay_ && !spillable) {
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
         const bool ended = eof_;
-        work = Acquire<spillable>(query, remaining, wake_after_lock);
-        // Contexts that may not take rows wait for the end.
-        if (tight_ && eof_ && !ended) {
-          ReserveBytes(0);
-          wake_after_lock = true;
+        work = Acquire<spillable>(query, index, remaining, wake_after_lock);
+        if (tight_ && eof_) {
+          StopTaking(query, index);
+          // Contexts that may not take rows wait for the end.
+          if (!ended) wake_after_lock = true;
         }
         if (!work) {
           if (eof_ && active_ == 0) {
@@ -1130,7 +1147,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           return InvokeResult::Ready;
         }
       }
-      ++active_;
+      if (!locals_[index].rest.any) ++active_;
     }
 
     std::optional<ProfileScope> work_phase;
@@ -1153,8 +1170,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       const auto& batch = batches[ordinal];
       work.emplace(Work{batch, 0, batch.num_rows()});
-      slice_ordinal = ordinal;
-      slice_extent = 1;
+      // A batch can become several ones, so there have to be enough ordinals.
+      slice_ordinal = makes_parts_ ? ordinal << 32 : ordinal;
+      slice_extent = makes_parts_ ? uint64_t{1} << 32 : 1;
     }
 
     auto& local = locals_[index];
@@ -1162,7 +1180,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool reduced = false;
     uint64_t reduction_rows = 0;
     uint64_t filter_input = 0;
-    if (scan_ && spillable && spill_->tails[index].rows) {
+    const bool resumes = local.rest.any;
+    if (auto* const held = resumes && held_ ? &(*held_)[index] : nullptr; held && held->due) {
+      StateLock lock(*this);
+      HandOn(query, slot, *held, SIZE_MAX, lock, false);
+      return InvokeResult::Ready;
+    }
+    if (resumes) {
+      auto& rest = local.rest;
+      columns = rest.columns;
+      begin = rest.begin;
+      count = rest.count;
+      selection = rest.selection;
+      hydrated_compacted = rest.compacted;
+      slice_ordinal = rest.ordinal;
+      slice_extent = rest.extent;
+      end_of_group = rest.end_of_group;
+      remaining = 0;
+    } else if (scan_ && spillable && spill_->tails[index].rows) {
       const auto tail = std::exchange(spill_->tails[index], {});
       columns = tail.columns;
       begin = tail.begin;
@@ -1248,10 +1283,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             local.finished = true;
             const auto finished = ++finished_inputs_;
             if (finished == locals_.size()) eof_ = true;
-            if (finished == 1 && tight_) {
-              ReserveBytes(0);
-              wake_all = true;
-            }
+            if (finished == 1 && tight_) wake_all = true;  // See MayTakeRows.
           }
           if (eof_ && !active_) wake_all = true;
           if (!wake_all && ordered_waiting_ && !plan_->aggregate) {
@@ -1259,6 +1291,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             wake_all = true;
           }
         }
+        if (next.status == ScanStatus::Finished) StopTaking(query, index);
         if (wake_all) query.Wake();
         if (next.status == ScanStatus::Yield) {
           scan_work.read_bytes = 0;
@@ -1337,7 +1370,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         remaining = 0;
       }
     }
-    if (!scan_) {
+    if (!scan_ && !resumes) {
       columns = Columns(work->input);
       begin = work->begin;
       count = filter_input = work->count;
@@ -1354,7 +1387,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!plan_->predicates.empty()) selection = selected;
       }
     }
-    if (output_->op) {
+    if (output_->op && !resumes) {
       const auto n = reduced ? reduction_rows : selection ? selection->size() : count;
       if (!scan_ && output_->filter_op && filter_input) {
         output_->filter_op->Input(filter_input);
@@ -1362,6 +1395,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (n) output_->op->Input(n);
     }
+    // Rows from a channel or a stream are cut before that, see Acquire.
+    if (makes_parts_ && (scan_ || replay || resumes) &&
+        !Cut(query, index, columns, begin, count, selection, hydrated_compacted, slice_ordinal, slice_extent, end_of_group,
+             replay ? std::optional(work->input) : std::nullopt)) return InvokeResult::Waiting;
     std::optional<Batch> result;
     const bool flush_first = spillable && groups_.size() == 1 && std::exchange(spill_->flush_first, false);
     if (choice_) {
@@ -1456,10 +1493,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
     }
-    if (!spillable)
-      MeasureRows(query, local, before - remaining, selection ? selection->size() : count, result ? &*result : nullptr, columns, begin, count);
+    if (!spillable && !reduced) MeasureRows(local, before - remaining, selection ? selection->size() : count, columns, begin, count);
+    if (makes_parts_ && result) MeasureBatch(query, local, *result, columns);
     if (held_) {
-      HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
+      HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group, !local.rest.any);
       return InvokeResult::Ready;
     }
     bool wake_all = false;
@@ -1583,7 +1620,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
 #endif
       if (!plan_->aggregate) {
-        if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
+        if (scan_ || replay || resumes) ordered_.Reserve(slot, slice_ordinal, slice_extent);
         ordered_.Publish(slot, std::move(result));
         if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
           ordered_waiting_ = false;
@@ -1592,7 +1629,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
-      --active_;
+      if (!local.rest.any) --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
       if (!scan_ || (eof_ && !active_)) wake_all = true;
@@ -1654,7 +1691,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (gathered && gathered->publishing) {
       const auto result = PublishGathered(*gathered);
       if (result != InvokeResult::Ready || !gathered->ended) return result;
-      return FinishDirectInput(query, local);
+      return FinishDirectInput(query, index);
     }
     if (local.finished) {
       if (finished_inputs_.load(std::memory_order_acquire) < locals_.size()) return InvokeResult::Waiting;
@@ -1669,99 +1706,119 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       output_->Notify();
       return InvokeResult::Finished;
     }
-    if (!MayTakeRows(local)) return InvokeResult::Waiting;
-    std::optional<ProfileScope> work_phase;
-    if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
-      scan_work.runtime_filters = runtime_filters_;
-      scan_work.fused_reduction = false;
-      scan_work.filter_plan = plan_.get();
-      scan_work.scratch = &local.scratch;
-      scan_work.selection = &local.selection;
-    }
-    if (output_->scan_op) work_phase.emplace(output_->scan_op);
-    auto next = NextScanned(query, index, remaining, scan_work);
-    if (work_phase) {
-      if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
-      else work_phase.reset();
-    }
-    if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
-      scan->Input(next.rows);
-      if (output_->filter_op) scan->Output(next.rows);
-    }
-    if (next.status == ScanStatus::Skipped) {
-      if (output_->filter_op) output_->filter_op->Input(next.rows);
-      remaining -= std::min(remaining, next.rows);
-      return InvokeResult::Ready;
-    }
-    if (next.status != ScanStatus::Ready) {
-      if (next.status == ScanStatus::Finished) {
-        if (gathered && !gathered->batches.empty()) {
-          gathered->ended = true;
-          if (const auto result = PublishGathered(*gathered); result != InvokeResult::Ready) return result;
-        }
-        return FinishDirectInput(query, local);
-      }
-      if (next.status == ScanStatus::Yield) {
-        scan_work.read_bytes = 0;
-        return InvokeResult::Ready;
-      }
-      return InvokeResult::Waiting;
-    }
-    if (!next.rows || next.rows > remaining)
-      throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
-    uint64_t count = next.rows;
-    const uint64_t taken = next.rows, filter_input = next.rows;
-    std::span<const Column> columns = next.columns;
+    const bool resumes = local.rest.any;
+    if (!resumes && !MayTakeRows(query, local)) return InvokeResult::Waiting;
+    std::span<const Column> columns;
     Selection selection;
     std::optional<std::span<const uint32_t>> source_rows;
-    bool hydrated_compacted = false;
-    remaining -= count;
-    if (next.selection || !plan_->predicates.empty()) {
-      const auto selected = next.selection ? *next.selection :
-          SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
-      source_rows = selected;
-      const auto hydrated = [&] {
-        ProfileScope scan(output_->scan_op);
-        return scan_->Hydrate(index, count, selected);
-      }();
-      columns = hydrated.columns;
-      hydrated_compacted = hydrated.compacted;
-      if (hydrated.compacted) count = selected.size();
-      else selection = selected;
-      if (!payload_filters_.empty()) {
-        const auto tested = selection ? selection->size() : count;
-        selection = SelectPayload(columns, count, selection, local.payload_rows);
-        if (auto* scan = output_->scan_op) {
-          ProfileSlot::Add(scan->op.runtime_filter_rows_in, tested);
-          ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, tested - selection->size());
+    bool hydrated_compacted = false, end_of_group = false;
+    uint64_t begin = 0, count = 0, ordinal = 0, extent = 0;
+    std::optional<ProfileScope> work_phase;
+    if (resumes) {
+      const auto& rest = local.rest;
+      columns = rest.columns;
+      begin = rest.begin;
+      count = rest.count;
+      selection = rest.selection;
+      hydrated_compacted = rest.compacted;
+      ordinal = rest.ordinal;
+      extent = rest.extent;
+      remaining = 0;
+      if (output_->op) work_phase.emplace(output_->op);
+    } else {
+      if (!plan_->predicates.empty() || !runtime_filters_.empty() || (output_->cutoff && !output_->cutoff->is_text())) {
+        scan_work.runtime_filters = runtime_filters_;
+        scan_work.fused_reduction = false;
+        scan_work.filter_plan = plan_.get();
+        scan_work.scratch = &local.scratch;
+        scan_work.selection = &local.selection;
+      }
+      if (output_->scan_op) work_phase.emplace(output_->scan_op);
+      auto next = NextScanned(query, index, remaining, scan_work);
+      if (work_phase) {
+        if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
+        else work_phase.reset();
+      }
+      if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
+        scan->Input(next.rows);
+        if (output_->filter_op) scan->Output(next.rows);
+      }
+      if (next.status == ScanStatus::Skipped) {
+        if (output_->filter_op) output_->filter_op->Input(next.rows);
+        remaining -= std::min(remaining, next.rows);
+        return InvokeResult::Ready;
+      }
+      if (next.status != ScanStatus::Ready) {
+        if (next.status == ScanStatus::Finished) {
+          if (gathered && !gathered->batches.empty()) {
+            gathered->ended = true;
+            if (const auto result = PublishGathered(*gathered); result != InvokeResult::Ready) return result;
+          }
+          return FinishDirectInput(query, index);
+        }
+        if (next.status == ScanStatus::Yield) {
+          scan_work.read_bytes = 0;
+          return InvokeResult::Ready;
+        }
+        return InvokeResult::Waiting;
+      }
+      if (!next.rows || next.rows > remaining)
+        throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
+      count = extent = next.rows;
+      ordinal = next.ordinal;
+      const uint64_t filter_input = next.rows;
+      columns = next.columns;
+      remaining -= count;
+      if (next.selection || !plan_->predicates.empty()) {
+        const auto selected = next.selection ? *next.selection :
+            SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
+        source_rows = selected;
+        const auto hydrated = [&] {
+          ProfileScope scan(output_->scan_op);
+          return scan_->Hydrate(index, count, selected);
+        }();
+        columns = hydrated.columns;
+        hydrated_compacted = hydrated.compacted;
+        if (hydrated.compacted) count = selected.size();
+        else selection = selected;
+        if (!payload_filters_.empty()) {
+          const auto tested = selection ? selection->size() : count;
+          selection = SelectPayload(columns, count, selection, local.payload_rows);
+          if (auto* scan = output_->scan_op) {
+            ProfileSlot::Add(scan->op.runtime_filter_rows_in, tested);
+            ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, tested - selection->size());
+          }
         }
       }
+      const auto survivors = selection ? selection->size() : count;
+      if (filter_input && output_->scan_op) {
+        if (output_->filter_op) {
+          output_->filter_op->Input(filter_input);
+          if (survivors) output_->filter_op->Output(survivors);
+        } else if (survivors) output_->scan_op->Output(survivors);
+      }
+      if (output_->op && survivors) output_->op->Input(survivors);
+      if (!survivors) return InvokeResult::Ready;
     }
-    const auto survivors = selection ? selection->size() : count;
-    if (filter_input && output_->scan_op) {
-      if (output_->filter_op) {
-        output_->filter_op->Input(filter_input);
-        if (survivors) output_->filter_op->Output(survivors);
-      } else if (survivors) output_->scan_op->Output(survivors);
-    }
-    if (output_->op && survivors) output_->op->Input(survivors);
-    if (!survivors) return InvokeResult::Ready;
+    if (makes_parts_ && !Cut(query, index, columns, begin, count, selection, hydrated_compacted, ordinal, extent, end_of_group, {}))
+      return InvokeResult::Waiting;
     std::optional<Column> row_positions;
     if (plan_->emit_row_position)
-      row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
+      row_positions.emplace(MakePositionColumn(ordinal, count, source_rows, hydrated_compacted, selection));
     auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
-                          0, count, selection, output_->internal_sink, std::move(row_positions));
-    MeasureRows(query, local, taken, survivors, &result, columns, 0, count);
+                          begin, count, selection, output_->internal_sink, std::move(row_positions));
+    if (makes_parts_) MeasureBatch(query, local, result, columns);
     if (gathered && result.num_rows() < Gathered::small_batch) {
       uint64_t bytes = 0;
       // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
       for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
-      if (bytes < Gathered::max_bytes) {
+      const auto most = makes_parts_ ? std::min(Gathered::max_bytes, PartBytes() / 2) : Gathered::max_bytes;
+      if (bytes < most) {
         gathered->rows += result.num_rows();
         gathered->bytes += bytes;
         gathered->batches.push_back(std::move(result));
         if (gathered->batches.size() < gathered->wanted && gathered->rows < Gathered::max_rows &&
-            gathered->bytes < Gathered::max_bytes) return InvokeResult::Ready;
+            gathered->bytes < most) return InvokeResult::Ready;
         gathered->wanted = std::min(2 * gathered->wanted, Gathered::max_batches);
         return PublishGathered(*gathered);
       }
@@ -1770,11 +1827,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->Full()) {
       pending = std::move(result);
-      ordered_.DirectOrdinal(index) = next.ordinal;
+      ordered_.DirectOrdinal(index) = ordinal;
       return output_->BlockProducer();
     }
     output_->CountOutput(result.num_rows());
-    output_->PushBatch(std::move(result), next.ordinal);
+    output_->PushBatch(std::move(result), ordinal);
     output_->Notify();
     return InvokeResult::Ready;
   }
@@ -1786,86 +1843,198 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::vector<uint32_t> selection, payload_rows;
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
-    uint64_t most_rows = 0;   // that it took at once, see MeasureRows
     bool takes_rows = false;  // see MayTakeRows
+    uint64_t reserved = 0;    // what it takes of the memory for rows
+    // Rows that the filter let pass and that wait for their batch. What they refer to stays until the scan of this
+    // context goes on, or as long as `input`, if they are from a batch.
+    struct Rest {
+      bool any = false, compacted = false, end_of_group = false;
+      std::span<const Column> columns;
+      std::optional<Batch> input;
+      uint64_t begin = 0, count = 0;
+      Selection selection;
+      uint64_t ordinal = 0, extent = 0;  // the source rows that they are from
+    } rest;
     bool finished = false, pruning = false;
   };
 
-  // With a small limit, the steps of the query that hold rows share a part of it. A batch costs about as much to hand on
-  // if it is small, and the order of the rows after a join on disk depends on the batches before it. So neither the
-  // number of contexts nor the memory that is free now changes how many rows one takes at once, only how many of them
-  // take rows. An aggregate hands nothing on until its end.
+  // With a small limit, the steps of the query that hold rows share a part of it. The order of the rows after a join on
+  // disk depends on the batches before it. So how many rows go into a batch follows from the limit and from these rows
+  // alone. How many contexts work and what they have measured only decides which of them have to wait. See CutPart.
   uint64_t RowsShare() const {
     const auto limit = budget_->state()->limit;
     return output_->making->steps == 1 ? limit / 4 * 3 : limit / 2;  // The batches between two steps come on top.
   }
-  uint64_t RowBytes() const {
-    const auto bytes = row_bytes_.load(std::memory_order_relaxed);
-    return bytes ? bytes : guess_row_bytes_;
-  }
+  uint64_t PartBytes() const { return RowsShare() / output_->making->steps / 4; }
+  // How many rows a context takes at once. An ungrouped aggregate hands nothing on, so there it is what fits into the
+  // share of a context. Otherwise the filter needs some bytes for each, and none are needed without one.
   uint64_t PieceRows() const {
     if (!tight_) return kPieceRows;
-    const auto fit = RowsShare() / RowBytes(), part = fit / output_->making->steps;
     // Scans give out ranges of kPieceRows. Powers of two leave no small rest of them.
     const auto rows = [](uint64_t most, uint64_t least) { return std::bit_floor(std::clamp(most, least, kPieceRows)); };
-    if (plan_->aggregate) return rows(part / context_count_, std::clamp<uint64_t>(part, 64, 1024));
-    // If later rows are longer, more contexts can be at work than fit now. They take fewer rows.
-    const auto taken = std::max<uint64_t>(places_taken_.load(std::memory_order_relaxed), 1);
-    // Batches of 8,192 rows cost little more than larger ones. So take that few if it lets four contexts in.
-    return rows(std::min(std::max(part / 4, std::min<uint64_t>(part, 8192)), fit / taken), 64);
-  }
-  // Whether this context may take rows. All contexts that may, in all steps of the query, have to fit into a part of
-  // the limit, but each step has at least one. Once a context may, it always can: rows that wait for its own may be
-  // ready. At the end of the input each context has to see that there are no more.
-  bool MayTakeRows(Local& local) {
-    if (!tight_ || local.takes_rows || finished_inputs_.load(std::memory_order_acquire)) return true;
-    const auto bytes = PieceRows() * RowBytes();
-    auto& all = output_->making->bytes;
-    const auto before = all.fetch_add(bytes, std::memory_order_relaxed);
-    auto taken = places_taken_.load(std::memory_order_relaxed);
-    do {
-      // The room that is left also has to do for the steps that keep rows, such as a join.
-      if (taken && (before + bytes > RowsShare() || budget_->state()->Available() < 4 * bytes)) {
-        all.fetch_sub(bytes, std::memory_order_relaxed);
-        return false;
-      }
-    } while (!places_taken_.compare_exchange_weak(taken, taken + 1, std::memory_order_relaxed));
-    reserved_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-    return local.takes_rows = true;
-  }
-  // Sets what the contexts of this step take together. The sums of all steps wrap, but their total is right.
-  void ReserveBytes(uint64_t bytes) {
-    if (tight_) output_->making->bytes.fetch_add(bytes - reserved_bytes_.exchange(bytes, std::memory_order_relaxed), std::memory_order_relaxed);
+    if (makes_parts_) return plan_->predicates.empty() ? kPieceRows : rows(PartBytes() / filter_row_bytes_, 1024);
+    const auto measured = row_bytes_.load(std::memory_order_relaxed);
+    const auto part = RowsShare() / (measured ? measured : guess_row_bytes_) / output_->making->steps;
+    return rows(part / context_count_, std::clamp<uint64_t>(part, 64, 1024));
   }
 
-  // After a context took `rows` rows, while it still counts as active. The filter let `kept` of them pass, but it can
-  // let all of the next ones pass. So this counts bytes for each row that passed: of the batch that the context made,
-  // and of its scratch space, which stays for the next rows. If only a few passed, the columns that it read tell about
-  // how long the values are, from `begin` on for `count` rows.
-  void MeasureRows(QueryState& query, Local& local, uint64_t rows, uint64_t kept, const Batch* result,
-                   std::span<const Column> input, uint64_t begin, uint64_t count) {
-    if (!tight_ || !kept) return;  // A scan need not have read all columns if no row passed.
-    const auto guess = GuessRow(*plan_, [&](const BoundExpr& expr) -> uint64_t {
+  // The length of the values that an expression reads from its long columns, on average over some rows of the input.
+  RowGuess RowOf(std::span<const Column> input, uint64_t begin, uint64_t count) const {
+    return GuessRow(*plan_, [&](const BoundExpr& expr) -> uint64_t {
       const auto& column = input[expr.column];
       if (!expr.type.has_byte_offsets() || !column.children) return ColumnRangeBytes(expr.type, column, begin, count) / count;
       const auto& entries = *column.children;  // the texts of a dictionary, see Dictionary
       return ColumnRangeBytes(expr.type, entries.columns[0], 0, entries.length) / std::max<uint64_t>(entries.length, 1);
     });
-    auto bytes = 1 + guess.bytes();
-    if (result && kept >= 64) bytes += 2 * ResultBytes(*result, input) / kept - guess.made;
-    if (kept >= rows / 2 && rows >= 1024 && rows >= local.most_rows) {
-      local.most_rows = rows;
+  }
+  // How many of these rows go into the next batch, and what that takes with the scratch space for it.
+  std::pair<uint64_t, uint64_t> CutPart(std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) const {
+    auto rows = selection ? selection->size() : count;
+    for (;; rows -= rows / 2) {
+      const auto first = selection ? selection->front() : begin;
+      const auto end = selection ? (*selection)[rows - 1] + uint64_t{1} : begin + rows;
+      const auto bytes = rows * RowOf(input, first, end - first).bytes();
+      if (bytes <= PartBytes() || rows <= 64) return {rows, bytes};
+    }
+  }
+
+  // What all contexts of the query that make rows take together. If somebody waits for room, a smaller sum wakes them.
+  void Release(QueryState& query, uint64_t bytes) {
+    auto& making = *output_->making;
+    if (bytes) making.bytes.fetch_sub(bytes);
+    if (making.waiting.load() && making.waiting.exchange(false)) query.Wake();
+  }
+  // Sets what a context takes from now on. If there is no room for it, the context has to wait, except if `next`: then
+  // others can wait for its rows, so it always goes on.
+  bool Reserve(QueryState& query, Local& local, uint64_t bytes, bool next) {
+    auto& making = *output_->making;
+    if (bytes <= local.reserved) {
+      Release(query, std::exchange(local.reserved, bytes) - bytes);
+      return true;
+    }
+    const auto more = bytes - local.reserved;
+    const auto fits = [&] {
+      if (making.bytes.fetch_add(more) + more <= RowsShare() || next) return true;
+      making.bytes.fetch_sub(more);
+      return false;
+    };
+    if (!fits()) {
+      making.waiting = true;
+      // Room can have come up before anybody saw that.
+      if (!fits()) return false;
+    }
+    local.reserved = bytes;
+    return true;
+  }
+  // Whether this context may take rows. Once it may, it always can: it can hold a range of the scan whose rows are
+  // next. At the end of the input each context has to see that there are no more.
+  bool MayTakeRows(QueryState& query, Local& local) {
+    if (!tight_ || local.takes_rows || finished_inputs_.load(std::memory_order_acquire)) return true;
+    auto usual = part_bytes_seen_.load(std::memory_order_relaxed);
+    if (!usual) usual = std::min(makes_parts_ ? PartBytes() : UINT64_MAX, PieceRows() * guess_row_bytes_);
+    // The first one always may.
+    const bool first = !takers_.fetch_add(1);
+    if (!Reserve(query, local, usual + FilterBytes(), first)) {
+      takers_.fetch_sub(1);
+      return false;
+    }
+    return local.takes_rows = true;
+  }
+  // After the input of this context has ended.
+  void StopTaking(QueryState& query, size_t index) {
+    if (!tight_) return;
+    GiveWay(query, index);
+    Release(query, std::exchange(locals_[index].reserved, 0));
+  }
+  uint64_t FilterBytes() const { return PieceRows() * filter_row_bytes_; }
+
+  // Without an order, one context at a time may go on without room, so that some always do.
+  bool GoAhead(size_t index) {
+    auto none = SIZE_MAX;
+    return ahead_of_all_.compare_exchange_strong(none, index) || none == index;
+  }
+  void GiveWay(QueryState& query, size_t index) {
+    if (ahead_of_all_.load() != index) return;
+    ahead_of_all_ = SIZE_MAX;
+    Release(query, 0);
+  }
+
+  // Cuts off the rows for the next batch of a context, and keeps the others as its `rest`. Returns false if there is no
+  // room for the batch. Then it keeps all of them, and the context waits. `input` owns the columns, if not the scan.
+  bool Cut(QueryState& query, size_t index, std::span<const Column> columns, uint64_t& begin, uint64_t& count,
+           Selection& selection, bool compacted, uint64_t& ordinal, uint64_t& extent, bool& end_of_group,
+           std::optional<Batch> input) {
+    auto& local = locals_[index];
+    auto& rest = local.rest;
+    if (!rest.any) rest.input = std::move(input);
+    const auto rows = selection ? selection->size() : count;
+    if (!rows) return true;
+    GiveWay(query, index);
+    const auto [part, part_bytes] = CutPart(columns, begin, count, selection);
+    const auto bytes = part_bytes + FilterBytes();
+    bool fits;
+    if (direct_unordered_) {
+      fits = Reserve(query, local, bytes, false) || (GoAhead(index) && Reserve(query, local, bytes, true));
+    } else {
+      StateLock lock(*this);
+      // Rows of this context that it holds back come before these.
+      const auto first = held_ && !(*held_)[index].pieces.empty() ? (*held_)[index].pieces.front().ordinal : ordinal;
+      const bool ordered = ordered_.ordered();
+      fits = Reserve(query, local, bytes, ordered && ordered_.next() == first) ||
+             (!ordered && GoAhead(index) && Reserve(query, local, bytes, true));
+      if (!fits) ordered_waiting_ = true;
+    }
+    if (fits && part == rows) {
+      rest.any = false;
+      return true;
+    }
+    rest.any = true;
+    rest.compacted = compacted;
+    rest.columns = columns;
+    rest.end_of_group = end_of_group;
+    if (!fits) {
+      rest.begin = begin;
+      rest.count = count;
+      rest.selection = selection;
+      rest.ordinal = ordinal;
+      rest.extent = extent;
+      return false;
+    }
+    rest.begin = selection ? begin : begin + part;
+    rest.count = selection ? count : count - part;
+    rest.selection = selection ? Selection(selection->subspan(part)) : std::nullopt;
+    if (selection) selection = selection->first(part);
+    else count = part;
+    end_of_group = false;
+    // For the order it is enough that each part has some of the source rows, and there are at least as many of them.
+    rest.ordinal = ordinal + part;
+    rest.extent = extent - part;
+    extent = part;
+    return true;
+  }
+
+  // What the batch of a context really took. It can be more than the columns of the input tell, if a function makes
+  // long texts.
+  void MeasureBatch(QueryState& query, Local& local, const Batch& batch, std::span<const Column> input) {
+    auto bytes = 2 * ResultBytes(batch, input);
+    for (const auto& slot : local.scratch.slots) bytes += slot.Bytes();
+    if (bytes + FilterBytes() > local.reserved) Reserve(query, local, bytes + FilterBytes(), true);
+    auto most = part_bytes_seen_.load(std::memory_order_relaxed);
+    while (most < bytes && !part_bytes_seen_.compare_exchange_weak(most, bytes, std::memory_order_relaxed)) {}
+  }
+
+  // After a context of an aggregate took `rows` rows, while it still counts as active. The filter let `kept` of them
+  // pass, but it can let all of the next ones pass, so count the scratch space for each of those.
+  void MeasureRows(Local& local, uint64_t rows, uint64_t kept, std::span<const Column> input, uint64_t begin, uint64_t count) {
+    if (!tight_ || makes_parts_ || !kept) return;  // A scan need not have read all columns if no row passed.
+    auto bytes = 1 + RowOf(input, begin, count).bytes();
+    if (kept >= rows / 2 && rows >= 1024) {
       uint64_t scratch = (local.selection.capacity() + local.payload_rows.capacity()) * sizeof(uint32_t);
       for (const auto& slot : local.scratch.slots) scratch += slot.Bytes();
-      bytes += scratch / rows - guess.scratch;
+      bytes = std::max(bytes, scratch / rows);
     }
     auto most = row_bytes_.load(std::memory_order_relaxed);
-    while (most < bytes)
-      if (row_bytes_.compare_exchange_weak(most, bytes, std::memory_order_relaxed)) {
-        ReserveBytes(places_taken_.load(std::memory_order_relaxed) * PieceRows() * RowBytes());
-        if (!most) query.Wake();  // There can be room for more contexts now.
-        break;
-      }
+    while (most < bytes && !row_bytes_.compare_exchange_weak(most, bytes, std::memory_order_relaxed)) {}
   }
 
   // What a batch takes that the columns of the input do not.
@@ -1873,7 +2042,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     uint64_t bytes = 0;
     for (size_t c = 0; c < Columns(result).size(); ++c) {
       const auto& column = Columns(result)[c];
-      if (std::ranges::none_of(input, [&](const auto& in) { return in.values.data() == column.values.data(); }))
+      // A list or a struct has no values of its own.
+      if (std::ranges::none_of(input, [&](const auto& in) {
+            return column.children ? in.children == column.children : in.values.data() == column.values.data();
+          }))
         bytes += ColumnRangeBytes(result.schema().fields[c].type, column, 0, result.num_rows());
     }
     return bytes;
@@ -1937,7 +2109,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Ends a step of a context that holds rows back. It has read `extent` source rows, of which `batch`
   // passed the filter.
   void HoldBack(QueryState& query, size_t slot, Held& held, std::optional<Batch> batch, uint64_t ordinal,
-                uint64_t extent, bool end_of_group) {
+                uint64_t extent, bool end_of_group, bool end_step = true) {
     auto& pieces = held.pieces;
     const uint64_t rows = batch ? batch->num_rows() : 0;
     uint64_t bytes = 0;
@@ -1966,7 +2138,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (count) held.due = last;
     // A range without matches needs no slot for long, and others can go on after it.
     else if (last || !held.rows) count = pieces.size();
-    HandOn(query, slot, held, count, lock, true);
+    HandOn(query, slot, held, count, lock, end_step);
   }
 
   // Publishes the first `count` pieces as one batch, once all rows before them are out.
@@ -2074,13 +2246,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return failed ? InvokeResult::Cancelled : InvokeResult::Ready;
   }
 
-  InvokeResult FinishDirectInput(QueryState& query, Local& local) {
-    local.finished = true;
+  InvokeResult FinishDirectInput(QueryState& query, size_t index) {
+    locals_[index].finished = true;
     const auto before = finished_inputs_.fetch_add(1, std::memory_order_acq_rel);
-    if (tight_ && !before) {  // See MayTakeRows.
-      ReserveBytes(0);
-      query.Wake();
-    }
+    StopTaking(query, index);
+    if (tight_ && !before) query.Wake();  // See MayTakeRows.
     if (before + 1 < locals_.size()) return InvokeResult::Waiting;
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
@@ -2199,7 +2369,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   template<bool spillable>
-  std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
+  std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
@@ -2265,6 +2435,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(remaining, current_->num_rows() - position_);
+    if (makes_parts_) {
+      const auto [rows, bytes] = CutPart(Columns(*current_), position_, count, {});
+      // If all others are done with their rows, nobody else can make room.
+      if (!Reserve(query, locals_[index], bytes + FilterBytes(), !active_ && ordered_.empty())) {
+        ordered_waiting_ = true;
+        return {};
+      }
+      count = rows;
+    }
     if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
                                                        large_table_reserve_ && LargeInputTable());
     Work work{*current_, position_, count};
@@ -4208,9 +4387,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   const bool scan_ahead_, direct_unordered_;
   static constexpr uint64_t kPieceRows = 32768;
   // See PieceRows.
-  const uint64_t context_count_, guess_row_bytes_;
-  const bool tight_;
-  std::atomic<uint64_t> row_bytes_{0}, places_taken_{0}, reserved_bytes_{0};  // The first is the most that a row took.
+  const uint64_t context_count_, guess_row_bytes_, filter_row_bytes_;
+  const bool tight_, makes_parts_;
+  std::atomic<uint64_t> row_bytes_{0};        // the most that a row of an aggregate took
+  std::atomic<uint64_t> part_bytes_seen_;  // the most that a batch took
+  std::atomic<uint64_t> takers_{0};
+  std::atomic<size_t> ahead_of_all_{SIZE_MAX};  // without an order, the one context that goes on without room
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
@@ -4354,7 +4536,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
       !plan->aggregate && plan->keys.empty())
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
-  output->holds_rows = GuessRow(*plan).bytes() || (!plan->aggregate && plan->keys.empty());
+  output->holds_rows = GuessRow(*plan, kGuessLength).bytes() || (!plan->aggregate && plan->keys.empty());
   auto lazy = std::make_shared<LazyPipeline>();
   if (reader) lazy->reader.emplace(std::move(*reader));
   if (input->scan) {

@@ -131,6 +131,7 @@ struct OutputState {
   struct Making {
     size_t steps = 1;
     std::atomic<uint64_t> bytes{0};
+    std::atomic<bool> waiting{false};  // Somebody waits for these bytes to become fewer.
   };
   std::shared_ptr<Making> making = std::make_shared<Making>();
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
