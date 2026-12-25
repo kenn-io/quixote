@@ -134,7 +134,7 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
 - **No thread before the first call.** One ends after two seconds without work and joins
   those that have ended before. It leaves out a thread that is still in the destructor of
   a thread-local object of the host, since that can wait too. `Runtime::Close` joins the
-  rest.
+  rest. On Windows, thread-local destructors of the host must not wait for other threads.
 - **A call belongs to its query, not to a context.** The query does not end while the
   call runs. If the query ends before the thread has begun, the host is not called.
 - **Cleanup.** If a cancelled query waited only for its call, that thread destroys the

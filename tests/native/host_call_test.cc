@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Sources and functions of the application can wait for as long as they like. Nothing else waits for them.
-// A test that fails here can also hang, until its time limit.
+// A test that fails here can also hang, until its time limit. The last name in the output is the one.
 #include <array>
 #include <atomic>
 #include <barrier>
@@ -580,7 +580,10 @@ void IdleThreadsEnd() {
   CHECK(closed == 8);
 }
 
+#ifndef _WIN32
 // A thread-local object of the host can wait in its destructor. The threads that end later do not wait for that thread.
+// Not on Windows, where this hangs: these objects are destroyed under the loader lock of the process, and without that
+// lock no thread can start or end.
 void AThreadThatCannotEndStopsNoOther() {
   auto threads = MakeWaitingThreads(std::chrono::nanoseconds(0));
   ControlledCall first;
@@ -596,6 +599,7 @@ void AThreadThatCannotEndStopsNoOther() {
   ended.wait();
   first.release.count_down();
 }
+#endif
 
 void ATaskWithoutMemoryLeavesTheRestAlone() {
   auto threads = MakeWaitingThreads(std::chrono::hours(1));
@@ -635,12 +639,17 @@ int main(int count, char** names) {
       {"tasks", NoTaskWaitsForAnother},
       {"one", OneThreadTakesWhatOneCanDo},
       {"idle", IdleThreadsEnd},
+#ifndef _WIN32
       {"stuck", AThreadThatCannotEndStopsNoOther},
+#endif
       {"memory", ATaskWithoutMemoryLeavesTheRestAlone},
   };
   try {
-    for (const auto& [name, test] : tests)
-      if (count < 2 || name == names[1]) test();
+    for (const auto& [name, test] : tests) {
+      if (count > 1 && name != names[1]) continue;
+      std::cerr << name << std::endl;
+      test();
+    }
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
