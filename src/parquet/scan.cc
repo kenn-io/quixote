@@ -362,6 +362,8 @@ struct Context {
   size_t slice = 0, saved_offset = 0;
   size_t pos_index = 0, pos_end = 0;
   std::optional<PageSelection> selection;
+  // The row group of which `selection` has all pages. The next part of the same one needs no other look at its index.
+  std::optional<size_t> located;
   size_t interval = 0;
   uint64_t profile_start = 0;
   bool observe_keys = false, checked_payload_index = false, dense_positions = false;
@@ -439,6 +441,7 @@ class State final : public ScanState {
   void CheckUnopened(const Context&);
   void CheckEmpty();
   void CheckEmptyBefore(size_t group);
+  void UsePages(Context&);
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
   bool HasSummary(const RowGroup&) const;
@@ -1534,6 +1537,17 @@ bool State::ClaimRange(Context& context, bool whole) {
   return true;
 }
 
+// Lets each column of a context read just the pages of `selection`, as far as the index names them.
+void State::UsePages(Context& context) {
+  for (size_t i = 0; i < selected_.size(); ++i) {
+    auto& cursor = context.columns[i];
+    const auto& pages = context.selection->locations[i];
+    if (pages.empty()) continue;
+    if (context.split) cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
+    else cursor.input.UseLocations(pages);
+  }
+}
+
 std::optional<uint64_t> State::NextOrdinal(size_t index) const {
   const auto& context = contexts_[index];
   if (context.active && context.row != context.end) return plan_.metadata.groups[context.group].ordinal + context.row;
@@ -2004,7 +2018,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
                      context.profile_start, op->owner.Now(), 0, rows, 0);
     }
     context.columns.clear();
-    context.selection.reset();
+    if (!context.located) context.selection.reset();
     context.active = false;
   }
   if (!context.active) {
@@ -2013,6 +2027,10 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       // there are few row groups, each reader needs a part to have work at all.
       if (!ClaimRange(context, parts_ahead_ && query.OthersWork())) return {ScanStatus::Finished, {}, 0};
     } while (!context.end);
+    if (context.located && (context.located != context.group || !context.split)) {
+      context.located.reset();
+      context.selection.reset();
+    }
     const auto& group = plan_.metadata.groups[context.group];
     if (Summarize(context)) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
@@ -2160,7 +2178,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         group.indexed && std::ranges::any_of(selected_, [&](size_t c) {
           return group.Indexes(c).offsets.valid(layout.footer_start);
         });
-    if (use_bounds || seek) {
+    if (seek && !use_bounds && context.split && context.located == context.group) {
+      context.interval = 0;
+      context.checked_payload_index = true;
+      context.selection->ranges.assign(1, {context.begin, context.end});
+      UsePages(context);
+    } else if (use_bounds || seek) {
+      context.located.reset();
       context.interval = 0;
       context.checked_payload_index = seek;
       const auto keys = work.runtime_filters;
@@ -2179,6 +2203,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
               ReadLocations(*context.file, context.chunks[i], group.Indexes(c),
                             layout.footer_start, group.rows, selection.locations[i]);
             }
+            if (parts_ahead_ && !use_bounds) context.located = context.group;
           }
         } catch (const EngineError& e) {
           if (e.code() != ErrorCode::ResourceLimit) throw;
@@ -2189,14 +2214,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
           context.selection.reset();
           return;
         }
-        for (size_t i = 0; i < selected_.size(); ++i) {
-          auto& cursor = context.columns[i];
-          const auto& pages = selection.locations[i];
-          if (pages.empty()) continue;
-          if (context.split)
-            cursor.reader.StartAt(context.begin, cursor.input.UseRange(pages, context.begin, context.end));
-          else cursor.input.UseLocations(pages);
-        }
+        UsePages(context);
       });
       return {ScanStatus::Waiting, {}, 0};
     }

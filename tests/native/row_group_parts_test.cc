@@ -4,6 +4,7 @@
 #include "array_fixture.h"
 #include "check.h"
 #include "parquet/file.h"
+#include "parquet/file_metadata.h"
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/parquet.h"
@@ -115,6 +116,57 @@ void EachRangeAsksAnew(const std::string& path) {
   CHECK(rows == (std::vector<uint64_t>{20, 80, 20}));
 }
 
+// Counts the reads of a file, those of the page index apart. The index lies behind all pages.
+class CountedFile final : public parquet_scan::File {
+ public:
+  explicit CountedFile(std::shared_ptr<File> file) : file_(std::move(file)) {
+    const auto metadata = parquet_scan::ReadMetadata(*file_, {}, nullptr, {});
+    for (const auto& group : metadata.groups) index_ = std::max(index_, group.Column(0).offset + group.Column(0).length);
+  }
+  int64_t size() const override { return file_->size(); }
+  std::string_view path() const override { return file_->path(); }
+  bool CanReadAvailable() const noexcept override { return false; }
+  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  void Read(int64_t offset, std::span<std::byte> to) const override {
+    ++(offset < index_ ? page_reads : index_reads);
+    file_->Read(offset, to);
+  }
+  mutable std::atomic<int64_t> page_reads{0}, index_reads{0};
+
+ private:
+  std::shared_ptr<File> file_;
+  int64_t index_ = 0;
+};
+
+// One context reads all parts of all row groups. It knows the pages of a row group after its first part, and
+// small pages that follow each other come in one read.
+void PartsShareReads(const std::string& path) {
+  auto runtime = MakeTestRuntime({1, 1, 2 * kLimit});
+  Session session(runtime, kLimit);
+  const auto file = std::make_shared<CountedFile>(parquet_scan::OpenFile(path));
+  const auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
+  file->page_reads = file->index_reads = 0;  // Those of the footer.
+  std::unique_ptr<ScanState> scan;
+  uint64_t rows = 0;
+  int64_t parts = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& self, size_t index) {
+    if (!scan) scan = plan->Open(self.budget(), {.outputs = {0}, .part_bytes = kGroupBytes / 5}, 4, {});
+    ScanWork work;
+    const auto before = *scan->NextOrdinal(index);
+    const auto result = scan->Next(self, index, kGroupRows, work);
+    if (result.status == ScanStatus::Waiting) return InvokeResult::Waiting;
+    rows += result.rows;
+    parts += before % 20 == 0 && result.rows > 0;
+    if (result.status != ScanStatus::Finished) return InvokeResult::Ready;
+    scan.reset();
+    return InvokeResult::Finished;
+  }, kLimit / 2, {}, 1);
+  query->Wait();
+  CHECK(rows == kGroups * kGroupRows && parts == 5 * kGroups);
+  CHECK(file->index_reads == kGroups);
+  CHECK(file->page_reads == 5 * kGroups);
+}
+
 // Contexts that looked for their next rows at the same moment all go on to take some. None may get rows
 // that begin behind the last one that a limit takes.
 void NobodyTakesRowsBehindALimit(const std::string& path) {
@@ -174,6 +226,7 @@ int main() {
     CHECK(read == values);
     CHECK(found == parts);
   }
+  PartsShareReads(path);
   EachRangeAsksAnew(path);
   NobodyTakesRowsBehindALimit(path);
 }
