@@ -26,12 +26,14 @@ Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
 Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t rows,
                   const std::function<StringValue(size_t)>& get, const QueryState* query = nullptr);
 
-// Compares lists, structs or maps of two columns in the order of their keys, without making any.
-class RowOrder {
+// Compares lists, structs or maps of two columns in the order of their keys, without making any. It stops within
+// long values when the query, if there is one, is cancelled.
+class NestedOrder {
  public:
-  RowOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource);
-  RowOrder(RowOrder&&) noexcept;
-  ~RowOrder();
+  NestedOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource,
+              const QueryState* query = nullptr);
+  NestedOrder(NestedOrder&&) noexcept;
+  ~NestedOrder();
   // Which row goes first, as a negative or positive number or zero. Neither is null. Rows count from the start of
   // the buffers.
   int Compare(uint64_t a, uint64_t b) const;

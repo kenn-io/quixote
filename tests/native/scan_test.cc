@@ -8,6 +8,7 @@
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "scan.h"
 #include "test_platform.h"
@@ -271,6 +272,7 @@ void CutoffSnapshotsStayPaired() {
 }
 
 void SmallPages() {
+  const GiveWayAtOnce at_once;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session session(runtime, 4 << 20);
   auto source = std::make_shared<SmallPageScan>();

@@ -4,6 +4,7 @@
 #include <functional>
 
 namespace quixote::detail {
+class StopCheck;
 // Row ordinals here are logical, relative to the column's own offset.
 struct NestedRow {
   const Column* column = nullptr;
@@ -40,7 +41,7 @@ inline bool ComparesNested(const BoundExpr& e) {
 }
 bool CellsEqual(const Type&, const CellValue&, const CellValue&);
 // Which one goes first, as a negative or positive number or zero, in the order of the keys in nested_key.h.
-int CompareCells(const Type&, const CellValue&, const CellValue&);
+int CompareCells(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
 // `query` as in CopyRuns.
 Column PackCells(const std::shared_ptr<QueryBudget>&, const Type&, size_t count,
                  const std::function<CellValue(size_t)>&, const QueryState* query = nullptr);

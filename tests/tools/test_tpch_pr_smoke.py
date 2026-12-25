@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -384,6 +385,8 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_non_engine_only(["docs/user/sql.md", "tests/tools/test_foo.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/clickbench/benchdb_runner.py", "tests/tools/test_clickbench_benchdb_runner.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/tpch/pr_smoke.py", "examples/basic.py", "scripts/workspace.py"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/whole_set.py", "benchmarks/query_probe.cc", "benchmarks/CMakeLists.txt", "docs/benchmarking.md"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/whole_set.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
@@ -1814,7 +1817,7 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     repo.mkdir()
     git(repo, "init", "-b", "main")
     (repo / "f.txt").write_text("v1\n", encoding="utf-8")
-    (repo / pr_smoke.SHIFTED_SOURCE).parent.mkdir()
+    (repo / pr_smoke.SHIFTED_SOURCE).parent.mkdir(parents=True)
     (repo / pr_smoke.SHIFTED_SOURCE).write_text("int f();\n", encoding="utf-8")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "c1")
@@ -1884,7 +1887,7 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     assert git(wt, "rev-parse", "HEAD") == other_sha
     assert (wt / "other.txt").read_text(encoding="utf-8") == "from other\n"
     # Without the file to shift, the build says so and makes no unshifted one.
-    with pytest.raises(pr_smoke.BuildPhaseError, match="no src/kernels_ext.cc to shift"):
+    with pytest.raises(pr_smoke.BuildPhaseError, match=f"no {re.escape(pr_smoke.SHIFTED_SOURCE)} to shift"):
         pr_smoke.prepare_worktree_and_build(other_repo, wt, bld, other_sha, shift=9008)
     assert len(uv_calls) == 6
 

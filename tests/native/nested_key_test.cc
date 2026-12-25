@@ -10,7 +10,11 @@
 #include <vector>
 
 #include "check.h"
+#include "expression.h"
+#include "grouping.h"
+#include "kernels.h"
 #include "memory.h"
+#include "nested_copy.h"
 #include "nested_key.h"
 #include "quixote/error.h"
 #include "runtime.h"
@@ -133,7 +137,7 @@ void KeysOrderAndDecode() {
     const auto vector = ColumnVector(type, column, 3);
     const auto same = [](size_t i) { return uint64_t{i}; };
     const auto keys = EncodeKeys(f.budget, type, vector, kRows, same);
-    const RowOrder order(type, column, column, std::pmr::get_default_resource());
+    const NestedOrder order(type, column, column, std::pmr::get_default_resource());
     for (uint64_t a = 0; a < kRows; ++a) {
       const auto left = CellAt(type, vector, a);
       CHECK(StringAt(keys, a).has_value() == left.valid);
@@ -228,6 +232,11 @@ void StopWithTheirQuery() {
     int stopped = 0;
     auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
       CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
+      // Both have looked for a cancel before there is one. So they can notice it only within the list.
+      const NestedOrder order(type, list, list, std::pmr::get_default_resource(), &query);
+      StopCheck stop(&query, "comparison cancelled");
+      const auto long_cell = CellAt(type, long_vector, 0);
+      CHECK(order.Compare(0, 0) == 0 && CompareCells(type, long_cell, long_cell, &stop) == 0);
       const std::function<void()> calls[]{
           // The cancel comes when the key is read.
           [&] {
@@ -239,6 +248,8 @@ void StopWithTheirQuery() {
           [&] { EncodeKeys(query.budget(), type, vector, 20, same, &query); },
           [&] { DecodeKeys(query.budget(), type, 20, key, &query); },
           [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
+          [&] { order.Compare(0, 0); },
+          [&] { CompareCells(type, long_cell, long_cell, &stop); },
       };
       for (const auto& call : calls) {
         try {
@@ -254,8 +265,57 @@ void StopWithTheirQuery() {
     } catch (const EngineError& error) {
       stopped += error.code() == ErrorCode::Cancelled;
     }
-    CHECK(stopped == 5);
+    CHECK(stopped == 7);
   }
+}
+
+// The greatest list of a table or a group is built from its key at the end. That stops as well.
+void ResultsStopWithTheirQuery() {
+  Fixture f;
+  Random random(1);
+  const auto type = Type::List(Type::Int32);
+  const auto lists = Make(f, random, type, 20);
+  const auto keys = EncodeKeys(f.budget, type, ColumnVector(type, lists), 20, [](size_t i) { return uint64_t{i}; });
+  const auto greatest = {Col("l").Max().Alias("m")};
+  const auto input = BindInput(Schema{{{"l", type}}});
+  const auto one = BindSelect(input, greatest), grouped = BindGroupBy(input, {Lit(true).Alias("k")}, greatest);
+  // The projection below the aggregate makes the key.
+  const auto columns_of = [&](const BoundPlan& plan) {
+    std::vector<Column> columns;
+    for (const auto& field : plan.upstream->schema.fields) columns.push_back(field.type == type ? lists : keys);
+    return columns;
+  };
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  int built = 0, stopped = 0;
+  auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+    BudgetResource resource(query.budget());
+    KernelScratch scratch(&resource), group_scratch(&resource);
+    std::vector<Accumulator> state(1);
+    Accumulate(scratch, one, columns_of(one), 0, 20, {}, state, {});
+    GroupState groups(&resource, grouped, &resource);
+    AccumulateGroups(group_scratch, grouped, columns_of(grouped), 0, 20, {}, groups);
+    const std::function<Batch()> calls[]{
+        [&] { return Reduce(query.budget(), one, state, {}, scratch.aggregate_storage, &query); },
+        [&] { return ReduceGroups(query.budget(), &resource, grouped, groups, 0, groups.size(), &query); },
+    };
+    for (const auto& call : calls) built += call().num_rows() == 1;
+    query.Cancel();
+    for (const auto& call : calls) {
+      try {
+        call();
+      } catch (const EngineError& error) {
+        stopped += error.code() == ErrorCode::Cancelled;
+      }
+    }
+    return InvokeResult::Finished;
+  });
+  try {
+    run->Wait();
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::Cancelled);
+  }
+  CHECK(built == 2 && stopped == 2);
 }
 }  // namespace
 
@@ -264,6 +324,7 @@ int main() {
     KeysOrderAndDecode();
     LongText();
     StopWithTheirQuery();
+    ResultsStopWithTheirQuery();
     DamagedKeys();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
