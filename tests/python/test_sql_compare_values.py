@@ -54,7 +54,7 @@ def duck():
     "list_contains(il, b)", "list_contains(il, d)", "list_contains(il, f)", "list_contains(il, '3')", "list_contains(il, NULL)", "list_contains(il, NULL::DOUBLE)",
     "list_contains(ul, 256)", "list_contains(ul, -1)", "list_contains(ul, 2)", "list_contains(ul, 2.5)", "list_contains(ul, i)", "list_contains(ul, d)",
     "list_contains(fl, 10)", "list_contains(fl, 2.5)", "list_contains(fl, d)", "list_contains(gl, 0.1)", "list_contains(gl, 0.1::DOUBLE)", "list_contains(gl, 10)", "list_contains(gl, d)", "list_contains(gl, f)", "list_contains(dl, 1000)", "list_contains(dl, 10)", "list_contains(dl, 2.55)", "list_contains(dl, 2.50)", "list_contains(dl, b)", "list_contains(dl, f)",
-    "list_contains(al, TIMESTAMP '2024-01-01 12:00:00')", "list_contains(al, TIMESTAMP '2024-01-01')", "list_contains(al, ts)", "list_contains(al, '2024-01-01')",
+    "list_contains(al, TIMESTAMP '2024-01-01 12:00:00')", "list_contains(al, TIMESTAMP '2024-01-01')", "list_contains(al, ts)", "list_contains(al, '2024-01-01')", "list_contains(al, TIMESTAMP_NS '1677-09-21 12:00:00')",
     "m[2.5]", "m[3.0]", "m[3]", "m[99999999999]", "m[d]", "m[b]", "m['3']", "md[1.5]", "md[1.55]", "md[1000]", "md[i]", "md[b]",
 ])
 def test_a_compared_value_does_not_change(session, duck, value):
@@ -76,3 +76,9 @@ def test_lookups_in_a_filter(session):
 def test_a_value_that_cannot_be_read_is_an_error(session, sql):
     with pytest.raises(ValueError, match="cannot be converted|division|expected ISO date"):
         session.sql(f"SELECT {sql} FROM t").collect()
+
+
+def test_a_list_without_elements_does_not_need_the_value(session):
+    for value in ("(1 // (id - id))::DOUBLE", "1 // (id - id)"):
+        rows = session.sql(f"SELECT list_contains(il, {value}) AS v FROM t WHERE il IS NULL UNION ALL SELECT list_contains(ul, {value}) FROM t WHERE len(ul) = 0")
+        assert pa.table(rows.collect())["v"].to_pylist() == [None, False]

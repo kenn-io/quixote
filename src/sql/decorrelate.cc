@@ -1572,9 +1572,9 @@ std::pair<Expr, bool> LookupValue(PlannerState& st, BoundVal value, const Type& 
   const auto own = numbers && type.id() == TypeId::Decimal128 ? IntegerOperandAsDecimal(value).value_or(value.type) : value.type;
   if (own == type || (DecimalCommonFits(own, type) && CommonSqlType(own, type, pos) == type))
     return {CoerceTo(st, std::move(value), type, pos).expr, true};
+  // Equal if it comes back as it was.
   auto converted = CastTo(st, value, type, pos, true);
-  const auto [a, b] = UnifyForCompare(st, converted, std::move(value), pos);
-  converted.expr = IfElse(a.expr.Equal(b.expr), converted.expr, LitNull(type));
+  converted.expr = IfElse(CastTo(st, converted, value.type, pos, true).expr.Equal(value.expr), converted.expr, LitNull(type));
   return {FoldConstantVal(st, std::move(converted)).expr, false};
 }
 
@@ -3791,7 +3791,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const auto [found, exact] = LookupValue(st, std::move(needle), et, ast.args[1].pos);
         auto contains = l.expr.ListContains(found);
         // NULL now also means that no element can be equal.
-        if (!exact) contains = Coalesce({std::move(contains), IfElse(l.expr.IsNull().Or(wanted.IsNull()), LitNull(Type::Boolean), Lit(false))});
+        if (!exact) contains = Coalesce({std::move(contains), IfElse(wanted.IsNull(), LitNull(Type::Boolean), Lit(false))});
+        // A NULL list also hides an error in the value.
+        if (!exact) contains = IfElse(l.expr.IsNull(), LitNull(Type::Boolean), std::move(contains));
         return {std::move(contains), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
