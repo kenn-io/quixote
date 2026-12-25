@@ -2819,7 +2819,10 @@ void DatesAtTheEndsOfTheirTypes() {
     const auto years = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{30'000'000'000'000'000}, {-30'000'000'000'000'000}})}));
     const auto one = Lit(int64_t{1});
     const auto days = MakeDate(x, one, one).DateDiff("day", MakeDate(Col("y"), one, one));
-    CHECK(Values(years.Select({IfElse(x.Less(Lit(int64_t{0})), days, one)}).Collect()) == (std::vector<Cell>{1}));
+    bool failed = false;
+    try { (void)years.Select({days}).Collect(); }
+    catch (const EngineError& error) { failed = std::string_view(error.what()).find("make_date") != std::string_view::npos; }
+    CHECK(failed);
   }
   {
     // Constants have no storage, also not for the rows after the first block.

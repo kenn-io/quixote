@@ -41,6 +41,16 @@ class LaneStatus {
     if (operands_fail_) for (uint64_t i = 0; i < rows.count; ++i) if (Valid(rows[i]) && OperandFailed(rows[i])) Fail(rows[i]);
   }
   bool NeedsAll() const { return !nullable_ && !operands_fail_; }
+  // Calls this for each null in a block that has no filter, by its place in the block. Use it after Begin().
+  template <class Fn>
+  void ForNulls(const LaneRows& rows, const Fn& fn) const {
+    if (nullable_) for (uint64_t at = 0; at < rows.count; at += 64) {
+      const auto count = std::min<uint64_t>(64, rows.count - at);
+      uint64_t valid = 0;
+      std::memcpy(&valid, out_.validity.data() + (rows.begin + at) / 8, (count + 7) / 8);
+      for (auto nulls = ~valid & (UINT64_MAX >> (64 - count)); nulls; nulls &= nulls - 1) fn(at + std::countr_zero(nulls));
+    }
+  }
   // Whether the row needs a value. A null has any in storage, which must not lead to an error.
   bool Needs(uint64_t row) const { return Valid(row) && !OperandFailed(row); }
   void Fail(uint64_t row) {

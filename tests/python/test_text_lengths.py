@@ -69,6 +69,20 @@ def test_long_texts_between_the_rows_of_a_filter():
             assert got == [len(text) for k, text in enumerate(texts) if str(k % 4) in rest.split(", ")]
 
 
+@pytest.mark.parametrize("hidden", ["x" * 500, "é" * 300, ""])
+@pytest.mark.parametrize("share", [0, 2, 7, 1])
+def test_texts_under_a_null_do_not_count(hidden, share):
+    texts = [hidden if not share or k % share == 0 else "aé"[: k % 3] for k in range(600)]
+    nulls = pa.array([bool(share) and k % share > 0 for k in range(600)]).buffers()[1]
+    column = pa.StringArray.from_buffers(600, *pa.array(texts, pa.utf8()).buffers()[1:], nulls)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.table({"k": range(600), "s": column}))
+        for condition, rows in (("true", range(600)), ("k % 3 > 0", [k for k in range(600) if k % 3])):
+            got = pa.table(session.sql(f"SELECT k, length(s) AS n, octet_length(s) AS b FROM t WHERE {condition} ORDER BY k").collect())
+            assert got["n"].to_pylist() == [len(texts[k]) if share and k % share else None for k in rows]
+            assert got["b"].to_pylist() == [len(texts[k].encode()) if share and k % share else None for k in rows]
+
+
 def test_lengths_in_other_places(session):
     def rows(sql):
         return [tuple(row.values()) for row in pa.table(session.sql(sql).collect()).to_pylist()]
