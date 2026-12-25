@@ -158,7 +158,7 @@ you already have an Arrow C Stream of the requested columns, return
 - **Limits of a server.** Sources wait at the same time, however many there are.
   `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
   requests, count them in your code, for example with a semaphore. The wait for it must
-  end when `RequestCancel()` comes.
+  end when the query is cancelled.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
   of a pool. Quixote calls the other source again only when its query needs more rows,
@@ -171,8 +171,12 @@ you already have an Arrow C Stream of the requested columns, return
   `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
   `Session::Cancel()` can return while `Next()` still runs, but the query does not
   end before `Next()` returns. If it never returns, `Close()` of its session or runtime
-  never does either, as in earlier versions, but other sessions now go on. `open`
-  cannot be cancelled, so connect in `Next()` instead.
+  never does either, as in earlier versions, but other sessions now go on.
+- **Cancelling `open`.** `open` can connect to a server too. There is no source yet
+  that Quixote could call, so `open` gets a `CancelToken` in `ScanRequest::cancel`. Its
+  rules are those for [a lookup that waits](#cancel-a-lookup-that-waits). You can keep
+  the token and use it in `Next()` as well. It is cancelled just before
+  `RequestCancel()`, so you need only one of the two. This part is experimental.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
@@ -280,7 +284,10 @@ The program prints `cancelled`.
   `Cancel()`. If the statement was cancelled before, it runs at once on your own
   thread. Several callbacks run in no particular order.
 - **What it must not do.** It must not wait, use the session, or take a lock that you
-  hold while you call the session. Quixote drops an exception from it.
+  hold while you call the session. Above all, it must not wait until the call that it is
+  to end has returned, such as a lookup or `Next()`. That call waits for the callback in
+  turn, when it destroys the object that `OnCancel` returned. Quixote drops an exception
+  from it.
 - **How long it stays.** Keep the object that `OnCancel` returns. Its destructor takes
   the callback back, and waits if the callback runs at that moment. After that you can
   free what the callback uses. Do not destroy it under a lock that the callback takes.
@@ -384,9 +391,9 @@ The details:
 This feature is experimental and can still change.
 
 `Session::RegisterFunction` lets SQL call a function that your application computes,
-for example by asking a remote service. You give its name, the types of its arguments
-and of its result, and a function that makes a `FunctionEvaluator`. Quixote passes the
-arguments to it in batches.
+for example by asking a remote service. You give its name and a `ScalarFunction`: the
+types of its arguments and of its result, and `open`, which makes a `FunctionEvaluator`.
+Quixote passes the arguments to that in batches.
 
 ```cpp
 --8<-- "examples/cpp/scalar_function.cc"
@@ -423,9 +430,9 @@ The program prints `most=2`.
   query.
 - **Threads.** Each run of a query makes its own evaluators and calls each of them from
   one thread at a time. Runs can overlap.
-- **Waiting.** As with a data source above, `Evaluate` may wait for a server as long as
-  it likes, and nothing else waits for it. It must not wait for something that another
-  evaluator or source keeps between its calls. Borrow a connection for each call.
+- **Waiting.** As with a data source above, `open` and `Evaluate` may wait for a server as
+  long as they like, and nothing else waits for them. They must not wait for something that
+  another evaluator or source keeps between its calls. Borrow a connection for each call.
 - **Limits.** Each call in the SQL of a running query is made for one batch at a time.
   Different calls and queries run at the same time, however many there are. If a server
   allows only a certain number of requests, count them in your code. A function that
@@ -434,7 +441,9 @@ The program prints `most=2`.
   no more rows. The call comes at most once, on any thread, and can come just before
   `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
   throwing an `EngineError` of `ErrorCode::Cancelled`. Any other exception fails the
-  query. The query ends only after `Evaluate` returns. Set your own timeouts.
+  query. The query ends only after `Evaluate` returns. Set your own timeouts. For the
+  time before there is an evaluator, `open` gets a `CancelToken` in
+  `CallRequest::cancel`. It works as for a [data source](#read-your-own-data-source).
 - **Errors.** An exception ends the query and reaches the caller unchanged. Return null
   for a row that has no answer.
 - **Memory.** Quixote borrows your result, as with a data source.

@@ -208,7 +208,7 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `void RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog);`
   - `void RegisterCatalog(std::string name, <function (BindContext, schema, table) -> optional<Query>>);`
   - `bool UnregisterCatalog(std::string_view name);`
-  - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
+  - `void RegisterFunction(std::string name, ScalarFunction function);`
   - `bool UnregisterFunction(std::string_view name);`
   - `void RegisterTableFunction(std::string name, TableFunction function);`, whose types are in `quixote/table_function.h`
   - `bool UnregisterTableFunction(std::string_view name);`

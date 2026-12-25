@@ -256,6 +256,16 @@ struct RuntimeState : MemoryObserver {
     }
   }
 
+  // Queues the last step of a query once nothing else of it runs or is ready to. Contexts that wait stay so, since
+  // only a task of the query could wake them.
+  void QueuePublishLocked(QueryState& query) noexcept {
+    if (query.publisher_ == SIZE_MAX || query.phase_ != QueryState::Phase::Active || query.pending_ ||
+        query.cpu_ready_ || query.io_ready_) return;
+    query.publisher_ = SIZE_MAX;
+    ++query.io_ready_;
+    RefreshIo(query);
+  }
+
   static void UpdateReadyCount(QueryState& query, bool before, bool after) noexcept {
     if (before == after) return;
     if (after) ++query.cpu_ready_;
@@ -511,6 +521,7 @@ struct RuntimeState : MemoryObserver {
           lock.lock();
         }
         --query->pending_;
+        QueuePublishLocked(*query);
         return;
       }
       const bool accepted = executor->Submit(std::move(task));
@@ -559,6 +570,7 @@ struct RuntimeState : MemoryObserver {
     --query->pending_;
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
+    QueuePublishLocked(*query);
     // If the query waited only for this call, the cleanup runs here. It destroys sources and functions of the host. That
     // can wait too, and only this kind of thread may. So it comes before the queries that others could clean up.
     if (IsDue(*query)) queries.splice(queries.begin(), queries, query->registry_position_);
@@ -661,6 +673,7 @@ struct RuntimeState : MemoryObserver {
                      !context.io_pending && !context.io_running)
       task_trace::Record(task_trace::Kind::context_ready, query.get(), 0, (index << 1) | 1);)
     if (can_handoff) next = ClaimCpuDirectLocked();
+    QueuePublishLocked(*query);
     Pump(lock, cpu_task ? &cpu_inflight : &io_inflight);
     return next;
   }
@@ -721,7 +734,7 @@ struct RuntimeState : MemoryObserver {
         auto& query = *io_ready.first;
         RemoveIo(query);
         std::size_t index = 0;
-        while (index < query.context_count_ && !(*query.contexts_)[index].io_pending) ++index;
+        while (index < query.context_count_ && (!(*query.contexts_)[index].io_pending || index == query.publisher_)) ++index;
         if (index == query.context_count_) {
           try { throw EngineError(ErrorCode::Internal, "runnable I/O query has no pending context"); }
           catch (...) { FailLocked(query, std::current_exception()); }
@@ -1043,7 +1056,10 @@ void QueryState::Wake() noexcept {
   runtime_->PumpTasksLocked(lock);
 }
 
-void QueryState::StartIO(std::size_t index, std::function<void()> body) {
+void QueryState::StartIO(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), false); }
+void QueryState::StartPublish(std::size_t index, std::function<void()> body) { QueueIO(index, std::move(body), true); }
+
+void QueryState::QueueIO(std::size_t index, std::function<void()> body, bool publish) {
   std::unique_lock lock(runtime_->mutex);
   if (phase_ == Phase::Stopping || phase_ == Phase::Finalizing || phase_ == Phase::Done) return;
   if (!contexts_ || index >= contexts_->size()) throw EngineError(ErrorCode::Invalid, "invalid context");
@@ -1055,6 +1071,12 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
   context.io = std::move(body);
   context.io_pending = true;
   IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
+  if (publish) {
+    // This context still runs. When its task ends, and with each one after it, QueuePublishLocked looks again.
+    if (publisher_ != SIZE_MAX) throw EngineError(ErrorCode::Internal, "query publishes twice");
+    publisher_ = index;
+    return;
+  }
   ++io_ready_;
   runtime_->RefreshIo(*this);
   QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
@@ -1502,12 +1524,11 @@ void Session::RegisterCatalog(std::string name,
 
 bool Session::UnregisterCatalog(std::string_view name) { return state_->catalog->UnregisterHost(name); }
 
-void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Type result,
-                               detail::OpenEvaluator open) {
-  if (arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
-  if (!open) throw EngineError(ErrorCode::Invalid, "missing host function");
+void Session::RegisterFunction(std::string name, ScalarFunction function) {
+  if (function.arguments.empty()) throw EngineError(ErrorCode::Invalid, "a host function needs at least one argument");
+  if (!function.open) throw EngineError(ErrorCode::Invalid, "missing host function");
   sql::CheckFunctionName(*this, name);
-  state_->catalog->RegisterFunction({std::move(name), std::move(arguments), std::move(result), std::move(open)});
+  state_->catalog->RegisterFunction({std::move(function), std::move(name)});
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }

@@ -117,8 +117,10 @@ class MergeSets : public FunctionEvaluator {
 int main() {
   auto runtime = Runtime::Make({2, 1, 64 * 1024 * 1024});
   Session session(runtime, 16 * 1024 * 1024);
-  session.RegisterFunction("acme_merge_sets", {Type::List(Type::Binary())}, Type::Binary(),
-                           [] { return std::make_shared<MergeSets>(); });
+  session.RegisterFunction("acme_merge_sets", {
+      .arguments = {Type::List(Type::Binary())},
+      .result = Type::Binary(),
+      .open = [](const CallRequest&) { return std::make_shared<MergeSets>(); }});
 
   // Two users come back on the second day, so adding up the days would count them twice.
   const auto result = session.Sql(

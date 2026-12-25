@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "host_function.h"
+#include "cancel_token.h"
 #include "kernels.h"
 #include "profile.h"
 #include "quixote/error.h"
@@ -60,12 +61,15 @@ class CallStep {
   }
 
   void RequestCancel() noexcept {
+    CancelledTokens to_tell;
     std::shared_ptr<FunctionEvaluator> evaluator;
     {
       std::lock_guard lock(cancel_mutex_);
       if (std::exchange(cancelled_, true)) return;
+      cancel_.Cancel(to_tell);
       evaluator = evaluator_;
     }
+    to_tell.Tell();
     if (evaluator) evaluator->RequestCancel();
     evaluator.reset();
     DropIfStopped();
@@ -107,6 +111,7 @@ class CallStep {
     if (!ended_) return InvokeResult::Waiting;
     const std::scoped_lock both(cancel_mutex_, output_->mutex);
     dropped.evaluator = std::move(evaluator_);
+    cancel_.End();
     output_->finished = true;
     output_->Notify();
     wake = true;
@@ -116,13 +121,19 @@ class CallStep {
   // A step whose rows nobody needs is not run again, but its query can go on for long. The host
   // gets its evaluator back when the last call is over.
   void DropIfStopped() noexcept {
+    CancelledTokens to_tell;
     Dropped dropped;
     std::optional<Batch> ready;
-    const std::scoped_lock lock(mutex_, cancel_mutex_);
-    if (calling_ || !output_->stopped) return;
-    dropped.rows.swap(rows_);
-    ready.swap(ready_);
-    dropped.evaluator.swap(evaluator_);
+    {
+      const std::scoped_lock lock(mutex_, cancel_mutex_);
+      if (calling_ || !output_->stopped) return;
+      dropped.rows.swap(rows_);
+      ready.swap(ready_);
+      dropped.evaluator.swap(evaluator_);
+      // RequestCancel() can still be on its way here, and finds nobody then.
+      cancel_.Cancel(to_tell);
+    }
+    to_tell.Tell();
   }
 
   // With mutex_ held. Returns whether there are rows now. If not, `empty` can be a batch without
@@ -158,7 +169,7 @@ class CallStep {
       CheckCancelled(query);
       if (evaluator_) return *evaluator_;
     }
-    auto evaluator = plan_->call->function->open();
+    auto evaluator = plan_->call->function->open({cancel_.token()});
     if (!evaluator) Reject(ErrorCode::Invalid, "no evaluator");
     if (!CallPlan::Claim(*evaluator)) Reject(ErrorCode::Invalid, "an evaluator that is already in use");
     // A cancel that came during the open found nobody to tell. Either this check sees it, or
@@ -217,6 +228,7 @@ class CallStep {
   // Apart from mutex_, because a cancel must not wait for the contexts.
   std::mutex cancel_mutex_;
   bool cancelled_ = false;
+  CancelSource cancel_;  // For the host. It ends with the evaluator.
   std::shared_ptr<FunctionEvaluator> evaluator_;
 };
 }  // namespace
