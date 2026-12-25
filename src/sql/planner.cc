@@ -4823,6 +4823,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     auto out = options;
     const auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), options.memory_limit);
     if (run.held) out.memory_limit = limit - std::min(run.held, limit - 1);
+    out.profile = false;  // A statement that returns no rows has no place for one, and it would take memory beside the limit.
     return out;
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {

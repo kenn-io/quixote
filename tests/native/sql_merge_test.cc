@@ -685,6 +685,21 @@ struct Asking final : BatchSource {
   bool first = true, refused = false;
 };
 
+// Nobody can see a profile of a statement that returns no rows, so none is made, which would take memory.
+void NoProfileIsMade() {
+  const auto peak = [](bool profile) {
+    auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 1});
+    Session session(runtime);
+    Store(session, Numbers(400, 100));
+    ExecutionOptions options;
+    options.profile = profile;
+    CHECK(session.Execute("UPDATE t SET v = v + 1 WHERE w < 3", {}, options).rows_affected == 172);
+    const auto stats = runtime->stats();
+    return std::pair(stats.peak_held_bytes, stats.peak_working_bytes);
+  };
+  CHECK(peak(true) == peak(false));
+}
+
 void ASourceCannotRunOne() {
   auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
   Session session(runtime);
@@ -711,5 +726,6 @@ int main() {
   StatementsShareStorage();
   FewStatementsCopyTheTable();
   AnEarlyEndChangesNothing();
+  NoProfileIsMade();
   ASourceCannotRunOne();
 }
