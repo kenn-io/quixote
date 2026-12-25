@@ -63,7 +63,8 @@ CASES = [(count, change) for count in (1, 3) for change in CHANGES
 
 # What a query needs of the file: its values, only the statistics, or only the number of rows.
 STATEMENTS = {
-    "values": "SELECT max(a) AS x FROM t",
+    "values": "SELECT max(a + 0) AS x FROM t",
+    "extremes": "SELECT max(a) AS x FROM t",
     "statistics": "SELECT count(a) AS x FROM t WHERE a >= 1000000",
     "row_count": "SELECT count(*) AS x FROM t",
 }
@@ -91,7 +92,7 @@ def test_a_file_that_changed_after_planning_fails_the_query(tmp_path, session, c
     session.register("t", session.scan_parquet(paths))
     planned = session.sql(STATEMENTS[statement])
     before = planned.to_arrow().to_pydict()["x"]
-    assert before == [{"values": count * ROWS - 1, "statistics": 0, "row_count": count * ROWS}[statement]]
+    assert before == [{"values": count * ROWS - 1, "extremes": count * ROWS - 1, "statistics": 0, "row_count": count * ROWS}[statement]]
     apply(paths[-1])
     # The query planned before the change, and one planned later over the scan that is still open.
     for query in (planned, session.sql(STATEMENTS[statement])):

@@ -181,6 +181,10 @@ size_t ArrowMatches::Refine(uint64_t begin, std::span<uint32_t> rows, bool all) 
         // length. Only a miss needs to validate and resolve that reference.
         struct Hit { uint64_t reference; int32_t size; bool found; };
         std::array<Hit, 512> recent{};
+        const auto matches = [&](std::string_view text) {
+          if (!literals.recheck.empty()) return literals.MatchesIgnoringCase(text, search);
+          return text.size() >= literals.first.size() && search(text, literals.first) != text.npos;
+        };
         return refine([&](int64_t row) {
           if (values.IsNull(row)) return false;
           const auto* entry = values.ViewEntry(row);
@@ -188,14 +192,14 @@ size_t ArrowMatches::Refine(uint64_t begin, std::span<uint32_t> rows, bool all) 
           if (size <= 12) {
             const auto view = values.View(row);
             const std::string_view text(reinterpret_cast<const char*>(view.data.data), view.size_bytes);
-            return (text.size() >= literals.first.size() && search(text, literals.first) != text.npos) != negate;
+            return matches(text) != negate;
           }
           const auto reference = Load<uint64_t>(entry, 1);
           auto& hit = recent[(Load<uint32_t>(entry, 3) >> 5) % recent.size()];
           if (hit.reference != reference || hit.size != size) {
             const auto view = values.View(row);
             const std::string_view text(reinterpret_cast<const char*>(view.data.data), size);
-            hit = {reference, size, search(text, literals.first) != text.npos};
+            hit = {reference, size, matches(text)};
           }
           return hit.found != negate;
         });
@@ -203,8 +207,8 @@ size_t ArrowMatches::Refine(uint64_t begin, std::span<uint32_t> rows, bool all) 
       return refine([&](int64_t row) {
         if (values.IsNull(row)) return false;
         const auto view = values.View(row);
-        return literals.Matches({reinterpret_cast<const char*>(view.data.data), size_t(view.size_bytes)}, search)
-               != negate;
+        const std::string_view text(reinterpret_cast<const char*>(view.data.data), view.size_bytes);
+        return (literals.recheck.empty() ? literals.Matches(text, search) : literals.MatchesIgnoringCase(text, search)) != negate;
       });
     }
   }

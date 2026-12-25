@@ -6,6 +6,7 @@
 #include "host_function.h"
 #include "collected.h"
 #include "kernels_ext.h"
+#include "string_search_block.h"
 
 #include <algorithm>
 #include <functional>
@@ -512,6 +513,9 @@ Expr Expr::Like(Expr pattern, std::string escape) const {
 Expr Expr::ILike(Expr pattern, std::string escape) const {
   if (escape.size() > 1 || (!escape.empty() && (escape[0] == '\0' || static_cast<unsigned char>(escape[0]) >= 0x80)))
     throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single non-NUL ASCII character");
+  if (escape.empty() && pattern.node_->op == detail::Op::Literal && pattern.node_->type.is_text() &&
+      std::ranges::all_of(pattern.node_->name, [](char c) { return static_cast<unsigned char>(c) < 0x80; }))
+    return detail::ExprAccess::Make({detail::Op::Like, pattern.node_->name, 1, Type::Boolean, node_});
   return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 1, Type::Boolean, node_, pattern.node_});
 }
 Expr Expr::Replace(std::string from, std::string to) const {
@@ -1452,9 +1456,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::EndsWith: name = "ends_with"; break;
       case Op::Contains: name = "contains"; break;
       case Op::Like: {
-        name = "like";
-        // Keep the original pattern in the field name. A single wildcard
-        // at either end only needs the corresponding byte comparison.
+        name = node.value ? "ilike" : "like";
+        // Keep the original pattern in the field name.
+        if (node.value) {
+          std::ranges::transform(result->text, result->text.begin(), LowerAscii);
+          break;
+        }
+        // A single wildcard at either end only needs the corresponding byte comparison.
         const auto wildcard = node.name.find_first_of("%_");
         if (wildcard != std::string::npos && node.name[wildcard] == '%') {
           if (wildcard + 1 == node.name.size()) {
@@ -1515,6 +1523,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::RegexpExtract && (node.value < 0 || node.value > 9))
         throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
+      if (auto plain = node.op == Op::RegexpLike ? AsPlainText(*result->regex) : std::nullopt) {
+        result->op = plain->begin ? Op::StartsWith : plain->end ? Op::EndsWith : Op::Contains;
+        result->text = std::move(plain->text);
+        result->regex = nullptr;
+      }
     }
     if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
@@ -1574,7 +1587,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     } else if (node.op == Op::Substr) {
       arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
     } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
-      arguments += ", '" + node.name + "'";
+      arguments += ", '" + LiteralName(node.name) + "'";
     }
     if (node.otherwise) {
       auto other = Bind(*node.otherwise, input, false, extract);

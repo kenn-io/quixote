@@ -781,6 +781,7 @@ struct RuntimeState : MemoryObserver {
     } else {
       // Captures may release foreign arrays or call host code; keep locks free.
       cleanup->contexts_.reset();
+      cleanup->regexes_.Clear();
       cleanup->stream_reads_.clear();
       cleanup->context_resource_.reset();
       cleanup->prepared_ = {};
