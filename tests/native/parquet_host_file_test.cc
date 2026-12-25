@@ -81,7 +81,7 @@ const char* const kQueries[] = {
     "SELECT id, k, s, w FROM t ORDER BY id",
     "SELECT id, w FROM t WHERE s = 'tag5' AND k < 500",
     "SELECT id, w FROM t WHERE id BETWEEN 1700 AND 1720",
-    "SELECT id, k, s, w FROM t ORDER BY k, id LIMIT 7",
+    "SELECT id, k, s, w FROM t ORDER BY k, id LIMIT 1",
     "SELECT a.id, b.w FROM t a JOIN t b ON a.id = b.id WHERE a.k < 10 ORDER BY a.id",
     "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT t.id FROM t JOIN r ON t.id = r.n + 1500) SELECT n FROM r ORDER BY n",
 };
@@ -436,6 +436,9 @@ void AProfileCountsTheReads() {
   Session session(MakeTestRuntime({2, 1, 256 * MiB}), 64 * MiB);
   const auto at = std::make_shared<AtRead>();
   session.RegisterQuery("t", ScanParquet(session, Remotes(AtRead::Of(at))));
+  // For other tests: the fourth query still reads the other columns of its best row by their position.
+  const auto top = *session.Sql(kQueries[3]).Collect({.profile = true}).profile();
+  CHECK(std::ranges::any_of(top.operators, [](const auto& op) { return op.name == "Fetch"; }));
   at->left = INT_MAX;
   const auto profile = *session.Sql(kQueries[1]).Collect({.profile = true}).profile();
   uint64_t reads = 0, bytes = 0;
@@ -603,7 +606,7 @@ void OneRequestForARowGroup() {
   // Nor for the page index, or for rows that are fetched by their position.
   for (const auto& [sql, rows] : {std::pair{"SELECT * FROM t WHERE k < 500", 1500}, {"SELECT * FROM t WHERE id >= 2990", 10}})
     CHECK(session.Sql(sql).Collect().num_rows() == uint64_t(rows) && file->Take().size() == 1);
-  CHECK(session.Sql("SELECT * FROM t ORDER BY k, id LIMIT 7").Collect().num_rows() == 7 && file->Take().size() == 2);
+  CHECK(session.Sql("SELECT * FROM t ORDER BY k, id LIMIT 1").Collect().num_rows() == 1 && file->Take().size() == 2);
   // If the file does not say how long its texts are, a page can be far longer in memory. The index may keep it away.
   const auto unknown = std::make_shared<Recorded>(WithFooter(*FilesOfOneGroup()[0], [](auto& meta) {
     for (auto& column : meta.row_groups[0].columns) column.meta_data.__isset.size_statistics = false;
