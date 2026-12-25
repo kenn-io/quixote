@@ -112,13 +112,14 @@ def test_a_condition_on_a_part_of_a_text_skips_row_groups(session):
         assert ask(session, f"SELECT count(*) AS n FROM t WHERE {condition}")[1:] == (0, groups), condition
     for condition, skipped in (("left(code, 2) = '12'", groups - 1), ("substr(code, 1, 2) IN ('11', '16')", groups - 2),
                                ("substr(code, 2, 1) = '3'", groups - 1), ("one NOT IN ('c1')", groups // 2)):
-        assert ask(session, f"SELECT count(*) AS n FROM t WHERE {condition}")[2] == skipped, condition
+        # A sum needs the rows. The footer could answer `count(*)` for a row group in which the condition holds.
+        assert ask(session, f"SELECT sum(id) AS n FROM t WHERE {condition}")[2] == skipped, condition
 
 
 def test_a_condition_only_has_to_hold_where_the_others_leave_rows(session):
     def pages(condition):
-        answer, pages, skipped = ask(session, f"SELECT count(*) AS n FROM t WHERE {condition}")
-        assert answer.equals(ask(session, f"SELECT count(*) AS n FROM memory WHERE {condition}")[0]), condition
+        answer, pages, skipped = ask(session, f"SELECT sum(id) AS n FROM t WHERE {condition}")
+        assert answer.equals(ask(session, f"SELECT sum(id) AS n FROM memory WHERE {condition}")[0]), condition
         return pages, skipped
 
     one, groups = pages("id >= 1750 AND id <> 1800")[0], ROWS // GROUP
@@ -139,9 +140,9 @@ def test_conditions_over_files_where_only_one_settles_them(tmp_path):
         session.register("all_files", [tmp_path / f"{i}.parquet" for i in range(3)])
         for table, rows in (("two", 20), ("all_files", 20)):
             for condition in ("left(s, 1) = 'a'", "s LIKE 'a%'", "s >= 'a'", "s IS NOT NULL"):
-                answer, pages, _ = ask(session, f"SELECT count(*) AS n FROM {table} WHERE {condition}")
+                answer, pages, _ = ask(session, f"SELECT count(n + 0) AS n FROM {table} WHERE {condition}")
                 assert answer["n"].to_pylist() == [rows], (table, condition)
-                assert (pages == 0) == (table == "two"), (table, condition)
+                assert pages == (2 if table == "two" else 4), (table, condition)  # Those of `n`, and of `s` if it is read.
 
 
 @pytest.mark.parametrize("values, low, high, settled, unsettled", [

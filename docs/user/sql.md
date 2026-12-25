@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:35:57Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T12:37:52Z" }
 ---
 
 # SQL
@@ -125,12 +125,14 @@ each statement takes effect when it finishes; a later failure does not undo it.
   `INSERT INTO name [(columns)] VALUES (...), ... | query`
 - `UPDATE name SET column = value, ... [WHERE condition]` and
   `DELETE FROM name [WHERE condition]`
+- `MERGE INTO name USING source ON condition WHEN ... THEN ...`
+  (see [Change and add rows with MERGE](#change-and-add-rows-with-merge))
 - `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
 - `ALTER TABLE name ADD PRIMARY KEY (column, ...) NOT ENFORCED`
   (see [Declare a primary key](#declare-a-primary-key))
 - `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
 
-`INSERT` and `UPDATE` convert each value to its column's type as `CAST` would,
+`INSERT`, `UPDATE` and `MERGE` convert each value to its column's type as `CAST` would,
 and `INSERT` fills unlisted columns with NULL. As in PostgreSQL, the arms of a
 `UNION`, `INTERSECT` or `EXCEPT` combine before that conversion. Each statement
 reports how many rows it added, changed or removed.
@@ -143,8 +145,8 @@ Every column of `CREATE TABLE name AS query` can hold NULL, also one that comes
 from a `NOT NULL` column.
 
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
-scalar subquery instead. `UPDATE` and `DELETE` rewrite the table and fail if
-another statement modified it meanwhile.
+scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new version of the
+table and fail if another statement modified it meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
@@ -183,6 +185,43 @@ column in `CREATE TABLE`, and work in casts:
 A view stores its SQL and reads the current tables each time you query it.
 A view that uses a `Query` registered from Python must be a `TEMP` view.
 `sql()` accepts only read-only statements; use `execute()` for the others.
+
+## Change and add rows with MERGE
+
+`MERGE` compares a table with a source of new rows and changes, removes and adds
+rows in one step. Readers see all of it or nothing. Run `examples/sql_merge.py`:
+
+```python
+--8<-- "examples/sql_merge.py"
+```
+
+The source can be anything that `FROM` takes, such as a table, a Parquet file, a
+subquery in parentheses or a join. It is read once. Each kind of row has its own
+clauses:
+
+| Clause | Its rows | What it can do | Columns it can use |
+|---|---|---|---|
+| `WHEN MATCHED` | a row of the table with a row of the source | `UPDATE SET column = value, ...`, `DELETE` | both |
+| `WHEN NOT MATCHED [BY TARGET]` | rows of the source without a match | `INSERT [(columns)] VALUES (...)` | the source's |
+| `WHEN NOT MATCHED BY SOURCE` | rows of the table without a match | `UPDATE SET ...`, `DELETE` | the table's |
+
+- After `AND`, a clause can have a condition. The first clause that fits takes the
+  row, and `DO NOTHING` leaves it as it is.
+- If two rows of the source would change the same row of the table, the statement
+  fails and changes nothing, as in PostgreSQL. DuckDB changes the row once.
+- A NULL key matches nothing under `=`, so `WHEN NOT MATCHED` takes its row. Use
+  `ON t.id IS NOT DISTINCT FROM s.id` if NULL should match NULL.
+- Conditions and values are only computed for the rows that reach their clause, so
+  a failed cast in another row does not matter. Subqueries are an exception: one in a
+  condition is computed for all rows, and one that uses no column of the row always
+  runs, as in `UPDATE`.
+- All expressions see the table as it was before the statement, also if the source
+  reads the same table.
+
+Rows that stay keep their order, and new rows come after them. A `MERGE` that only
+inserts does not copy the table. One that changes a few rows copies only the parts of
+the table around them. `RETURNING`, `UPDATE SET *` and `INSERT *` are not
+supported yet, nor is a subquery in `ON` together with a `NOT MATCHED` clause.
 
 ## Declare a primary key
 
@@ -227,7 +266,7 @@ rows and does not read `orders` a second time. The subquery must read the
 same table as the outer query, matched on the join's columns alone with no
 filter of its own, and the outer query must not filter that table either.
 
-Any `INSERT`, `UPDATE` or `DELETE` on the table removes the key, and so does
+Any `INSERT`, `UPDATE`, `DELETE` or `MERGE` on the table removes the key, and so does
 registering the name again, because the new rows were not checked either.
 Declare it again after you load data. `DESCRIBE name` marks the key's columns
 with `PRI` in its `key` column. A view cannot have a key.
@@ -337,11 +376,11 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps (`epoch` also works on
-  `TIME`). `date_trunc` supports `'week'` (Monday) and `'quarter'` in addition
-  to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, and `'second'`; SQL
-  `extract`, `date_part`, and `date_trunc` accept plural unit names, and
-  `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
+  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
+  `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
+  and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
+  names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
@@ -679,7 +718,7 @@ for the per-query numbers and 1 to 64 core scaling.
   within 1.5x of hand-written plans at SF 100. The largest remaining gaps are
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
-  [Contribute with your agent](contribute.md)).
+  [open problems](contribute.md#open-problems)).
 - **Large constants.** An argument of `range` or `generate_series` and the
   default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million

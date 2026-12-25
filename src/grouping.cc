@@ -1611,6 +1611,33 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   }
 }
 
+void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> rows, std::span<uint32_t> ids) {
+  if (size() != hashes_.size() || other.size() != other.hashes_.size())
+    throw EngineError(ErrorCode::Internal, "cannot map packed groups");
+  // The number of an interned key belongs to the pool of its state.
+  const bool translate = std::ranges::any_of(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
+  std::pmr::vector<int64_t> key(key_count_, resource_);
+  for (size_t r = 0; r < rows.size(); ++r) {
+    const auto valid = other.Valid(rows[r]);
+    if (!translate) {
+      ids[r] = FindOrInsert(other.Key(rows[r]), valid, other.hashes_[rows[r]]);
+      continue;
+    }
+    std::ranges::copy(other.Key(rows[r]), key.begin());
+    GroupHash hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      if (valid[c] && InternedGroupKey(plan.keys[c]->type)) key[c] = strings.Intern(other.strings, static_cast<size_t>(key[c]));
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      const auto part = HashNumericGroupKey(key[c], valid[c]);
+      hash = c == 0 ? part : CombineGroupHashes(hash, part);
+#else
+      hash = HashGroupKey(hash, key[c], valid[c]);
+#endif
+    }
+    ids[r] = FindOrInsert(key, valid, hash);
+  }
+}
+
 void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (compact_sums_ && other.compact_sums_) {
