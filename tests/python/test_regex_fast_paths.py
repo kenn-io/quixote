@@ -110,7 +110,7 @@ def test_delimited_capture_boundaries(flags):
 @pytest.mark.parametrize("anchor", ["^", ""])
 def test_utf8_across_run_boundaries(anchor):
     values = [None, "", "id:π;\0", "id:α;β\nγ"]
-    for n in (15, 16, 17, 31, 32, 33):
+    for n in (15, 16, 17, 31, 32, 33, 61, 62, 63, 64, 65, 127, 128, 129):
         prefix = "x" * n
         values.extend([f"id:{prefix}é;{prefix}é", f"prefix id:{prefix}雪;{prefix}😀",
                        f"id:{prefix}π;{prefix}\n", f"id:{prefix};{prefix}π\n",

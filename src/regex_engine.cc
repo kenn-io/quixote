@@ -3,6 +3,7 @@
 #include "quixote/error.h"
 #include "memory.h"
 #include "string_ops.h"
+#include "utf8_check.h"
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -123,53 +124,59 @@ struct SymbolSet {
     }
     return true;
   }
-  size_t ConsumeRun(std::string_view text, size_t pos) const {
-    if (excluded_ascii >= 0 && std::endian::native == std::endian::little) {
-      // For a class like [^/] or dot, skip whole words until a delimiter
-      // or a high bit. Decode non-ASCII input normally, including bad UTF-8.
+  // For a class like [^/] or dot, the next character that is not ASCII or not in the class, or the end of the text.
+  size_t SkipAscii(std::string_view text, size_t pos) const {
 #if defined(__SSE2__)
-      if (text.size() >= 16) {
-        const auto needle = _mm_set1_epi8(static_cast<char>(excluded_ascii));
-        const auto stops = [&](size_t at) {
-          const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + at));
-          return static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(block, _mm_cmpeq_epi8(block, needle))));
-        };
-        const size_t last = text.size() - 16;
-        while (pos < text.size()) {
-          unsigned mask;
-          if (pos <= last) {
-            mask = stops(pos);
-            if (!mask) { pos += 16; continue; }
-          } else {
-            // The last load can overlap a prior match or the prefix.
-            // Ignore all bytes before the current rune.
-            mask = stops(last) >> (pos - last);
-            if (!mask) return text.size();
-          }
-          pos += std::countr_zero(mask);
-          if (text[pos] == excluded_ascii) return pos;
-          do {
-            if (!Consume(text, pos)) return pos;
-          } while (pos < text.size() && static_cast<unsigned char>(text[pos]) >= 128);
-        }
-        return pos;
-      }
+    if (text.size() >= 16) {
+      const auto needle = _mm_set1_epi8(static_cast<char>(excluded_ascii));
+      const auto stops = [&](size_t at) {
+        const auto block = _mm_loadu_si128(reinterpret_cast<const __m128i*>(text.data() + at));
+        return static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(block, _mm_cmpeq_epi8(block, needle))));
+      };
+      const size_t last = text.size() - 16;
+      for (; pos <= last; pos += 16)
+        if (const auto mask = stops(pos)) return pos + std::countr_zero(mask);
+      if (pos == text.size()) return pos;
+      // The last load can overlap a prior match or the prefix. Ignore all bytes before the current one.
+      const auto mask = stops(last) >> (pos - last);
+      return mask ? pos + std::countr_zero(mask) : text.size();
+    }
 #endif
+    if constexpr (std::endian::native == std::endian::little) {
       constexpr uint64_t ones = 0x0101010101010101;
       const uint64_t delimiter = ones * excluded_ascii;
-      while (text.size() - pos >= 8) {
+      for (; text.size() - pos >= 8; pos += 8) {
         uint64_t word;
         std::memcpy(&word, text.data() + pos, sizeof(word));
         const auto diff = word ^ delimiter;
         // Subtracting one flags the first zero byte in the XOR. A borrow
         // can set later bits, so use only the first stop in memory order.
-        const auto stops = (word | ((diff - ones) & ~diff)) & (ones << 7);
-        pos += std::countr_zero(stops) / 8;
-        if (stops && !Consume(text, pos)) return pos;
+        if (const auto stops = (word | ((diff - ones) & ~diff)) & (ones << 7)) return pos + std::countr_zero(stops) / 8;
       }
     }
-    while (Consume(text, pos)) {}
+    while (pos < text.size() && static_cast<unsigned char>(text[pos]) < 128 && text[pos] != excluded_ascii) ++pos;
     return pos;
+  }
+  size_t ConsumeRun(std::string_view text, size_t pos) const {
+    if (excluded_ascii < 0) {
+      while (Consume(text, pos)) {}
+      return pos;
+    }
+    for (;;) {
+      pos = SkipAscii(text, pos);
+      if (pos == text.size() || text[pos] == excluded_ascii) return pos;
+      // Decode other characters one by one, including bad UTF-8.
+      do {
+        if (!Consume(text, pos)) return pos;
+      } while (pos < text.size() && static_cast<unsigned char>(text[pos]) >= 128);
+    }
+  }
+  // Whether a run from here on ends with the text.
+  bool ConsumesRest(std::string_view text, size_t pos) const {
+    if (excluded_ascii <= 0 || !all_non_ascii) return ConsumeRun(text, pos) == text.size();
+    pos = SkipAscii(text, pos);
+    if (pos == text.size() || text[pos] == excluded_ascii) return pos == text.size();
+    return ValidUtf8Without(static_cast<uint8_t>(excluded_ascii), reinterpret_cast<const uint8_t*>(text.data()), pos, text.size());
   }
 };
 SymbolSet MakeSymbolSet(Ranges ranges) {
@@ -688,9 +695,8 @@ std::string_view MatchDelimited(const RegexProgram& program, std::string_view te
   size_t begin = pos;
   pos = program.symbols[plan.field].ConsumeRun(text, pos);
   if (pos == begin || pos == text.size() || text[pos] != plan.delimiter) return {};
-  const size_t end = pos++;
-  pos = program.symbols[plan.tail].ConsumeRun(text, pos);
-  if (pos != text.size()) return {};
+  const size_t end = pos;
+  if (!program.symbols[plan.tail].ConsumesRest(text, end + 1)) return {};
   // A greedy optional prefix must leave at least one character for the field.
   if (end - begin > plan.field_prefix.size() && StartsWithLiteral(text.substr(begin), plan.field_prefix))
     begin += plan.field_prefix.size();

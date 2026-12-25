@@ -531,11 +531,19 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   };
   // A column outlives this evaluation. Computed strings may be recycled
   // as soon as a sibling expression starts using the same scratch slots.
-  if (expr.op == Op::RegexpReplace && left.string_column && !left.validity && !left.errors &&
+  if (expr.op == Op::RegexpReplace && left.string_column && !left.errors &&
       left.string_column->offset_width <= expr.type.offset_width()) {
     if (auto rewrite = BorrowedRewrite(*expr.regex)) {
+      if (left.validity) {
+        out.validity.assign((count + 7) / 8, 0);
+        result.validity = out.validity.data();
+      }
       for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
         const auto row = selection ? (*selection)[j] : j;
+        if (left.validity) {
+          if (!Valid(left, row)) continue;
+          bits::SetBitTo(out.validity.data(), row, true);
+        }
         out.strings[row] = rewrite(*expr.regex, text_at(row));
       }
       return result;
