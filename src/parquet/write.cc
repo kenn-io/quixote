@@ -59,7 +59,8 @@ namespace {
 // For pages of many megabytes, the tables of the highest levels would take up to 256 MiB for each thread. With at most
 // four million entries they take 32, and such a page gets about a tenth larger. Pages up to 1 MiB need no more anyway.
 ZSTD_compressionParameters ZstdParameters(int level, uint64_t page) {
-  auto parameters = ZSTD_getCParams(level, page, 0);
+  // Zstd takes a size of zero as unknown, and would prepare for the largest one.
+  auto parameters = ZSTD_getCParams(level, std::max<uint64_t>(page, 1), 0);
   parameters.chainLog = std::min(parameters.chainLog, 22u);
   parameters.hashLog = std::min(parameters.hashLog, 22u);
   return parameters;
@@ -85,7 +86,8 @@ class Compressor {
     if (!context_) throw std::bad_alloc();
     const auto bound = ZSTD_compressBound(input.size());
     if (output.size() < bound) output.resize(bound);
-    ZSTD_CCtx_setCParams(context_, ZstdParameters(zstd_level, input.size()));
+    const auto set = ZSTD_CCtx_setCParams(context_, ZstdParameters(zstd_level, input.size()));
+    if (ZSTD_isError(set)) throw EngineError(ErrorCode::Internal, ZSTD_getErrorName(set));
     const auto size = ZSTD_compress2(context_, output.data(), output.size(), input.data(), input.size());
     if (error_) std::rethrow_exception(error_);
     if (ZSTD_isError(size)) throw EngineError(ErrorCode::Internal, ZSTD_getErrorName(size));

@@ -49,6 +49,16 @@ def test_a_small_memory_limit_is_enough_for_many_threads(tmp_path):
     assert pq.read_table(tmp_path / "t.parquet").equals(table)
 
 
+@pytest.mark.parametrize("level", [1, 19, 22])
+def test_empty_pages_need_no_memory(tmp_path, level):
+    """Pages of nulls, of empty lists and of empty texts have few bytes or none, which is not an unknown size."""
+    table = pa.table({"nulls": pa.nulls(20_000, pa.int64()), "texts": pa.nulls(20_000, pa.string()), "empty texts": [""] * 20_000,
+                      "lists": pa.array([[]] * 20_000, pa.list_(pa.string()))})
+    path = tmp_path / "t.parquet"
+    write(path, table, compression_level=level, memory_limit="8 MiB")
+    assert pq.read_table(path).equals(table)
+
+
 def test_level_one_is_the_default(tmp_path, table):
     write(tmp_path / "default.parquet", table)
     write(tmp_path / "none.parquet", table, compression_level=None)
