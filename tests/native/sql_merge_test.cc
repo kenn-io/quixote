@@ -289,6 +289,61 @@ void OldStorageIsReleased() {
   sql::rewrite_piece_rows = 65536;
 }
 
+// After any number of statements in a row, a table keeps at most four times what its rows need. Its first batches have
+// storage of their own, or are parts of the same values from outside.
+void StorageIsBounded() {
+  std::mt19937 random(683);
+  const auto below = [&](int64_t n) { return static_cast<int64_t>(random() % static_cast<uint64_t>(n)); };
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const Schema changed{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  int close = 0;
+  for (int round = 0; round < 300; ++round) {
+    sql::rewrite_piece_rows = std::array{4, 16}[below(2)];
+    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+    const auto values = std::make_shared<std::vector<int64_t>>(400, 5);
+    std::vector<Batch> batches;
+    const bool parts = below(2);
+    for (int64_t at = 0; at < 200;) {
+      const auto rows = std::min<int64_t>(200 - at, 1 + below(80));
+      std::vector<detail::Column> columns;
+      for (const int64_t begin : {0, 200}) {
+        const auto all = std::as_bytes(std::span(*values).subspan(static_cast<size_t>(begin)));
+        if (parts) {
+          const auto owner = std::make_shared<std::shared_ptr<std::vector<int64_t>>>(values);  // each batch has its own
+          columns.emplace_back(detail::Buffer::Import(budget->state()->ledger, owner, all.first(static_cast<size_t>(8 * (at + rows)))));
+          columns.back().offset = static_cast<uint64_t>(at);
+        } else {
+          columns.emplace_back(detail::Buffer::Copy(budget, all.first(static_cast<size_t>(8 * rows))));
+        }
+      }
+      batches.push_back(detail::MakeBatch(budget, schema, static_cast<uint64_t>(rows), columns));
+      at += rows;
+    }
+    auto table = Table::FromBatches(schema, batches);
+    while (table.num_rows()) {
+      const auto rows = static_cast<int64_t>(table.num_rows());
+      const bool removes = below(3);
+      std::vector<Row> changes;
+      const auto from = below(rows), some = 1 + below(below(2) ? 4 : rows), step = 1 + below(3);
+      for (auto place = from; place < std::min(rows, from + some); place += step) changes.push_back({place, removes, removes ? Cell() : Cell(6)});
+      table = Apply(table, {Table::FromBatches(changed, {BatchOf(changed, changes)}), {1}, {false, true}, true});
+      CHECK(static_cast<int64_t>(table.num_rows()) == rows - (removes ? static_cast<int64_t>(changes.size()) : 0));
+      std::map<const void*, size_t> kept;
+      for (const auto& batch : table.batches())
+        for (const auto& column : detail::Columns(batch)) {
+          const auto part = column.values.storage();
+          kept[part.data] = std::max(kept[part.data], part.bytes);
+        }
+      size_t sum = 0;
+      for (const auto& [data, bytes] : kept) sum += bytes;
+      CHECK(sum <= 4 * 16 * table.num_rows());
+      close += sum > 2 * 16 * table.num_rows();
+    }
+  }
+  CHECK(close > 300);  // it is not that everything is copied each time
+  sql::rewrite_piece_rows = 65536;
+}
+
 // The same for the elements of lists, where the lists that stay are empty.
 void EmptyListsLetGoOfTheElements() {
   sql::rewrite_piece_rows = 4;
@@ -575,6 +630,7 @@ int main() {
   SmallBatchesAreJoinedOrLeftAlone();
   FewRowsAreCopied();
   OldStorageIsReleased();
+  StorageIsBounded();
   EmptyListsLetGoOfTheElements();
   AnImportIsReleasedAsAWhole();
   ChangesThatDoNotFit();

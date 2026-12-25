@@ -323,28 +323,44 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
   // A statement that changes a few rows must not pay for the size of the table, so it shares the others. But they keep
   // all of their old storage alive, also what is gone. If they need less than a quarter of it, all rows are copied.
   bool copy = false;
+  uint64_t spare = 0;
   if (changes.tidy) {
-    uint64_t needed = 0, kept = 0;
-    std::unordered_set<const void*> origins;
-    for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
-      for (size_t c = 0; c < fields.size() && !piece.removed; ++c)
-        if (!piece.changes || !changes.updated[c])
-          ForEachBuffer(fields[c].type, detail::Columns(old[piece.batch])[c], piece.begin, piece.rows, [&](const auto& buffer, uint64_t size) {
-            origins.insert(buffer.storage().origin);
-            needed += size;
-          });
-    });
-    std::unordered_map<const void*, uint64_t> seen;  // of these origins, by address. Imports can share one, with other lengths.
-    for (const auto& batch : old)
+    const auto for_each_buffer = [&](const Piece& piece, bool shared, const auto& f) {
       for (size_t c = 0; c < fields.size(); ++c)
-        ForEachBuffer(fields[c].type, detail::Columns(batch)[c], 0, batch.num_rows(), [&](const auto& buffer, uint64_t) {
-          const auto part = buffer.storage();
-          if (!origins.contains(part.origin)) return;
-          auto& bytes = seen[part.data];
-          kept += std::max<uint64_t>(bytes, part.bytes) - bytes;
-          bytes = std::max<uint64_t>(bytes, part.bytes);
+        if (shared == (!piece.removed && !(piece.changes && changes.updated[c])))
+          ForEachBuffer(fields[c].type, detail::Columns(old[piece.batch])[c], piece.begin, piece.rows, f);
+    };
+    uint64_t gone = 0;
+    for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
+      if (piece.changes) for_each_buffer(piece, false, [&](const auto&, uint64_t size) { gone += size; });
+    });
+    // Adding up all columns of all batches can take longer than the rest of the statement. What is written anew needs
+    // all that it keeps, so until enough old rows are gone, the last result says that there is nothing to copy.
+    spare = detail::SpareBytes(table);
+    if (gone < spare) {
+      spare -= gone;
+    } else {
+      uint64_t needed = 0, kept = 0;
+      std::unordered_set<const void*> origins;
+      for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
+        for_each_buffer(piece, true, [&](const auto& buffer, uint64_t size) {
+          origins.insert(buffer.storage().origin);
+          needed += size;
         });
-    copy = needed < kept / 4;
+      });
+      std::unordered_map<const void*, uint64_t> seen;  // of these origins, by address. Imports can share one, with other lengths.
+      for (const auto& batch : old)
+        for (size_t c = 0; c < fields.size(); ++c)
+          ForEachBuffer(fields[c].type, detail::Columns(batch)[c], 0, batch.num_rows(), [&](const auto& buffer, uint64_t) {
+            const auto part = buffer.storage();
+            if (!origins.contains(part.origin)) return;
+            auto& bytes = seen[part.data];
+            kept += std::max<uint64_t>(bytes, part.bytes) - bytes;
+            bytes = std::max<uint64_t>(bytes, part.bytes);
+          });
+      copy = needed < kept / 4;
+      spare = copy ? 0 : needed - kept / 4;
+    }
   }
 
   // The batches of the new version in order: as they are, or the pieces to make one from.
@@ -414,7 +430,9 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
   std::vector<Batch> out;
   for (auto& part : parts)
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
-  return Table::FromBatches(table.schema(), std::move(out));
+  auto next = Table::FromBatches(table.schema(), std::move(out));
+  detail::SetSpareBytes(next, spare);
+  return next;
 }
 
 // --- UPDATE, DELETE and MERGE as queries -----------------------------------------
