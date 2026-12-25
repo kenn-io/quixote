@@ -7,17 +7,25 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <span>
+#include <string_view>
 #include <utility>
 #if defined(__linux__) && defined(__x86_64__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
 
+#include "large_pages.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
+constinit LargePageAccount large_page_account;
+
 namespace {
 
 #ifndef _WIN32
@@ -389,18 +397,69 @@ std::size_t CheckedSize(std::size_t count, std::size_t width) {
 }
 
 namespace {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+// Empty if the file cannot be read, as in some containers.
+std::string_view ReadSystemFile(const char* name, std::span<char> text) noexcept {
+  const int file = ::open(name, O_RDONLY | O_CLOEXEC);
+  if (file < 0) return {};
+  const auto size = ::read(file, text.data(), text.size());
+  ::close(file);
+  return {text.data(), static_cast<std::size_t>(std::max<ssize_t>(size, 0))};
+}
+
+// The bytes in free blocks of at least 2 MiB. Nothing if the system does not say.
+std::optional<uint64_t> FreeLargeBlocks() noexcept {
+  char text[16 << 10];
+  const auto buddyinfo = ReadSystemFile("/proc/buddyinfo", text);
+  // Threads of other nodes may touch the memory too. This node then keeps more than its share free.
+  unsigned cpu = 0, node = 0;
+  (void)::syscall(SYS_getcpu, &cpu, &node, nullptr);
+  return FreeInLargeBlocks(buddyinfo, node);
+}
+
+uintptr_t NextLargePage(const void* data) noexcept {
+  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
+}
+
+bool SystemGivesLargePagesOnRequest() noexcept {
+  static const bool on_request = [] {
+    char text[64];
+    const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
+    return enabled.empty() || LargePagesOnRequest(enabled);
+  }();
+  return on_request;
+}
+#endif
+
 // Large working arrays can fault once per 2 MiB instead of once per 4 KiB.
 // Leave smaller allocations alone. Rounding both ends inward excludes at
-// most two pages and keeps the hint inside the charged capacity.
+// most two pages and keeps the hint inside the charged capacity. If there are too few
+// free blocks of 2 MiB, only the first part of the array gets the hint. If the system does
+// not say how many there are, all of it does.
 void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t bytes) noexcept {
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
-  constexpr uintptr_t kHugePage = 2 * 1024 * 1024;
-  if (bytes < 16 * kHugePage) return;
-  const auto base = reinterpret_cast<uintptr_t>(ptr);
-  const auto first = (base + kHugePage - 1) & ~(kHugePage - 1);
-  const auto last = (base + bytes) & ~(kHugePage - 1);
+  if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return;
+  const auto first = NextLargePage(ptr), last = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~(kLargePage - 1);
   const int saved_errno = errno;
-  (void)madvise(reinterpret_cast<void*>(first), last - first, MADV_HUGEPAGE);
+  if (const auto length = large_page_account.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX), UntouchedBytes))
+    (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
+  errno = saved_errno;
+#endif
+}
+
+// Linux keeps the hint with the addresses, also after their pages have gone back. The next block there
+// may come when no large pages are free. So a block takes its hint back when it is freed, before another
+// one can get its addresses. The large pages that it has stay. There is one call for each block that
+// asked: the system has a limit for the number of address ranges that differ in this, and every small
+// piece that goes back between blocks in use would be one more.
+void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+  const auto length = large_page_account.GiveBack(ptr);
+  if (!length) return;
+  const int saved_errno = errno;
+  // No call only takes the hint back. This one forbids large pages, which is the same where the system
+  // gives them on request only. The engine asks nowhere else.
+  (void)madvise(reinterpret_cast<void*>(NextLargePage(ptr)), length, MADV_NOHUGEPAGE);
   errno = saved_errno;
 #endif
 }
@@ -430,6 +489,7 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
 // the caller then calls MakeRoom.
 bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void* ptr,
                  std::size_t bytes, std::size_t alignment) noexcept {
+  if (bytes >= kLargePagesFrom) ForgetLargePages(ptr);
   auto* const pages = ledger.pages.get();
   const bool kept = pages && pages->Owns(ptr);
   if (kept) pages->Free(ptr, bytes);
@@ -437,6 +497,24 @@ bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void
   return kept;
 }
 }  // namespace
+
+uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexcept {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+  constexpr uint64_t kPlaces = 8;
+  const int saved_errno = errno;
+  uint64_t untouched = 0;
+  for (uint64_t i = 0; i < kPlaces; ++i) {
+    // In the middle of each eighth. It fails if another thread has just given the memory back.
+    const auto at = (NextLargePage(data) + (2 * i + 1) * (bytes / (2 * kPlaces))) & ~uintptr_t{4095};
+    unsigned char resident = 0;
+    if (::mincore(reinterpret_cast<void*>(at), 1, &resident) == 0 && !(resident & 1)) ++untouched;
+  }
+  errno = saved_errno;
+  return bytes / kPlaces * untouched;
+#else
+  return bytes;
+#endif
+}
 
 BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
     std::shared_ptr<std::pmr::memory_resource> upstream)
