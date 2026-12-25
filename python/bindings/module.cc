@@ -194,6 +194,24 @@ FrameBound FrameEdge(nb::handle offset) {
   }
   return Literal(offset);
 }
+// The time columns and the keys of a join that matches rows by time.
+struct SeriesColumnNames {
+  std::string left_time, right_time;
+  std::vector<std::string> left_keys, right_keys;
+};
+SeriesColumnNames SeriesNames(nb::handle on, nb::handle by, nb::handle left_on, nb::handle right_on, nb::handle left_by,
+                              nb::handle right_by) {
+  const auto pair = [](nb::handle both, nb::handle left, nb::handle right, const char* message) {
+    if (both.is_none()) return std::pair{ColumnNames(left), ColumnNames(right)};
+    if (!left.is_none() || !right.is_none()) throw nb::value_error(message);
+    return std::pair{ColumnNames(both), ColumnNames(both)};
+  };
+  auto times = pair(on, left_on, right_on, "use on or left_on and right_on");
+  if (times.first.size() != 1 || times.second.size() != 1)
+    throw nb::value_error("the join needs one time column on each side: use on or left_on and right_on");
+  auto keys = pair(by, left_by, right_by, "use by or left_by and right_by");
+  return {std::move(times.first.front()), std::move(times.second.front()), std::move(keys.first), std::move(keys.second)};
+}
 WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
   if (exclude.is_none()) return WindowFrame::Exclude::None;
   const auto name = nb::cast<std::string>(exclude);
@@ -1238,26 +1256,35 @@ void Bind(nb::module_& module) {
     .def("asof_join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object by, nb::object left_on,
                          nb::object right_on, nb::object left_by, nb::object right_by, std::string direction,
                          nb::object within, bool strict, std::string suffix) {
-      const auto pair = [](nb::handle both, nb::handle left, nb::handle right, const char* names) {
-        if (both.is_none()) return std::pair{ColumnNames(left), ColumnNames(right)};
-        if (!left.is_none() || !right.is_none()) throw nb::value_error(names);
-        return std::pair{ColumnNames(both), ColumnNames(both)};
-      };
-      auto [left_time, right_time] = pair(on, left_on, right_on, "use on or left_on and right_on");
-      if (left_time.size() != 1 || right_time.size() != 1)
-        throw nb::value_error("an as-of join needs one time column on each side: use on or left_on and right_on");
-      auto [left_keys, right_keys] = pair(by, left_by, right_by, "use by or left_by and right_by");
+      auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
       if (direction != "backward" && direction != "forward")
         throw nb::value_error("direction must be 'backward' or 'forward'");
       AsofOptions options{direction == "forward", strict, FrameEdge(within), std::move(suffix)};
       return std::make_unique<PyQuery>(self.value->AsofJoin(*other.value, std::move(left_keys), std::move(right_keys),
-          std::move(left_time.front()), std::move(right_time.front()), std::move(options)), self.session);
+          std::move(left_time), std::move(right_time), std::move(options)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "by"_a = nb::none(), "left_on"_a = nb::none(),
        "right_on"_a = nb::none(), "left_by"_a = nb::none(), "right_by"_a = nb::none(), "direction"_a = "backward",
        "within"_a = nb::none(), "strict"_a = false, "suffix"_a = "_right",
        "Add to each row the columns of the last row of the other query at or before its time, among those with\n"
        "equal keys, or nulls. Neither input needs an order. All rows stay, in their order. within limits the\n"
        "distance in time, strict leaves out equal times, and direction='forward' takes the next row instead.")
+    .def("window_join", [](const PyQuery& self, const PyQuery& other, nb::args aggregates, nb::object start, nb::object end,
+                           nb::object on, nb::object by, std::string closed, nb::object left_on, nb::object right_on,
+                           nb::object left_by, nb::object right_by) {
+      auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
+      if (closed != "both" && closed != "left" && closed != "right" && closed != "none")
+        throw nb::value_error("closed must be 'both', 'left', 'right' or 'none'");
+      std::vector<Expr> functions;
+      for (auto expr : aggregates) functions.push_back(nb::cast<Expr>(expr));
+      TimeRange range{FrameEdge(start), FrameEdge(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
+      return std::make_unique<PyQuery>(self.value->WindowJoin(*other.value, std::move(left_keys), std::move(right_keys),
+          std::move(left_time), std::move(right_time), std::move(functions), std::move(range)), self.session);
+    }, "other"_a, "aggregates"_a, nb::kw_only(), "start"_a.none(), "end"_a.none(), "on"_a = nb::none(), "by"_a = nb::none(),
+       "closed"_a = "both", "left_on"_a = nb::none(), "right_on"_a = nb::none(), "left_by"_a = nb::none(),
+       "right_by"_a = nb::none(),
+       "Add to each row named aggregates over the rows of the other query with equal keys whose time lies between\n"
+       "start and end, counted from the row's own time. None leaves a side open. closed says which end points count.\n"
+       "Neither input needs an order. All rows stay, in their order.")
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)

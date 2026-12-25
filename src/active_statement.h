@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <exception>
 #include <mutex>
 
 #include "cancel_token.h"
@@ -51,11 +52,20 @@ class ActiveStatement {
     Check();
     const Asking asking(*this);
     return WithCleanup([&] {
-      auto answer = ask(context_);
+      auto answer = [&] {
+        try { return ask(context_); }
+        catch (...) {
+          host_error_ = std::current_exception();
+          throw;
+        }
+      }();
       Check();
       return answer;
     }, [&] { Check(); });
   }
+  // Throws what the host has thrown when it was asked, if it did. The planner can try something else after an error,
+  // such as another type. It must not do that after an error of the host, which would be asked again.
+  void CheckHost() const { if (host_error_) std::rethrow_exception(host_error_); }
 
   // Plans something as one statement. Whether it was cancelled is decided at its end, also if that is an error,
   // which can have come from the cancel.
@@ -91,5 +101,6 @@ class ActiveStatement {
   CancelSource cancel_;
   const BindContext context_;
   CancelCallback with_outer_;
+  mutable std::exception_ptr host_error_;
 };
 }  // namespace quixote::detail

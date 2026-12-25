@@ -366,11 +366,11 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps (`epoch` also works on
-  `TIME`). `date_trunc` supports `'week'` (Monday) and `'quarter'` in addition
-  to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, and `'second'`; SQL
-  `extract`, `date_part`, and `date_trunc` accept plural unit names, and
-  `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
+  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
+  `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
+  and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
+  names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
@@ -708,7 +708,7 @@ for the per-query numbers and 1 to 64 core scaling.
   within 1.5x of hand-written plans at SF 100. The largest remaining gaps are
   Q18 (2.0x, 0.67 s vs. 0.33 s) and Q21 (2.0x, 1.71 s vs. 0.87 s), tracked in
   [#119](https://github.com/kenn-io/quixote/issues/119) (see
-  [Contribute with your agent](contribute.md)).
+  [open problems](contribute.md#open-problems)).
 - **Large constants.** An argument of `range` or `generate_series` and the
   default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million

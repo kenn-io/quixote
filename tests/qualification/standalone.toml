@@ -34,6 +34,7 @@ parquet_missing_columns_test = ["parquet_missing_columns"]
 parquet_wider_types_test = ["parquet_wider_types"]
 parquet_first_statement_test = ["parquet_first_statement"]
 parquet_write_bounds_test = ["parquet_write_bounds"]
+parquet_write_publish_test = ["parquet_write_publish"]
 parquet_corpus_plain_test = ["parquet_corpus_plain"]
 filtered_collect_plain_test = ["filtered_collect_plain"]
 filtered_collect_sparse_plain_test = ["filtered_collect_sparse_plain"]
@@ -62,6 +63,7 @@ join_lookup_test = ["join_lookup"]
 join_end_test = ["join_end"]
 series_index_test = ["series_index"]
 asof_join_test = ["asof_join"]
+window_join_test = ["window_join"]
 ordered_scan_test = ["ordered_scan"]
 read_ahead_test = ["read_ahead"]
 runtime_filter_test = ["runtime_filter"]
@@ -78,13 +80,15 @@ catalog_function_test = ["catalog_function"]
 table_function_test = ["table_function"]
 cancel_token_test = ["cancel_token"]
 scalar_function_test = ["scalar_function"]
+aggregate_function_test = ["aggregate_function"]
 parallel_test = ["parallel"]
 scan_test = ["scan"]
 grouping_test = [
   "grouping", "grouping_decimal", "grouping_merge",
   "grouping_distinct_failures", "grouping_distinct_sets", "grouping_distinct_counts",
   "grouping_distinct_sums",
-  "grouping_partitions", "grouping_partition_limits", "grouping_partition_keys", "grouping_partition_inputs",
+  "grouping_partitions", "grouping_partition_limits", "grouping_partition_keys", "grouping_partition_top",
+  "grouping_partition_top_skewed", "grouping_partition_inputs",
   "grouping_partition_floats", "grouping_partition_spill", "grouping_partition_spill_serial",
 ]
 distinct_group_test = ["distinct_group"]

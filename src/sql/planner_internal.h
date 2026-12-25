@@ -167,6 +167,7 @@ struct AggBinding {
   bool is_count = false;   // true for COUNT(*) / COUNT(x) / COUNT(DISTINCT x) -> 0 on empty group
   bool untyped_null = false;
   std::vector<size_t> untyped_params;
+  bool host = false;       // a function of the host: a group without rows does not give NULL
 };
 
 struct WindowBinding {
@@ -205,7 +206,8 @@ struct PlannedSelect;
 // The SQL of a view with its syntax tree, which points into this text. A short string holds its
 // characters itself, so this must stay where it is.
 struct ParsedView {
-  explicit ParsedView(std::string text) : sql(std::move(text)), statement(ParseStatement(sql)) {}
+  ParsedView(std::string text, HostAggregateNames host_aggregates)
+      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates))) {}
   ParsedView(const ParsedView&) = delete;
   ParsedView& operator=(const ParsedView&) = delete;
   const std::string sql;
@@ -360,6 +362,17 @@ class HostCalls {
 };
 // The host function that `call` names, or null. Fails in a persistent view, which would
 // outlive the function.
+// The names in `aggregates` for the parser.
+HostAggregateNames NamesOf(std::shared_ptr<const detail::HostAggregates> aggregates);
+// The call of an aggregate function of the host over the rows where `filter`, if any, is true.
+struct HostAggregateCall {
+  Expr call;
+  Type type;
+};
+HostAggregateCall BindHostAggregate(PlannerState& st, const ExprAst& call, std::optional<Expr> filter,
+                                    const std::function<BoundVal(const ExprAst&, std::optional<Type>)>& bind);
+// Fails for a call of a host aggregate among these, in a subquery that reads columns of the outer query.
+void RefuseCorrelated(const GroupEnv& groups);
 std::shared_ptr<const detail::HostFunction> FindHostFunction(const PlannerState& st, const ExprAst& call);
 // Fails when `expr` calls a host function. `place` says where, as in "WHERE".
 void RefuseHostCalls(const PlannerState& st, const ExprAst& expr, std::string_view place);

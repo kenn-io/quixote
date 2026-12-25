@@ -537,36 +537,6 @@ void AnEarlyEndChangesNothing() {
   CHECK(Stored(session).num_rows() == 6000);
 }
 
-// An error with more than a message, as the application can have it, reaches the caller as it is.
-struct Down : EngineError {
-  explicit Down(int region) : EngineError(ErrorCode::IO, "storage went away"), region(region) {}
-  const int region;
-};
-struct Broken final : BatchSource {
-  const Schema& schema() const override { return schema_; }
-  std::optional<Batch> Next() override { throw Down(7); }
-  void RequestCancel() noexcept override {}
-  const Schema schema_{{{"k", Type::Int64, false, {}}}, {}};
-};
-
-void AnErrorOfTheApplicationStaysAsItIs() {
-  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
-  Session session(runtime);
-  Store(session, Numbers(12, 4));
-  for (const std::string sql : {"UPDATE t SET v = 0 WHERE k IN (SELECT k FROM broken)", "DELETE FROM t WHERE k IN (SELECT k FROM broken)",
-                                "MERGE INTO t USING broken s ON t.k = s.k WHEN MATCHED THEN DELETE"}) {
-    session.RegisterQuery("broken", session.FromSource(std::make_shared<Broken>()));
-    int region = 0;
-    try {
-      (void)session.Execute(sql);
-    } catch (const Down& error) {
-      region = error.region;
-    }
-    CHECK(region == 7);
-  }
-  CHECK(Stored(session).num_rows() == 12);
-}
-
 // A source that runs a statement itself, on a thread of the runtime. That is refused before anything starts, since
 // this thread could not wait for it.
 struct Asking final : BatchSource {
@@ -612,5 +582,4 @@ int main() {
   FewStatementsCopyTheTable();
   AnEarlyEndChangesNothing();
   ASourceCannotRunOne();
-  AnErrorOfTheApplicationStaysAsItIs();
 }

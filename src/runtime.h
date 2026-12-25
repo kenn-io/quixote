@@ -68,6 +68,10 @@ class QueryState {
   // context: one that waited for it could not hand on the rows that it holds. `body` wakes the query when there
   // is something to do.
   void StartStreamRead(std::function<void()> body);
+  // Like StartIO, for the last step of a query, which publishes its result. `body` runs once no other task of the
+  // query runs or is ready to. So nothing can fail after it, and an error or a cancel before it keeps it from
+  // running. No thread waits for that. Call it when all input of the last step has arrived.
+  void StartPublish(std::size_t context, std::function<void()> body);
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -111,6 +115,7 @@ class QueryState {
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
+  std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
   struct StreamRead {
     std::function<void()> body;
     ProfileSlot* profile = nullptr;
@@ -131,6 +136,7 @@ class QueryState {
   std::unique_ptr<std::atomic<uint64_t>[]> extra_io_words_;
   std::atomic<bool> extra_io_ready_{false};
   std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
+  void QueueIO(std::size_t index, std::function<void()> body, bool publish);
   std::atomic<bool> terminal_{false};
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool published_ = false;

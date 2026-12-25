@@ -483,7 +483,7 @@ TableInputLease::~TableInputLease() {
 }
 
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input) {
+                  const Batch& input, bool check) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -499,7 +499,15 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
     }
     return result;
   };
-  return BuildBatch(budget, input.schema(), input.num_rows(), [&](size_t i) { return import(import, Columns(input)[i]); });
+  const auto& schema = input.schema();
+  auto data = std::make_shared<BatchData>(budget, schema, input.num_rows(), std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t i = 0; i < schema.fields.size(); ++i) {
+    auto column = import(import, Columns(input)[i]);
+    if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
+    data->columns.push_back(std::move(column));
+  }
+  return BatchAccess::Make(std::move(data));
 }
 
 uint64_t ExportBatch(const Batch& batch) {
