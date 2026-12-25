@@ -466,7 +466,17 @@ void SnappyTagsAtOnceAndOneByOne() {
       if (after) block.Literal(after);
       check(block);
     }
-  // The output ends soon, but the input does not: many tags that make a single byte each.
+  // The output ends soon, but the input does not: many tags that make a single byte each. A pattern is written in whole
+  // steps, which must not go past the end.
+  for (const size_t distance : {1, 3, 7, 9, 15, 16, 17, 24, 30, 31})
+    for (size_t length = 33; length <= 64; ++length)
+      for (const size_t after : {21, 22, 25, 28, 32, 40}) {
+        SnappyBlock block;
+        block.Literal(33);
+        block.Copy(length, distance, 2);
+        for (size_t i = 0; i < after; ++i) block.Copy(1, 5, 2);
+        check(block);
+      }
   for (size_t length = 33; length <= 50; ++length)
     for (size_t room = 60; room <= 70; ++room) {
       SnappyBlock block;

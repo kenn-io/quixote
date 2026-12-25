@@ -254,7 +254,8 @@ void Decoder::SnappyTags(size_t& quantum) {
     if constexpr (std::endian::native == std::endian::big) low = __builtin_bswap32(low);
     const size_t distance = (size_t{info.high} << 8) + (low & kDistanceBits[kind]);
     if (!length) break;
-    if (kind && (distance < kPatternDistance || distance > size_t(out - begin))) {
+    // Up to 16 bytes from at least as far back take one load, which overlaps nothing that this step writes.
+    if (kind && (distance < (length > 16 ? kPatternDistance : 16) || distance > size_t(out - begin))) {
       if (!distance || distance > size_t(out - begin)) break;
       CopyPattern(out, distance, length);
     } else {
