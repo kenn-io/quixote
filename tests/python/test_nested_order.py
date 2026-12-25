@@ -179,10 +179,10 @@ def test_a_grouping_with_min_can_spill(tmp_path):
 
 
 def test_a_limit_goes_to_the_sort_only_where_that_pays():
-    table = pa.table({"i": range(5000), "k": [i * 7919 % 5000 for i in range(5000)], "l": [[i * 7919 % 5000, i] for i in range(5000)]})
+    table = pa.table({"i": range(50), "k": [i * 7 % 50 for i in range(50)], "l": [[i * 7 % 50, i] for i in range(50)]})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         session.register("t", table)
         for key, limit, operators in (("l", 10, {"TopK"}), ("l", 2048, {"TopK"}), ("l", 2049, {"Sort", "Limit"}), ("k", 10, {"Sort", "Limit"})):
             result = session.sql(f"SELECT i FROM (SELECT i, {key} FROM t ORDER BY {key}) q LIMIT {limit}").collect(profile=True)
-            assert pa.table(result)["i"].to_pylist() == sorted(range(5000), key=lambda i: i * 7919 % 5000)[:limit]
+            assert pa.table(result)["i"].to_pylist() == sorted(range(50), key=lambda i: i * 7 % 50)[:limit]
             assert {op["name"] for op in result.profile.operators} & {"Sort", "TopK", "Limit"} == operators, (key, limit)

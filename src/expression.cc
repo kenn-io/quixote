@@ -2876,6 +2876,8 @@ BoundPlan BindHostGroups(const BoundPlan& input, const std::vector<Expr>& keys, 
     const auto keyed = AddNestedKeys(input, columns, types);
     if (!types.empty()) return BindNestedValues(BindHostGroups(keyed, columns, aggregates), types);
   }
+  // Here, and not below for the built-in ones alone, as all aggregates have to read the same input.
+  if (const auto keyed = AddExtremeKeys(input, aggregates)) return BindHostGroups(keyed->first, keys, keyed->second);
   std::vector<Expr> built_in;
   for (const auto& expr : aggregates) {
     if (CallsHost(expr)) continue;
