@@ -507,29 +507,24 @@ void FreeLargeBlocksOfANode() {
   CHECK(!LargePagesOnRequest("[always] madvise never\n") && !LargePagesOnRequest("always madvise [never]\n"));
 }
 
-void LargePagesArePromisedOnce() {
-  LargePageRoom room;
-  uint64_t now = 1'000'000;
+void LargePagesAreAskedForOnce() {
+  constexpr uint64_t MiB = 1 << 20;
+  LargePageAccount account;
+  const char blocks[4]{};
   // Three quarters of 4,000 MiB, in two parts. The memory still counts as free until it is used.
-  CHECK(room.Take(2000, 4000, now) == 2000);
-  CHECK(room.Take(2000, 4000, now + 10) == 1000);
-  CHECK(room.Take(2000, 4000, now + 20) == 0);
-  // By now half of what was promised counts as used, and two seconds later half of the rest.
-  CHECK(room.Take(10'000, 4000, now + 2100) == 1500);
-  CHECK(room.Take(10'000, 4000, now + 4200) == 1500);
-  // Nothing is remembered after a while, and there may be nothing to give either.
-  CHECK(room.Take(100, 0, now + 60'000) == 0);
-  CHECK(room.Take(10'000, 4000, now + 60'000) == 3000);
-
-  LargePageRoom shared;
-  std::atomic<uint64_t> taken{0};
-  std::vector<std::thread> threads;
-  for (int i = 0; i < 8; ++i)
-    threads.emplace_back([&] {
-      for (int k = 0; k < 100; ++k) taken += shared.Take(7, 4000, now);
-    });
-  for (auto& thread : threads) thread.join();
-  CHECK(taken == 3000);
+  CHECK(account.Take(&blocks[0], 2000 * MiB, 4000 * MiB) == 2000 * MiB);
+  CHECK(account.Take(&blocks[1], 2000 * MiB, 4000 * MiB) == 1000 * MiB);
+  CHECK(account.Take(&blocks[2], 2000 * MiB, 4000 * MiB) == 0);
+  // The first block is in use now. Nobody knows that, so the two still take the place of what is free.
+  CHECK(account.Take(&blocks[2], 2000 * MiB, 2000 * MiB) == 0);
+  // It is freed, and so is one that has not asked.
+  account.GiveBack(&blocks[0]);
+  account.GiveBack(&blocks[2]);
+  CHECK(account.Take(&blocks[3], 5000 * MiB, 4000 * MiB) == 2000 * MiB);
+  account.GiveBack(&blocks[1]);
+  account.GiveBack(&blocks[3]);
+  // Whole large pages only.
+  CHECK(account.Take(&blocks[0], 100 * MiB, 7 * MiB) == 4 * MiB);
 }
 
 void LargeResourceHandoff() {
@@ -838,7 +833,7 @@ int main() {
     CopyMutableScratch();
     ResourceHandoff();
     FreeLargeBlocksOfANode();
-    LargePagesArePromisedOnce();
+    LargePagesAreAskedForOnce();
     LargeResourceHandoff();
     ExternalOwnership();
     ConcurrentAliasExport();
