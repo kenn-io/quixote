@@ -1653,8 +1653,7 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
 // that will be follows from this batch.
 bool ColumnReader::PaysCoded(uint32_t count, size_t rows) const {
   constexpr uint64_t kRowsPerEntry = 2;
-  return coded_rows_ && dictionary_indices_ && !(single_bytes_as_text_ && dictionary_string_width_ == 1) &&
-         kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
+  return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
 }
 
 Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {

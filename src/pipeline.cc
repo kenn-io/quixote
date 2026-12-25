@@ -649,6 +649,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
+    if (input_->table) input_rows_ = input_->table->num_rows();
+    else if (const auto rows = input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows) input_rows_ = *rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -883,8 +885,30 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
+      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
+  }
+
+  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
+  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
+  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
+  void Spend(std::optional<Batch>& batch) {
+    if (batch && IsForeign(*batch, *budget_)) {
+      spent_.push_back(*batch);
+      has_spent_.store(true, std::memory_order_relaxed);
+    }
+    batch.reset();
+  }
+  void FreeSpent(QueryState& query) {
+    if (!has_spent_.load(std::memory_order_relaxed)) return;
+    std::vector<Batch> spent;
+    {
+      std::lock_guard lock(mutex_);
+      spent.swap(spent_);
+      has_spent_.store(false, std::memory_order_relaxed);
+    }
+    query.Wake();
   }
 
   // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
@@ -1381,7 +1405,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           // sets may add: they are for a plan without distinct aggregates.
           if (has_distinct_ ||
               !group.AccumulateDense(columns, begin, count, selection,
-                                     budget_->state()->limit / groups_.size() / 3, groups_.size())) {
+                                     std::min(budget_->state()->limit / groups_.size() / 3, GroupHeadroom() / 2),
+                                     groups_.size(), input_rows_ / groups_.size())) {
             // An out-of-domain key can expand one membership bit into a full
             // hash entry. Keep the bitmap for the disk writer before that jump.
             if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
@@ -2074,7 +2099,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      current_.reset();
+      // A table keeps its batches, so nothing of the application can run here.
+      if (input_->table) current_.reset();
+      else Spend(current_);
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2131,8 +2158,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        const auto received = std::exchange(current_, std::nullopt);
-        current_ = ImportBatch(budget_, resource_.get(), *received, !input_->table);
+        // Spent before the import, which can fail.
+        const auto received = *current_;
+        if (!input_->table) Spend(current_);
+        current_ = ImportBatch(budget_, resource_.get(), received, !input_->table);
       }
     }
     if (eof_) return {};
@@ -2233,9 +2262,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainReady() {
     bool drained = false;
     while (ordered_.front_ready()) {
-      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
-      // query, and the hook of this one takes the lock.
-      std::optional<Batch> batch, current, received;
+      // Destroyed after the output is unlocked. A cancel takes that lock.
+      std::optional<Batch> batch;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed) return drained;
@@ -2249,11 +2277,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
       drained = true;
-      if (!batch || quota_met) continue;
+      if (quota_met) Spend(batch);
+      if (!batch) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
         skipped_rows_ += skip;
-        if (skip == batch->num_rows()) continue;
+        if (skip == batch->num_rows()) {
+          Spend(batch);
+          continue;
+        }
         const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
         if (rows != batch->num_rows()) {
           auto columns = Columns(*batch);
@@ -2269,8 +2301,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current.swap(current_);
-          received.swap(received_);
+          Spend(current_);
+          Spend(received_);
           output_->limit_reached = true;
         }
       }
@@ -2280,6 +2312,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
+      // Moving copies the reference. The consumer must not be done with the batch before this one goes.
+      batch.reset();
     }
     return drained;
   }
@@ -2288,8 +2322,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
-    current_.reset();
-    received_.reset();
+    Spend(current_);
+    Spend(received_);
     output_->limit_reached = true;
   }
 
@@ -2431,6 +2465,31 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return plan_->aggregate && !choice_ && input_->channel && input_->channel->keys_once.load(std::memory_order_relaxed);
   }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // The context whose arrays cover the groups of all others, if there is one. A context that only had small batches
+  // has a hash table. Its few groups go into those arrays here, so that the others need no hash table for its sake.
+  // Without room for that, the merge goes on with hash tables, which it can write to disk.
+  std::optional<size_t> GatherDense() {
+    size_t widest = 0;
+    const auto width = [&](size_t i) { return std::pair(groups_[i].state->DistinctWords(), groups_[i].state->size()); };
+    for (size_t i = 1; i < groups_.size(); ++i) if (width(i) > width(widest)) widest = i;
+    auto& target = *groups_[widest].state;
+    if (!target.DistinctWords()) return {};
+    size_t hashed = 0;
+    for (const auto& group : groups_) {
+      if (target.CoversDistinct(*group.state)) continue;
+      hashed += group.state->size();
+      if (hashed > target.size() || !target.FitsDense(*group.state)) return {};
+    }
+    if (hashed && target.DenseBytesToCome(hashed) > GroupHeadroom() / 2) return {};
+    if (hashed) for (auto& group : groups_) if (!target.CoversDistinct(*group.state)) {
+      target.AddToDense(*group.state);
+      group.state->Reset();
+    }
+    return widest;
+  }
+#endif
+
   template<bool spillable>
   void PrepareMerge() {
     if (PassesGroups()) {
@@ -2471,13 +2530,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     bool appended = false;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     appended = std::ranges::any_of(groups_, [](const auto& g) { return g.state->HasAppended(); });
-    const auto& destination = *groups_[largest].state;
-    if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); })) {
+    if (const auto dense = prefix_ ? std::nullopt : GatherDense()) {
+      merge_target_ = dense;
       // Merge disjoint blocks of the shared key domain in parallel.
       dense_merge_ = locals_.size() > 1 && groups_.size() > 1 &&
-                     destination.DistinctWords() > GroupState::kDenseBlockWords;
+                     groups_[*dense].state->DistinctWords() > GroupState::kDenseBlockWords;
       return;
     }
+    const auto& destination = *groups_[largest].state;
     if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
           return g.state->DistinctWords() != 0;
         })) && MergeWouldExceedShare(to_merge + destination.size())) {
@@ -4097,6 +4157,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
+  uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
@@ -4180,6 +4241,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
+  std::vector<Batch> spent_;  // See Spend.
+  std::atomic<bool> has_spent_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;

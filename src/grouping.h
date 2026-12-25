@@ -16,6 +16,8 @@
 // under the License.
 #pragma once
 #include "kernels.h"
+#include "key_runs.h"
+#include "small_keys.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -76,13 +78,19 @@ struct EntryStrings {
 };
 
 struct GroupScratch {
-  explicit GroupScratch(std::pmr::memory_resource* r) : keys(r), valid(r), hashes(r), ids(r), entries(r) {}
+  explicit GroupScratch(std::pmr::memory_resource* r)
+      : keys(r), valid(r), hashes(r), ids(r), entries(r), small_keys(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
   // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
+  SmallKeys small_keys;
+  RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
+  // Whether two keys are single bytes or take few values, which both have a faster way than runs. The first batch finds
+  // out.
+  bool fast_pairs = true;
 };
 
 // A context can defer grouping high-cardinality integer rows until replay.
@@ -299,7 +307,7 @@ class GroupState {
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit,
-                       size_t contexts);
+                       size_t contexts, uint64_t input_rows = 0);
   void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
@@ -315,6 +323,18 @@ class GroupState {
   // both to FinishDistinctRange while no other thread uses this state.
   size_t MergeDistinctRange(const GroupState& other, size_t begin, size_t count, DenseCarries& carries);
   void FinishDistinctRange(size_t added, const DenseCarries& carries);
+  // Whether AddToDense can take the groups of a state that has them in a hash table: no NULL and no key outside.
+  bool FitsDense(const GroupState& hashed) const;
+  void AddToDense(const GroupState& hashed);
+  // What AddToDense can allocate at most for so many groups: the blocks of counters that are not there yet, and for
+  // each count that needs more than 16 bits an entry in a map.
+  size_t DenseBytesToCome(size_t groups) const {
+    if (dense_counts_.empty()) return 0;
+    const auto blocks = dense_counts_.size() == 1 ? 0 :
+        std::ranges::count_if(dense_counts_, [](const auto& block) { return block.size() != kBlockKeys; });
+    constexpr size_t kEntryBytes = 64;
+    return blocks * kBlockKeys * sizeof(uint16_t) + groups * kEntryBytes;
+  }
   int64_t InternKey(std::string_view text);
   uint32_t MapTextKey(uint32_t& null_group, int64_t key, uint8_t valid);
   struct KeyRange { int64_t low, high; size_t begin, end; };
@@ -473,6 +493,16 @@ class GroupState {
   }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
+  // Of the batch that these arrays were last refused for: its rows, the groups that there must be more of before it is
+  // worth to ask again, and the range of all keys as far as it was known. No rows if the arrays were not tried or cannot
+  // come any more.
+  size_t refused_rows_ = 0, refused_groups_ = 0;
+  int64_t refused_low_ = 0, refused_high_ = 0;
+  template <class Read>
+  bool ChooseDense(int64_t low, int64_t high, size_t rows, uint64_t all_rows, uint64_t byte_limit, size_t contexts, Read);
+  // The arrays start with the groups that the hash table has.
+  void StartDense(size_t words, bool blocks);
+  bool FitsCounters() const;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;
   bool compact_sums_ = false;

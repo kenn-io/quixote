@@ -449,31 +449,42 @@ Word ReadWord(const char* from) {
 }
 
 // Which of the texts at these offsets are this one. Its first and its last word can overlap, and are all of a
-// text of up to two. A text of another length is not read, and there is no branch for it.
+// text of up to two. A text of another length is not read, and there is no branch for it. Reads only the rows in
+// `few`, if there are any.
 template <class Offset, class Word>
-uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count) noexcept {
+uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count, uint64_t few) noexcept {
   const auto size = text.size(), last = size - sizeof(Word);
   const auto head = ReadWord<Word>(text.data()), tail = ReadWord<Word>(text.data() + last);
-  uint64_t mask = 0;
-  auto start = LoadOffset<Offset>(offsets, 0);
-  for (unsigned i = 0; i < count; ++i) {
-    const auto end = LoadOffset<Offset>(offsets, i + 1);
+  const auto equal = [&](Offset start, Offset end) {
     const bool fits = static_cast<size_t>(end - start) == size;
     const char* at = fits ? bytes + start : text.data();
     bool same = fits & (ReadWord<Word>(at) == head) & (ReadWord<Word>(at + last) == tail);
     if (size > 2 * sizeof(Word) && same) same = std::memcmp(at, text.data(), size) == 0;
-    mask |= uint64_t{same} << i;
+    return uint64_t{same};
+  };
+  uint64_t mask = 0;
+  if (few) {
+    for (; few; few &= few - 1) {
+      const auto i = std::countr_zero(few);
+      mask |= equal(LoadOffset<Offset>(offsets, i), LoadOffset<Offset>(offsets, i + 1)) << i;
+    }
+    return mask;
+  }
+  auto start = LoadOffset<Offset>(offsets, 0);
+  for (unsigned i = 0; i < count; ++i) {
+    const auto end = LoadOffset<Offset>(offsets, i + 1);
+    mask |= equal(start, end) << i;
     start = end;
   }
   return mask;
 }
 
 template <class Offset>
-uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count) noexcept {
-  if (text.size() >= 8) return EqualTexts<Offset, uint64_t>(offsets, bytes, text, count);
-  if (text.size() >= 4) return EqualTexts<Offset, uint32_t>(offsets, bytes, text, count);
-  if (text.size() >= 2) return EqualTexts<Offset, uint16_t>(offsets, bytes, text, count);
-  if (text.size() == 1) return EqualTexts<Offset, uint8_t>(offsets, bytes, text, count);
+uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count, uint64_t few) noexcept {
+  if (text.size() >= 8) return EqualTexts<Offset, uint64_t>(offsets, bytes, text, count, few);
+  if (text.size() >= 4) return EqualTexts<Offset, uint32_t>(offsets, bytes, text, count, few);
+  if (text.size() >= 2) return EqualTexts<Offset, uint16_t>(offsets, bytes, text, count, few);
+  if (text.size() == 1) return EqualTexts<Offset, uint8_t>(offsets, bytes, text, count, few);
   uint64_t mask = 0;
   for (unsigned i = 0; i < count; ++i)
     mask |= uint64_t{LoadOffset<Offset>(offsets, i) == LoadOffset<Offset>(offsets, i + 1)} << i;
@@ -481,24 +492,29 @@ uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_vie
 }
 }  // namespace
 
-uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count) const noexcept {
+uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count, uint64_t open) const noexcept {
   const auto* offsets = other->offsets.data() + first * other->offset_width;
   const auto* bytes = reinterpret_cast<const char*>(other->values.data());
-  uint64_t matches = 0;
-  for (const auto& text : texts)
-    matches |= other->offset_width == 8 ? EqualTexts<int64_t>(offsets, bytes, text, count)
-                                        : EqualTexts<int32_t>(offsets, bytes, text, count);
-  return matches;
+  // It takes less time to test so few of 64 rows one by one.
+  const bool few = open != UINT64_MAX >> (64 - count) && std::popcount(open) <= 16;
+  auto left = open;
+  for (const auto& text : texts) {
+    if (!left) break;
+    left &= ~(other->offset_width == 8 ? EqualTexts<int64_t>(offsets, bytes, text, count, few ? left : 0)
+                                       : EqualTexts<int32_t>(offsets, bytes, text, count, few ? left : 0));
+  }
+  return open & ~left;
 }
 
-uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count) const noexcept {
-  uint64_t valid = UINT64_MAX >> (64 - count);
+uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count, uint64_t open) const noexcept {
+  open &= UINT64_MAX >> (64 - count);
+  auto valid = open;
   if (range.validity) valid &= ValidityMask(range.validity, range.offset + row, count);
   if (op == Op::IsNull || op == Op::IsNotNull)
-    return (op == Op::IsNotNull) != invert ? valid : ~valid & (UINT64_MAX >> (64 - count));
+    return (op == Op::IsNotNull) != invert ? valid : ~valid & open;
   uint64_t matches = 0;
   if (op == Op::Equal && !range.width) {
-    matches = Texts(range.offset + row, count);
+    matches = Texts(range.offset + row, count, valid);
   } else if (op == Op::Between || op == Op::IsIn) {
     auto test = range;
     test.validity = nullptr;
@@ -521,14 +537,24 @@ uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count) c
   return valid & (invert ? ~matches : matches);
 }
 
-uint64_t PredicateMask::Mask(size_t row, unsigned count) const noexcept {
+uint64_t PredicateMask::Mask(size_t row, unsigned count, uint64_t open) const noexcept {
   if (!count) return 0;
-  if (size_ == 1) return leaves_[0].Mask(begin_, row, count);
+  if (size_ == 1) return leaves_[0].Mask(begin_, row, count, open);
   uint64_t stack[kMaxLeaves];
   size_t depth = 0, next = 0;
   for (size_t i = 0; i < size_; ++i) {
-    if (steps_[i] == Step::Leaf) stack[depth++] = leaves_[next++].Mask(begin_, row, count);
-    else {
+    if (steps_[i] == Step::Leaf) {
+      const auto& leaf = leaves_[next++];
+      // The second of two leaves need not look at a row that the first one decided.
+      const auto after = i + 1 < size_ ? steps_[i + 1] : Step::Leaf;
+      if (after == Step::Leaf) {
+        stack[depth++] = leaf.Mask(begin_, row, count, open);
+      } else {
+        auto& first = stack[depth - 1];
+        first = after == Step::And ? leaf.Mask(begin_, row, count, first) : first | leaf.Mask(begin_, row, count, open & ~first);
+        ++i;
+      }
+    } else {
       const auto right = stack[--depth];
       if (steps_[i] == Step::And) stack[depth - 1] &= right;
       else stack[depth - 1] |= right;
