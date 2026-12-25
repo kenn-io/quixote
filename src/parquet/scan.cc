@@ -275,9 +275,25 @@ class LocalFile final : public VectoredFile {
 };
 #endif
 
-// Whether the path still leads to the file that was planned.
-void CheckPath(const std::string& path, const LocalFile::Version& planned) {
-  if (LocalFile::VersionAt(path) != planned) FileChanged();
+// Whether nothing at all is different. Fails if it is more than the time of change.
+bool Untouched(LocalFile::Version now, const LocalFile::Version& planned) {
+  if (now == planned) return true;
+  now.changed = planned.changed;
+  if (now != planned) FileChanged();
+  return false;
+}
+
+// Fails unless this is the file that was planned. Its time of change also moves with a new hard link, other permissions
+// or another owner. If nothing else is different, the footer decides: with the same one, a new plan would be the same.
+// New data in place goes unnoticed only if somebody has also set the old time of writing back and the footer is the same.
+void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
+  if (!Untouched(file.version(), planned) && !footer.IsFooterOf(file)) FileChanged();
+}
+
+// Whether the path still leads to that file. Anything else there is not opened, and opening does not wait: a named pipe
+// would do so for its writer.
+void CheckPath(const std::string& path, const LocalFile::Version& planned, const FooterColumns& footer) {
+  if (!Untouched(LocalFile::VersionAt(path), planned)) CheckFile(LocalFile(path, false), planned, footer);
 }
 
 class BytesInMemory final : public File {
@@ -312,7 +328,7 @@ struct Partition {
       : path(std::move(path)), version(version), file(std::move(file)), layout(std::move(metadata)),
         empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })) {}
   // Whether the path still leads to the file that was planned. Any other kind of file never changes.
-  void CheckVersion() const { if (version) CheckPath(path, *version); }
+  void CheckVersion() const { if (version) CheckPath(path, *version, *layout.columns); }
   std::string path;  // Only for errors if there is a `file`.
   std::optional<LocalFile::Version> version;  // Of a local file. It has no `file`: whoever reads opens it.
   std::shared_ptr<File> file;
@@ -335,11 +351,12 @@ struct Context {
   const File* file = nullptr;
   const VectoredFile* vectored = nullptr;
   const FileLayout* layout = nullptr;
+  GroupStats stats;
   void OpenForRead() {
     unverified = true;
     if (file) return;
     opened = std::make_unique<LocalFile>(partition->path);
-    if (opened->version() != partition->version) FileChanged();
+    CheckFile(*opened, *partition->version, *partition->layout.columns);
     file = vectored = opened.get();
   }
 
@@ -444,7 +461,7 @@ class State final : public ScanState {
   void UsePages(Context&);
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
-  bool HasSummary(const RowGroup&) const;
+  bool HasSummary(const RowGroup&, GroupStats&) const;
   bool Summarize(Context&) const;
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
   SelectedPrefix SelectScanRows(Context&, uint32_t count, ScanWork&);
@@ -525,6 +542,9 @@ class State final : public ScanState {
   // What the query needs to know of each output, if that is all it needs.
   struct Summary { size_t column; SummaryNeed need; };
   std::pmr::vector<Summary> summaries_{&resource_};
+  // A condition for each predicate. If no row of a row group meets one of them, all rows pass.
+  std::vector<std::shared_ptr<const BoundExpr>> negations_;
+  bool BindNegations();
   bool preserve_storage_;
   const uint64_t end_row_;  // no range from here on is read
   bool parts_ahead_ = false;  // the boundaries are there only to keep more contexts busy
@@ -1338,17 +1358,22 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
-  if (!plan.positions && !plan.coverage && !plan.reuse && !projection.filtering && keys.empty())
-    for (size_t i = 0; i < projection.summaries.size(); ++i)
-      summaries_.push_back({projection.outputs[i], projection.summaries[i]});
+  if (!plan.positions && !plan.coverage && !plan.reuse && projection.summaries && keys.empty() && BindNegations()) {
+    for (size_t i = 0; i < projection.outputs.size(); ++i)
+      summaries_.push_back({projection.outputs[i], (*projection.summaries)[i]});
+    // The number of rows alone asks nothing of any column, so the first filter column can stand for that. A filter such
+    // as `NOT false` has none, and then the rows are counted as usual.
+    if (summaries_.empty() && !selected_.empty()) summaries_.push_back({selected_.front(), {}});
+  }
   const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
   // The footers settle some queries without a look at the data: which row groups can
   // match, how many rows there are. So every file has to be the one that was planned.
   // Of several, the contexts check those that they do not open when they get to them.
   // Fetching positions continues a scan that has done this.
   if (!plan.positions && !no_rows) {
+    // This file is still open. So its footer can be read there, also if nobody may open the path any more.
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
-      CheckPath(plan.path, local->version());
+      if (!Untouched(LocalFile::VersionAt(plan.path), local->version()) && !plan.metadata.columns->IsFooterOf(*local)) FileChanged();
     checked_.resize(plan.bound->parts.size());
   }
   if (no_rows)
@@ -1470,11 +1495,13 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uin
     }
     return;
   }
+  GroupStats stats;
   auto survives = [&](const RowGroup& group) {
-    if (HasSummary(group)) return false;
     const auto& layout = plan_.Layout(group);
+    stats.Begin(group);
     return (plan_.positions ? !PositionsIn(group, 0, group.rows).empty() : plan_.VisibleRows(group) > 0) &&
-           MayMatch(layout, group, selected_, predicates_) && MatchesKeys(layout, group, selected_, keys);
+           MayMatch(layout, group, selected_, predicates_, &stats) && MatchesKeys(layout, group, selected_, keys) &&
+           !HasSummary(group, stats);
   };
   // Split only when every survivor can get at least two readers. Keep the
   // original tickets for pruned groups so they still advance source order.
@@ -1771,16 +1798,23 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   return true;
 }
 
+bool State::BindNegations() {
+  for (const auto& predicate : predicates_)
+    if (!negations_.emplace_back(Negation(predicate))) return false;
+  return true;
+}
+
 // Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
 // if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
-bool State::HasSummary(const RowGroup& group) const {
+bool State::HasSummary(const RowGroup& group, GroupStats& kept) const {
   if (summaries_.empty() || !group.rows) return false;
   if (plan_.VisibleRows(group) != uint64_t(group.rows)) return false;  // They describe the hidden rows as well.
   const auto& layout = plan_.Layout(group);
+  if (!std::ranges::all_of(negations_, [&](const auto& e) { return NoneMatches(layout, group, selected_, *e, &kept); })) return false;
   return std::ranges::all_of(summaries_, [&](const auto& summary) {
     const auto type = layout.schema.fields[summary.column].type;
     if (type.is_nested()) return false;
-    const auto stats = group.Column(summary.column);
+    const auto stats = kept.Column(summary.column);
     if (summary.need.count && stats.null_count < 0) return false;
     if (!summary.need.extremes) return true;
     if (stats.null_count == group.rows) return !stats.lower && !stats.upper;
@@ -1795,12 +1829,12 @@ bool State::Summarize(Context& context) const {
   extremes.clear();
   present.clear();
   const auto& group = plan_.metadata.groups[context.group];
-  if (context.split || !HasSummary(group)) return false;
+  if (context.split || !HasSummary(group, context.stats)) return false;
   const auto& layout = plan_.Layout(group);
   try {
     for (const auto& [c, need] : summaries_) {
       const auto type = layout.schema.fields[c].type;
-      const auto stats = group.Column(c);
+      const auto stats = context.stats.Column(c);
       const bool none = !need.extremes || stats.null_count == group.rows;
       present.push_back(static_cast<uint64_t>(group.rows - std::max<int64_t>(stats.null_count, 0)));
       if (type.has_byte_offsets()) {
@@ -2033,7 +2067,11 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.selection.reset();
     }
     const auto& group = plan_.metadata.groups[context.group];
-    if (Summarize(context)) {
+    // Whether all rows pass takes as long to find out as whether any can. So ask that first: many row groups can
+    // be ruled out, and few of them cost more than these tests.
+    context.stats.Begin(group);
+    const bool excluded = !summaries_.empty() && !MayMatch(plan_.Layout(group), group, selected_, predicates_, &context.stats);
+    if (!excluded && Summarize(context)) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       ScanResult skipped{ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
       skipped.summary = &context.summary;
@@ -2055,7 +2093,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     } else {
       context.dense_positions = false;
     }
-    if (!MayMatch(layout, group, selected_, predicates_)) {
+    if (excluded || (summaries_.empty() && !MayMatch(layout, group, selected_, predicates_))) {
       if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
     }

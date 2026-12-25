@@ -856,8 +856,8 @@ bool ContradictoryRanges(const ScanProjection& projection) {
 }
 
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-                           std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
@@ -867,8 +867,8 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
 }
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  return !Excluding(file, group, filters, predicates);
+              std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  return !Excluding(file, group, filters, predicates, kept);
 }
 
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr) {
@@ -926,13 +926,15 @@ static bool BoundsFit(const ColumnRange& stats, ValueEncoding encoding, Type typ
   return true;
 }
 
-bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr) {
+bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr,
+                 GroupStats* kept) {
+  const auto stats_of = [&](size_t c) { return kept ? kept->Column(c) : group.Column(c); };
   // A NULL from a column, a bound or a list can make the condition NULL, and that is not false.
   const auto unsure = [&](const auto& self, const BoundExpr& e) -> bool {
     CheckStack();
     if (e.op == Op::Column) {
       const auto c = columns[e.column];
-      const auto stats = group.Column(c);
+      const auto stats = stats_of(c);
       return stats.null_count > 0 || (stats.null_count < 0 && file.schema.fields[c].nullable) ||
              !BoundsFit(stats, file.encodings[c], file.schema.fields[c].type);
     }
@@ -940,7 +942,7 @@ bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const 
            (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise));
   };
   if (unsure(unsure, expr)) return false;
-  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return group.Column(columns[slot]); });
+  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return stats_of(columns[slot]); });
   return possible && !*possible;
 }
 
@@ -2144,6 +2146,28 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             positions_.capacity() * sizeof(uint32_t) +
                                             constants_.capacity() * sizeof(constants_[0]) +
                                             wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
+}
+
+bool FooterColumns::IsFooterOf(const File& file) const {
+  // Behind it come its length and the magic number.
+  std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
+  for (int i = 0; i < 4; ++i) trailer[i] = static_cast<uint8_t>(footer_bytes_ >> (8 * i));
+  const auto size = footer_bytes_ + trailer.size();
+  if (static_cast<uint64_t>(file.size()) < size) return false;
+  auto at = file.size() - static_cast<int64_t>(size);
+  // In pieces, because a footer can be large and this memory has no budget.
+  std::array<uint8_t, 16 << 10> piece;
+  const auto follows = [&](std::span<const uint8_t> expected) {
+    while (!expected.empty()) {
+      const auto bytes = std::span(piece).first(std::min(piece.size(), expected.size()));
+      file.Read(at, std::as_writable_bytes(bytes));
+      if (std::memcmp(bytes.data(), expected.data(), bytes.size())) return false;
+      at += static_cast<int64_t>(bytes.size());
+      expected = expected.subspan(bytes.size());
+    }
+    return true;
+  };
+  return follows({footer_.get(), footer_bytes_}) && follows(trailer);
 }
 
 FooterColumns::~FooterColumns() {
