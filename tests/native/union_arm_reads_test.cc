@@ -61,7 +61,9 @@ class HeldFile final : public parquet_scan::File {
   std::vector<std::byte> bytes_;
 };
 
-void ReadsOutliveTheirArm(const std::string& path) {
+// With `nested`, the reads are for the first arm of a union in the first arm of another one, which stands in a third. The
+// limit then ends the arm of the second one, and the threads that read in it have to keep that one too.
+void ReadsOutliveTheirArm(const std::string& path, bool nested) {
   auto runtime = MakeTestRuntime({8, 8, 256 << 20});
   Session session(runtime, 64 << 20);
   const auto file = std::make_shared<HeldFile>(path);
@@ -69,8 +71,11 @@ void ReadsOutliveTheirArm(const std::string& path) {
       parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, kGroupRows)));
   file->hold = true;
   // The filter keeps the limit out of the scan, so all threads take a row group.
-  auto stream = scan.Filter(Col("x").Multiply(Lit(int64_t{2})).GreaterEqual(Lit(int64_t{0}))).Limit(100)
-                    .UnionAll(session.Sql("SELECT CAST(-7 AS BIGINT) AS x")).Stream();
+  const auto filtered = scan.Filter(Col("x").Multiply(Lit(int64_t{2})).GreaterEqual(Lit(int64_t{0})));
+  const auto one = session.Sql("SELECT CAST(-7 AS BIGINT) AS x");
+  auto query = (nested ? filtered.UnionAll(one) : filtered).Limit(100).UnionAll(one);
+  if (nested) query = query.Limit(1000).UnionAll(one);
+  auto stream = query.Stream();
   uint64_t rows = 0;
   while (rows < 100) rows += stream.Next()->num_rows();
   CHECK(rows == 100);
@@ -79,7 +84,7 @@ void ReadsOutliveTheirArm(const std::string& path) {
   file->release.count_down();
   CHECK(!next_is_open);
   while (const auto batch = stream.Next()) rows += batch->num_rows();
-  CHECK(rows == 101);
+  CHECK(rows == (nested ? 102 : 101));
 }
 }  // namespace
 
@@ -96,7 +101,7 @@ int main() {
       WriteParquet(session.Sql("SELECT i * 2654435761 % 4294967296 AS x FROM generate_series(1, " + std::to_string(kGroups * kGroupRows) + ") AS s(i)"), path.string(),
                    {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows, .page_rows = 1000, .overwrite = true});
     }
-    for (int run = 0; run < 10; ++run) ReadsOutliveTheirArm(path.string());
+    for (int run = 0; run < 10; ++run) ReadsOutliveTheirArm(path.string(), run % 2);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     failed = 1;
