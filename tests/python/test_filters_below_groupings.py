@@ -20,6 +20,7 @@ def sales():
         "price": pa.array(range(ROWS), pa.int64()),
         "zero": pa.array([0.0 if i % 2 else -0.0 for i in range(ROWS)]),
         "text": pa.array(["x" if i % 25 == 7 else "5" for i in range(ROWS)]),
+        "tenant": pa.array(["only one"] * ROWS),
     })
 
 
@@ -59,7 +60,7 @@ BELOW = {
         [(5, 9)], [9]),
     "an_arm_that_computes_its_day": (
         "SELECT day, n FROM (SELECT day, count(*) AS n FROM (SELECT day FROM sales UNION ALL SELECT day + 1 FROM days) GROUP BY day) WHERE day = 5",
-        [(5, 9)], [9]),
+        [(5, 9)], [ROWS // 25 + 25]),  # The days that are computed all stay.
     "the_other_side_of_a_join": (
         f"SELECT a.day, b.n FROM (SELECT day FROM days) a LEFT JOIN ({DAILY}) b ON a.day = b.day WHERE a.day = 5", [(5, 8)], [8]),
     "the_other_side_of_an_anti_join": (
@@ -87,10 +88,19 @@ def test_the_scan_leaves_out_row_groups(session, sales, tmp_path):
     assert pa.table(result)["n"].to_pylist() == [8]
     scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
     assert scan["row_groups_pruned"] >= scan["row_groups_total"] - 2 > 0
+    # Each row group has all shops. Nobody knows how many rows are of this one.
+    assert run(session.sql("SELECT * FROM (SELECT shop, count(*) AS n FROM sorted GROUP BY shop) WHERE shop = 1")) == ([(1, 50)], [ROWS])
+    # The calendar is small, and the join is what it filters.
+    pq.write_table(pa.table({"day": range(25), "week": [d // 7 for d in range(25)]}), tmp_path / "days.parquet")
+    session.register("calendar", tmp_path / "days.parquet")
+    weekly = "SELECT * FROM (SELECT week, count(*) AS n FROM sorted JOIN calendar USING (day) GROUP BY week) WHERE week = 0"
+    assert run(session.sql(weekly)) == ([(0, 56)], [56])
 
 
-def test_a_condition_that_may_keep_most_rows_is_not_tested_for_each_of_them(session):
-    # Text is slow to compare, and nobody knows beforehand that the first two keep nearly all rows.
+def test_a_condition_that_keeps_most_rows_is_not_tested_for_each_of_them(session):
+    assert run(session.sql("SELECT * FROM (SELECT tenant, count(*) AS n FROM sales GROUP BY tenant) WHERE tenant = 'only one'"))[1] == [ROWS]
+    assert run(session.sql(f"SELECT n FROM ({DAILY}) WHERE day >= 1"))[1] == [ROWS]
+    # A search in a text takes longer than to group it.
     texts = "SELECT * FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text"
     assert run(session.sql(f"{texts} <> 'none'")) == ([("5", 192), ("x", 8)], [ROWS])
     assert run(session.sql(f"{texts} LIKE '%5%'")) == ([("5", 192)], [ROWS])
@@ -128,7 +138,7 @@ def test_a_condition_stays_where_it_would_change_the_rows(session, name):
 
 def test_one_group_of_both_zeros_stays_one(session):
     # atan2 tells 0.0 from -0.0. The group shows one of them, and either all of its rows count or none.
-    rows, grouped = run(session.sql("SELECT n FROM (SELECT zero, count(*) AS n FROM sales GROUP BY zero) WHERE atan2(zero, -1.0) > 0"))
+    rows, grouped = run(session.sql("SELECT n FROM (SELECT zero, count(*) AS n FROM sales GROUP BY zero) WHERE atan2(zero, -1.0) = atan2(0.0, -1.0)"))
     assert rows in ([], [(ROWS,)]) and grouped == [ROWS]
 
 
@@ -142,8 +152,8 @@ def test_a_sum_that_is_too_large_still_fails(session):
 
 def test_a_condition_on_an_aggregate_still_guards_one_that_can_fail(session):
     # Day 0 would fail the division, and its total keeps it out.
-    rows, _ = run(session.sql(f"SELECT day FROM ({DAILY}) WHERE total <> 700 AND 100 // day > 30"))
-    assert rows == [(1,), (2,), (3,)]
+    rows, _ = run(session.sql(f"SELECT day FROM ({DAILY}) WHERE total <> 700 AND 100 // day = 50"))
+    assert rows == [(2,)]
 
 
 FAILS = {

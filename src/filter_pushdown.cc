@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "filter_pushdown.h"
 #include "column_pruning.h"
+#include "kernels.h"
+#include "query.h"
 #include "scan_predicate.h"
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
+#include <memory_resource>
 #include <optional>
 #include <ranges>
 #include <unordered_map>
@@ -17,15 +20,9 @@ using ExprPtr = std::shared_ptr<const BoundExpr>;
 // A condition that rows of some part of the plan have to pass later on.
 struct Condition {
   ExprPtr expr;
-  bool below_grouping;  // Only then is a copy worth its time. Others are where the planner wanted them.
+  bool below_grouping;  // Only these are copied. Others are where the planner wanted them.
 };
 using Conditions = std::vector<Condition>;
-
-// A part of the plan with copies in it, and which conditions have one.
-struct Placed {
-  JoinChild part;
-  std::vector<bool> taken;
-};
 
 bool CanSkip(const std::vector<ExprPtr>& exprs) {
   return std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
@@ -45,10 +42,8 @@ std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column) {
   return RemapColumns(condition, [&](size_t c) { return *column(c); });
 }
 
-// Whether a copy of the condition is worth its time. It is tested for every row instead of every group, and nobody
-// knows how many rows it drops. So it has to be one that mostly drops nearly all, or that takes next to no time.
-// With a copy of s <> 'x' or s LIKE '%x%', a grouping by text took up to half as long again.
-bool PaysOff(const BoundExpr& expr) {
+// Whether a condition takes little time for each row. A search in a text does not.
+bool IsQuick(const BoundExpr& expr) {
   CheckStack();
   const auto plain = [](const BoundExpr& e) {
     return !e.type.has_byte_offsets() && !e.type.is_nested() && (e.op == Op::Column || e.op == Op::Literal);
@@ -57,9 +52,45 @@ bool PaysOff(const BoundExpr& expr) {
     case Op::Equal: case Op::IsIn: case Op::IsNull: return true;
     case Op::Less: case Op::LessEqual: return plain(*expr.left) && plain(*expr.right);
     case Op::Between: return plain(*expr.left) && plain(*expr.right) && plain(*expr.otherwise);
-    case Op::And: case Op::Or: return PaysOff(*expr.left) && PaysOff(*expr.right);
+    case Op::And: case Op::Or: return IsQuick(*expr.left) && IsQuick(*expr.right);
     default: return false;
   }
+}
+
+// A look at a few rows from all over the table.
+bool DropsHalf(const Table& table, const ExprPtr& condition) {
+  constexpr uint64_t kSlices = 8, kSliceRows = 128;
+  BoundPlan test;
+  test.predicates = {condition};
+  std::pmr::monotonic_buffer_resource memory;
+  KernelScratch scratch(&memory);
+  std::pmr::vector<uint32_t> selection(&memory);
+  uint64_t seen = 0, passed = 0, first = 0, slice = 0;
+  for (const auto& batch : table.batches()) {
+    for (; slice < kSlices; ++slice) {
+      const auto begin = table.num_rows() * slice / kSlices;
+      if (begin >= first + batch.num_rows()) break;
+      const auto count = std::min(kSliceRows, first + batch.num_rows() - begin);
+      seen += count;
+      passed += SelectRows(scratch, test, Columns(batch), begin - first, count, selection, nullptr).size();
+    }
+    first += batch.num_rows();
+  }
+  return passed <= seen / 2;
+}
+
+// Whether a copy of the condition saves time where the rows come from. The condition itself is tested once for each
+// group, and its copy for each row. A grouping with few groups takes no longer than such a test, so the copy has to
+// drop many rows, and that has to be known before.
+bool PaysOff(const Input& input, const ExprPtr& condition, bool below_join) {
+  if (input.table) return IsQuick(*condition) && DropsHalf(*input.table, condition);
+  if (!input.scan) return false;
+  // If the footers rule out half of the rows, the others may all pass.
+  const auto estimate = input.scan->EstimateScan({&condition, 1}, std::vector<bool>(input.schema.fields.size()));
+  if (!estimate) return false;
+  if (estimate->surviving_rows <= estimate->total_rows / 2) return true;
+  // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
+  return below_join && estimate->total_rows <= 4 * kRowsPerContext && IsQuick(*condition);
 }
 
 void AddConjuncts(const ExprPtr& expr, Conditions& out) {
@@ -67,70 +98,52 @@ void AddConjuncts(const ExprPtr& expr, Conditions& out) {
   if (expr->op == Op::And) {
     AddConjuncts(expr->left, out);
     AddConjuncts(expr->right, out);
-  } else if (PaysOff(*expr)) {
+  } else {
     out.push_back({expr, false});
   }
 }
 
 class Pusher {
  public:
-  JoinChild Run(const JoinChild& part) { return Place(part, {}).part; }
+  JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
 
  private:
-  // What a stage does with the conditions from above.
-  struct Step {
-    std::shared_ptr<const BoundPlan> stage;
-    std::vector<size_t> place;  // Where each of them is in `below`, or SIZE_MAX if it stops here.
-    Conditions below;           // Those that hold for the rows that the stage reads, and then its own.
-    size_t from_above;
-  };
-
   // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
   // make fail may be skipped, so that a query fails with and without the copies.
-  Placed Place(const JoinChild& part, Conditions conditions) {
+  JoinChild Place(const JoinChild& part, Conditions conditions, bool below_join) {
     CheckStack();
-    std::vector<Step> steps;
+    std::vector<std::shared_ptr<const BoundPlan>> stages;
     for (auto stage = part.plan; stage; stage = stage->upstream) {
-      Step step{stage, std::vector<size_t>(conditions.size(), SIZE_MAX), {}, 0};
-      for (size_t i = 0; i < conditions.size() && (i || LetsThrough(*stage)); ++i) {
-        if (auto condition = Below(*stage, conditions[i])) {
-          step.place[i] = step.below.size();
-          step.below.push_back(std::move(*condition));
-        }
-      }
-      step.from_above = step.below.size();
+      Conditions below;
       // One that runs further down runs before the conditions here.
-      const bool deeper = CanSkip(stage->predicates);
-      if (deeper && Computes(*stage))
-        for (const auto& predicate : stage->predicates) AddConjuncts(predicate, step.below);
-      conditions = deeper ? step.below : Conditions{};
-      steps.push_back(std::move(step));
+      if (CanSkip(stage->predicates)) {
+        if (!conditions.empty() && LetsThrough(*stage))
+          for (const auto& condition : conditions) if (auto moved = Below(*stage, condition)) below.push_back(std::move(*moved));
+        if (Computes(*stage)) for (const auto& predicate : stage->predicates) AddConjuncts(predicate, below);
+      }
+      conditions = std::move(below);
+      stages.push_back(stage);
     }
-    auto placed = PlaceInInput(part.input, conditions);
-    for (const auto& step : std::views::reverse(steps)) AddCopies(step, placed);
-    return placed;
-  }
-
-  // Adds the copies that did not get any further than this stage. `placed` is the part below it, and with it after.
-  static void AddCopies(const Step& step, Placed& placed) {
-    auto taken = std::move(placed.taken);
-    taken.resize(step.below.size());
-    auto predicates = step.stage->predicates;
-    for (size_t i = 0; i < step.from_above; ++i) {
-      if (!step.below[i].below_grouping || taken[i] || !Computes(*step.stage)) continue;
-      taken[i] = true;
-      // The query can say it of both sides of a join, and then it comes twice.
-      const auto& expr = step.below[i].expr;
-      if (std::ranges::none_of(predicates, [&](const auto& p) { return BoundExprEqual(p, expr); })) predicates.push_back(expr);
+    JoinChild out{PlaceInInput(part.input, conditions), nullptr};
+    auto predicates = stages.back()->predicates;
+    if (Computes(*stages.back())) {
+      for (const auto& [expr, below_grouping] : conditions) {
+        // The query can say it of both sides of a join, and then it comes twice.
+        const auto known = [&](const auto& p) { return BoundExprEqual(p, expr); };
+        if (below_grouping && std::ranges::none_of(predicates, known) && PaysOff(*part.input, expr, below_join))
+          predicates.push_back(expr);
+      }
     }
-    placed.taken.assign(step.place.size(), false);
-    for (size_t i = 0; i < step.place.size(); ++i) placed.taken[i] = step.place[i] != SIZE_MAX && taken[step.place[i]];
-    const auto below = std::exchange(placed.part.plan, step.stage);
-    if (predicates.size() == step.stage->predicates.size() && below == step.stage->upstream) return;
-    auto plan = std::make_shared<BoundPlan>(*step.stage);
-    plan->predicates = std::move(predicates);
-    plan->upstream = below;
-    placed.part.plan = std::move(plan);
+    out.plan = part.plan;
+    if (predicates.size() == stages.back()->predicates.size()) return out;
+    out.plan = nullptr;
+    for (const auto& stage : std::views::reverse(stages)) {
+      auto copy = std::make_shared<BoundPlan>(*stage);
+      if (out.plan) copy->upstream = out.plan;
+      else copy->predicates = std::move(predicates);
+      out.plan = std::move(copy);
+    }
+    return out;
   }
 
   // Whether the stage tests its conditions on the rows that it reads, and computes with those that pass.
@@ -170,27 +183,26 @@ class Pusher {
     return Condition{std::move(*expr), condition.below_grouping || groups};
   }
 
-  Placed PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
+  TreePtr<Input> PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
+    if (!input->join && !input->set_op) return input;
     // Readers that compute a part again, each for itself, have it as one input here.
     const auto known = conditions.empty() ? done_.find(input.get()) : done_.end();
-    if (known != done_.end()) return {{known->second.second, nullptr}, {}};
-    Placed out{{input, nullptr}, std::vector<bool>(conditions.size())};
-    if (input->join) PlaceInJoin(*input->join, conditions, out);
-    else if (input->set_op) PlaceInSetOperation(*input->set_op, conditions, out);
-    if (conditions.empty()) done_.emplace(input.get(), std::pair{input, out.part.input});  // Keeps the address in use.
+    if (known != done_.end()) return known->second.second;
+    auto out = input->join ? PlaceInJoin(input, conditions) : PlaceInSetOperation(input, conditions);
+    if (conditions.empty()) done_.emplace(input.get(), std::pair{input, out});  // Keeps the address in use.
     return out;
   }
 
-  void PlaceInSetOperation(const SetPlan& plan, const Conditions& conditions, Placed& out) {
-    const bool all = plan.kind == SetKind::UnionAll;
-    auto left = Place(plan.left, all ? conditions : Conditions{}), right = Place(plan.right, all ? conditions : Conditions{});
-    if (all) for (size_t i = 0; i < conditions.size(); ++i) out.taken[i] = left.taken[i] && right.taken[i];
-    if (Same(left.part, plan.left) && Same(right.part, plan.right)) return;
-    out.part.input = std::make_shared<Input>(out.part.input->schema,
-        std::make_shared<const SetPlan>(std::move(left.part), std::move(right.part), plan.kind));
+  TreePtr<Input> PlaceInSetOperation(const TreePtr<Input>& input, const Conditions& conditions) {
+    const auto& plan = *input->set_op;
+    const auto inside = plan.kind == SetKind::UnionAll ? conditions : Conditions{};
+    auto left = Place(plan.left, inside, false), right = Place(plan.right, inside, false);
+    if (Same(left, plan.left) && Same(right, plan.right)) return input;
+    return std::make_shared<Input>(input->schema, std::make_shared<const SetPlan>(std::move(left), std::move(right), plan.kind));
   }
 
-  void PlaceInJoin(const JoinPlan& join, const Conditions& conditions, Placed& out) {
+  TreePtr<Input> PlaceInJoin(const TreePtr<Input>& input, const Conditions& conditions) {
+    const auto& join = *input->join;
     const size_t left_columns = join.left.plan->schema.fields.size();
     const auto type = join.type;
     const bool only_right = type == JoinType::RightSemi || type == JoinType::RightAnti;
@@ -198,44 +210,37 @@ class Pusher {
     const bool left_free = type != JoinType::Right && type != JoinType::Full && !only_right;
     const bool right_free = type == JoinType::Inner || type == JoinType::Cross || type == JoinType::Right || only_right;
     Conditions left, right;
-    std::vector<std::pair<bool, size_t>> place(conditions.size(), {false, SIZE_MAX});
     // The join tests fewer pairs then.
     if (!join.filter || CanSkip(join.filter->predicates)) {
-      for (size_t i = 0; i < conditions.size(); ++i) {
+      for (const auto& condition : conditions) {
         const auto in = [&](bool is_right) {
-          return Over(conditions[i].expr, [&](size_t c) -> std::optional<size_t> {
+          return Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
             if (!join.output_columns.empty()) c = join.output_columns.at(c);
             else if (only_right) c += left_columns;
             if ((c >= left_columns) != is_right) return {};
             return is_right ? c - left_columns : c;
           });
         };
-        if (auto expr = left_free ? in(false) : std::nullopt) {
-          place[i] = {false, left.size()};
-          left.push_back({std::move(*expr), conditions[i].below_grouping});
-        } else if (auto expr = right_free && !join.asof ? in(true) : std::nullopt) {
-          place[i] = {true, right.size()};
-          right.push_back({std::move(*expr), conditions[i].below_grouping});
-        }
+        if (auto expr = left_free ? in(false) : std::nullopt) left.push_back({std::move(*expr), condition.below_grouping});
+        else if (auto expr = right_free && !join.asof ? in(true) : std::nullopt)
+          right.push_back({std::move(*expr), condition.below_grouping});
+      }
+      // Rows whose keys no row of the other side can have never meet one, and they can come from a grouping as well.
+      // This also holds for NOT IN, since the query counts the nulls among the keys beside the join.
+      if (!join.asof) {
+        const auto from_left = Known(*join.left.plan, left), from_right = Known(*join.right.plan, right);
+        if (type == JoinType::Inner || type == JoinType::Left || type == JoinType::LeftSemi || type == JoinType::LeftAnti)
+          AddOnKeys(from_left, *join.left.plan, join.left_keys, *join.right.plan, join.right_keys, right);
+        if (type == JoinType::Inner || type == JoinType::Right || only_right)
+          AddOnKeys(from_right, *join.right.plan, join.right_keys, *join.left.plan, join.left_keys, left);
       }
     }
-    // Rows whose keys no row of the other side can have never meet one, and they can come from a grouping as well.
-    // This also holds for NOT IN, since the query counts the nulls among the keys beside the join.
-    if ((!join.filter || CanSkip(join.filter->predicates)) && !join.asof) {
-      const auto from_left = Known(*join.left.plan, left), from_right = Known(*join.right.plan, right);
-      if (type == JoinType::Inner || type == JoinType::Left || type == JoinType::LeftSemi || type == JoinType::LeftAnti)
-        AddOnKeys(from_left, *join.left.plan, join.left_keys, *join.right.plan, join.right_keys, right);
-      if (type == JoinType::Inner || type == JoinType::Right || only_right)
-        AddOnKeys(from_right, *join.right.plan, join.right_keys, *join.left.plan, join.left_keys, left);
-    }
-    auto new_left = Place(join.left, left), new_right = Place(join.right, right);
-    for (size_t i = 0; i < conditions.size(); ++i)
-      if (const auto [is_right, at] = place[i]; at != SIZE_MAX) out.taken[i] = (is_right ? new_right : new_left).taken[at];
-    if (Same(new_left.part, join.left) && Same(new_right.part, join.right)) return;
+    auto new_left = Place(join.left, left, true), new_right = Place(join.right, right, true);
+    if (Same(new_left, join.left) && Same(new_right, join.right)) return input;
     auto plan = std::make_shared<JoinPlan>(join);
-    plan->left = std::move(new_left.part);
-    plan->right = std::move(new_right.part);
-    out.part.input = std::make_shared<Input>(out.part.input->schema, std::shared_ptr<const JoinPlan>(std::move(plan)));
+    plan->left = std::move(new_left);
+    plan->right = std::move(new_right);
+    return std::make_shared<Input>(input->schema, std::shared_ptr<const JoinPlan>(std::move(plan)));
   }
 
   // Conditions that hold for every row that a plan gives: those of its stages, and `later` ones for all that matter.
@@ -285,9 +290,7 @@ class Pusher {
 
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
 };
-}  // namespace
 
-namespace {
 bool Tests(const BoundPlan* stage) {
   for (; stage; stage = stage->upstream.get())
     if (!stage->predicates.empty()) return true;
