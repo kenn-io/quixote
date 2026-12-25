@@ -32,6 +32,12 @@ the time. A first run fails if Python loads a module while the clock runs, becau
 do that with its first result. Every engine registers only the tables that the query uses, so that none pays for
 files that the query does not need.
 
+**Interruptions.** Our mini-PC has other work, which comes first and stops a benchmark at any moment.
+`clickhouse-local` then goes on with its next query later, because it starts a process for each query
+anyway. All other engines start their session again. We tried going on for them too, with a new
+process for each query of TPC-H SF 10. DuckDB and DataFusion then took 3% less time, more than their
+rounds differ, and one query of chDB took more than twice as long.
+
 **Not measured: cold storage.** In both conditions the files are in the page cache of the
 operating system. Reading them from a disk first would mostly measure the disk.
 
@@ -109,7 +115,7 @@ of a difference that alone makes.
 | | Server | Mini-PC | Laptop |
 | --- | --- | --- | --- |
 | Processor | AMD EPYC 7763, one of two sockets | AMD Ryzen AI 9 HX 370 | Apple M5 Max |
-| Cores we use | 64, also 32, 16 and 8 | 12 (4 fast and 8 compact), also 8 | 18 (6 fast and 12 others) |
+| Cores we use | 64, also 32, 16 and 8 | 12 (4 fast and 8 compact) | 18 (6 fast and 12 others) |
 | Memory | 251 GiB on that socket | 28 GiB | 128 GiB |
 | Clock | `schedutil`, 1.5 to 3.5 GHz | `amd-pstate`, `balance_performance`, up to 5.2 GHz | set by macOS |
 
@@ -124,7 +130,9 @@ needs much memory itself still reads some of them from the disk again. We record
 ## Rounds
 
 A round is one pass over a suite with every engine. Rounds are hours apart and run the
-engines in another order, so that a slow hour does not always meet the same engine.
+engines in another order, so that a slow hour does not always meet the same engine. The
+release and the commit of `main` can have rounds of their own, before or after those of the
+other engines, because that commit is often chosen last.
 
 - The warm session runs at every thread count: at least three rounds with the highest of a
   machine, and two with the others.
@@ -142,7 +150,9 @@ Other programs must not use more than half a processor on the socket that we mea
 
 - Before every few queries the tool checks the load. If others use more, it waits.
 - During every query it records how much they used. If it was more than half a processor on
-  average over any 20 seconds, the result is set aside and measured again.
+  average over any 20 seconds, the result is set aside and measured again. The same happens if it
+  was more than one whole processor beside a single query. Other programs can also make a short
+  query faster, because they keep the processors awake.
 - A shared lock file keeps our own benchmarks apart. We copy no files while a machine
   measures.
 
@@ -204,6 +214,10 @@ the failure and gives that engine no total.
 A set counts only if it is complete. If an engine, a query, a round, a comparison with an
 engine's client or the check of an answer is missing, there is no page. A result without a
 condition does not count, and no table of times shows both conditions.
+
+A page can start with one machine. It is complete for that machine, and the script writes on
+the page which others are not ready yet. The engines' own clients run only on our Linux machines,
+so a comparison with them may come from a machine whose times are not on the page yet.
 
 The tools refuse what breaks these rules, so that nobody has to remember them:
 

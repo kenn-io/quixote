@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "kernels_ext.h"
 #include "query.h"
@@ -80,6 +81,50 @@ std::shared_ptr<const detail::HostFunction> FindHostFunction(const PlannerState&
   if (!st.allow_temp_in_view)
     Fail(call.pos, "persistent view cannot use host function '" + call.text + "'; use CREATE TEMP VIEW");
   return found->second;
+}
+
+HostAggregateNames NamesOf(std::shared_ptr<const detail::HostAggregates> aggregates) {
+  if (!aggregates || aggregates->empty()) return {};
+  return [aggregates = std::move(aggregates)](const std::string& name) { return aggregates->contains(name); };
+}
+
+HostAggregateCall BindHostAggregate(PlannerState& st, const ExprAst& call, std::optional<Expr> filter,
+                                    const std::function<BoundVal(const ExprAst&, std::optional<Type>)>& bind) {
+  const std::string name = "aggregate function '" + call.text + "'";
+  const auto found = st.catalog.aggregates ? st.catalog.aggregates->find(detail::FoldAscii(call.text))
+                                           : detail::HostAggregates::const_iterator{};
+  if (!st.catalog.aggregates || found == st.catalog.aggregates->end()) Fail(call.pos, name + " is no longer registered");
+  if (!st.allow_temp_in_view)
+    Fail(call.pos, "persistent view cannot use host " + name + "; use CREATE TEMP VIEW");
+  if (call.flag)
+    Fail(call.pos, "DISTINCT is not supported in " + name + "; read from a subquery with SELECT DISTINCT",
+         ErrorCode::NotImplemented);
+  if (!call.order_flags.empty())
+    Fail(call.pos, "ORDER BY is not supported in " + name + ", which gets its rows in no particular order",
+         ErrorCode::NotImplemented);
+  if (!call.arg_names.empty()) Fail(call.pos, name + " takes no named arguments");
+  const auto& types = found->second->function.arguments;
+  if (call.args.size() != types.size())
+    Fail(call.pos, name + " requires " + std::to_string(types.size()) + (types.size() == 1 ? " argument" : " arguments"));
+  std::vector<Expr> arguments;
+  for (size_t i = 0; i < types.size(); ++i) {
+    auto value = bind(call.args[i], types[i]);
+    if (!ConvertsImplicitly(value, types[i]))
+      Fail(call.args[i].pos, name + " takes " + types[i].ToString() + " as argument " + std::to_string(i + 1) + ", got " +
+                                 value.type.ToString() + "; use CAST", ErrorCode::Type);
+    arguments.push_back(CoerceTo(st, std::move(value), types[i], call.args[i].pos).expr);
+  }
+  return {detail::ExprAccess::CallAggregate(found->second, std::move(arguments), std::move(filter)),
+          found->second->function.result};
+}
+
+void RefuseCorrelated(const GroupEnv& groups) {
+  for (const auto& aggregate : groups.aggs) {
+    if (aggregate.host)
+      throw EngineError(ErrorCode::NotImplemented,
+                        "an aggregate function of the host is not supported in a subquery that reads columns of the outer "
+                        "query; group in a subquery in FROM and join it");
+  }
 }
 
 void RefuseHostCalls(const PlannerState& st, const ExprAst& expr, std::string_view place) {
@@ -255,6 +300,7 @@ void CheckFunctionName(const Session& session, const std::string& name) {
   StatementState statement(active);
   PlannerState st{session, statement, tables, params};
   st.catalog.functions = nullptr;
+  st.catalog.aggregates = nullptr;
   st.catalog.table_functions = nullptr;
   // The parser knows some functions only by their number of arguments, and some stand in FROM.
   for (const auto& call : {name + "()", name + "(NULL)", name + "(NULL, NULL)", name + "(NULL, NULL, NULL)",

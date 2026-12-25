@@ -1588,6 +1588,8 @@ void DistinctState::IngestStagedChunk(size_t d, size_t p, const StagedChunk& chu
   auto& part = op.partitions[p];
   if (!part.table) part.table.emplace(table_resource_, op.layout.tuple_types, key_count_);
   auto& tbl = *part.table;
+  const auto& memory = *budget_->state();
+  tbl.ShareMemory(memory.limit - std::min<uint64_t>(memory.limit, memory.used.load(std::memory_order_relaxed)), op.num_partitions);
 
   const size_t K = key_count_;
   const size_t width = K + 1;

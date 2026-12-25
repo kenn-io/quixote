@@ -817,7 +817,7 @@ void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns) {
 }
 
 bool IsAggregateCall(const ExprAst& ast) {
-  return ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text));
+  return ast.kind == ExprKind::Call && !ast.window && (ast.host_aggregate || IsAggregateName(detail::FoldAscii(ast.text)));
 }
 
 bool ContainsAggregate(const ExprAst& ast) {
@@ -978,7 +978,7 @@ bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner
   if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
     return false;
   }
-  if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) {
+  if (IsAggregateCall(ast)) {
     return ReferencesOuter(ast, inner_cols, outer_cols);
   }
   if (std::ranges::any_of(ast.args, [&](const ExprAst& arg) {
@@ -1148,6 +1148,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
   return true;
 }
 
+}  // namespace
+
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   if ((st.inferred_params && st.params.empty() && val.has_param) || val.is_untyped_null || val.type.is_nested()) {
     return val;
@@ -1157,8 +1159,6 @@ BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   if (auto folded = TryFoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
   return val;
 }
-
-}  // namespace
 
 bool IsSqlIntegerLiteral(const ExprAst* ast) {
   if (!ast) return false;
@@ -1647,6 +1647,13 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     auto fb = BindExpr(st, *ast.filter, cols, &nested_guard, nullptr, Type::Boolean);
     fb = CoerceTo(st, std::move(fb), Type::Boolean, ast.filter->pos);
     filter_cond = std::move(fb.expr);
+  }
+
+  if (ast.host_aggregate) {
+    auto [call, type] = BindHostAggregate(st, ast, std::move(filter_cond), bind_arg);
+    const std::string physical = st.FreshCol("__agg");
+    group_env.aggs.push_back({sig, physical, call.Alias(physical), type, false, false, {}, true});
+    return {Col(physical), type, false, nullptr};
   }
 
   const bool quantile = IsQuantileName(fn), within_group = fn.starts_with("percentile_");
@@ -3114,11 +3121,13 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
     case ExprKind::Call: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
       const std::string fn = detail::FoldAscii(ast.text);
       if (ast.window) {
+        if (ast.host_aggregate)
+          Fail(ast.pos, "aggregate function '" + ast.text + "' of the host is not supported with OVER", ErrorCode::NotImplemented);
         if (!windows) Fail(ast.pos, "window function is not allowed in this clause");
         return BindWindowCall(st, ast, cols, group_env, *windows, expected_type);
       }
       if (IsWindowOnlyName(fn)) Fail(ast.pos, "window function '" + fn + "' requires an OVER clause");
-      if (IsAggregateName(fn)) {
+      if (ast.host_aggregate || IsAggregateName(fn)) {
         if (!group_env || !group_env->active) Fail(ast.pos, "aggregate function '" + fn + "' is not allowed here");
         return BindAggregateCall(st, ast, cols, *group_env, expected_type);
       }
@@ -4280,6 +4289,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
 
     // 3. Group inner by correlation keys, computing raw aggregates.
+    RefuseCorrelated(genv);
     std::vector<Expr> gb_keys;
     for (const auto& ik : inner_key_names) gb_keys.push_back(Col(ik));
     std::vector<Expr> gb_aggs;
