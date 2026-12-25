@@ -72,14 +72,21 @@ class Compressor {
       return output;
     }
     if (!context_) context_ = ZSTD_createCCtx_advanced({Allocate, Free, this});
-    if (error_) std::rethrow_exception(error_);
+    // Zstd can go on after an allocation that failed. So a trial without enough memory does not end the write.
+    if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     if (!context_) throw std::bad_alloc();
     const auto bound = ZSTD_compressBound(input.size());
     if (output.size() < bound) output.resize(bound);
     const auto size = ZSTD_compressCCtx(context_, output.data(), output.size(), input.data(), input.size(), 1);
-    if (error_) std::rethrow_exception(error_);
+    if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     if (ZSTD_isError(size)) throw EngineError(ErrorCode::Internal, ZSTD_getErrorName(size));
     return {output.data(), size};
+  }
+  // Gives back the memory that it keeps for the next page.
+  void Release() {
+    std::pmr::vector<uint32_t>(table_.get_allocator()).swap(table_);
+    ZSTD_freeCCtx(std::exchange(context_, nullptr));
+    error_ = nullptr;
   }
  private:
   struct alignas(std::max_align_t) Header { std::size_t size; };
@@ -227,25 +234,102 @@ void Shred(const Field& field, const Column& column, uint64_t row, std::span<con
   } else Shred(next, values, pos, path.subspan(1), def, rep_depth, rep, emit);
 }
 
+// Levels are not compressed. So equal ones become a run if that saves more than its five bytes and the header of what
+// follows it, or if there is nothing else.
+constexpr size_t kLeastRunBits = 64;
+
+// The lowest `bits` bits of every `space` bits.
+constexpr uint64_t Blocks(unsigned bits, unsigned space) {
+  uint64_t mask = 0;
+  for (unsigned at = 0; at < 64; at += space) mask |= (bits < 64 ? (uint64_t{1} << bits) - 1 : UINT64_MAX) << at;
+  return mask;
+}
+
 void EncodeLevels(Bytes& out, std::span<const uint8_t> values, unsigned maximum) {
   if (!maximum) return;
   const unsigned width = std::bit_width(maximum);
-  const auto groups = (values.size() + 7) / 8;
-  Varint(out, groups * 2 + 1);
-  size_t bit = out.size() * 8;
-  out.resize(out.size() + groups * width, std::byte{});
-  for (auto value : values) {
-    const auto word = uint32_t(value) << (bit % 8);
-    out[bit / 8] |= std::byte(word);
-    if (bit % 8 + width > 8) out[bit / 8 + 1] |= std::byte(word >> 8);
-    bit += width;
+  const auto ones = Blocks(width, 16), twos = Blocks(2 * width, 32), fours = Blocks(4 * width, 64);
+  size_t begin = 0;  // Of the values that are not written yet.
+  const auto pack = [&](size_t end) {
+    if (begin == end) return;
+    const auto groups = (end - begin + 7) / 8;
+    Varint(out, groups * 2 + 1);
+    auto at = out.size();
+    out.resize(at + groups * width);
+    for (; begin < end; begin += 8) {
+      // Eight levels, one in each byte. Three times, every second part moves next to the one before it, until no bits
+      // are between them.
+      uint64_t word = 0;
+      std::memcpy(&word, values.data() + begin, std::min<size_t>(end - begin, 8));
+      if constexpr (std::endian::native == std::endian::big) word = __builtin_bswap64(word);
+      word = (word & ones) | (word >> (8 - width) & ones << width);
+      word = (word & twos) | (word >> (16 - 2 * width) & twos << 2 * width);
+      word = (word & fours) | (word >> (32 - 4 * width) & fours << 4 * width);
+      for (unsigned i = 0; i < width; ++i) out[at++] = std::byte(word >> (8 * i));
+    }
+  };
+  for (size_t i = 0, end; i < values.size(); i = end) {
+    for (end = i + 1; end < values.size() && values[end] == values[i];) ++end;
+    // Packed values come in groups of eight, so the first ones of the run can belong to those before it.
+    const auto from = begin + (i - begin + 7) / 8 * 8;
+    if (end > from && ((end - from) * width >= kLeastRunBits || (!i && end == values.size()))) {
+      pack(from);
+      Varint(out, (end - from) * 2);
+      out.push_back(std::byte(values[i]));
+      begin = end;
+    }
   }
+  pack(values.size());
+}
+
+// The same for levels of one bit, which are packed already. Looks at 64 of them at a time, so it finds runs that fill one
+// of these words.
+void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
+  const auto at = [&](size_t i) {
+    // The bits behind the last level are zero. They must not end a run of ones.
+    const auto rest = 8 * (i + 1) > count ? count % 8 : 0;
+    return rest && bits[i] == std::byte((1u << rest) - 1) ? std::byte{0xff} : bits[i];
+  };
+  const auto word = [&](size_t i) {
+    uint64_t levels;
+    std::memcpy(&levels, bits.data() + i, 8);
+    return levels;
+  };
+  size_t begin = 0;
+  const auto pack = [&](size_t end) {
+    if (begin == end) return;
+    Varint(out, (end - begin) * 2 + 1);
+    out.insert(out.end(), bits.begin() + begin, bits.begin() + end);
+  };
+  const auto run = [&](size_t from, size_t end) {
+    pack(from);
+    Varint(out, (std::min(end * 8, count) - from * 8) * 2);
+    out.push_back(bits[from] & std::byte{1});
+    begin = end;
+  };
+  for (size_t i = 0; i + 8 <= bits.size();) {
+    const auto levels = word(i);
+    if (levels && ~levels) { i += 8; continue; }
+    auto from = i, end = i + 8;
+    while (from > begin && bits[from - 1] == bits[i]) --from;
+    while (end + 8 <= bits.size() && word(end) == levels) end += 8;
+    while (end < bits.size() && at(end) == bits[i]) ++end;
+    run(from, end);
+    i = end;
+  }
+  // The last word can be cut off. A run is still shorter if there is nothing else.
+  if (!begin && bits.size() <= 16 && (at(0) == std::byte{0} || at(0) == std::byte{0xff})) {
+    size_t end = 1;
+    while (end < bits.size() && at(end) == at(0)) ++end;
+    if (end == bits.size()) run(0, end);
+  }
+  pack(bits.size());
 }
 class ColumnEncoder {
  public:
   using allocator_type = std::pmr::polymorphic_allocator<std::byte>;
   explicit ColumnEncoder(allocator_type allocator)
-      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), chunk_bound_bytes(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), encoded_(allocator),
+      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), chunk_bound_bytes(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), runs_(allocator), encoded_(allocator),
         compressor_(allocator.resource()) {}
   void Start(std::size_t index) {
     chunk_size = 0;
@@ -261,6 +345,7 @@ class ColumnEncoder {
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
+    use_deltas_.reset();
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
     source_index_ = leaf.root;
@@ -704,12 +789,70 @@ class ColumnEncoder {
       dictionary_bytes = chunk_size = part.size();
       encodings |= Plain;
     }
+    // For Int32 and Date64, deltas have been tried already.
+    if (encoding == Plain && !type.is_floating() && !type.has_byte_offsets() && type != Type::Int32 && type != Type::Date64() &&
+        TryDeltas(values.size(), options.compression))
+      encoding = Delta;
     return encoding;
+  }
+
+  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression, Bytes& output) {
+    return std::min(page.size(), compressor_.Encode(compression, page, output).size());
+  }
+
+  // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
+  // and read them. A codec can do better with the plain values, above all if they repeat, so the sizes are compared
+  // after compression. That takes time, so it is not done for every page. The first page decides, and a later one only
+  // if it looks different: if deltas save less of it, or if a few of its plain values compress better. Pages with few
+  // values stay plain.
+  bool TryDeltas(size_t count, ParquetCompression compression) {
+    // The page is little-endian, and the encoder reads native words.
+    if (std::endian::native != std::endian::little || count < 128 || !use_deltas_.value_or(true)) return false;
+    const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
+    bool use = false;
+    try {
+      // The comparison must not make the write fail, also not after it has succeeded. How large a buffer gets that has to
+      // grow depends on what it held before, and on the standard library. So the comparison has its own ones, which are
+      // gone before the page needs memory, and those of the page grow as if nothing had been compared.
+      Bytes deltas(raw_.get_allocator()), trial(raw_.get_allocator());
+      use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
+      if (use && compression != ParquetCompression::Uncompressed) {
+        const auto share = double(deltas.size()) / raw_.size();
+        const auto few = std::min<size_t>(raw_.size(), 4096);
+        trial.reserve(few + few / 4);  // Enough for each codec.
+        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression, trial)) / few;
+        if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
+          const auto coded = CompressedSize(deltas, compression, trial);
+          Bytes(trial.get_allocator()).swap(trial);
+          use = worth(coded, CompressedSize(raw_, compression, encoded_));
+          use_deltas_ = use;
+          delta_share_ = share;
+          plain_sample_ = sample;
+        }
+      }
+      // The buffer of the page keeps its capacity for the columns that follow.
+      if (use) raw_.assign(deltas.begin(), deltas.end());
+    } catch (const EngineError& error) {
+      // An optional trial must fit the current query grant.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      use = false;
+      // What the codec keeps from a small sample is in the way of what it needs for the whole page now. But encoded_ stays,
+      // also if it is from a larger column: a new one grows in steps, with the old one beside it, and can need more.
+      compressor_.Release();
+    }
+    if (!use_deltas_) use_deltas_ = use;
+    return use;
   }
 
   bool FinishPage(uint64_t rows, size_t count, size_t valid_rows, ValueEncoding encoding,
                   std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch, size_t split_width = 0, size_t repetition_bytes = 0, uint32_t logical_rows = 0) {
-    if (levels_.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels_.size())
+    std::span<const std::byte> levels = levels_;
+    if (!logical_rows && !levels.empty()) {  // A flat column, with one bit for each row.
+      runs_.clear();
+      AppendBitRuns(runs_, levels.last((count + 7) / 8), count);
+      levels = runs_;
+    }
+    if (levels.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels.size())
       throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
     bool compressed = false;
@@ -739,13 +882,13 @@ class ColumnEncoder {
         }
       }
     }
-    auto& part = StartPage(levels_.size() + values.size());
+    auto& part = StartPage(levels.size() + values.size());
     const auto before = part.size();
-    AppendPageHeader(part, count, count - valid_rows, levels_.size(), raw_values, values.size(), compressed, encoding,
+    AppendPageHeader(part, count, count - valid_rows, levels.size(), raw_values, values.size(), compressed, encoding,
                      repetition_bytes, logical_rows ? logical_rows : count);
-    uncompressed += part.size() - before + levels_.size() + raw_values;
+    uncompressed += part.size() - before + levels.size() + raw_values;
     encodings |= encoding;
-    part.Append(levels_);
+    part.Append(levels);
     part.Append(values);
     auto& page = pages.back();
     if (part.size() - before > INT32_MAX)
@@ -768,11 +911,13 @@ class ColumnEncoder {
   int64_t level_count = 0;
  private:
   size_t source_index_ = 0;
-  Bytes raw_, levels_, encoded_;
+  Bytes raw_, levels_, runs_, encoded_;
   Compressor compressor_;
   std::shared_ptr<WriteDictionary> dictionary_;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;
+  std::optional<bool> use_deltas_;
+  double delta_share_ = 0, plain_sample_ = 0;  // Of the page that decided: what deltas took of it, and some plain values.
 };
 
 uint64_t EncoderAllowance(const ParquetWriteOptions& options) {
@@ -820,7 +965,7 @@ class Writer final : public QuerySink {
          std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
       : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
         file_(std::move(file)), options_(options),
-        groups_{Group(resource_.get()), Group(resource_.get())},
+        groups_{Group(resource_.get()), Group(resource_.get())}, spent_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         encoders_(EncoderCount(preparations), resource_.get()) {}
 
@@ -950,13 +1095,15 @@ class Writer final : public QuerySink {
             ProfileSlot::Add(op->op.row_groups_total, 1);
           }
           group_rows_.push_back(group.rows);
-          group.slices.clear();
+          spent_.swap(group.slices);
           group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
         }
       } else return InvokeResult::Waiting;
     }
+    // The next column can need the memory of these batches.
+    std::erase_if(spent_, [&](const Slice& slice) { return !IsForeign(slice.batch, *query.budget()); });
     const bool last = chunk->final;
     auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
@@ -981,7 +1128,11 @@ class Writer final : public QuerySink {
     // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
     if (last) query.StartPublish(index, std::move(write));
     else query.StartIO(index, std::move(write));
-    query.Wake(); return InvokeResult::Waiting;
+    query.Wake();
+    // The last reference to a batch of the application can call its release function, which can wait for whatever the
+    // query still has to do. So it goes without the lock, and when the others can go on without this context.
+    spent_.clear();
+    return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
  private:
@@ -1061,6 +1212,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<WriteFile> file_;
   ParquetWriteOptions options_;
   std::array<Group, 2> groups_;
+  std::pmr::vector<Slice> spent_;  // Of the last group, for the context that writes. The next one gets its room back.
   std::pmr::vector<int64_t> group_rows_;
   std::pmr::vector<ColumnSummary> summaries_;
   std::pmr::string bounds_;

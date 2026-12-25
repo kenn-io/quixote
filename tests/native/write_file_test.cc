@@ -1,16 +1,105 @@
 // SPDX-License-Identifier: MIT
+#include "parquet/write.h"
 #include "parquet/write_file.h"
 #include "quixote/parquet.h"
 #include "array_fixture.h"
 #include "quixote/error.h"
+#include "quixote/query.h"
 #include "check.h"
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <memory>
 #include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::detail::parquet_write;
+
+namespace {
+const Schema kTwo{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}}}, {}};
+constexpr uint64_t kRows = 100;
+constexpr int kBatches = 6;
+
+// How far the source is. A release function or a file can wait until it was asked for the batch with this number.
+struct Reads {
+  std::atomic<int> count = 0;
+  void Wait(int number) const {
+    for (int now = count; now < number; now = count) count.wait(now);
+  }
+};
+
+// Rows that belong to the application, with a release function that a test writes in place.
+class ForeignRows final : public BatchSource {
+ public:
+  ForeignRows(std::shared_ptr<Reads> reads, std::function<void(int)> release) : reads_(std::move(reads)), release_(std::move(release)) {}
+  const Schema& schema() const override { return kTwo; }
+  std::optional<Batch> Next() override {
+    const int read = ++reads_->count;
+    reads_->count.notify_all();
+    if (read > kBatches) return {};
+    const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(kRows, read), [release = release_, read](auto* data) {
+      release(read);
+      delete data;
+    });
+    const auto ledger = std::make_shared<detail::MemoryLedger>();
+    const detail::Column column(detail::Buffer::Import(ledger, values, std::as_bytes(std::span(*values))));
+    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger, 1 << 20), kTwo, kRows, std::vector{column, column});
+  }
+  void RequestCancel() noexcept override {}
+
+ private:
+  std::shared_ptr<Reads> reads_;
+  std::function<void(int)> release_;
+};
+
+class LateFile final : public WriteFile {
+ public:
+  LateFile(std::shared_ptr<WriteFile> file, std::shared_ptr<Reads> reads, int late) : file_(std::move(file)), reads_(std::move(reads)), late_(late) {}
+  void Write(std::span<const std::byte> bytes) override {
+    reads_->Wait(late_);
+    file_->Write(bytes);
+  }
+  void Finish() override { file_->Finish(); }
+  void RequestCancel() noexcept override { file_->RequestCancel(); }
+
+ private:
+  std::shared_ptr<WriteFile> file_;
+  std::shared_ptr<Reads> reads_;
+  const int late_;
+};
+
+// The release function of the first rows waits until the source is asked for more. The writer has to take the rows that
+// wait before that. So it must not hold its lock while it lets go of the first ones, and all that the others wait for
+// must be under way by then.
+//
+// The file takes nothing before the source is at the batch `late`. So the rows up to there are on their way already,
+// and nothing but the writer can wake the others when it lets go of the first ones. Each batch is a row group.
+void ReleaseFunctionsHoldNothingUp(const std::string& path, uint64_t limit, size_t contexts, int late, int wanted) {
+  // One CPU thread waits in the release function. The source and the file both need an I/O thread.
+  auto runtime = Runtime::Make({2, 2, 8 << 20});
+  const auto reads = std::make_shared<Reads>();
+  std::atomic<int> released = 0;
+  const auto release = [&](int read) {
+    if (read == 1) {
+      reads->Wait(wanted);
+      CHECK(runtime->stats().working_live_bytes > 0);  // It can also ask the runtime something.
+    }
+    ++released;
+  };
+  {
+    Session session(runtime, 4 << 20);
+    StartWrite(session.FromSource(std::make_shared<ForeignRows>(reads, release)), std::make_shared<LateFile>(OpenWriteFile(path, true), reads, late),
+               {.compression=ParquetCompression::Uncompressed, .row_group_rows=kRows, .page_rows=kRows}, {.memory_limit=limit, .max_contexts=contexts}).Finish();
+    const auto written = Values(ScanParquet(session, path).Collect(), 1);
+    CHECK(written.size() == kBatches * kRows);
+    for (uint64_t row = 0; row < written.size(); ++row) CHECK(written[row] == int64_t(row / kRows + 1));
+  }
+  CHECK(released == kBatches);
+}
+}  // namespace
+
 int main() {
   char pattern[] = "quixote-write-XXXXXX";
   CHECK(mkdtemp(pattern));
@@ -76,4 +165,8 @@ int main() {
     CHECK(Values(result, 0) == (std::vector<Cell>{1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0}));
     CHECK(Values(result, 1) == (std::vector<Cell>{0, {}, 1, {}, 1, 0, 0, {}, 1, {}, 1, 0}));
   }
+  // One row group after the other, with memory for the next one and without. Then two at once.
+  ReleaseFunctionsHoldNothingUp(path.string(), 4 << 20, 1, 2, 3);
+  ReleaseFunctionsHoldNothingUp(path.string(), 1 << 20, 1, 2, 3);
+  ReleaseFunctionsHoldNothingUp(path.string(), 4 << 20, 4, 3, 4);
 }

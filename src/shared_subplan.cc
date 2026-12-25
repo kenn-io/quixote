@@ -174,9 +174,10 @@ void SourceReplay::Cancel(BatchSource& source) {
 
 void SourceReplay::StopReader(BatchSource& source) {
   if (Stopped()) Cancel(source);
+  std::optional<Batch> pending;  // Freed after the lock, because that can run host code.
   std::lock_guard lock(mutex_);
   if (batches_) DropConsumed();
-  if (Stopped()) pending_.reset();
+  if (Stopped()) pending.swap(pending_);
 }
 
 bool SourceReplay::Consumed(size_t ordinal) const {
@@ -235,7 +236,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
   if (eof_) return true;
   if (std::exchange(reading_, true)) return false;
   lock.unlock();
-  query.StartStreamRead([this, input, &query] {
+  query.StartHostCall([this, input, &query] {
     std::optional<Batch> next;
     try { next = ReadSource(*input->source, query); }
     catch (const EngineError& error) {
@@ -248,7 +249,10 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
     }
     {
       std::lock_guard guard(mutex_);
-      if (!Stopped()) pending_ = std::move(next);
+      if (!Stopped()) {
+        pending_ = std::move(next);
+        next.reset();  // Moving copies the reference. The last one must not go on this thread, as in a stage.
+      }
       eof_ = !pending_;
       reading_ = false;
     }

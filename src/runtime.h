@@ -64,16 +64,26 @@ class QueryState {
   // context on this thread is over.
   bool ShouldYield() const;
   void RestrictWorkingMemory(uint64_t additional_bytes);
+  // Starts all contexts that wait. One that finds nothing sleeps until the next wake, so whoever writes what another
+  // one can wait for calls this afterwards. tests/support/chosen_order.h finds a missing call without a clock.
   void Wake() noexcept;
   void StartIO(std::size_t context, std::function<void()> body);
-  // Reads the next batch of a stream or calls a host function, which can take forever. The read belongs to no
-  // context: one that waited for it could not hand on the rows that it holds. `body` wakes the query when there
-  // is something to do.
-  void StartStreamRead(std::function<void()> body);
+  // Runs code of the host, which can wait forever: the next read of a source, a call of a function. Only for a
+  // context that runs. The call has a thread of its own and belongs to no context: one that waited for it could not
+  // hand on the rows that it holds. `body` wakes the query when there is something to do. The query does not end while
+  // `body` runs. If it has ended before, `body` is destroyed without a call. An exception of `body` fails the query.
+  // Throws ResourceLimit if the system gives no thread.
+  void StartHostCall(std::function<void()> body);
+  // Runs `work` on this thread and on up to `helpers` others that may wait too. Only for the body of a host call, and
+  // as RuntimeAccess::ShareWaiting.
+  void ShareHostCall(std::size_t helpers, const std::function<void()>& work);
   // Like StartIO, for the last step of a query, which publishes its result. `body` runs once no other task of the
   // query runs or is ready to. So nothing can fail after it, and an error or a cancel before it keeps it from
   // running. No thread waits for that. Call it when all input of the last step has arrived.
   void StartPublish(std::size_t context, std::function<void()> body);
+  // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
+  // itself, without StartPublish.
+  bool IsLastTask() const noexcept;
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -94,8 +104,9 @@ class QueryState {
   void Wait() const;
   void Export(const Buffer& buffer);
   void Export(const Batch& batch);
-  void TransferOutput(const Batch& batch);
-  void TransferOutput(const Table& table);
+  // Both return the bytes that the caller holds now, without storage that it shares with others.
+  uint64_t TransferOutput(const Batch& batch);
+  uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };
@@ -117,12 +128,6 @@ class QueryState {
   QueryQueueLink cpu_link_, io_link_;
   std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
   std::size_t publisher_ = SIZE_MAX;  // the context whose I/O waits for all other tasks
-  struct StreamRead {
-    std::function<void()> body;
-    ProfileSlot* profile = nullptr;
-  };
-  std::vector<StreamRead> stream_reads_;  // those that have not begun, at most one for each stream or call step
-  std::size_t stream_reads_queued_ = 0;   // how many of these still need an I/O thread
   std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
   Phase phase_ = Phase::Admission;
@@ -156,7 +161,7 @@ struct RuntimeAccess {
   static bool IsForkedChild(const Session& session) noexcept;
   static std::shared_ptr<MemoryLedger> Ledger(const SessionBinding&);
   static std::shared_ptr<Runtime> Make(RuntimeOptions options,
-      std::unique_ptr<Executor> (*make_cpu)(std::size_t));
+      std::unique_ptr<Executor> (*make_cpu)(std::size_t), std::unique_ptr<Executor> (*make_waiting)() = MakeWaitingThreads);
   // Cancels the queries that run now and waits for them, but not longer than `wait`. Returns how many
   // tasks are left, at least one for each query. The runtime stays open.
   static std::size_t CancelQueries(Runtime& runtime, std::chrono::milliseconds wait);
@@ -178,6 +183,8 @@ struct RuntimeAccess {
   // returns when none is left. It must not throw on a helper. The caller waits only for
   // helpers that have begun, and never for a thread to come free.
   static void Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
+  // The same with threads for code of the application, which can wait as long as it likes.
+  static void ShareWaiting(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
 };
 }  // namespace detail
 }  // namespace quixote

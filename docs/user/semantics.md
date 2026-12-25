@@ -67,7 +67,7 @@ fit the query budget together with its result, or the query raises
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
-| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output supports microseconds, naive or UTC. |
+| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
@@ -100,13 +100,20 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
+Sorts, the keys of a window, `min` and `max` order them element by element, and
+structs field by field. A shorter list goes before a longer one that starts the
+same, and a map is a list of its entries. A null inside a value is greater than
+anything else, whatever `NULLS FIRST` says about values that are null as a whole.
+`min` and `max` return 0.0 for -0.0 inside such a value.
+
 Nested types support up to 32 levels, including the entries struct in a map.
-Sort and join by a scalar key to carry nested data through a query.
+Join by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
-limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+limit. Values that exceed it only together mostly go into several batches. If they
+get into one array, both casts fail.
 Casts between text and binary types keep the bytes, as in Arrow. A cast to text
 raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
 A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
@@ -412,6 +419,22 @@ default frame ends at the current row's last peer, so `last_value()` needs
 `ignore_nulls=True` they, `lag()` and `lead()` pass over nulls. Row numbers,
 ranks, `lag()` and `lead()` take no notice of the frame.
 
+`ewm_mean()` averages all rows of the partition up to the current one, with weights
+that fall with their age. Give one of these:
+
+- `alpha`: a row that lies k rows back has the weight `(1 - alpha) ** k`.
+- `span`: the same with `alpha = 2 / (span + 1)`.
+- `half_life`: weights halve every so many rows. A `timedelta`, or a pair such as
+  `(5, "minute")`, makes them halve with the time in the only order key instead,
+  for rows that are not evenly spaced.
+
+The result is Float64: the weighted sum divided by the sum of the weights. With
+`adjust=False` it is `alpha * x + (1 - alpha) * previous` instead, starting from the first
+value, as is common for charts. Nulls take no part, but their rows count as age, and a row
+with a null shows the mean so far. Rows with equal order keys count one after the
+other. An infinity or NaN stays in all later results of its partition. The function takes
+no notice of the frame.
+
 Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
 moving frame are exact. A floating-point sum, average or variance adds up only
 the values in its frame, so a NaN, an infinity or a much larger number leaves
@@ -423,7 +446,10 @@ Partitions run on several threads. Without partitions these do as well:
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
-because one long string could go into every row. A running total of
+because one long string could go into every row. `percent_rank()`,
+`cume_dist()`, `ntile()` and integer or decimal totals of all rows, or of those
+from the current one on, run on several threads if a function in the same
+window has an `ORDER BY`. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one

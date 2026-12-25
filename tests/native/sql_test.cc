@@ -2216,9 +2216,10 @@ void EstimatesAskForTheColumnsTheyUseTests() {
   };
   check("SELECT sum(a.v) FROM a JOIN b ON a.k = b.j", {"k"}, {"j"});
   check("SELECT sum(a.v) FROM a, b WHERE a.k = b.k AND a.j = b.j AND a.d < 5", {"k", "j", "d"}, {"k", "j"});
-  // These joins only compare the sizes of their inputs.
+  check("SELECT sum(a.v) FROM a JOIN b ON a.k + a.d = b.k", {}, {"k"});
+  // These joins only compare the sizes of their inputs. An expression that can fail keeps the order as it is.
   check("SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.d IS NULL", {}, {"d"});
-  check("SELECT sum(a.v) FROM a JOIN b ON a.k + a.d = b.k", {}, {});
+  check("SELECT sum(a.v) FROM a JOIN b ON a.k // a.d = b.k", {}, {});
   // The number of groups comes from their keys, and a condition on a sum needs its column.
   check("SELECT q.s FROM (SELECT k AS x, d, sum(v) AS s FROM a GROUP BY k, d) q JOIN b ON q.x = b.k", {"k", "d"}, {"k"});
   check("SELECT q.s FROM (SELECT k AS x, sum(v) AS s FROM a GROUP BY k HAVING sum(v) > 5000) q JOIN b ON q.x = b.k",
