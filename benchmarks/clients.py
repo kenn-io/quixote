@@ -26,6 +26,13 @@ from benchmarks import first_run
 BUILD_DIR = Path(__file__).resolve().parents[1] / "build" / "clients"
 
 
+def found(program: str) -> Path | None:
+    """The engine's own client: the one in build/clients, or else the one on the PATH."""
+    here = BUILD_DIR / program
+    elsewhere = None if here.exists() else shutil.which(program)
+    return here if here.exists() else Path(elsewhere) if elsewhere else None
+
+
 def _literal(value: str | Path) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
@@ -38,10 +45,9 @@ class Client:
     def __init__(self, tables: dict[str, str], threads: int, options: dict[str, str] | None = None,
                  path: Path | None = None) -> None:
         self.tables, self.threads, self.options = tables, threads, options or {}
-        found = path or (BUILD_DIR / self.program if (BUILD_DIR / self.program).exists() else shutil.which(self.program))
-        if not found:
+        if not (client := path or found(self.program)):
             raise FileNotFoundError(f"no {self.program}; benchmarks/README.md says how to get it")
-        self.path = Path(found).resolve()
+        self.path = client.resolve()
 
     def version(self) -> str:
         shown = subprocess.run(self.version_command(), capture_output=True, text=True, check=True, env=self.environment())

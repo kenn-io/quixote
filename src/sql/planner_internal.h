@@ -79,6 +79,11 @@ struct SourceRead;
 struct GroupedKeys;
 struct GroupFilter;
 
+// A UNION, or a UNION ALL that reads one, and the same rows before any UNION removed duplicates.
+struct UnionRows {
+  Query result, repeated;
+};
+
 struct Relation {
   Query query;
   std::vector<ColumnRef> columns;
@@ -102,6 +107,8 @@ struct Relation {
   // over such a query. Keep the groups available for a later GROUP BY.
   std::shared_ptr<const GroupedKeys> grouped_keys;
   std::shared_ptr<const GroupFilter> group_filter;
+  // Whoever reads it must check that `query` is still its result.
+  std::shared_ptr<const UnionRows> union_rows;
   // What an outer join, or the inner joins on one side of it, were planned from. Conditions that
   // arrive later can still go below the join.
   detail::TreePtr<const JoinInputs> inputs;
@@ -167,6 +174,7 @@ struct AggBinding {
   bool is_count = false;   // true for COUNT(*) / COUNT(x) / COUNT(DISTINCT x) -> 0 on empty group
   bool untyped_null = false;
   std::vector<size_t> untyped_params;
+  bool host = false;       // a function of the host: a group without rows does not give NULL
 };
 
 struct WindowBinding {
@@ -205,7 +213,8 @@ struct PlannedSelect;
 // The SQL of a view with its syntax tree, which points into this text. A short string holds its
 // characters itself, so this must stay where it is.
 struct ParsedView {
-  explicit ParsedView(std::string text) : sql(std::move(text)), statement(ParseStatement(sql)) {}
+  ParsedView(std::string text, HostAggregateNames host_aggregates)
+      : sql(std::move(text)), statement(ParseStatement(sql, std::move(host_aggregates))) {}
   ParsedView(const ParsedView&) = delete;
   ParsedView& operator=(const ParsedView&) = delete;
   const std::string sql;
@@ -287,8 +296,7 @@ struct PlannerState {
   size_t expansion_depth = 0;
   bool in_persistent_view = false;
   bool allow_temp_in_view = true;
-  // The table an UPDATE or DELETE rewrites, at the version it read; a TableRefAst with
-  // rewrite_source set reads it.
+  // The table that an UPDATE, DELETE or MERGE changes, at the version it read (ReadTarget in rewrite.h).
   std::optional<Query> rewrite_source;
   // INSERT ... VALUES: this VALUES list binds each value with its column's type, as CAST
   // would, so an untyped NULL or a string converts directly.
@@ -361,6 +369,17 @@ class HostCalls {
 };
 // The host function that `call` names, or null. Fails in a persistent view, which would
 // outlive the function.
+// The names in `aggregates` for the parser.
+HostAggregateNames NamesOf(std::shared_ptr<const detail::HostAggregates> aggregates);
+// The call of an aggregate function of the host over the rows where `filter`, if any, is true.
+struct HostAggregateCall {
+  Expr call;
+  Type type;
+};
+HostAggregateCall BindHostAggregate(PlannerState& st, const ExprAst& call, std::optional<Expr> filter,
+                                    const std::function<BoundVal(const ExprAst&, std::optional<Type>)>& bind);
+// Fails for a call of a host aggregate among these, in a subquery that reads columns of the outer query.
+void RefuseCorrelated(const GroupEnv& groups);
 std::shared_ptr<const detail::HostFunction> FindHostFunction(const PlannerState& st, const ExprAst& call);
 // Fails when `expr` calls a host function. `place` says where, as in "WHERE".
 void RefuseHostCalls(const PlannerState& st, const ExprAst& expr, std::string_view place);
@@ -374,10 +393,11 @@ bool IsPlainName(std::string_view name);
 
 // Functions of the host in FROM (implemented in table_functions.cc). The function by this name, or null.
 std::shared_ptr<const detail::HostTableFunction> FindTableFunction(const PlannerState& st, std::string_view name);
-// The arguments of the call `ref`, of the types that `function` declares. Nothing if one depends on
-// a parameter without a value, whose type is then recorded.
-std::optional<std::vector<Value>> TableFunctionArguments(PlannerState& st, const std::string& name,
-                                                         const TableFunction& function, const TableRefAst& ref);
+// The arguments of the call `ref` in the order and of the types that `function` declares, whether the call
+// gives them by position or by name. Nothing if one depends on a parameter of the statement without a value,
+// whose type is then recorded.
+std::optional<detail::TableFunctionArguments> ArgumentsOfCall(PlannerState& st, const std::string& name,
+                                                              const TableFunction& function, const TableRefAst& ref);
 
 // A SELECT while it is planned, for the subqueries in it.
 struct PlannedSelect {
@@ -400,6 +420,11 @@ Table MakeDummyOneRowTable();
 // 32-bit offset limit the Utf8 result can hold, and tests lower it.
 Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
                     size_t max_column_bytes = size_t(INT32_MAX));
+// Rows in which every value is a literal, or a null, of its column's type. The fields of `schema` become
+// nullable where there is a null. A batch ends before it has more than so many bytes of text, whose offsets
+// can be 32-bit. Its rows are one thread's share of the work.
+Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
+                      size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
@@ -722,6 +747,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+// The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
+BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);

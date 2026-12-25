@@ -21,17 +21,20 @@ std::optional<IntegerRange> BindIntegerRange(const BoundExpr&, std::span<const C
 class PredicateMask {
  public:
   bool Bind(const BoundExpr&, std::span<const Column>, uint64_t begin);
-  uint64_t Mask(size_t row, unsigned count) const noexcept;
+  // The rows of up to 64 for which it is true. Only those in `open` are asked for: it can leave out what others need.
+  uint64_t Mask(size_t row, unsigned count, uint64_t open = UINT64_MAX) const noexcept;
 
  private:
   struct Leaf {
     IntegerRange range;
     const Column* other;
     std::span<const Int128> members;
+    std::span<const std::string> texts;
     Op op;
     bool invert;
 
-    uint64_t Mask(uint64_t begin, size_t row, unsigned count) const noexcept;
+    uint64_t Mask(uint64_t begin, size_t row, unsigned count, uint64_t open) const noexcept;
+    uint64_t Texts(uint64_t first, unsigned count, uint64_t open) const noexcept;
   };
   // Postfix order lets evaluation combine words without revisiting the expression.
   static constexpr size_t kMaxLeaves = 8;

@@ -17,7 +17,65 @@ result = query.filter(qe.col("x") < 512).select(
 
 C++ uses `quixote::ScanParquet(session, path)` from `<quixote/parquet.h>` and
 links `Quixote::parquet`. File planning, storage reads and column cursors are
-private, with no compatibility promise to Arrow's Parquet reader API.
+private, with no compatibility promise to Arrow's Parquet reader API. A list of
+`ParquetFile` can mix paths with files in memory. The CPU workers read the pages of
+such a file themselves. Its page index is read on an I/O thread, as for other
+files. Because the file never changes, the scan does not compare versions of it.
+
+The application can also read a file itself (`RandomAccessFile`). Such a read can take
+any time, so it runs neither on a CPU worker nor on an I/O thread, but on a waiting
+thread, like the calls of a table source (`StartStorageRead`). It reads what the I/O
+thread would read for a local file, and then the CPU workers decode it. Until it
+returns, its thread owns the context of the scan. The runtime calls that context again
+all the same, so that it can hand on finished rows. `State::Next` therefore looks at
+`host_reads_` before anything else. A read can also outlast its stage, for example a
+branch of a `UNION ALL` that a `LIMIT` ends. So it holds the stage (`ScanOwner`).
+A stage cancels the token of its reads when its own `LIMIT` has enough rows, when a later
+stage stops it and when the query ends. What the application throws after that counts
+for nothing. A footer is read while a query is planned, on the thread that plans it and on waiting
+threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or
+`Session::Cancel()` would not find it.
+
+An object store takes about 50 ms to begin with an answer. So the last 64 KiB of a file come
+in one request, which has the footer of most files. Its first four bytes are not looked at.
+For pages, a context collects what its waiting columns still need in the row group
+(`ReadHostPages`): the rest of their chunks, or the pages that the page index has left. Late
+columns wait for the filter as in a local file, but come along if they are small and near.
+`PlanRequests` joins ranges with up to 1 MiB between them, but never reads more for nothing
+than what is wanted (64 KiB are always allowed). A context can have several requests open. `HostFile` keeps the answers in windows, and the CPU workers take pages from
+there as they take those of a local file from the page cache (`ReadAvailable`). A window goes
+when all that the scan can still need has been taken from it, or at the end of the row group.
+Windows are spare memory (`BudgetState::AddSpare`): before an allocation of the query fails,
+the query takes them all back and tries again. The scan then asks the application once more for what it lost. Only a
+request that still runs cannot give its memory back, because the application writes there. It
+got at most a quarter of what was free. So with several contexts, a query that needs nearly
+all of its limit can still fail where a scan page by page would not. A context only waits for
+requests that have some bytes of the pages it waits for. What comes later in the row group
+would hold back its rows. The page index is skipped if all columns of the row group together
+cost less than its request, and if the query has memory for a full window beside them.
+
+`ParquetFile::hidden` names rows that no query may see. A slice that has such rows
+starts its filter from a mask without them, and does not expand their text from a
+dictionary, neither in a flat column nor inside a struct, list or map. A test of a whole
+dictionary can include values that only they use. It leaves a value that fails to the
+rows, as it does without hidden rows.
+A row group or a long run of hidden rows is skipped without decoding. In a profile,
+`rows_in`, `rows_out`, the rows of join filters and the rows of a span leave
+hidden rows out. The number of row groups and pages describes the file as it is.
+
+`ParquetScanOptions::columns` gives a scan the columns of a table. `TableColumns` finds
+them in each footer by field ID or by name (`FindColumns`). `ParquetFile::field_ids`
+gives the fields of a file their IDs by name first (`IdsByName`). Everything that a file
+has stays with its partition: its names, encodings and whether a column can hold nulls.
+Only the schema of the scan is that of the table. A column that a file does not have is
+a `ConstantColumn`: a small chunk in memory with one dictionary entry and one run for
+each page, and with the statistics of its value. The rest of the scan does not know the
+difference, except that a profile does not count these pages. If a file has narrower
+numbers than the table, `ValueEncoding::stored` is their width. The reader then widens
+each page or dictionary after it is decoded, and `FooterColumns` and the page index
+widen the bounds. What comes after them only sees numbers of the table's type. Such a
+scan does not use the Arrow schema in a footer, because the table says how wide the
+offsets of a text are.
 
 Select a subset at scan construction when the file has other flat types:
 
@@ -93,9 +151,11 @@ discarded. Execution binds separate predicate and output
 column lists, remaps them once, and reads pages from their union. A count
 without column references uses metadata row counts.
 
-`MIN`, `MAX` and `COUNT` of plain columns, without a filter or groups, are answered from the
+`MIN`, `MAX` and `COUNT` of plain columns, without groups, are answered from the
 statistics of each row group that has good ones (`State::HasSummary`). The other row
-groups are read, and both can occur in one query. A bound is good if it is a value of the column.
+groups are read, and both can occur in one query. With a filter, the statistics also have to
+prove that all rows of the row group pass it. So a range over a table in the order of that
+column reads the row groups at its two ends. A bound is good if it is a value of the column.
 Parquet also allows bounds outside the data:
 
 - The marks `is_min_value_exact` and `is_max_value_exact` say that it is one. Quixote, DuckDB
@@ -104,6 +164,7 @@ Parquet also allows bounds outside the data:
 - Signed integers, dates, timestamps and decimals stored as integers also count without the
   marks if the old fields `min` and `max` name the same values, or are the only ones. Those
   are the extremes by definition. Older writers fill in both.
+- A row group with hidden rows never counts, because its statistics include these rows.
 - `FLOAT` and `DOUBLE` never count: statistics leave out NaN, which is the greatest value in
   Quixote, and may name either zero. `BOOLEAN` is read, too.
 
@@ -239,7 +300,7 @@ Both entry points use the same scheduled sink. `max_contexts` limits producers
 and, independently, column preparation. Preparation is also capped by the number
 of columns and runtime CPU capacity; `max_contexts=1` is a serial encoding control.
 
-The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32 and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
+The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32, timestamps and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
 1 and explicit `compression="uncompressed"`. Row-group and page row counts must
 be positive, with page_rows no larger than row_group_rows. Schema names and
 nullability survive; Date32 output uses INT32 with DATE annotations. Decimal

@@ -12,11 +12,13 @@
 
 #include "expression.h"
 #include "grouping.h"
+#include "host_aggregate.h"
 #include "iterate.h"
 #include "join.h"
 #include "query.h"
 #include "scan.h"
 #include "shared_subplan.h"
+#include "window.h"
 
 namespace quixote::sql {
 namespace {
@@ -750,6 +752,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     const size_t left_n = left.col_ndv.size();
     auto combined_ndv = [&](size_t idx) -> std::optional<double> {
       if (idx < left_n) return left.col_ndv[idx];
+      if (j.asof && j.asof->aggregates) return std::nullopt;  // Computed values, and not those of the column.
       if (idx - left_n < right.col_ndv.size()) return right.col_ndv[idx - left_n];
       return std::nullopt;
     };
@@ -811,6 +814,39 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
   return stats;
 }
 
+// What is known to be unique after a stage that only computes columns. Most casts can make two values equal.
+void KeepUnique(const BoundPlan& stage, std::vector<std::vector<size_t>>& unique) {
+  std::erase_if(unique, [&](auto& columns) {
+    for (auto& c : columns) {
+      const auto at = std::ranges::find_if(stage.values, [&](const auto& value) {
+        return value->op == Op::Column && value->column == c;
+      });
+      if (at == stage.values.end()) return true;
+      c = at - stage.values.begin();
+    }
+    return false;
+  });
+}
+
+// A window that numbers the rows of each partition makes them unique. A rank does so if no two of them are equal in
+// its order.
+void AddUniqueRanks(const BoundPlan& stage, std::vector<std::vector<size_t>>& unique) {
+  if (!stage.window || !stage.window->pass_through.empty()) return unique.clear();
+  const auto& window = *stage.window;
+  std::vector<size_t> partition;
+  for (const auto& key : window.keys) partition.push_back(key.column);
+  const bool no_ties = std::ranges::any_of(unique, [&](const auto& columns) {
+    return std::ranges::all_of(columns, [&](size_t c) { return std::ranges::find(partition, c) != partition.end(); });
+  });
+  partition.resize(window.partition_keys);
+  for (size_t f = 0; f < window.functions.size(); ++f) {
+    const auto op = window.functions[f].op;
+    if (op != Op::RowNumber && !((op == Op::Rank || op == Op::DenseRank) && no_ties)) continue;
+    unique.push_back(partition);
+    unique.back().push_back(stage.schema.fields.size() - window.functions.size() + f);
+  }
+}
+
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo) {
   detail::CheckStack();
   const PlanMemoKey key{&input, &plan};
@@ -870,9 +906,20 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       continue;
     }
 
+    if (stage.host_groups) {
+      // Half of the rows, as for keys that nothing is known about.
+      stats.rows = stage.host_groups->has_keys ? ClampPositive(stats.rows * 0.5, stats.rows) : 1.0;
+      stats.base_rows = std::min(stats.base_rows, stats.rows);
+      stats.col_ndv.assign(stage.schema.fields.size(), std::nullopt);
+      stats.unique.clear();
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
     if (stage.ExtendsRows() || !stage.order.empty()) {
       if (stage.ExtendsRows()) {
         stats.col_ndv.resize(stage.schema.fields.size());
+        AddUniqueRanks(stage, stats.unique);
       }
       stats.has_parquet_probe = false;
       continue;
@@ -885,6 +932,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
         stats.rows = 1.0;
         stats.base_rows = 1.0;
         stats.col_ndv.assign(stage.schema.fields.size(), 1.0);
+        stats.unique.clear();
         continue;
       }
       double key_prod = 1.0;
@@ -935,6 +983,8 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
           next_ndv[i] = group_rows;
         }
       }
+      stats.unique.assign(1, {});
+      for (size_t i = 0; i < stage.keys.size(); ++i) stats.unique[0].push_back(i);
       stats.rows = group_rows;
       stats.base_rows = group_rows;
       stats.col_ndv = std::move(next_ndv);
@@ -950,6 +1000,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       }
     }
     stats.col_ndv = std::move(next_ndv);
+    KeepUnique(stage, stats.unique);
   }
 
   memo.plans.insert_or_assign(key, Estimate{stats, std::move(wanted)});

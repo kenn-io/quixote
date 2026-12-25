@@ -1007,8 +1007,8 @@ void BlockedIOAndFirstFailure() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
-// The only context goes on while its query reads a stream. Here the read even waits for that.
-void StreamReadLeavesItsContextFree() {
+// The only context goes on while its query calls the host. Here the call even waits for that.
+void HostCallLeavesItsContextFree() {
   auto runtime = MakeTestRuntime({1, 1, MiB});
   Session session(runtime, 4096);
   std::latch called_again{1};
@@ -1016,7 +1016,7 @@ void StreamReadLeavesItsContextFree() {
   int calls = 0;
   auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t) {
     if (++calls == 1) {
-      state.StartStreamRead([&] {
+      state.StartHostCall([&] {
         called_again.wait();
         read = true;
         state.Wake();
@@ -1029,70 +1029,26 @@ void StreamReadLeavesItsContextFree() {
   query->Wait();
   CHECK(read && calls >= 2);
 
-  // One I/O thread, so the second read waits for the first one. A cancelled query does not begin it.
-  ControlledCall first;
+  // The query does not end while a call runs. When it ends, the call and what it holds are gone.
+  ControlledCall call;
   auto held = std::make_shared<int>(0);
-  bool second = false;
   auto cancelled = RuntimeAccess::Start(session, [&, held](QueryState& state, std::size_t) {
-    state.StartStreamRead([&] { first(); });
-    state.StartStreamRead([&, held] { second = true; });
+    state.StartHostCall([&, held] { call(); });
     return InvokeResult::Waiting;
   });
-  first.entered.wait();
+  call.entered.wait();
   cancelled->Cancel();
   CHECK(!cancelled->WaitFor(0ms));
-  first.release.count_down();
+  call.release.count_down();
   CHECK(Failed(cancelled, ErrorCode::Cancelled));
-  CHECK(!second && held.use_count() == 1);
+  CHECK(held.use_count() == 1);
 
   auto failed = RuntimeAccess::Start(session, [](QueryState& state, std::size_t) {
-    state.StartStreamRead([] { throw EngineError(ErrorCode::IO, "the stream broke"); });
+    state.StartHostCall([] { throw EngineError(ErrorCode::IO, "the stream broke"); });
     return InvokeResult::Waiting;
   });
   CHECK(Failed(failed, ErrorCode::IO));
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
-}
-
-// The read of one query has the only I/O thread. Another query ends while its own read still waits for that
-// thread: it does not wait along, and its read never begins.
-void QueryEndsBeforeItsStreamReadBegins() {
-  auto runtime = MakeTestRuntime({1, 1, MiB});
-  Session session(runtime, 4096);
-  enum class End { Finished, Error, Cancel, OutputTaken };
-  for (const auto end : {End::Finished, End::Error, End::Cancel, End::OutputTaken}) {
-    ControlledCall busy;
-    std::atomic<bool> done{false};
-    auto other = RuntimeAccess::Start(session, [&, begun = false](QueryState& state, std::size_t) mutable {
-      if (!std::exchange(begun, true))
-        state.StartStreamRead([&] {
-          busy();
-          done = true;
-          state.Wake();
-        });
-      return done ? InvokeResult::Finished : InvokeResult::Waiting;
-    });
-    busy.entered.wait();
-    bool read = false;
-    auto held = std::make_shared<int>(0);
-    std::latch queued{1};
-    auto query = RuntimeAccess::Start(session, [&, held](QueryState& state, std::size_t) {
-      state.StartStreamRead([&, held] { read = true; });
-      queued.count_down();
-      if (end == End::Error) throw EngineError(ErrorCode::Type, "the query failed");
-      return end == End::Finished ? InvokeResult::Finished : InvokeResult::Waiting;
-    });
-    queued.wait();
-    if (end == End::Cancel) query->Cancel();
-    if (end == End::OutputTaken) query->FinishOutput();
-    if (end == End::Error) CHECK(Failed(query, ErrorCode::Type));
-    else if (end == End::Cancel) CHECK(Failed(query, ErrorCode::Cancelled));
-    else query->Wait();
-    query.reset();
-    CHECK(!done && held.use_count() == 1);
-    busy.release.count_down();
-    other->Wait();
-    CHECK(!read);
-  }
 }
 
 void PendingIOCancellationAndSessionClose() {
@@ -1911,8 +1867,7 @@ int main() {
     ConcurrentWakeAndDirectHandoffStress();
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
-    StreamReadLeavesItsContextFree();
-    QueryEndsBeforeItsStreamReadBegins();
+    HostCallLeavesItsContextFree();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();

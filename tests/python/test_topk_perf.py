@@ -129,7 +129,7 @@ def test_string_cutoff_spills_across_tied_runs(tmp_path):
     with make_runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
         session.register("t", pa.Table.from_batches(table.to_batches(max_chunksize=6)))
         query = session.sql("SELECT lower(s) AS k, id FROM t ORDER BY k LIMIT 2 OFFSET 1")
-        result = pa.table(query.collect(memory_limit="128 KiB"))
+        result = pa.table(query.collect(memory_limit="64 KiB"))
         assert result["id"].to_pylist() == [4, 6]
         assert result["k"].to_pylist() == ["a" + "x" * 4096] * 2
         stats = rt.stats()

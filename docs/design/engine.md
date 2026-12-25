@@ -320,6 +320,11 @@ outstanding read; only its resulting Cancelled exception is suppressed during
 this successful upstream stop. Other accepted-work failures retain the shared
 first-error policy. C Stream has no interruption callback: an in-flight foreign
 get_next must return before drain can finish, as for explicit cancellation.
+A sink that writes a file therefore starts its last step, which puts the file in
+place, with `QueryState::StartPublish`. It runs once no other task of the query
+runs or is ready to, so a query that reports an error has not replaced a file.
+Only putting the file in place has to wait. A writer that has long work left at
+the end, such as encoding its last rows, does that before, with `StartIO`.
 
 Keep decode batch size, kernel vector size and scheduling quantum independent.
 Start from the qualified 32K-row research setting, then measure their effects
@@ -362,7 +367,9 @@ before doing more work. Parallel and external sorting require separate workload 
 performance target is claimed here.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
-rotation. Sessions share a caller-supplied runtime. Creating a session does not
+rotation. Sources and functions of the application can wait without end, so they run
+on [threads of their own](../runtime.md#threads-for-code-that-waits) and not on those.
+Sessions share a caller-supplied runtime. Creating a session does not
 create a pool or arena. Closing a session cancels and drains its queries without
 closing other sessions. Closing the runtime drains all of them. Separate explicitly created runtimes have independent limits and no
 cross-runtime fairness guarantee. Their configured capacities can add. The C++ core has no hidden process-wide

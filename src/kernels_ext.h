@@ -41,6 +41,27 @@ int64_t FloatKey(Float value) {
 }
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&, const QueryState* query = nullptr);
+// CASE, COALESCE, GREATEST, LEAST and NULLIF, or false for an operator or types that EvaluateExprOp has to do.
+// Whether the operator computes blocks of rows, and not one row after the other, which takes many times as long.
+bool RunsInBlocks(Op op);
+bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, const Vector& other, uint64_t count,
+                    Selection, KernelScratch::Slot&, Vector& result);
+// The rows for which to compute an operand of CASE, COALESCE, AND or OR once `decides`, the first one, is known:
+// those that need it, if it is expensive and enough others do not, or else all that are selected. The error of
+// a value that is not needed is dropped anyway. AND and OR report every error, so the operand must have none.
+// `otherwise` is the last operand of a CASE.
+Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
+                       uint64_t count, Selection, bool narrow_decimals);
+// Whether the operator computes many rows at once. All others go row by row.
+bool RunsInBlocks(Op);
+// Whether AND or OR should compute its second operand first, because only the first one is expensive.
+bool SecondGoesFirst(const KernelScratch&, const BoundExpr& expr, uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
+// The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.
+bool EvaluateCondition(KernelScratch&, const BoundExpr& condition, std::span<const Column>, uint64_t begin, uint64_t count,
+                       Selection, Vector& result);
+// CASE with several arms whose conditions are simple. Its result lies in `slot`. False if they are not that simple.
+bool EvaluateArms(KernelScratch&, size_t slot, const BoundExpr& expr, std::span<const Column>, uint64_t begin, uint64_t count,
+                  Selection, bool narrow_decimals, Vector& result);
 // A numeric lane as a floating-point number.
 double NumericValue(Int128 lane, Type type);
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count);

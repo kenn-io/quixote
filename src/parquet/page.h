@@ -47,10 +47,9 @@ class PageInput {
  public:
   static constexpr std::size_t kLookahead = 16 << 10;
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length, uint32_t initial_probe = kLookahead);
-#if defined(__APPLE__)
+  // All of the chunk is there already, so this never has to read.
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
-#endif
   size_t indexed_pages_left(int64_t begin = 0) const {
     return locations_.size() - (!locations_.empty() && locations_.front().first_row < begin);
   }
@@ -77,6 +76,9 @@ class PageInput {
   // A sequential chunk can contain index pages after its final leaf value.
   bool FinishChunk();
   int64_t page_offset() const { return offset_; }
+  // Where what is read one after the other ends: the chunk, or with locations the page or what comes before the pages.
+  int64_t part_end() const { return offset_ + remaining_; }
+  std::span<const PageLocation> locations() const { return locations_; }
   void EnableReadAhead() noexcept {
 #if defined(__APPLE__)
     read_ahead_ = true;
