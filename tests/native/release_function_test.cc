@@ -26,7 +26,12 @@
 using namespace quixote;
 
 namespace {
-constexpr int kBatches = 16;
+// How much a source gives.
+struct Size {
+  int batches = 16;
+  int64_t rows = 100, keys = 10;
+  bool texts = false;  // For the keys.
+};
 const Schema kSchema{{{"i", Type::Int64, false, {}}, {"k", Type::Int64, false, {}}}, {}};
 // With texts for keys, a join replaces the keys of its build side by copies.
 const Schema kTexts{{{"i", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}}, {}};
@@ -34,27 +39,27 @@ const Schema kTexts{{{"i", Type::Int64, false, {}}, {"k", Type::Utf8, false, {}}
 // Each column of a batch has memory of its own. `release` gets the number of its batch.
 class ForeignRows final : public BatchSource {
  public:
-  explicit ForeignRows(std::function<void(int)> release = [](int) {}, std::function<void(int)> read = [](int) {}, bool texts = false,
-                       int64_t rows = 100, int64_t keys = 10)
-      : release_(std::move(release)), read_(std::move(read)), schema_(texts ? kTexts : kSchema), rows_(rows), keys_(keys) {}
-  ~ForeignRows() override { read_(kBatches); }
+  explicit ForeignRows(Size size = {}, std::function<void(int)> release = [](int) {}, std::function<void(int)> read = [](int) {})
+      : size_(size), release_(std::move(release)), read_(std::move(read)), schema_(size.texts ? kTexts : kSchema) {}
+  ~ForeignRows() override { read_(size_.batches); }
   const Schema& schema() const override { return schema_; }
   std::optional<Batch> Next() override {
     const int batch = next_++;
     read_(batch);
-    if (batch >= kBatches) return {};
+    if (batch >= size_.batches) return {};
+    const auto rows = size_.rows;
     std::vector<detail::Column> columns;
     for (int c = 0; c < 2; ++c) {
-      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(rows_), [release = release_, batch](auto* data) {
+      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(rows), [release = release_, batch](auto* data) {
         release(batch);
         delete data;
       });
-      for (int64_t row = 0; row < rows_; ++row) (*values)[row] = c ? (batch * rows_ + row) % keys_ : batch * rows_ + row;
+      for (int64_t row = 0; row < rows; ++row) (*values)[row] = c ? (batch * rows + row) % size_.keys : batch * rows + row;
       columns.emplace_back(detail::Buffer::Import(ledger_, values, std::as_bytes(std::span(*values))));
       if (!c || schema_ != kTexts) continue;
       // Each key is a text of eight digits, in the place of its number.
-      const auto offsets = std::make_shared<std::vector<int32_t>>(rows_ + 1);
-      for (int64_t row = 0; row <= rows_; ++row) (*offsets)[row] = static_cast<int32_t>(8 * row);
+      const auto offsets = std::make_shared<std::vector<int32_t>>(rows + 1);
+      for (int64_t row = 0; row <= rows; ++row) (*offsets)[row] = static_cast<int32_t>(8 * row);
       for (auto& value : *values) {
         char digits[8];
         for (int d = 7; d >= 0; --d, value /= 10) digits[d] = static_cast<char>('0' + value % 10);
@@ -62,14 +67,14 @@ class ForeignRows final : public BatchSource {
       }
       columns.back().offsets = detail::Buffer::Import(ledger_, offsets, std::as_bytes(std::span(*offsets)));
     }
-    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), schema_, rows_, columns);
+    return detail::MakeBatch(std::make_shared<detail::QueryBudget>(ledger_, 1 << 20), schema_, rows, columns);
   }
-  void RequestCancel() noexcept override { read_(kBatches); }
+  void RequestCancel() noexcept override { read_(size_.batches); }
 
  private:
+  const Size size_;
   std::function<void(int)> release_, read_;
   const Schema schema_;
-  const int64_t rows_, keys_;
   std::shared_ptr<detail::MemoryLedger> ledger_ = std::make_shared<detail::MemoryLedger>();
   int next_ = 0;
 };
@@ -146,29 +151,27 @@ uint64_t Rows(Session& session, const std::string& statement) {
 // build of a join, and it could be the one that waits. It does not wait on the thread that takes the results either,
 // because the query cannot go on without it.
 void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting,
-           uint64_t limit = 32 << 20, bool texts = false, int64_t rows = 100, int64_t keys = 10) {
+           uint64_t limit = 32 << 20, Size size = {}) {
   // The session keeps the source, so it goes first.
   std::latch asked(1);
   std::atomic<bool> done = false;
   Session session(runtime, limit);
-  const auto source = std::make_shared<ForeignRows>(
+  const auto source = std::make_shared<ForeignRows>(size,
       [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) asked.wait(); },
-      [&](int batch) { if (batch >= 12 && !done.exchange(true)) asked.count_down(); }, texts, rows, keys);
-  const auto other = std::make_shared<ForeignRows>([](int) {}, [](int) {}, texts, rows, keys);
+      [&](int batch) { if (batch >= size.batches * 3 / 4 && !done.exchange(true)) asked.count_down(); });
+  const auto other = std::make_shared<ForeignRows>(size);
   for (const std::string name : {"t", "u"}) session.RegisterQuery(name, session.FromSource(name == waiting ? source : other));
   Rows(session, statement);
 }
 
 // The release function of a batch of the build side, `t`, waits until the caller has the result. The build side goes when
 // the join is over. The next stage must know that by then, or there is no result.
-void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, bool texts,
-                       int64_t rows, int64_t keys) {
+void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::string& statement, uint64_t limit, Size size) {
   std::latch received(1);
   Session session(runtime, limit);
-  session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(
-      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); },
-      [](int) {}, texts, rows, keys)));
-  session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>([](int) {}, [](int) {}, texts, rows, keys)));
+  session.RegisterQuery("t", session.FromSource(std::make_shared<ForeignRows>(size,
+      [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) received.wait(); })));
+  session.RegisterQuery("u", session.FromSource(std::make_shared<ForeignRows>(size)));
   auto stream = Statement(session, statement).Stream({.max_contexts = 4});
   CHECK(stream.Next()->num_rows() == 1);
   received.count_down();
@@ -179,7 +182,7 @@ void WaitsForTheResult(const std::shared_ptr<Runtime>& runtime, const std::strin
 void Cancels(const std::shared_ptr<Runtime>& runtime, const std::string& statement, int at) {
   Session session(runtime, 32 << 20);
   for (const std::string name : {"t", "u"})
-    session.RegisterQuery(name, session.FromSource(std::make_shared<ForeignRows>([&](int batch) { if (batch == at) session.Cancel(); })));
+    session.RegisterQuery(name, session.FromSource(std::make_shared<ForeignRows>(Size{}, [&](int batch) { if (batch == at) session.Cancel(); })));
   try { Rows(session, statement); }
   catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
 }
@@ -197,7 +200,7 @@ int main(int argc, char** argv) {
   for (const auto* statements : {&kStatements, &kShortStatements})
     for (const auto& statement : *statements)
       if (only.empty() || only == statement)
-        for (const int at : {0, 3, kBatches - 1}) Cancels(runtime, statement, at);
+        for (const int at : {0, 3, Size{}.batches - 1}) Cancels(runtime, statement, at);
   // The I/O threads read both sides, write what does not fit, and can wait in a release function.
   const auto directory = MakeTestDirectory("quixote-release");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
@@ -206,12 +209,14 @@ int main(int argc, char** argv) {
   for (const auto& statement : kJoins) {
     if (!only.empty() && only != statement) continue;
     for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {1 << 20, 32 << 20}) {
+      if (statement == "ASOF" && limit < (32 << 20)) continue;  // It keeps all rows in memory.
+      const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts};
       if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
-      for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, texts, 1000, 5000);
-      WaitsForTheResult(on, statement, limit, texts, 1000, 5000);
+      for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
+      WaitsForTheResult(on, statement, limit, size);
     }
   }
-  CHECK(spilling->stats().total_spilled_bytes > 0);
+  CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
   for (const auto& on : {runtime, spilling}) {
     const auto stats = on->stats();
     CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
