@@ -862,8 +862,8 @@ Int128 ValueWithinBounds(const ColumnRange& stats, ValueEncoding encoding) {
 }
 
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-                           std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
@@ -873,8 +873,8 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
 }
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  return !Excluding(file, group, filters, predicates);
+              std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  return !Excluding(file, group, filters, predicates, kept);
 }
 
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr) {
@@ -932,13 +932,15 @@ static bool BoundsFit(const ColumnRange& stats, ValueEncoding encoding, Type typ
   return true;
 }
 
-bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr) {
+bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr,
+                 GroupStats* kept) {
+  const auto stats_of = [&](size_t c) { return kept ? kept->Column(c) : group.Column(c); };
   // A NULL from a column, a bound or a list can make the condition NULL, and that is not false.
   const auto unsure = [&](const auto& self, const BoundExpr& e) -> bool {
     CheckStack();
     if (e.op == Op::Column) {
       const auto c = columns[e.column];
-      const auto stats = group.Column(c);
+      const auto stats = stats_of(c);
       return stats.null_count > 0 || (stats.null_count < 0 && file.schema.fields[c].nullable) ||
              !BoundsFit(stats, file.encodings[c], file.schema.fields[c].type);
     }
@@ -946,7 +948,7 @@ bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const 
            (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise));
   };
   if (unsure(unsure, expr)) return false;
-  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return group.Column(columns[slot]); });
+  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return stats_of(columns[slot]); });
   return possible && !*possible;
 }
 

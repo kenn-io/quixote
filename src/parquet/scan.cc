@@ -523,7 +523,7 @@ class State final : public ScanState {
   };
   void BindSettledColumns(std::span<const ScanKeyFilter> keys);
   // Null if the column has to be read.
-  const Buffer* SettledValues(const FileLayout&, const RowGroup&, size_t slot);
+  const Buffer* SettledValues(const FileLayout&, const RowGroup&, size_t slot, GroupStats&);
   std::deque<SettledColumn> settled_;
   uint32_t settled_rows_ = 0;  // The largest batch.
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
@@ -1358,7 +1358,12 @@ void State::BindDictionaryTests() {
 }
 
 void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
-  for (size_t slot = 0; slot < EarlyColumns(); ++slot) {
+  std::vector<size_t> filtered;
+  for (const auto& predicate : predicates_) VisitColumnRefs(*predicate, [&](size_t slot) { filtered.push_back(slot); });
+  std::ranges::sort(filtered);
+  filtered.erase(std::unique(filtered.begin(), filtered.end()), filtered.end());
+  for (const auto slot : filtered) {
+    if (slot >= EarlyColumns()) break;
     const auto type = plan_.schema().fields[selected_[slot]].type;
     // The reader widens smaller integers in a step of its own. A bound of a floating-point column can be NaN.
     const bool plain = type.integer_bits() >= 32 || type == Type::Date32 || type == Type::Date64() ||
@@ -1384,19 +1389,19 @@ void State::BindSettledColumns(std::span<const ScanKeyFilter> keys) {
     settled_rows_ = std::max(settled_rows_, static_cast<uint32_t>(std::clamp<int64_t>(group.rows, 0, 32768)));
 }
 
-const Buffer* State::SettledValues(const FileLayout& layout, const RowGroup& group, size_t slot) {
+const Buffer* State::SettledValues(const FileLayout& layout, const RowGroup& group, size_t slot, GroupStats& stats) {
   const auto found = std::ranges::find(settled_, slot, &SettledColumn::slot);
   if (found == settled_.end()) return nullptr;
   auto& column = *found;
   for (const auto& negation : column.negations)
-    if (!NoneMatches(layout, group, selected_, *negation)) return nullptr;
+    if (!NoneMatches(layout, group, selected_, *negation, &stats)) return nullptr;
   const auto encoding = layout.encodings[selected_[slot]];
   const uint8_t width = encoding.bytes <= 4 ? 4 : encoding.bytes <= 8 ? 8 : 16;
-  try {
-    // A value that passes the filters here passes them in every row group.
-    std::call_once(column.made, [&] {
+  // A value that passes the filters here passes them in every row group.
+  std::call_once(column.made, [&] {
+    try {
       auto values = MutableBuffer::Allocate(budget_, settled_rows_ * size_t{width});
-      const auto value = ValueWithinBounds(group.Column(selected_[slot]), encoding);
+      const auto value = ValueWithinBounds(stats.Column(selected_[slot]), encoding);
       const auto fill = [&]<class Word>(Word word) {
         auto* out = values.data();
         for (uint32_t i = 0; i < settled_rows_; ++i) std::memcpy(out + i * sizeof(Word), &word, sizeof(Word));
@@ -1404,13 +1409,13 @@ const Buffer* State::SettledValues(const FileLayout& layout, const RowGroup& gro
       if (width == 4) fill(static_cast<int32_t>(value));
       else if (width == 8) fill(static_cast<int64_t>(value));
       else fill(value);
-      column.width = width;
       column.values = std::move(values).Freeze();
-    });
-  } catch (const EngineError& error) {
-    if (error.code() != ErrorCode::ResourceLimit) throw;
-    return nullptr;
-  }
+      column.width = width;
+    } catch (const EngineError& error) {
+      // Then the column is read everywhere. Another attempt in each row group would only take time.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+  });
   // Another file can store the column in another width.
   return column.width == width ? &column.values : nullptr;
 }
@@ -2063,10 +2068,12 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       if (share >= (8U << 20))
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
+    GroupStats stats;
+    stats.Begin(group);
     for (auto c : selected_) {
       // Without a column to read, a scan of several files opens none of them.
       const auto path = plan_.file ? plan_.file->path() : std::string_view(context.partition->path);
-      const auto& column = context.chunks.emplace_back(group.Column(c));
+      const auto& column = context.chunks.emplace_back(stats.Column(c));
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
@@ -2079,7 +2086,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const auto* constant = group.Constant(c);
       if (!constant) column.Validate(group.rows, layout.footer_start);
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
-      if (const auto* values = SettledValues(layout, group, context.columns.size())) {
+      if (const auto* values = SettledValues(layout, group, context.columns.size(), stats)) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, column.codec, layout.encodings[c]);
         reader.SetConstant(*values);  // The same for each row, so it does not matter where a range begins.
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
