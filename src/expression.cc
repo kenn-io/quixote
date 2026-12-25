@@ -1297,14 +1297,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     bool nullable = else_b.field.nullable;
     for (const auto& then : thens) nullable |= then.field.nullable;
-    // A column can be compared again for each value, and a chain of comparisons runs in blocks. Those of a text
-    // do not.
+    // A column can be compared again for each value, and a chain of comparisons runs in blocks. Those of two
+    // texts do not.
     const auto comparable = [&](const Binding& when) {
+      if (left.field.type.has_byte_offsets() && when.expr->op != Op::Literal) return false;
       return left.field.type == when.field.type || (left.field.type.id() == TypeId::Decimal128 &&
           when.field.type.id() == TypeId::Decimal128 && left.field.type.scale() == when.field.type.scale());
     };
     if (arms <= 16 && left.expr->op == Op::Column && !left.field.type.is_nested() &&
-        !left.field.type.has_byte_offsets() && !out_type.is_nested() &&
+        !out_type.is_nested() &&
         std::ranges::all_of(whens, comparable)) {
       auto chain = else_b.expr;
       for (size_t k = arms; k-- > 0;) {
@@ -3210,6 +3211,5 @@ void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
     projection.coded_text.push_back(projection.outputs[key->column]);
     needs_text[key->column] = true;  // Listed once.
   }
-  projection.single_bytes_as_text = plan.keys.size() == 2 && projection.coded_text.size() == 2;
 }
 }  // namespace quixote::detail

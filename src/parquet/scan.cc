@@ -275,9 +275,25 @@ class LocalFile final : public VectoredFile {
 };
 #endif
 
-// Whether the path still leads to the file that was planned.
-void CheckPath(const std::string& path, const LocalFile::Version& planned) {
-  if (LocalFile::VersionAt(path) != planned) FileChanged();
+// Whether nothing at all is different. Fails if it is more than the time of change.
+bool Untouched(LocalFile::Version now, const LocalFile::Version& planned) {
+  if (now == planned) return true;
+  now.changed = planned.changed;
+  if (now != planned) FileChanged();
+  return false;
+}
+
+// Fails unless this is the file that was planned. Its time of change also moves with a new hard link, other permissions
+// or another owner. If nothing else is different, the footer decides: with the same one, a new plan would be the same.
+// New data in place goes unnoticed only if somebody has also set the old time of writing back and the footer is the same.
+void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
+  if (!Untouched(file.version(), planned) && !footer.IsFooterOf(file)) FileChanged();
+}
+
+// Whether the path still leads to that file. Anything else there is not opened, and opening does not wait: a named pipe
+// would do so for its writer.
+void CheckPath(const std::string& path, const LocalFile::Version& planned, const FooterColumns& footer) {
+  if (!Untouched(LocalFile::VersionAt(path), planned)) CheckFile(LocalFile(path, false), planned, footer);
 }
 
 class BytesInMemory final : public File {
@@ -312,7 +328,7 @@ struct Partition {
       : path(std::move(path)), version(version), file(std::move(file)), layout(std::move(metadata)),
         empty(std::ranges::none_of(metadata.groups, [](const auto& g) { return g.rows > 0; })) {}
   // Whether the path still leads to the file that was planned. Any other kind of file never changes.
-  void CheckVersion() const { if (version) CheckPath(path, *version); }
+  void CheckVersion() const { if (version) CheckPath(path, *version, *layout.columns); }
   std::string path;  // Only for errors if there is a `file`.
   std::optional<LocalFile::Version> version;  // Of a local file. It has no `file`: whoever reads opens it.
   std::shared_ptr<File> file;
@@ -340,7 +356,7 @@ struct Context {
     unverified = true;
     if (file) return;
     opened = std::make_unique<LocalFile>(partition->path);
-    if (opened->version() != partition->version) FileChanged();
+    CheckFile(*opened, *partition->version, *partition->layout.columns);
     file = vectored = opened.get();
   }
 
@@ -463,7 +479,6 @@ class State final : public ScanState {
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
   // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
-  bool single_bytes_as_text_ = false;
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
   // An output that no filter has read, with all rows or a selection.
   Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
@@ -1218,7 +1233,6 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   }
   if (!projection.coded_text.empty()) {
     coded_.resize(selected_.size());
-    single_bytes_as_text_ = projection.single_bytes_as_text;
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       if (std::ranges::find(projection.coded_text, projection.outputs[i]) != projection.coded_text.end())
         coded_[output_columns_[i]] = true;
@@ -1292,8 +1306,9 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   // Of several, the contexts check those that they do not open when they get to them.
   // Fetching positions continues a scan that has done this.
   if (!plan.positions && !no_rows) {
+    // This file is still open. So its footer can be read there, also if nobody may open the path any more.
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
-      CheckPath(plan.path, local->version());
+      if (!Untouched(LocalFile::VersionAt(plan.path), local->version()) && !plan.metadata.columns->IsFooterOf(*local)) FileChanged();
     checked_.resize(plan.bound->parts.size());
   }
   if (no_rows)
@@ -2055,7 +2070,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
-      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin, single_bytes_as_text_);
+      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {
