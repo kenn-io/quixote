@@ -25,15 +25,16 @@ constexpr size_t kContexts = 5;
 const Schema kPairs{{{"a", Type::Int64, false, {}}, {"b", Type::Int64, false, {}}}, {}};
 
 struct Fixture {
-  const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made = ChosenOrder::Make({kContexts, 1, 256 << 20});
+  explicit Fixture(size_t contexts = kContexts) : made(ChosenOrder::Make({contexts, 1, 256 << 20})) {}
+  const std::pair<std::shared_ptr<Runtime>, ChosenOrder*> made;
   ChosenOrder* const order = made.second;
   Session session{made.first, 128 << 20};
 };
 
 // Each query has a step for which a sleeping thread is needed: only the first context merges small groups, and it can
 // sleep while the others take the last input or end the stage before.
-void NothingStandsStill() {
-  Fixture f;
+void NothingStandsStill(size_t contexts) {
+  Fixture f(contexts);
   std::vector<Batch> batches;
   for (int64_t batch = 0; batch < 7; ++batch) {
     std::vector<Cell> a, b;
@@ -54,7 +55,7 @@ void NothingStandsStill() {
       {"WITH s AS MATERIALIZED (SELECT a, sum(b) AS n FROM t GROUP BY a) SELECT x.a FROM s x JOIN s y ON x.a = y.a", 4}};
   for (const auto& [sql, expected] : queries) {
     for (const auto threads : {size_t{1}, size_t{3}}) {
-      for (uint64_t seed = 0; seed < 100; ++seed) {
+      for (uint64_t seed = 0; seed < 25; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
         uint64_t rows = 0;
@@ -63,7 +64,8 @@ void NothingStandsStill() {
           if (!stream.WaitFor(std::chrono::milliseconds(0))) {
             f.session.Cancel();
             f.order->RunAll();
-            throw std::runtime_error("stands still with seed " + std::to_string(seed) + " and " + std::to_string(threads) + " threads: " + sql);
+            throw std::runtime_error(std::to_string(contexts) + " contexts on " + std::to_string(threads) +
+                                     " threads stand still with seed " + std::to_string(seed) + ": " + sql);
           }
           const auto batch = stream.Next();
           if (!batch) break;
@@ -150,7 +152,9 @@ void AllCopyASharedPart() {
 }  // namespace
 
 int main() {
-  const std::pair<const char*, void (*)()> tests[]{{"NothingStandsStill", NothingStandsStill},
+  const std::pair<const char*, void (*)()> tests[]{{"NothingStandsStill", [] {
+        for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
+      }},
       {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}, {"AllCopyASharedPart", AllCopyASharedPart}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
