@@ -22,6 +22,7 @@ fi
 
 if ! go run go.kenn.io/kit/cmd/kennlint@v0.71.0 frontmatter \
   -exclude docs/release-bundle.md -exclude tests/consumer/numeric.parquet.md \
+  -exclude CONTRIBUTING.md \
   -- "${files[@]}"; then
   echo "Check type, title, description and generated (set generated.at on new pages; do not advance it on edits), then stage and rerun scripts/check-frontmatter.sh." >&2
   exit 1

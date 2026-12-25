@@ -81,16 +81,16 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
+  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
@@ -380,6 +380,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_write_bounds_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_write_bounds COMMAND parquet_write_bounds_test)
     set_tests_properties(parquet_write_bounds PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(parquet_write_publish_test tests/native/parquet_write_publish_test.cc)
+    target_include_directories(parquet_write_publish_test PRIVATE src tests/support)
+    target_link_libraries(parquet_write_publish_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_write_publish COMMAND parquet_write_publish_test)
+    set_tests_properties(parquet_write_publish PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(parquet_strings_test tests/native/parquet_strings_test.cc)
     target_include_directories(parquet_strings_test PRIVATE src tests/support)
     target_link_libraries(parquet_strings_test PRIVATE Quixote::parquet)
@@ -671,6 +676,11 @@ if(BUILD_TESTING)
   target_link_libraries(asof_join_test PRIVATE Quixote::core)
   add_test(NAME asof_join COMMAND asof_join_test)
   set_tests_properties(asof_join PROPERTIES PROCESSORS 4)
+  add_executable(window_join_test tests/native/window_join_test.cc)
+  target_include_directories(window_join_test PRIVATE src tests/support)
+  target_link_libraries(window_join_test PRIVATE Quixote::core)
+  add_test(NAME window_join COMMAND window_join_test)
+  set_tests_properties(window_join PROPERTIES PROCESSORS 4)
   add_executable(ordered_scan_test tests/native/ordered_scan_test.cc)
   target_include_directories(ordered_scan_test PRIVATE src tests/support)
   target_link_libraries(ordered_scan_test PRIVATE Quixote::core)
@@ -919,6 +929,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME scalar_function COMMAND scalar_function_test)
   set_tests_properties(scalar_function PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(aggregate_function_test tests/native/aggregate_function_test.cc)
+  target_include_directories(aggregate_function_test PRIVATE src tests/support)
+  target_link_libraries(aggregate_function_test PRIVATE Quixote::interchange)
+  add_test(NAME aggregate_function COMMAND aggregate_function_test)
+  set_tests_properties(aggregate_function PROPERTIES LABELS core TIMEOUT 60)
   if(NOT QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)  # That grouping never gets such columns.
     add_executable(coded_text_test tests/native/coded_text_test.cc)
     target_include_directories(coded_text_test PRIVATE src tests/support)
@@ -972,7 +987,7 @@ if(BUILD_TESTING)
       add_test(NAME grouping_merge COMMAND grouping_test merge)
       set_tests_properties(grouping_merge PROPERTIES LABELS core TIMEOUT 20 PROCESSORS 4)
       # Registered apart, as above: under sanitizers they take over a minute together.
-      foreach(part partitions partition-limits partition-keys partition-inputs partition-floats
+      foreach(part partitions partition-limits partition-keys partition-top partition-top-skewed partition-inputs partition-floats
               partition-spill partition-spill-serial)
         string(REPLACE "-" "_" part_name ${part})
         add_test(NAME grouping_${part_name} COMMAND grouping_test ${part})
@@ -1052,6 +1067,10 @@ if(BUILD_TESTING)
     target_compile_definitions(sql_test PRIVATE QUIXOTE_TEST_PARQUET=1)
   endif()
   add_test(NAME sql COMMAND sql_test)
+  add_executable(sql_merge_test tests/native/sql_merge_test.cc)
+  target_include_directories(sql_merge_test PRIVATE src tests/support)
+  target_link_libraries(sql_merge_test PRIVATE Quixote::core)
+  add_test(NAME sql_merge COMMAND sql_merge_test)
   set_tests_properties(sql PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
   add_executable(sql_recursive_test tests/native/sql_recursive_test.cc)
   target_include_directories(sql_recursive_test PRIVATE src tests/support)

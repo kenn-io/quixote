@@ -221,9 +221,9 @@ Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
 1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
 since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 (seconds since midnight).
-Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
-Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"` on
-either type (`"week"` truncates to Monday). Timestamps
+`hour()`, `minute()` and `second()` take a Timestamp, Time32 or Time64 column and
+return Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
+on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
@@ -522,6 +522,28 @@ floating-point numbers or decimals.
 The right input is held in memory and cannot spill to disk. It is fastest if the
 rows of each series lie together in the order of time, because it is then not sorted.
 
+### Aggregates around a time
+
+`news.window_join(trades, ...)` gives each news item aggregates over the trades of
+its symbol around its time. It keeps every left row once, in its order:
+
+```python
+news.window_join(
+    trades, qe.col("size").sum().alias("volume"), qe.count_rows().alias("trades"),
+    on="ts", by="sym", start=-timedelta(minutes=5), end=0, closed="left")
+```
+
+`start` and `end` count from the time of the left row, negative before it. Pass
+`None` for a side without an end. `closed` says whether rows exactly at the end
+points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
+takes the five minutes before the news and leaves out trades at its own time.
+
+It takes the aggregates of [window functions](#window-functions), and also
+`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+types: a sum of integers is a decimal, and null without rows. A count is then zero.
+Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
+floating-point sum can depend on how the left rows are divided into batches.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans
@@ -622,7 +644,7 @@ release all exported objects.
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
-| "Parquet file changed since planning" | A file was written, replaced or given other permissions after you built the query. Build the query again. |
+| "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
 
