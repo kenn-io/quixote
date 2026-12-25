@@ -42,6 +42,13 @@ during invocation sets a pending flag, so returning waiting neither loses that
 wake nor starts two invocations of the same context. A context cannot resume
 while its I/O is pending or running.
 
+A wake starts all contexts that wait. One that finds nothing to do waits again,
+until the next wake. If a wake is missing, the query can stand still, but only if
+its steps run in an unlucky order. A test of a change to the wakes therefore
+chooses the order itself: with `tests/support/chosen_order.h` no thread runs on
+its own, and a query that has no step left before it has finished is an error.
+See `tests/native/stage_wakes_test.cc`.
+
 Invocation descriptors, I/O descriptors, and reusable scratch use budgeted PMR
 storage. All context descriptors must fit before any invocation starts. A
 one-shot source is claimed only after shared pipeline control storage succeeds,

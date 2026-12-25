@@ -70,11 +70,11 @@ Bytes DataPage(const std::vector<std::optional<uint32_t>>& rows, unsigned width,
 }
 
 struct Reading {
-  explicit Reading(const Bytes& chunk, int64_t rows, int64_t part_rows, bool single_bytes_as_text = false)
+  explicit Reading(const Bytes& chunk, int64_t rows, int64_t part_rows)
       : chunk(chunk), budget(std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 24)), resource(budget),
         levels(&resource), indices(&resource), zstd(budget),
         reader(budget, zstd, Type::Utf8, true, rows, Codec::Uncompressed, {0, false}), input(budget, 0, chunk.size()) {
-    reader.AllowCoded(part_rows, single_bytes_as_text);
+    reader.AllowCoded(part_rows);
   }
   void Prepare() {
     size_t quantum = SIZE_MAX;
@@ -185,17 +185,6 @@ void TextWhereEntriesDoNotRepeat() {
   };
   CHECK(coded(200, 200) && !coded(199, 200) && !coded(200, 199) && coded(400, 100) && !coded(400, 0) && !coded(0, 200));
 }
-
-void SingleBytesCanStayText() {
-  auto chunk = Page(Entries, 2, Plain, Texts({"N", "R"}));
-  const auto page = DataPage(std::vector<std::optional<uint32_t>>(16, 1), 1, nullptr);
-  chunk.insert(chunk.end(), page.begin(), page.end());
-  for (const bool as_text : {false, true}) {
-    Reading reading(chunk, 16, 16, as_text);
-    reading.Prepare();
-    CHECK(reading.reader.ReadCoded(16, {}, reading.levels, reading.indices).has_value() == !as_text);
-  }
-}
 }  // namespace
 
 int main() {
@@ -203,7 +192,6 @@ int main() {
     SameTextInBothForms();
     NumbersOutsideOfTheDictionaryAreRefused();
     TextWhereEntriesDoNotRepeat();
-    SingleBytesCanStayText();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

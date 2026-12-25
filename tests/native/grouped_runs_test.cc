@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: MIT
+// Groupings of rows whose equal keys stand together: a run is hashed, looked up and handed to a partition once.
+#include "array_fixture.h"
+#include "check.h"
+#include "grouping.h"
+#include "kernels_ext.h"
+#include "query.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "radix_group.h"
+#include <functional>
+#include <iostream>
+#include <map>
+#include <random>
+
+using namespace quixote;
+using namespace quixote::detail;
+namespace {
+struct Memory {
+  std::shared_ptr<QueryBudget> budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource{budget};
+};
+constexpr size_t kPartitions = 16, kChunkRows = 64;
+
+// The groups of the input after the partitions, by key, and how many rows were staged for them.
+struct Partitioned {
+  std::map<std::vector<Cell>, std::vector<Cell>> groups;
+  size_t staged = 0;
+};
+Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::vector<std::vector<Cell>>& columns,
+                      Selection selection = {}) {
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  // No row is drained before the count.
+  RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 20);
+  const auto input = FixtureBatch(schema, columns);
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, columns[0].size(), selection, 0).empty());
+  Partitioned out{.staged = radix.PendingRows()};
+  for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+  for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  const auto keys = plan.keys.size();
+  for (const auto& target : radix.targets()) {
+    if (!target.state || !target.state->size()) continue;
+    const auto batch = ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size());
+    for (size_t r = 0; r < batch.num_rows(); ++r) {
+      std::vector<Cell> cells;
+      for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
+        const auto v = ColumnVector(plan.schema.fields[c].type, Columns(batch)[c], 0);
+        cells.push_back(IsValid(v, r) ? Cell{static_cast<int64_t>(ReadLane(v, r))} : Cell{});
+      }
+      CHECK(out.groups.emplace(std::vector<Cell>(cells.begin(), cells.begin() + keys),
+                               std::vector<Cell>(cells.begin() + keys, cells.end())).second);
+    }
+  }
+  return out;
+}
+
+const Schema kSchema{{{"k", Type::Int64, true}, {"m", Type::Int32, true}, {"v", Type::Int64, true}, {"d", Type::Decimal128(18, 0), true}}};
+int64_t Bits(double value) { return std::bit_cast<int64_t>(value); }
+
+// Every aggregate that a staged row can carry for a run, against a plain loop over the rows.
+void RunsAndNulls() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")},
+      {CountRows(), Col("v").Count(), Col("v").Min(), Col("v").Max(), Col("d").Sum()});
+  for (uint32_t seed = 0; seed < 200; ++seed) {
+    std::mt19937 random(seed);
+    const auto pick = [&](int64_t low, int64_t high) { return std::uniform_int_distribution<int64_t>(low, high)(random); };
+    const size_t rows = pick(1, 5000), longest = pick(1, 3) == 1 ? 1500 : pick(1, 12);
+    const bool nulls = pick(0, 1);
+    std::vector<std::vector<Cell>> columns(4);
+    while (columns[0].size() < rows) {
+      const Cell k = pick(0, 9) ? Cell{pick(-50, 50)} : Cell{}, m = pick(0, 9) ? Cell{pick(0, 3)} : Cell{};
+      // NULLs come one by one or in stretches of their own.
+      for (int64_t n = pick(1, longest); n && columns[0].size() < rows; --n) {
+        const bool present = !nulls || pick(0, 3);
+        columns[0].push_back(k);
+        columns[1].push_back(m);
+        columns[2].push_back(present ? Cell{pick(INT64_MIN, INT64_MAX)} : Cell{});
+        columns[3].push_back(pick(0, 5) ? Cell{pick(-1000, 1000)} : Cell{});
+      }
+    }
+    std::vector<uint32_t> some;
+    for (uint32_t i = 0; i < rows; ++i) if (pick(0, 3)) some.push_back(i);
+    if (some.empty()) continue;
+    const auto selection = pick(0, 1) ? Selection(some) : Selection{};
+    std::map<std::vector<Cell>, std::vector<Cell>> expected;
+    for (size_t i = 0; i < (selection ? some.size() : rows); ++i) {
+      const auto r = selection ? some[i] : i;
+      auto& group = expected.try_emplace({columns[0][r], columns[1][r]}, std::vector<Cell>{0, 0, {}, {}, {}}).first->second;
+      ++*group[0];
+      if (const auto v = columns[2][r]) {
+        ++*group[1];
+        group[2] = std::min(*v, group[2].value_or(*v));
+        group[3] = std::max(*v, group[3].value_or(*v));
+      }
+      if (const auto d = columns[3][r]) group[4] = group[4].value_or(0) + *d;
+    }
+    CHECK(Partition(plan, kSchema, columns, selection).groups == expected);
+  }
+}
+
+void ARunIsOneStagedRow() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()});
+  // Eight rows for each key. A run ends with the 1,024 rows that are taken at once, and holds at most 256 rows.
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column.push_back(i / 8);
+  const auto runs = Partition(plan, kSchema, columns);
+  CHECK(runs.groups.size() == 512 && runs.staged == 512);
+  CHECK(runs.groups.at({3, 3}) == (std::vector<Cell>{8, 3}));
+  for (auto& column : columns) std::ranges::fill(column, 7);
+  const auto one = Partition(plan, kSchema, columns);
+  CHECK(one.staged == 16 && one.groups.at({7, 7}) == (std::vector<Cell>{4096, 7}));
+  // Without runs each row is staged. The maximum keeps rows with the same key apart.
+  for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i % 512;
+  CHECK(Partition(plan, kSchema, columns).staged == 4096);
+}
+
+// Runs do not stop rows with equal keys from joining each other in the partitions, whether NULLs in turn with values cut
+// every run into single rows, or a few keys come again and again in short runs.
+void RowsOfARunStillJoin() {
+  const auto counted = BindGroupBy(BindInput(kSchema), {Col("k")}, {Col("v").Count()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 4096; ++i) {
+    for (auto& column : columns) column.push_back(7);
+    if (i % 2) columns[2].back() = {};
+  }
+  const auto turns = Partition(counted, kSchema, columns);
+  CHECK(turns.groups == (std::map<std::vector<Cell>, std::vector<Cell>>{{{7}, {2048}}}));
+  CHECK(turns.staged == 16);  // 2,048 rows with a value and as many without, at most 256 in one.
+  const auto added = BindGroupBy(BindInput(kSchema), {Col("k")}, {CountRows(), Col("v").Sum()});
+  for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i / 4 % 32;
+  const auto again = Partition(added, kSchema, columns);
+  CHECK(again.staged == 32 && again.groups.size() == 32 && again.groups.at({5}) == (std::vector<Cell>{128, 640}));
+  // A third run of 100 rows no longer fits with the two before it.
+  for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i / 100 % 2;
+  CHECK(Partition(added, kSchema, columns).groups == (std::map<std::vector<Cell>, std::vector<Cell>>{{{0}, {2096, 0}}, {{1}, {2000, 2000}}}));
+}
+
+// A batch that starts with long runs and goes on without any is searched as rarely as one that has none.
+void LongRunsAtTheStartOfEachBatch() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m"), Col("v")}, {CountRows()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 2048; ++i) for (auto& column : columns) column.push_back(i < 1024 ? 0 : i % 2);
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  GroupState groups(&memory.resource, plan, &memory.resource);
+  const auto input = FixtureBatch(kSchema, columns);
+  size_t looks = 0;
+  for (size_t batch = 0; batch < 100; ++batch) {
+    auto gauge = groups.scratch.run_gauge;
+    looks += gauge.Look();
+    AccumulateGroups(scratch, plan, Columns(input), 0, 2048, {}, groups);
+  }
+  CHECK(looks == 7 && groups.size() == 2);  // At the first batch, and after 1, 2, 4, 8, 16 and 32 without a look.
+}
+
+// After a stretch without runs the search for them goes on, only less often.
+void RunsAreFoundAgain() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {Col("v").Max()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 16'384; ++i) for (auto& column : columns) column.push_back(i < 4096 ? i : i / 8);
+  // 4,096 single rows and 1,536 runs of eight. A few thousand rows may pass before the next look.
+  CHECK(Partition(plan, kSchema, columns).staged < 8192);
+}
+
+// Of rows with equal ranks in one run the first stays, for the least and for the greatest.
+void EqualRanksKeepTheFirstOfARun() {
+  // What the binding of a query stores for arg_min and arg_max of numbers.
+  const auto kept = [](const Expr& arg, const char* name) {
+    const auto& node = ExprAccess::Get(arg);
+    const auto operand = StructPack({{"condition", Lit(true)}, {"value", Col("v")}, {"key1", Col("m")}});
+    return ExprAccess::Store(Op::KeepNumber, operand, node.decimal, node.value).Alias(name);
+  };
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")},
+      {kept(Col("v").ArgMin(Col("m")), "least"), kept(Col("v").ArgMax(Col("m")), "greatest")});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 100; ++i) {
+    columns[0].push_back(1);
+    columns[1].push_back(i % 10 == 3 ? 0 : i % 10 == 5 ? 9 : 4);
+    columns[2].push_back(i);
+    columns[3].push_back(0);
+  }
+  const auto result = Partition(plan, kSchema, columns);
+  CHECK(result.staged == 1 && result.groups.at({1}) == (std::vector<Cell>{3, 5}));
+}
+
+// A context that finds the queue of a partition full groups the partition's rows itself. It must get every row of a
+// run back, with its place in the batch.
+void RowsOfARunAreHandedBack() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()});
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 16 << 10);
+  constexpr int64_t kRows = 4096, kRun = 16;
+  int64_t next = 0;
+  const auto batch = [&] {
+    std::vector<std::vector<Cell>> columns(4);
+    for (int64_t i = 0; i < kRows; ++i) for (auto& column : columns) column.push_back((next + i) / kRun);
+    next += kRows;
+    return FixtureBatch(kSchema, columns);
+  };
+  bool full = false;
+  for (int i = 0; i < 1000 && !full; ++i)
+    full = !radix.ScatterBatch(0, scratch, Columns(batch()), 0, kRows, {}, 0).empty();
+  CHECK(full);
+  std::vector<uint32_t> odd;
+  for (uint32_t r = 1; r < kRows; r += 2) odd.push_back(r);
+  const auto input = batch();
+  const size_t staged = radix.PendingRows();
+  const auto back = radix.ScatterBatch(0, scratch, Columns(input), 0, kRows, odd, 0);
+  std::map<uint32_t, size_t> runs;
+  for (size_t i = 0; i < back.size(); ++i) {
+    CHECK(back[i] % 2 == 1 && back[i] < kRows && (!i || back[i] > back[i - 1]));
+    ++runs[back[i] / kRun];
+  }
+  CHECK(!runs.empty());
+  for (const auto& [run, rows] : runs) CHECK(rows == kRun / 2);
+  // The other runs are staged, one row for each.
+  CHECK(radix.PendingRows() - staged == kRows / kRun - runs.size());
+}
+
+// Two expressions fail, the second one in an earlier row. The error is that of the first expression, as it is without
+// a search for runs.
+void ErrorsAreThoseOfSingleRows() {
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 2048; ++i) for (auto& column : columns) column.push_back(1);
+  columns[2].front() = 0;
+  columns[1].back() = 0;
+  const auto modulo = Col("v").Modulo(Col("m")), division = Lit(int64_t{1}).IntDivide(Col("v"));
+  const auto error = [](const auto& run) -> std::string {
+    try {
+      run();
+    } catch (const EngineError& failure) {
+      return failure.what();
+    }
+    return {};
+  };
+  const auto has = [](const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; };
+  const auto by_keys = [&](const std::vector<Expr>& keys) {
+    const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    const auto input = FixtureBatch(kSchema, columns);
+    AccumulateGroups(scratch, plan, Columns(input), 0, columns[0].size(), {}, groups);
+  };
+  CHECK(has(error([&] { by_keys({division, Col("k"), Col("d")}); }), "integer division"));
+  CHECK(has(error([&] { by_keys({modulo, division, Col("k")}); }), "modulo"));
+  // Here one tile has both faults.
+  for (auto& column : columns) column.erase(column.begin() + 1, column.begin() + 1025);
+  const auto values = [&](const std::vector<Expr>& reductions) {
+    Partition(BindGroupBy(BindInput(kSchema), {Col("k")}, reductions), kSchema, columns);
+  };
+  CHECK(has(error([&] { values({division.Count()}); }), "integer division"));
+  CHECK(has(error([&] { values({modulo.Min(), division.Count()}); }), "modulo"));
+}
+
+// The most memory that grouping the rows takes at a time, or the selected ones.
+uint64_t PeakBytes(const std::vector<Expr>& keys, const std::vector<std::vector<Cell>>& columns, Selection selection = {}) {
+  const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
+  const auto input = FixtureBatch(kSchema, columns);
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  GroupState groups(&resource, plan, &resource);
+  AccumulateGroups(scratch, plan, Columns(input), 0, columns[0].size(), selection, groups);
+  uint64_t rows = 0;
+  for (const auto& group : groups.accumulators()) rows += group.count;
+  CHECK(groups.size() == 2 && rows == (selection ? selection->size() : columns[0].size()));
+  return ledger->stats().peak_working_bytes;
+}
+
+// A search for runs must not fail a query that fits without it. So it takes no memory of the query, whether it finds
+// runs, finds none, or finds them only in the first rows.
+void ASearchTakesNoMemory() {
+  const auto rows = [](const auto& key) {
+    std::vector<std::vector<Cell>> columns(4);
+    for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column.push_back(key(i));
+    return columns;
+  };
+  const auto none = rows([](int64_t i) { return i % 2; }), runs = rows([](int64_t i) { return i / 8 % 2; }),
+             misleading = rows([](int64_t i) { return i < 1024 ? 0 : i % 2; });
+  std::vector<uint32_t> some;
+  for (uint32_t i = 0; i < 100; ++i) some.push_back(1024 + i * 101);
+  const auto computed = Col("k").Add(Lit(int64_t{1}));
+  for (const auto& keys : {std::vector<Expr>{Col("k"), Col("m"), Col("v")}, std::vector<Expr>{computed}}) {
+    const auto usual = PeakBytes(keys, none);
+    CHECK(PeakBytes(keys, runs) <= usual);
+    CHECK(PeakBytes(keys, misleading) <= usual);
+    CHECK(PeakBytes(keys, misleading, some) <= PeakBytes(keys, none, some) && PeakBytes(keys, none, some) < usual / 8);
+  }
+}
+
+// Runs of three rows on average are the shortest that are looked up once. The first rows of the runs and their groups
+// then lie closest together in one array. Every row must get the group with its own keys, from the smallest batch that
+// is searched to the largest, and with a selection.
+void ShortestRunsInEveryBatch() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m"), Col("v")}, {CountRows()});
+  for (const size_t rows : {64, 1023, 1024, 32'768}) for (const bool some : {false, true}) {
+    std::vector<std::vector<Cell>> columns(4);
+    std::vector<uint32_t> odd;
+    for (size_t r = 0; r < rows; ++r) {
+      // Each 1,024 rows are searched by themselves, and one run more would be too many.
+      const size_t tile = std::min<size_t>(1024, rows - r / 1024 * 1024);
+      const auto run = int64_t(r / 1024 * 341 + std::min<size_t>(r % 1024 / 3, tile / 3 - 1));
+      for (auto& column : columns) {
+        if (some) column.push_back(-1 - int64_t(r));  // Other rows lie between those of a run.
+        column.push_back(run % 7 || &column != &columns[1] ? Cell{run} : Cell{});
+      }
+      odd.push_back(static_cast<uint32_t>(2 * r + 1));
+    }
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    AccumulateGroups(scratch, plan, Columns(FixtureBatch(kSchema, columns)), 0, columns[0].size(), some ? Selection(odd) : Selection{}, groups);
+    CHECK(groups.scratch.run_gauge.Look());  // The runs were long enough. Else the next batch would go without a look.
+    for (size_t n = 0; n < rows; ++n) {
+      const auto id = groups.scratch.ids[n];
+      for (size_t c = 0; c < 3; ++c) {
+        const auto& cell = columns[c][some ? odd[n] : n];
+        CHECK(groups.Valid(id)[c] == cell.has_value() && groups.Key(id)[c] == cell.value_or(0));
+      }
+    }
+    CHECK(groups.size() == static_cast<size_t>(*columns[0].back() + 1));
+  }
+}
+
+// The digits of a float sum depend on the order of the additions, so its rows stay single.
+void FloatSumsStaySingle() {
+  const Schema schema{{{"k", Type::Int64, false}, {"x", Type::Float64, false}}};
+  std::vector<std::vector<Cell>> columns(2);
+  for (int64_t i = 0; i < 2048; ++i) {
+    columns[0].push_back(i / 16);
+    columns[1].push_back(Bits(i % 3 ? 0.1 : 1e16));
+  }
+  const auto sum = BindGroupBy(BindInput(schema), {Col("k")}, {Col("x").Sum()});
+  CHECK(Partition(sum, schema, columns).staged == 2048);
+  // The least and the greatest are the same in any order.
+  const auto least = Partition(BindGroupBy(BindInput(schema), {Col("k")}, {Col("x").Min(), Col("x").Max()}), schema, columns);
+  CHECK(least.staged == 128 && least.groups.at({5}) == (std::vector<Cell>{Bits(0.1), Bits(1e16)}));
+}
+
+// A staged decimal sum has 64 bits. Runs that need more are added row by row.
+void DecimalRunsBeyond64Bits() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")}, {Col("d").Sum(), CountRows()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 1024; ++i) {
+    for (auto& column : columns) column.push_back(i / 32);
+    columns[3][i] = i < 32 ? 999'999'999'999'999'999 : 1;
+  }
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 20);
+  const auto input = FixtureBatch(kSchema, columns);
+  CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, 1024, {}, 0).empty());
+  for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+  for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  Int128 all = 0;
+  size_t groups = 0;
+  for (const auto& target : radix.targets()) {
+    if (!target.state || !target.state->size()) continue;
+    const auto batch = ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size());
+    const auto v = ColumnVector(plan.schema.fields[1].type, Columns(batch)[1], 0);
+    for (size_t r = 0; r < batch.num_rows(); ++r) all += ReadLane(v, r);
+    groups += batch.num_rows();
+  }
+  CHECK(groups == 32 && all == Int128{999'999'999'999'999'999} * 32 + 992);
+}
+}  // namespace
+
+int main() {
+  try {
+    ARunIsOneStagedRow();
+    RunsAndNulls();
+    FloatSumsStaySingle();
+    DecimalRunsBeyond64Bits();
+    RowsOfARunStillJoin();
+    LongRunsAtTheStartOfEachBatch();
+    RunsAreFoundAgain();
+    EqualRanksKeepTheFirstOfARun();
+    RowsOfARunAreHandedBack();
+    ErrorsAreThoseOfSingleRows();
+    ASearchTakesNoMemory();
+    ShortestRunsInEveryBatch();
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+  }
+}

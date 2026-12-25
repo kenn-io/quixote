@@ -25,6 +25,33 @@ def test_sliced_byte_and_list_offsets(large):
 
 @pytest.mark.parametrize("large", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
+def test_one_wrong_offset_is_found_at_every_place(large, nested):
+    # The check runs over many offsets at a time, and the last ones may be fewer.
+    code, low = ("q", -2**63) if large else ("i", -2**31)
+    data = pa.py_buffer(bytes(4000))
+    def column(offsets, skip):
+        buffers = [None, pa.py_buffer(b"x" + struct.pack(f"={len(offsets)}{code}", *offsets)).slice(1)]
+        rows = len(offsets) - 1 - skip
+        if nested:
+            typ = pa.large_list(pa.int8()) if large else pa.list_(pa.int8())
+            return pa.Array.from_buffers(typ, rows, buffers, offset=skip, children=[pa.array([0] * 4000, pa.int8())])
+        return pa.Array.from_buffers(pa.large_binary() if large else pa.binary(), rows, [*buffers, data], offset=skip)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        for count in (2, 3, 17, 40):
+            right = [10 * i for i in range(count + 1)]
+            for skip in (0, 1):
+                assert pa.table(session.from_arrow(pa.record_batch({"v": column(right, skip)})).collect()).num_rows == count - skip
+                for place in range(skip + 1, count):
+                    # One below the last one, zero, a negative one, the lowest number, and one that lies far above the next.
+                    for wrong in (right[place - 1] - 1, -1, low, -low - 1):
+                        offsets = [*right[:place], wrong, *right[place + 1:]]
+                        with pytest.raises(ValueError, match="descending"):
+                            session.from_arrow(pa.record_batch({"v": column(offsets, skip)}))
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
 def test_descending_interior_offset_in_unaligned_slice(large, nested):
     # Both endpoints are in range. Only the interior 3 -> 2 step is invalid.
     offsets = pa.py_buffer(b"x" + struct.pack("=5q" if large else "=5i", 0, 1, 3, 2, 4)).slice(1)

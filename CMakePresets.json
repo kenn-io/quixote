@@ -57,7 +57,8 @@
       "binaryDir": "${sourceDir}/build/profile",
       "cacheVariables": {
         "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -fno-omit-frame-pointer -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -fno-omit-frame-pointer -DNDEBUG"
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -fno-omit-frame-pointer -DNDEBUG",
+        "QUIXOTE_LINK_DEBUG_INFO": true
       }
     },
     {

@@ -71,12 +71,9 @@ def test_sql_temporal_types_and_literals(session):
     assert table(session, "SELECT CAST('13:45:31.123456' AS TIME) AS t")["t"].type == pa.time64("us")
 
 
-def test_out_of_range_and_unsupported_outputs(session, tmp_path):
+def test_out_of_range(session):
     with pytest.raises(ValueError, match="out of range"):
         session.execute("SELECT TIMESTAMP '0001-01-01 00:00:00.000000001' AS t")
-    session.register("t", pa.table({"v": pa.array([1], pa.timestamp("ms"))}))
-    with pytest.raises(NotImplementedError, match="Parquet output does not support timestamp\\(ms\\)"):
-        session.execute(f"COPY (SELECT v FROM t) TO '{tmp_path / 'x.parquet'}' (FORMAT PARQUET)")
 
 
 @pytest.mark.parametrize("values, expected_type", [

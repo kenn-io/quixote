@@ -64,6 +64,10 @@ library/package builds keep the consumer's toolchain. Research configurations
 must select mold explicitly and record the link flags; preserve qualified
 control images before relinking. A linker change does not establish query speed.
 
+On Linux the `dev` preset links programs without debug sections, or the test
+programs together take 13 GB. For a debugger configure with
+`-DQUIXOTE_LINK_DEBUG_INFO=ON`; only the programs link again.
+
 ```sh
 uv python install --install-dir prefix/python --no-bin 3.14.4
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
@@ -131,8 +135,8 @@ The `cancellation` and `cancellation_parallel` tests check queued admission,
 retained output and accepted source I/O with one and four CPU workers. TBB builds
 register the corresponding `cancellation_tbb` cases. They reject early drain,
 check exact retained values and verify that the session still accepts queries.
-These diagnostic targets omit linked debug sections, except in Debug builds, so
-each executable does not copy the dependencies' large debug data.
+On macOS too these diagnostic targets omit linked debug sections, so each
+executable does not copy the dependencies' large debug data.
 
 For native cancellation diagnostics, `build/dev/cancellation_test 128 4 2`
 emits JSON samples. Arguments are repetitions, CPU workers and the source's

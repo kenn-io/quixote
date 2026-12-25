@@ -25,8 +25,9 @@ class ImportedStream final : public BatchSource {
   explicit ImportedStream(Schema schema) : schema_(std::move(schema)) {}
   const Schema& schema() const override { return schema_; }
   std::optional<Batch> Next() override {
-    // Declared first, so that it releases after mutex_ is unlocked.
+    // Declared first, so that they release after mutex_ is unlocked.
     Detached detached;
+    Owned<ArrowArray> next;
     std::lock_guard lock(mutex_);
     // A cancel that arrives while this call holds the stream leaves the
     // release to it. Clearing reading_ before the last look at cancelled_
@@ -45,7 +46,6 @@ class ImportedStream final : public BatchSource {
     if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
     if (!stream.value.release) return {};
     try {
-      Owned<ArrowArray> next;
       CheckStreamCall(&stream.value, stream.value.get_next(&stream.value, &next.value));
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }

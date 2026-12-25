@@ -52,6 +52,9 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
                     uint64_t rows, std::span<const Column> columns);
 void RequireCanonicalBatch(const Batch&);
 std::span<const Column> Columns(const Batch& batch);
+// Whether a batch has memory that is not from this query, so that dropping it can call a release function of the
+// application.
+bool IsForeign(const Batch&, const QueryBudget&);
 void ExportBatch(const Batch& batch);
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches);
