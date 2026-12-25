@@ -256,28 +256,29 @@ void TheMiddleArmFails() {
   }
 }
 
-// The first thread that comes to this scan waits until the others have had enough of its rows. Then it starts a read and
-// fails in the same step.
-struct FailingScan : ScanPlan {
-  FailingScan(Batch rows, ChosenOrder& order) : rows(std::move(rows)), order(order) {}
+// The first thread that comes to this scan starts a read that lasts, and then waits for it like any scan. With `fails` it
+// starts the read when the others have had enough of the rows, and fails in the same step.
+struct ScanThatReads : ScanPlan {
+  ScanThatReads(Batch rows, ChosenOrder& order, bool fails) : rows(std::move(rows)), order(order), fails(fails) {}
   const Schema& schema() const override { return rows.schema(); }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
                                   std::span<const ScanKeyFilter>) const override {
     return std::make_unique<State>(*this);
   }
   struct State : ScanState {
-    explicit State(const FailingScan& plan) : plan(plan) {}
+    explicit State(const ScanThatReads& plan) : plan(plan) {}
     ~State() override { plan.gone = true; }
     ScanResult Next(QueryState& query, size_t context, uint64_t, ScanWork&) override {
-      if (!plan.waits.exchange(true)) {
-        plan.order.WaitUntilAlone();
+      if (!plan.comes.exchange(true)) {
+        if (plan.fails) plan.order.WaitUntilAlone();
         query.StartIO(context, [&plan = plan] {
           plan.reads.count_down();
           plan.release.wait();
           plan.gone_in_read = plan.gone.load();
         });
         plan.reads.wait();  // The runtime does not begin a read for a query that has failed.
-        throw EngineError(ErrorCode::IO, "no memory for the rows");
+        if (plan.fails) throw EngineError(ErrorCode::IO, "no memory for the rows");
+        return {ScanStatus::Waiting, {}, 0, 0};
       }
       if (given.exchange(true)) return {ScanStatus::Finished, {}, 0, 0};
       column = Columns(plan.rows)[0];
@@ -285,36 +286,56 @@ struct FailingScan : ScanPlan {
     }
     std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
     ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { throw std::runtime_error("not asked for"); }
-    const FailingScan& plan;
+    const ScanThatReads& plan;
     std::atomic<bool> given{false};
     Column column;
   };
   const Batch rows;
   ChosenOrder& order;
-  mutable std::atomic<bool> waits{false}, gone{false}, gone_in_read{false};
+  const bool fails;
+  mutable std::atomic<bool> comes{false}, gone{false}, gone_in_read{false};
   mutable std::latch reads{1}, release{1};
 };
 
-// A step can start a read and then fail. The state of the arm that it reads for has to stay until the read has ended, also
-// if the arm has been left meanwhile.
-void AnErrorLeavesARead() {
-  auto [runtime, order] = ChosenOrder::Make({3, 1, 512 << 20});
-  Session session(runtime, 128 << 20);
-  const auto scan = std::make_shared<FailingScan>(FixtureBatch(kNumbers, {From(1, 10)}), *order);
-  const auto one = session.FromTable(Table::FromBatches(kNumbers, {FixtureBatch(kNumbers, {From(100, 1)})}));
-  // The limit has all its rows from the scan. It ends the outer arm, and with it the inner union.
-  auto stream = QueryAccess::Make(session, std::make_shared<Input>(std::shared_ptr<ScanPlan>(scan)))
-                    .UnionAll(one).Limit(10).UnionAll(one).Select({CountRows().Alias("x")}).Stream();
-  order->RunAll(2);
-  const bool gone = scan->gone;
-  scan->release.count_down();
-  CHECK(scan->waits && !gone);
-  bool failed = false;
-  try { stream.Next(); }
-  catch (const EngineError& error) { failed = std::string(error.what()) == "no memory for the rows"; }
-  CHECK(failed);
-  stream.Close();
-  CHECK(scan->gone && !scan->gone_in_read);
+// The state that a read uses stays until the read has ended, also if a limit has stopped its stage or ended its arm.
+void AReadKeepsItsState() {
+  const auto in = [](const Query& rows, const Query& others) { return rows.Join(others, {"x"}, {"x"}, JoinType::LeftSemi); };
+  // Gives `row` before it needs `part`. That is read twice, so it runs once and in front of the others.
+  const auto row_first = [&](const Query& row, const Query& part, const Query& one) {
+    return in(row.UnionAll(in(in(row, part), part)), one).Limit(1);
+  };
+  const std::function<Query(const Query&, const Query&)> queries[]{
+      // The limit has all its rows from the scan. It ends the outer arm, and with it the inner union.
+      [](const Query& scan, const Query& one) { return scan.UnionAll(one).Limit(10).UnionAll(one); },
+      [&](const Query& scan, const Query& one) { return row_first(one, QueryAccess::ReadWhole(scan.Distinct()), one).UnionAll(one); },
+      // The round gives a row that is there already. So the recursion ends, and the part with it.
+      [&](const Query& scan, const Query& one) {
+        return QueryAccess::Iterate(one, [&](const Query& working) { return row_first(working, QueryAccess::ReadWhole(scan.Distinct()), one); }, true);
+      }};
+  for (const auto& query : queries) {
+    for (const bool fails : {false, true}) {
+      int reads = 0;
+      for (uint64_t seed = 0; seed < 40; ++seed) {
+        auto [runtime, order] = ChosenOrder::Make({3, 1, 512 << 20});
+        order->Seed(seed);
+        Session session(runtime, 128 << 20);
+        const auto plan = std::make_shared<ScanThatReads>(FixtureBatch(kNumbers, {From(1, 10)}), *order, fails);
+        const auto scan = QueryAccess::Make(session, std::make_shared<Input>(std::shared_ptr<ScanPlan>(plan)));
+        const auto one = session.FromTable(Table::FromBatches(kNumbers, {FixtureBatch(kNumbers, {From(100, 1)})}));
+        auto stream = query(scan, one).Select({CountRows().Alias("x")}).Stream();
+        order->RunAll(2);
+        const bool read = plan->reads.try_wait(), gone = plan->gone;
+        session.Cancel();
+        order->RunAll();
+        plan->release.count_down();
+        stream.Close();
+        reads += read;
+        CHECK(!read || (!gone && !plan->gone_in_read));
+        CHECK(plan->gone || !plan->comes);
+      }
+      CHECK(reads > 0);
+    }
+  }
 }
 
 // A thread that searches for work does not go through the arms that are closed.
@@ -353,7 +374,7 @@ int main(int argc, char** argv) {
       {"ArmsInOrder", ArmsInOrder}, {"UnionsInUnions", UnionsInUnions}, {"ThreeLevels", ThreeLevels}, {"GroupingSets", GroupingSets},
       {"ASharedPart", ASharedPart}, {"Limits", Limits}, {"ArmsThatRead", ArmsThatRead},
       {"ArmsThatSpill", ArmsThatSpill},
-      {"Recursion", Recursion}, {"TheMiddleArmFails", TheMiddleArmFails}, {"AnErrorLeavesARead", AnErrorLeavesARead}, {"ClosedArmsAreNotVisited", ClosedArmsAreNotVisited},
+      {"Recursion", Recursion}, {"TheMiddleArmFails", TheMiddleArmFails}, {"AReadKeepsItsState", AReadKeepsItsState}, {"ClosedArmsAreNotVisited", ClosedArmsAreNotVisited},
       {"AStreamThatIsDropped", AStreamThatIsDropped}};
   int failed = 0;
   for (const auto& [name, test] : tests) {

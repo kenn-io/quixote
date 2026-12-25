@@ -4590,7 +4590,8 @@ void SetExits(std::vector<Stage>& stages) {
     stages[i].subtree_exit = exits[stages[i].begin];
   }
 }
-// Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
+// Nobody reads what these stages give any more. Drops what waits there, and ends their reads. The state of the stages
+// stays, since other threads can still work in it, and reads that have begun use it until they have ended.
 void StopStages(std::span<Stage> stages) {
   for (auto& previous : stages) {
     previous.output->stopped = true;
