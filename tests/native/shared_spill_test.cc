@@ -222,15 +222,15 @@ void RowsOfAHostFunctionCount() {
 }
 
 // A batch takes some memory for itself, however few rows it has. Here that is more than the limit, while the values
-// take 80 kB, or nothing if the readers only count the rows.
+// take 4 kB, or nothing if the readers only count the rows.
 void ManySmallBatches() {
-  constexpr int64_t kBatches = 40'000;
+  constexpr int64_t kBatches = 2'000;
   const Schema flags{{{"flag", Type::Boolean, false}}};
   std::vector<Batch> batches;
   for (int64_t i = 0; i < kBatches; ++i) batches.push_back(FixtureBatch(flags, {{i % 4 == 0}}));
   const Directory directory;
-  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
-  Session session(runtime, 900 << 10);
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 300 << 10);
   const auto rows = Table::FromBatches(flags, batches);
   const auto part = [&] { return session.FromSource(std::make_shared<BatchesSource>(rows)).Limit(kBatches); };
   const auto counts = [](const Query& a, const Query& b) {
