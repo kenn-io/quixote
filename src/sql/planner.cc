@@ -1079,6 +1079,9 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
           auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
                              Type::Boolean, f.pos);
           if (!IsNonThrowingBound(leaves[i].columns, pb.expr)) continue;
+          // It is tested on the pairs of the join again. On all rows of the table, a text for each row costs more
+          // than the join if the filter keeps most of them.
+          if (ComputesText(leaves[i].columns, pb.expr)) continue;
           f.follows = true;
           factors[i].push_back(std::move(f));
         }
@@ -1959,7 +1962,8 @@ std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
 }
 
 // Adds the windows from `start` on to `rel`. Functions over the same partitions and order share a
-// sort, whatever their frames are. So do totals of whole partitions with functions that order them.
+// sort, whatever their frames are. So do totals of whole partitions, or of all rows, with functions
+// that order them.
 void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows, size_t start = 0) {
   struct Function {
     const WindowBinding* binding;
@@ -1976,7 +1980,7 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
   }
   for (auto& totals : stages) {
     const auto& spec = *totals.front().binding->spec;
-    if (spec.partition_by.empty() || !spec.order_by.empty()) continue;
+    if (!spec.order_by.empty()) continue;
     const auto ordered = std::ranges::find_if(stages, [&](const auto& stage) {
       return !stage.empty() && !stage.front().binding->spec->order_by.empty() &&
              std::ranges::equal(stage.front().binding->spec->partition_by, spec.partition_by, [&](const auto& a, const auto& b) {
@@ -1987,7 +1991,11 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     std::erase_if(totals, [&](const Function& function) {
       if (function.binding->spec->frame) return false;
       const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, {}, {}, {function.binding->win_expr}).upstream;
-      if (!detail::IgnoresOrder(plan->upstream->schema, plan->window->functions[0])) return false;
+      const auto& input = plan->upstream->schema;
+      const auto& total = plan->window->functions[0];
+      if (!detail::IgnoresOrder(input, total)) return false;
+      // One that needs all rows on one thread would take the others along, and saves no sort.
+      if (spec.partition_by.empty() && !detail::IsTotalOfSort(input, total)) return false;
       ordered->push_back({function.binding, true});
       return true;
     });
@@ -2031,18 +2039,27 @@ void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<Window
     if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
 
     // Without partitions one function that needs a single thread would keep the others there too.
-    // Those of each kind get a window, which costs one more sort.
-    std::array<Functions, 2> parts;
+    // Those of each kind get a window, which costs one more sort. A function that only runs on ranges
+    // because the sort knows the totals is not worth that sort, so it goes where there is a window
+    // anyway. So does a total of all rows.
+    enum Kind { Ranges, Totals, Serial };
+    std::vector<Kind> kinds;
     for (const auto& function : stage) {
-      bool ranges = false;
-      if (part_names.empty() && stage.size() > 1) {
-        const auto& binding = *function.binding;
-        const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
-                                             {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
-        ranges = detail::RunsOnRanges(plan->upstream->schema, *plan->window);
+      if (function.whole || !part_names.empty() || stage.size() == 1) {
+        kinds.push_back(function.whole ? Totals : Serial);
+        continue;
       }
-      parts[ranges ? 0 : 1].push_back(function);
+      const auto& binding = *function.binding;
+      const auto plan = detail::BindWindow(*detail::QueryAccess::Data(rel.query).plan, part_names, order_keys,
+                                           {binding.win_expr}, BindWindowFrame(st, *binding.spec, rel.columns, order_type)).upstream;
+      const auto runs = [&](bool totals) { return detail::RunsOnRanges(plan->upstream->schema, *plan->window, totals); };
+      kinds.push_back(runs(false) ? Ranges : runs(true) ? Totals : Serial);
     }
+    const auto has = [&](Kind kind) { return std::ranges::find(kinds, kind) != kinds.end(); };
+    const bool with_ranges = has(Ranges) || !has(Serial);
+    std::array<Functions, 2> parts;
+    for (size_t i = 0; i < stage.size(); ++i)
+      parts[kinds[i] == Ranges || (kinds[i] == Totals && with_ranges) ? 0 : 1].push_back(stage[i]);
     for (const auto& part : parts) {
       if (part.empty()) continue;
       std::vector<Functions> frames;
