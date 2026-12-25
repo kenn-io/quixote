@@ -172,6 +172,7 @@ class FooterReader {
 struct TableFile {
   std::string_view name;  // for errors
   const std::map<std::string, Value>* values;  // see ParquetFile
+  const ParquetFieldIds* field_ids = nullptr;  // there too
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},

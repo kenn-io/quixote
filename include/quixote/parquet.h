@@ -33,6 +33,16 @@ QUIXOTE_EXPORT std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std:
     std::shared_ptr<const void> owner, std::string name = {});
 // Rows of one file, counted from 0. `end` is the first one behind them.
 struct RowRange { uint64_t begin, end; };
+// The field IDs of the table for the names in a file, such as one that was written before it came into the table.
+struct ParquetFieldIds {
+  // By the names that lead to a field: {"price"}, or {"address", "city"} for a field of a struct. The items of a
+  // list are its {"element"}, and a map has a {"key"} and a {"value"}, whatever the file calls them. A field that
+  // is not here is none of the table. Several old names can have one ID if a file has only one of them.
+  std::map<std::vector<std::string>, int32_t> by_name = {};
+  // False: only for a file that has no field ID at all, as with the name mapping of Iceberg.
+  // True: also for a file that has some, which do not count then, as with a mapping of DuckLake.
+  bool always = false;
+};
 // A file to scan: either a path or a file object.
 struct ParquetFile {
   std::string path = {};  // One file, taken as it is written here: no directory and no pattern.
@@ -44,6 +54,9 @@ struct ParquetFile {
   // By the name of a column of ParquetScanOptions: its value in all rows of this file, if the file does not have
   // the column. For example the value of a partition, which Hive and most Delta tables keep outside of the file.
   std::map<std::string, Value> values = {};
+  // Without them, a file that has no field IDs is an error if the columns of the table have some. Files can share
+  // them. If they find a column that `values` has too, `values` count, as in Iceberg.
+  std::shared_ptr<const ParquetFieldIds> field_ids = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
@@ -65,8 +78,8 @@ struct ParquetColumn {
 struct ParquetScanOptions {
   // The columns of the table, in its order. Empty: the columns of the first file, by name, as above.
   // - Either all have field IDs or none. With IDs, the name of a column in a file does not matter, and a file that
-  //   has no IDs is an error: a name could belong to a column that was dropped. Without IDs, no name may have
-  //   belonged to another column before.
+  //   has no IDs is an error: a name could belong to a column that was dropped. ParquetFile::field_ids can tell.
+  //   Without IDs, no name may have belonged to another column before.
   // - A file that has a column must have it with this type or a narrower one: an integer with fewer bits and as
   //   signed or unsigned, Float32 for Float64, or a decimal with fewer digits and the same scale.
   // - A struct, list or map must have the same fields inside, whose types can be narrower too. What a file calls

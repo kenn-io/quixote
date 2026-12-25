@@ -31,11 +31,12 @@ A row group or a long run of hidden rows is skipped without decoding. In a profi
 hidden rows out. The number of row groups and pages describes the file as it is.
 
 `ParquetScanOptions::columns` gives a scan the columns of a table. `TableColumns` finds
-them in each footer by field ID or by name (`FindColumns`). Everything that a file has
-stays with its partition: its names, encodings and whether a column can hold nulls. Only
-the schema of the scan is that of the table. A column that a file does not have is a
-`ConstantColumn`: a small chunk in memory with one dictionary entry and one run for each
-page, and with the statistics of its value. The rest of the scan does not know the
+them in each footer by field ID or by name (`FindColumns`). `ParquetFile::field_ids`
+gives the fields of a file their IDs by name first (`IdsByName`). Everything that a file
+has stays with its partition: its names, encodings and whether a column can hold nulls.
+Only the schema of the scan is that of the table. A column that a file does not have is
+a `ConstantColumn`: a small chunk in memory with one dictionary entry and one run for
+each page, and with the statistics of its value. The rest of the scan does not know the
 difference, except that a profile does not count these pages. If a file has narrower
 numbers than the table, `ValueEncoding::stored` is their width. The reader then widens
 each page or dictionary after it is decoded, and `FooterColumns` and the page index

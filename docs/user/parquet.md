@@ -103,6 +103,23 @@ inside it: a list has one for its items, and a map has one for its keys and one 
 If you leave out all IDs, the names find the columns. With `columns`, the list of files can be
 empty: the table has no rows then.
 
+Some files of such a table can have no IDs, because another program wrote them before they came
+into the table. The catalog knows what their names mean, and you pass that on with the file:
+
+```cpp
+auto ids = std::make_shared<const quixote::ParquetFieldIds>(
+    quixote::ParquetFieldIds{.by_name = {{{"id"}, 1}, {{"cost"}, 9}}});
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet"}, {.path = "from-spark.parquet", .field_ids = ids}}, {.columns = {
+    {.name = "id", .type = quixote::Type::Int64, .field_ids = {1}},
+    {.name = "price", .type = quixote::Type::Float64, .field_ids = {9}}}}));
+```
+
+This is the name mapping of Iceberg, and it only counts for files without any ID. A mapping of
+DuckLake also counts for files whose own IDs mean something else. Set `.always = true` for it.
+A field that is not in the mapping is no column of the table. The path of a field inside a
+struct has several names, such as `{"address", "city"}`.
+
 A column can be younger than a file. Say with `missing` which value the rows of such a file
 have. If the value is another one for each file, as with the partitions of Hive and of most
 Delta tables, give it with the file:

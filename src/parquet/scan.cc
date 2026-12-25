@@ -610,7 +610,7 @@ struct BoundMetadata {
       files.emplace_back(input->path(), input->version());
     }
     std::vector<TableFile> table_files;
-    if (table) for (size_t f = 0; f < files.size(); ++f) table_files.push_back({files[f].first, &inputs[f].values});
+    if (table) for (size_t f = 0; f < files.size(); ++f) table_files.push_back({files[f].first, &inputs[f].values, inputs[f].field_ids.get()});
     auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files);
     parts.reserve(inputs.size());
     if (table) data.schema = table->schema();
@@ -3081,9 +3081,12 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<M
 }
 std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shared_ptr<MemoryLedger> ledger,
     std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share, const TableColumns* table) {
-  const auto& [path, file, _, values] = files.front();
+  const auto& path = files.front().path;
+  const auto& file = files.front().file;
   if (!table && std::ranges::any_of(files, [](const auto& f) { return !f.values.empty(); }))
     throw EngineError(ErrorCode::Invalid, "ParquetFile::values needs the columns of the table in ParquetScanOptions");
+  if (!(table && table->by_id()) && std::ranges::any_of(files, [](const auto& f) { return f.field_ids != nullptr; }))
+    throw EngineError(ErrorCode::Invalid, "ParquetFile::field_ids needs ParquetColumn::field_ids in ParquetScanOptions");
   // A single file gives the scan its schema otherwise.
   const auto plan = files.size() > 1 || table ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table) :
       std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share);
@@ -3219,7 +3222,7 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
   const auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   std::vector<detail::parquet_scan::ScanFile> inputs;
   inputs.reserve(files.size());
-  for (auto& [path, file, hidden, values] : files) {
+  for (auto& [path, file, hidden, values, field_ids] : files) {
     if (path.empty() == !file)
       throw EngineError(ErrorCode::Invalid, "a ParquetFile needs either a path or a file");
     if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, "Parquet path contains null byte");
@@ -3227,6 +3230,7 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
     input.path = std::move(path);
     input.hidden = std::move(hidden);
     input.values = std::move(values);
+    input.field_ids = std::move(field_ids);
     if (!file) continue;
     // The runtime reports the bytes as imported for as long as the scan holds them.
     auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(file->owner), file->bytes);
