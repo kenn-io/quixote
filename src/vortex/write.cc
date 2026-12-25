@@ -92,7 +92,8 @@ class Writer final : public QuerySink {
     if (!finished_) return InvokeResult::Waiting;
     if (published_) return InvokeResult::Finished;
     in_flight_ = true;
-    query.StartIO(index, [this, &query] {
+    // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
+    query.StartPublish(index, [this, &query] {
       if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       sink_.Close();
       // Writing the footer can take a while; a cancellation or failure that

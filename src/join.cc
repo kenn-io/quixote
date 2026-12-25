@@ -3649,11 +3649,13 @@ class JoinState {
     // Freed after the lock and the wake, as above.
     std::optional<Batch> probed;
     std::unique_lock lock(mutex_);
-    if (finishing_) return output.finished ? InvokeResult::Finished : InvokeResult::Waiting;
+    if (ended_) return InvokeResult::Finished;
     // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
     if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
       output.limit_reached = true;
-      return FinishProbe(query, output, lock);
+      ended_ = true;
+      lock.unlock();
+      return FinishProbe(query, output);
     }
     auto& local = Local(index);
     // A right semi or anti join emits nothing while it probes. Its build rows
@@ -3703,7 +3705,10 @@ class JoinState {
       }
       if (tail_ && tail_position_ == matched_build_.size()) {
         if (!publisher_.Idle()) return leave(InvokeResult::Waiting);
-        return FinishProbe(query, output, lock);
+        // No other context uses the build side any more, or looks at it after this.
+        ended_ = true;
+        leave(InvokeResult::Finished);
+        return FinishProbe(query, output);
       }
       local.ordinal = publisher_.Assign(ordered);
       if (tail_) {
@@ -3766,23 +3771,28 @@ class JoinState {
     locals_.clear();
     built = true;
   }
-  // Called with mutex_ held once every probe range and every range of build
-  // rows has published its own buffers. Downstream joins can reuse the index
-  // and scratch.
-  InvokeResult FinishProbe(QueryState& query, OutputState& output, std::unique_lock<std::mutex>& lock) {
-    finishing_ = true;
-    // Freeing build rows can run host code or the cancel hook of a query. So it happens without a lock, and the others
-    // leave the state alone.
-    lock.unlock();
+  // Every probe range and every range of build rows has published its own buffers. Freeing the
+  // build side of a large join takes many milliseconds, and it can run host code or the cancel
+  // hook of a query. So this holds no lock meanwhile, and the next stage does not wait for it.
+  InvokeResult FinishProbe(QueryState& query, OutputState& output) {
+    const auto announce = [&] {
+      std::lock_guard lock(output.mutex);
+      output.finished = true;
+      output.Notify();
+    };
+    // What is not freed yet still counts against the query. So the next stage begins before that
+    // only if hardly any of the limit is in use. Else it could spill, or fail, for memory that it
+    // gets a moment later.
+    const auto& state = budget_->state();
+    const bool early = state->Available() >= state->limit - state->limit / 16;
+    if (early) {
+      announce();
+      query.Wake();
+    }
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
-    {
-      std::lock_guard out(output.mutex);
-      output.finished = true;
-      output.Notify();
-    }
-    query.Wake();
+    if (!early) announce();
     return InvokeResult::Finished;
   }
 
@@ -3966,6 +3976,8 @@ class JoinState {
   bool tail_ = false;
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  // Set under mutex_ when the join has published its last rows.
+  bool ended_ = false;
   bool filter_non_throwing_ = false;
   enum class BuildPhase : uint8_t {
     Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
@@ -3981,7 +3993,6 @@ class JoinState {
   std::atomic<size_t> membership_insert_tasks_{0}, next_membership_insert_{0}, completed_membership_insert_{0};
   std::atomic<size_t> filter_zero_tasks_{0}, next_filter_zero_{0}, completed_filter_zero_{0};
   std::atomic<size_t> filter_insert_tasks_{0}, next_filter_insert_{0}, completed_filter_insert_{0};
-  bool finishing_ = false;  // Guarded by mutex_. See FinishProbe.
   std::mutex mutex_;
   bool deferred_keys_ = false;
   bool filter_only_ = false;
