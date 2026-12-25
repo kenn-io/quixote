@@ -1346,6 +1346,13 @@ struct Shaped {
   std::shared_ptr<const Untyped> untyped;
 };
 bool HasNoType(const std::shared_ptr<const Untyped>& untyped) { return untyped && untyped->parts.empty(); }
+// The field of a struct, whatever the case of its name, or null.
+const Field* FieldNamed(const Type& type, std::string_view name) {
+  if (type.id() != TypeId::kStruct) return nullptr;
+  const auto folded = detail::FoldAscii(name);
+  for (const auto& field : type.fields()) if (detail::FoldAscii(field.name) == folded) return &field;
+  return nullptr;
+}
 std::shared_ptr<const Untyped> PartOf(const std::shared_ptr<const Untyped>& untyped, std::string_view name) {
   if (untyped)
     for (const auto& [part, shape] : untyped->parts)
@@ -1432,21 +1439,49 @@ void RecordUntypedParams(PlannerState& st, const std::shared_ptr<const Untyped>&
   }
 }
 
-// `expr` as a value of `type`, where the parts without a type are of the right one from the start. An
-// INTEGER that is NULL could not become a DATE. A cast on the way is not one that somebody wrote, since
+// The type `from` in which only the parts without a type have become those of `to`.
+Type ResolveUntyped(const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& to) {
+  detail::CheckStack();
+  if (!untyped) return from;
+  if (HasNoType(untyped)) return to;
+  if (from.is_list() && to.is_list()) {
+    const auto item = ResolveUntyped(from.value_field().type, PartOf(untyped, ""), to.value_field().type);
+    return from.offset_width() == 8 ? Type::LargeList(item) : Type::List(item);
+  }
+  if (from.id() != TypeId::kStruct || to.id() != TypeId::kStruct) return from;
+  std::vector<Field> fields(from.fields().begin(), from.fields().end());
+  for (auto& field : fields)
+    if (const auto same = FieldNamed(to, field.name)) field.type = ResolveUntyped(field.type, PartOf(untyped, field.name), same->type);
+  return Type::Struct(std::move(fields));
+}
+
+// `expr`, a value of type `from`, as one of `type`, where the parts without a type are of the right one from the
+// start. An INTEGER that is NULL could not become a DATE. A cast on the way is not one that somebody wrote, since
 // that would have given all parts a type.
-Expr CastUntyped(const Expr& expr, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
+Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const Untyped>& untyped, const Type& type, bool try_cast) {
   detail::CheckStack();
   if (HasNoType(untyped)) return RewriteUntypedNullExpr(expr, type);
   const auto cast = [&](const Expr& value) { return detail::ExprAccess::RoundingCast(value, type, try_cast); };
   if (!untyped) return cast(expr);
   const auto& node = detail::ExprAccess::Get(expr);
-  const auto same = [&](const Expr& value) { return CastUntyped(value, untyped, type, try_cast); };
+  const auto same = [&](const Expr& value) { return CastUntyped(value, from, untyped, type, try_cast); };
   const auto child = [&](const auto& of) { return same(detail::ExprAccess::Make(*of)); };
   switch (node.op) {
     case detail::Op::TypedNull: return LitNull(type);
     case detail::Op::Cast: return child(node.left);
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
+    case detail::Op::ListElement:
+      return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(from), UntypedPart("", untyped), Type::List(type), try_cast)
+          .ListElement(node.value);
+    case detail::Op::Greatest: case detail::Op::Least: case detail::Op::NullIf: {
+      // These compare the values. So the parts that have a type keep it until then: 9 is less than 10, but '9' is not.
+      const auto known = ResolveUntyped(from, untyped, type);
+      const auto side = [&](const auto& of) { return CastUntyped(detail::ExprAccess::Make(*of), from, untyped, known, try_cast); };
+      const auto value = node.op == detail::Op::Greatest ? Greatest({side(node.left), side(node.right)})
+                       : node.op == detail::Op::Least    ? Least({side(node.left), side(node.right)})
+                                                         : NullIf(side(node.left), side(node.right));
+      return known == type ? value : cast(value);
+    }
     case detail::Op::IfElse: return IfElse(detail::ExprAccess::Make(*node.left), child(node.right), child(node.otherwise));
     case detail::Op::SimpleCase: {
       std::vector<Expr> arms;
@@ -1459,16 +1494,17 @@ Expr CastUntyped(const Expr& expr, const std::shared_ptr<const Untyped>& untyped
     case detail::Op::ListPack: {
       if (!type.is_list()) return cast(expr);
       std::vector<Expr> items;
-      for (const auto& [_, value] : node.fields) items.push_back(CastUntyped(detail::ExprAccess::Share(value), PartOf(untyped, ""), type.value_field().type, try_cast));
+      for (const auto& [_, value] : node.fields) items.push_back(CastUntyped(detail::ExprAccess::Share(value), from.value_field().type, PartOf(untyped, ""), type.value_field().type, try_cast));
       return cast(ListPack(std::move(items)));
     }
     case detail::Op::StructPack: {
       if (type.id() != TypeId::kStruct) return cast(expr);
       std::vector<std::pair<std::string, Expr>> fields;
       for (const auto& [name, value] : node.fields) fields.emplace_back(name, detail::ExprAccess::Share(value));
-      for (auto& [name, value] : fields)
-        for (const auto& field : type.fields())
-          if (detail::FoldAscii(field.name) == detail::FoldAscii(name)) value = CastUntyped(value, PartOf(untyped, name), field.type, try_cast);
+      for (auto& [name, value] : fields) {
+        const auto own = FieldNamed(from, name), to = FieldNamed(type, name);
+        if (own && to) value = CastUntyped(value, own->type, PartOf(untyped, name), to->type, try_cast);
+      }
       return cast(StructPack(std::move(fields)));
     }
     default: return cast(expr);
@@ -1595,7 +1631,7 @@ BoundVal CastTo(PlannerState& st, BoundVal val, Type target, Position pos, bool 
   RecordParamType(st, val, target);
   if (val.untyped_parts && !val.is_untyped_null && target.is_nested()) {
     RecordUntypedParams(st, val.untyped_parts, target);
-    return {CastUntyped(val.expr, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
+    return {CastUntyped(val.expr, val.type, val.untyped_parts, target, try_cast), target, false, nullptr, {}, val.has_param};
   }
   if (val.is_untyped_null) {
     return FoldConstantVal(
@@ -1667,6 +1703,28 @@ bool QuotedStringCoercesTo(const Type& t) {
          t == Type::Boolean || t.is_binary();
 }
 
+// An element of a list, from zero on, or from the end.
+static BoundVal ListItem(const BoundVal& list, int64_t index) {
+  const auto type = list.type.value_field().type;
+  auto open = PartOf(list.untyped_parts, "");
+  // All elements are NULL without a type, so this one is too.
+  if (HasNoType(open) && open->params.empty()) return {LitNull(Type::Int32), Type::Int32, true, nullptr};
+  return {list.expr.ListElement(index), type, false, nullptr, {}, false, type.is_nested() ? std::move(open) : nullptr};
+}
+
+// The type that the values compared with this one can expect. None if it, or a part of it, takes its type from them.
+static std::optional<Type> TypeForOthers(const BoundVal& v) {
+  if (v.is_untyped_null || v.untyped_parts || IsQuotedStringLiteral(v)) return std::nullopt;
+  return v.type;
+}
+
+// The parts that have no type in either of two values, once both have one type.
+static std::shared_ptr<const Untyped> CommonUntyped(const BoundVal& a, const BoundVal& b, Position pos) {
+  std::shared_ptr<const Untyped> parts;
+  if (a.type.is_nested() || b.type.is_nested()) (void)CommonResultType(std::array<std::pair<const BoundVal*, Position>, 2>{{{&a, pos}, {&b, pos}}}, &parts);
+  return parts;
+}
+
 std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
@@ -1698,6 +1756,10 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 void RequireSameFields(const Type& a, const Type& b, Position pos) {
   detail::CheckStack();
   if (a.is_list() && b.is_list()) return RequireSameFields(a.value_field().type, b.value_field().type, pos);
+  if (a.id() == TypeId::kMap && b.id() == TypeId::kMap) {
+    RequireSameFields(a.key_field().type, b.key_field().type, pos);
+    return RequireSameFields(a.item_field().type, b.item_field().type, pos);
+  }
   if (a.id() != TypeId::kStruct || b.id() != TypeId::kStruct) return;
   const auto check = [&](const Type& in, const Type& from) {
     for (const auto& field : from.fields()) {
@@ -2978,6 +3040,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         Expr res = ticks->Between(ast.flag2);
         return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
       }
+      // Lists and structs are compared in one type, in which the parts of [] and NULL without one take that of the others.
+      if (std::ranges::any_of(ops, [](const auto& op) { return !op.is_untyped_null && op.type.is_nested(); })) {
+        std::vector<std::pair<const BoundVal*, Position>> vals;
+        for (const auto& op : ops) {
+          if (!op.is_untyped_null && !vals.empty()) RequireSameFields(vals.front().first->type, op.type, ast.pos);
+          if (!op.is_untyped_null) vals.emplace_back(&op, ast.pos);
+        }
+        const auto common = *CommonResultType(vals);
+        for (auto& op : ops) op = CoerceTo(st, std::move(op), common, ast.pos);
+        Expr res = detail::ExprAccess::Between(std::move(ops[0].expr), std::move(ops[1].expr), std::move(ops[2].expr), ast.flag2);
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
+      }
       NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
@@ -3075,9 +3149,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         std::vector<std::vector<BoundVal>> col_items(arity);
         for (size_t j = 0; j < arity; ++j) {
           probes.push_back(BindExpr(st, ast.args[0].args[j], cols, group_env, windows));
-          const std::optional<Type> hint =
-              (!probes[j].is_untyped_null && !IsQuotedStringLiteral(probes[j]))
-                  ? std::optional<Type>(probes[j].type) : std::nullopt;
+          const auto hint = TypeForOthers(probes[j]);
           col_items[j].reserve(n_items);
           for (size_t i = 1; i < ast.args.size(); ++i) {
             col_items[j].push_back(BindExpr(st, ast.args[i].args[j], cols, group_env, windows, hint));
@@ -3106,8 +3178,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {LitNull(Type::Boolean), Type::Boolean, false, nullptr};
       }
       // Do not lock bare NULLs or quoted literals to a quoted string probe's Utf8 before seeing all items.
-      const std::optional<Type> hint =
-          (!probe.is_untyped_null && !IsQuotedStringLiteral(probe)) ? std::optional<Type>(probe.type) : std::nullopt;
+      const auto hint = TypeForOthers(probe);
       std::vector<BoundVal> items;
       items.reserve(ast.args.size() - 1);
       for (size_t i = 1; i < ast.args.size(); ++i) {
@@ -3160,9 +3231,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       size_t idx = 0;
       if (simple) {
         auto operand = BindExpr(st, ast.args[idx++], cols, group_env, windows);
-        const std::optional<Type> when_hint =
-            (!operand.is_untyped_null && !IsQuotedStringLiteral(operand))
-                ? std::optional<Type>(operand.type) : std::nullopt;
+        const auto when_hint = TypeForOthers(operand);
         std::vector<BoundVal> when_vals, then_vals;
         std::vector<Position> then_pos;
         while (idx + 1 < ast.args.size()) {
@@ -3270,7 +3339,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const int64_t idx = RequireConstInt(ast.args[1], "list subscript");
         if (idx == 0) return {LitNull(container.type.value_field().type), container.type.value_field().type, false, nullptr};
         const int64_t zero_based = idx > 0 ? idx - 1 : idx;
-        return {container.expr.ListElement(zero_based), container.type.value_field().type, false, nullptr};
+        return ListItem(container, zero_based);
       }
       if (container.type.is_text()) {
         const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
@@ -3444,8 +3513,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
           b = CoerceTo(st, std::move(b), *expected_type, ast.args[1].pos);
         }
+        if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, ast.pos);
+        auto parts = CommonUntyped(a, b, ast.pos);
         auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
-        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
+        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params), false, std::move(parts)};
       }();
       if (fn == "if" || fn == "iff") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3) Fail(ast.pos, (fn == "if" ? "IF" : "IFF") + std::string(" requires 3 arguments"));
@@ -3465,8 +3536,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           t = CoerceTo(st, std::move(t), *expected_type, ast.args[1].pos);
           e = CoerceTo(st, std::move(e), *expected_type, ast.args[2].pos);
         }
+        auto parts = CommonUntyped(t, e, ast.pos);
         auto [tu, eu] = UnifyPair(st, std::move(t), std::move(e), ast.pos);
-        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, untyped, nullptr, std::move(untyped_params)};
+        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, untyped, nullptr, std::move(untyped_params), false, std::move(parts)};
       }();
 
       // Math functions
@@ -3974,15 +4046,18 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         const int64_t idx = RequireConstInt(ast.args[1], fn + " index");
         if (idx == 0) return {LitNull(l.type.value_field().type), l.type.value_field().type, false, nullptr};
-        return {l.expr.ListElement(idx > 0 ? idx - 1 : idx), l.type.value_field().type, false, nullptr};
+        return ListItem(l, idx > 0 ? idx - 1 : idx);
       }();
       if (fn == "list_contains" || fn == "array_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
-        const Type et = l.type.value_field().type;
-        auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, et);
+        // The elements of [] and [NULL] have the type of the value.
+        const bool open = HasNoType(PartOf(l.untyped_parts, ""));
+        auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
         if (needle.is_untyped_null) return {l.expr.ListContains(std::nullopt), Type::Boolean, false, nullptr};
+        if (open) l = CoerceTo(st, std::move(l), Type::List(needle.type), ast.args[0].pos);
+        const Type et = l.type.value_field().type;
         needle = CoerceTo(st, std::move(needle), et, ast.args[1].pos);
         return {l.expr.ListContains(std::move(needle.expr)), Type::Boolean, false, nullptr};
       }();

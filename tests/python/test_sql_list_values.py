@@ -56,6 +56,15 @@ def expect_duckdb(session, duck, sql):
     "[1, 2]::VARCHAR[]", "['2024-01-01']::DATE[]", "[]::DATE[]", "[NULL]::STRUCT(a DATE)[]", "[[], [NULL]]::DATE[][]", "{'a': []}::STRUCT(a BLOB[])", "{'a': NULL, 'b': [NULL]}::STRUCT(b DATE[], a INTEGER[])",
     "[{'a': NULL}, {'b': 1}]::STRUCT(a DATE, b VARCHAR)[]", "TRY_CAST(['1', 'x'] AS INTEGER[])", "TRY_CAST([{'a': NULL, 'b': 'x'}] AS STRUCT(a DATE, b INTEGER)[])", "coalesce([NULL], [])::DATE[]",
     "(CASE WHEN true THEN [NULL] ELSE [] END)::DATE[]",
+    # What has no type yet gets one from outside, also through these. They compare 10 and 9 as numbers before that.
+    "greatest([], [])::DATE[]", "least([NULL], [])::DATE[]", "coalesce(greatest([], []), ['x'])",
+    "greatest({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "nullif({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)",
+    "if(true, [], [])::DATE[]", "coalesce(if(true, [], []), ['x'])", "coalesce(if(false, [1], []), [2.5])",
+    "nullif([NULL], [])::DATE[]", "coalesce(nullif([], []), ['x'])", "coalesce(nullif([], [NULL]), ['x'])", "coalesce([[]][1], ['x'])", "coalesce(list_element([[NULL]], -1), ['x'])", "coalesce([NULL, NULL][2], ['x'])", "coalesce([][1], 'x')",
+    "list_contains([], 'x')", "list_contains([NULL], 'x')", "list_contains([], DATE '2024-01-01')", "list_contains([1], 1.0)", "list_contains([], NULL)",
+    "[] BETWEEN ['a'] AND ['z']", "['b'] BETWEEN [] AND ['z']", "['b'] BETWEEN ['a'] AND [NULL]", "[1] BETWEEN [0.5] AND [2]", "[2] NOT BETWEEN [] AND [1]", "NULL BETWEEN [1] AND [2]",
+    "[] IN (['', NULL], ['b'])", "[NULL] IN (['b'], [NULL])", "{'x': '', 'y': NULL} IN ({'x': NULL, 'y': NULL}, {'x': '', 'y': [1]})", "([], 1) IN ((['a'], 1), ([], 1))", "CASE [NULL] WHEN ['a'] THEN 1 WHEN [NULL] THEN 2 END",
+    "[NULL] BETWEEN [] AND []", "{'a': 1} BETWEEN {'a': 0} AND {'a': 5}",
 ])
 def test_sql_list_and_struct_values(session, duck, value):
     expect_duckdb(session, duck, f"SELECT {value} AS v")
@@ -108,10 +117,20 @@ def test_sql_insert_list_and_struct_values(session, duck):
     ("SELECT [i / 0, 10 // (i - 1)] FROM t", ValueError, "division"), ("SELECT CASE WHEN false THEN [1 // 0] ELSE [CAST(s AS INTEGER)] END FROM t", ValueError, "cannot be converted to int32"),
     # A comparison asks for the same fields on both sides. DuckDB gives NULL to the others.
     ("SELECT {'a': 1} = {'b': 1}", TypeError, "only one of the compared structs has a field"), ("SELECT st = {'a': 1} FROM t", TypeError, "has a field 'b'"), ("SELECT [{'a': 1}] IN ([{'a': 1, 'c': 2}])", TypeError, "has a field 'c'"),
+    ("SELECT nullif({'a': NULL}, {'b': NULL})", TypeError, "has a field 'b'"), ("SELECT {'a': 1} BETWEEN {'b': 0} AND {'a': 5}", TypeError, "has a field 'b'"),
 ])
 def test_sql_list_and_struct_value_errors(session, sql, error, message):
     with pytest.raises(error, match=message):
         session.sql(sql).collect()
+
+
+def test_maps_of_structs_are_compared_by_the_same_fields(session):
+    kind = lambda name: pa.map_(pa.string(), pa.struct([(name, pa.int32())]))
+    session.register("maps", pa.table({"m": pa.array([[("k", {"a": None})]], kind("a")), "n": pa.array([[("k", {"b": None})]], kind("b"))}))
+    assert pa.table(session.sql("SELECT m = m AS x FROM maps").collect())["x"].to_pylist() == [True]
+    for sql in ("SELECT m = n FROM maps", "SELECT nullif(m, n) FROM maps", "SELECT m < n FROM maps"):
+        with pytest.raises(TypeError, match="only one of the compared structs has a field"):
+            session.sql(sql).collect()
 
 
 @pytest.mark.parametrize("text", ["[" * 60 + "1" + "]" * 60, "[" * 5000, "{'a': " * 60 + "1" + "}" * 60, "{'a': " * 5000])
