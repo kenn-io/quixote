@@ -2189,8 +2189,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // A stage over a table, a source or another stage that computes texts or nested values, or copies them. Long ones
   // make a batch of the usual number of rows very large, and every context makes one. The same query would then work
   // with few contexts and fail with many. So a context takes a whole batch only while all that they are making fits
-  // into a quarter of the memory that is free. Beyond that it takes what fits into its share: all shares together are a
-  // quarter of the limit. The blocks that texts are built in can be half empty, so that can be twice as much.
+  // into three quarters of the memory that is free. What a batch has made so far is counted twice then, as made and as
+  // no longer free, so the rest is there for blocks that are half empty and for wrong guesses. Beyond that a context
+  // takes what fits into its share: all shares together are a quarter of the limit.
   struct LongTexts {
     std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
@@ -2304,7 +2305,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       input = static_cast<double>(InputBytes(*current_, position_, count));
       return texts_->Guess(input, static_cast<double>(count));
     };
-    const auto free = static_cast<double>(budget_->state()->Available()) / 4;
+    const auto free = static_cast<double>(budget_->state()->Available()) * 0.75;
     const auto fits = [&](double bytes) { return bytes <= share || others + bytes <= free; };
     const auto all = count;
     auto bytes = guess();
