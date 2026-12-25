@@ -145,6 +145,17 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
   return std::exchange(entries_, EmptyVersion());
 }
 
+namespace {
+// The first `kept` batches of a table, and others behind them.
+Table WithBatches(const Table& table, size_t kept, std::span<const Batch> others) {
+  std::pmr::vector<Batch> batches(std::pmr::new_delete_resource());
+  batches.reserve(kept + others.size());
+  batches.insert(batches.end(), table.batches().begin(), table.batches().begin() + static_cast<std::ptrdiff_t>(kept));
+  batches.insert(batches.end(), others.begin(), others.end());
+  return MakeTable(table.schema(), {}, std::move(batches), kept);
+}
+}  // namespace
+
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode,
                                                            const std::function<bool()>& cancelled,
@@ -184,29 +195,16 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   const auto& lhs = existing->table.schema();
   const auto& rhs = data.schema();
   if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
-  Schema merged = lhs;
   for (size_t i = 0; i < lhs.fields.size(); ++i) {
     // The stored batches keep their schema, so nullable data cannot join a non-null column.
     if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type ||
         (rhs.fields[i].nullable && !lhs.fields[i].nullable))
       return IngestStatus::SchemaMismatch;
   }
-  std::vector<Batch> combined;
-  combined.reserve(existing->table.batches().size() + data.batches().size());
-  for (const auto& b : existing->table.batches()) combined.push_back(b);
-  for (const auto& b : data.batches()) combined.push_back(b);
-  return publish(Table::FromBatches(std::move(merged), std::move(combined)));
+  return publish(WithBatches(existing->table, existing->table.batches().size(), data.batches()));
 }
 
 namespace {
-// Whether rows of the second table can stand in the first one. Its batches keep their schema, so nullable data cannot
-// join a column that has no nulls.
-bool CanAppend(const Schema& table, const Schema& rows) {
-  return std::ranges::equal(table.fields, rows.fields, [](const Field& a, const Field& b) {
-    return a.name == b.name && a.type == b.type && (a.nullable || !b.nullable);
-  });
-}
-
 // The batches of `table` and the rows of `added` behind them. A few rows join the batches before them that are not
 // larger, as one new batch. So with one row at a time, sizes grow as in 1, 2, 4 and so on: each row is copied once for
 // each doubling, and the table has few batches, which queries read faster. A batch that has enough rows or bytes for
@@ -232,7 +230,7 @@ std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, con
   while (kept && stored[kept - 1].num_rows() <= rows && fits(stored[kept - 1])) --kept;
   if (rows && kept == stored.size() && added.batches().size() == 1) return {};
 
-  std::vector<Batch> batches(stored.begin(), stored.begin() + static_cast<std::ptrdiff_t>(kept));
+  std::vector<Batch> joined;
   if (rows) {
     std::vector<Batch> small(stored.begin() + static_cast<std::ptrdiff_t>(kept), stored.end());
     small.insert(small.end(), added.batches().begin(), added.batches().end());
@@ -251,10 +249,10 @@ std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, con
     order.reserve(rows);
     for (size_t b = 0; b < small.size(); ++b)
       for (uint64_t row = 0; row < small[b].num_rows(); ++row) order.push_back({b, row});
-    batches.push_back(MaterializeRows(budget, &scratch, schema, small, order));
-    ExportBatch(batches.back());
+    joined.push_back(MaterializeRows(budget, &scratch, schema, small, order));
+    ExportBatch(joined.back());
   }
-  return Table::FromBatches(schema, std::move(batches));
+  return WithBatches(table, kept, joined);
 }
 }  // namespace
 
@@ -372,7 +370,7 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
   if (ledger_ && (mode == DatabaseCatalog::IngestMode::Append || mode == DatabaseCatalog::IngestMode::CreateAppend)) {
     stored = target.Lookup(schema, name);
     const auto* existing = stored ? std::get_if<TableCatalogEntry>(&stored->payload) : nullptr;
-    if (existing && CanAppend(existing->table.schema(), data.schema())) {
+    if (existing && existing->table.schema() == data.schema()) {
       try {
         if (auto table = AppendRows(ledger_, existing->table, data))
           appended = DatabaseCatalog::Appended{stored->version, std::move(*table)};
@@ -383,7 +381,8 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
   }
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired,
+  // `data` stays here until the lock is released, because its memory can be the host's.
+  return target.IngestTable(std::move(schema), std::move(name), data, mode, cancelled, &retired,
                             appended ? &*appended : nullptr);
 }
 
