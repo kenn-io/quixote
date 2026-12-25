@@ -233,16 +233,19 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
 int64_t ValidateOffsets(const Column& column, uint64_t end, bool list) {
   const auto* offsets = column.offsets.data();
   auto validate = [&]<class Offset>() {
-    auto previous = LoadOffset<Offset>(offsets, column.offset);
-    if (previous < 0)
+    if (LoadOffset<Offset>(offsets, column.offset) < 0)
       throw EngineError(ErrorCode::Invalid, list ? "negative list offset" : "negative UTF-8 offset");
+    // While no offset is negative, the difference of two is negative only if they descend. Without a branch for each
+    // row, compilers make vector code of this.
+    using Bits = std::make_unsigned_t<Offset>;
+    Bits wrong = 0;
     for (auto i = column.offset; i < end; ++i) {
-      const auto next = LoadOffset<Offset>(offsets, i + 1);
-      if (next < previous)
-        throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
-      previous = next;
+      const auto next = static_cast<Bits>(LoadOffset<Offset>(offsets, i + 1));
+      wrong |= next | (next - static_cast<Bits>(LoadOffset<Offset>(offsets, i)));
     }
-    return previous;
+    if (static_cast<Offset>(wrong) < 0)
+      throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
+    return LoadOffset<Offset>(offsets, end);
   };
   return column.offset_width == 8 ? validate.operator()<int64_t>() : validate.operator()<int32_t>();
 }
@@ -438,6 +441,9 @@ std::span<const Column> Columns(const Batch& batch) { return BatchAccess::Get(ba
 bool Column::ChargedTo(const QueryBudget& budget) const {
   return values.ChargedTo(budget) && validity.ChargedTo(budget) && offsets.ChargedTo(budget) &&
          (!children || std::ranges::all_of(children->columns, [&](const Column& c) { return c.ChargedTo(budget); }));
+}
+bool IsForeign(const Batch& batch, const QueryBudget& budget) {
+  return !std::ranges::all_of(Columns(batch), [&](const Column& c) { return c.ChargedTo(budget); });
 }
 void RequireCanonicalBatch(const Batch& batch) {
   for (const auto& column : Columns(batch))

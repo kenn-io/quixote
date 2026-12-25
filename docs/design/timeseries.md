@@ -53,3 +53,18 @@ of a row can lie far from it.
 
 The right input must fit into the memory limit of the query. It cannot spill yet.
 Imported Arrow data does not count towards the limit, as in other joins.
+
+## Window join
+
+`Query::WindowJoin` uses the same index and the same schedule, `SeriesProbe`. For
+each left row it searches two positions instead of one, the start and the end of a
+range. The functions are those of `ORDER BY` windows with a frame:
+`RangeFunctions` hands them these ranges in place of frames. So each range costs
+what differs from the one before it, and a minimum or a floating-point sum is
+never undone.
+
+The functions read their columns by position. If the index had to distribute the
+rows, the columns are put into that order once, before the first left row.
+
+In the plan the right input has one column for each function, followed by the keys
+and the time. Column pruning can therefore drop a function with its column.
