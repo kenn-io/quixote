@@ -107,7 +107,8 @@ int main() {
     CHECK(Try(session, expression).safe);
   // Other letters of UPPER and LOWER can take more bytes, a literal can have a part for each row, and the rest
   // fails for some values.
-  for (const char* expression : {"upper(a_s)", "lower(a_s)", "a_s || b_s", "substring('text', a_i)", "a_l // b_l", "a_l % b_l", "a_l // 0", "abs(a_l)",
+  for (const char* expression : {"upper(a_s)", "lower(a_s)", "a_s || b_s", "substring('text', a_i)", "trim(CASE WHEN a_i > 0 THEN 'text' ELSE a_s END)", "left(nullif(a_s, 'x'), 2)",
+                                 "a_l // b_l", "a_l % b_l", "a_l // 0", "abs(a_l)",
                                  "a_m + b_m", "a_m * b_m", "CAST(a_l AS INTEGER)", "CAST(a_ul AS BIGINT)", "CAST(a_l AS DECIMAL(18, 0))",
                                  "CAST(a_m AS DECIMAL(12, 2))", "CAST(a_d AS BIGINT)", "CAST(a_s AS INTEGER)", "1 + CAST(a_s AS INTEGER)",
                                  "left(a_s, a_l // b_l)"})

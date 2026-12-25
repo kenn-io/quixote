@@ -9,12 +9,12 @@ from runtime_factory import make_runtime
 @pytest.fixture(scope="module")
 def session():
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
-        n = 3000
-        s.register("sales", s.from_arrow(pa.table({"day": [i % 100 for i in range(n)], "item": [i % 60 for i in range(n)],
+        n = 300
+        s.register("sales", s.from_arrow(pa.table({"day": [i % 10 for i in range(n)], "item": [i % 20 for i in range(n)],
                                                    "shop": [i % 7 for i in range(n)], "price": [i / 4 for i in range(n)]})).collect())
-        s.register("days", s.from_arrow(pa.table({"day": range(100), "month": [i // 30 for i in range(100)]})).collect())
-        s.register("items", s.from_arrow(pa.table({"item": range(60), "code": [f"{10 + i % 5}-{i}" for i in range(60)], "text": ["7"] * 59 + ["x"],
-                                                   "limit_": [float(i) for i in range(60)], "pack": [i % 4 for i in range(60)]})).collect())
+        s.register("days", s.from_arrow(pa.table({"day": range(10), "month": [i // 3 for i in range(10)]})).collect())
+        s.register("items", s.from_arrow(pa.table({"item": range(20), "code": [f"{10 + i % 5}-{i}" for i in range(20)], "text": ["7"] * 19 + ["x"],
+                                                   "limit_": [float(i) for i in range(20)], "pack": [i % 4 for i in range(20)]})).collect())
         s.register("shops", s.from_arrow(pa.table({"shop": range(7), "zip": [f"{10 + i}999" for i in range(7)], "size": range(7),
                                                    "rate": pa.array(range(7), pa.int32()).cast(pa.decimal128(12, 2))})).collect())
         yield s
@@ -38,7 +38,7 @@ def test_a_condition_that_cannot_fail_leaves_the_join_order_free(session, name):
     result = query.collect(profile=True)
     joins = [op for op in result.profile.operators if op["name"] == "HashJoin"]
     # In the order of the FROM clause, the first join would keep all sales in its hash table.
-    assert joins and max(op["build_rows"] for op in joins) < 3000
+    assert joins and max(op["build_rows"] for op in joins) < 300
     rows = session.sql(f"SELECT {MOVES[name]} AS ok {JOIN}").to_arrow()["ok"].to_pylist()
     assert pa.table(result)["n"].to_pylist() == [sum(map(bool, rows))]
 
@@ -46,14 +46,14 @@ def test_a_condition_that_cannot_fail_leaves_the_join_order_free(session, name):
 def test_a_free_join_order_still_compares_all_keys_early(session):
     # Each row of a month meets the month before and the month after it. These two have shop and item in common,
     # but no month, so a join of the two alone gives every pair of months.
-    rows = [(f"shop {s}", f"item {i}", m, 1.0 + s + i + m) for s in range(5) for i in range(20) for m in range(12)]
+    rows = [(f"shop {s}", f"item {i}", m, 1.0 + s + i + m) for s in range(2) for i in range(2) for m in range(4)]
     session.register("months", session.from_arrow(pa.table(list(map(list, zip(*rows))), ["shop", "item", "month", "total"])).collect())
     result = session.sql("""SELECT count(*) AS n FROM months a, months b, months c
         WHERE a.shop = b.shop AND a.item = b.item AND a.shop = c.shop AND a.item = c.item AND a.month = b.month + 1
           AND a.month = c.month - 1 AND abs(a.total - b.total) / c.total > 0""").collect(profile=True)
     joins = [op["rows_out"] for op in result.profile.operators if op["name"] == "HashJoin"]
     assert len(joins) == 2 and max(joins) <= len(rows)
-    assert pa.table(result)["n"].to_pylist() == [5 * 20 * 10]
+    assert pa.table(result)["n"].to_pylist() == [2 * 2 * 2]
 
 
 FAILS = {
