@@ -227,25 +227,73 @@ void Shred(const Field& field, const Column& column, uint64_t row, std::span<con
   } else Shred(next, values, pos, path.subspan(1), def, rep_depth, rep, emit);
 }
 
+// Levels are not compressed. So equal ones become a run if that saves more than its five bytes and the header of what
+// follows it, or if there is nothing else.
+constexpr size_t kLeastRunBits = 64;
+
 void EncodeLevels(Bytes& out, std::span<const uint8_t> values, unsigned maximum) {
   if (!maximum) return;
   const unsigned width = std::bit_width(maximum);
-  const auto groups = (values.size() + 7) / 8;
-  Varint(out, groups * 2 + 1);
-  size_t bit = out.size() * 8;
-  out.resize(out.size() + groups * width, std::byte{});
-  for (auto value : values) {
-    const auto word = uint32_t(value) << (bit % 8);
-    out[bit / 8] |= std::byte(word);
-    if (bit % 8 + width > 8) out[bit / 8 + 1] |= std::byte(word >> 8);
-    bit += width;
+  size_t begin = 0;  // Of the values that are not written yet.
+  const auto pack = [&](size_t end) {
+    if (begin == end) return;
+    const auto groups = (end - begin + 7) / 8;
+    Varint(out, groups * 2 + 1);
+    size_t bit = out.size() * 8;
+    out.resize(out.size() + groups * width, std::byte{});
+    for (auto value : values.subspan(begin, end - begin)) {
+      const auto word = uint32_t(value) << (bit % 8);
+      out[bit / 8] |= std::byte(word);
+      if (bit % 8 + width > 8) out[bit / 8 + 1] |= std::byte(word >> 8);
+      bit += width;
+    }
+  };
+  for (size_t i = 0, end; i < values.size(); i = end) {
+    for (end = i + 1; end < values.size() && values[end] == values[i];) ++end;
+    // Packed values come in groups of eight, so the first ones of the run can belong to those before it.
+    const auto from = begin + (i - begin + 7) / 8 * 8;
+    if (end > from && ((end - from) * width >= kLeastRunBits || (!i && end == values.size()))) {
+      pack(from);
+      Varint(out, (end - from) * 2);
+      out.push_back(std::byte(values[i]));
+      begin = end;
+    }
   }
+  pack(values.size());
+}
+
+// The same for levels of one bit, which are packed already.
+void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
+  const auto at = [&](size_t i) {
+    // The bits behind the last level are zero. They must not end a run of ones.
+    const auto rest = 8 * (i + 1) > count ? count % 8 : 0;
+    return rest && bits[i] == std::byte((1u << rest) - 1) ? std::byte{0xff} : bits[i];
+  };
+  size_t begin = 0;
+  const auto pack = [&](size_t end) {
+    if (begin == end) return;
+    Varint(out, (end - begin) * 2 + 1);
+    out.insert(out.end(), bits.begin() + begin, bits.begin() + end);
+  };
+  for (size_t i = 0, end; i < bits.size(); i = end) {
+    const auto value = at(i);
+    end = i + 1;
+    if (value != std::byte{0} && value != std::byte{0xff}) continue;
+    while (end < bits.size() && at(end) == value) ++end;
+    if ((end - i) * 8 >= kLeastRunBits || (!i && end == bits.size())) {
+      pack(i);
+      Varint(out, (std::min(end * 8, count) - i * 8) * 2);
+      out.push_back(value & std::byte{1});
+      begin = end;
+    }
+  }
+  pack(bits.size());
 }
 class ColumnEncoder {
  public:
   using allocator_type = std::pmr::polymorphic_allocator<std::byte>;
   explicit ColumnEncoder(allocator_type allocator)
-      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), chunk_bound_bytes(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), encoded_(allocator),
+      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), chunk_bound_bytes(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), runs_(allocator), encoded_(allocator),
         compressor_(allocator.resource()) {}
   void Start(std::size_t index) {
     chunk_size = 0;
@@ -709,6 +757,12 @@ class ColumnEncoder {
 
   bool FinishPage(uint64_t rows, size_t count, size_t valid_rows, ValueEncoding encoding,
                   std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch, size_t split_width = 0, size_t repetition_bytes = 0, uint32_t logical_rows = 0) {
+    if (!logical_rows && !levels_.empty()) {
+      const auto bytes = (count + 7) / 8;
+      runs_.clear();
+      AppendBitRuns(runs_, std::span(levels_).last(bytes), count);
+      levels_.swap(runs_);
+    }
     if (levels_.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels_.size())
       throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
@@ -768,7 +822,7 @@ class ColumnEncoder {
   int64_t level_count = 0;
  private:
   size_t source_index_ = 0;
-  Bytes raw_, levels_, encoded_;
+  Bytes raw_, levels_, runs_, encoded_;
   Compressor compressor_;
   std::shared_ptr<WriteDictionary> dictionary_;
   uint64_t column_rows_ = 0, slice_offset_ = 0;

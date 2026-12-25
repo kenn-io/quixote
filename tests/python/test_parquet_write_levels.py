@@ -1,0 +1,152 @@
+"""How small Quixote writes what is there besides the values, and integers in order. Every file is read by PyArrow, DuckDB and Quixote."""
+import datetime
+import os
+import random
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+
+pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
+                                reason="requires the optional Parquet component")
+
+# Whether row i of n is there. Runs begin and end inside and at the ends of groups of eight, and just reach 64 values or not.
+NULLS = {
+    "none": lambda i, n: True,
+    "all": lambda i, n: False,
+    "every other": lambda i, n: i % 2 == 0,
+    "one in the middle": lambda i, n: i != n // 2,
+    "only one": lambda i, n: i == n // 2,
+    "first half": lambda i, n: i >= n // 2,
+    "blocks of 64": lambda i, n: i // 64 % 2 == 0,
+    "blocks of 63": lambda i, n: i // 63 % 2 == 0,
+    "blocks of 75": lambda i, n: i // 75 % 2 == 1,
+    "a few, then none": lambda i, n: i > 20 or i % 3 == 0,
+}
+SIZES = [1, 7, 8, 9, 63, 64, 65, 200, 1003]
+
+
+def write(path, table, **options):
+    with qe.Session() as session:
+        session.sql("SELECT * FROM t", tables={"t": table}).write_parquet(path, **options)
+    return pq.ParquetFile(path)
+
+
+def check(path, table):
+    """All three readers find the rows of the table."""
+    assert pq.read_table(path).to_pydict() == table.to_pydict()
+    with qe.Session() as session:
+        assert session.scan_parquet(path).collect().to_arrow().to_pydict() == table.to_pydict()
+    pq.write_table(table, path.with_name("arrow.parquet"))
+    with duckdb.connect() as db:
+        ours, theirs = (db.execute(f"SELECT * FROM '{p}'").fetchall() for p in (path, path.with_name("arrow.parquet")))
+    assert ours == theirs
+
+
+@pytest.mark.parametrize("rows", SIZES)
+@pytest.mark.parametrize("nulls", NULLS)
+def test_nulls_of_flat_columns(tmp_path, nulls, rows):
+    there = [NULLS[nulls](i, rows) for i in range(rows)]
+    column = lambda make, kind: pa.array([make(i) if there[i] else None for i in range(rows)], kind)
+    table = pa.table({
+        "bigint": column(lambda i: i * i, pa.int64()),
+        "int": column(lambda i: i % 5, pa.int32()),
+        "bool": column(lambda i: i % 3 == 0, pa.bool_()),
+        "double": column(lambda i: i / 7, pa.float64()),
+        "text": column(lambda i: f"row {i % 9}", pa.string()),
+        "decimal": column(lambda i: i, pa.decimal128(20, 0)),
+        "date": column(lambda i: datetime.date(2024, 1, 1) + datetime.timedelta(i), pa.date32()),
+    })
+    write(tmp_path / "t.parquet", table)
+    check(tmp_path / "t.parquet", table)
+    write(tmp_path / "t.parquet", table, page_rows=min(rows, 100), row_group_rows=min(rows, 500), compression="uncompressed", overwrite=True)
+    check(tmp_path / "t.parquet", table)
+
+
+@pytest.mark.parametrize("rows", SIZES)
+@pytest.mark.parametrize("nulls", NULLS)
+def test_nulls_of_nested_columns(tmp_path, nulls, rows):
+    there = [NULLS[nulls](i, rows) for i in range(rows)]
+    table = pa.table({
+        "list": pa.array([[i, None, i + 1][:1 + i % 3] if there[i] else None for i in range(rows)], pa.list_(pa.int64())),
+        "same length": pa.array([[i, i + 1] for i in range(rows)], pa.list_(pa.int32())),
+        "mostly empty": pa.array([[] if i % 90 else ["x"] * 100 for i in range(rows)], pa.list_(pa.string())),
+        "struct": pa.array([{"a": i if there[i] else None, "b": {"c": str(i)} if i % 2 else None} for i in range(rows)],
+                           pa.struct([("a", pa.int64()), ("b", pa.struct([("c", pa.string())]))])),
+        "map": pa.array([[(str(i), i)] if there[i] else [] for i in range(rows)], pa.map_(pa.string(), pa.int64())),
+        "list of lists": pa.array([[[i] * 70, None, []] if there[i] else [] for i in range(rows)], pa.list_(pa.list_(pa.int32()))),
+    })
+    write(tmp_path / "t.parquet", table)
+    check(tmp_path / "t.parquet", table)
+
+
+@pytest.mark.parametrize("kind", [pa.int64(), pa.int32(), pa.float64(), pa.bool_(), pa.string(), pa.decimal128(12, 2)], ids=str)
+def test_a_column_without_nulls_does_not_pay_for_them(tmp_path, kind):
+    """A page needs three bytes more if the column could hold nulls, and not one bit for each row."""
+    rows, page = 20_000, 5_000
+    values = pa.array([i % 97 for i in range(rows)], pa.int32())
+    values = values.cast(pa.bool_()) if pa.types.is_boolean(kind) else values.cast(kind)
+    size = {}
+    for nullable in (True, False):
+        table = pa.Table.from_arrays([values], schema=pa.schema([pa.field("x", kind, nullable)]))
+        file = write(tmp_path / f"{nullable}.parquet", table, compression="uncompressed", page_rows=page)
+        assert file.schema_arrow.field("x").nullable == nullable
+        size[nullable] = file.metadata.row_group(0).column(0).total_compressed_size
+    assert 0 < size[True] - size[False] <= 4 * rows // page
+
+
+KINDS = [pa.int8(), pa.uint8(), pa.int16(), pa.uint16(), pa.int32(), pa.uint32(), pa.int64(), pa.uint64(), pa.date32(),
+         pa.timestamp("us"), pa.timestamp("us", "UTC")]
+
+
+@pytest.mark.parametrize("nested", ["flat", "list", "struct"])
+@pytest.mark.parametrize("kind", KINDS, ids=str)
+def test_integers_in_order_become_deltas(tmp_path, kind, nested):
+    rows = 120 if kind.bit_width == 8 else 5000
+    numbers = pa.array([None if i % 50 == 7 else i for i in range(rows)], pa.int32() if kind.bit_width <= 32 else pa.int64()).cast(kind)
+    column = {"flat": lambda: numbers, "list": lambda: pa.ListArray.from_arrays(list(range(0, rows + 1, 2)), numbers),
+              "struct": lambda: pa.StructArray.from_arrays([numbers], ["x"])}[nested]()
+    table = pa.table({"t": column})
+    chunk = write(tmp_path / "t.parquet", table).metadata.row_group(0).column(0)
+    assert "DELTA_BINARY_PACKED" in chunk.encodings and not chunk.has_dictionary_page
+    check(tmp_path / "t.parquet", table)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("kind", [kind for kind in KINDS if kind.bit_width >= 32], ids=str)
+def test_integers_without_any_order_stay_plain(tmp_path, kind, nested):
+    bits = kind.bit_width
+    generator = random.Random(bits)
+    values = [generator.randrange(-(2 ** (bits - 1)), 2 ** (bits - 1)) for _ in range(3000)]
+    numbers = pa.array(values, pa.int32() if bits == 32 else pa.int64()).view(kind)
+    table = pa.table({"t": pa.ListArray.from_arrays(list(range(0, 3001, 3)), numbers) if nested else numbers})
+    chunk = write(tmp_path / "t.parquet", table).metadata.row_group(0).column(0)
+    assert "PLAIN" in chunk.encodings and "DELTA_BINARY_PACKED" not in chunk.encodings
+    with qe.Session() as session:
+        assert session.scan_parquet(tmp_path / "t.parquet").collect().to_arrow().equals(table)
+    assert pq.read_table(tmp_path / "t.parquet").equals(table)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("kind", KINDS, ids=str)
+def test_integers_at_the_ends_of_their_range(tmp_path, kind, nested):
+    """The step from the largest to the smallest does not fit the type, and wraps around."""
+    signed = not pa.types.is_unsigned_integer(kind)
+    bits = kind.bit_width
+    low, high = (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1) if signed else (0, 2**bits - 1)
+    storage = {8: (pa.int8(), pa.uint8()), 16: (pa.int16(), pa.uint16()), 32: (pa.int32(), pa.uint32()), 64: (pa.int64(), pa.uint64())}[bits][not signed]
+    # Many in order, so that deltas are worth it, and the ends between them.
+    numbers = pa.array([low, high, low, *range(low, low + 100), high, None, *range(high - 100, high + 1), low], storage).cast(kind)
+    table = pa.table({"t": pa.ListArray.from_arrays([0, 3, 3, len(numbers)], numbers) if nested else numbers})
+    path = tmp_path / "t.parquet"
+    write(path, table, compression="uncompressed")
+    ints = lambda t: (t["t"].combine_chunks().flatten() if nested else t["t"].combine_chunks()).cast(storage).to_pylist()
+    assert ints(pq.read_table(path)) == numbers.cast(storage).to_pylist()
+    with qe.Session() as session:
+        assert ints(session.scan_parquet(path).collect().to_arrow()) == numbers.cast(storage).to_pylist()
+    chunk = pq.ParquetFile(path).metadata.row_group(0).column(0)
+    if not nested:
+        assert [chunk.statistics.min_raw, chunk.statistics.max_raw] in ([low, high], [low, high - 2**bits])

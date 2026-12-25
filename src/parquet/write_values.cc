@@ -130,8 +130,8 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   if (!type.has_byte_offsets()) {
     Bytes delta(resource), ids(resource);
     if constexpr (std::endian::native == std::endian::little) {
-      if ((type == Type::Int32 || type == Type::Date64()) && TryEncodeDelta(output, 32, delta))
-        best = Delta;
+      // Integers, dates and timestamps, as the 32 or 64 bits that the page has.
+      if (!type.is_floating() && TryEncodeDelta(output, 8 * output.size() / values.size(), delta)) best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();
     if (TryDictionary(type, values, first_page, dictionary, dictionary_page, limit, ids, output)) {
