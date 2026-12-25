@@ -361,8 +361,7 @@ class HostGroupStep {
     if (s >= sources_.size()) return InvokeResult::Waiting;
     auto& source = sources_[s];
     source.parts.emplace(parts_, &*memory_);
-    // With the hash of all keys. Without a prefix, neighboring integers would stay together.
-    source.groups->groups.Partition(0, source.groups->size(), *source.parts, step_.groups.keys.size());
+    source.groups->groups.Split(*source.parts);
     if (divided_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == sources_.size()) {
       phase_.store(Phase::Merge, std::memory_order_release);
       query.Wake();

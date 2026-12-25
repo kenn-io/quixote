@@ -1388,6 +1388,15 @@ void GroupState::SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uin
   }
 }
 
+void GroupState::Split(Buckets& buckets) const {
+  if (size() != hashes_.size()) throw EngineError(ErrorCode::Internal, "cannot split packed groups");
+  for (auto& bucket : buckets) bucket.reserve(size() / buckets.size() + size() / buckets.size() / 8);
+  for (size_t i = 0; i < size(); ++i) {
+    const uint32_t mixed = PartitionHash(Key(i), Valid(i)) * 0x9e3779b1U;
+    buckets[(uint64_t{mixed} * buckets.size()) >> 32].push_back(static_cast<uint32_t>(i));
+  }
+}
+
 void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets, size_t prefix,
                            std::span<const uint32_t> heavy) const {
   const bool strings_in_key = std::ranges::any_of(plan.keys,
