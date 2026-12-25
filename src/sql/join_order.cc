@@ -171,6 +171,7 @@ struct DirectEq {
   size_t pred_idx = 0;
   uint32_t lhs_mask = 0;
   uint32_t rhs_mask = 0;
+  std::optional<ResolvedLeafCol> lhs, rhs;  // Where a side is a plain column.
   std::optional<double> lhs_ndv;
   std::optional<double> rhs_ndv;
 };
@@ -591,6 +592,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         for (size_t d : pi.lhs_deps) de.lhs_mask |= (uint32_t{1} << d);
         for (size_t d : pi.rhs_deps) de.rhs_mask |= (uint32_t{1} << d);
       }
+      de.lhs = c0;
+      de.rhs = c1;
       if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
       if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
       direct_eqs.push_back(de);
@@ -604,29 +607,32 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     }
   }
 
-  // Pairs of groupings that a join compares by some of their keys and by nothing else. Many groups agree in these,
-  // or the others would not be keys, so each row can meet several on the other side.
-  std::vector<uint32_t> repeating(n <= 32 ? n : 0);
-  for (size_t a = 0; a < repeating.size(); ++a) {
-    for (size_t b = 0; b < n; ++b) {
-      const uint32_t in_a = uint32_t{1} << a, in_b = uint32_t{1} << b;
-      size_t keys = 0;
-      bool others = a == b || std::ranges::any_of(direct_eqs, [&](const auto& de) {
-        return (de.lhs_mask == in_a && de.rhs_mask == in_b) || (de.lhs_mask == in_b && de.rhs_mask == in_a);
-      });
-      for (const auto& ec : equiv_classes) {
-        if (others || !(ec.leaf_mask & in_a) || !(ec.leaf_mask & in_b)) continue;
-        for (const auto& m : ec.members) {
-          if (m.leaf != a && m.leaf != b) continue;
-          const auto& stats = leaf_stats[m.leaf];
-          const auto field = LeafField(leaves[m.leaf], m.col_idx);
-          others = others || field >= stats.is_group_key.size() || !stats.is_group_key[field];
-        }
-        ++keys;
-      }
-      if (!others && keys && keys < std::min(leaf_stats[a].group_keys, leaf_stats[b].group_keys)) repeating[a] |= in_b;
+  // For each set of columns that is unique in a leaf: the leaves that each of its columns is compared with.
+  std::vector<std::vector<std::vector<uint32_t>>> lookups(n <= 32 ? n : 0);
+  for (size_t leaf = 0; leaf < lookups.size(); ++leaf) {
+    if (leaf_stats[leaf].unique.empty()) continue;
+    std::vector<uint32_t> partners(detail::QueryAccess::OutputSchema(leaves[leaf].query).fields.size());
+    const auto compare = [&](size_t with_leaf, size_t col_idx, uint32_t others) {
+      const auto field = with_leaf == leaf ? LeafField(leaves[leaf], col_idx) : SIZE_MAX;
+      if (field < partners.size()) partners[field] |= others & ~(uint32_t{1} << leaf);
+    };
+    for (const auto& ec : equiv_classes)
+      for (const auto& m : ec.members) compare(m.leaf, m.col_idx, ec.leaf_mask);
+    for (const auto& de : direct_eqs) {
+      if (de.lhs && std::has_single_bit(de.rhs_mask)) compare(de.lhs->leaf, de.lhs->col_idx, de.rhs_mask);
+      if (de.rhs && std::has_single_bit(de.lhs_mask)) compare(de.rhs->leaf, de.rhs->col_idx, de.lhs_mask);
+    }
+    for (const auto& columns : leaf_stats[leaf].unique) {
+      auto& compared = lookups[leaf].emplace_back();
+      for (const size_t c : columns) compared.push_back(partners.at(c));
     }
   }
+  // Whether a row of `others` meets at most one of `side`, because the join compares all columns of such a set.
+  auto meets_one = [&](uint32_t side, uint32_t others) {
+    return std::has_single_bit(side) && std::ranges::any_of(lookups[std::countr_zero(side)], [&](const auto& compared) {
+      return std::ranges::all_of(compared, [&](uint32_t with) { return with & others; });
+    });
+  };
 
   // 4. Plan join tree: DPccp for N <= 12, cost-based greedy for N > 12.
   std::vector<JoinTreeNode> tree_nodes;
@@ -732,7 +738,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         double rows = 0.0;
         double base_rows = 0.0;
         double cost = std::numeric_limits<double>::infinity();
-        size_t repeating = 0;  // How many of its joins are between two such groupings.
+        // Whether each row of a join is known to meet at most one on the other side: in all joins of these leaves,
+        // and in all but the last one of the chosen order.
+        bool bounded = false, inputs_bounded = false;
         bool has_parquet_probe = false;
       };
       std::vector<DpEntry> dp(num_masks);
@@ -742,6 +750,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         e.rows = leaf_stats[comp[li]].rows;
         e.base_rows = leaf_stats[comp[li]].base_rows;
         e.cost = 0.0;
+        e.bounded = true;
         e.has_parquet_probe = leaf_stats[comp[li]].has_parquet_probe;
       }
 
@@ -785,19 +794,20 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
-        const size_t repeats = P.repeating + B.repeating +
-            (std::has_single_bit(g1) && std::has_single_bit(g2) && (repeating[std::countr_zero(g1)] & g2) ? 1 : 0);
+        const bool inputs_bounded = P.bounded && B.bounded;
         auto& dst = dp[probe_l | build_l];
+        dst.bounded = dst.bounded || (inputs_bounded && (meets_one(g1, g2) || meets_one(g2, g1)));
+        // The estimate takes each key for unique if nothing is known about it. So orders with equal costs can give
+        // any number of rows on the way, unless each step is known to give no more than it reads.
         const bool tie = std::abs(total_cost - dst.cost) <= 1e-9 * total_cost;
-        // The estimate takes each key for unique if nothing is known about it, and so misses these.
-        if (!dst.valid || (tie ? repeats < dst.repeating : total_cost < dst.cost)) {
+        if (!dst.valid || (tie ? inputs_bounded && !dst.inputs_bounded : total_cost < dst.cost)) {
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
           dst.rows = out_rows;
           dst.base_rows = est.base_rows;
           dst.cost = total_cost;
-          dst.repeating = repeats;
+          dst.inputs_bounded = inputs_bounded;
           dst.has_parquet_probe = P.has_parquet_probe;
         }
       };

@@ -43,18 +43,46 @@ def test_a_condition_that_cannot_fail_leaves_the_join_order_free(session, name):
     assert pa.table(result)["n"].to_pylist() == [sum(map(bool, rows))]
 
 
-def test_groupings_that_agree_in_some_of_their_keys_do_not_meet_first(session):
+def largest_join(result):
+    joins = [op["rows_out"] for op in result.profile.operators if op["name"] == "HashJoin"]
+    assert len(joins) == 2
+    return max(joins)
+
+
+NUMBERS = {
+    "month": "month",
+    "rank": "rank() OVER (PARTITION BY shop, item ORDER BY month)",
+    "dense_rank": "dense_rank() OVER (PARTITION BY item, shop ORDER BY month DESC)",
+    "row_number": "row_number() OVER (PARTITION BY shop, item ORDER BY sum(price))",
+}
+
+
+@pytest.mark.parametrize("name", NUMBERS)
+def test_a_free_join_order_starts_with_a_key_that_is_unique(session, name):
     # Each month meets the month before and the month after it. These two agree in shop and item, but nothing says
     # which months they are, so a join of the two alone gives every pair of months.
     rows = [(f"shop {s}", f"item {i}", m, 1.0 + s + i + m) for s in range(2) for i in range(2) for m in range(4)]
     session.register("months", session.from_arrow(pa.table(list(map(list, zip(*rows))), ["shop", "item", "month", "price"])).collect())
-    result = session.sql("""WITH m AS (SELECT shop, item, month, sum(price) AS total FROM months GROUP BY shop, item, month)
+    result = session.sql(f"""WITH m AS (SELECT sum(price) AS total, {NUMBERS[name]} AS number, item, shop FROM months GROUP BY shop, item, month)
         SELECT count(*) AS n FROM m a, m b, m c
-        WHERE a.shop = b.shop AND a.item = b.item AND a.shop = c.shop AND a.item = c.item AND a.month = b.month + 1
-          AND a.month = c.month - 1 AND abs(a.total - b.total) / c.total > 0""").collect(profile=True)
-    joins = [op["rows_out"] for op in result.profile.operators if op["name"] == "HashJoin"]
-    assert len(joins) == 2 and max(joins) <= len(rows)
+        WHERE a.shop = b.shop AND a.item = b.item AND a.shop = c.shop AND a.item = c.item AND a.number = b.number + 1
+          AND a.number = c.number - 1 AND abs(a.total - b.total) / c.total > 0""").collect(profile=True)
+    assert largest_join(result) <= len(rows)
     assert pa.table(result)["n"].to_pylist() == [2 * 2 * 2]
+
+
+@pytest.mark.parametrize("also", ["", "AND g.m = w.place"], ids=["one_of_two_keys", "a_rank_with_ties"])
+def test_a_join_order_stays_if_no_key_is_known_to_be_unique(session, also):
+    # Only one x is in both g and h, and each of its rows meets all of w. A join of g and w first gives all pairs.
+    n = 20
+    session.register("some", session.from_arrow(pa.table({"x": range(n), "y": [i % 7 for i in range(n)]})).collect())
+    session.register("others", session.from_arrow(pa.table({"x": range(n - 1, 2 * n - 1), "y": [i % 5 for i in range(n)]})).collect())
+    session.register("ones", session.from_arrow(pa.table({"one": [1] * n, "id": range(n)})).collect())
+    result = session.sql(f"""WITH g AS (SELECT x, y, count(*) AS n, min(1) AS m FROM some GROUP BY x, y), h AS (SELECT x, y FROM others GROUP BY x, y),
+            w AS (SELECT one, id, rank() OVER (PARTITION BY one ORDER BY count(*)) AS place FROM ones GROUP BY one, id)
+        SELECT count(*) AS n FROM g, h, w WHERE g.x = h.x AND g.n = w.one {also}""").collect(profile=True)
+    assert largest_join(result) <= n
+    assert pa.table(result)["n"].to_pylist() == [n]
 
 
 def test_a_text_is_not_computed_for_a_whole_table_to_help_a_join(session):
