@@ -5,6 +5,7 @@ import os
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 import quixote as qe
 
@@ -252,8 +253,9 @@ def test_list_offset_width_and_masked_materialization():
             [],
             [],
         ]
-        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
-            q.select(wide).collect()
+        # Together they have too many elements for 32-bit offsets, so each row gets a batch of its own.
+        with q.select(wide.alias("l")).stream(memory_limit="8 GiB") as rows:
+            assert [pc.list_value_length(pa.record_batch(batch)["l"]).to_pylist() for batch in rows] == [[2**30], [2**30]]
         probe = s.from_arrow(pa.record_batch({"k": [1], "v": lists(t, [0, 2**30], half)}))
         build = s.from_arrow(pa.record_batch({"j": [1, 1]}))
         with pytest.raises(qe.ResourceLimitError, match="32-bit"):

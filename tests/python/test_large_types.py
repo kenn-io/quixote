@@ -7,6 +7,7 @@ from datetime import date
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
@@ -120,15 +121,12 @@ def test_offsets_above_int32(binary):
         with pytest.raises((ValueError, qe.ResourceLimitError), match="overflow|32-bit"):
             q.select(qe.if_else(True, cast, ok).byte_length()).collect()
 
-        # These two individually representable values overflow only when both
-        # are selected for the same narrow output array.
+        # Each of these two values fits 32-bit offsets, and both together do not. A limit that gives each of them a
+        # batch of its own avoids the error.
         q = session.from_arrow(pa.record_batch({"v": values([0, 2**30, 2**31])}))
         assert pa.table(q.select(qe.if_else(False, cast, ok)).collect())[0].to_pylist() == [ok, ok]
-        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
-            q.select(qe.if_else(True, cast, ok)).collect()
-        # Cumulative narrow output overflow still raises under try_cast.
-        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
-            q.select(try_cast).collect()
+        with q.select(try_cast.alias("v")).stream(memory_limit="8 GiB") as batches:
+            assert [pc.binary_length(pa.record_batch(batch)["v"]).to_pylist() for batch in batches] == [[2**30], [2**30]]
 
 
 def test_relations():

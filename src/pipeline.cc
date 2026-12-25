@@ -108,6 +108,38 @@ uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   return count.bytes();
 }
 
+// About how long the texts are that an expression computes for a row: how often it holds the texts of the row, and
+// how many bytes it adds. A length that is not a constant is a guess. Parts can be shared very often, so this stops
+// after `nodes`.
+struct TextSize {
+  double times = 0, bytes = 0;
+};
+TextSize ComputedText(const BoundExpr& expr, size_t& nodes) {
+  CheckStack();
+  if (!nodes || expr.op == Op::Column) return {.times = 1};
+  --nodes;
+  if (expr.op == Op::Literal) return {.bytes = static_cast<double>(expr.text.size())};
+  TextSize size;
+  const auto add = [&](const auto& operand) {
+    if (!operand) return;
+    const auto part = ComputedText(*operand, nodes);
+    size.times += part.times;
+    size.bytes += part.bytes;
+  };
+  add(expr.left);
+  if (expr.op == Op::Repeat || expr.op == Op::LPad || expr.op == Op::RPad) {
+    const auto length = expr.right->op == Op::Literal ? std::max(0.0, static_cast<double>(expr.right->value)) : 1024;
+    // Counts multiply, so they need a limit to stay numbers.
+    constexpr double most = 1e9;
+    return expr.op == Op::Repeat ? TextSize{std::min(size.times * length, most), std::min(size.bytes * length, most)}
+                                 : TextSize{size.times, std::min(size.bytes + length, most)};
+  }
+  add(expr.right);
+  add(expr.otherwise);
+  for (const auto& field : expr.fields) add(field);
+  return size;
+}
+
 uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
                               std::size_t contexts, uint64_t limit) {
   // The winning string and its output buffer can each span the query budget.
@@ -789,6 +821,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     decimal_product_ = has_distinct_ ? std::nullopt : BindDecimalProduct(*plan_);
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
+    FindLongTexts();
     if (plan_->row_limit == 0) eof_ = true;
   }
 
@@ -1055,7 +1088,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        work = Acquire<spillable>(query, remaining, wake_after_lock);
+        work = Acquire<spillable>(query, index, remaining, wake_after_lock);
         if (!work) {
           if (eof_ && active_ == 0) {
             if (ordered_.empty()) return InvokeResult::Ready;
@@ -1064,7 +1097,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             ordered_waiting_ = true;
             return output_->BlockProducer();
           }
-          return InvokeResult::Waiting;
+          return texts_ && std::exchange(texts_->output_blocked, false) ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
         }
         if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
         else if (PassesGroups()) {
@@ -1402,6 +1435,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
+    const auto growth = texts_ && work && work->count ? TakeGrowth(*work, local.scratch, result, selection.has_value()) : 0;
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -1524,6 +1558,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
       if (!plan_->aggregate) {
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
+        if (texts_) texts_->Note(growth, result.has_value());
         ordered_.Publish(slot, std::move(result));
         if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
           ordered_waiting_ = false;
@@ -2042,7 +2077,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   template<bool spillable>
-  std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
+  std::optional<Work> Acquire(QueryState& query, size_t index, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
@@ -2108,11 +2143,136 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
+    if (count && texts_) {
+      count = RowsWithRoom(index, count);
+      if (!count) return {};
+    }
     if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
                                                        large_table_reserve_ && LargeInputTable());
     Work work{*current_, position_, count};
     position_ += count;
     return work;
+  }
+
+  // A stage over a table, a source or another stage that computes texts or nested values, or copies them. Long ones
+  // make a batch of the usual number of rows very large, and every context makes one. The same query would then work
+  // with few contexts and fail with many. So all contexts together have a quarter of the limit for what they are
+  // making. The blocks that texts are built in can be half empty, so it can be half of the limit, and the rest stays
+  // for the rest of the query.
+  struct LongTexts {
+    std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
+    // What a batch makes, built and copied to the result: so many times the texts of its rows, and so many bytes for
+    // each row. This is a guess from the constants in the expressions.
+    double times = 8, row_bytes = 0;
+    double growth = 0;  // And this is what batches took, as a multiple of the texts of their rows.
+    double Making(double input, double rows) const { return std::max(times, growth) * input + row_bytes * rows; }
+    // Both fall in small steps, so that batches get their size back. The growth can come from a few unusual rows, and
+    // it falls with every batch: if a filter drops all rows that follow, there is no other result. The guess falls
+    // only with results, because nothing else says that it is wrong.
+    void Note(double seen, bool result) {
+      constexpr double step = 0.875;
+      growth = std::max(seen, growth * step);
+      if (result) times *= step, row_bytes *= step;
+    }
+    std::vector<double> making;  // The guessed size of the last batch of each context.
+    bool output_blocked = false;  // Whether the last refusal waits for the consumer.
+  };
+
+  void FindLongTexts() {
+    if (input_->scan || input_->shared || plan_->aggregate) return;
+    constexpr uint64_t cap = 1 << 20;
+    const auto holds_text = [](const Type& type) { return type.has_byte_offsets() || type.is_nested(); };
+    LongTexts texts;
+    bool found = false;
+    TextSize size;
+    size_t nodes = 10'000;
+    const auto read = [&](const BoundExpr& e, bool copied) {
+      found |= (copied && holds_text(e.type)) || ScratchSlots(e, cap) == cap;
+      const auto [times, bytes] = ComputedText(e, nodes);
+      size.times += times;
+      size.bytes += bytes;
+      VisitColumnRefs(e, [&](size_t c) {
+        if (holds_text(input_->schema.fields[c].type) && std::ranges::find(texts.columns, c) == texts.columns.end())
+          texts.columns.push_back(static_cast<uint32_t>(c));
+      });
+    };
+    for (const auto& predicate : plan_->predicates) read(*predicate, false);
+    // A column that is passed on without a filter takes no memory.
+    for (const auto& value : plan_->values)
+      if (value->op != Op::Column || !plan_->predicates.empty()) read(*value, true);
+    if (!found) return;
+    // Until the first batch is done, this is a guess. A text can be built, built into another one and copied. An
+    // absurd count, perhaps in a branch that no row takes, must not slow down all batches.
+    texts.times = std::clamp(3 * size.times, texts.times, 1e9);
+    texts.row_bytes = std::min(3 * size.bytes, 1e9);
+    texts.making.resize(locals_.size());
+    texts_ = std::make_unique<LongTexts>(std::move(texts));
+  }
+
+  // The texts that the stage reads in these rows, and a little for each row that has none.
+  uint64_t InputBytes(const Batch& input, uint64_t begin, uint64_t count) const {
+    uint64_t bytes = count * sizeof(int32_t);
+    for (const auto c : texts_->columns) {
+      const auto& column = Columns(input)[c];
+      const auto& type = input_->schema.fields[c].type;
+      if (type.is_nested()) bytes += ColumnRangeBytes(type, column, begin, count);
+      else bytes += StringOffset(column, column.offset + begin + count) - StringOffset(column, column.offset + begin);
+    }
+    return bytes;
+  }
+
+  uint64_t MakingShare() const { return budget_->state()->limit / 4 / locals_.size(); }
+
+  // How many of the next rows this context can take. Zero if it has to wait: a row that is too large for a share
+  // starts only when it has room beside all that the others make and that waits, or when there is nothing else. And
+  // while there is such a row, all others need room beside it too. Called with mutex_ held.
+  uint64_t RowsWithRoom(size_t index, uint64_t count) {
+    const auto share = static_cast<double>(MakingShare());
+    const auto made = [&] {
+      return texts_->Making(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
+    };
+    auto bytes = made();
+    while (bytes > share && count > 1) {
+      count = (count + 1) / 2;
+      bytes = made();
+    }
+    auto& making = texts_->making;
+    double others = 0, largest = 0, last = 0;
+    for (size_t i = 0; i < making.size(); ++i) {
+      last = std::max(last, making[i]);
+      if (ordered_.available(i)) continue;
+      others += making[i];
+      largest = std::max(largest, making[i]);
+    }
+    if (bytes > share || largest > share) {
+      std::lock_guard output_lock(output_->mutex);
+      others += static_cast<double>(output_->Count()) * last;
+      if (others > 0 && others + bytes > share * static_cast<double>(making.size())) {
+        texts_->output_blocked = output_->batch.has_value();
+        if (texts_->output_blocked) output_->producer_blocked = true;
+        return 0;
+      }
+    }
+    making[index] = bytes;
+    return count;
+  }
+
+  // How much larger than the texts of its rows a batch was. Frees the texts that were built: they are in the result
+  // now, and whoever waits for room needs their memory.
+  double TakeGrowth(const Work& work, KernelScratch& scratch, const std::optional<Batch>& result, bool filtered) const {
+    // Each slot can keep a block and a text that it was building.
+    const auto keep = std::min<uint64_t>(MakingShare() / (2 * scratch.slots.size() + 1), BuiltText::kLastBlock);
+    uint64_t made = 0;
+    for (auto& slot : scratch.slots) {
+      slot.ResetBuilt(keep);
+      made += slot.built.TakeForgotten() + slot.strings.size() * sizeof(std::string_view);
+      slot.strings.clear();
+    }
+    // The rows and not the buffers: a column that is passed on shares its buffer with other batches.
+    for (size_t c = 0; result && c < plan_->values.size(); ++c)
+      if (filtered || plan_->values[c]->op != Op::Column)
+        made += ColumnRangeBytes(plan_->schema.fields[c].type, Columns(*result)[c], 0, result->num_rows());
+    return static_cast<double>(made) / static_cast<double>(InputBytes(work.input, work.begin, work.count));
   }
 
   bool DrainOrdered() {
@@ -4049,6 +4209,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Slots per context for a filtered scan that feeds another stage.
   static constexpr std::size_t kScanAhead = 16;
   const bool scan_ahead_, direct_unordered_;
+  std::unique_ptr<LongTexts> texts_;  // Only if this stage makes some. Guarded by mutex_.
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
