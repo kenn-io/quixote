@@ -413,22 +413,24 @@ struct LateEnd : BatchSource {
 // A cancel stops a thread that makes the states of a group, so the second call has none. Another thread has seen
 // before that the query goes on. When it finds that all rows are read, it must not merge what is missing.
 void CancelBeforeTheMerge() {
-  // Which of the two comes first in the merge differs from run to run.
-  for (int attempt = 0; attempt < 10; ++attempt) {
+  // One thread can also get all batches, and which of the two comes first in the merge differs from run to run.
+  int reached = 0;
+  for (int attempt = 0; attempt < 200 && reached < 10; ++attempt) {
     Fixture f;
     detail::host_group_settings = {.merge_in_pairs = attempt % 5 ? 1 : -1};
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id first, second;
+    int updates = 0;  // Two for each batch.
     bool held = false, cancelled = false;
     f.session.RegisterQuery("source", f.session.FromSource(std::make_shared<LateEnd>([&] {
       std::unique_lock lock(mutex);
-      changed.wait(lock, [&] { return second != std::thread::id{}; });
+      changed.wait(lock, [&] { return second != std::thread::id{} || updates == 6; });
     })));
     detail::host_group_settings.on_visit = [&](std::string_view what) {
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
-      if (what == "last" && !held) {
+      if (what == "last" && !held && second != std::thread::id{}) {
         held = true;
         changed.notify_all();
         changed.wait(lock, [&] { return cancelled; });
@@ -439,6 +441,7 @@ void CancelBeforeTheMerge() {
     f.host.on_call = [&](const std::string& name) {
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
+      if (name == "update" && ++updates == 6) changed.notify_all();
       if (name == "create" && first == std::thread::id{}) first = self;
       if (name == "create" && self != first && second == std::thread::id{}) {
         second = self;
@@ -448,11 +451,18 @@ void CancelBeforeTheMerge() {
         f.session.Cancel();
       }
     };
-    (void)ErrorOf([&] { (void)f.Run("SELECT acme_sum(result), acme_sum(result + 1) FROM source", 2); }, ErrorCode::Cancelled);
-    CHECK(cancelled);
+    const auto run = [&] { (void)f.Run("SELECT acme_sum(result), acme_sum(result + 1) FROM source", 2); };
+    try {
+      run();
+      CHECK(second == std::thread::id{});
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Cancelled && cancelled);
+      ++reached;
+    }
     f.host.on_call = {};
     f.CheckEmpty();
   }
+  CHECK(reached > 0);
 }
 
 // After a cancel, the host is not asked for the results of the next aggregate, nor for thousands of states.
