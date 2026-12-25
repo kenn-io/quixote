@@ -675,8 +675,7 @@ compares its probe with the exact `$work/committed-root-query_probe` image.
 
 Judge changes with matched whole-query measurements, including workloads where
 the new path is inactive. A lower working-memory requirement does not establish
-lower retained output or RSS. The source remains experimental; the development
-ledger links current measurements and unresolved latency gates. The 8K-row
+lower retained output or RSS. The source remains experimental. The 8K-row
 variant loses parallel throughput and increases retained metadata, so strict
 replay rejects its unequal retained bytes. Keep its raw diagnostic evidence.
 

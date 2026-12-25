@@ -115,6 +115,8 @@ struct ExprAst {
   std::string physical;
   // Set by the planner on a condition that follows from an OR, which still holds further up. See PlaceConditions.
   bool follows = false;
+  // Set by the parser on a call: the session has an aggregate function of the host by this name.
+  bool host_aggregate = false;
   // A Cast node built by the planner with its target type already resolved.
   std::shared_ptr<const Type> resolved_type;
   // Subtree height tracked during parsing to bound recursive traversals and destruction.
@@ -407,8 +409,10 @@ struct StatementAst {
   std::string source_text;
 };
 
-StatementAst ParseStatement(std::string_view sql);
-std::vector<StatementAst> ParseScript(std::string_view script);
+// Whether a name in lower case is one of the host's aggregate functions. Empty if there are none.
+using HostAggregateNames = std::function<bool(const std::string&)>;
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates = {});
+std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates = {});
 
 // The most expression nodes a GROUP BY may expand to before ParseStatement
 // rejects it, well above any real query. The parser snapshots this on the

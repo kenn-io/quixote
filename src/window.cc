@@ -689,13 +689,15 @@ class WindowState {
       warm_.push_back(WindowFrames::StartFor(function, TypeOf(input_.schema, function), first));
   }
 
-  // Adds up the rows of the range by themselves, some at a time. With `peers` it also finds their
-  // peer groups, and the range must consist of whole ones. True once all rows are done.
-  bool Measure(const QueryState& query, bool peers, RowTotals& totals) {
+  // Looks at the rows of the range by themselves, some at a time. Adds them up if there are `totals`. With `peers` it
+  // also finds their peer groups, and the range must consist of whole ones. True once all rows are done.
+  bool Measure(const QueryState& query, bool peers, RowTotals* totals) {
     CheckCancelled(query);
     if (measured_ == position_) {
-      totals.groups = 0;
-      std::ranges::fill(totals.states, AggregateState{});
+      if (totals) {
+        totals->groups = 0;
+        std::ranges::fill(totals->states, AggregateState{});
+      }
       if (peers) peers_.clear();
       if (peers && position_) peers_.push_back(0);  // The rows before the range.
     }
@@ -719,15 +721,15 @@ class WindowState {
       for (size_t i = 0; i < count; ++i) {
         if (!changed_[i]) continue;
         peers_.push_back(measured_ + i);
-        ++totals.groups;
+        if (totals) ++totals->groups;
       }
     }
-    for (size_t f = 0; f < spec_.functions.size(); ++f) {
+    for (size_t f = 0; totals && f < spec_.functions.size(); ++f) {
       const auto& function = spec_.functions[f];
       if (!Accumulates(function)) continue;
       const auto type = TypeOf(input_.schema, function);
       const auto& column = columns[function.column];
-      AccumulateSlice(function, type, column, ColumnVector(type, column), local, count, totals.states[f]);
+      AccumulateSlice(function, type, column, ColumnVector(type, column), local, count, totals->states[f]);
     }
     measured_ += count;
     if (measured_ < stop_) return false;
@@ -1369,6 +1371,7 @@ class WindowRanges {
   virtual InvokeResult Invoke(QueryState& query, OutputState& output, size_t index) {
     if (output.stopped) return InvokeResult::Finished;
     auto& job = jobs_[index];
+    if (job.leaving) return HandOver(query, output, job);
     if (!job.state) {
       if (const auto ended = PublishBlocked(query, output)) return *ended;
       return Claim(query, output, job);
@@ -1404,6 +1407,9 @@ class WindowRanges {
     // Otherwise they leave after so many. The consumer of a large range need not wait for its end.
     size_t batches = SIZE_MAX;
     bool prepared = false, serial = false, last = false;
+    // Whether the results are on their way out, and the next one. Only for output that needs no order.
+    bool leaving = false;
+    size_t next = 0;
   };
 
   uint64_t Room() const { return MemoryLeft(*budget_); }
@@ -1447,6 +1453,7 @@ class WindowRanges {
 
   // Hands over the results so far. The range is complete once it has no state.
   InvokeResult HandOver(QueryState& query, OutputState& output, Job& job) {
+    if (!output.ordered_output) return PublishAtOnce(query, output, job);
     {
       std::lock_guard lock(publish_mutex_);
       auto& done = done_[job.ordinal % done_.size()];
@@ -1460,6 +1467,33 @@ class WindowRanges {
     }
     const auto published = PublishDone(query, output);
     return published == InvokeResult::OutputBlocked ? InvokeResult::Ready : published;
+  }
+
+  // If nobody needs the rows in order, a range does not wait for those before it. What the output has no room for stays
+  // with its context.
+  InvokeResult PublishAtOnce(QueryState& query, OutputState& output, Job& job) {
+    {
+      std::lock_guard lock(output.mutex);
+      if (output.failed) return InvokeResult::Cancelled;
+      if (output.stopped) return InvokeResult::Finished;
+      while (job.next < job.ready.size() && !output.Full()) WindowState::Publish(output, std::move(job.ready[job.next++]));
+      job.leaving = job.next < job.ready.size();
+      if (job.leaving) return output.BlockProducer();
+    }
+    job.ready.clear();
+    job.next = 0;
+    if (job.state) return InvokeResult::Ready;
+    {
+      std::lock_guard lock(publish_mutex_);
+      if (std::exchange(job.last, false)) ranges_ = job.ordinal + 1;
+      if (published_.fetch_add(1) + 1 == ranges_) {
+        std::lock_guard output_lock(output.mutex);
+        output.finished = true;
+        output.Notify();
+      }
+    }
+    if (waiting_.exchange(false)) query.Wake();
+    return InvokeResult::Ready;
   }
 
   // The output of a range until all earlier output is visible. The context that finished a range
@@ -1534,11 +1568,12 @@ class WindowRanges {
   bool splitting_ = false, closed_ = false;
   size_t issued_ = 0;
 
-  std::atomic<size_t> published_{0};
+  std::atomic<size_t> published_{0};  // How many ranges are complete. In order, unless the output needs none.
 
  private:
   std::mutex publish_mutex_;
   std::pmr::vector<Done> done_;  // By ordinal. The mutex protects them.
+  size_t ranges_ = 0;            // How many there are, once the last one is complete.
   // Set while finished output waits for room, and while a context waits for `published_`.
   std::atomic<bool> blocked_{false}, waiting_{false};
 };
@@ -1778,7 +1813,7 @@ class RowWindows : public WindowRanges {
         needs_(needs), reach_{needs.reach.before, std::max<size_t>(needs.reach.after, needs.peers)}, rows_(chunk),
         need_(range_bytes), held_(resource_.get()), starts_(resource_.get()),
         before_(resource_.get(), plan.window->functions.size()), chain_(resource_.get()) {
-    if (!needs_.totals && !needs_.peers) return;
+    if (!needs_.totals) return;
     chain_.reserve(contexts);
     for (size_t i = 0; i < contexts; ++i) chain_.emplace_back(resource_.get(), plan.window->functions.size());
   }
@@ -1831,7 +1866,7 @@ class RowWindows : public WindowRanges {
   }
 
  private:
-  // A place in the chain of totals, by ordinal.
+  // A place in the chain of totals, by ordinal. Without running totals there is no chain.
   struct Link {
     Link(BudgetResource* resource, size_t functions) : totals(resource, functions) {}
     RowTotals totals;
@@ -1852,6 +1887,8 @@ class RowWindows : public WindowRanges {
       // At most one range for each context is unpublished, and only one while memory is short.
       const auto most = std::clamp<size_t>(Room() / need_, 1, jobs_.size());
       if (issued_ >= most && !WaitFor(issued_ - most + 1)) return InvokeResult::Waiting;
+      // A parked range that has its totals now goes first, if the next one needs its place.
+      if (Occupied(issued_)) return InvokeResult::Ready;
       if (!Arrived()) {
         batch = source.TakeBatch(&wake);
         if (!batch && !source.finished) return InvokeResult::Waiting;
@@ -1885,7 +1922,7 @@ class RowWindows : public WindowRanges {
           for (const auto& one : std::span(held_).first(held)) bytes += TextBytes(one, one.num_rows());
           need_ = std::max(need_, bytes);
           job.at_once = Room() / 2 < need_;
-          job.prepared = chain_.empty();
+          job.prepared = !needs_.totals && !needs_.peers;
         }
         rows_ = chunk_;
         if (job.last) Release(received_);
@@ -1905,8 +1942,11 @@ class RowWindows : public WindowRanges {
 
   bool Prepare(QueryState& query, Job& job) override {
     if (job.prepared) return false;
-    job.prepared = job.state->Measure(query, needs_.peers, chain_[job.ordinal % chain_.size()].totals);
-    if (job.prepared && needs_.totals) Chain(query, job);
+    // No other range uses this place yet. The ranges after this one cannot leave without its totals, and each context has
+    // at most one range. So the next one with this place is only taken when this one has been measured.
+    auto* totals = needs_.totals ? &chain_[job.ordinal % chain_.size()].totals : nullptr;
+    job.prepared = job.state->Measure(query, needs_.peers, totals);
+    if (job.prepared && totals) Chain(query, job);
     return true;
   }
 
@@ -1964,6 +2004,13 @@ class RowWindows : public WindowRanges {
     }
     // This context gets to them itself, but others may have nothing to do.
     if (others) query.Wake();
+  }
+
+  // Ranges can finish in any order. So one that is still parked can be further behind than there are places.
+  bool Occupied(size_t ordinal) {
+    if (chain_.empty()) return false;
+    std::lock_guard lock(chain_mutex_);
+    return chain_[ordinal % chain_.size()].parked.has_value();
   }
 
   // Takes the first parked range that has its totals.

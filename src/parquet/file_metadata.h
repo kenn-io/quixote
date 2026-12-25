@@ -87,6 +87,8 @@ class FooterColumns {
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
+  // Whether the file ends with this footer, byte for byte.
+  bool IsFooterOf(const File&) const;
   const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
@@ -202,15 +204,32 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, Val
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // The same for text and binary values.
 std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange&, Type);
+// The statistics of one row group. Each look at them decodes a part of the footer, so this keeps the first few.
+class GroupStats {
+ public:
+  void Begin(const RowGroup& group) { group_ = &group; count_ = 0; }
+  ColumnRange Column(size_t c) {
+    for (size_t i = 0; i < count_; ++i) if (kept_[i].first == c) return kept_[i].second;
+    const auto range = group_->Column(c);
+    if (count_ < kept_.size()) kept_[count_++] = {c, range};
+    return range;
+  }
+ private:
+  const RowGroup* group_ = nullptr;
+  size_t count_ = 0;
+  std::array<std::pair<size_t, ColumnRange>, 4> kept_;
+};
+// These may take the statistics from `kept`, which has begun with the group.
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates);
+              std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);
 // A condition that is true for exactly the rows for which `expr` is false. Nothing if statistics cannot decide it.
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr);
 // Whether the statistics prove that a condition is false for every row, and null for none.
-bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr);
+bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr,
+                 GroupStats* kept = nullptr);
 // The first condition that excludes every row, according to the statistics.
 const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
-                           std::span<const std::shared_ptr<const BoundExpr>> predicates);
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
                           const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {});
 }  // namespace quixote::detail::parquet_scan
