@@ -104,7 +104,6 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   node.otherwise = high.node_;
   return Make(std::move(node));
 }
-Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -133,6 +132,7 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
+Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
 Expr detail::ExprAccess::SumDistinct(Expr value) {
   return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
 }
