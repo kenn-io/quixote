@@ -684,7 +684,7 @@ void ReadingAheadNeedsNoMoreMemory() {
     while (!fits(Way::Pages, least)) least += least / 16;
     CHECK(least < 32 * MiB);
     // A little more, because batches that wait for the caller count too, and their number varies.
-    for (uint64_t limit = least + least / 8; limit < 8 * least; limit += limit / 16) CHECK(fits(Way::Groups, limit));
+    for (uint64_t limit = least + least / 8; limit < std::max(8 * least, 8 * MiB); limit += limit / 16) CHECK(fits(Way::Groups, limit));
   }
 }
 
@@ -710,7 +710,7 @@ void NestedColumnsAreReadOnce() {
 
 // The index of the filter column leaves no row. So nobody needs to know where the pages of the other columns are.
 void NoRowsNeedNoOtherIndex() {
-  const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(15000)", 15'000, 1));
+  const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(20000)", 20'000, 1));
   Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
   session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
   const Reads reads_by(Way::Index);
@@ -719,8 +719,8 @@ void NoRowsNeedNoOtherIndex() {
   const auto none = file->Take();
   CHECK(Rows(session.Sql("SELECT z FROM t WHERE d = 7.0").Collect()) == Strings{"14"});
   const auto one = file->Take();
-  // The first two blocks are far apart. For one row, the scan also needs the offsets of `z` and two pages.
-  CHECK(none.size() <= 2 && one.size() > none.size() && one.size() <= 5);
+  // The two blocks of a column lie side by side. For one row, the scan also needs those of `z`, far away, and two pages.
+  CHECK(none.size() == 1 && one.size() == 4);
 }
 
 // Nobody asks for more than the first rows need. A later request could fail, or never end.
