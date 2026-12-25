@@ -427,7 +427,7 @@ void CancelBeforeTheMerge() {
       std::unique_lock lock(mutex);
       changed.wait(lock, [&] { return second != std::thread::id{} || updates == 6; });
     })));
-    detail::host_group_settings.on_visit = [&](std::string_view what) {
+    const std::function<void(std::string_view)> on_visit = [&](std::string_view what) {
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
       if (what == "last" && !held && second != std::thread::id{}) {
@@ -438,6 +438,7 @@ void CancelBeforeTheMerge() {
       if (what == "out" && self == second && held) cancelled = true;
       changed.notify_all();
     };
+    detail::host_group_settings.on_visit = &on_visit;
     f.host.on_call = [&](const std::string& name) {
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
@@ -548,7 +549,7 @@ void ALimitWaitsForTheLastThread() {
     std::thread::id leaving, working;
     bool stopped = false, left = false;
     detail::host_group_settings = {.merge_in_pairs = -1};
-    detail::host_group_settings.on_visit = [&](std::string_view what) {
+    const std::function<void(std::string_view)> on_visit = [&](std::string_view what) {
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
       if (what == "stopped") stopped = true;
@@ -559,6 +560,7 @@ void ALimitWaitsForTheLastThread() {
       }
       changed.notify_all();
     };
+    detail::host_group_settings.on_visit = &on_visit;
     f.session.RegisterAggregate("acme_tracked", Aggregate<Tracked>{
         .arguments = {Type::Int64},
         .result = Type::Int64,

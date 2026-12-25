@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 #include "pipeline.h"
 #include "quixote/aggregate_function.h"
@@ -43,7 +44,9 @@ struct HostGroupSettings {
   // Called with "in" when a context has found that the query goes on, or with "last" if there are no more batches
   // then. With "empty" when the last context has left the step, before it looks whether the step has ended, with
   // "out" after that and at the end of any other visit, and with "stopped" when nobody needs more results.
-  std::function<void(std::string_view)> on_visit;
+  // A pointer, because Apple's linker rejects an inline thread_local variable that needs a constructor.
+  const std::function<void(std::string_view)>* on_visit = nullptr;
 };
+static_assert(std::is_trivially_copyable_v<HostGroupSettings>);
 inline thread_local HostGroupSettings host_group_settings;
 }  // namespace quixote::detail

@@ -147,7 +147,7 @@ class HostGroupStep {
 
   // Called when nobody needs more results.
   void Stop() {
-    if (settings_.on_visit) settings_.on_visit("stopped");
+    if (settings_.on_visit) (*settings_.on_visit)("stopped");
     const Visit visit(*this);
   }
 
@@ -155,7 +155,7 @@ class HostGroupStep {
     const Visit visit(*this);
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (Ended()) return InvokeResult::Finished;
-    if (settings_.on_visit) settings_.on_visit(input_->channel->finished ? "last" : "in");
+    if (settings_.on_visit) (*settings_.on_visit)(input_->channel->finished ? "last" : "in");
     std::call_once(started_, [&] { memory_.emplace(query.budget(), step_); });
     auto& context = contexts_[index];
     switch (phase_.load(std::memory_order_acquire)) {
@@ -181,13 +181,13 @@ class HostGroupStep {
     Visit(const Visit&) = delete;
     Visit& operator=(const Visit&) = delete;
     ~Visit() {
-      const auto& tell = step_.settings_.on_visit;
+      const auto* const tell = step_.settings_.on_visit;
       if (!--step_.visits_) {
-        if (tell) tell("empty");
+        if (tell) (*tell)("empty");
         size_t none = 0;
         if (step_.Ended() && step_.visits_.compare_exchange_strong(none, kClosed)) step_.Release();
       }
-      if (tell) tell("out");
+      if (tell) (*tell)("out");
     }
 
    private:
