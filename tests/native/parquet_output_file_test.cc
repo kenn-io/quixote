@@ -485,7 +485,7 @@ void FinishComesAfterEverythingElse() {
     std::latch& began;
   };
   const auto runtime = MakeTestRuntime({4, 2, 64 << 20});
-  Session session(runtime);
+  Session session(runtime, 4 << 20);
   std::latch began(1), may_end(1);
   session.RegisterFunction("acme_pass", {Type::Int64}, Type::Int64, [&] { return std::make_shared<Pass>(began); });
   const auto source = std::make_shared<FailingSource>(batch, 1, [&] { began.count_down(); may_end.wait(); });
