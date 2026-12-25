@@ -4505,6 +4505,10 @@ struct Arm {
   std::shared_ptr<Arm> outer = {};  // The arm of another union that this union stands in.
 };
 
+void CountIfClosed(const Arm& arm) {
+  if (auto* count = count_closed_arms.load(std::memory_order_relaxed)) *count += !arm.IsOpen();
+}
+
 // The arms that a thread is in while it looks for work and works. A reference to each keeps its state. An arm closes
 // when it has given all rows, and the next one opens when the last reference to it is gone. So a thread that sleeps
 // keeps none, or the next arm would wait until that thread has run again.
@@ -4515,15 +4519,16 @@ class HeldArms {
   HeldArms() = default;
   HeldArms(const HeldArms&) {}  // Each context has its own.
   HeldArms& operator=(const HeldArms&) = delete;
-  ~HeldArms() { Drop(0); }
-  void Drop(size_t depth) noexcept {
+  ~HeldArms() { Drop(); }
+  bool empty() const noexcept { return held_.empty(); }
+  void Drop(size_t depth = 0) noexcept {
     while (held_.size() > depth) held_.pop_back();
   }
   // Leaves the arms that `arm` is not in, and enters it and those around it. Null stands for no arm. Returns the
   // outermost one that has closed, or null. No thread begins anything in a closed arm, also if it is still there.
   const Arm* GoTo(const Arm* arm) {
     if (!arm) {
-      Drop(0);
+      Drop();
       return nullptr;
     }
     if (held_.empty() || held_.back().first != arm) {
@@ -4564,17 +4569,21 @@ struct Stage {
   std::shared_ptr<Arm> arm = {};  // The innermost one that it is in, which then has its invocation.
   size_t arm_offset = 0;
   std::shared_ptr<UnionArms> arms = {};  // If it is a union.
+  // Where the search for work goes on after this stage, and after its whole subtree: before this place. See SetExits().
+  size_t exit = 0, subtree_exit = 0;
 };
-// Where the search goes on after the stage at a place, or after a subtree that begins there: from the first stage of
-// an arm to what stands before its union, since the other arms are closed, and else to the stage before. This does not
-// change while the query runs.
-std::vector<size_t> StageExits(const std::vector<Stage>& stages) {
-  std::vector<size_t> exits(stages.size() + 1);
+// From the first stage of an arm, the search goes to what stands before its union, since the other arms are closed, and
+// from any other one to the stage before. This does not change while the query runs.
+void SetExits(std::vector<Stage>& stages) {
+  std::vector<size_t> exits(stages.size());
   std::iota(exits.begin(), exits.end(), size_t{0});
   for (const auto& stage : stages)
     if (stage.arms)
       for (size_t arm = 0; arm + 1 < stage.arms->ends.size(); ++arm) exits[stage.arms->ends[arm]] = stage.begin;
-  return exits;
+  for (size_t i = 0; i < stages.size(); ++i) {
+    stages[i].exit = exits[i];
+    stages[i].subtree_exit = exits[stages[i].begin];
+  }
 }
 // Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
 void StopStages(std::span<Stage> stages) {
@@ -5828,21 +5837,17 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       else if (stage.output->source_claimed) stage.source_input->source->RequestCancel();
     }
   };
-  const auto exits = std::make_shared<const std::vector<size_t>>(StageExits(*stages));
-  return {[stages, exits, held = HeldArms{}](QueryState& query, std::size_t index) mutable {
+  SetExits(*stages);
+  return {[stages, held = HeldArms{}](QueryState& query, std::size_t index) mutable {
     // Each execution context gets its own copy of this invocation. The
     // runtime re-enters it only after its previous CPU and I/O calls return.
-    held.Drop(0);
+    held.Drop();
     // However this call ends, it keeps no arm. The exception is a read of an arm that goes on after the call. It uses
     // the state of the arm, and its end wakes this very context, which then drops the arm.
     struct Leave {
-      ~Leave() {
-        if (!reads_on) held.Drop(0);
-        if (auto* count = count_stage_looks.load(std::memory_order_relaxed)) *count += looks;
-      }
+      ~Leave() { if (!reads_on) held.Drop(); }
       HeldArms& held;
       bool reads_on = false;
-      uint64_t looks = 0;
     } leave{held};
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
@@ -5859,19 +5864,24 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     for (auto end = stages->size(); end > 0;) {
       const auto i = end - 1;
       const auto& stage = (*stages)[i];
-      ++leave.looks;
       const bool last = end == stages->size();
-      const auto before = (*exits)[stage.begin];  // The end of what stands before the subtree of this stage.
-      end = (*exits)[i];
-      if (stage.producer && !stage.producer->requested) { end = before; continue; }
+      end = stage.exit;
+      if (stage.producer && !stage.producer->requested) { end = stage.subtree_exit; continue; }
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) continue;
       if (stage.output->stopped) continue;
       if (stage.output->finished.load(std::memory_order_acquire)) {
         if (last) { flush_deferred(); return InvokeResult::Finished; }
-        end = before;
+        if (stage.arm) CountIfClosed(*stage.arm);
+        end = stage.subtree_exit;
         continue;
       }
-      if (const auto* closed = held.GoTo(stage.arm.get())) { end = (*exits)[closed->begin]; continue; }
+      if (stage.arm || !held.empty()) {
+        if (const auto* closed = held.GoTo(stage.arm.get())) {
+          CountIfClosed(*closed);
+          end = (*stages)[closed->begin].exit;
+          continue;
+        }
+      }
       const auto& invoke = stage.arm ? held.innermost().invocations[stage.arm_offset] : stage.invoke;
       auto result = invoke(query, index);
       flush_deferred();
@@ -5913,7 +5923,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
           end = stage.output->consumer + 1;
           continue;
         }
-        end = before;
+        end = stage.subtree_exit;
         continue;
       }
       // At a subtree boundary the next stage belongs to a sibling. A channel
@@ -5923,7 +5933,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       // From a union to the arm that runs. This thread still has the arms around the union.
       if (stage.arms) {
         const auto open = stage.arms->open.load();
-        end = open == UnionArms::kNone ? before : stage.arms->ends[open];
+        end = open == UnionArms::kNone ? stage.subtree_exit : stage.arms->ends[open];
       }
     }
     flush_deferred();

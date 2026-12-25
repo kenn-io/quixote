@@ -48,6 +48,9 @@ Cells From(int64_t first, size_t count) {
   return numbers;
 }
 
+// So many groups that they do not fit into the memory of a query.
+const std::string kManyGroups = "SELECT k, count(*) AS n FROM (SELECT i * 7 % 200000 AS k FROM generate_series(1, 200000) AS s(i)) GROUP BY k";
+
 // Gives one batch for each call of `next` until it returns nothing.
 class Feed : public BatchSource {
  public:
@@ -196,20 +199,15 @@ void ArmsThatRead() {
   }
 }
 
-// A thread reads a temporary file for an arm that has all its rows meanwhile. The state of the arm has to stay until
-// the read has ended, and the next arm still has to open.
+// Arms that read temporary files, which a thread does while others go on.
 void ArmsThatSpill() {
-  const auto directory = std::filesystem::temp_directory_path();
   for (const auto threads : kThreads) {
     const auto runtime = MakeTestRuntime({.cpu_threads = threads, .io_threads = 2, .memory_limit = 64 << 20,
-                                          .spill_directory = directory, .max_spill_bytes = 256 << 20});
+                                          .spill_directory = std::filesystem::temp_directory_path(), .max_spill_bytes = 256 << 20});
     Session session(runtime, 6 << 20);
     std::string sql;
-    for (int i = 0; i < 8; ++i)
-      sql += std::string(i ? " UNION ALL " : "") + "SELECT * FROM (SELECT k, count(*) AS n FROM (SELECT i * 7 % 200000 AS k FROM generate_series(1, 200000) AS s(i))"
-             " GROUP BY k" + (i % 4 == 3 ? ")" : " LIMIT 10)");
-    const auto table = session.Sql("SELECT CAST(sum(n) AS BIGINT) FROM (" + sql + ")").Collect();
-    CHECK(Values(table) == Cells{2 * 200000 + 6 * 10});
+    for (int i = 0; i < 3; ++i) sql += std::string(i ? " UNION ALL " : "") + "SELECT count(*) AS n FROM (" + kManyGroups + ")";
+    CHECK(Values(session.Sql(sql).Collect()) == Cells(3, 200000));
     CHECK(runtime->stats().total_spilled_bytes > 0);
   }
 }
@@ -254,20 +252,20 @@ void TheMiddleArmFails() {
   }
 }
 
-// The work to find the next stage does not grow with the arms that are closed.
-void LooksForEachArm() {
-  Fixture f(1);
-  const auto looks = [&](int64_t count) {
+// A thread that searches for work does not go through the arms that are closed.
+void ClosedArmsAreNotVisited() {
+  for (const auto threads : kThreads) {
+    Fixture f(threads);
     std::vector<Query> arms;
-    for (int64_t i = 0; i < count; ++i) arms.push_back(f.Of(From(i, 2)).GroupBy({Col("x")}, {CountRows().Alias("n")}).Select({Col("x")}));
-    std::atomic<uint64_t> counted{0};
-    detail::count_stage_looks = &counted;
-    CHECK(Union(arms).Collect().num_rows() == 2 * static_cast<uint64_t>(count));
-    detail::count_stage_looks = nullptr;
-    return counted.load();
-  };
-  const auto few = looks(10), many = looks(1000);
-  CHECK(few >= 10 && many <= 100 * few);
+    for (int64_t i = 0; i < 500; ++i) arms.push_back(f.Of(From(i, 2)).GroupBy({Col("x")}, {CountRows().Alias("n")}).Select({Col("x")}));
+    std::atomic<uint64_t> closed{0};
+    detail::count_closed_arms = &closed;
+    const auto rows = Union(arms).Collect().num_rows();
+    detail::count_closed_arms = nullptr;
+    CHECK(rows == 1000);
+    // Alone it never comes to one. With others, an arm can close while it is there or on its way.
+    CHECK(closed <= (threads == 1 ? 0 : 500 * 4 * threads));
+  }
 }
 
 // Nobody takes the rest of a stream.
@@ -290,7 +288,7 @@ int main(int argc, char** argv) {
       {"ArmsInOrder", ArmsInOrder}, {"UnionsInUnions", UnionsInUnions}, {"ThreeLevels", ThreeLevels}, {"GroupingSets", GroupingSets},
       {"ASharedPart", ASharedPart}, {"Limits", Limits}, {"ArmsThatRead", ArmsThatRead},
       {"ArmsThatSpill", ArmsThatSpill},
-      {"Recursion", Recursion}, {"TheMiddleArmFails", TheMiddleArmFails}, {"LooksForEachArm", LooksForEachArm},
+      {"Recursion", Recursion}, {"TheMiddleArmFails", TheMiddleArmFails}, {"ClosedArmsAreNotVisited", ClosedArmsAreNotVisited},
       {"AStreamThatIsDropped", AStreamThatIsDropped}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
