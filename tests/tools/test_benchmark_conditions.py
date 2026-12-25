@@ -18,7 +18,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import conditions, first_run
+from benchmarks import clients, conditions, first_run, kept_queries
 from benchmarks.tpch import cpus
 
 FIRST, WARM = conditions.FIRST_RUN, conditions.WARM_SESSION
@@ -283,6 +283,119 @@ def test_a_suite_starts_first_runs_through_the_driver(benchmark: str, tmp_path: 
         warm, _ = suite.engine_command(engine, args, 8, tmp_path / "out.json")
         assert "benchmarks/first_run.py" not in warm and ("--one-runtime" in warm) == (engine != "duckdb")
         args.condition = FIRST
+
+
+@pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])
+def test_a_stopped_run_of_clickhouse_goes_on_with_the_next_query(benchmark: str, tmp_path: Path, monkeypatch):
+    import importlib
+
+    harness = importlib.import_module(f"benchmarks.{benchmark}.harness")
+    answer, ran = pa.table({"x": [1]}), []
+    kept = kept_queries.of_run(tmp_path / "clickhouse-local-12t-warm-session.json", "clickhouse-local", tmp_path / "lock", {})
+    monkeypatch.setenv(kept_queries.VARIABLE, str(kept))
+    if benchmark == "tpch":
+        monkeypatch.setattr(harness.pq, "read_table", lambda path: answer)
+        monkeypatch.setattr(harness, "compare_tables", lambda *args, **kwargs: argparse.Namespace(ok=True))
+    else:
+        monkeypatch.setattr(harness, "load_manifest", lambda data_dir: {})
+        monkeypatch.setattr(harness, "verify_query", lambda *args, **kwargs: None)
+
+    def run(stop_at: int | None = None) -> list[dict]:
+        def measure(qid: int, runs: int) -> tuple[pa.Table, list[float]]:
+            ran.append(qid)
+            if qid == stop_at:
+                raise SystemExit("stopped")
+            return answer, [float(len(ran))] * runs
+        return harness.time_queries(tmp_path, measure=measure, runs=3, queries=[4, 5, 6, 7])
+
+    for stop_at in (5, 7):
+        with pytest.raises(SystemExit):
+            run(stop_at)
+    records = run()
+    # Only the query that was stopped ran again. All others kept the times of the process that measured them.
+    assert ran == [4, 5, 5, 6, 7, 7]
+    assert [(r["query"], r["samples_ms"]) for r in records] == [("Q04", [1.0] * 3), ("Q05", [3.0] * 3), ("Q06", [4.0] * 3), ("Q07", [6.0] * 3)]
+
+
+@pytest.mark.parametrize("benchmark", ["tpch", "clickbench"])
+def test_only_a_stopped_suite_keeps_queries_and_only_of_clickhouse(benchmark: str, tmp_path: Path, monkeypatch):
+    import importlib
+
+    suite = importlib.import_module(f"benchmarks.{benchmark}.suite")
+    data, out, seen = tmp_path / "data", tmp_path / "out", []
+    data.mkdir()
+    (data / "manifest.json").write_text(json.dumps({"scale": "small", "dataset": "small", "rows": 1, "partitions": 1, "queries": {},
+                                                    "tables": {"lineitem": {"file": "tables/lineitem.parquet", "sha256": "0"}}}))
+    monkeypatch.setattr(suite, "source_revision", lambda: {"commit": "0" * 40, "dirty": False})
+
+    def start(engine: str = "clickhouse-local", condition: str = WARM, ends: BaseException = SystemExit("stopped"), lock: bool = True):
+        def run(cmd, env, timeout, lock_fd=()):
+            path = Path(env[kept_queries.VARIABLE]) if kept_queries.VARIABLE in env else None
+            seen.append(path and list(kept_queries.KeptQueries(path).records))
+            if path:
+                kept_queries.KeptQueries(path).add({"query": f"Q{len(seen)}"})
+            raise ends
+        monkeypatch.setattr(suite, "run_engine", run)
+        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", condition, "--data-dir", str(data), "--out-dir", str(out / condition), "--engines", engine,
+                                          "--threads", "1", "--runs", "3", "--pin", "none", *(["--lock", str(tmp_path / "lock")] if lock else [])])
+        with pytest.raises(SystemExit):
+            suite.main()
+
+    start()
+    start()
+    assert seen == [[], ["Q1"]]
+    # After a failure it begins again. That one is on record, without the name of the file, which is a path of this machine.
+    start(ends=subprocess.CalledProcessError(1, "clickhouse", stderr="Query Q05 failed."))
+    start()
+    assert seen[2:] == [["Q1", "Q2"], []] and ".kept" not in (out / WARM / "suite.json").read_text()
+    # Without the lock no query has its own record of other programs. First runs and other engines keep nothing.
+    start(lock=False)
+    start(condition=FIRST)
+    start(engine="chdb")
+    assert seen[4:] == [None, None, None]
+
+
+def test_kept_queries_count_only_for_the_same_setup(tmp_path: Path, monkeypatch):
+    from benchmarks.tpch import suite
+
+    data, seen = tmp_path / "data", []
+    data.mkdir()
+    (data / "manifest.json").write_text(json.dumps({"scale": "small", "queries": {}, "tables": {}}))
+    monkeypatch.setattr(suite, "source_revision", lambda: {"commit": commit, "dirty": False})
+
+    def run(cmd, env, timeout, lock_fd=()):
+        kept = kept_queries.KeptQueries(Path(env[kept_queries.VARIABLE]))
+        seen.append(list(kept.records))
+        kept.add({"query": f"Q{len(seen)}"})
+        raise SystemExit("stopped")
+
+    monkeypatch.setattr(suite, "run_engine", run)
+    monkeypatch.setattr(clients, "BUILD_DIR", tmp_path)
+    for commit, runs, program, temporary in (("a", 3, "1", "x"), ("a", 3, "1", "x"), ("a", 5, "1", "x"), ("b", 5, "1", "x"), ("b", 5, "22", "x"),
+                                             ("b", 5, "22", "y"), ("b", 5, "22", "y")):
+        if not (client := tmp_path / "clickhouse").exists() or client.read_text() != program:
+            client.write_text(program)
+        (tmp_path / temporary).mkdir(exist_ok=True)
+        monkeypatch.setenv("TMPDIR", str(tmp_path / temporary))
+        monkeypatch.setattr(sys, "argv", ["suite.py", "--condition", WARM, "--data-dir", str(data), "--out-dir", str(tmp_path / "out"), "--engines",
+                                          "clickhouse-local", "--threads", "1", "--runs", str(runs), "--pin", "none", "--lock", str(tmp_path / "lock")])
+        with pytest.raises(SystemExit):
+            suite.main()
+    assert seen == [[], ["Q1"], [], [], [], [], ["Q6"]]
+    # The same number of other cores.
+    monkeypatch.setattr(suite, "physical_cores", lambda node: cores)
+    for cores in ([0, 1], [0, 1], [2, 3]):
+        sys.argv[sys.argv.index("--pin") + 1] = "physical"
+        with pytest.raises(SystemExit):
+            suite.main()
+    assert seen[7:] == [[], ["Q8"], []]
+    # Without a binding the engine runs on the CPUs that the suite may use.
+    sys.argv[sys.argv.index("--pin") + 1] = "none"
+    for allowed in ([0, 1], [0, 1], [2, 3]):
+        monkeypatch.setattr(kept_queries, "allowed_cpus", lambda: allowed)
+        with pytest.raises(SystemExit):
+            suite.main()
+    assert seen[10:] == [[], ["Q11"], []]
 
 
 def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):
