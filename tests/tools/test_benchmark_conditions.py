@@ -355,6 +355,13 @@ def test_kept_queries_count_only_for_the_same_setup(tmp_path: Path, monkeypatch)
         with pytest.raises(SystemExit):
             suite.main()
     assert seen[7:] == [[], ["Q8"], []]
+    # Without a binding the engine runs on the CPUs that the suite may use.
+    sys.argv[sys.argv.index("--pin") + 1] = "none"
+    for allowed in ([0, 1], [0, 1], [2, 3]):
+        monkeypatch.setattr(kept_queries, "allowed_cpus", lambda: allowed)
+        with pytest.raises(SystemExit):
+            suite.main()
+    assert seen[10:] == [[], ["Q11"], []]
 
 
 def test_a_suite_needs_a_condition_and_keeps_to_it(tmp_path: Path):

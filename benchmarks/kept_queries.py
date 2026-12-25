@@ -10,7 +10,7 @@ for each query of TPC-H SF 10. DuckDB and DataFusion took 3% less time, which is
 rounds differ, and one query of chDB took more than twice as long. So those start again.
 
 The suite names the file, and removes it when the engine has ended. Kept queries count only for the
-same setup and program, and only with --lock: then each query has its own record of what other programs did.
+same setup, program and allowed CPUs, and only with --lock: then each query has its own record of what other programs did.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from pathlib import Path
 
 from benchmarks import clients
 from benchmarks.engines import CONFIGURATIONS
+from benchmarks.tpch.cpus import allowed_cpus
 
 VARIABLE = "BENCHMARK_KEPT_QUERIES"
 
@@ -56,7 +57,7 @@ def of_run(out: Path, engine: str, lock: Path | None, setup: dict) -> Path | Non
     client = clients.found("clickhouse")
     # Whoever replaces the program has another version, or at least another build.
     program = [str(client), client.stat().st_size, client.stat().st_mtime_ns] if client else None
-    path, name = out.with_suffix(".kept").resolve(), hashlib.sha256(json.dumps([setup, program], sort_keys=True).encode()).hexdigest()
+    path, name = out.with_suffix(".kept").resolve(), hashlib.sha256(json.dumps([setup, program, allowed_cpus()], sort_keys=True).encode()).hexdigest()
     if not path.exists() or KeptQueries(path).setup != name:
         _write(path, name, [])
     return path
