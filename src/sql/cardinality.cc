@@ -12,6 +12,7 @@
 
 #include "expression.h"
 #include "grouping.h"
+#include "host_aggregate.h"
 #include "iterate.h"
 #include "join.h"
 #include "query.h"
@@ -867,6 +868,15 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
       const double after_off = std::max(0.0, stats.rows - static_cast<double>(stage.row_offset));
       stats.rows = std::min(after_off, static_cast<double>(*stage.row_limit));
       stats.base_rows = std::min(stats.base_rows, stats.rows);
+      stats.has_parquet_probe = false;
+      continue;
+    }
+
+    if (stage.host_groups) {
+      // Half of the rows, as for keys that nothing is known about.
+      stats.rows = stage.host_groups->has_keys ? ClampPositive(stats.rows * 0.5, stats.rows) : 1.0;
+      stats.base_rows = std::min(stats.base_rows, stats.rows);
+      stats.col_ndv.assign(stage.schema.fields.size(), std::nullopt);
       stats.has_parquet_probe = false;
       continue;
     }
