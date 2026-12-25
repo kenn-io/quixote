@@ -468,38 +468,149 @@ bool SameValue(Int128 a, const Type& a_type, Int128 b, const Type& b_type) {
   return a_type == b_type ? a == b : nanos(a, a_type) == nanos(b, b_type);
 }
 
-// NULLIF of two numbers, or points in time, that EvaluateChoice does not compare in blocks.
-void NullIfByRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count, Selection selection,
-                 KernelScratch::Slot& out, Vector& result) {
-  const auto &a = expr.left->type, &b = expr.right->type;
-  const bool decimal = expr.type.id() == TypeId::Decimal128;
-  // The digits after the point of a whole number or a decimal, and -1 for other types.
-  const auto digits = [](const Type& type) { return type.id() == TypeId::Decimal128 ? type.scale() : type.integer_bits() ? 0 : -1; };
-  const int a_digits = digits(a), b_digits = digits(b);
-  out.validity.assign((count + 7) / 8, 0);
+// NULLIF, BETWEEN, GREATEST and LEAST go row by row if EvaluateChoice does not know their types. Each has a loop of its own.
+// In that of the other functions, how fast they are depended on what else a compiler had to place there.
+
+// The texts of a vector where they are not null.
+class Texts {
+ public:
+  explicit Texts(const Vector& from) : views_(from.strings), literal_(from.string_literal) {
+    if (views_ || !from.string_column) return;
+    width_ = from.string_column->offset_width;
+    offsets_ = from.string_column->offsets.data() + from.offset * width_;
+    bytes_ = reinterpret_cast<const char*>(from.string_column->values.data());
+  }
+  std::string_view operator()(size_t row) const {
+    if (views_) return views_[row];
+    if (!offsets_) return literal_;
+    const auto first = StringOffset(offsets_, row, width_), last = StringOffset(offsets_, row + 1, width_);
+    return first == last ? std::string_view{} : std::string_view(bytes_ + first, static_cast<size_t>(last - first));
+  }
+
+ private:
+  const std::string_view* views_;
+  const std::byte* offsets_ = nullptr;
+  const char* bytes_ = nullptr;
+  uint8_t width_ = 4;
+  std::string_view literal_;
+};
+
+// Calls compute(row, valid, failed) for each row, which sets both, and stores them.
+template <class Compute>
+void ComputeRows(const BoundExpr& expr, uint64_t count, const Selection& selection, KernelScratch::Slot& out, Vector& result, const Compute& compute) {
+  if (expr.nullable) {
+    out.validity.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+  }
   out.errors.assign((count + 7) / 8, 0);
-  result.validity = out.validity.data();
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
-    bool valid = Valid(left, row), failed = Failed(left, row);
-    if (valid && Valid(right, row)) {
-      failed |= Failed(right, row);
-      if (!failed)
-        valid = a_digits >= 0 && b_digits >= 0 ? CompareDecimal(ReadLane(left, row), a_digits, ReadLane(right, row), b_digits) != 0
-                                               : !SameValue(ReadLane(left, row), a, ReadLane(right, row), b);
-    }
-    if (valid && !failed) {
-      // A decimal that is larger than its type stays as it is.
-      if (decimal && a == expr.type) out.decimals[row] = ReadLane(left, row);
-      else if (decimal) failed = !ConvertNumeric(ReadLane(left, row), a, expr.type, out.decimals[row]);
-      else out.values[row] = static_cast<int64_t>(ReadLane(left, row));
-    }
+    bool valid = false, failed = false;
+    compute(row, valid, failed);
     if (failed) {
       bits::SetBitTo(out.errors.data(), row, true);
       result.errors = out.errors.data();
     }
-    bits::SetBitTo(out.validity.data(), row, valid || failed);
+    if (result.validity) bits::SetBitTo(out.validity.data(), row, valid || failed);
   }
+}
+
+void NullIfByRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count, const Selection& selection,
+                 KernelScratch::Slot& out, Vector& result) {
+  // Calls equal(row) where neither side is null, and keep(row) for the rows that keep their value.
+  const auto run = [&](const auto& equal, const auto& keep) {
+    ComputeRows(expr, count, selection, out, result, [&](size_t row, bool& valid, bool& failed) {
+      valid = Valid(left, row);
+      failed = Failed(left, row);
+      if (valid && Valid(right, row)) {
+        failed |= Failed(right, row);
+        if (!failed) valid = !equal(row);
+      }
+      if (valid && !failed) failed = !keep(row);
+    });
+  };
+  const auto &a = expr.left->type, &b = expr.right->type;
+  if (a.has_byte_offsets()) {
+    const Texts texts(left), others(right);
+    return run([&](size_t row) { return texts(row) == others(row); }, [&](size_t row) { out.strings[row] = texts(row); return true; });
+  }
+  const bool decimal = expr.type.id() == TypeId::Decimal128;
+  // The digits after the point of a whole number or a decimal, and -1 for other types.
+  const auto digits = [](const Type& type) { return type.id() == TypeId::Decimal128 ? type.scale() : type.integer_bits() ? 0 : -1; };
+  const int a_digits = digits(a), b_digits = digits(b);
+  run([&](size_t row) {
+    const auto x = ReadLane(left, row), y = ReadLane(right, row);
+    return a_digits >= 0 && b_digits >= 0 ? !CompareDecimal(x, a_digits, y, b_digits) : SameValue(x, a, y, b);
+  }, [&](size_t row) {
+    const auto x = ReadLane(left, row);
+    if (!decimal) out.values[row] = static_cast<int64_t>(x);
+    else if (a == expr.type) out.decimals[row] = x;  // Also one that is larger than its type.
+    else return ConvertNumeric(x, a, expr.type, out.decimals[row]);
+    return true;
+  });
+}
+
+// Of two texts. The other types are compared in blocks.
+void GreatestByRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count, const Selection& selection,
+                   KernelScratch::Slot& out, Vector& result) {
+  const Texts texts(left), others(right);
+  ComputeRows(expr, count, selection, out, result, [&, greatest = expr.op == Op::Greatest](size_t row, bool& valid, bool& failed) {
+    failed = Failed(left, row) || Failed(right, row);
+    const bool first = Valid(left, row), second = Valid(right, row);
+    valid = first || second;
+    if (!valid || failed) return;
+    const auto a = first ? texts(row) : std::string_view{}, b = second ? others(row) : std::string_view{};
+    const int cmp = first && second ? a.compare(b) : first ? 0 : greatest ? -1 : 1;
+    out.strings[row] = (greatest ? cmp >= 0 : cmp <= 0) ? a : b;
+  });
+}
+
+// (value >= low) AND (value <= high) under the rules for errors and nulls: a null, but not an error, hides the error of the
+// other side in its comparison. An error in a comparison that is left fails the row.
+void BetweenByRow(const BoundExpr& expr, const Vector& value, const Vector& low, const Vector& high, uint64_t count,
+                  const Selection& selection, KernelScratch::Slot& out, Vector& result) {
+  struct Truth { bool valid, value, failed; };
+  // The value and a bound, compared by compare(bound, row).
+  const auto run = [&](const auto& compare) {
+    ComputeRows(expr, count, selection, out, result, [&](size_t row, bool& valid, bool& failed) {
+      const bool value_failed = Failed(value, row), value_null = !value_failed && !Valid(value, row);
+      const auto test = [&](const Vector& bound, bool at_least) -> Truth {
+        const bool bound_failed = Failed(bound, row);
+        if (value_null || (!bound_failed && !Valid(bound, row))) return {false, false, false};
+        if (value_failed || bound_failed) return {false, false, true};
+        const int cmp = compare(&bound == &high, row);
+        return {true, at_least ? cmp >= 0 : cmp <= 0, false};
+      };
+      const auto within = [&](const Vector& from, const Vector& to) -> Truth {
+        const auto a = test(from, true), b = test(to, false);
+        if (a.failed || b.failed) return {false, false, true};
+        return {(a.valid && b.valid) || (a.valid && !a.value) || (b.valid && !b.value), a.value && b.value, false};
+      };
+      auto truth = within(low, high);
+      if (expr.value) {  // SYMMETRIC
+        const auto other = within(high, low);
+        if (truth.failed || other.failed) truth = {false, false, true};
+        else truth = {(truth.valid && other.valid) || (truth.valid && truth.value) || (other.valid && other.value), truth.value || other.value, false};
+      }
+      failed = truth.failed;
+      valid = truth.valid;
+      out.values[row] = truth.value;
+    });
+  };
+  const auto &type = expr.left->type, &low_type = expr.right->type, &high_type = expr.otherwise->type;
+  const auto sign = [](const auto& a, const auto& b) { return (a > b) - (a < b); };
+  const auto lane = [&](bool upper, size_t row) { return ReadLane(upper ? high : low, row); };
+  if (type.has_byte_offsets()) {
+    const Texts texts(value), lows(low), highs(high);
+    return run([&](bool upper, size_t row) { const int cmp = texts(row).compare(upper ? highs(row) : lows(row)); return sign(cmp, 0); });
+  }
+  if (type.is_floating())
+    return run([&](bool upper, size_t row) { return FloatCompare(FloatValue(ReadLane(value, row), type), FloatValue(lane(upper, row), upper ? high_type : low_type)); });
+  if (type.id() == TypeId::Decimal128)
+    return run([&, scale = type.scale(), low_scale = low_type.scale(), high_scale = high_type.scale()](bool upper, size_t row) {
+      return CompareDecimal(ReadLane(value, row), scale, lane(upper, row), upper ? high_scale : low_scale);
+    });
+  run([&](bool upper, size_t row) { return sign(ReadLane(value, row), lane(upper, row)); });
 }
 }  // namespace
 
@@ -528,8 +639,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
     result.values = reinterpret_cast<const std::byte*>(out.values.data());
   }
-  if (expr.op == Op::NullIf && !string) {
-    NullIfByRow(expr, left, right, count, selection, out, result);
+  if (expr.op == Op::NullIf || expr.op == Op::Between || expr.op == Op::Greatest || expr.op == Op::Least) {
+    if (expr.op == Op::NullIf) NullIfByRow(expr, left, right, count, selection, out, result);
+    else if (expr.op == Op::Between) BetweenByRow(expr, left, right, other, count, selection, out, result);
+    else GreatestByRow(expr, left, right, count, selection, out, result);
     return result;
   }
   if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity &&
@@ -637,82 +750,15 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::Greatest && expr.op != Op::Least && expr.op != Op::NullIf && expr.op != Op::Between) {
+    if (expr.right) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
-    if (expr.otherwise && expr.op != Op::Between) {
+    if (expr.otherwise) {
       valid = valid && Valid(other, row);
       failed = valid && (failed || Failed(other, row));
     }
-    if (expr.op == Op::NullIf) {
-      if (valid && Valid(right, row)) {
-        failed |= Failed(right, row);
-        if (!failed) valid = text_at(row) != *ReadString(right, row);
-      }
-      if (valid && !failed) out.strings[row] = text_at(row);
-    } else if (expr.op == Op::Between) {
-      const auto p_type = expr.left->type;
-      const auto lo_type = expr.right->type;
-      const auto hi_type = expr.otherwise->type;
-      // Match (probe >= lo) AND (probe <= hi) under the engine's strict-comparison
-      // and eager-boolean error contract: a non-error NULL masks the peer's error in
-      // that comparison, while any surviving comparison error fails the conjunction/disjunction.
-      const bool p_err = Failed(left, row), lo_err = Failed(right, row), hi_err = Failed(other, row);
-      const bool p_null = !p_err && !Valid(left, row);
-      const bool lo_null = !lo_err && !Valid(right, row);
-      const bool hi_null = !hi_err && !Valid(other, row);
-      auto cmp = [&](const Vector& a, Type at, const Vector& b, Type bt) -> int {
-        if (at.has_byte_offsets()) {
-          const int c = ReadString(a, row)->compare(*ReadString(b, row));
-          return (c > 0) - (c < 0);
-        }
-        if (at.is_floating()) return FloatCompare(FloatValue(ReadLane(a, row), at), FloatValue(ReadLane(b, row), bt));
-        if (at.id() == TypeId::Decimal128) return CompareDecimal(ReadLane(a, row), at.scale(), ReadLane(b, row), bt.scale());
-        const auto av = ReadLane(a, row), bv = ReadLane(b, row);
-        return (av > bv) - (av < bv);
-      };
-      struct Tri { bool valid, value, err; };
-      auto eval_cmp = [&](const Vector& bound, Type bt, bool b_null, bool b_err, bool ge_mode) -> Tri {
-        if (p_null || b_null) return {false, false, false};
-        if (p_err || b_err) return {false, false, true};
-        const int c = cmp(left, p_type, bound, bt);
-        return {true, ge_mode ? (c >= 0) : (c <= 0), false};
-      };
-      auto range = [&](const Vector& lo, Type lt, bool l_null, bool l_err,
-                       const Vector& hi, Type ht, bool h_null, bool h_err) -> Tri {
-        const Tri ge = eval_cmp(lo, lt, l_null, l_err, true);
-        const Tri le = eval_cmp(hi, ht, h_null, h_err, false);
-        if (ge.err || le.err) return {false, false, true};
-        const bool v = (ge.valid && le.valid) || (ge.valid && !ge.value) || (le.valid && !le.value);
-        return {v, ge.value && le.value, false};
-      };
-      Tri r = range(right, lo_type, lo_null, lo_err, other, hi_type, hi_null, hi_err);
-      if (expr.value) {
-        const Tri r2 = range(other, hi_type, hi_null, hi_err, right, lo_type, lo_null, lo_err);
-        if (r.err || r2.err) {
-          r = {false, false, true};
-        } else {
-          const bool v = (r.valid && r2.valid) || (r.valid && r.value) || (r2.valid && r2.value);
-          r = {v, r.value || r2.value, false};
-        }
-      }
-      failed = r.err;
-      valid = r.valid;
-      out.values[row] = r.value ? 1 : 0;
-    } else if (expr.op == Op::Greatest || expr.op == Op::Least) {
-      failed = Failed(left, row) || Failed(right, row);
-      const bool l_val = Valid(left, row), r_val = Valid(right, row);
-      valid = l_val || r_val;
-      if (valid && !failed) {
-        bool pick_left = !r_val;
-        if (l_val && r_val) {
-          const int cmp = ReadString(left, row)->compare(*ReadString(right, row));
-          pick_left = expr.op == Op::Greatest ? cmp >= 0 : cmp <= 0;
-        }
-        out.strings[row] = *ReadString(pick_left ? left : right, row);
-      }
-    } else if (valid && !failed) {
+    if (valid && !failed) {
       switch (expr.op) {
         case Op::FormatInteger: {
           char buf[32];
