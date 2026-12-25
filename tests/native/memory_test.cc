@@ -548,6 +548,13 @@ void LargePagesAreAskedForOnce() {
   };
   CHECK(shared.Take(&blocks[2], 2000 * MiB, 6000 * MiB, replaced) == 1000 * MiB);
   CHECK(shared.GiveBack(&blocks[1]) == 2000 * MiB && shared.GiveBack(&blocks[2]) == 1000 * MiB);
+  // It looks at no more blocks than it has to, and at none if there is not enough room for any block.
+  std::size_t looks = 0;
+  const auto used = [&](const void*, uint64_t) -> uint64_t { return ++looks, 0; };
+  for (int i = 0; i < 3; ++i) CHECK(shared.Take(&blocks[i], 1000 * MiB, UINT64_MAX, whole) == 1000 * MiB);
+  CHECK(shared.Take(&blocks[3], 1000 * MiB, 62 * MiB, used) == 0 && looks == 0);
+  CHECK(shared.Take(&blocks[3], 1000 * MiB, 6000 * MiB, used) == 1000 * MiB && looks == 1);
+  for (const auto& block : blocks) CHECK(shared.GiveBack(&block) == 1000 * MiB);
   // Whole large pages only, and no small part of a block.
   CHECK(account.Take(&blocks[0], 100 * MiB, 83 * MiB) == 40 * MiB && account.GiveBack(&blocks[0]) == 40 * MiB);
   CHECK(account.Take(&blocks[0], 100 * MiB, 40 * MiB) == 0);
@@ -562,7 +569,7 @@ void LargePagesAreAskedForOnce() {
     threads.emplace_back([&, t] {
       for (std::size_t i = t; i < kMost; i += 4) {
         CHECK(take(i));
-        if (i % 16 == t) CHECK(shared.Take(&many[kMost], 32 * MiB, 0, half) == 0);
+        if (i % 16 == t) CHECK(shared.Take(&many[kMost], 32 * MiB, 64 * MiB, half) == 0);
         if (i < kMost / 2 && i % 3 == 0) CHECK(shared.GiveBack(&many[i]) == 32 * MiB && take(i));
       }
     });

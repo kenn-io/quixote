@@ -71,10 +71,13 @@ class LargePageAccount {
   // `untouched` tells first how many bytes of another block, given like this one, nobody has touched yet.
   template <class Untouched>
   uint64_t Take(const void* data, uint64_t bytes, uint64_t free, Untouched untouched) noexcept {
-    const auto room = free / 2;
+    const auto room = free / 2 & ~(kLargePage - 1);
+    if (room < std::min(bytes, kLargePagesFrom)) return 0;
     auto asked = asked_.load(std::memory_order_relaxed);
-    if (asked && bytes > room - std::min(room, asked)) {
-      Recount(untouched);
+    // One thread looks at a time. Many that ask at once would all get the same answer, and hold each other up.
+    if (asked && bytes > room - std::min(room, asked) && !looking_.exchange(true, std::memory_order_acquire)) {
+      Recount(bytes, room, untouched);
+      looking_.store(false, std::memory_order_release);
       asked = asked_.load(std::memory_order_relaxed);
     }
     uint64_t taken;
@@ -115,20 +118,23 @@ class LargePageAccount {
     // thread that has looked at the last one does not take its result for this one.
     std::atomic<uint64_t> untouched{0};
   };
+  // Until `bytes` more fit into the room.
   template <class Untouched>
-  void Recount(Untouched untouched) noexcept {
+  void Recount(uint64_t bytes, uint64_t room, Untouched untouched) noexcept {
     for (auto& block : blocks_) {
+      if (bytes <= room - std::min(room, asked_.load(std::memory_order_relaxed))) return;
       auto before = block.untouched.load(std::memory_order_acquire);
       const auto* const data = block.data.load(std::memory_order_relaxed);
       if (before <= kTurns || !data) continue;
-      const uint64_t bytes = untouched(data, block.bytes.load(std::memory_order_relaxed));
-      const uint64_t now = (bytes & ~kTurns) | (before & kTurns);
+      const uint64_t left = untouched(data, block.bytes.load(std::memory_order_relaxed));
+      const uint64_t now = (left & ~kTurns) | (before & kTurns);
       if (now < before && block.untouched.compare_exchange_strong(before, now, std::memory_order_relaxed))
         asked_.fetch_sub(before - now, std::memory_order_relaxed);
     }
   }
   std::array<Block, kMostBlocks> blocks_;
   std::atomic<uint64_t> asked_{0};  // The sum of the untouched bytes.
+  std::atomic<bool> looking_{false};  // A child of fork() may keep it set. It then counts memory in use as untouched.
 };
 static_assert(std::is_trivially_destructible_v<LargePageAccount>);
 
