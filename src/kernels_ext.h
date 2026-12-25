@@ -132,9 +132,11 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
 // The same lanes, where they are in memory if possible, and otherwise in `space`.
 inline const int64_t* LanesOf(const Vector& from, const LaneRows& rows, LaneBlock& space) {
-  const auto* values = from.values + (from.offset + rows.begin) * sizeof(int64_t);
-  if (from.kind == Vector::Integers && !rows.selected && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0)
-    return reinterpret_cast<const int64_t*>(values);
+  // A constant has no memory to compute an address in.
+  if (from.kind == Vector::Integers && !rows.selected) {
+    const auto* values = from.values + (from.offset + rows.begin) * sizeof(int64_t);
+    if (reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0) return reinterpret_cast<const int64_t*>(values);
+  }
   LoadLanes(from, rows, space);
   return space.data();
 }

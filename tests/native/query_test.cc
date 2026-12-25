@@ -2609,6 +2609,15 @@ void DatesAtTheEndsOfTheirTypes() {
     const auto days = MakeDate(x, one, one).DateDiff("day", MakeDate(Col("y"), one, one));
     CHECK(Values(years.Select({IfElse(x.Less(Lit(int64_t{0})), days, one)}).Collect()) == (std::vector<Cell>{1}));
   }
+  {
+    // Constants have no storage, also not for the rows after the first block.
+    const Schema schema{{{"x", Type::Int64, false}}};
+    const auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(600, 1)})}));
+    const auto constant = LitTicks(86400'000'000 + 3723'000'000, Type::TimestampUs()), null = LitNull(Type::TimestampUs());
+    for (const auto& [part, expected] : std::vector<std::pair<Expr, Cell>>{
+             {constant.Hour(), 1}, {constant.Minute(), 2}, {constant.Second(), 3}, {constant.Day(), 2}, {null.Hour(), {}}, {null.Day(), {}}})
+      CHECK(Values(rows.Select({part.Cast(Type::Int64)}).Collect()) == std::vector<Cell>(600, expected));
+  }
   struct Case { Type type; int64_t least, greatest; std::vector<Cell> month, day, hour, minute, second; };
   for (const auto& test : std::vector<Case>{
            {Type::Date32, INT32_MIN, INT32_MAX, {6, 1, 7}, {23, 1, 11}, {}, {}, {}},
