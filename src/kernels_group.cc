@@ -260,68 +260,13 @@ void AppendGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const
     groups.ObserveSample(runs, sampled_runs, std::span(added).first(std::min(texts, added.size())));
   }
 }
-}  // namespace
-#endif
-
-void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
-    uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
+// The group of each row in `work.ids`.
+void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
+             uint64_t count, Selection selection, GroupState& groups) {
   const auto rows = selection ? selection->size() : count;
-  if (!rows) return;
-  const auto keys = plan.keys.size(), aggregates = plan.values.size();
-  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
+  const auto keys = plan.keys.size();
   auto& work = groups.scratch;
   work.ids.resize(rows);
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  if (keys == 1) {
-    const auto capacity = std::min<uint64_t>(rows, SwissTable::kMiniBatchLength);
-    work.keys.resize(capacity);
-    work.valid.resize(capacity);
-    work.hashes.resize(capacity);
-    auto* key_data = work.keys.data();
-    auto* validity = work.valid.data();
-    auto* hashes = work.hashes.data();
-    auto* group_ids = work.ids.data();
-    VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-      VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [=, &groups](auto get, auto valid) {
-        for (uint64_t first = 0; first < rows; first += capacity) {
-          const auto n = std::min(capacity, rows - first);
-          for (uint64_t r = 0; r < n; ++r) {
-            const auto row = index(first + r);
-            const bool present = valid(row);
-            const int64_t value = present ? get(row) : 0;
-            key_data[r] = value;
-            validity[r] = present;
-          }
-          HashGroupKeys(key_data, n, hashes);
-          groups.Map({key_data, n}, {validity, n}, {hashes, n}, {group_ids + first, n});
-        }
-      });
-    });
-  } else {
-    work.keys.resize(CheckedSize(rows, keys));
-    work.valid.resize(work.keys.size());
-    work.hashes.resize(rows);
-    auto* key_data = work.keys.data();
-    auto* validity = work.valid.data();
-    auto* hashes = work.hashes.data();
-    for (std::size_t c = 0; c < keys; ++c) {
-      VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-        VisitGroupKey(groups, scratch, *plan.keys[c], input, begin, count, selection, [=](auto get, auto valid) {
-          for (std::size_t r = 0; r < rows; ++r) {
-            const auto row = index(r);
-            const bool present = valid(row);
-            const int64_t value = present ? get(row) : 0;
-            key_data[r * keys + c] = value;
-            validity[r * keys + c] = present;
-            const auto hash = HashNumericGroupKey(value, present);
-            hashes[r] = c == 0 ? hash : CombineGroupHashes(hashes[r], hash);
-          }
-        });
-      });
-    }
-    groups.Map(work.keys, work.valid, work.hashes, work.ids);
-  }
-#else
   // Only a state that may append keeps a sample. An appended batch counts
   // its own, block by block; a looked-up batch is counted after it is mapped.
   const bool observe = groups.MayAppend() && !groups.Appending();
@@ -329,7 +274,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
-  } else if (keys == 2 && std::ranges::none_of(plan.keys, has_dictionary) && groups.MapBytePairs(input, begin, count, selection)) {
+  } else if (keys == 2 && (work.byte_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
+                                          groups.MapBytePairs(input, begin, count, selection))) {
     // The two key bytes identify an exact tuple in the batch cache.
   } else if (groups.MapFixedKeys(input, begin, count, selection)) {
     // Fixed-width column keys were mapped directly from their physical lanes.
@@ -404,6 +350,123 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     }
   }
   if (observe) groups.ObserveLookups(work.ids, groups_before, strings_before);
+}
+
+// Finds the runs of a batch, if they are long enough to look up only their first rows. A few rows decide that, and
+// after a batch without such runs the next ones go without a look, more of them each time.
+bool FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
+              uint64_t count, Selection selection, GroupState& groups) {
+  constexpr size_t kSample = 1024;
+  auto& work = groups.scratch;
+  const size_t rows = selection ? selection->size() : count;
+  // One integer column is looked up about as fast as neighbors are compared.
+  const auto& first = *plan.keys.front();
+  const bool integers = plan.keys.size() == 1 && first.op == Op::Column &&
+      (first.type == Type::Int32 || first.type == Type::Int64 || first.type == Type::Date32);
+  const bool byte_pairs = plan.keys.size() == 2 && work.byte_pairs;
+  if (rows < 64 || integers || byte_pairs || groups.Appending() || !work.run_gauge.Look()) return false;
+  const auto mark = [&](size_t n) {
+    work.changed.resize(n);
+    MarkKeyChanges(scratch, plan.keys, input, begin, selection ? count : n, selection ? Selection(selection->first(n)) : selection, work.changed);
+    return static_cast<size_t>(std::ranges::count(work.changed, uint8_t{1}));
+  };
+  const auto sample = std::min(rows, kSample);
+  auto runs = mark(sample);
+  if (!work.run_gauge.Long(sample, runs)) return false;
+  if (sample < rows) runs = mark(rows);
+  work.run_starts.resize(runs);
+  work.run_rows.resize(runs);
+  size_t n = 0;
+  for (size_t r = 0; r < rows; ++r) if (work.changed[r]) work.run_starts[n++] = static_cast<uint32_t>(r);
+  for (size_t i = 0; i < runs; ++i) work.run_rows[i] = selection ? (*selection)[work.run_starts[i]] : work.run_starts[i];
+  return true;
+}
+
+void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
+               uint64_t count, Selection selection, GroupState& groups) {
+  if (!FindRuns(scratch, plan, input, begin, count, selection, groups))
+    return MapRows(scratch, plan, input, begin, count, selection, groups);
+  auto& work = groups.scratch;
+  MapRows(scratch, plan, input, begin, count, Selection(work.run_rows), groups);
+  const size_t rows = selection ? selection->size() : count;
+  work.ids.resize(rows);
+  // From the last run on, as each lies at or behind the place of its number.
+  for (size_t i = work.run_starts.size(), end = rows; i-- > 0;) {
+    const auto id = work.ids[i];
+    std::fill(work.ids.begin() + work.run_starts[i], work.ids.begin() + end, id);
+    end = work.run_starts[i];
+  }
+}
+}  // namespace
+
+#endif
+
+// Not inlined: what stands around so small a loop must not decide how it is compiled.
+[[gnu::noinline]] static void CountEachRow(std::span<const uint32_t> ids, Accumulator* states, size_t stride) {
+  if (stride == 1) for (const auto id : ids) ++states[id].count;
+  else for (const auto id : ids) ++states[id * stride].count;
+}
+
+void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
+    uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
+  const auto rows = selection ? selection->size() : count;
+  if (!rows) return;
+  const auto keys = plan.keys.size(), aggregates = plan.values.size();
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
+  auto& work = groups.scratch;
+  work.ids.resize(rows);
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (keys == 1) {
+    const auto capacity = std::min<uint64_t>(rows, SwissTable::kMiniBatchLength);
+    work.keys.resize(capacity);
+    work.valid.resize(capacity);
+    work.hashes.resize(capacity);
+    auto* key_data = work.keys.data();
+    auto* validity = work.valid.data();
+    auto* hashes = work.hashes.data();
+    auto* group_ids = work.ids.data();
+    VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+      VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [=, &groups](auto get, auto valid) {
+        for (uint64_t first = 0; first < rows; first += capacity) {
+          const auto n = std::min(capacity, rows - first);
+          for (uint64_t r = 0; r < n; ++r) {
+            const auto row = index(first + r);
+            const bool present = valid(row);
+            const int64_t value = present ? get(row) : 0;
+            key_data[r] = value;
+            validity[r] = present;
+          }
+          HashGroupKeys(key_data, n, hashes);
+          groups.Map({key_data, n}, {validity, n}, {hashes, n}, {group_ids + first, n});
+        }
+      });
+    });
+  } else {
+    work.keys.resize(CheckedSize(rows, keys));
+    work.valid.resize(work.keys.size());
+    work.hashes.resize(rows);
+    auto* key_data = work.keys.data();
+    auto* validity = work.valid.data();
+    auto* hashes = work.hashes.data();
+    for (std::size_t c = 0; c < keys; ++c) {
+      VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+        VisitGroupKey(groups, scratch, *plan.keys[c], input, begin, count, selection, [=](auto get, auto valid) {
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            const bool present = valid(row);
+            const int64_t value = present ? get(row) : 0;
+            key_data[r * keys + c] = value;
+            validity[r * keys + c] = present;
+            const auto hash = HashNumericGroupKey(value, present);
+            hashes[r] = c == 0 ? hash : CombineGroupHashes(hashes[r], hash);
+          }
+        });
+      });
+    }
+    groups.Map(work.keys, work.valid, work.hashes, work.ids);
+  }
+#else
+  MapGroups(scratch, plan, input, begin, count, selection, groups);
 #endif
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();
@@ -449,7 +512,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       continue;
     }
     if (expr.op == Op::CountRows) {
-      for (std::size_t r = 0; r < rows; ++r) ++state[std::size_t(ids[r]) * aggregates + c].count;
+      CountEachRow({ids, rows}, state + c, aggregates);
       continue;
     }
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {

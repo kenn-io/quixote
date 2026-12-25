@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <span>
+#include "expression.h"
+#include "kernels.h"
+
+namespace quixote::detail {
+// Neighboring rows with the same keys are a run. If runs are long, a grouping hashes and looks up only their first
+// rows. This decides when to look for them: after a batch without long runs, the next ones go without a look, more of
+// them each time. So input without runs pays for little, and a file that is clustered in part changes its way later.
+class RunGauge {
+ public:
+  // At most so many batches go without a look.
+  explicit RunGauge(uint32_t most) : most_(most) {}
+  bool Look() {
+    if (!wait_) return true;
+    --wait_;
+    return false;
+  }
+  bool Long(size_t rows, size_t runs) {
+    if (runs * kLeast <= rows) {
+      wait_ = backoff_ = 0;
+      return true;
+    }
+    wait_ = backoff_ = std::clamp<uint32_t>(2 * backoff_, 1, most_);
+    return false;
+  }
+
+ private:
+  static constexpr size_t kLeast = 3;  // Rows of a run, on average.
+  uint32_t most_, wait_ = 0, backoff_ = 0;
+};
+
+// Marks each of the grouped rows whose keys can differ from those of the row before. A mark too many only makes a run
+// shorter: zero and minus zero, or two NULLs with other bits below them.
+void MarkKeyChanges(KernelScratch&, std::span<const std::shared_ptr<const BoundExpr>> keys, std::span<const Column> input,
+                    uint64_t begin, uint64_t count, Selection, std::span<uint8_t> changed);
+}  // namespace quixote::detail
