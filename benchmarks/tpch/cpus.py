@@ -128,6 +128,28 @@ def _macos_ticks() -> list[int] | None:
     return [ticks[0], ticks[1], ticks[3]]
 
 
+def _macos_others() -> dict[int, float]:
+    """CPU seconds so far of each process on macOS that is not this one, or started by it.
+
+    The system's own counter does not do for a query. While all cores work it moves about once a second,
+    by up to 15 CPU seconds, and most of these belong to other queries than the one beside it.
+    """
+    listed = subprocess.run(["/bin/ps", "-Axo", "pid=,ppid=,time="], capture_output=True, text=True, check=True).stdout
+    parents, seconds = {}, {}
+    for line in listed.splitlines():
+        pid, parent, spent = line.split()
+        parents[int(pid)], seconds[int(pid)] = int(parent), 0.0
+        for part in spent.replace("-", ":").split(":"):
+            seconds[int(pid)] = seconds[int(pid)] * 60 + float(part)
+
+    def is_ours(pid: int) -> bool:
+        while pid in parents and pid != os.getpid():
+            pid = parents[pid]
+        return pid == os.getpid()
+
+    return {pid: spent for pid, spent in seconds.items() if not is_ours(pid)}
+
+
 def busy_cpu_seconds(cpus: list[int], stat_path: Path = Path("/proc/stat")) -> float | None:
     """CPU seconds spent running anything on `cpus` since boot, or on every CPU when the list is empty.
 
@@ -253,12 +275,15 @@ class Turns:
             return
         if self.started is None:
             self._begin()
+        others = _macos_others() if sys.platform == "darwin" else None
         busy, own, begin = busy_cpu_seconds(self.cpus), _own_cpu_seconds(), time.monotonic()
         try:
             yield usage
         finally:
             usage.update(wall_s=round(time.monotonic() - begin, 3), cpu_s=round(_own_cpu_seconds() - own, 3))
-            if busy is not None:
+            if others is not None:
+                usage["other_cpu_s"] = round(sum(max(0.0, spent - others.get(pid, 0.0)) for pid, spent in _macos_others().items()), 3)
+            elif busy is not None:
                 other = busy_cpu_seconds(self.cpus) - busy - usage["cpu_s"]
                 usage["other_cpu_s"] = round(max(0.0, other), 3)
         if not last and time.monotonic() - self.started >= self.min_s:
