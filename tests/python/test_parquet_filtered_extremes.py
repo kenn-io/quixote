@@ -15,7 +15,7 @@ from runtime_factory import make_runtime
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
-ROWS, GROUP = 6000, 500
+ROWS, GROUP = 240, 20
 
 
 def _table():
@@ -26,7 +26,7 @@ def _table():
         "ts": pa.array([start + dt.timedelta(minutes=i) for i in range(ROWS)], pa.timestamp("us")),
         "price": pa.array([r.randint(-900, 900) for _ in range(ROWS)], pa.decimal128(12, 2)),
         "text": [f"é{r.randint(0, 99_999):05d}" for _ in range(ROWS)],
-        # NULLs in the row group from 1,000 on, and nothing else in the one from 2,500 on.
+        # NULLs in the third row group, and nothing else in the sixth one.
         "holes": pa.array([None if i // GROUP == 5 or (i // GROUP == 2 and i % 7 == 0) else r.randint(0, 999) for i in range(ROWS)], pa.int32()),
         "ratio": pa.array([r.random() for _ in range(ROWS)], pa.float64()),
     })
@@ -34,7 +34,7 @@ def _table():
 
 TABLE = _table()
 # Row group 0 is ruled out, 1 and 10 are cut, 2 to 9 lie inside, and 11 is ruled out.
-RANGE = "id >= 700 AND id < 5100"
+RANGE = "id >= 28 AND id < 204"
 
 
 def ask(session, query, contexts=None):
@@ -47,7 +47,7 @@ def ask(session, query, contexts=None):
 def session(tmp_path_factory):
     folder = tmp_path_factory.mktemp("extremes")
     pq.write_table(TABLE, folder / "plain.parquet", row_group_size=GROUP, use_dictionary=False)
-    pq.write_table(TABLE, folder / "indexed.parquet", row_group_size=GROUP, write_page_index=True, data_page_size=600, write_batch_size=50)
+    pq.write_table(TABLE, folder / "indexed.parquet", row_group_size=GROUP, write_page_index=True, data_page_size=40, write_batch_size=5)
     pq.write_table(TABLE, folder / "bare.parquet", row_group_size=GROUP, write_statistics=False)
     with make_runtime(cpu_threads=4, io_threads=2) as runtime, qe.Session(runtime) as session:
         session.register("memory", TABLE)
@@ -55,7 +55,7 @@ def session(tmp_path_factory):
             session.register(name, folder / f"{name}.parquet")
         session.register("mixed", [folder / "plain.parquet", folder / "bare.parquet"])
         session.register("memory_twice", pa.concat_tables([TABLE, TABLE]))
-        session.register("keys", pa.table({"k": pa.array(range(0, ROWS, 13), pa.int64())}))
+        session.register("keys", pa.table({"k": pa.array(range(0, ROWS, 3), pa.int64())}))
         yield session
 
 
@@ -70,11 +70,11 @@ def test_only_the_edges_of_a_range_are_read(session, values, columns):
 
 @pytest.mark.parametrize("condition, groups", [
     # Two filters that hold in different row groups: both do in 3 to 9.
-    ("id >= 700 AND ts < TIMESTAMP '2024-01-04 12:00:00'", 2), ("id >= 700 OR id < 10", 2), ("NOT (id BETWEEN 100 AND 700)", 2),
+    ("id >= 28 AND ts < TIMESTAMP '2024-01-01 03:22:00'", 2), ("id >= 28 OR id < 2", 2), ("NOT (id BETWEEN 4 AND 28)", 2),
     # A NULL does not pass a filter, so the row groups with one are read.
-    ("holes >= 0", 1), ("holes >= 0 AND id >= 700", 2), ("holes IS NOT NULL", 1),
+    ("holes >= 0", 1), ("holes >= 0 AND id >= 28", 2), ("holes IS NOT NULL", 1),
     # The statistics prove nothing about these.
-    ("id % 2 = 0", 12), ("id >= 700 AND ratio > 0.5", 11)])
+    ("id % 2 = 0", 12), ("id >= 28 AND ratio > 0.5", 11)])
 def test_which_row_groups_are_read(session, condition, groups):
     for values in ("count(*) AS n", "count(*) AS n, min(price) AS a, max(text) AS b, count(holes) AS c"):
         for file in ("plain", "indexed", "bare"):
@@ -93,10 +93,10 @@ def test_which_row_groups_are_read(session, condition, groups):
     "SELECT count(*) AS n, max(id) AS a FROM (SELECT * FROM {t} WHERE " + RANGE + " LIMIT 10000)",
     "SELECT count(*) AS n, max(ts) AS a FROM {t} JOIN keys ON id = k WHERE " + RANGE,
     "SELECT count(*) AS n, max(ts) AS a FROM {t} WHERE id IN (SELECT k FROM keys) AND " + RANGE,
-    "SELECT count(*) AS n, max(ts) AS a FROM {t} WHERE " + RANGE + " HAVING count(*) > 5000",
+    "SELECT count(*) AS n, max(ts) AS a FROM {t} WHERE " + RANGE + " HAVING count(*) > 200",
     "SELECT id FROM {t} WHERE ts = (SELECT max(ts) FROM {t} WHERE " + RANGE + ")",
     "SELECT count(*) AS n, max(id) AS a, count(holes) AS b FROM {t} WHERE id > 100000",
-    "SELECT count(*) AS n, max(id) AS a FROM {t} WHERE id >= 700 AND id < 600",
+    "SELECT count(*) AS n, max(id) AS a FROM {t} WHERE id >= 28 AND id < 24",
 ])
 def test_other_queries_give_the_same_rows(session, query):
     for file, memory in (("plain", "memory"), ("indexed", "memory"), ("mixed", "memory_twice")):
@@ -121,7 +121,7 @@ def test_filters_without_a_column(session):
 def test_the_profile_counts_the_rows_all_the_same(session):
     result = session.sql(f"SELECT count(*) AS n, max(price) AS a FROM plain WHERE {RANGE}").collect(profile=True)
     rows = {op["name"]: (op["rows_in"], op["rows_out"]) for op in result.profile.operators}
-    assert rows["Filter"] == (ROWS, 5100 - 700)
+    assert rows["Filter"] == (ROWS, 204 - 28)
 
 
 def _change(number, value):
