@@ -397,7 +397,6 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   st.count = 0;
   full.queued_bytes = full.rows.capacity() + (!layout_.text_offsets.empty() ? full.text.capacity() + 1 : 0);
   const size_t added_rows = full.count;
-  if (p == kSampledPartition) sampled_input_rows_.fetch_add(added_rows, std::memory_order_relaxed);
   const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
   size_t p_rows = 0, arrived = 0;
   {
@@ -1296,7 +1295,9 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
     MergePartitionPartials(p, batch);
   }
   partials.clear();
+  const bool sample = p == kSampledPartition && deferring_.load(std::memory_order_relaxed);
   for (auto& ch : chunks) {
+    if (sample) sampled_input_rows_.fetch_add(ch.count, std::memory_order_relaxed);
     MakeRoom(p, ch.count);
     IngestStagedChunk(p, ch, kbuf, vbuf, hbuf, gids);
     ch.count = 0;

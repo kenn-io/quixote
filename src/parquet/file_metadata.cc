@@ -8,6 +8,7 @@
 #include "file.h"
 #include "scan_predicate.h"
 #include "runtime_filter.h"
+#include "utf8_check.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -131,16 +132,20 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false};
     return Type::Date32;
   }
-  const bool legacy_time = field.__isset.converted_type &&
-                           field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
-  if (set.TIMESTAMP || legacy_time) {
+  const bool legacy_millis = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MILLIS;
+  const bool legacy_micros = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
+  if (set.TIMESTAMP || legacy_millis || legacy_micros) {
     const auto& stamp = logical.TIMESTAMP;
-    if ((field.__isset.converted_type && !legacy_time) ||
-        (field.__isset.logicalType && (!set.TIMESTAMP || !stamp.unit.__isset.MICROS ||
-                                     stamp.unit.__isset.MILLIS || stamp.unit.__isset.NANOS)))
-      Unsupported("expected Parquet TIMESTAMP(MICROS)");
+    const auto& unit = stamp.unit.__isset;
+    // The annotations of old files have no nanoseconds. If both kinds are there, they must agree.
+    const bool millis = set.TIMESTAMP ? unit.MILLIS : legacy_millis, micros = set.TIMESTAMP ? unit.MICROS : legacy_micros,
+               nanos = set.TIMESTAMP && unit.NANOS;
+    if (millis + micros + nanos != 1 || (field.__isset.logicalType && !set.TIMESTAMP) ||
+        (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)))
+      Unsupported("unsupported Parquet TIMESTAMP annotation");
     encoding = {8, false};
-    return !set.TIMESTAMP || stamp.isAdjustedToUTC ? Type::TimestampUtc() : Type::TimestampUs();
+    const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
+    return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
   Unsupported("unsupported Parquet INT64 annotation");
 }
@@ -193,6 +198,69 @@ const BoundExpr* PhysicalColumn(const BoundExpr* e) {
   return e;
 }
 
+struct PageStats {
+  std::optional<std::string_view> lower, upper;
+  int64_t null_count = -1, nan_count = -1;
+  bool all_null = false;
+};
+
+// A column, or the same characters of each text in it: substr(column, start, length) or left(column, length).
+struct StatsSource {
+  const BoundExpr* column = nullptr;  // Not set for another expression.
+  bool part = false;
+  int64_t start = 1, length = 0;
+};
+
+StatsSource SourceOf(const BoundExpr* e) {
+  e = PhysicalColumn(e);
+  if (!e) return {};
+  if (e->op == Op::Column) return {e};
+  if ((e->op != Op::Substr && e->op != Op::Left) || e->left->op != Op::Column || !e->left->type.is_text()) return {};
+  const auto number = [](const BoundExpr* value) {
+    const auto* literal = LiteralBound(value);
+    return literal && literal->type.integer_bits() ? literal->value : -1;
+  };
+  StatsSource result{e->left.get(), true};
+  if (e->op == Op::Left) {
+    result.length = number(e->right.get());
+  } else if (e->right) {
+    result.start = number(e->right.get());
+    result.length = e->otherwise ? number(e->otherwise.get()) : INT64_MAX;
+  } else {
+    result.start = e->value;
+    result.length = e->length;
+  }
+  // The rest counts from the end of the text, or takes characters before the start.
+  if (result.start < 1 || result.length < 0) return {};
+  return result;
+}
+
+// Texts between two bounds that agree on the characters before `start` agree on them too.
+// What follows keeps its order when it is cut to a length, if the bounds are whole characters.
+template <class Stats>
+PageStats StatsOf(const StatsSource& source, const Stats& whole) {
+  PageStats stats{whole.lower, whole.upper, whole.null_count, whole.nan_count};
+  // Bounds in the wrong order mean nothing. Those of numbers are compared where they are decoded.
+  if (source.column->type.has_byte_offsets() && stats.lower && stats.upper && *stats.lower > *stats.upper) {
+    stats.lower.reset();
+    stats.upper.reset();
+  }
+  if (!source.part) return stats;
+  for (auto* bound : {&stats.lower, &stats.upper})
+    if (*bound && !ValidUtf8(reinterpret_cast<const uint8_t*>((*bound)->data()), (*bound)->size())) bound->reset();
+  const bool both = stats.lower && stats.upper;
+  bool usable = true;
+  if (source.start > 1) {
+    const auto before = Substring(stats.lower.value_or(""), int64_t{1}, source.start - 1);
+    usable = both && CountCharacters(before) == static_cast<uint64_t>(source.start - 1) && stats.upper->starts_with(before);
+  }
+  for (auto* bound : {&stats.lower, &stats.upper}) {
+    if (!usable) bound->reset();
+    else if (*bound) *bound = Substring(**bound, source.start, source.length);
+  }
+  return stats;
+}
+
 // nullopt also fences expressions which might raise an evaluation error.
 // Conjuncts after that fence cannot be used to suppress evaluation.
 template<class StatsAt>
@@ -208,6 +276,18 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return !bound || bound->front() != (negated ? 1 : 0);
   }
   if (expr.op == Op::Not) {
+    // Nothing is left if all texts have the prefix, or if the only value is in the list.
+    if (const auto source = SourceOf(term.left.get());
+        source.column && (term.op == Op::StartsWith || term.op == Op::IsIn) && !source.column->type.is_floating()) {
+      const auto stats = StatsOf(source, stats_at(source.column->column));
+      if (stats.null_count == rows) return false;
+      if (!stats.lower || !stats.upper) return true;
+      if (term.op == Op::StartsWith) return !stats.lower->starts_with(term.text) || !stats.upper->starts_with(term.text);
+      if (*stats.lower != *stats.upper || (!source.column->type.has_byte_offsets() &&
+          stats.lower->size() != file.encodings[columns[source.column->column]].bytes)) return true;
+      const auto matches = Matches(term, file, rows, columns, stats_at);
+      return !matches || !*matches;
+    }
     // A negated string predicate still rejects nulls. Keep later bounds
     // available even when the footer cannot decide which strings match.
     if (auto term = StringPredicate::Bind(expr))
@@ -223,14 +303,15 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (!expr.left) return {};
   if (expr.op == Op::Between) {
     if (!expr.right || !expr.otherwise) return {};
-    const auto* column = PhysicalColumn(expr.left.get());
-    if (!column || column->op != Op::Column) return {};
+    const auto source = SourceOf(expr.left.get());
+    const auto* column = source.column;
+    if (!column) return {};
     const auto* lo_lit = LiteralBound(expr.right.get());
     const auto* hi_lit = LiteralBound(expr.otherwise.get());
     const bool lo_null = expr.right->op == Op::TypedNull;
     const bool hi_null = expr.otherwise->op == Op::TypedNull;
     if ((lo_lit || lo_null) && (hi_lit || hi_null) && (lo_null || hi_null)) return false;
-    const auto& stats = stats_at(column->column);
+    const auto stats = StatsOf(source, stats_at(column->column));
     if (!lo_lit || !hi_lit) {
       const auto* lo_col = lo_lit ? nullptr : PhysicalColumn(expr.right.get());
       const auto* hi_col = hi_lit ? nullptr : PhysicalColumn(expr.otherwise.get());
@@ -303,10 +384,12 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return (!stats.upper || compare(*stats.upper, *lo_lit) >= 0) &&
            (!stats.lower || compare(*stats.lower, *hi_lit) <= 0);
   }
-  bool reversed = PhysicalColumn(expr.left.get())->op != Op::Column;
-  const auto* column = PhysicalColumn(reversed ? expr.right.get() : expr.left.get());
-  if (!column || column->op != Op::Column) return {};
-  const auto& stats = stats_at(column->column);
+  auto source = SourceOf(expr.left.get());
+  const bool reversed = !source.column;
+  if (reversed) source = SourceOf(expr.right.get());
+  const auto* column = source.column;
+  if (!column) return {};
+  const auto stats = StatsOf(source, stats_at(column->column));
   if (expr.op == Op::IsNull) return stats.null_count != 0;
   if (expr.op == Op::IsNotNull) return stats.null_count != rows;
   const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
@@ -406,12 +489,6 @@ using Transport = thrift::transport::TMemoryBuffer;
 using namespace thrift::protocol;
 using Locations = std::pmr::vector<PageLocation>;
 using WireBytes = std::pmr::vector<uint8_t>;
-
-struct PageStats {
-  std::optional<std::string_view> lower, upper;
-  int64_t null_count = -1, nan_count = -1;
-  bool all_null = false;
-};
 
 class IndexProtocol : public TCompactProtocolT<Transport> {
  public:
@@ -713,15 +790,93 @@ bool ContradictoryRanges(const ScanProjection& projection) {
   return false;
 }
 
-bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates) {
   const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
-    if (!*possible) return false;
+    if (!*possible) return expr.get();
+  }
+  return nullptr;
+}
+
+bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
+              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  return !Excluding(file, group, filters, predicates);
+}
+
+std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr) {
+  CheckStack();
+  if (expr->op == Op::Not) return expr->left;
+  auto result = std::make_shared<BoundExpr>(*expr);
+  switch (expr->op) {
+    case Op::Equal: result->op = Op::NotEqual; return result;
+    case Op::NotEqual: result->op = Op::Equal; return result;
+    case Op::IsNotNull: result->op = Op::IsNull; return result;
+    case Op::Less: case Op::LessEqual:
+      result->op = expr->op == Op::Less ? Op::LessEqual : Op::Less;
+      std::swap(result->left, result->right);
+      return result;
+    case Op::And: case Op::Or:
+      result->op = expr->op == Op::And ? Op::Or : Op::And;
+      result->left = Negation(expr->left);
+      result->right = Negation(expr->right);
+      return result->left && result->right ? result : nullptr;
+    case Op::Between: {
+      if (expr->value) return nullptr;  // The bounds of BETWEEN SYMMETRIC can be in either order.
+      result->otherwise = nullptr;
+      result->op = Op::Less;
+      auto above = std::make_shared<BoundExpr>(*result), either = std::make_shared<BoundExpr>(*result);
+      above->left = expr->otherwise;
+      above->right = expr->left;
+      either->op = Op::Or;
+      either->left = std::move(result);
+      either->right = std::move(above);
+      return either;
+    }
+    case Op::Column: case Op::StartsWith: case Op::IsIn:
+      *result = {};
+      result->op = Op::Not;
+      result->type = Type::Boolean;
+      result->left = expr;
+      return result;
+    default: return nullptr;
+  }
+}
+
+// Whether the bounds can be values of the type. The reader reports a value that cannot.
+static bool BoundsFit(const ColumnRange& stats, ValueEncoding encoding, Type type) {
+  for (const auto& bound : {stats.lower, stats.upper}) {
+    if (!bound) continue;
+    if (type.is_text() && !ValidUtf8(reinterpret_cast<const uint8_t*>(bound->data()), bound->size())) return false;
+    if (!encoding.bytes || bound->size() != encoding.bytes || type.is_floating()) continue;
+    const auto value = DecodeBound(*bound, encoding.big_endian);
+    Int128 limit = 0;
+    if (type.id() == TypeId::Decimal128) limit = DecimalPower(type.precision());
+    else if (const int bits = type.integer_bits(); bits && bits < 8 * encoding.bytes)
+      limit = Int128{1} << (type.is_unsigned_integer() ? bits : bits - 1);
+    if (limit && (value >= limit || value < (type.is_unsigned_integer() ? 0 : -limit))) return false;
   }
   return true;
+}
+
+bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr) {
+  // A NULL from a column, a bound or a list can make the condition NULL, and that is not false.
+  const auto unsure = [&](const auto& self, const BoundExpr& e) -> bool {
+    CheckStack();
+    if (e.op == Op::Column) {
+      const auto c = columns[e.column];
+      const auto stats = group.Column(c);
+      return stats.null_count > 0 || (stats.null_count < 0 && file.schema.fields[c].nullable) ||
+             !BoundsFit(stats, file.encodings[c], file.schema.fields[c].type);
+    }
+    return e.op == Op::TypedNull || (e.membership && e.membership->has_null) || (e.left && self(self, *e.left)) ||
+           (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise));
+  };
+  if (unsure(unsure, expr)) return false;
+  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return group.Column(columns[slot]); });
+  return possible && !*possible;
 }
 
 void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {

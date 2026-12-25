@@ -87,7 +87,9 @@ void SharedReader::Release() noexcept {
 }
 
 InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
-  std::optional<Table> retired, unread;
+  // Freed after the lock. `rows` keeps what this call reads: the last reader can take the
+  // table away while the rows are copied without the lock.
+  std::optional<Table> rows, unread;
   std::shared_ptr<const StoredRows> unread_stored;
   std::unique_lock lock(output->mutex);
   if (output->finished || query.IsTerminal()) return result;
@@ -98,7 +100,8 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     return result;
   }
   if (!output->table) return result;
-  const auto& table = *output->table;
+  rows = output->table;
+  const auto& table = *rows;
   const auto batches = table.batches();
   if (coalesce && !packed) {
     auto budget = query.budget();
@@ -146,11 +149,7 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     if (coalesce && next < batches.size()) return InvokeResult::Ready;
   }
   if (active) return InvokeResult::Waiting;
-  if (coalesce) {
-    auto combined = MakeTable(table.schema(), resource, std::move(*packed));
-    retired.swap(output->table);
-    output->table.emplace(std::move(combined));
-  }
+  if (coalesce) output->table = MakeTable(table.schema(), resource, std::move(*packed));
   packed.reset();
   if (readers.empty()) unread.swap(output->table);
   output->finished = true;

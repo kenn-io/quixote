@@ -645,6 +645,17 @@ void DecimalQueries() {
     detail::Int128 value; std::memcpy(&value, detail::Columns(sum.batches()[0])[0].values.data(), 16);
     CHECK(value == detail::Int128{9000000000000000000LL} * 10000000000000000000ULL);
   }
+  // The magnitude of this number does not fit in a signed 64-bit integer.
+  const Schema smallest{{{"x", Type::Decimal128(19, 0), false, {}}}, {}};
+  const auto least = session.FromTable(Table::FromBatches(smallest, {FixtureBatch(smallest, {{INT64_MIN}})}));
+  const auto magnitude = -detail::Int128{INT64_MIN};
+  for (const auto& [expression, expected] : std::vector<std::pair<Expr, detail::Int128>>{
+           {Col("x").Abs(), magnitude}, {Col("x").Floor(), -magnitude}, {Col("x").Ceil(), -magnitude},
+           {Col("x").Round(-1), -magnitude - 2}, {Col("x").Trunc(-2), -magnitude + 8}}) {
+    const auto rounded = least.Select({expression}).Collect();
+    detail::Int128 value; std::memcpy(&value, detail::Columns(rounded.batches()[0])[0].values.data(), 16);
+    CHECK(value == expected);
+  }
   const Schema nullable{{{"y", Type::Decimal128(38, 0), true, {}}}, {}};
   auto null_input = session.FromTable(Table::FromBatches(nullable, {FixtureBatch(nullable, {{{}}}, 3, true)}));
   const auto overflow = LitDecimal("99999999999999999999999999999999999999").Multiply(LitDecimal("2"));

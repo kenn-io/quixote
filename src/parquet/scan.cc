@@ -398,6 +398,7 @@ class State final : public ScanState {
 #endif
  private:
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
+  std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
   bool ClaimRange(Context&);
   void CheckUnopened(const Context&);
@@ -837,6 +838,38 @@ class Plan final : public ScanPlan {
     total.Add(largest);
     return total.bytes();
   }
+  void DropSettled(std::vector<std::shared_ptr<const BoundExpr>>& predicates) const override {
+    const auto& groups = metadata.groups;
+    std::vector<size_t> identity(metadata.schema.fields.size());
+    for (size_t c = 0; c < identity.size(); ++c) identity[c] = c;
+    // Two conditions that contradict each other need no file at all, but only together.
+    ScanProjection whole{true, identity};
+    whole.predicates = predicates;
+    if (ContradictoryRanges(whole)) return;
+    // The condition that excludes a row group, once it is known.
+    std::vector<std::optional<const BoundExpr*>> excluding(groups.size());
+    for (size_t i = predicates.size(); i--;) {
+      const auto* condition = predicates[i].get();
+      const auto negation = Negation(predicates[i]);
+      if (!negation) continue;
+      auto others = predicates;
+      others.erase(others.begin() + i);
+      const auto settled = [&](size_t g) {
+        const auto& group = groups[g];
+        if (group.rows <= 0) return true;
+        const auto& layout = Layout(group);
+        if (!excluding[g]) excluding[g] = Excluding(layout, group, identity, predicates);
+        const auto* reason = *excluding[g];
+        if (reason == condition) reason = Excluding(layout, group, identity, others);
+        return reason || NoneMatches(layout, group, identity, *negation);
+      };
+      size_t g = 0;
+      while (g < groups.size() && settled(g)) ++g;
+      if (g < groups.size()) continue;
+      for (auto& reason : excluding) if (reason == condition) reason.reset();
+      predicates = std::move(others);
+    }
+  }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection);
@@ -1152,7 +1185,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   }
   if (no_rows)
     next_ticket_ = plan.metadata.groups.size();
-  else if (contexts > 1 && !selected_.empty() && !nested_selected_ && !plan.positions &&
+  else if (contexts > 1 && !selected_.empty() && !nested_selected_ &&
            !plan.coverage && !plan.reuse && budget_->state()->limit / contexts >= (8U << 20))
     PlanRanges(contexts, keys);
   if (auto* op = ProfileScope::Current()) {
@@ -1243,13 +1276,23 @@ bool MatchesKeys(const FileLayout& layout, const RowGroup& group, std::span<cons
   return true;
 }
 
+// The positions to fetch that lie in these rows of a group.
+std::span<const uint64_t> State::PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const {
+  const std::span<const uint64_t> all = *plan_.positions;
+  const auto first = std::ranges::lower_bound(all, group.ordinal + begin);
+  return {first, std::ranges::lower_bound(first, all.end(), group.ordinal + end)};
+}
+
 void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
+  // A fetch reads few rows, and more readers than this only get in each other's way.
+  if (plan_.positions) contexts = std::min<size_t>(contexts, 32);
   const auto& groups = plan_.metadata.groups;
-  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty()) return;
+  if (groups.size() > contexts / 2 && predicates_.empty() && keys.empty() && !plan_.positions) return;
   auto survives = [&](const RowGroup& group) {
     const auto& layout = plan_.Layout(group);
     return group.rows && MayMatch(layout, group, selected_, predicates_) &&
-           MatchesKeys(layout, group, selected_, keys);
+           MatchesKeys(layout, group, selected_, keys) &&
+           (!plan_.positions || !PositionsIn(group, 0, group.rows).empty());
   };
   // Split only when every survivor can get at least two readers. Keep the
   // original tickets for pruned groups so they still advance source order.
@@ -1653,21 +1696,16 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     const auto& layout = plan_.Layout(group);
     if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
     if (plan_.positions) {
-      const auto& pos = *plan_.positions;
-      const auto begin = std::lower_bound(pos.begin(), pos.end(), group.ordinal);
-      const auto end = std::lower_bound(begin, pos.end(), group.ordinal + static_cast<uint64_t>(group.rows));
-      if (begin == end) {
-        if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
-        return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      const auto here = PositionsIn(group, context.begin, context.end);
+      if (here.empty()) {
+        if (auto* op = ProfileScope::Current(); op && !context.split) ProfileSlot::Add(op->op.row_groups_pruned, 1);
+        return {ScanStatus::Skipped, {}, static_cast<uint64_t>(context.end - context.begin), group.ordinal + context.begin};
       }
-      context.pos_index = static_cast<size_t>(begin - pos.begin());
-      context.pos_end = static_cast<size_t>(end - pos.begin());
-      const size_t group_hits = context.pos_end - context.pos_index;
-      const uint64_t first_local = pos[context.pos_index] - group.ordinal;
-      const uint64_t last_local = pos[context.pos_end - 1] - group.ordinal;
-      context.dense_positions = group_hits >= 16 &&
-          group_hits * uint64_t{4096} > static_cast<uint64_t>(group.rows) &&
-          first_local < 4096 && static_cast<uint64_t>(group.rows) - 1 - last_local < 4096;
+      context.pos_index = static_cast<size_t>(here.data() - plan_.positions->data());
+      context.pos_end = context.pos_index + here.size();
+      const uint64_t begin = group.ordinal + context.begin, end = group.ordinal + context.end;
+      context.dense_positions = here.size() >= 16 && here.size() * uint64_t{4096} > end - begin &&
+          here.front() - begin < 4096 && end - 1 - here.back() < 4096;
     } else {
       context.dense_positions = false;
     }
@@ -1937,9 +1975,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   std::optional<uint32_t> first_match;
   if (!context.filter_rows && plan_.positions) {
     if (context.pos_index == context.pos_end) {
-      const auto skip = static_cast<uint64_t>(group.rows - context.row);
+      const auto skip = static_cast<uint64_t>(context.end - context.row);
       const auto ordinal = group.ordinal + context.row;
-      context.row = group.rows;
+      context.row = context.end;
       return {ScanStatus::Skipped, {}, skip, ordinal};
     }
     const auto next_pos = static_cast<int64_t>((*plan_.positions)[context.pos_index] - group.ordinal);
@@ -1949,7 +1987,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.row = next_pos;
       return {ScanStatus::Skipped, {}, skip, ordinal};
     }
-    const auto end = context.row + static_cast<int64_t>(std::min<uint64_t>(max_rows, group.rows - context.row));
+    const auto end = context.row + static_cast<int64_t>(std::min<uint64_t>(max_rows, context.end - context.row));
     auto& selected = context.position_matches;
     selected.clear();
     while (context.pos_index < context.pos_end) {

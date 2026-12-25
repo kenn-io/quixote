@@ -177,6 +177,13 @@ def test_lengths_of_long_repeated_strings_need_little_memory(tmp_path):
         for where, rows in (("", 4096), ("WHERE s <> ''", 4096), ("WHERE s LIKE 'b%'", 1365), ("WHERE i >= 96", 4000)):
             got = pa.table(session.sql(f"SELECT sum(octet_length(s)) FROM t {where}").collect())
             assert got[0][0].as_py() == rows * 65536, where
+        # A limit takes the rows before their other expressions, and still only the lengths.
+        for select, where, first in (("octet_length(s) AS n", "", 0), ("octet_length(s) AS n, i + 1 AS j, CAST(i AS VARCHAR) AS c", "", 0),
+                                     ("octet_length(s) AS n, CAST(i AS VARCHAR) AS c", "WHERE i >= 96", 96)):
+            got = pa.table(session.sql(f"SELECT {select} FROM t {where} LIMIT 3 OFFSET 5").collect()).to_pydict()
+            assert got["n"] == [65536] * 3, select
+            if "c" in got:
+                assert got["c"] == [str(first + k) for k in (5, 6, 7)], select
 
 
 def test_delta_lengths_need_no_copy_of_the_text(tmp_path):
