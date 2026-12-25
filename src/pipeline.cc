@@ -4282,6 +4282,14 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     std::optional<SharedReader> reader = {}) {
   if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
+  if (input->scan && !plan->predicates.empty()) {
+    // A condition that holds for every row needs no look at the rows.
+    auto rest = std::make_shared<BoundPlan>(*plan);
+    SplitScanConjunctions(*rest);
+    const auto count = rest->predicates.size();
+    input->scan->DropSettled(rest->predicates);
+    if (rest->predicates.size() < count) plan = std::move(rest);
+  }
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
