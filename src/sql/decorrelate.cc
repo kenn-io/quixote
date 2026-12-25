@@ -1201,6 +1201,11 @@ void NarrowComparisonLiterals(const BoundVal& probe, std::span<BoundVal> items) 
   }
 }
 
+void NarrowComparisonLiterals(BoundVal& a, BoundVal& b) {
+  if (IsSqlIntegerLiteral(a.literal_ast)) NarrowComparisonLiterals(b, {&a, 1});
+  else NarrowComparisonLiterals(a, {&b, 1});
+}
+
 // Whether a timestamp is one of `ticks` of its unit, or of those and NULL.
 Expr InTicks(const Expr& value, Type type, std::vector<detail::Int128> ticks, bool null) {
   auto list = std::make_shared<detail::InList>();
@@ -2645,6 +2650,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        NarrowComparisonLiterals(l, r);
         auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
         return {detail::ExprAccess::IsDistinctFrom(std::move(lu.expr), std::move(ru.expr),
                                                    op == "is_not_distinct_from"),
@@ -2771,8 +2777,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       // Comparisons
       if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
-      if (IsSqlIntegerLiteral(l.literal_ast)) NarrowComparisonLiterals(r, {&l, 1});
-      else NarrowComparisonLiterals(l, {&r, 1});
+      NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
       if (op == "!=") return {lu.expr.NotEqual(ru.expr), Type::Boolean, false, nullptr};
