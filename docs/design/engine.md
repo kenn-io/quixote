@@ -289,7 +289,10 @@ single-stage scalar reduction's smaller bound to a multi-stage working set.
 The single-stage physical path and its measured optimizations remain available.
 
 A join binds its two child plans in the same session. The right child builds
-a columnar batch store and a SwissTable with duplicate chains. The left child
+a columnar batch store and a SwissTable with duplicate chains. For a large build
+side, the rows are divided by the upper bits of their hashes, each context makes
+the tables of some parts, and a merge puts these into one table. A part visits its
+rows in input order, so the order of the output does not change. The left child
 starts after the build completes. Probe contexts take left-row ranges in order,
 look up composite keys in minibatches and resume duplicate expansion across
 invocations. Each context can hold one pending output batch. A range ordinal
