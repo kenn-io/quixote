@@ -7,6 +7,7 @@
 #include "file.h"
 #include "path_text.h"
 #include "column.h"
+#include "constant_column.h"
 #include "kernels_output.h"
 #include "nested_reader.h"
 #include "utf8.h"
@@ -608,9 +609,9 @@ struct BoundMetadata {
       footers.push_back(reader.Read(*input));
       files.emplace_back(input->path(), input->version());
     }
-    std::vector<std::string_view> names;
-    if (table) for (const auto& file : files) names.push_back(file.first);
-    auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, names);
+    std::vector<TableFile> table_files;
+    if (table) for (size_t f = 0; f < files.size(); ++f) table_files.push_back({files[f].first, &inputs[f].values});
+    auto decoded = DecodeFooters(std::move(footers), std::move(columns), ledger, share, table, table_files);
     parts.reserve(inputs.size());
     if (table) data.schema = table->schema();
     uint64_t ordinal = 0;
@@ -1439,7 +1440,7 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     WorkingBound pages(cap);
     for (auto c : selected) {
       const auto& column = group.Column(c);
-      column.Validate(group.rows, plan.Layout(group).footer_start);
+      if (!group.Constant(c)) column.Validate(group.rows, plan.Layout(group).footer_start);
       if (column.codec != Codec::Uncompressed) return cap;
       // Dictionary, current page, unread window and replacement can overlap.
       pages.Add(static_cast<uint64_t>(column.length), 4);
@@ -1975,19 +1976,25 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
-      column.Validate(group.rows, layout.footer_start);
+      const auto* constant = group.Constant(c);
+      if (!constant) column.Validate(group.rows, layout.footer_start);
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
       // Only the first columns to be read are sure to be needed whole.
       const bool early = cutoff_ && context.cutoff.active() && !context.key_pause ? context.columns.size() == KeySlot()
                                                                       : context.columns.size() < EarlyColumns();
       const auto probe = early && uint64_t(column.length) <= chunk_limit
           ? static_cast<uint32_t>(column.length) : PageInput::kLookahead;
-      context.columns.push_back({PageInput(budget_, column.offset, column.length, probe),
+      // The pages of a column that the file does not have are only for the rows of this range.
+      const auto rows = constant ? context.end - context.begin : group.rows;
+      context.columns.push_back({constant ? PageInput(budget_, 0, constant->Pages(budget_, rows))
+                                          : PageInput(budget_, column.offset, column.length, probe),
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
               layout.schema.fields[c].nullable,
-              group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
+              rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
       context.columns.back().reader.SetSource(plan_.schema().fields[c].name, path);
-      if (context.begin) {
+      if (constant) {
+        context.columns.back().reader.SetMadeUp();
+      } else if (context.begin) {
         context.columns.back().reader.StartAt(context.begin);
         context.columns.back().input.PutOffDictionary();
       }
@@ -3071,7 +3078,9 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<M
 }
 std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shared_ptr<MemoryLedger> ledger,
     std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share, const TableColumns* table) {
-  const auto& [path, file, _] = files.front();
+  const auto& [path, file, _, values] = files.front();
+  if (!table && std::ranges::any_of(files, [](const auto& f) { return !f.values.empty(); }))
+    throw EngineError(ErrorCode::Invalid, "ParquetFile::values needs the columns of the table in ParquetScanOptions");
   // A single file gives the scan its schema otherwise.
   const auto plan = files.size() > 1 || table ? std::make_shared<Plan>(files, ledger, std::move(columns), share, table) :
       std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share);
@@ -3207,13 +3216,14 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
   const auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   std::vector<detail::parquet_scan::ScanFile> inputs;
   inputs.reserve(files.size());
-  for (auto& [path, file, hidden] : files) {
+  for (auto& [path, file, hidden, values] : files) {
     if (path.empty() == !file)
       throw EngineError(ErrorCode::Invalid, "a ParquetFile needs either a path or a file");
     if (path.find('\0') != std::string::npos) throw EngineError(ErrorCode::Invalid, "Parquet path contains null byte");
     auto& input = inputs.emplace_back();
     input.path = std::move(path);
     input.hidden = std::move(hidden);
+    input.values = std::move(values);
     if (!file) continue;
     // The runtime reports the bytes as imported for as long as the scan holds them.
     auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(file->owner), file->bytes);

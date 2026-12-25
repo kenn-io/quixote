@@ -2,12 +2,14 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 #include "quixote/query.h"
+#include "quixote/value.h"
 
 namespace quixote {
 // Reads local-file metadata now; data reads/decode run when the query executes.
@@ -39,6 +41,9 @@ struct ParquetFile {
   // order, not empty, and do not overlap. A condition or an expression cannot fail on such a row, and no
   // row count of a profile includes it.
   std::vector<RowRange> hidden = {};
+  // By the name of a column of ParquetScanOptions: its value in all rows of this file, which does not have the
+  // column. For example the value of a partition, which Delta Lake and Hive keep outside of the file.
+  std::map<std::string, Value> values = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
@@ -51,13 +56,16 @@ struct ParquetColumn {
   // What finds the column in a file: its field ID, and after it those of the fields inside it, depth first,
   // as `type` lists them. A struct {a, b} has three. Without IDs, the name finds it.
   std::vector<int32_t> field_ids = {};
+  // The value for the rows of a file that does not have the column, with its type. Value::Null(type) says NULL.
+  // Without it, such a file is an error, unless ParquetFile::values has one. Not for a struct, list or map yet.
+  std::optional<Value> missing = {};
 };
 struct ParquetScanOptions {
   // The columns of the table, in its order. Either all have field IDs or none. With IDs, the name of a column
   // in a file does not matter, and a file that has no IDs is an error: a name could belong to a column that
-  // was dropped. Without IDs, no name may have belonged to another column before. Each file must have each
-  // column with this type, and a struct, list or map must be the same inside. A column that is not nullable
-  // here is nullable in the query if a file could hold a null.
+  // was dropped. Without IDs, no name may have belonged to another column before. A column must have this type
+  // in each file that has it, and a struct, list or map must be the same inside. A column that is not
+  // nullable here is nullable in the query if a file could hold a null.
   // Empty: the columns of the first file, by name, as above.
   std::vector<ParquetColumn> columns = {};
 };

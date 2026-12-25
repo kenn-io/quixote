@@ -311,7 +311,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     skipped_page_ = page.skipped;
     rejected_page_ = entries_rejected_ && page.skipped &&
         (page.encoding == format::Encoding::RLE_DICTIONARY || page.encoding == format::Encoding::PLAIN_DICTIONARY);
-    if (auto* op = ProfileScope::Current(); op && !prefix_ &&
+    if (auto* op = ProfileScope::Current(); op && !prefix_ && !made_up_ &&
         (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
       ProfileSlot::Add(op->op.pages_total, 1);
       if (page.skipped) ProfileSlot::Add(op->op.pages_pruned, 1);

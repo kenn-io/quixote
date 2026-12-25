@@ -231,7 +231,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/constant_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -348,6 +348,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_table_columns_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_table_columns COMMAND parquet_table_columns_test)
     set_tests_properties(parquet_table_columns PROPERTIES LABELS parquet TIMEOUT 30)
+    add_executable(parquet_missing_columns_test tests/native/parquet_missing_columns_test.cc)
+    target_include_directories(parquet_missing_columns_test PRIVATE src tests/support)
+    target_link_libraries(parquet_missing_columns_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_missing_columns COMMAND parquet_missing_columns_test)
+    set_tests_properties(parquet_missing_columns PROPERTIES LABELS parquet TIMEOUT 60)
     add_executable(parquet_hidden_rows_test tests/native/parquet_hidden_rows_test.cc)
     target_include_directories(parquet_hidden_rows_test PRIVATE src tests/support)
     target_link_libraries(parquet_hidden_rows_test PRIVATE Quixote::parquet)

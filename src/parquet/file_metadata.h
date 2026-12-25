@@ -2,6 +2,7 @@
 #pragma once
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -10,6 +11,7 @@
 #include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
+class ConstantColumn;
 class HiddenRows;
 class TableColumns;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
@@ -53,7 +55,8 @@ struct ColumnIndexes {
 // a column once. Threads may call every member at the same time.
 class FooterColumns {
  public:
-  // Where a column's leaves are in `positions`, and what decides how to read their bounds.
+  // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
+  // file does not have has no leaves.
   struct Source {
     struct Leaf { size_t slot; bool type_order; };
     Type type;
@@ -61,16 +64,20 @@ class FooterColumns {
   };
   using Sources = std::vector<Source>;
 
+  // The values of the columns that the file does not have, and null for the others. Empty if it has all.
+  using Constants = std::vector<std::shared_ptr<const ConstantColumn>>;
+
   // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
   // Every chunk has been checked.
   FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
-                std::vector<int64_t> rows, std::vector<uint32_t> positions,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions, Constants,
                 std::shared_ptr<MemoryLedger>);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
+  const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
     const auto* kept = columns_[column].load(std::memory_order_acquire);
@@ -96,6 +103,7 @@ class FooterColumns {
   std::shared_ptr<const Sources> sources_;
   std::vector<int64_t> rows_;
   std::vector<uint32_t> positions_;
+  Constants constants_;
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;
@@ -112,6 +120,8 @@ struct RowGroup {
   ColumnRange Column(size_t c) const { return footer->Range(c, index); }
   ColumnIndexes Indexes(size_t c) const { return footer->Indexes(c, index); }
   std::vector<ColumnRange> Nested(size_t c) const { return footer->Nested(c, index); }
+  // The value of a column that the file does not have, or null. No bytes of the file belong to such a column.
+  const ConstantColumn* Constant(size_t c) const { return footer->Constant(c); }
 };
 struct NestedLeaf { ParquetLeaf path; ValueEncoding encoding; };
 struct FileLayout {
@@ -144,10 +154,14 @@ class FooterReader {
 };
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns.
-// With the columns of a `table`, every file must have those instead. Then `names` are those of the files, for errors.
+// With the columns of a `table`, every file must have those instead or a value for them.
+struct TableFile {
+  std::string_view name;  // for errors
+  const std::map<std::string, Value>* values;  // see ParquetFile
+};
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},
-                                        const TableColumns* table = nullptr, std::span<const std::string_view> names = {});
+                                        const TableColumns* table = nullptr, std::span<const TableFile> table_files = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
