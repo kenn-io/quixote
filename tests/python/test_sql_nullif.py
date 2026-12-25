@@ -44,6 +44,8 @@ def duck():
     "nullif(d, 10)", "nullif(d, 1000)", "nullif(d, 1.50)", "nullif(d, 12.345)", "nullif(d, i)", "nullif(d, f)", "nullif(d, wide)", "nullif(wide, d)", "nullif(wide, b)", "nullif(f, 10)", "nullif(f, d)",
     "nullif(day, ts)", "nullif(ts, day)", "nullif(day, '2024-01-01')", "nullif(day, TIMESTAMP '2024-01-01 12:00:00')", "nullif(s, 'x')", "nullif(s, s)", "nullif('1', i)",
     "nullif(i, NULL)", "nullif(d, NULL::DOUBLE)", "nullif(nullif(i, 1.0), 10.0)", "nullif(sum(i) OVER (), 11.0)::INTEGER", "nullif(i + 1, 2.0) + 1", "coalesce(nullif(i, 1.0), 7)",
+    # One inside of the other, and beside a DOUBLE, where = rounds both.
+    "nullif(nullif(nullif(tiny, i), b), d)", "nullif(nullif(b, f), 10)", "nullif(b, 9007199254740992::DOUBLE)", "nullif(b, 9007199254740992)", "nullif(f, wide)", "nullif(wide, f)", "nullif(i - tiny, b + 1)",
     "10 / nullif(d, 1.5)", "10 // nullif(i, 1)", "i % nullif(tiny, 100.0)",
 ])
 def test_nullif_keeps_the_first_type(session, duck, value):
@@ -62,6 +64,14 @@ def test_nullif_of_literals_and_of_a_null(session):
 def test_nullif_with_a_day_that_nanoseconds_do_not_reach(session):
     rows = pa.table(session.sql("SELECT nullif(ts::TIMESTAMP_NS, DATE '9999-12-31') = ts AS a, nullif(ts::TIMESTAMP_NS, DATE '2024-01-01') IS NULL AS b FROM t ORDER BY id").collect())
     assert rows.to_pydict() == {"a": [True, True, None], "b": [True, False, True]}
+
+
+def test_nullif_inside_of_nullif_plans_in_steps(session):
+    # Each level with an argument of a wider type. If the first one stood twice in the plan, 40 levels would never end.
+    value = "i"
+    for level in range(40):
+        value = f"nullif({value}, {('b', 'd', 'f', 'wide')[level % 4]})"
+    assert pa.table(session.sql(f"SELECT {value} AS v FROM t ORDER BY id").collect())["v"].to_pylist() == [1, None, None]
 
 
 def test_nullif_in_other_clauses(session, duck):

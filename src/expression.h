@@ -319,6 +319,8 @@ struct ExprAccess {
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
+  // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
+  static Expr NullIfEqual(Expr a, Expr b);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);

@@ -104,6 +104,7 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
   node.otherwise = high.node_;
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::NullIfEqual(Expr a, Expr b) { return Make({Op::NullIf, {}, 1, Type::Int64, a.node_, b.node_}); }
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
@@ -1035,7 +1036,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }();
   if (node.op == Op::NullIf) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     auto right = Bind(*node.right, input, false, extract);
-    result->type = ConditionalType(left, right);
+    const auto &a = left.field.type, &b = right.field.type;
+    const auto instant = [](const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; };
+    // The kernel compares two numbers, or two points in time, of different types.
+    const bool mixed = node.value && a != b && ((Numeric(a) && Numeric(b)) || (instant(a) && instant(b)) || (a.is_time() && b.is_time()));
+    result->type = mixed ? a : ConditionalType(left, right);
     result->nullable = true;
     result->left = left.expr;
     result->right = right.expr;

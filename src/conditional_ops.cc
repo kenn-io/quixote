@@ -431,7 +431,10 @@ bool EvaluateChoice(const BoundExpr& expr, const Vector& left, const Vector& rig
   if (text && !decide && expr.op != Op::Coalesce) return false;
   const auto &yes = decide ? right : left, &no = decide ? other : right;
   const auto &yes_type = decide ? expr.right->type : expr.left->type, &no_type = decide ? expr.otherwise->type : expr.right->type;
-  // NULLIF compares decimals of any scales.
+  // NULLIF compares numbers of any types. Integers have the same lanes, but for those with 64 bits and no sign.
+  if (null_if && yes_type != no_type && !decimal &&
+      !(yes_type.integer_bits() && no_type.integer_bits() && (yes_type == Type::UInt64) == (no_type == Type::UInt64))) return false;
+  if (null_if && decimal && no_type.id() != TypeId::Decimal128) return false;
   if (decimal && null_if && (yes_type.scale() != expr.type.scale() || no_type.scale() != expr.type.scale())) return false;
 
   const auto run = [&]<class Lane>(std::pmr::vector<Lane>& values) {

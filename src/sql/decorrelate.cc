@@ -3272,16 +3272,30 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
           return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
         }
+        // The result is the first argument as it was, also if the comparison needs another type. It stands only once in
+        // the expression, because one inside of the other would make that grow by powers.
+        const auto keep = [&](Expr value) -> BoundVal { return {std::move(value), a.type, false, nullptr}; };
         NarrowComparisonLiterals(a, {&b, 1});
-        // Only the comparison takes another type. The result is the first argument as it was.
-        auto equal = a.type == b.type ? std::nullopt : CompareTicks(st, "=", a, b, ast.pos);
-        if (!equal && DecimalCommonFits(a.type, b.type))
-          if (auto [au, bu] = UnifyPair(st, a, b, ast.pos); au.type == a.type) return {NullIf(std::move(au.expr), std::move(bu.expr)), a.type, false, nullptr};
-        if (!equal) {
-          const auto [au, bu] = UnifyForCompare(st, a, std::move(b), ast.pos);
-          equal = au.expr.Equal(bu.expr);
+        if (a.type == b.type) return keep(NullIf(a.expr, b.expr));
+        if (IsQuotedStringLiteral(a)) {
+          const auto [au, bu] = UnifyPair(st, a, std::move(b), ast.pos);
+          return keep(IfElse(au.expr.Equal(bu.expr), LitNull(a.type), a.expr));
         }
-        return {IfElse(std::move(*equal), LitNull(a.type), a.expr), a.type, false, nullptr};
+        const bool fits = DecimalCommonFits(a.type, b.type);
+        const auto common = IsQuotedStringLiteral(b) ? a.type : fits ? CommonSqlType(a.type, b.type, ast.pos) : b.type;
+        // A constant takes the first type if a value of that type equals it. 2.5 is not equal to any INTEGER, so the first
+        // argument stays. Numbers beside a DOUBLE are compared as DOUBLE, which can round them.
+        const bool exact = !a.type.is_floating() && !b.type.is_floating();
+        if (exact && !IsQuotedStringLiteral(b) && detail::ExprAccess::Get(b.expr).op == detail::Op::Literal) {
+          const auto constant = FoldConstantVal(st, CastTo(st, b, a.type, ast.pos, true));
+          const auto back = CastTo(st, constant, b.type, ast.pos, true);
+          if (const auto same = TryFoldConstant(st.session, back.expr.Equal(b.expr), Type::Boolean)) {
+            const auto& equal = detail::ExprAccess::Get(*same);
+            return keep(equal.op == detail::Op::Literal && equal.value ? NullIf(a.expr, constant.expr) : a.expr);
+          }
+        }
+        if (common == a.type) return keep(NullIf(a.expr, CoerceTo(st, std::move(b), a.type, ast.pos).expr));
+        return keep(detail::ExprAccess::NullIfEqual(a.expr, std::move(b.expr)));
       }();
       if (fn == "if" || fn == "iff") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3) Fail(ast.pos, (fn == "if" ? "IF" : "IFF") + std::string(" requires 3 arguments"));
