@@ -3820,6 +3820,13 @@ class JoinState {
     }
     // An assigned range keeps its context alive until its output is published or parked.
     auto& local = *taken;
+    if (assigned && !plenty_ && !local.tail) {
+      // Other batches have taken memory since this range began. Its next one goes by what is left.
+      SizeRanges(kPairs);
+      reserved_ += share_ - local.share;
+      local.share = share_;
+      local.most = most_;
+    }
     lock.unlock();
     if (consumed || wake) query.Wake();
     ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
@@ -3885,7 +3892,11 @@ class JoinState {
     const bool emits = plan_.filter || !RightOnly(plan_.type);
     const auto width = tail_ ? tail_bytes_ : emits ? copied_.fixed + copied_.build_bytes + left_bytes_ : sizeof(Pair);
     const auto free = Free();
-    most_ = static_cast<uint32_t>(std::clamp<uint64_t>(free / 4 / width, 1, rows));
+    room_ = std::max(room_, free);
+    // With few cores, each thread of the next steps can hold a batch for long. So batches are large only until three
+    // quarters of the memory are taken. In the last one there has to be room for one in each thread.
+    const auto large = free > room_ / 4 ? (free - room_ / 4) / 4 : 0;
+    most_ = static_cast<uint32_t>(std::clamp<uint64_t>(std::max(large, free / 4 / locals_.size()) / width, 1, rows));
     // Matches can repeat a row that is much longer than usual, in all contexts at
     // once. Leave some room above the usual size, or half of the ranges would
     // hand over a few rows to another batch. The upper bound also keeps the
@@ -4146,6 +4157,7 @@ class JoinState {
   RangePublisher publisher_;
   uint32_t position_ = 0, most_ = kPairs;
   uint64_t share_ = 0, reserved_ = 0;  // the sum of `share` over the ranges at work
+  uint64_t room_ = 0;                  // the most memory that was free while the join handed over rows
   bool plenty_ = false;  // room for each context to hold two usual batches
   std::optional<Batch> current_;
   // What the batches of a range copy: `build_bytes` and left_bytes_ are the

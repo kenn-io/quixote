@@ -1,4 +1,6 @@
 """A join that works with a memory limit also works with every larger one."""
+import os
+
 import pyarrow as pa
 import pytest
 
@@ -63,6 +65,22 @@ def attempt(runtime, query, limit):
             return sum(batch.num_rows for batch in pa.RecordBatchReader.from_stream(session.sql(query).stream()))
         except (qe.ResourceLimitError, pa.ArrowMemoryError):
             return None
+
+
+@pytest.fixture
+def two_cores():
+    """With fewer cores than threads, many threads can hold a batch while they wait for a core."""
+    if not hasattr(os, "sched_setaffinity"):
+        pytest.skip("needs a way to choose the cores of a thread")
+    cores = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, sorted(cores)[:2])  # the threads of a runtime take this over from the one that makes it
+    yield
+    os.sched_setaffinity(0, cores)
+
+
+@pytest.mark.parametrize("name", ["one long text", "nulls for the probe side"])
+def test_with_fewer_cores_than_threads(tmp_path, two_cores, name):
+    test_more_memory_never_makes_a_join_fail(tmp_path, name)
 
 
 @pytest.mark.parametrize("name", QUERIES)
