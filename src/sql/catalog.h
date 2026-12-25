@@ -129,11 +129,12 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
-  // Appended data must have the schema of the table. SessionCatalog::Ingest gives it that schema.
   // `retired`, when given, receives the replaced version so the caller can release it
-  // (and any foreign data it holds) after its own locks.
+  // (and any foreign data it holds) after its own locks. An append needs exactly the schema
+  // of the table. `rows`, when given, is `data` with that schema; a new table takes `data`.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
-                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr);
+                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr,
+                           const Table* rows = nullptr);
 
   // Replaces a table only while it is still `expected_version`, the version an UPDATE
   // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.

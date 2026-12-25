@@ -146,7 +146,7 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode,
                                                            const std::function<bool()>& cancelled,
-                                                           Version* retired) {
+                                                           Version* retired, const Table* rows) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto key = MakeKey(schema, name);
@@ -178,11 +178,12 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
-  if (existing->table.schema() != data.schema()) return IngestStatus::SchemaMismatch;
+  const auto& added = rows ? *rows : data;
+  if (existing->table.schema() != added.schema()) return IngestStatus::SchemaMismatch;
   std::vector<Batch> combined;
-  combined.reserve(existing->table.batches().size() + data.batches().size());
+  combined.reserve(existing->table.batches().size() + added.batches().size());
   for (const auto& b : existing->table.batches()) combined.push_back(b);
-  for (const auto& b : data.batches()) combined.push_back(b);
+  for (const auto& b : added.batches()) combined.push_back(b);
   return publish(Table::FromBatches(existing->table.schema(), std::move(combined)));
 }
 
@@ -301,13 +302,14 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
     const auto stored = appends ? target.Lookup(schema, name) : std::nullopt;
     const auto* table = stored ? std::get_if<TableCatalogEntry>(&stored->payload) : nullptr;
     const auto* columns = table ? &table->table.schema() : nullptr;
-    const bool conform = columns && *columns != data.schema() && SameColumns(*columns, data.schema());
-    const Table rows = conform ? WithSchema(data, *columns) : data;
+    std::optional<Table> rows;
+    if (columns && *columns != data.schema() && SameColumns(*columns, data.schema())) rows = WithSchema(data, *columns);
+    if (cancelled && cancelled()) return DatabaseCatalog::IngestStatus::Cancelled;
     DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
     {
       std::lock_guard admission(admission_);
       if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-      const auto status = target.IngestTable(schema, name, rows, mode, cancelled, &retired);
+      const auto status = target.IngestTable(schema, name, data, mode, cancelled, &retired, rows ? &*rows : nullptr);
       if (status != DatabaseCatalog::IngestStatus::SchemaMismatch) return status;
     }
     // Another session can have created or replaced the table meanwhile. Then its present columns count.

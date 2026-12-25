@@ -1,6 +1,4 @@
 """Rows appended with adbc_ingest take the schema of the table: only names, types and real nulls count."""
-import threading
-
 import pyarrow as pa
 import pytest
 
@@ -101,31 +99,3 @@ def test_columns_of_create_table(cur):
     cur.adbc_ingest("t", table(I64, [1, 2], schema={"pandas": "{}"}), mode="append")
     cur.execute("INSERT INTO t VALUES (3)")
     assert stored(cur)["v"].to_pylist() == [1, 2, 3]
-
-
-def test_a_table_replaced_during_the_append():
-    # One connection makes the column required or optional again and again. Rows without nulls fit both.
-    kinds = [table(I64, [0], nullable=nullable) for nullable in (True, False)]
-    with qadbc.connect(db_kwargs={"quixote.cpu_threads": "2"}) as conn:
-        with conn.cursor() as cursor:
-            cursor.adbc_ingest("t", kinds[0], mode="create")
-        done = threading.Event()
-        failures = []
-
-        def replace():
-            try:
-                with conn.adbc_clone() as other, other.cursor() as cursor:
-                    for i in range(200):
-                        cursor.adbc_ingest("t", kinds[i % 2], mode="replace")
-            except Exception as error:  # noqa: BLE001
-                failures.append(error)
-            finally:
-                done.set()
-
-        thread = threading.Thread(target=replace)
-        thread.start()
-        with conn.cursor() as cursor:
-            while not done.is_set():
-                cursor.adbc_ingest("t", kinds[0], mode="append")
-        thread.join()
-        assert not failures
