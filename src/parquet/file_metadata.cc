@@ -1690,6 +1690,8 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
         chunk.offset_index_length ? *chunk.offset_index_length / kIndexEntryBytes : plain / kUsualPageBytes;
     extent.compressed += static_cast<double>(std::max<int64_t>(chunk.compressed_bytes, 0));
     extent.plain += plain;
+    // A dictionary has each of its texts once.
+    extent.decoded += std::max(plain, static_cast<double>(chunk.string_bytes.value_or(0)));
     extent.pages = std::max(extent.pages, std::min(pages, static_cast<double>(rows_[group])));
   }
   return extent;

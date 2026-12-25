@@ -4953,6 +4953,8 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   if (const auto costs = input->scan->CostsOf(columns)) {
     if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
+    // The fetched rows stay in memory until all are there, and one pass could write them to disk.
+    if (spill_enabled && static_cast<double>(k) * costs->row_bytes > static_cast<double>(limit) / 4) return false;
   } else if (const auto rows = input->scan->EstimatedRows(); rows && total_k > *rows / kLateTopKMaxRatio) {
     return false;
   }

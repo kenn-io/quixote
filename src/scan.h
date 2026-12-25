@@ -113,6 +113,7 @@ struct ScanCosts {
     double pages = 1;  // The scan leaves out a page that has no row it needs.
   };
   double rows = 0, parts = 1;  // Statistics can exclude a part of the rows as a whole.
+  double row_bytes = 0;        // Of these columns together, decoded.
   std::vector<Column> columns;
 };
 

@@ -352,6 +352,9 @@ but it reads the sort key again. `FetchPays` compares the two:
 Four row groups stand for all, because a table can have 100 columns and
 hundreds of files.
 
+The gather holds all fetched rows in memory. With a directory to spill to, the
+query stays with one pass if they would take more than a quarter of its limit.
+
 The constants come from 240 cases on a 64-core Threadripper PRO 5995WX: TPC-H
 SF10 `lineitem` as written by Quixote, PyArrow and DuckDB, and 16 files of
 ClickBench, with K from 1 to 10,000, 18 combinations of keys, filters and

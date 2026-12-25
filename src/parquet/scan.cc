@@ -854,6 +854,7 @@ class Plan final : public ScanPlan {
         const auto extent = groups[g].footer->ExtentOf(c, groups[g].index);
         column.bytes += (extent.compressed + extent.plain) * costs.rows / sampled;
         column.plain += extent.plain * costs.rows / sampled;
+        costs.row_bytes += extent.decoded / sampled;
         column.pages += extent.pages * costs.rows / sampled;
       }
     }
