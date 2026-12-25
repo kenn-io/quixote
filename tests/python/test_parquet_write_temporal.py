@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
-from parquet_footer import converted_types
+from parquet_footer import converted_types, keep_only_old_annotations
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
@@ -93,6 +93,17 @@ def test_type_and_values(tmp_path, kind):
         with qe.Session() as session:
             again = session.scan_parquet(path).collect().to_arrow()["t"]
         assert again.type == written(kind, unit) and ticks(again) == want
+
+
+def test_readers_that_know_only_the_old_annotations(tmp_path, kind):
+    """Without them, such a reader takes the column for plain integers."""
+    kind, unit = kind
+    path = tmp_path / "t.parquet"
+    write(path, pa.table({"t": as_type([0, 5], kind)}))
+    keep_only_old_annotations(path)
+    name = "TIMESTAMP" if pa.types.is_timestamp(kind) else "TIME"
+    with duckdb.connect() as db:
+        assert db.execute(f"SELECT DISTINCT typeof(t) FROM '{path}'").fetchall() == [("BIGINT" if unit == "ns" else name,)]
 
 
 def test_statistics_and_page_index(tmp_path, kind):
