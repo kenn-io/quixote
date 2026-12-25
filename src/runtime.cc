@@ -913,6 +913,11 @@ struct RuntimeState : MemoryObserver {
 
   // For calls that stop a query. Inside a task or a cancel hook, even these can come under a lock.
   void PumpAfterStop() noexcept { MayWait() ? Pump() : PumpTasks(); }
+  // In the same step as the stop. Otherwise a worker that sees the stop first can take the hook, and nothing else
+  // runs on it while the host's code does.
+  void PumpAfterStop(std::unique_lock<std::mutex>& lock) noexcept {
+    MayWait() ? Pump(lock, nullptr) : PumpTasksLocked(lock);
+  }
 
   void CancelSession(const std::shared_ptr<SessionState>& session, bool close) noexcept {
     CancelledTokens to_tell;
@@ -1145,11 +1150,9 @@ bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild
 
 void QueryState::Cancel() noexcept {
   if (IsForkedChild()) return;
-  {
-    std::lock_guard lock(runtime_->mutex);
-    runtime_->CancelLocked(*this);
-  }
-  runtime_->PumpAfterStop();
+  std::unique_lock lock(runtime_->mutex);
+  runtime_->CancelLocked(*this);
+  runtime_->PumpAfterStop(lock);
 }
 
 bool QueryState::MayWait() const noexcept { return runtime_->MayWait(); }

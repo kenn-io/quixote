@@ -116,6 +116,22 @@ void ACancelEndsIt() {
   CHECK(f.runtime->stats().active_reserved_bytes == 0);
 }
 
+// The thread that cancels runs the hook, not the only worker, which sees the cancel at once.
+void ACancelKeepsItsHook() {
+  Fixture f(1);
+  for (int i = 0; i < 40; ++i) {
+    Looker looker;
+    std::thread::id hook;
+    const auto query = RuntimeAccess::Start(f.session, [&](QueryState&, std::size_t) { return looker(); }, {},
+                                            [&] { hook = std::this_thread::get_id(); });
+    looker.waits.wait();
+    query->Cancel();
+    try { query->Wait(); }
+    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+    CHECK(hook == std::this_thread::get_id());
+  }
+}
+
 void AnErrorEndsIt() {
   Fixture f(2);
   Looker looker;
@@ -159,7 +175,7 @@ int main() {
   const LookForAnHour look;
   const std::pair<const char*, void (*)()> tests[]{{"AWakeEndsIt", AWakeEndsIt}, {"AnotherContextGetsTheThread", AnotherContextGetsTheThread},
       {"AnotherQueryGetsTheThread", AnotherQueryGetsTheThread}, {"ACleanupGetsTheThread", ACleanupGetsTheThread},
-      {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"AnErrorEndsIt", AnErrorEndsIt},
+      {"AHelperGetsTheThread", AHelperGetsTheThread}, {"ACancelEndsIt", ACancelEndsIt}, {"ACancelKeepsItsHook", ACancelKeepsItsHook}, {"AnErrorEndsIt", AnErrorEndsIt},
       {"AReadEndsIt", AReadEndsIt}, {"TheRuntimeCloses", TheRuntimeCloses}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
