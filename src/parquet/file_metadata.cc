@@ -1249,6 +1249,7 @@ struct Chunk {
   std::optional<int32_t> offset_index_length, column_index_length;
   std::optional<int64_t> string_bytes;
   std::optional<ChunkStatistics> statistics;
+  int64_t data_pages = 0;  // Zero if the writer does not say.
 };
 // What the first pass needs from every chunk, selected or not.
 struct ChunkCheck {
@@ -1385,6 +1386,22 @@ class GroupDecoder {
     if (!has_offset) Missing();
   }
 
+  // For each type and encoding of pages, how many there are.
+  static void ReadPageCounts(In& in, Chunk& chunk) {
+    const auto elements = in.Sequence();
+    for (uint32_t i = 0; i < elements.count; ++i) {
+      int32_t page_type = -1, count = 0;
+      int16_t id = 0;
+      for (auto type = in.Field(id); type != In::Stop; type = in.Field(id)) {
+        if (type == In::I32 && id == 1) page_type = in.Int32();
+        else if (type == In::I32 && id == 3) count = in.Int32();
+        else in.SkipField(type);
+      }
+      if (count > 0 && (page_type == format::PageType::DATA_PAGE || page_type == format::PageType::DATA_PAGE_V2))
+        chunk.data_pages += count;
+    }
+  }
+
   template <bool Keep, class T>
   [[gnu::always_inline]] static void Integer(In& in, T& out) {
     if constexpr (!Keep) in.SkipInteger();
@@ -1429,7 +1446,11 @@ class GroupDecoder {
         case 5: Integer<Keep>(in, chunk.num_values); required |= 16; break;
         case 6: Integer<Keep>(in, chunk.uncompressed_bytes); required |= 32; break;
         case 7: Integer<Keep>(in, chunk.compressed_bytes); required |= 64; break;
-        case 8: case 13: in.SkipStructs(); break;
+        case 8: in.SkipStructs(); break;
+        case 13:
+          if (Keep) ReadPageCounts(in, chunk);
+          else in.SkipStructs();
+          break;
         case 9: Integer<Keep>(in, chunk.data_page_offset); required |= 128; break;
         case 10: Integer<Keep>(in, chunk.index_page_offset); break;
         case 11: Integer<Keep>(in, chunk.dictionary_page_offset); break;
@@ -2166,6 +2187,41 @@ std::vector<ColumnRange> FooterColumns::Nested(size_t c, size_t group) const {
   for (const auto& leaf : (*sources_)[c].leaves)
     leaves.push_back(MakeRange(GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_})));
   return leaves;
+}
+
+FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
+  // An entry of the offset index has two positions, a size and their field headers.
+  constexpr double kIndexEntryBytes = 14, kUsualPageBytes = 1 << 20;
+  const auto& type = (*sources_)[c].type;
+  Extent extent;
+  for (const auto& leaf : (*sources_)[c].leaves) {
+    const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
+    const auto plain = static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes, 0));
+    const double pages = chunk.data_pages ? static_cast<double>(chunk.data_pages) :
+        chunk.offset_index_length ? *chunk.offset_index_length / kIndexEntryBytes : plain / kUsualPageBytes;
+    extent.compressed += static_cast<double>(std::max<int64_t>(chunk.compressed_bytes, 0));
+    extent.plain += plain;
+    // The encoded size says little about the decoded one: a dictionary has each value once.
+    const auto values = static_cast<double>(std::max<int64_t>(chunk.num_values, 0));
+    const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY : type.has_byte_offsets();
+    double decoded = values * (text ? 9 : 1);  // A bit for NULL, and an offset.
+    double most = 0;
+    if (!text) {
+      decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
+    } else if (chunk.string_bytes) {
+      decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
+    } else if (chunk.literal_strings) {
+      decoded += plain;
+    } else {
+      // A guess, and what is certain: a text is at most as long as all that is encoded.
+      decoded += std::max(plain, values * 32);
+      most = values * plain;
+    }
+    extent.decoded += decoded;
+    extent.most_decoded += std::max(decoded, most);
+    extent.pages = std::max(extent.pages, std::min(pages, static_cast<double>(rows_[group])));
+  }
+  return extent;
 }
 
 void FooterColumns::Keep(size_t c) const {
