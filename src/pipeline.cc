@@ -1468,7 +1468,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
-    const auto made = texts_ && work ? TakeMade(local.scratch, result, selection.has_value()) : 0;
+    const auto made = texts_ && work ? TakeMade(local.scratch, result, selection.has_value(), texts_->taken[index].cut) : 0;
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -2188,10 +2188,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   // A stage over a table, a source or another stage that computes texts or nested values, or copies them. Long ones
   // make a batch of the usual number of rows very large, and every context makes one. The same query would then work
-  // with few contexts and fail with many. So a context takes a whole batch only while all that they are making fits
-  // into three quarters of the memory that is free. What a batch has made so far is counted twice then, as made and as
-  // no longer free, so the rest is there for blocks that are half empty and for wrong guesses. Beyond that a context
-  // takes what fits into its share: all shares together are a quarter of the limit.
+  // with few contexts and fail with many. So a context takes a whole batch only while there is plenty of memory: the
+  // batch may be a sixteenth of what is free, because whoever reads it can need room to copy its rows, and all that the
+  // contexts are making three quarters. What a batch has made so far is counted twice then, as made and as no longer
+  // free. The rest is there for blocks that are half empty and for wrong guesses. Beyond that a context takes what fits
+  // into its share: all shares together are a quarter of the limit.
   struct LongTexts {
     std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
@@ -2208,6 +2209,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       double input = 0, rows = 0;        // What it was for,
       double factor = 1, row_factor = 1; // and with which factors.
       bool above_share = false;          // Whether the guess, before the batch was cut, was more than a share.
+      bool cut = false;                  // Whether the batch has fewer rows because of it.
       bool single = false;               // Whether even one row is too large, so that the others have to make room.
     };
     std::vector<Taken> taken;  // The last batch of each context.
@@ -2306,8 +2308,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       input = static_cast<double>(InputBytes(*current_, position_, count));
       return texts_->Guess(input, static_cast<double>(count));
     };
-    const auto free = static_cast<double>(budget_->state()->Available()) * 0.75;
-    const auto fits = [&](double bytes) { return bytes <= share || others + bytes <= free; };
+    const auto free = static_cast<double>(budget_->state()->Available());
+    const auto fits = [&](double bytes) { return bytes <= share || (bytes <= free / 16 && others + bytes <= free * 3 / 4); };
     const auto all = count;
     auto bytes = guess();
     while (!fits(bytes) && count > 1) {
@@ -2324,15 +2326,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all || bytes > share, too_large};
+    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all || bytes > share, count < all, too_large};
     return count;
   }
 
   // The size of the texts that a batch built and of its result. Frees the texts that were built: they are in the
-  // result now, and whoever waits for room needs their memory.
-  uint64_t TakeMade(KernelScratch& scratch, const std::optional<Batch>& result, bool filtered) const {
+  // result now. If memory is tight, so that the batch was cut, whoever waits for room needs theirs.
+  uint64_t TakeMade(KernelScratch& scratch, const std::optional<Batch>& result, bool filtered, bool cut) const {
     // Each slot can keep a block and a text that it was building.
-    const auto keep = std::min<uint64_t>(MakingShare() / (2 * scratch.slots.size() + 1), BuiltText::kLastBlock);
+    const uint64_t most = BuiltText::kLastBlock, keep = cut ? std::min(MakingShare() / (2 * scratch.slots.size() + 1), most) : most;
     uint64_t made = 0;
     for (auto& slot : scratch.slots) {
       slot.ResetBuilt(keep);
