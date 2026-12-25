@@ -225,27 +225,45 @@ void Shred(const Field& field, const Column& column, uint64_t row, std::span<con
   } else Shred(next, values, pos, path.subspan(1), def, rep_depth, rep, emit);
 }
 
-// Levels are not compressed, so runs save much here.
+// The lowest `bits` bits of every `space` bits.
+constexpr uint64_t Blocks(unsigned bits, unsigned space) {
+  uint64_t mask = 0;
+  for (unsigned at = 0; at < 64; at += space) mask |= (bits < 64 ? (uint64_t{1} << bits) - 1 : UINT64_MAX) << at;
+  return mask;
+}
+
 void EncodeLevels(Bytes& out, std::span<const uint8_t> values, unsigned maximum) {
   if (!maximum) return;
   const unsigned width = std::bit_width(maximum);
+  const auto ones = Blocks(width, 16), twos = Blocks(2 * width, 32), fours = Blocks(4 * width, 64);
+  // Levels are not compressed, so runs save much here.
   AppendRuns(out, values, width, [&](std::span<const uint8_t> levels, std::span<std::byte> to) {
-    size_t bit = 0;
-    for (const auto level : levels) {
-      const auto word = uint32_t(level) << (bit % 8);
-      to[bit / 8] |= std::byte(word);
-      if (bit % 8 + width > 8) to[bit / 8 + 1] |= std::byte(word >> 8);
-      bit += width;
+    for (size_t begin = 0, at = 0; begin < levels.size(); begin += 8) {
+      // Eight levels, one in each byte. Three times, every second part moves next to the one before it, until no bits
+      // are between them.
+      uint64_t word = 0;
+      std::memcpy(&word, levels.data() + begin, std::min<size_t>(levels.size() - begin, 8));
+      if constexpr (std::endian::native == std::endian::big) word = __builtin_bswap64(word);
+      word = (word & ones) | (word >> (8 - width) & ones << width);
+      word = (word & twos) | (word >> (16 - 2 * width) & twos << 2 * width);
+      word = (word & fours) | (word >> (32 - 4 * width) & fours << 4 * width);
+      for (unsigned i = 0; i < width; ++i) to[at++] = std::byte(word >> (8 * i));
     }
   });
 }
 
-// The same for levels of one bit, which are packed already.
+// The same for levels of one bit, which are packed already. Looks at 64 of them at a time, so it finds runs that fill one
+// of these words.
 void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
   const auto at = [&](size_t i) {
     // The bits behind the last level are zero. They must not end a run of ones.
     const auto rest = 8 * (i + 1) > count ? count % 8 : 0;
     return rest && bits[i] == std::byte((1u << rest) - 1) ? std::byte{0xff} : bits[i];
+  };
+  const auto word = [&](size_t i) {
+    uint64_t levels;
+    std::memcpy(&levels, bits.data() + i, 8);
+    return levels;
   };
   size_t begin = 0;
   const auto pack = [&](size_t end) {
@@ -253,17 +271,27 @@ void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
     Varint(out, (end - begin) * 2 + 1);
     out.insert(out.end(), bits.begin() + begin, bits.begin() + end);
   };
-  for (size_t i = 0, end; i < bits.size(); i = end) {
-    const auto value = at(i);
-    end = i + 1;
-    if (value != std::byte{0} && value != std::byte{0xff}) continue;
-    while (end < bits.size() && at(end) == value) ++end;
-    if ((end - i) * 8 >= kLeastRunBits || (!i && end == bits.size())) {
-      pack(i);
-      Varint(out, (std::min(end * 8, count) - i * 8) * 2);
-      out.push_back(value & std::byte{1});
-      begin = end;
-    }
+  const auto run = [&](size_t from, size_t end) {
+    pack(from);
+    Varint(out, (std::min(end * 8, count) - from * 8) * 2);
+    out.push_back(bits[from] & std::byte{1});
+    begin = end;
+  };
+  for (size_t i = 0; i + 8 <= bits.size();) {
+    const auto levels = word(i);
+    if (levels && ~levels) { i += 8; continue; }
+    auto from = i, end = i + 8;
+    while (from > begin && bits[from - 1] == bits[i]) --from;
+    while (end + 8 <= bits.size() && word(end) == levels) end += 8;
+    while (end < bits.size() && at(end) == bits[i]) ++end;
+    run(from, end);
+    i = end;
+  }
+  // The last word can be cut off. A run is still shorter if there is nothing else.
+  if (!begin && bits.size() <= 16 && (at(0) == std::byte{0} || at(0) == std::byte{0xff})) {
+    size_t end = 1;
+    while (end < bits.size() && at(end) == at(0)) ++end;
+    if (end == bits.size()) run(0, end);
   }
   pack(bits.size());
 }
@@ -790,11 +818,6 @@ class ColumnEncoder {
     return at_the_end * bytes / entries + numbers_size < plain_bytes_ * scale * *other_share_;
   }
 
-  size_t CompressedSize(const Bytes& page, ParquetCompression compression) {
-    if (compression == ParquetCompression::Uncompressed) return page.size();
-    return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
-  }
-
   // What a page costs its readers: the bytes in the file, and a little for each byte that they have to unpack. So a few
   // bytes less in the file do not outweigh many more to read, as with two short texts that take turns.
   static double PageCost(size_t compressed, size_t unpacked) { return compressed + unpacked / 32.0; }
@@ -931,20 +954,37 @@ class ColumnEncoder {
         split[lane * count + i] = plain[i * width + lane];
   }
 
+  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression) {
+    if (compression == ParquetCompression::Uncompressed) return page.size();
+    return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
+  }
+
   // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
   // and read them. A codec can do better with the plain values, above all if they repeat, so the sizes are compared
-  // after compression. The first page of a column chunk that is not very small decides for those that follow.
+  // after compression. That takes time, so it is not done for every page. The first page decides, and a later one only
+  // if it looks different: if deltas save less of it, or if a few of its plain values compress better. Pages with few
+  // values stay plain.
   bool TryDeltas(Type type, size_t count, ParquetCompression compression) {
     if (type.is_floating() || type.has_byte_offsets()) return false;
+    if (type == Type::Int32 || type == Type::Date64()) return false;  // Tried already, see EncodePageValues.
     // The page is little-endian, and the encoder reads native words.
-    if (std::endian::native != std::endian::little || !count || !use_deltas_.value_or(true)) return false;
+    if (std::endian::native != std::endian::little || count < 128 || !use_deltas_.value_or(true)) return false;
     const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
     bool use = false;
     try {
       Bytes deltas(raw_.get_allocator());
       use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
-      if (use && !use_deltas_ && compression != ParquetCompression::Uncompressed)
-        use = worth(CompressedSize(deltas, compression), CompressedSize(raw_, compression));
+      if (use && compression != ParquetCompression::Uncompressed) {
+        const auto share = double(deltas.size()) / raw_.size();
+        const auto few = std::min<size_t>(raw_.size(), 4096);
+        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression)) / few;
+        if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
+          use = worth(CompressedSize(deltas, compression), CompressedSize(raw_, compression));
+          use_deltas_ = use;
+          delta_share_ = share;
+          plain_sample_ = sample;
+        }
+      }
       // The buffer of the page keeps its capacity for the columns that follow.
       if (use) raw_.assign(deltas.begin(), deltas.end());
     } catch (const EngineError& error) {
@@ -952,7 +992,7 @@ class ColumnEncoder {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
     }
-    if (!use_deltas_ && count >= 128) use_deltas_ = use;
+    if (!use_deltas_) use_deltas_ = use;
     return use;
   }
 
@@ -1032,6 +1072,7 @@ class ColumnEncoder {
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;
   std::optional<bool> use_deltas_;
+  double delta_share_ = 0, plain_sample_ = 0;  // Of the page that decided: what deltas took of it, and some plain values.
 };
 
 uint64_t EncoderAllowance(const ParquetWriteOptions& options) {
