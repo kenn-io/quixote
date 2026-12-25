@@ -311,6 +311,18 @@ struct StatementState {
   }
 };
 
+// Counts as work of a connection that ConnectionCancel can stop. As in Operation, a cancel that sees it
+// also advances the epoch past it, even if the session has no statement to cancel yet.
+struct Busy {
+  explicit Busy(ConnectionState& conn) : conn(conn), epoch(conn.cancel_epoch->load()) { ++*conn.busy; }
+  ~Busy() { --*conn.busy; }
+  Busy(const Busy&) = delete;
+  Busy& operator=(const Busy&) = delete;
+  bool Cancelled() const { return conn.cancel_epoch->load() != epoch; }
+  ConnectionState& conn;
+  const uint64_t epoch;
+};
+
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
 struct Operation {
   // The epoch is read before busy is raised, so a ConnectionCancel that sees this
@@ -985,7 +997,8 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
 
 // Parameter rows for one execution: exactly one positional value per placeholder.
 // An empty result means bound data with zero rows, which runs nothing.
-std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt) {
+std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt,
+                                                         const std::function<bool()>& cancelled = {}) {
   if (!st.bound) {
     if (stmt.param_count > 0)
       Fail(ADBC_STATUS_INVALID_STATE, "statement has " + std::to_string(stmt.param_count) + " parameters but none are bound");
@@ -1011,6 +1024,8 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   auto rows = ParamRows(*st.bound, {});
   if (!any_na) return rows;
   for (auto& row : rows) {
+    // Each row plans the statement, and the bound data can have many.
+    if (cancelled && cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     std::vector<std::optional<sql::BoundParam>> known(columns);
     for (size_t c = 0; c < columns; ++c) {
       if (!is_na[c]) known[c] = row[c];
@@ -1018,7 +1033,8 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
     std::vector<std::optional<Type>> inferred;
     try {
       inferred = sql::InferParameterTypes(*st.connection->session, stmt, {}, &known);
-    } catch (const EngineError&) {
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Cancelled) throw;
     }
     for (size_t c = 0; c < columns; ++c) {
       if (is_na[c] && c < inferred.size() && inferred[c]) row[c].type = *inferred[c];
@@ -1052,7 +1068,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     const auto& statements = Parsed(st);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-    const auto param_rows = BoundParamRows(st, statements.back());
+    const auto param_rows = BoundParamRows(st, statements.back(), cancelled);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     param_row_count = param_rows.size();
     if (param_rows.empty()) {
@@ -1191,7 +1207,9 @@ Schema ExecuteSchema(StatementState& st) {
   }
   if (row.size() < stmt.param_count) {
     auto types = sql::InferParameterTypes(*st.connection->session, stmt);
+    const size_t given = row.size();
     row.resize(stmt.param_count);
+    for (size_t i = given; i < row.size(); ++i) row[i].unknown = true;
     for (size_t i = 0; i < types.size(); ++i) {
       if (row[i].is_null) row[i].type = types[i].value_or(Type::Int32);
     }
@@ -1434,7 +1452,9 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
+    const Busy busy(*conn);
     const auto found = detail::ActiveStatement::Plan(*conn->session, [&](const detail::ActiveStatement& statement) {
+      if (busy.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "table lookup was cancelled");
       const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
       const auto folded_name = detail::FoldAscii(name);
       const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};

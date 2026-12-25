@@ -2,6 +2,7 @@
 #include "nested.h"
 #include "collected.h"
 #include "kernels_visit.h"
+#include "nested_copy.h"
 #include <algorithm>
 
 namespace quixote::detail {
@@ -167,8 +168,25 @@ bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   return a.number == b.number;
 }
 
+// Cells that are rows of columns, as after a filter, a join or a sort, can be copied together. Returns
+// nothing if any of them was computed.
+static std::optional<Column> CopyCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t count,
+                                       const std::function<CellValue(size_t)>& get, const QueryState* query) {
+  BudgetResource resource(budget);
+  std::pmr::vector<ColumnRun> runs(&resource);
+  for (size_t i = 0; i < count; ++i) {
+    const auto cell = get(i);
+    const auto& v = cell.nested;
+    if (cell.valid && (!v.column || v.packed_fields || v.map_projection || !v.encoded.empty())) return {};
+    AddRow(runs, cell.valid ? v.column : nullptr, v.row);
+  }
+  return CopyRuns(budget, type, runs, count, query);
+}
+
 Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t count,
-                 const std::function<CellValue(size_t)>& get) {
+                 const std::function<CellValue(size_t)>& get, const QueryState* query) {
+  if (type.is_nested())
+    if (auto copied = CopyCells(budget, type, count, get, query)) return std::move(*copied);
   Column result;
   result.offset_width = type.offset_width();
   if (type.has_byte_offsets()) return MakeStrings(budget, count, type.offset_width(), [&](size_t i) -> StringValue {
@@ -213,10 +231,10 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
   } else if (type.is_nested()) {
     for (size_t i = 0; i < count; ++i) if (!get(i).valid) set_null(i);
     result.children = NestedColumns::Make(budget, type, count, [&](size_t c) {
-      return PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
+      return StoredField(type.fields()[c], PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
         const auto v = get(i);
         return v.valid ? ChildAt(type, v.nested, c) : CellValue{};
-      });
+      }));
     });
   } else {
     const auto width = ValueBitWidth(type) / 8;
@@ -360,8 +378,8 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     const auto& item = from.fields().front().type;
     Vector items;
     // The elements of a column are read where they are. But if a filter left few of them, these are
-    // collected first, so that the others cost neither time nor memory.
-    const auto* column = value.nested_column;
+    // collected first, so that the others cost neither time nor memory. A column without rows may have no offsets.
+    const auto* column = count ? value.nested_column : nullptr;
     const auto first = column ? StringOffset(*column, value.offset) : 0;
     if (column) {
       elements = StringOffset(*column, value.offset + count) - first;
@@ -447,6 +465,40 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
+namespace {
+// The lengths of the lists in a column, from its offsets alone. A NULL list can
+// have elements in storage, so its value means nothing.
+Vector ListLengths(const Vector& lists, uint64_t count, Selection selection, KernelScratch::Slot& out) {
+  Vector result{.kind = Vector::Integers};
+  out.values.resize(count);
+  auto fill = [&]<class Offset>() {
+    const auto* ends = lists.nested_column->offsets.data();
+    auto* values = out.values.data();
+    const auto length = [&](uint64_t row) {
+      return int64_t{LoadOffset<Offset>(ends, lists.offset + row + 1)} - LoadOffset<Offset>(ends, lists.offset + row);
+    };
+    if (selection) for (const auto row : *selection) values[row] = length(row);
+    else for (uint64_t row = 0; row < count; ++row) values[row] = length(row);
+  };
+  if (lists.nested_column->offset_width == 8) fill.template operator()<int64_t>();
+  else fill.template operator()<int32_t>();
+  result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  if (!lists.validity || !count) return result;
+  // The values start at zero, so the bitmap has to as well.
+  out.validity.resize((count + 7) / 8);
+  const auto* bits = lists.validity + lists.offset / 8;
+  const unsigned shift = lists.offset % 8;
+  const auto last = (shift + count - 1) / 8;
+  for (uint64_t i = 0; i < out.validity.size(); ++i) {
+    unsigned byte = bits[i] >> shift;
+    if (shift && i < last) byte |= unsigned(bits[i + 1]) << (8 - shift);
+    out.validity[i] = static_cast<uint8_t>(byte);
+  }
+  result.validity = out.validity.data();
+  return result;
+}
+}  // namespace
+
 Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
                       std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection) {
   auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
@@ -454,6 +506,8 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   auto* resource = scratch.slots.get_allocator().resource();
   auto& nested = NestedOf(scratch, slot);
   Vector result;
+  if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey)
+    throw EngineError(ErrorCode::Internal, "a nested key is part of another expression");
   if (expr.op == Op::StructPack) {
     nested.fields.clear();
     for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));
@@ -534,6 +588,9 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   const auto b = expr.right ? operand(*expr.right) : Vector{};
   const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
   auto& out = scratch.slots[slot];
+  // Other lists are rows of another vector, encoded, or a view of a map.
+  if (expr.op == Op::ListLength && a.nested_column && !a.nested_rows && !a.packed_fields && !a.errors)
+    return ListLengths(a, count, selection, out);
   out.validity.assign((count + 7) / 8, 0);
   out.errors.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();

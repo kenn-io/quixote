@@ -75,9 +75,10 @@ DEFAULT_PREHEAT_RUNS = 3
 DEFAULT_CONFIRM_ROUNDS = 2
 # Two builds of one and the same source differ by up to 3% in time, only because their code lies at other addresses.
 # So one pair of builds cannot tell a loss of that size from chance. These many bytes, in front of the code of every
-# file linked after this one, make further builds of the same source.
-BUILD_SHIFTS = (21040, 9008, 36528)
-SHIFTED_SOURCE = "src/kernels_ext.cc"
+# file linked after this one, make further builds of the same source. They spread the code over a page of 4096 bytes,
+# because a loop can be slower where a page ends inside it. The file is the first one in which the linker keeps them.
+BUILD_SHIFTS = (1088, 2240, 3392)
+SHIFTED_SOURCE = "src/interchange/array.cc"
 EXPECTED_TPCH_QUERIES = 22
 DEFAULT_CLICKBENCH_ROUNDS = 3
 DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
@@ -463,6 +464,9 @@ def is_non_engine_only(filenames: list[str]) -> bool:
         normalized = name.removeprefix("./")
         if normalized.startswith(_NON_ENGINE_PREFIXES):
             continue
+        # Scripts and programs of their own. Not so below experiments/, from where the engine's build can include a file.
+        if normalized.rpartition("/")[0] == "benchmarks":
+            continue
         if normalized.lower().endswith(".md"):
             continue
         if normalized in _DOCS_ONLY_FILES:
@@ -711,7 +715,10 @@ def evaluate_pr_eligibility(
     elif record.last_seen_sha != pr.head_sha or record.last_seen_base_ref != pr.base_ref:
         # New commit or retarget resets per-SHA cooldown and retry counters;
         # settle_seconds still debounces rapid pushes.
-        had_result = record.last_seen_sha in (record.last_benchmarked_sha, record.last_skipped_sha)
+        had_result = (record.last_seen_sha, record.last_seen_base_ref) in (
+            (record.last_benchmarked_sha, record.last_benchmarked_base_ref),
+            (record.last_skipped_sha, record.last_skipped_base_ref),
+        )
         rec = PRRecord(
             last_seen_sha=pr.head_sha,
             sha_first_seen_at=now,
@@ -2148,6 +2155,7 @@ def _judge_by_more_builds(
     *,
     build: Any,
     rounds: int,
+    preheat: bool,
     max_other_cpus: float | None,
     total_regression_pct: float,
     query_regression_pct: float,
@@ -2156,7 +2164,8 @@ def _judge_by_more_builds(
     """Build base and head again with shifted code, and judge the suites that moved by the mean over all builds.
 
     `build(side, shift)` replaces the build of one side. A suite whose total moved runs again as a whole, and
-    otherwise only its flagged queries do. A failure or a noisy round ends this, and stands in the last result.
+    otherwise only its flagged queries do. With `preheat`, base first runs them once untimed. A failure or a noisy
+    round ends this, and stands in the last result.
     """
     results = [suite.result for suite in suites]
     # Here the limit alone counts, and not the scatter of the rounds. A comment with "3% slower" and no verdict on it
@@ -2201,14 +2210,16 @@ def _judge_by_more_builds(
             expected = suite.expected_queries if queries is None else len(flagged)
             for reports in builds[i].values():
                 reports.append([])
-            for idx in range(rounds):
-                for side in ("base", "head") if idx % 2 == 0 else ("head", "base"):
+            for idx in range(-1 if preheat else 0, rounds):
+                for side in ("base",) if idx < 0 else ("base", "head") if idx % 2 == 0 else ("head", "base"):
                     try:
                         report, busy = suite.run_once(side, f"shift{shift}-r{idx}-{side}", queries)
                     except BuildPhaseError as exc:
                         return failed(i, side, exc.phase, str(exc))
                     except Exception as exc:
                         return failed(i, side, "eval", str(exc))
+                    if idx < 0:
+                        continue
                     if busy is not None:
                         other[i].append(busy)
                         if max_other_cpus is not None and busy > max_other_cpus:
@@ -2629,6 +2640,7 @@ def run_paired_comparison(
             suites,
             build=build,
             rounds=confirm_rounds,
+            preheat=bool(preheat_queries),
             max_other_cpus=max_other_cpus,
             total_regression_pct=total_regression_pct,
             query_regression_pct=query_regression_pct,
@@ -2670,9 +2682,13 @@ def run_paired_comparison(
     cb_other_samples: list[float] = []
     with tempfile.TemporaryDirectory(prefix="quixote-smoke-cb-") as cb_tmp:
         cb_tmp_path = Path(cb_tmp)
-        for idx in range(cb_rounds):
+        # An untimed pass of base comes first; see --preheat-queries.
+        for idx in range(-1 if preheat_queries else 0, cb_rounds):
+            preheat = idx < 0
             pair = (("base", wt_base), ("head", wt_head))
-            if idx % 2 == 1:
+            if preheat:
+                pair = pair[:1]
+            elif idx % 2 == 1:
                 pair = (pair[1], pair[0])
             for side_name, wt in pair:
                 out_json = cb_tmp_path / f"cb-r{idx}-{side_name}.json"
@@ -2684,7 +2700,7 @@ def run_paired_comparison(
                         trusted_clickbench_script=trusted_cb,
                         threads=threads,
                         io_threads=io_threads,
-                        runs_per_round=runs_per_round,
+                        runs_per_round=1 if preheat else runs_per_round,
                         memory_limit=clickbench_memory_limit,
                         query_memory_limit=clickbench_query_memory_limit,
                         max_spill_bytes=clickbench_max_spill_bytes,
@@ -2692,7 +2708,7 @@ def run_paired_comparison(
                         numa_node=numa_node,
                         eval_timeout=1800.0,
                         queries=normalized_cb_queries,
-                        no_warmup=not per_round_warmup,
+                        no_warmup=preheat or not per_round_warmup,
                     )
                 except BuildPhaseError as exc:
                     cb_fail = _failed_result(
@@ -2724,6 +2740,8 @@ def run_paired_comparison(
                         max_other_cpus=round(max(cb_other_samples), 2) if cb_other_samples else None,
                     )
                     return _tag(_combine_suite_results(tpch_result, cb_fail))
+                if preheat:
+                    continue
                 if other_avg is not None:
                     cb_other_samples.append(other_avg)
                     if max_other_cpus is not None and other_avg > max_other_cpus:
@@ -3325,7 +3343,10 @@ def _add_bench_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--preheat-queries",
         default=None,
-        help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21)",
+        help="Optional comma-separated query numbers to run untimed on base before Round 0 to settle CPU thermals (e.g. 8,9,21). "
+        "Base then also runs untimed before the rounds of ClickBench, and before those of each further pair of builds: if the "
+        "files of both suites do not fit into memory together, the first run of a suite reads them again, and base would pay for it. "
+        "Name all queries then, as the first round of TPC-H is warmed up only with these.",
     )
     parser.add_argument("--preheat-runs", type=int, default=DEFAULT_PREHEAT_RUNS)
     parser.add_argument(

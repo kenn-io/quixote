@@ -142,6 +142,12 @@ struct OutputState {
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
+  // Set during planning. The consumer stops after this many rows, and takes them in order.
+  uint64_t wanted_rows = UINT64_MAX;
+  // Set before execution. How much a scan may read ahead for this consumer, if it does not leave that to the scan.
+  uint64_t ahead_bytes = UINT64_MAX;
+  // Set during planning. A limit further up can end the query before all of these rows are read.
+  bool may_stop = false;
   std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
@@ -152,6 +158,20 @@ struct OutputState {
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
+
+// When and how far an ordered scan reads ahead. A test can lower the numbers.
+struct ReadAheadLimits {
+  // The source rows that contexts may read ahead of a consumer that has not waited for any yet.
+  std::atomic<uint64_t> first_rows{4 * 32768};
+  // The memory for each context that batches can take which wait for their turn. With large row groups,
+  // more would be faster but take much more memory.
+  std::atomic<uint64_t> ahead_bytes{16 << 20};
+  // A query with less memory for each context does not read ahead. It needs all of it to get by.
+  std::atomic<uint64_t> query_bytes{64 << 20};
+};
+ReadAheadLimits& ReadAheadSettings();
+// What an ordered scan may read ahead, in bytes.
+uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
 // Per execution. The output mutex guards publication and the readers.
 struct SharedResult {
@@ -194,8 +214,8 @@ struct SharedProducer {
 // Holds finished batches until the batches before them have been published.
 // Each context owns `depth` slots, so a later row group cannot take the slot
 // of the context producing the next ordinal. A context uses its extra slots to
-// run ahead while it waits for its turn, as long as few rows are waiting. The
-// pipeline mutex protects all operations.
+// run ahead while it waits for its turn, as long as few rows are waiting or its
+// next rows follow soon. The pipeline mutex protects all operations.
 class OrderedBatches {
  public:
   OrderedBatches(std::size_t contexts, std::size_t depth, std::pmr::memory_resource* resource,
@@ -212,29 +232,48 @@ class OrderedBatches {
     total.Add(capacity, sizeof(Slot));
     return total.bytes();
   }
-  bool available(std::size_t slot) const { return !slots_[slot].reserved; }
+  bool available(std::size_t slot) const { return !At(slot).reserved; }
   // A slot `context` may fill next, or SIZE_MAX. Its first slot is always
   // eligible. Another one is while fewer than `ahead_rows` rows are waiting.
   std::size_t FreeSlot(std::size_t context, uint64_t ahead_rows) const {
     if (!slots_[context].reserved) return context;
-    if (!ahead_ || ahead_->waiting_rows >= ahead_rows ||
-        ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
-    for (auto slot = context + ahead_->contexts; slot < slots_.size(); slot += ahead_->contexts)
-      if (!slots_[slot].reserved) return slot;
-    return SIZE_MAX;
+    if (!ahead_ || ahead_->waiting_rows >= ahead_rows) return SIZE_MAX;
+    return ExtraSlot(context);
+  }
+  // A slot for rows that follow soon, or SIZE_MAX. Gives every context one more
+  // slot if this one has none left and there is memory for that. All contexts wait meanwhile, so the
+  // batches that are there do not move.
+  std::size_t SlotAhead(std::size_t context) {
+    if (const auto slot = ExtraSlot(context); slot != SIZE_MAX) return slot;
+    const auto size = Size();
+    if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges || size >= kMaxDepth * ahead_->contexts)
+      return SIZE_MAX;
+    try {
+      auto& order = ahead_->order;
+      if (order.capacity() < size + ahead_->contexts)
+        order.reserve(std::max(2 * order.capacity(), size + ahead_->contexts));
+      ahead_->more.emplace_back(ahead_->contexts);
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return SIZE_MAX;
+    }
+    return size + context;
   }
   void Reserve(std::size_t slot, uint64_t ordinal, uint64_t extent) {
-    slots_[slot].reserved = true;
-    slots_[slot].ordinal = ordinal;
-    slots_[slot].extent = extent;
+    auto& reserved = At(slot);
+    reserved.reserved = true;
+    reserved.ordinal = ordinal;
+    reserved.extent = extent;
     ++count_;
   }
-  void Publish(std::size_t slot, std::optional<Batch> batch) {
+  // `bytes` is what the batch takes, for waiting_bytes().
+  void Publish(std::size_t slot, std::optional<Batch> batch, uint64_t bytes = 0) {
+    auto& target = At(slot);
     if (ahead_ && ordered_ && !batch) {
-      const auto ordinal = slots_[slot].ordinal;
-      const auto extent = slots_[slot].extent;
+      const auto ordinal = target.ordinal;
+      const auto extent = target.extent;
       if (ordinal == next_) {
-        slots_[slot] = {};
+        target = {};
         --count_;
         next_ += extent;
         AdvanceSkipped();
@@ -243,7 +282,7 @@ class OrderedBatches {
       if (ahead_->empty_ranges.size() < ahead_->max_empty_ranges) {
         // An empty or skipped slice needs no batch buffer slot; record only its
         // ordinal range so the slot can be reused immediately for scanning ahead.
-        slots_[slot] = {};
+        target = {};
         --count_;
         ahead_->empty_ranges.push_back({ordinal, extent});
         std::push_heap(ahead_->empty_ranges.begin(), ahead_->empty_ranges.end(), LaterRange);
@@ -253,19 +292,20 @@ class OrderedBatches {
       // its reserved slot so ahead contexts wait instead of growing bookkeeping
       // memory while the earliest ordinal can still progress.
     }
-    if (ahead_ && batch) ahead_->waiting_rows += batch->num_rows();
-    slots_[slot].batch = std::move(batch);
-    slots_[slot].ready = true;
+    if (ahead_ && batch) ahead_->waiting_rows += batch->num_rows(), ahead_->waiting_bytes += bytes;
+    target.batch = std::move(batch);
+    target.ready = true;
     if (ahead_) {
       if (ordered_) {
-        ahead_->order.push_back({slots_[slot].ordinal, slot});
+        ahead_->order.push_back({target.ordinal, slot, bytes});
         std::push_heap(ahead_->order.begin(), ahead_->order.end(), Later);
       } else {
-        ahead_->order.push_back({0, slot});
+        ahead_->order.push_back({0, slot, bytes});
       }
     }
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
+  uint64_t waiting_bytes() const { return ahead_ ? ahead_->waiting_bytes : 0; }
   bool ordered() const { return ordered_; }
   uint64_t next() const { return next_; }
   // The rows from next() on went out without a slot.
@@ -273,18 +313,20 @@ class OrderedBatches {
     next_ += extent;
     if (ahead_) AdvanceSkipped();
   }
+  std::size_t count() const { return count_; }
   bool empty() const { return count_ == 0 && (!ahead_ || ahead_->empty_ranges.empty()); }
-  bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
+  bool full(std::size_t additional = 0) const { return count_ + additional >= Size(); }
   std::optional<Batch>& DirectSlot(std::size_t context) { return slots_[context].batch; }
   uint64_t& DirectOrdinal(std::size_t context) { return slots_[context].ordinal; }
   std::optional<Batch> Take(uint64_t* ordinal = nullptr) {
     const auto front = Front();
     if (front == SIZE_MAX) return {};
-    auto& slot = slots_[front];
+    auto& slot = At(front);
     if (ordinal) *ordinal = slot.ordinal;
     auto batch = std::move(slot.batch);
     if (ahead_) {
       if (ordered_) std::pop_heap(ahead_->order.begin(), ahead_->order.end(), Later);
+      ahead_->waiting_bytes -= ahead_->order.back().bytes;
       ahead_->order.pop_back();
       if (batch) ahead_->waiting_rows -= batch->num_rows();
     }
@@ -295,14 +337,20 @@ class OrderedBatches {
     return batch;
   }
  private:
-  static constexpr std::size_t kMaxEmptyRanges = 65536;
+  static constexpr std::size_t kMaxEmptyRanges = 65536, kMaxDepth = 256;
+  std::size_t ExtraSlot(std::size_t context) const {
+    if (ahead_->empty_ranges.size() >= ahead_->max_empty_ranges) return SIZE_MAX;
+    for (auto slot = context + ahead_->contexts; slot < Size(); slot += ahead_->contexts)
+      if (!At(slot).reserved) return slot;
+    return SIZE_MAX;
+  }
   struct Slot {
     std::optional<Batch> batch;
     uint64_t ordinal = 0, extent = 0;
     bool reserved = false, ready = false;
   };
   // Ordered: a heap of ready slots, earliest ordinal first. Unordered: the ready slots.
-  struct Entry { uint64_t ordinal; std::size_t slot; };
+  struct Entry { uint64_t ordinal; std::size_t slot; uint64_t bytes; };
   struct EmptyRange { uint64_t ordinal, extent; };
   static bool Later(const Entry& a, const Entry& b) { return a.ordinal > b.ordinal; }
   static bool LaterRange(const EmptyRange& a, const EmptyRange& b) { return a.ordinal > b.ordinal; }
@@ -317,15 +365,23 @@ class OrderedBatches {
   // What a buffer with more than one slot per context keeps besides its slots.
   struct Ahead {
     Ahead(std::size_t contexts, std::size_t slots, std::size_t max_empty, std::pmr::memory_resource* resource)
-        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty) {
+        : order(resource), empty_ranges(resource), contexts(contexts), max_empty_ranges(max_empty), more(resource) {
       order.reserve(slots);
     }
     std::pmr::vector<Entry> order;
     std::pmr::vector<EmptyRange> empty_ranges;
-    uint64_t waiting_rows = 0;  // Rows in batches that wait to be published.
+    uint64_t waiting_rows = 0, waiting_bytes = 0;  // Of batches that wait to be published.
     std::size_t contexts;
     std::size_t max_empty_ranges;
+    std::pmr::vector<std::pmr::vector<Slot>> more;  // One slot for each context, as often as SlotAhead needs.
   };
+  std::size_t Size() const { return slots_.size() + (ahead_ ? ahead_->more.size() * ahead_->contexts : 0); }
+  const Slot& At(std::size_t slot) const {
+    if (slot < slots_.size()) return slots_[slot];
+    slot -= slots_.size();
+    return ahead_->more[slot / ahead_->contexts][slot % ahead_->contexts];
+  }
+  Slot& At(std::size_t slot) { return const_cast<Slot&>(std::as_const(*this).At(slot)); }
   // The slot to publish next, or SIZE_MAX.
   std::size_t Front() const {
     if (!ahead_) {
@@ -336,7 +392,7 @@ class OrderedBatches {
     const auto& order = ahead_->order;
     if (order.empty()) return SIZE_MAX;
     const auto& front = ordered_ ? order.front() : order.back();
-    return !ordered_ || (front.ordinal == next_ && slots_[front.slot].ready) ? front.slot : SIZE_MAX;
+    return !ordered_ || (front.ordinal == next_ && At(front.slot).ready) ? front.slot : SIZE_MAX;
   }
   std::pmr::vector<Slot> slots_;
   std::shared_ptr<Ahead> ahead_;

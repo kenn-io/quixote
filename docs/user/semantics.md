@@ -2,7 +2,7 @@
 type: Guide
 title: "Behavior and limits"
 description: "Describe query behavior, null handling and supported limits."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T17:45:00Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-23T21:36:10Z" }
 ---
 
 # Behavior and limits
@@ -67,7 +67,7 @@ fit the query budget together with its result, or the query raises
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
-| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units at the finer one. Parquet output supports microseconds, naive or UTC. |
+| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output supports microseconds, naive or UTC. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
@@ -94,8 +94,14 @@ match their fields by name: a new field is null, and others are left out. It is 
 error if a part that can be null goes into one that cannot. `try_cast` makes a
 part null that it cannot convert, or the whole map if that part is a key.
 
-Nested types support up to 32 levels, including the entries struct in a map. Sort, join and group
-by a scalar key to carry nested data through a query.
+A list, struct or map can be a key of a group, of `distinct` and of `UNION`,
+`INTERSECT` and `EXCEPT`. Equal keys are equal as above, two NaN are equal, and
+so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
+These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
+where a group has only one row. That holds for plain floating-point keys too.
+
+Nested types support up to 32 levels, including the entries struct in a map.
+Sort and join by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
@@ -123,6 +129,11 @@ addition, subtraction or multiplication overflows. Use `cast(type)` to convert
 between numeric types; reducing a decimal's scale truncates toward zero. Use
 `try_cast(type)` to return null instead of raising when a conversion or
 overflow fails; errors from the input expression still propagate.
+
+Quixote does not check that the values of a decimal column from Arrow have as few
+digits as its type allows. A value with more digits is taken as it is, and a query
+that cannot compute with it exactly raises an error. Cast such a column to a type
+with 38 digits first.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
@@ -347,7 +358,7 @@ integer without leading zeros; a negative integer has the 16 digits of its
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
-Group keys may be integers, floating-point numbers, strings, bytes, Boolean, Timestamp or dates. Null keys form their own groups.
+Group keys may be of any type, also lists, structs and maps. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
 Rows with nulls in the same positions compare equal when their other values match.
@@ -488,6 +499,32 @@ tests every pair of rows, so its time grows with the product of the two row
 counts, and it keeps its right input in memory as a cross join does. Give at
 least one key where you can.
 
+### The latest row at a time
+
+`trades.asof_join(quotes, on="ts", by="sym")` gives each trade the last quote of
+its symbol at or before the trade's time. It keeps every left row once, in its
+order, and the right columns are null where there is no such row. Like a left
+join it also keeps the right key and time, with the suffix, so that you can tell
+how old the match is.
+
+- `within=timedelta(seconds=5)` leaves out matches that lie further away. A
+  distance of exactly five seconds still counts. For an integer time, pass an integer.
+  A distance is a whole number of microseconds, also for times in nanoseconds.
+- `strict=True` leaves out right rows with exactly the same time.
+- `direction="forward"` takes the first row at or after the time instead.
+- Leave out `by` for a single series, or list several columns. Use `left_on`,
+  `right_on`, `left_by` and `right_by` where the names differ.
+
+Neither input has to be sorted. If several right rows share the nearest time, the
+last one in the order of the input counts, or the first one with
+`direction="forward"`. A null in a key or a time matches nothing. The time must be
+a timestamp, date, time of day or integer of the same type on both sides. Keys can
+be integers, strings, bytes, booleans, dates, timestamps and times, but not
+floating-point numbers or decimals.
+
+The right input is held in memory and cannot spill to disk. It is fastest if the
+rows of each series lie together in the order of time, because it is then not sorted.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans
@@ -500,6 +537,10 @@ in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate, but rows that are never read raise none.
+The expressions of the select list right before a limit are computed after it, so
+a row that the limit or its offset leaves out raises no error there either. DuckDB
+does the same. Filters, sort keys, window functions and the inputs of aggregates
+are computed for all rows that the limit needs to choose from.
 A limit on groups with no sort between them returns any groups, each with all of
 its rows. Quixote groups only the rows it needs for them, and stops reading early
 when there is nothing to aggregate. Foreign stream callbacks and blocking file
@@ -532,6 +573,12 @@ defaults on request.
 - `collect()` keeps the whole result inside this budget until completion.
 - `stream()` hands over one batch at a time. Once delivered, a batch belongs to
   the caller. Keeping earlier batches does not block the next pull.
+- A stream keeps the rows of a file in order, and its threads read ahead for
+  that. If you take batches faster than one thread reads them, this uses up to
+  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
+  is read ahead if the budget has less than 64 MiB for each thread. Then a
+  stream or `collect()` of a file with large row groups hardly gets faster with
+  more threads.
 - `to_arrow()` and `to_polars()` transfer buffers without copying, so Arrow
   tables and Polars DataFrames backed by Quixote results still count toward
   `held_bytes` until you release them.

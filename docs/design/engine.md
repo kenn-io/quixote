@@ -289,7 +289,10 @@ single-stage scalar reduction's smaller bound to a multi-stage working set.
 The single-stage physical path and its measured optimizations remain available.
 
 A join binds its two child plans in the same session. The right child builds
-a columnar batch store and a SwissTable with duplicate chains. The left child
+a columnar batch store and a SwissTable with duplicate chains. For a large build
+side, the rows are divided by the upper bits of their hashes, each context makes
+the tables of some parts, and a merge puts these into one table. A part visits its
+rows in input order, so the order of the output does not change. The left child
 starts after the build completes. Probe contexts take left-row ranges in order,
 look up composite keys in minibatches and resume duplicate expansion across
 invocations. Each context can hold one pending output batch. A range ordinal
@@ -302,7 +305,8 @@ A downstream limit stops the stages in its own input subtree.
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.
 The quota applies after upstream filtering, in source order; grouping retains
-its unspecified output order. Python accepts nonnegative integers through
+its unspecified output order. A projection right before a limit is computed after
+it, for the rows that are left, so an error in another row is not reported. Python accepts nonnegative integers through
 UINT64_MAX, rejects bool/non-integers, and rejects negative or oversized values.
 Zero validates the full bound plan but skips all preceding execution, source
 claims and data pulls. Downstream reductions still see empty input normally.

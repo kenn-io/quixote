@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "temporal.h"
 #include "kernels_ext.h"
+#include "kernels_visit.h"
 #include "nested.h"
 #include "collected.h"
 #include "string_ops.h"
 #include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
+#include <cassert>
 #include <cmath>
 #include <limits>
 
@@ -39,16 +41,6 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
 double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
 
 namespace {
-
-double RoundHalfToEven(double x) noexcept {
-  // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
-  if (!std::isfinite(x) || std::fabs(x) >= 0x1p52) return x;
-  const double lo = std::floor(x);
-  const double frac = x - lo;
-  if (frac > 0.5) return lo + 1.0;
-  if (frac < 0.5) return lo;
-  return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
-}
 
 bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
   const auto exponent = (bits >> 23) & 255;
@@ -87,6 +79,7 @@ void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> sel
 
 Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
                      std::span<const uint32_t> selection) {
+  assert(!Dictionary(column));
   if (column.offset_width == 8 || selection.empty() || column.validity.size())
     return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); });
   const auto* src = column.values.data();
@@ -104,6 +97,11 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
     else if (length) std::memcpy(dest + ends[i], src + start, length);
   }
   return {std::move(values).Freeze(), {}, 0, 0, std::move(out_offsets).Freeze()};
+}
+
+void ThrowTooLarge(const Type& decimal) {
+  throw EngineError(ErrorCode::Invalid, "a value has more digits than its type " + decimal.ToString() +
+                                        " allows; cast the column to a decimal type with 38 digits");
 }
 
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round) {
@@ -327,7 +325,7 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
-  if (EvaluateIntegers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
+  if (EvaluateNumbers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
   if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {
     // This cast always works, so a row needs nothing but its number.
@@ -490,6 +488,77 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
       wide->Add(value);
   }
   ++a.count;
+}
+bool AccumulateLanes(const BoundExpr& e, const Vector& v, uint64_t rows, Selection selection, const RowStates& to) {
+  // By value, here and below: the loops write to memory that a compiler cannot tell from what is behind a reference.
+  const auto type = e.left->type;
+  const auto* ids = to.ids;
+  auto* states = to.states;
+  auto* wide = to.wide;
+  const auto stride = to.stride, wide_stride = to.wide_stride;
+  const bool minimum = e.op == Op::Min, extreme = minimum || e.op == Op::Max;
+  const auto valid = [bits = v.validity, offset = v.offset](uint64_t row) { return !bits || bits::GetBit(bits, offset + row); };
+  if (type.id() == TypeId::Decimal128) {
+    if (!extreme) return false;
+    VisitDecimals(v, [&](auto get) {
+      for (uint64_t r = 0; r < rows; ++r) {
+        const auto row = selection ? (*selection)[r] : r;
+        if (!valid(row)) continue;
+        const size_t id = ids ? ids[r] : 0;
+        auto& state = states[id * stride];
+        auto& best = wide[id * wide_stride].low;
+        const Int128 value = get(row), current = std::bit_cast<Int128>(best);
+        if (!state.count || (minimum ? value < current : value > current)) best = std::bit_cast<UInt128>(value);
+        ++state.count;
+      }
+    });
+    return true;
+  }
+  if (!type.integer_bits() && !type.is_floating() && !type.is_date() && !type.is_time() && type.id() != TypeId::Timestamp)
+    return false;
+  const auto each = [&](auto add) {
+    static constexpr std::array<uint32_t, kLaneBlock> kFirst{};
+    LaneBlock lanes;
+    for (uint64_t at = 0; at < rows; at += kLaneBlock) {
+      const LaneRows block{at, std::min(kLaneBlock, rows - at), selection ? selection->data() + at : nullptr};
+      const auto* own = ids ? ids + at : kFirst.data();
+      LoadLanes(v, block, lanes);
+      for (uint64_t i = 0; i < block.count; ++i)
+        if (valid(block[i])) add(states[size_t{own[i]} * stride], lanes[i], own[i]);
+    }
+    return true;
+  };
+  if (extreme) {
+    // The first of equal values stays, as 0.0 and -0.0 are.
+    const auto keep = [&](auto better) {
+      return each([better](Accumulator& state, int64_t value, size_t) {
+        if (!state.count || better(value, static_cast<int64_t>(state.sum))) state.sum = static_cast<uint64_t>(value);
+        ++state.count;
+      });
+    };
+    if (type.is_floating()) {
+      return keep([type, order = minimum ? -1 : 1](int64_t a, int64_t b) {
+        return FloatCompare(FloatValue(a, type), FloatValue(b, type)) == order;
+      });
+    }
+    // Turning all bits around turns the order around, and turning the first one moves the unsigned
+    // numbers from 2^63 on above the others.
+    const int64_t turn = (minimum ? 0 : -1) ^ (type == Type::UInt64 ? INT64_MIN : 0);
+    return keep([turn](int64_t a, int64_t b) { return (a ^ turn) < (b ^ turn); });
+  }
+  if (e.op != Op::Avg && !(e.op == Op::Sum && type.is_floating())) return false;
+  if (type.is_floating()) return each([type](Accumulator& state, int64_t value, size_t) {
+    AddDouble(state, FloatValue(value, type));
+    ++state.count;
+  });
+  if (NarrowAverage(e)) return each([type, &storage = to.storage](Accumulator& state, int64_t value, size_t) {
+    AddNarrowAverage(state, storage, type, value, 1);
+  });
+  if (!type.integer_bits()) return false;
+  return each([wide, wide_stride, whole = type.is_unsigned_integer()](Accumulator& state, int64_t value, size_t id) {
+    wide[id * wide_stride].Add(whole ? Int128{static_cast<uint64_t>(value)} : Int128{value});
+    ++state.count;
+  });
 }
 void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, AggregateStorage& aggregate_storage,
                    const Accumulator& b, const DecimalSum* other, const AggregateStorage& source, KeptStrings* kept) {

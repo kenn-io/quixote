@@ -376,10 +376,9 @@ void QueryBudget::Close() noexcept {
   }
 }
 
-std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() {
-  static const auto resource = std::shared_ptr<std::pmr::memory_resource>(
-      std::pmr::new_delete_resource(), [](std::pmr::memory_resource*) {});
-  return resource;
+std::shared_ptr<std::pmr::memory_resource> NewDeleteResource() noexcept {
+  // It never dies, so nobody counts.
+  return {std::shared_ptr<void>{}, std::pmr::new_delete_resource()};
 }
 
 std::size_t CheckedSize(std::size_t count, std::size_t width) {
@@ -442,7 +441,7 @@ bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void
 BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
     std::shared_ptr<std::pmr::memory_resource> upstream)
     : state_(State(budget)), upstream_(std::move(upstream)),
-      metadata_(state_->ledger, sizeof(BudgetResource)) {
+      metadata_(Borrow(state_->ledger), sizeof(BudgetResource)) {
   if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
 }
 
@@ -522,8 +521,8 @@ class Allocation {
  public:
   Allocation(std::shared_ptr<BudgetState> state, std::size_t bytes,
       std::size_t alignment, std::shared_ptr<std::pmr::memory_resource> upstream)
-      : ledger_(state->ledger), state_(std::move(state)), upstream_(std::move(upstream)),
-        size(bytes), alignment_(alignment), metadata_(ledger_, sizeof(Allocation)) {
+      : state_(std::move(state)), ledger_(state_->ledger.get()), upstream_(std::move(upstream)),
+        size(bytes), alignment_(alignment) {
     CheckAlignment(alignment);
     if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
     const auto working = state_->Reserve(size);
@@ -536,9 +535,9 @@ class Allocation {
   }
   Allocation(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
              std::span<const std::byte> bytes)
-      : ledger_(std::move(ledger)), external_owner_(std::move(owner)),
-        data(const_cast<std::byte*>(bytes.data())), size(bytes.size()),
-        metadata_(ledger_, sizeof(Allocation)) {
+      : foreign_ledger_(std::move(ledger)), ledger_(foreign_ledger_.get()), external_owner_(std::move(owner)),
+        data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
+    if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
     if (bytes.size() != 0 && (external_owner_.use_count() == 0 || !data)) {
       throw EngineError(ErrorCode::Invalid, "imported bytes need an owner and data");
     }
@@ -566,14 +565,15 @@ class Allocation {
     ExportLocked(*state_, size);
     exported_ = true;
   }
-  std::shared_ptr<MemoryLedger> ledger_;
+  // Keeps the ledger too. Foreign memory has no budget.
   std::shared_ptr<BudgetState> state_;
+  std::shared_ptr<MemoryLedger> foreign_ledger_;
+  MemoryLedger* const ledger_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   std::shared_ptr<void> external_owner_;
   std::byte* data = nullptr;
   std::size_t size;
   std::size_t alignment_ = 1;
-  MetadataCharge metadata_;
   bool exported_ = false;
 };
 
@@ -588,7 +588,7 @@ const std::byte* Buffer::data() const noexcept {
 std::size_t Buffer::capacity() const noexcept { return owner_ ? owner_->size : 0; }
 
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
-  if (!owner_ || owner_->ledger_.get() == target) return {nullptr, 0};
+  if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};
   return {owner_.get(), owner_->size};
 }
 
@@ -613,7 +613,7 @@ void Buffer::Export() const { if (owner_) owner_->Export(); }
 
 Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                          std::pmr::unordered_map<const void*, Buffer>& owners) const {
-  if (!owner_ || owner_->ledger_ == ledger) return *this;
+  if (!owner_ || owner_->ledger_ == ledger.get()) return *this;
   auto it = owners.find(owner_.get());
   if (it == owners.end()) {
     auto imported = Import(ledger, owner_, {owner_->data, owner_->size});

@@ -62,6 +62,7 @@ def chdb_query_sql(qid: int) -> str:
 
 def main() -> None:
     from chdb import session as chdb_session
+    import pandas  # noqa: F401  chDB loads it with its first result, on the clock of a first run.
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=8)

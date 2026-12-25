@@ -113,6 +113,8 @@ struct ExprAst {
   detail::TreePtr<QueryAst> subquery;
   // Internal physical column binding set during star expansion or decorrelation.
   std::string physical;
+  // Set by the planner on a condition that follows from an OR, which still holds further up. See PlaceConditions.
+  bool follows = false;
   // A Cast node built by the planner with its target type already resolved.
   std::shared_ptr<const Type> resolved_type;
   // Subtree height tracked during parsing to bound recursive traversals and destruction.
@@ -375,6 +377,12 @@ struct StatementAst {
 StatementAst ParseStatement(std::string_view sql);
 std::vector<StatementAst> ParseScript(std::string_view script);
 
+// The most expression nodes a GROUP BY may expand to before ParseStatement
+// rejects it, well above any real query. The parser snapshots this on the
+// thread that parses; tests lower it there to reach the rejection with small
+// inputs instead of copying a million nodes.
+inline thread_local size_t sql_max_grouping_nodes = size_t{1} << 20;
+
 // Prepared parameter binding (used by ADBC prepared statements).
 struct BoundParam {
   Type type = Type::Int32;
@@ -386,6 +394,8 @@ struct BoundParam {
   bool bool_val = false;
   std::string text_val;
   std::string decimal_str;
+  // Nobody has given a value yet, and is_null only stands in for one. A host must not see it as NULL.
+  bool unknown = false;
 };
 
 // Fallback lookup for unqualified table names not found in CTEs, per-call

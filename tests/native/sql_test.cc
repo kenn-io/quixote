@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_factory.h"
 #include "array_fixture.h"
+#include "kernels_ext.h"
 #include "utf8.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -360,6 +361,58 @@ void ParserAndDepthTests() {
 
   // Mixing ? and $1 rejected
   ExpectThrows([&] { (void)s.Sql("SELECT ? + $1"); }, ErrorCode::Invalid, "cannot mix");
+}
+
+void GroupingLimitTests() {
+  // The parser rejects a GROUP BY that would expand to more than
+  // sql_max_grouping_nodes expression nodes. Reaching the shipped cap copies
+  // close to a million nodes, so lower it on this (the parsing) thread and reach
+  // the rejection with tiny inputs. ParseStatement only parses, so no table or
+  // plan is needed; the cap is checked while the grouping sets are built.
+  struct CapGuard {
+    size_t saved = sql::sql_max_grouping_nodes;
+    explicit CapGuard(size_t v) { sql::sql_max_grouping_nodes = v; }
+    ~CapGuard() { sql::sql_max_grouping_nodes = saved; }
+  } cap(4096);
+
+  auto repeat = [](std::string_view tok, int n) {
+    std::string s;
+    for (int i = 0; i < n; ++i) {
+      if (i) s += ',';
+      s += tok;
+    }
+    return s;
+  };
+
+  // A wide leading tuple copied into every ROLLUP set is caught by node count.
+  ExpectThrows([&] {
+    (void)sql::ParseStatement("SELECT 1 GROUP BY ROLLUP ((" + repeat("a", 10) + "), " + repeat("b", 100) + ")");
+  }, ErrorCode::Invalid, "too many grouping keys");
+
+  // A CUBE crossed with trailing keys copies every key into each of its sets.
+  ExpectThrows([&] {
+    (void)sql::ParseStatement("SELECT 1 GROUP BY CUBE (" + repeat("a", 7) + "), " + repeat("a", 40));
+  }, ErrorCode::Invalid, "too many grouping keys");
+
+  // Counting nodes, not keys: one big key copied into many ROLLUP sets is
+  // caught, while the same key in a single set parses.
+  const std::string big = "coalesce(" + repeat("a", 80) + ")";
+  ExpectThrows([&] {
+    (void)sql::ParseStatement("SELECT 1 GROUP BY ROLLUP ((" + big + "), " + repeat("a", 30) + ")");
+  }, ErrorCode::Invalid, "too many grouping keys");
+  (void)sql::ParseStatement("SELECT 1 GROUP BY ROLLUP ((" + big + "))");  // one set: under the cap
+
+  // The node count resets once per statement, not once per GROUP BY clause. Each
+  // 50-key ROLLUP is under the cap on its own, so each parses; only together,
+  // across the subquery, do they cross it. A per-clause reset would let the whole
+  // statement parse and reach a later error instead.
+  const std::string inner = "SELECT 1 GROUP BY ROLLUP (" + repeat("b", 50) + ")";
+  const std::string outer_keys = repeat("a", 50);
+  (void)sql::ParseStatement("SELECT 1 GROUP BY ROLLUP (" + outer_keys + ")");  // one clause: under the cap
+  (void)sql::ParseStatement("SELECT (" + inner + ") AS k");                    // one clause: under the cap
+  ExpectThrows([&] {
+    (void)sql::ParseStatement("SELECT (" + inner + ") AS k GROUP BY ROLLUP (" + outer_keys + ")");
+  }, ErrorCode::Invalid, "too many grouping keys");
 }
 
 void ExpressionsAndTypedNullTests() {
@@ -2601,14 +2654,18 @@ void JoinOrderingAndBuildFlipTests() {
     CHECK(IntValues(chk_res, 0) == (std::vector<std::optional<int64_t>>{3}));
 
     // Duplicate join-key deduplication: real a.k = b.k in EC plus same key in OR must
-    // emit only one join key pair (two __jk columns total, one per side).
+    // compare only one pair. Plain columns join under their own names, and a column
+    // that is compared a second time gets a __jk copy.
     auto dup_q = s.Sql(
         "SELECT or_a.k FROM or_a, or_b WHERE or_a.k = or_b.k AND "
         "((or_a.k = or_b.k AND or_a.y = 3) OR (or_a.k = or_b.k AND or_b.z = 5))");
     const std::string dup_plan = dup_q.Explain();
-    size_t jk_count = 0;
-    for (size_t pos = 0; (pos = dup_plan.find("__jk", pos)) != std::string::npos; pos += 4) ++jk_count;
-    CHECK(jk_count == 2);
+    CHECK(dup_plan.find("__jk") == std::string::npos);
+    // So a pair that is not a duplicate shows the copy of or_a.k and the computed key.
+    const std::string two_pairs = s.Sql(
+        "SELECT or_a.k FROM or_a, or_b WHERE or_a.k = or_b.k AND or_a.k = or_b.z + 1").Explain();
+    const auto copy = two_pairs.find("__jk");
+    CHECK(copy != std::string::npos && two_pairs.find("__jk", copy + 1) != std::string::npos);
   }
 
   // 9. Graph shapes: 4-cycle, disconnected components, and 14-table greedy fallback (N > 12).
@@ -3192,16 +3249,49 @@ void Utf8ResultColumnFitsInt32Offsets() {
   CHECK(rejected);
 }
 
+// The rows of VALUES are one table, whose batches stay small in rows and in text.
+void LiteralRowsFillBatches() {
+  std::vector<std::vector<Expr>> rows;
+  for (int64_t k = 0; k < 7; ++k)
+    rows.push_back({Lit(k), k == 4 ? LitNull(Type::Utf8) : LitUtf8(std::string(k == 5 ? 20 : 1, 'a' + k))});
+  const Schema schema{{{"n", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  const auto sizes = [&](size_t batch_rows, size_t batch_text) {
+    std::vector<uint64_t> sizes;
+    const auto table = sql::TableOfLiterals(schema, rows, 1 << 20, batch_rows, batch_text);
+    CHECK(!table.schema().fields[0].nullable && table.schema().fields[1].nullable);
+    int64_t n = 0;
+    for (const auto& batch : table.batches()) {
+      sizes.push_back(batch.num_rows());
+      for (uint64_t r = 0; r < batch.num_rows(); ++r, ++n) {
+        const auto text = detail::StringAt(detail::Columns(batch)[1], r);
+        CHECK(n == 4 ? !text : text == std::string(n == 5 ? 20 : 1, 'a' + n));
+        CHECK(detail::ReadLane(detail::ColumnVector(Type::Int64, detail::Columns(batch)[0]), r) == n);
+      }
+    }
+    return sizes;
+  };
+  CHECK((sizes(100, 1000) == std::vector<uint64_t>{7}));
+  CHECK((sizes(3, 1000) == std::vector<uint64_t>{3, 3, 1}));
+  CHECK((sizes(100, 2) == std::vector<uint64_t>{2, 3, 1, 1}));  // The long text has a batch of its own.
+  bool refused = false;
+  try {
+    (void)sql::TableOfLiterals(schema, rows, 64);
+  } catch (const EngineError& error) { refused = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(refused);
+}
+
 }  // namespace
 
 int main() {
   Utf8ResultColumnFitsInt32Offsets();
+  LiteralRowsFillBatches();
   IntervalsAndDateDiffSqlTests();
   DeclaredPrimaryKeyTests();
   TemporalCastAndComparisonTests();
   CurrentDateAndTimestampTests();
   ExtractAndDateTruncTests();
   ParserAndDepthTests();
+  GroupingLimitTests();
   ExpressionsAndTypedNullTests();
   DecorrelationEdgeCaseTests();
   JoinsPushdownAndCteTests();

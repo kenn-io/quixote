@@ -927,7 +927,7 @@ class ValueInFrame : public FrameFunction {
     if (type.is_nested()) {
       return PackCells(context_.budget, type, input.count, [&](size_t i) {
         return picked_[i] == kNoRow ? CellValue{} : column.Cell(picked_[i]);
-      });
+      }, &input.interrupt.query);
     }
     if (type.has_byte_offsets()) {
       const StringValue missing = fallback ? StringValue(fallback->text) : std::nullopt;
@@ -1004,11 +1004,12 @@ class DistinctInFrame : public FrameFunction {
     return output.Finish();
   }
 
- private:
   struct Entry {
     Key key;
     size_t row;
   };
+
+ private:
   static constexpr uint32_t kNull = UINT32_MAX;
   static constexpr size_t kKeptEntries = 4096;
 
@@ -1240,6 +1241,17 @@ void WindowFrames::AddWorking(WorkingBound& bound, const WindowPlan& window) {
   const auto framed = std::ranges::count_if(window.functions, Handles);
   // Frame bounds of the rows being evaluated, and a block of partial results.
   bound.Add(framed * kInterruptRows, 3 * sizeof(RowRange) + 3 * 2 * sizeof(MomentsFold::Value));
+}
+
+size_t WindowFrames::BytesPerRow(const WindowFunction& function) {
+  switch (function.op) {
+    // The number of the row's value. Then either an entry to sort or, for each value, a count and two sums.
+    case Op::CountDistinct: case Op::SumDistinct: case Op::AvgDistinct:
+      return sizeof(uint32_t) + std::max({sizeof(DistinctInFrame<Int128>::Entry), sizeof(DistinctInFrame<TextKey>::Entry),
+                                          sizeof(uint32_t) + 2 * sizeof(double)});
+    // Its place, in a list that is copied when it grows to twice the size.
+    default: return function.ignore_nulls ? 3 * sizeof(size_t) : 0;
+  }
 }
 
 Column WindowFrames::Evaluate(size_t function, Type output, const SortedInput& input, size_t first, size_t count,

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include <array>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -20,6 +19,7 @@
 #include "sql/catalog.h"
 #include "sql/types.h"
 #include "stack_guard.h"
+#include "quixote/table_function.h"
 
 namespace quixote::detail {
 class ScanPlan;
@@ -212,29 +212,44 @@ struct ParsedView {
   const StatementAst statement;
 };
 
+// What a statement reads once, however often it or a part of it is planned: INSERT plans its source twice, and
+// so does a statement whose parameters get their types. It ends with the last planning. The statement itself
+// lives until it has run, and the snapshot would keep dropped tables in memory for that long.
+struct StatementState {
+  // `time_us` is the time of the statement, or now.
+  explicit StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us = {});
+  StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog)
+      : StatementState(active, std::move(catalog), {}) {}
+  StatementState(const StatementState&) = delete;
+  StatementState& operator=(const StatementState&) = delete;
+  void Check() const { active.Check(); }
+
+  const detail::ActiveStatement& active;  // for calls to the host
+  // All table references of the statement read this snapshot, so a concurrent registration cannot make one
+  // name mean two versions. It is taken when the statement can be found by Session::Close(), so that a
+  // statement either is cancelled or finds no host.
+  const detail::CatalogSnapshot catalog;
+  // The wall clock in UTC, for current_date, now() and so on.
+  const int64_t time_us;
+  detail::HostTables host_tables;
+  // What registering files has left for the first statement that reads any.
+  std::unique_ptr<detail::OpenedFilesMap> left_open;
+
+ private:
+  StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog, std::optional<int64_t> time_us);
+};
+
 struct PlannerState {
   const Session& session;
-  // For calls to the host. It is older than the snapshot below.
-  const detail::ActiveStatement& statement;
+  StatementState& statement;
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
-  // Every catalog lookup in one statement reads this snapshot, so a concurrent
-  // registration cannot make one reference see two versions of a name.
-  detail::CatalogSnapshot catalog = detail::CatalogAccess::Get(session)->Snapshot();
+  detail::CatalogSnapshot catalog = statement.catalog;
   const TableResolver* table_resolver = nullptr;
   // The scans this statement has opened, by format and paths. Opening a file parses its
   // footer, so later references reuse the immutable scan and its version of the file.
-  // Only the queries own a scan: this state outlives planning in CREATE TABLE AS, COPY,
-  // INSERT, UPDATE and DELETE, which must not hold a file that the plan does not read.
+  // Only the queries own a scan, so a file that the plan does not read is closed at once.
   std::map<std::pair<std::string, std::vector<std::string>>, std::weak_ptr<detail::ScanPlan>> file_scans;
-  // What registering files has left for the first statement that reads any. Planning may ask for
-  // the same files again. PlanToRun drops all of it, so a long statement does not hold it.
-  std::unique_ptr<detail::OpenedFilesMap> left_open;
-  // What this statement has found in host catalogs, by case-folded catalog, schema and
-  // table. References to one table must read one query, so every planner state of a
-  // statement shares this.
-  using HostTables = std::map<std::array<std::string, 3>, detail::StoredCatalogObject>;
-  std::shared_ptr<HostTables> host_tables = std::make_shared<HostTables>();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   // The common table expressions being planned, the innermost last. None of them can be read yet.
@@ -295,19 +310,17 @@ struct PlannerState {
   // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
   std::vector<std::optional<Type>> inferred_param_defaults;
   // Monotonic counter incremented whenever an unbound parameter (or an untyped-null
-  // column/key/aggregate flowing from one) is bound during inference.
+  // column/key/aggregate flowing from one) is bound during inference, or one that is unknown.
   uint64_t param_refs_seen = 0;
+  // Whether planning may end at a table that needs an unknown parameter, by UnboundTableParam.
+  bool ends_at_unknown = false;
   // Uncorrelated IN subqueries planned during join-region pushdown checks that were
   // deferred (not selective or throwing probe cast) so DecorrelateInSubquery reuses them.
   std::vector<std::pair<const QueryAst*, Relation>> cached_uncorr_in;
-  // Wall-clock UTC instant captured once per statement so current_date, today(),
-  // current_timestamp, and now() return one consistent value across the whole statement.
-  int64_t statement_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-
+  // current_date, today(), current_timestamp and now() all read the time of the statement.
   std::chrono::sys_days StatementDate() const {
     constexpr int64_t kDayUs = 86400LL * 1000000LL;
-    const int64_t days = statement_time_us / kDayUs - (statement_time_us % kDayUs < 0);
+    const int64_t days = statement.time_us / kDayUs - (statement.time_us % kDayUs < 0);
     return std::chrono::sys_days{std::chrono::days{days}};
   }
 
@@ -354,6 +367,18 @@ void RefuseHostCalls(const PlannerState& st, const ExprAst& expr, std::string_vi
 // The same for the clauses in which no alias can stand for a call, or which look aliases up later.
 void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel);
 
+// Whether SQL converts `value` to `type` for a host function without a CAST.
+bool ConvertsImplicitly(const BoundVal& value, const Type& type);
+// Letters, digits and underscores, and not a digit first.
+bool IsPlainName(std::string_view name);
+
+// Functions of the host in FROM (implemented in table_functions.cc). The function by this name, or null.
+std::shared_ptr<const detail::HostTableFunction> FindTableFunction(const PlannerState& st, std::string_view name);
+// The arguments of the call `ref`, of the types that `function` declares. Nothing if one depends on
+// a parameter without a value, whose type is then recorded.
+std::optional<std::vector<Value>> TableFunctionArguments(PlannerState& st, const std::string& name,
+                                                         const TableFunction& function, const TableRefAst& ref);
+
 // A SELECT while it is planned, for the subqueries in it.
 struct PlannedSelect {
   PlannedSelect(PlannerState& st, const SelectAst& sel) : sel(sel), st_(st), before_(std::exchange(st.select, this)) {}
@@ -375,6 +400,11 @@ Table MakeDummyOneRowTable();
 // 32-bit offset limit the Utf8 result can hold, and tests lower it.
 Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows,
                     size_t max_column_bytes = size_t(INT32_MAX));
+// Rows in which every value is a literal, or a null, of its column's type. The fields of `schema` become
+// nullable where there is a null. A batch ends before it has more than so many bytes of text, whose offsets
+// can be 32-bit. Its rows are one thread's share of the work.
+Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit,
+                      size_t batch_rows = 32768, size_t batch_text = size_t{64} << 20);
 // `override_names` can be shorter than the columns, which then keep their other names.
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
@@ -384,6 +414,9 @@ std::string TooManyNames(size_t names, size_t columns);
 
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
+
+// The field of a struct column.
+ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos);
 
 // AST structural inspection helpers:
 bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
@@ -694,6 +727,8 @@ std::optional<Relation> PlanSeries(PlannerState& st, const TableRefAst& ref);
 
 // Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+// The value itself instead of an expression of constants. One that fails stays, to fail when its row is read.
+BoundVal FoldConstantVal(PlannerState& st, BoundVal val);
 // Whether a quoted string takes this type without a CAST.
 bool QuotedStringCoercesTo(const Type& t);
 bool IsQuotedStringLiteral(const BoundVal& v);

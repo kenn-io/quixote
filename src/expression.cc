@@ -6,18 +6,21 @@
 #include "host_function.h"
 #include "collected.h"
 #include "kernels_ext.h"
+#include "string_search_block.h"
 
 #include <algorithm>
 #include <functional>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include "quixote/error.h"
 
 namespace quixote {
 Expr::Expr(std::shared_ptr<const detail::ExprNode> node) : node_(std::move(node)) {}
 Expr StructPack(std::vector<std::pair<std::string, Expr>> fields) {
   detail::ExprNode node{detail::Op::StructPack};
-  node.fields = std::move(fields);
+  node.fields.reserve(fields.size());
+  for (auto& [name, value] : fields) detail::ExprAccess::AddField(node, std::move(name), std::move(value));
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr Expr::StructField(std::string name) const {
@@ -103,7 +106,7 @@ Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric
 Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
   ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
   node.fields.reserve(values.size());
-  for (auto& v : values) node.fields.emplace_back("", std::move(v));
+  for (auto& v : values) AddField(node, {}, std::move(v));
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::Assert(Expr condition, std::string message) {
@@ -112,7 +115,7 @@ Expr detail::ExprAccess::Assert(Expr condition, std::string message) {
 Expr detail::ExprAccess::ConcatWs(Expr separator, std::vector<Expr> values) {
   ExprNode node{Op::ConcatWs, {}, 0, Type::Utf8, separator.node_};
   node.fields.reserve(values.size());
-  for (auto& v : values) node.fields.emplace_back("", std::move(v));
+  for (auto& v : values) AddField(node, {}, std::move(v));
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::IsDistinctFrom(Expr left, Expr right, bool negated) {
@@ -122,7 +125,7 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
   ExprNode node{Op::SimpleCase, {}, 0, Type::Int64, operand.node_};
   node.otherwise = else_expr.node_;
   node.fields.reserve(when_then.size());
-  for (auto& e : when_then) node.fields.emplace_back("", std::move(e));
+  for (auto& e : when_then) AddField(node, {}, std::move(e));
   return Make(std::move(node));
 }
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
@@ -151,7 +154,7 @@ Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKe
   if (condition) node.otherwise = condition->node_;
   for (size_t k = 0; k < order.size(); ++k) {
     node.decimal |= Int128((order[k].descending ? 1 : 0) + (order[k].nulls_first ? 2 : 0)) << (2 * k);
-    node.fields.emplace_back("key", std::move(order[k].value));
+    AddField(node, "key", std::move(order[k].value));
   }
   return Make(std::move(node));
 }
@@ -481,9 +484,12 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
   }
   std::ranges::sort(list->integers);
   std::ranges::sort(list->strings);
-  detail::ExprNode node{detail::Op::IsIn, {}, 0, Type::Boolean, node_};
+  return detail::ExprAccess::In(*this, std::move(list));
+}
+Expr detail::ExprAccess::In(Expr probe, std::shared_ptr<const InList> list) {
+  ExprNode node{Op::IsIn, {}, 0, Type::Boolean, probe.node_};
   node.membership = std::move(list);
-  return detail::ExprAccess::Make(std::move(node));
+  return Make(std::move(node));
 }
 Expr Expr::StartsWith(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::StartsWith, std::move(pattern), 0, Type::Boolean, node_});
@@ -507,6 +513,9 @@ Expr Expr::Like(Expr pattern, std::string escape) const {
 Expr Expr::ILike(Expr pattern, std::string escape) const {
   if (escape.size() > 1 || (!escape.empty() && (escape[0] == '\0' || static_cast<unsigned char>(escape[0]) >= 0x80)))
     throw EngineError(ErrorCode::Invalid, "ESCAPE must be a single non-NUL ASCII character");
+  if (escape.empty() && pattern.node_->op == detail::Op::Literal && pattern.node_->type.is_text() &&
+      std::ranges::all_of(pattern.node_->name, [](char c) { return static_cast<unsigned char>(c) < 0x80; }))
+    return detail::ExprAccess::Make({detail::Op::Like, pattern.node_->name, 1, Type::Boolean, node_});
   return detail::ExprAccess::Make({detail::Op::LikeExpr, std::move(escape), 1, Type::Boolean, node_, pattern.node_});
 }
 Expr Expr::Replace(std::string from, std::string to) const {
@@ -788,8 +797,8 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     const auto* part = SameField(given, field.name, mode);
     taken += part != nullptr;
     const auto* value = part ? &pack.fields[part - given.data()].second : nullptr;
-    const bool null = !value || ExprAccess::Get(*value).op == Op::TypedNull;
-    cast.fields.emplace_back(field.name, null ? LitNull(field.type) : CastAs(*value, field.type, mode));
+    const bool null = !value || (*value)->op == Op::TypedNull;
+    ExprAccess::AddField(cast, field.name, null ? LitNull(field.type) : CastAs(ExprAccess::Share(*value), field.type, mode));
   }
   if (taken != given.size()) return std::nullopt;
   auto bound = Bind(cast, input, false, extract);
@@ -810,7 +819,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op >= Op::RowNumber && node.op <= Op::Lead)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
-    for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
+    if (node.value) return {input.values[node.value - 1], input.schema.fields[node.value - 1]};
+    for (std::size_t i = 0; i < input.schema.fields.size() - input.hidden; ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
     }
     throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
@@ -892,7 +902,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->text = node.name;
         result->decimal = node.decimal;
         for (const auto& [name, key] : node.fields) {
-          auto bound = Bind(ExprAccess::Get(key), input, false);
+          auto bound = Bind(*key, input, false);
           if (bound.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested sort keys are unsupported");
           result->fields.push_back(std::move(bound.expr));
         }
@@ -952,7 +962,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op == Op::StructPack) return [&]() QUIXOTE_OWN_FRAME -> Binding {
     std::vector<Field> fields;
     for (const auto& [name, expr] : node.fields) {
-      auto child = Bind(ExprAccess::Get(expr), input, false, extract);
+      auto child = Bind(*expr, input, false, extract);
       // As in a list, any part can be null, whatever this value is. SQL says so too.
       child.field.nullable = true;
       child.field.name = name;
@@ -1114,7 +1124,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     std::vector<Binding> items;
     items.reserve(node.fields.size());
-    for (const auto& f : node.fields) items.push_back(Bind(ExprAccess::Get(f.second), input, false, extract));
+    for (const auto& f : node.fields) items.push_back(Bind(*f.second, input, false, extract));
     auto unify = [&](Binding& a, Binding& b) {
       Promote(a, b, true);
       if (a.field.type != b.field.type &&
@@ -1170,7 +1180,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     Type out_type = left.field.type;
     result->fields.reserve(node.fields.size());
     for (const auto& f : node.fields) {
-      auto item = Bind(ExprAccess::Get(f.second), input, false, extract);
+      auto item = Bind(*f.second, input, false, extract);
       if (!item.field.type.is_text())
         throw EngineError(ErrorCode::Type, "concat_ws requires UTF-8 arguments");
       if (item.field.type.offset_width() == 8) out_type = Type::LargeUtf8();
@@ -1224,8 +1234,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     whens.reserve(arms);
     thens.reserve(arms);
     for (size_t k = 0; k < arms; ++k) {
-      whens.push_back(Bind(ExprAccess::Get(node.fields[2 * k].second), input, false, extract));
-      thens.push_back(Bind(ExprAccess::Get(node.fields[2 * k + 1].second), input, false, extract));
+      whens.push_back(Bind(*node.fields[2 * k].second, input, false, extract));
+      thens.push_back(Bind(*node.fields[2 * k + 1].second, input, false, extract));
     }
     auto else_b = Bind(*node.otherwise, input, false, extract);
     auto unify_cmp = [](Binding& a, Binding& b) {
@@ -1282,9 +1292,31 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
     }
     bool nullable = else_b.field.nullable;
+    for (const auto& then : thens) nullable |= then.field.nullable;
+    // A column can be compared again for each value, and a chain of comparisons runs in blocks. Those of a text
+    // do not.
+    const auto comparable = [&](const Binding& when) {
+      return left.field.type == when.field.type || (left.field.type.id() == TypeId::Decimal128 &&
+          when.field.type.id() == TypeId::Decimal128 && left.field.type.scale() == when.field.type.scale());
+    };
+    if (arms <= 16 && left.expr->op == Op::Column && !left.field.type.is_nested() &&
+        !left.field.type.has_byte_offsets() && !out_type.is_nested() &&
+        std::ranges::all_of(whens, comparable)) {
+      auto chain = else_b.expr;
+      for (size_t k = arms; k-- > 0;) {
+        BoundExpr equal{Op::Equal, Type::Boolean, left.field.nullable || whens[k].field.nullable};
+        equal.left = left.expr;
+        equal.right = whens[k].expr;
+        BoundExpr chosen{Op::IfElse, out_type, nullable};
+        chosen.left = std::make_shared<BoundExpr>(std::move(equal));
+        chosen.right = thens[k].expr;
+        chosen.otherwise = std::move(chain);
+        chain = std::make_shared<BoundExpr>(std::move(chosen));
+      }
+      return {chain, {"case(" + left.field.name + ")", out_type, nullable}};
+    }
     result->fields.reserve(node.fields.size());
     for (size_t k = 0; k < arms; ++k) {
-      nullable |= thens[k].field.nullable;
       result->fields.push_back(whens[k].expr);
       result->fields.push_back(thens[k].expr);
     }
@@ -1446,9 +1478,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::EndsWith: name = "ends_with"; break;
       case Op::Contains: name = "contains"; break;
       case Op::Like: {
-        name = "like";
-        // Keep the original pattern in the field name. A single wildcard
-        // at either end only needs the corresponding byte comparison.
+        name = node.value ? "ilike" : "like";
+        // Keep the original pattern in the field name.
+        if (node.value) {
+          std::ranges::transform(result->text, result->text.begin(), LowerAscii);
+          break;
+        }
+        // A single wildcard at either end only needs the corresponding byte comparison.
         const auto wildcard = node.name.find_first_of("%_");
         if (wildcard != std::string::npos && node.name[wildcard] == '%') {
           if (wildcard + 1 == node.name.size()) {
@@ -1509,6 +1545,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::RegexpExtract && (node.value < 0 || node.value > 9))
         throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
+      if (auto plain = node.op == Op::RegexpLike ? AsPlainText(*result->regex) : std::nullopt) {
+        result->op = plain->begin ? Op::StartsWith : plain->end ? Op::EndsWith : Op::Contains;
+        result->text = std::move(plain->text);
+        result->regex = nullptr;
+      }
     }
     if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
@@ -1568,7 +1609,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     } else if (node.op == Op::Substr) {
       arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
     } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
-      arguments += ", '" + node.name + "'";
+      arguments += ", '" + LiteralName(node.name) + "'";
     }
     if (node.otherwise) {
       auto other = Bind(*node.otherwise, input, false, extract);
@@ -1841,13 +1882,17 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
 }
 
 void CheckNames(const Schema& schema) {
-  for (std::size_t i = 0; i < schema.fields.size(); ++i) {
-    for (std::size_t j = 0; j < i; ++j) {
-      if (schema.fields[i].name == schema.fields[j].name) {
-        throw EngineError(ErrorCode::Invalid, "duplicate output field: " + schema.fields[i].name);
-      }
-    }
+  const auto& fields = schema.fields;
+  const auto refuse = [](const Field& field) { throw EngineError(ErrorCode::Invalid, "duplicate output field: " + field.name); };
+  if (fields.size() <= 16) {
+    for (auto field = fields.begin(); field != fields.end(); ++field)
+      if (std::ranges::find(fields.begin(), field, field->name, &Field::name) != field) refuse(*field);
+    return;
   }
+  // Every step of a plan comes here, and comparing each name with all others takes long for many columns.
+  std::unordered_set<std::string_view> names(fields.size());
+  for (const auto& field : fields)
+    if (!names.insert(field.name).second) refuse(field);
 }
 BoundPlan StageInput(const BoundPlan& input) {
   auto plan = BindInput(input.schema);
@@ -1866,8 +1911,15 @@ BoundPlan BindInput(const Schema& schema) {
   return plan;
 }
 
+// Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
+// values here. Making or reading a key is the whole value of a column and goes into no other expression.
+static bool NeedsStage(const BoundPlan& input) {
+  return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
+         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey; });
+}
+
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindFilter(StageInput(input), predicate);
+  if (NeedsStage(input)) return BindFilter(StageInput(input), predicate);
   auto binding = Bind(ExprAccess::Get(predicate), input, false);
   if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
   auto plan = input;
@@ -1881,7 +1933,7 @@ bool ReadsCollected(const Expr& expr) {
     CheckStack();
     return ReadsCollected(node.op) || (node.left && self(self, *node.left)) || (node.right && self(self, *node.right)) ||
            (node.otherwise && self(self, *node.otherwise)) || std::ranges::any_of(node.fields, [&](const auto& field) {
-             return self(self, ExprAccess::Get(field.second));
+             return self(self, *field.second);
            });
   };
   return visit(visit, ExprAccess::Get(expr));
@@ -1986,6 +2038,21 @@ bool CanFail(const BoundExpr& e) {
   }
 }
 
+}  // namespace
+
+bool CanFailOnAnyRow(const BoundExpr& e) {
+  CheckStack();
+  // The operand of another operator, unlike a result, is not stored as text.
+  const bool fails = !e.type.has_byte_offsets() ? CanFail(e) : IsComputed(e) &&
+      (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
+       e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
+       (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
+  return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
+         (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+}
+
+namespace {
 // An expression over a computed column contains the column's own expression, once for each use.
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.
@@ -2017,7 +2084,7 @@ size_t ComputedUses(const ExprNode& node, const BoundPlan& input) {
   }
   size_t uses = 0;
   for (const auto* part : {&node.left, &node.right, &node.otherwise}) if (*part) uses += ComputedUses(**part, input);
-  for (const auto& field : node.fields) uses += ComputedUses(ExprAccess::Get(field.second), input);
+  for (const auto& field : node.fields) uses += ComputedUses(*field.second, input);
   return uses;
 }
 // How many nodes a walk over an expression of the plan meets again, where it is the most.
@@ -2089,12 +2156,29 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   if (std::ranges::any_of(expressions, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, {}, expressions);
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindSelect(StageInput(input), expressions);
+  if (NeedsStage(input)) return BindSelect(StageInput(input), expressions);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
   plan.upstream = input.upstream;
   bool first = true;
+  // Most selects name columns in the order they have. So the search for the next one starts there.
+  const auto& columns = input.schema.fields;
+  auto next = columns.begin();
   for (const auto& expr : expressions) {
-    auto binding = Bind(ExprAccess::Get(expr), input, true);
+    const auto& node = ExprAccess::Get(expr);
+    const auto& named = node.op == Op::Alias ? *node.left : node;
+    Binding binding;
+    if (named.op == Op::Column) {
+      auto column = std::ranges::find(next, columns.end(), named.name, &Field::name);
+      if (column == columns.end()) {
+        column = std::ranges::find(columns.begin(), next, named.name, &Field::name);
+        if (column == next) throw EngineError(ErrorCode::Invalid, "unknown field: " + named.name);
+      }
+      binding = {input.values[column - columns.begin()], *column};
+      binding.field.name = node.name;
+      next = column + 1;
+    } else {
+      binding = Bind(node, input, true);
+    }
     if (!first && plan.aggregate != binding.aggregate) {
       throw EngineError(ErrorCode::Invalid, "cannot mix reductions and row expressions in select");
     }
@@ -2121,15 +2205,78 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   }
   return plan;
 }
+namespace {
+std::shared_ptr<const BoundExpr> EncodedKey(std::shared_ptr<const BoundExpr> value) {
+  const bool nullable = value->nullable;
+  return std::make_shared<BoundExpr>(BoundExpr{Op::EncodeKey, Type::LargeBinary(), nullable, 0, 0, std::move(value)});
+}
+
+// Adds a column with the key of each nested one of `keys`, which then read those columns. They get a stage of
+// their own, because a grouping reads a column faster than an expression. No name finds these columns.
+BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedKeys& types) {
+  std::optional<BoundPlan> plan;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto binding = Bind(ExprAccess::Get(keys[i]), input, false);
+    if (!binding.field.type.is_nested()) continue;
+    if (!plan) plan = input;
+    types.resize(i + 1);
+    types[i] = binding.field.type;
+    auto& fields = plan->schema.fields;
+    // The same value twice has one key.
+    auto at = input.values.size();
+    while (at < plan->values.size() && !BoundExprEqual(plan->values[at]->left, binding.expr)) ++at;
+    keys[i] = ExprAccess::ColumnAt(at).Alias(binding.field.name);
+    if (at < plan->values.size()) continue;
+    // The columns of a plan need different names, although nobody asks for this one.
+    std::string name = "_key_" + std::to_string(i);
+    while (std::ranges::find(fields, name, &Field::name) != fields.end()) name += "_";
+    plan->values.push_back(EncodedKey(std::move(binding.expr)));
+    fields.push_back({name, Type::LargeBinary(), binding.field.nullable, binding.field.metadata});
+    ++plan->hidden;
+  }
+  if (!plan) return input;
+  auto keyed = StageInput(*plan);
+  keyed.hidden = plan->hidden;
+  return keyed;
+}
+}  // namespace
+
+NestedKeys NestedTypes(const Schema& schema) {
+  NestedKeys types;
+  for (const auto& field : schema.fields) types.push_back(field.type.is_nested() ? std::optional(field.type) : std::nullopt);
+  return types;
+}
+BoundPlan BindNestedKeys(const BoundPlan& input) {
+  auto plan = StageInput(input);
+  for (size_t i = 0; i < plan.values.size(); ++i) {
+    auto& type = plan.schema.fields[i].type;
+    if (!type.is_nested()) continue;
+    type = Type::LargeBinary();
+    plan.values[i] = EncodedKey(plan.values[i]);
+  }
+  return plan;
+}
+BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types) {
+  auto plan = StageInput(keys);
+  for (size_t i = 0; i < types.size(); ++i) {
+    if (!types[i]) continue;
+    plan.schema.fields[i].type = *types[i];
+    const auto column = plan.values[i];
+    plan.values[i] = std::make_shared<BoundExpr>(BoundExpr{Op::DecodeKey, *types[i], column->nullable, 0, 0, column});
+  }
+  return plan;
+}
+
 BoundPlan BindDistinct(const BoundPlan& input) {
-  for (const auto& f : input.schema.fields)
-    if (f.type.is_nested()) throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
+  if (std::ranges::any_of(input.schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
+    return BindNestedValues(BindDistinct(BindNestedKeys(input)), NestedTypes(input.schema));
+  }
   if (input.schema.fields.empty()) {
     auto groups = BindGroupBy(input, {Lit(true)}, {});
     groups.distinct = BoundPlan::Distinct::Rows;
     return BindSelect(groups, {});
   }
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row)
+  if (NeedsStage(input))
     return BindDistinct(StageInput(input));
   auto plan = input;
   plan.aggregate = true;
@@ -2173,7 +2320,15 @@ bool ContainsDistinct(const ExprNode& node) {
   CheckStack();
   return IsDistinctAggregate(node.op) || (node.left && ContainsDistinct(*node.left)) ||
          (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
-         std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(ExprAccess::Get(field.second)); });
+         std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
+}
+
+void FindDistinct(const ExprNode& node, std::vector<const ExprNode*>& found) {
+  CheckStack();
+  if (IsDistinctAggregate(node.op)) found.push_back(&node);
+  for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+    if (child) FindDistinct(*child, found);
+  for (const auto& [name, field] : node.fields) FindDistinct(*field, found);
 }
 
 auto ColumnRef(size_t index, Type type, bool nullable) {
@@ -2193,15 +2348,22 @@ bool NeverNullInGroup(const BoundExpr& reduction) {
 // sorted prefix: the rows are deduplicated and then reduced plainly. Every
 // other plan keeps its distinct aggregates on `group`, which reduces each
 // operand's distinct values in the same pass as the other aggregates.
-BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>& keys,
+BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys,
                                  const std::vector<Expr>& expressions) {
+  // Lists, structs and maps are told apart by their keys.
+  std::vector<const ExprNode*> operands;
+  for (const auto& expr : expressions) FindDistinct(ExprAccess::Get(expr), operands);
+  std::vector<Expr> operand_keys;
+  for (const auto* node : operands) operand_keys.push_back(ExprAccess::Make(*node->left));
+  NestedKeys nested;
+  const auto input = AddNestedKeys(source, operand_keys, nested);
+
   BoundPlan group{{{}, input.schema.metadata}, {}, input.predicates, true};
   group.upstream = input.upstream;
   BoundPlan result{{{}, input.schema.metadata}};
 
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
-    if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
     const size_t idx = group.schema.fields.size();
     group.keys.push_back(std::move(binding.expr));
     group.schema.fields.push_back({"k" + std::to_string(idx), binding.field.type, binding.field.nullable, {}});
@@ -2214,13 +2376,15 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
     auto aggregate = node;
     // A distinct aggregate has the public type and nullability of its base reduction.
     const bool is_distinct = IsDistinctAggregate(node.op);
-    if (is_distinct) aggregate.op = BaseAggregateOp(node.op);
+    if (is_distinct) {
+      aggregate.op = BaseAggregateOp(node.op);
+      const auto operand = static_cast<size_t>(std::ranges::find(operands, &node) - operands.begin());
+      if (operand < nested.size() && nested[operand]) aggregate.left = ExprAccess::Node(operand_keys[operand]);
+    }
     auto binding = Bind(aggregate, input, true);
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
     if (!keys.empty() && NeverNullInGroup(*reduction)) reduction->nullable = binding.field.nullable = false;
     if (is_distinct) {
-      if (reduction->left->type.is_nested())
-        throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
       binding.field.name.insert(node.op == Op::CountDistinct ? 5 : 3, "_distinct");
       reduction->op = node.op;
       if (std::ranges::none_of(distinct_inputs, [&](const auto& seen) { return BoundExprEqual(seen, reduction->left); }))
@@ -2299,10 +2463,38 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
 }
 }  // namespace
 
+bool GroupingCanFail(const BoundPlan& plan) {
+  ExprWalk walk;
+  const auto fails = [&](const auto& self, const std::shared_ptr<const BoundExpr>& e) -> bool {
+    if (!e) return false;
+    // A list or a correlation reads its columns as one struct. Only its parts can fail.
+    if (e->op == Op::StructPack) return std::ranges::any_of(e->fields, [&](const auto& part) { return self(self, part); });
+    return walk.Of(*e).can_fail;
+  };
+  const auto any = [&](const auto& all) { return std::ranges::any_of(all, [&](const auto& e) { return fails(fails, e); }); };
+  // The part of an aggregate that is computed for each row.
+  const auto argument_fails = [&](const auto& e) {
+    return fails(fails, e->left) || fails(fails, e->right) || fails(fails, e->otherwise) || any(e->fields) || any(e->part_casts);
+  };
+  const auto* stage = &plan;
+  while (stage && !stage->aggregate) stage = stage->upstream.get();  // these compute with the groups, as for a median
+  // A DISTINCT has a stage of its own, whose keys are the arguments.
+  for (; stage; stage = stage->upstream.get())
+    if (any(stage->keys) || any(stage->predicates) ||
+        (stage->aggregate ? std::ranges::any_of(stage->values, argument_fails) : any(stage->values))) return true;
+  return false;
+}
+
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (std::ranges::any_of(aggregates, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, keys, aggregates);
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindGroupBy(StageInput(input), keys, aggregates);
+  if (NeedsStage(input)) return BindGroupBy(StageInput(input), keys, aggregates);
+  {
+    auto columns = keys;
+    NestedKeys types;
+    const auto keyed = AddNestedKeys(input, columns, types);
+    if (!types.empty()) return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
+  }
   if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
     return BindDistinctAggregates(input, keys, aggregates);
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "group_by requires at least one key");
@@ -2310,7 +2502,6 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   plan.upstream = input.upstream;
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
-    if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
     plan.keys.push_back(std::move(binding.expr));
     plan.schema.fields.push_back(std::move(binding.field));
   }
@@ -2547,7 +2738,7 @@ Expr CollectedOperand(const ExprNode& node, const BoundPlan& input, bool test_nu
     return StructPack({{"condition", condition.And(value.IsNotNull()).And(x.IsNotNull())}, {"y", value}, {"x", x}});
   }
   std::vector<std::pair<std::string, Expr>> fields{{"condition", condition}, {"value", value}};
-  for (const auto& [name, key] : node.fields) fields.emplace_back("key" + std::to_string(fields.size()), guard(key));
+  for (const auto& [name, key] : node.fields) fields.emplace_back("key" + std::to_string(fields.size()), guard(ExprAccess::Share(key)));
   const auto required = !test_nulls ? 0 : node.op == Op::StringAgg ? 1 : node.op == Op::FirstKept ? node.value : 0;
   for (int64_t f = 1; f <= required; ++f) fields[0].second = fields[0].second.And(fields[f].second.IsNotNull());
   return StructPack(std::move(fields));
@@ -2556,7 +2747,7 @@ Expr CollectedOperand(const ExprNode& node, const BoundPlan& input, bool test_nu
 // Plans the aggregates that read collected values: a grouping that collects each operand
 // once, and a projection of its groups that evaluates the aggregates.
 BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, const std::vector<Expr>& expressions) {
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row)
+  if (NeedsStage(input))
     return BindCollected(StageInput(input), keys, expressions);
   struct Output {
     size_t reduction;
@@ -2711,5 +2902,22 @@ void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) {
       value = std::move(column);
     }
   }
+}
+
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) {
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  return;  // That grouping reads its keys as text.
+#endif
+  if (!plan.aggregate) return;
+  std::vector<bool> needs_text(projection.outputs.size());
+  const auto reads = [&](const BoundExpr& expr) { VisitColumnRefs(expr, [&](size_t slot) { needs_text[slot] = true; }); };
+  for (const auto& key : plan.keys) if (key->op != Op::Column) reads(*key);
+  for (const auto& value : plan.values) reads(*value);
+  for (const auto& key : plan.keys) {
+    if (key->op != Op::Column || !key->type.has_byte_offsets() || needs_text[key->column]) continue;
+    projection.coded_text.push_back(projection.outputs[key->column]);
+    needs_text[key->column] = true;  // Listed once.
+  }
+  projection.single_bytes_as_text = plan.keys.size() == 2 && projection.coded_text.size() == 2;
 }
 }  // namespace quixote::detail

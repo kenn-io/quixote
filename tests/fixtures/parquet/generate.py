@@ -69,6 +69,39 @@ for name, version, codec in (("arrow-v1-plain-fallback", "1.0", "NONE"), ("arrow
                    dictionary_pagesize_limit=128, write_batch_size=128)
     record(name, expected=expected)
 
+# No page of one column ends where a page of another one does. Only for the native test of hidden rows.
+uneven_rows = 9000
+uneven = {"id": list(range(uneven_rows)), "k": [None if i % 11 == 0 else i * 7919 % 1000 for i in range(uneven_rows)],
+          "s": [f"tag{i % 13}" for i in range(uneven_rows)]}
+pq.write_table(pa.table(uneven), out / "arrow-uneven-pages.parquet", compression="zstd", data_page_size=2048,
+               dictionary_pagesize_limit=2048, write_batch_size=100, use_dictionary=["k", "s"])
+
+# One short text and many times the same long one, together more than 2 GiB. Also only for that test.
+long_rows = 32768
+long = pa.DictionaryArray.from_arrays(pa.array([0] + [1] * (long_rows - 1), pa.int32()), pa.array(["a", "x" * 70000]))
+pq.write_table(pa.table({"id": range(long_rows), "y": long}), out / "arrow-long-dictionary-text.parquet", compression="zstd",
+               use_dictionary=["y"], data_page_version="2.0", row_group_size=long_rows, write_batch_size=long_rows,
+               max_rows_per_page=long_rows, data_page_size=1 << 20)
+
+# Numbers of four bytes in every encoding, with V1 pages. Only for the native test of wider types, which computes them.
+narrow_rows = 3000
+spread = [i * 2654435761 % 2**32 for i in range(narrow_rows)]
+some = [None if i % 7 == 0 else i for i in range(narrow_rows)]
+narrow = {
+    "id": pa.array(range(narrow_rows), pa.int64()),
+    "plain": pa.array([None if i is None else spread[i] - 2**31 for i in some], pa.int32()),
+    "delta": pa.array([None if i is None else spread[i] - 2**31 for i in some], pa.int32()),
+    "split": pa.array([x - 2**31 for x in spread], pa.int32()),
+    "coded": pa.array([(i % 5 - 2) * 10**9 for i in range(narrow_rows)], pa.int32()),
+    "u": pa.array(spread, pa.uint32()),
+    "f": pa.array([i / 8 for i in range(narrow_rows)], pa.float32()),
+    "g": pa.array([None if i is None else -i / 8 for i in some], pa.float32()),
+}
+pq.write_table(pa.table(narrow), out / "arrow-narrow-numbers.parquet", compression="NONE", data_page_version="1.0",
+               row_group_size=1500, data_page_size=1024, write_batch_size=100, use_dictionary=["coded"], write_page_index=True,
+               column_encoding={"id": "PLAIN", "plain": "PLAIN", "delta": "DELTA_BINARY_PACKED", "split": "BYTE_STREAM_SPLIT",
+                                "u": "PLAIN", "f": "BYTE_STREAM_SPLIT", "g": "PLAIN"})
+
 payloads = {"p": [3, 0, 2, 1], "a": [5, 7, 5, 7], "b": [11, 13, 11, 13]}
 required = pa.schema([pa.field(key, pa.int64(), nullable=False) for key in payloads])
 name = "arrow-required-dictionary-payload"

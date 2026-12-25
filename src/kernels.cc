@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "cast_text.h"
 #include "kernels_visit.h"
+#include "expression_reuse.h"
 #include "nested.h"
 #include "runtime.h"
 
@@ -214,6 +215,7 @@ std::string FailureMessage(const BoundExpr& expr) {
 void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                   uint64_t begin, uint64_t count, uint64_t row) {
   const uint32_t rows[1] = {static_cast<uint32_t>(row)};
+  if (scratch.reuse) scratch.reuse->End();
   const auto fails = [&](const BoundExpr& operand) {
     scratch.next = 0;
     return HasError(Evaluate(scratch, operand, batch, begin, count, Selection(rows)), row);
@@ -247,6 +249,11 @@ void ThrowFailure(KernelScratch& scratch, const BoundExpr& expr, std::span<const
   }
 }
 
+namespace {
+Vector Compute(KernelScratch&, const BoundExpr&, std::span<const Column>, uint64_t begin, uint64_t count,
+               Selection, bool narrow_decimals);
+}
+
 Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                 uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
   CheckStack();
@@ -256,11 +263,24 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     return {.scalar = expr.value, .string_literal = expr.text};
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
+  // This depends on the cast around it and not only on the rows, so it is never kept.
   if (expr.op == Op::CastPart) return scratch.parts[expr.column];
+  const auto compute = [&] { return Compute(scratch, expr, batch, begin, count, selection, narrow_decimals); };
+  if (scratch.reuse) {
+    const auto id = scratch.reuse->Repeats(expr, {begin, count, selection, narrow_decimals});
+    if (id != RepeatedParts::kNone) return scratch.reuse->Get(scratch, id, compute);
+  }
+  return compute();
+}
+
+namespace {
+Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
+               uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
   if (++scratch.evaluated % 1024 == 0 && scratch.query && scratch.query->IsTerminal())
     throw EngineError(ErrorCode::Cancelled, "query cancelled");
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  if (scratch.slots[slot].keeps) scratch.slots[slot].keeps.reset();
   if (expr.op == Op::TypedNull) {
     auto& out = scratch.slots[slot];
     out.validity.assign((count + 7) / 8, 0);
@@ -516,7 +536,11 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
-  const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+  const bool connects = expr.op == Op::And || expr.op == Op::Or;
+  const bool reversed = connects && SecondGoesFirst(scratch, expr, begin, count, selection, narrow_decimals);
+  Vector left;
+  if (expr.op != Op::IfElse || !EvaluateCondition(scratch, *expr.left, batch, begin, count, selection, left))
+    left = Evaluate(scratch, reversed ? *expr.right : *expr.left, batch, begin, count, selection, narrow_decimals);
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;
     // A conditional can discard an oversized value. Carry the failure on its
@@ -558,9 +582,16 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     }
     return result;
   }
-  const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+  // The first operand can decide which rows need the others.
+  const auto next = [&](const BoundExpr& operand, bool otherwise) {
+    const bool decides = connects || expr.op == Op::IfElse || expr.op == Op::Coalesce;
+    const auto rows = decides ? RowsThatNeed(scratch, expr.op, operand, otherwise, left, begin, count, selection, narrow_decimals) : selection;
+    const KeptResults::Some some(scratch, selection, rows);
+    return Evaluate(scratch, operand, batch, begin, count, rows, narrow_decimals);
+  };
+  const auto right = expr.right ? next(reversed ? *expr.left : *expr.right, false) : Vector{};
   if (expr.op >= Op::IfElse) {
-    const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
+    const auto other = expr.otherwise ? next(*expr.otherwise, true) : Vector{};
     // Substrings, trims and conditional arms can borrow a descendant's bytes.
     if (!expr.type.has_byte_offsets() || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
     return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot], scratch.query);
@@ -663,4 +694,5 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (failed) result.errors = output.errors.data();
   return result;
 }
+}  // namespace
 }  // namespace quixote::detail

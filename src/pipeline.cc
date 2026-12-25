@@ -7,6 +7,7 @@
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
+#include "expression_reuse.h"
 #include "kernels_ext.h"
 #include "nested.h"
 #include "task_trace.h"
@@ -16,6 +17,7 @@
 #include "radix_group.h"
 #include "spill.h"
 #include "utf8.h"
+#include "string_ops_view.h"
 #include "filtered_collect.h"
 #include "masked_reduce.h"
 #include "decimal_reduce.h"
@@ -137,6 +139,8 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   WorkingBound per_context(limit);
   per_context.Add(numbers, 3 * sizeof(AggregateStorage::Numeric));
   per_context.Add(slots, slot_bytes);
+  if (const auto repeated = RepeatedParts::Find(plan))
+    per_context.Add(std::min<uint64_t>(CheckedSize(repeated->size(), slot_bytes), KeptResultBytes(limit, contexts)));
   if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
   per_context.Add(plan.values.size(), 3 * sizeof(Accumulator));
   if (has_decimals) per_context.Add(plan.values.size(), 3 * sizeof(DecimalSum));
@@ -225,7 +229,22 @@ struct GroupSpill {
     }
   }
 
+  // The bytes of the strings from row `begin` to `end` of a column with a dictionary, and those of the longest.
+  // Stops at the row that brings them to `most`.
+  static std::pair<uint64_t, uint64_t> CodedBytes(const Column& column, uint64_t begin, uint64_t end,
+                                                  uint64_t most = UINT64_MAX) {
+    const StringColumnView texts(column);
+    uint64_t total = 0, longest = 0;
+    for (uint64_t row = begin; row < end && total < most; ++row) {
+      const uint64_t bytes = texts.Get(row).value_or(std::string_view{}).size();
+      total += bytes;
+      longest = std::max(longest, bytes);
+    }
+    return {total, longest};
+  }
+
   static uint64_t LongestString(const Column& column, uint64_t begin, uint64_t end) {
+    if (Dictionary(column)) return CodedBytes(column, begin, end).second;
     const auto longest = [&]<class Offset>(Offset) {
       const auto* offsets = column.offsets.data();
       Offset previous = LoadOffset<Offset>(offsets, column.offset + begin), most = 0;
@@ -245,11 +264,22 @@ struct GroupSpill {
   // before a flush, which needs room for copies of its longest key.
   size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
+    // A group table takes the text of an entry once, so small dictionaries need no look at the rows. Larger ones
+    // together could exceed the bound for any number of rows.
+    WorkingBound dictionaries(input_bytes);
+    for (const auto& column : columns) if (const auto* texts = Dictionary(column)) dictionaries.Add(texts->values.size());
     while (count) {
       const auto first = begin + (selection ? selection->front() : 0);
       const auto end = begin + (selection ? uint64_t((*selection)[count - 1]) + 1 : count);
       WorkingBound growth(input_bytes + 1);
       for (const auto& column : columns) {
+        if (const auto* texts = Dictionary(column)) {
+          uint64_t bytes = texts->values.size();
+          if (count == 1 || dictionaries.bytes() > input_bytes / 2)
+            bytes = std::min(bytes, CodedBytes(column, first, end, std::min(bytes, input_bytes + 1)).first);
+          growth.Add(bytes);
+          continue;
+        }
         if (column.children || !column.offsets.size()) continue;
         growth.Add(StringOffset(column, column.offset + end) - StringOffset(column, column.offset + first));
       }
@@ -270,7 +300,8 @@ struct GroupSpill {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
           } else if (growth.bytes() > long_key_bytes && std::ranges::any_of(columns, [&](const auto& column) {
-                return !column.children && column.offsets.size() && LongestString(column, first, end) > long_key_bytes;
+                return (Dictionary(column) || (!column.children && column.offsets.size())) &&
+                    LongestString(column, first, end) > long_key_bytes;
               })) {
             oversized_keys.store(true, std::memory_order_relaxed);
           }
@@ -601,10 +632,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         prefix_(group_output.prefix),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
-        scan_ahead_(contexts > 1 && input_->scan &&
-                    (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch()) &&
-                    (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20)) &&
-                    !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
+        filtered_(input_->scan &&
+                  (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch())),
+        scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
+                    (MaxReadAhead(contexts, budget_->state()->limit) ||
+                     (filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))))),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
         ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
@@ -619,6 +651,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       distinct_plan_->operands = DistinctOperands(*plan, *plan_);
       distinct_plan_->input = std::move(plan);
     }
+    repeated_ = RepeatedParts::Find(InputPlan());
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if ((!groups_.empty() || has_distinct_) && budget_->state()->ledger->spill) {
       spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts,
@@ -725,8 +758,24 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       gathered_->reserve(contexts);
       for (std::size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
     }
-    if (scan_ahead_ && ordered_.ordered() && output_->internal_sink && !collect_ && !input_->scan->IsPositionFetch() &&
-        budget_->state()->limit / contexts >= (64u << 20) &&
+    if (const auto bytes = MaxReadAhead(contexts, budget_->state()->limit);
+        bytes && scan_ahead_ && !input_->scan->IsPositionFetch()) {
+      ahead_ = std::make_unique<ReadAhead>();
+      ahead_->max_bytes = std::min(bytes, output_->ahead_bytes);
+      // Without a filter, the rows that a limit takes are the first ones of the file.
+      if (!filtered_ && plan_->distinct == BoundPlan::Distinct::None) ahead_->end = output_->wanted_rows;
+      ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
+      // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
+      if (output_->may_stop && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;
+      if (!output_->internal_sink && !collect_) {
+        // Many batches can be complete when the turn of their row group comes. The caller need not wake
+        // the contexts for each of them.
+        std::lock_guard lock(output_->mutex);
+        output_->max_buffered = 4;
+      }
+    }
+    if (scan_ahead_ && filtered_ && ordered_.ordered() && output_->internal_sink && !collect_ &&
+        !input_->scan->IsPositionFetch() && budget_->state()->limit / contexts >= (64u << 20) &&
         std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
       held_ = std::make_unique<std::pmr::vector<Held>>(resource_.get());
       held_->reserve(contexts);
@@ -779,6 +828,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (fits) scan_->EnableAdaptiveIO();
 #endif
     return total;
+  }
+
+  void PrepareScratch(KernelScratch& scratch, const QueryState& query) const {
+    scratch.query = &query;
+    // Several steps replace the scratch by a new one.
+    if (repeated_ && !scratch.reuse) KeptResults::Attach(scratch, *repeated_, resource_.get(), budget_->state(), locals_.size());
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
@@ -870,10 +925,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (broken_) return InvokeResult::Waiting;
       if (output_->failed) return InvokeResult::Cancelled;
       if (spillable && spill_->coordinating) return InvokeResult::Waiting;
-      if (DrainOrdered() && ordered_waiting_) {
-        ordered_waiting_ = false;
-        wake_after_lock = true;
-      }
+      if (TakeWaiting(DrainOrdered())) wake_after_lock = true;
       if (spillable && !finished_) {
         // A batch already in flight when partitioning starts still goes into
         // its local table. Both sources are flushed after all batches settle.
@@ -1001,9 +1053,23 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, scan_ahead_ ? locals_.size() * uint64_t{32768} : 0);
+        slot = ordered_.FreeSlot(index, filtered_ ? locals_.size() * uint64_t{32768} : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
-        if (slot == SIZE_MAX || ordered_.full(output_->Count() + in_flight)) {
+        bool full = !ahead_ && ordered_.full(output_->Count() + in_flight);
+        if (ahead_ && scan_) {
+          const auto next = scan_->NextOrdinal(index);
+          // This context has read its last rows, or the consumer stops before it gets to the next ones.
+          const bool rests = locals_[index].finished ||
+                             (next && *next >= ahead_->end && *next != ScanState::no_more_rows);
+          if (!rests && slot == SIZE_MAX) slot = SlotAhead(index, next);
+          // Rows that are ready did not fit into the output. Whoever makes room there has to say so.
+          if (rests || slot == SIZE_MAX) return ordered_.front_ready() ? output_->BlockProducer() : InvokeResult::Waiting;
+          // With little memory left there are no more batches than contexts, as in a scan that does not read
+          // ahead. But the rows whose turn comes next always go on.
+          full = !filtered_ && next && *next != ordered_.next() && !HasRoom() &&
+                 ordered_.count() + output_->Count() + in_flight >= locals_.size();
+        }
+        if (slot == SIZE_MAX || full) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
           return InvokeResult::Waiting;
@@ -1067,7 +1133,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
 
     auto& local = locals_[index];
-    local.scratch.query = &query;
+    PrepareScratch(local.scratch, query);
     bool reduced = false;
     uint64_t reduction_rows = 0;
     uint64_t filter_input = 0;
@@ -1101,11 +1167,17 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         else work_phase.reset();
       }
       if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
-        scan->Input(next.rows);
-        if (output_->filter_op) scan->Output(next.rows);
+        scan->Input(next.rows - next.hidden);
+        if (output_->filter_op) scan->Output(next.rows - next.hidden);
+      }
+      if (next.summary) {
+        AddSummary(local, *next.summary, next.rows);
+        // In a profile it makes no difference that nobody read them.
+        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (output_->op) output_->op->Input(next.rows);
       }
       if (next.status == ScanStatus::Skipped) {
-        if (output_->filter_op) output_->filter_op->Input(next.rows);
+        if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
         if (held) {
           remaining -= std::min(remaining, next.rows);
           HoldBack(query, slot, *held, {}, next.ordinal, next.rows, false);
@@ -1117,10 +1189,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           if (!plan_->aggregate) {
             ordered_.Reserve(slot, next.ordinal, next.rows);
             ordered_.Publish(slot, {});
-            if (DrainOrdered() && ordered_waiting_) {
-              ordered_waiting_ = false;
-              wake_all = true;
-            }
+            if (TakeWaiting(DrainOrdered())) wake_all = true;
           }
           --active_;
           // The last active reader wakes context zero if it is waiting to start a flush.
@@ -1170,7 +1239,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (next.first_in_group) groups_[index].range_begin = groups_[index].state->size();
         end_of_range = next.last_in_group;
       }
-      count = filter_input = next.rows;
+      count = next.rows;
+      filter_input = next.rows - next.hidden;
       slice_ordinal = next.ordinal;
       slice_extent = count;
       end_of_group = next.last_in_group;
@@ -1480,11 +1550,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
       if (!plan_->aggregate) {
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
-        ordered_.Publish(slot, std::move(result));
-        if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
-          ordered_waiting_ = false;
-          wake_all = true;
-        }
+        const auto bytes = ahead_ && result ? FollowConsumer(slice_ordinal, *result) : 0;
+        ordered_.Publish(slot, std::move(result), bytes);
+        if (scan_ && !plan_->row_limit && TakeWaiting(DrainOrdered())) wake_all = true;
       }
       if (Page() && Page()->complete && !eof_ && groups_[index].state && groups_[index].state->size() >= Page()->rows)
         StopInput();
@@ -1531,7 +1599,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       return InvokeResult::Finished;
     }
-    local.scratch.query = &query;
+    PrepareScratch(local.scratch, query);
     auto& pending = ordered_.DirectSlot(index);
     if (pending) {
       std::lock_guard output_lock(output_->mutex);
@@ -1580,11 +1648,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       else work_phase.reset();
     }
     if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
-      scan->Input(next.rows);
-      if (output_->filter_op) scan->Output(next.rows);
+      scan->Input(next.rows - next.hidden);
+      if (output_->filter_op) scan->Output(next.rows - next.hidden);
     }
     if (next.status == ScanStatus::Skipped) {
-      if (output_->filter_op) output_->filter_op->Input(next.rows);
+      if (output_->filter_op) output_->filter_op->Input(next.rows - next.hidden);
       remaining -= std::min(remaining, next.rows);
       return InvokeResult::Ready;
     }
@@ -1605,7 +1673,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!next.rows || next.rows > remaining)
       throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
     uint64_t count = next.rows;
-    const uint64_t filter_input = next.rows;
+    const uint64_t filter_input = next.rows - next.hidden;
     std::span<const Column> columns = next.columns;
     Selection selection;
     std::optional<std::span<const uint32_t>> source_rows;
@@ -1812,11 +1880,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         held.apart = held.due = true;
       } else {
         ordered_.Reserve(slot, ordinal, extent);
-        ordered_.Publish(slot, std::move(batch));
+        const auto held_bytes = ahead_ && batch ? FollowConsumer(ordinal, *batch) : 0;
+        ordered_.Publish(slot, std::move(batch), held_bytes);
       }
     }
     if (pieces.empty()) held.due = held.apart = false;
-    bool wake = DrainOrdered() && std::exchange(ordered_waiting_, false);
+    bool wake = TakeWaiting(DrainOrdered());
     if (end_step) {
       --active_;
       // A step counts as a batch until it ends, so others can have waited for its room.
@@ -2034,7 +2103,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           reading_ = true;
           query.StartStreamRead([self = shared_from_this(), &query] {
             std::optional<Batch> batch;
-            try { batch = self->input_->source->Next(); }
+            try { batch = ReadSource(*self->input_->source, query); }
             catch (const EngineError& error) {
               if (error.code() != ErrorCode::Cancelled || !self->output_->stopped) throw;
             }
@@ -2071,6 +2140,86 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return work;
   }
 
+  // How far contexts read ahead in an ordered scan. The nearest rows come first, so that row groups
+  // are complete soon after their turn has come, and no context reads what the consumer may never want.
+  struct ReadAhead {
+    // A context can go on up to this many source rows after the last ones that are out.
+    uint64_t rows = 0, max_rows = UINT64_MAX / 4, max_bytes = 0;
+    // The consumer needs no source rows from here on.
+    uint64_t end = UINT64_MAX;
+    // The first rows among those that contexts want to read and that are too far ahead.
+    uint64_t wanted = UINT64_MAX;
+    // The rows and the size of the batches so far.
+    uint64_t seen_rows = 0, seen_bytes = 0;
+  };
+
+  // Whether the query has memory for more than it needs to get by. A collected result fills it up anyway.
+  bool HasRoom() const {
+    const auto& state = budget_->state();
+    return state->Available() >= state->limit / (collect_ ? 8 : 2);
+  }
+
+  // A slot for a context whose first one is taken, or SIZE_MAX if it has to wait. A collected
+  // result keeps all rows anyway, so contexts need not wait for each other.
+  size_t SlotAhead(size_t index, std::optional<uint64_t> next) {
+    if (next == ScanState::no_more_rows) {
+      // It only has to find out that it has finished, which takes no slot unless it holds rows back.
+      if (!held_) return index;
+      ordered_waiting_ = true;
+      return SIZE_MAX;
+    }
+    if (next && !collect_ && *next >= ordered_.next() + ahead_->rows) {
+      ahead_->wanted = std::min(ahead_->wanted, *next);
+      return SIZE_MAX;
+    }
+    const bool fits = HasRoom() && (collect_ || ordered_.waiting_bytes() < ahead_->max_bytes);
+    const auto slot = next && fits ? ordered_.SlotAhead(index) : SIZE_MAX;
+    if (slot == SIZE_MAX) ordered_waiting_ = true;
+    return slot;
+  }
+
+  static uint64_t BackingBytes(const Column& column) {
+    uint64_t bytes = column.values.capacity() + column.offsets.capacity() + column.validity.capacity();
+    if (column.children)
+      for (const auto& child : column.children->columns) bytes += BackingBytes(child);
+    return bytes;
+  }
+
+  // Notes the size of a batch, and returns it. Doubles the lead if the next rows find a consumer that has
+  // none left, while contexts wait because they are too far ahead. A consumer that is slower than the
+  // scan, or stops early, never gets there.
+  uint64_t FollowConsumer(uint64_t ordinal, const Batch& batch) {
+    if (collect_) return 0;
+    auto& ahead = *ahead_;
+    const auto columns = Columns(batch);
+    uint64_t bytes = columns.size() * sizeof(Column);
+    // Rows that a filter left can keep whole pages. All others share their pages with the batches around them.
+    for (size_t c = 0; c < columns.size(); ++c)
+      bytes += filtered_ ? BackingBytes(columns[c])
+                         : ColumnRangeBytes(plan_->schema.fields[c].type, columns[c], 0, batch.num_rows());
+    ahead.seen_bytes += bytes;
+    ahead.seen_rows += batch.num_rows();
+    if (ahead.wanted == UINT64_MAX || ordinal != ordered_.next() || !ordinal) return bytes;
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->batch) return bytes;
+    }
+    const auto fits = std::min(static_cast<double>(ahead.max_bytes) / std::max<uint64_t>(1, ahead.seen_bytes) *
+                               ahead.seen_rows, static_cast<double>(ahead.max_rows));
+    ahead.rows = std::max(ahead.rows, std::min(2 * ahead.rows, static_cast<uint64_t>(fits)));
+    return bytes;
+  }
+
+  // Whether contexts that wait for their turn can go on, now that the scan has got further. `drained` says
+  // that rows went out.
+  bool TakeWaiting(bool drained) {
+    const bool in_window = ahead_ && ahead_->wanted < ordered_.next() + ahead_->rows;
+    if (!in_window && !(drained && ordered_waiting_)) return false;
+    if (ahead_) ahead_->wanted = UINT64_MAX;
+    ordered_waiting_ = false;
+    return true;
+  }
+
   bool DrainOrdered() {
     bool drained = DrainReady();
     while (held_ && PushHeld()) DrainReady(), drained = true;
@@ -2085,7 +2234,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::optional<Batch> batch, current, received;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
-      if (output_->failed || (output_->Full() && !quota_met)) return drained;
+      if (output_->failed) return drained;
+      // A longer queue is for spare memory only.
+      if ((output_->Full() || (output_->batch && ahead_ && !output_->internal_sink && !HasRoom())) && !quota_met) {
+        // A caller wakes the contexts only if they say so. Consumers inside the query come here themselves.
+        if (!output_->internal_sink) output_->producer_blocked = true;
+        return drained;
+      }
       ProfileScope publish(output_->op);
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
@@ -3031,10 +3186,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     for (size_t c = 0; c < key_count + value_count; ++c) {
       const auto type = groups.plan.schema.fields[c].type;
       if (!type.has_byte_offsets() && (c < key_count || !type.is_nested())) continue;
-      // A nested type can hold a column with 32-bit offsets.
-      const uint64_t room = type.has_byte_offsets() && type.offset_width() == 8 ? UINT64_MAX : INT32_MAX;
-      if (c < key_count) keys.push_back({c, room});
-      else values.push_back({c - key_count, room});
+      // Also for 64-bit offsets: a list that becomes a key of such bytes can hold a column with 32-bit ones.
+      if (c < key_count) keys.push_back({c, INT32_MAX});
+      else values.push_back({c - key_count, INT32_MAX});
     }
     if (keys.empty() && values.empty()) return count;
     // Mostly even the longest key would fit in every row.
@@ -3931,13 +4085,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  bool collect_;
+  // Outlives locals_, whose kept results refer to it.
+  std::unique_ptr<const RepeatedParts> repeated_;
   size_t moment_bytes_per_group_ = 0;
   // What must stay free beside a table that takes more than its share, or zero.
   uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
-  bool has_decimal_sums_ = false, has_distinct_ = false;
+  bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }
@@ -3958,6 +4113,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   void SizeScalarState(Local& local) const {
     if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
     if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
+  }
+
+  // Adds rows that the scan has not read, because it knows all that the aggregates ask of them.
+  void AddSummary(Local& local, const ScanSummary& summary, uint64_t rows) {
+    SizeScalarState(local);
+    Accumulate(local.scratch, *plan_, summary.extremes, 0, 2, {}, local.accumulators, local.decimals);
+    // The two rows were counted as such. They stand for all.
+    for (size_t c = 0; c < plan_->values.size(); ++c) {
+      const auto& value = *plan_->values[c];
+      if (value.op == Op::CountRows) local.accumulators[c].count += rows - 2;
+      if (value.op != Op::Count) continue;
+      const auto column = value.left->column;
+      local.accumulators[c].count += summary.present[column] - (summary.extremes[column].validity.size() ? 0 : 2);
+    }
   }
   std::pmr::vector<Local> locals_;
   // Null unless the scan combines small batches, the first in any order and the second in order.
@@ -3990,7 +4159,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::pmr::vector<PayloadFilter> payload_filters_;
   // Slots per context for a filtered scan that feeds another stage.
   static constexpr std::size_t kScanAhead = 16;
-  const bool scan_ahead_, direct_unordered_;
+  const bool filtered_, scan_ahead_, direct_unordered_;
+  std::unique_ptr<ReadAhead> ahead_;
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
@@ -4019,6 +4189,16 @@ struct LazyPipeline {
 std::atomic<uint64_t>& OrderedBuildGroupRows() {
   static std::atomic<uint64_t> rows{1 << 18};
   return rows;
+}
+
+ReadAheadLimits& ReadAheadSettings() {
+  static ReadAheadLimits limits;
+  return limits;
+}
+
+uint64_t MaxReadAhead(size_t contexts, uint64_t limit) {
+  const auto& limits = ReadAheadSettings();
+  return limit / contexts >= limits.query_bytes ? contexts * limits.ahead_bytes : 0;
 }
 
 static Invocation Timed(ProfileSlot* slot, Invocation invoke) {
@@ -4107,6 +4287,20 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
   };
 }
 
+// What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
+static std::vector<SummaryNeed> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
+  if (!plan.aggregate || !plan.keys.empty() || !plan.predicates.empty() || projection.filtering ||
+      projection.outputs.empty() || !projection.byte_lengths.empty()) return {};
+  std::vector<SummaryNeed> needs(projection.outputs.size());
+  for (const auto& value : plan.values) {
+    if (value->op == Op::CountRows) continue;
+    if ((value->op != Op::Min && value->op != Op::Max && value->op != Op::Count) || value->left->op != Op::Column) return {};
+    auto& need = needs[value->left->column];
+    (value->op == Op::Count ? need.count : need.extremes) = true;
+  }
+  return needs;
+}
+
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
@@ -4133,9 +4327,11 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection.cutoff = cutoff;
     lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
+    input->scan->ProjectCodedText(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     lazy->projection.require_positions = bound->emit_row_position;
+    if (!filters) lazy->projection.summaries = SummariesFor(*bound, lazy->projection);
     plan = std::move(bound);
   }
   // Only this single-stage path owns the entire producer budget. A channel,
@@ -4243,6 +4439,14 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     std::optional<SharedReader> reader = {}) {
   if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
+  if (input->scan && !plan->predicates.empty()) {
+    // A condition that holds for every row needs no look at the rows.
+    auto rest = std::make_shared<BoundPlan>(*plan);
+    SplitScanConjunctions(*rest);
+    const auto count = rest->predicates.size();
+    input->scan->DropSettled(rest->predicates);
+    if (rest->predicates.size() < count) plan = std::move(rest);
+  }
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -4352,6 +4556,13 @@ std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   channel->profiler = profiler;
   channel->internal_sink = true;
   return channel;
+}
+// How many rows of its input a stage reads that does nothing but take the first ones, or UINT64_MAX.
+uint64_t FirstRowsRead(const BoundPlan& plan) {
+  if (!plan.row_limit || !plan.order.empty() || !plan.predicates.empty() || plan.aggregate || !plan.keys.empty() ||
+      plan.distinct != BoundPlan::Distinct::None || plan.ExtendsRows() || plan.single_row ||
+      *plan.row_limit > UINT64_MAX - plan.row_offset) return UINT64_MAX;
+  return *plan.row_limit + plan.row_offset;
 }
 bool CanFilterProbe(JoinType type) {
   return type == JoinType::Inner || type == JoinType::LeftSemi ||
@@ -5102,6 +5313,82 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
   return GroupPage{rows + offset, static_cast<uint32_t>(keys), complete};
 }
 
+// Computes a select list after a limit right above it, and so for the rows that are left. An error in another
+// row is not reported, as with any limit that stops its input. `plans` go from the consumer to the source.
+void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Schema& source) {
+  const auto is_column = [](const auto& value) { return value->op == Op::Column; };
+  // A file can give the length of a text without the text.
+  const auto is_length = [&](const auto& value) { return value->op == Op::ByteLength && is_column(value->left); };
+  const auto computed = [&](const auto& value) {
+    return !is_column(value) && !is_length(value) && value->op != Op::Literal && value->op != Op::TypedNull;
+  };
+  const auto plain = [](const BoundPlan& plan) {
+    return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.order.empty() && !plan.emit_row_position &&
+           plan.distinct == BoundPlan::Distinct::None;
+  };
+  for (size_t i = 0; i + 1 < plans.size();) {
+    const auto limit = plans[i], select = plans[i + 1];
+    if (!limit->row_limit || !plain(*limit) || !limit->predicates.empty() || !std::ranges::all_of(limit->values, is_column) ||
+        !plain(*select) || select->row_limit || std::ranges::none_of(select->values, computed) ||
+        // A filter computes the rows that pass without a copy of their columns. That is worth a batch of rows
+        // too many, if none of them can fail.
+        (!select->predicates.empty() && !limit->row_offset && *limit->row_limit >= 32768 &&
+         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value); }))) {
+      ++i;
+      continue;
+    }
+    // What the limit takes is the output of the stage before, or with a filter or at the source, which reads no
+    // more than it must, the columns and lengths that the select list needs.
+    const bool first = i + 2 == plans.size();
+    const auto& input = first ? source : plans[i + 2]->schema;
+    const bool direct = !first && select->predicates.empty() && !input.fields.empty();
+    BoundPlan rows{{{}, input.metadata}, {}, select->predicates};
+    rows.upstream = select->upstream;
+    const auto add = [&](const Field& field, std::shared_ptr<const BoundExpr> value) {
+      rows.schema.fields.push_back(field);
+      rows.values.push_back(std::move(value));
+      return rows.values.size() - 1;
+    };
+    std::vector<size_t> slots(input.fields.size(), SIZE_MAX), lengths(select->values.size(), SIZE_MAX);
+    for (size_t v = 0; v < select->values.size(); ++v) {
+      const auto& value = select->values[v];
+      if (!direct && is_length(value)) lengths[v] = add(select->schema.fields[v], value);
+      else VisitColumnRefs(*value, [&](size_t c) { slots[c] = 0; });
+    }
+    for (size_t c = 0; c < slots.size(); ++c) {
+      if (!direct && slots[c] == SIZE_MAX) continue;
+      const auto& field = input.fields[c];
+      slots[c] = add(field, std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}));
+    }
+    // Constants need no column, but the limit has to count rows.
+    if (rows.values.empty())
+      add({"", Type::Boolean, false, {}}, std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Boolean, false}));
+    auto page = rows;
+    page.predicates.clear();
+    if (!direct) {
+      page.upstream = std::make_shared<BoundPlan>(std::move(rows));
+      for (size_t c = 0; c < page.values.size(); ++c) {
+        const auto& field = page.schema.fields[c];
+        page.values[c] = std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c});
+      }
+    }
+    page.row_limit = limit->row_limit;
+    page.row_offset = limit->row_offset;
+    BoundPlan top{limit->schema};
+    for (const auto& value : limit->values) {
+      const auto v = value->column;
+      const auto& field = select->schema.fields[v];
+      top.values.push_back(lengths[v] == SIZE_MAX ? RemapColumns(select->values[v], [&](size_t c) { return slots[c]; }) :
+                           std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, lengths[v]}));
+    }
+    top.upstream = std::make_shared<BoundPlan>(std::move(page));
+    plans[i] = std::make_shared<BoundPlan>(std::move(top));
+    plans[i + 1] = plans[i]->upstream;
+    if (!direct) plans.insert(plans.begin() + i + 2, plans[i + 1]->upstream);
+    if (i) --i;  // Another limit can follow.
+  }
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -5109,12 +5396,19 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   CheckStack();
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
+  LimitBeforeSelect(plans, input->schema);
+  plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it.
   bool ordered = output->ordered_output;
-  std::vector<bool> stage_order;
+  // A limit stops its input early, unless a step in between needs all rows first.
+  bool stops = output->may_stop;
+  std::vector<bool> stage_order, stage_stops;
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
+    stage_stops.push_back(stops);
+    if (stage->aggregate || stage->single_row || !stage->order.empty()) stops = false;
+    else if (stage->row_limit) stops = true;
     if (stage->row_limit || stage->single_row || stage->ExtendsRows() || !stage->order.empty()) ordered = true;
     else if (stage->aggregate) ordered = false;
   }
@@ -5154,6 +5448,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
       auto child = projection ? Channel(output->profiler) : branch.channel;
+      child->may_stop = stops || quota;
       AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit, {}, spill_enabled);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
@@ -5216,6 +5511,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
+    joined->may_stop = stops;
+    // These need all probe rows before their first result.
+    left->may_stop = stops && join->type != JoinType::RightSemi && join->type != JoinType::RightAnti;
     // Among rows with the same time, the order decides which one an as-of join takes.
     right->ordered_output = ordered || join->asof || KeepsBuildOrder(*join);
     right->accepts_gathered = !right->ordered_output;
@@ -5283,7 +5581,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       const auto limit_it = std::next(next);
       const bool last = *limit_it == plan;
       auto destination = last ? output : Channel(output->profiler);
-      if (!last) destination->ordered_output = stage_order[std::distance(limit_it, plans.rend()) - 1];
+      if (!last) {
+        destination->ordered_output = stage_order[std::distance(limit_it, plans.rend()) - 1];
+        destination->may_stop = stage_stops[std::distance(limit_it, plans.rend()) - 1];
+      }
       if (TryAppendLateTopK(stages, begin, input, stage, *next, *limit_it,
                             destination, last && collect, contexts, limit, filters, spill_enabled)) {
         it = limit_it;
@@ -5309,7 +5610,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
       destination->accepts_gathered = next != plans.rend() && (*next)->aggregate;
+      if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
       if (next != plans.rend() && (*next)->window && !stage->order.empty() && !stage->row_limit)
         destination->totals = WindowTotals::For(stage->schema, *next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))

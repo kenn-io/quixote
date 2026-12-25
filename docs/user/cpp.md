@@ -72,10 +72,12 @@ the query uses them.
   `Query::Join` takes the right query, two key lists, a `JoinType`, an optional
   filter and a suffix for duplicate names; use `JoinType::Right` or
   `JoinType::Full` for right or full outer joins, and empty key lists for
-  `JoinType::Cross`. Sort with `query.Sort({{"key"}, {"total", true}})` (here,
-  ascending `key` then descending `total`). Call `Collect()` for a table or
-  `Stream()` for a move-only cursor; both accept `ExecutionOptions` with
-  `memory_limit` and `max_contexts`.
+  `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
+  instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
+  See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
+  Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
+  descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
+  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
 
 ## Read your own data source
 
@@ -291,6 +293,85 @@ before the callback:
 std::stop_source source;
 const auto follow = context.cancel().OnCancel([&] { source.request_stop(); });
 ```
+
+## Call your own table function
+
+This feature is experimental and can still change.
+
+`Session::RegisterTableFunction` lets SQL call a function of your application in
+`FROM`. You give its name, the names and types of its parameters, and a `bind`
+function that returns the rows of a call as a query.
+
+```cpp
+--8<-- "examples/cpp/table_function.cc"
+```
+
+The program prints `total=47055`, `pairs=3`, and an error, because there is no
+series with the name `roots`:
+
+- The name of the series is a text. It decides which columns the call has.
+- An `EngineError` with `ErrorCode::Invalid` tells the user what is wrong with an
+  argument. The example checks the name and the size of `stop`.
+- `context.cancel()` ends the wait for a server if the statement is cancelled.
+
+The details:
+
+- **What to return.** A query of `context.session()`, such as one from
+  `FromSource(schema, open)`. The columns can depend on the arguments. From there the
+  call is a table like any other: you can filter it, join it and use it in a subquery
+  or in `INSERT`. `AS t` names the table and `AS t(a, b)` also its columns.
+- **When it runs.** `bind` runs while a statement is planned, and again when you plan the
+  same text again. `EXPLAIN` and `LIMIT 0` run `bind` too, but do not open the source. A
+  planned query that you run twice calls `open` twice and `bind` no more. If `bind`
+  returned a query over a single `BatchSource`, it can run only once.
+- **The rows.** All that [Read your own data source](#read-your-own-data-source) says about
+  `open` and the source holds here too.
+- **Equal calls.** Calls with equal arguments in one statement are one call: `bind`
+  runs once, and all of them read the same rows. The values must be exactly the same,
+  however SQL writes them: `2` and `1 + 1` are. As with a catalog table that a query
+  reads twice, Quixote can then keep all rows of the call in memory, and they count toward
+  the memory limit.
+- **Arguments.** `call["stop"]` and `call.arguments()[0]` give a `Value` of the type that
+  you registered. Read whole numbers with `as_int64()` or `as_uint64()`, a `REAL` or
+  `DOUBLE` with `as_double()`, a `DECIMAL` with `as_decimal()`, text and binary with
+  `as_string()`, and a `BOOLEAN` with `as_bool()`. These fail for NULL, so ask `is_null()`
+  first. `as_int64()` also reads dates, times and timestamps, in the unit of the type: a
+  `Date32` counts days and a `Date64` milliseconds. `ToString()` works for every type. A
+  copy of `call` can outlive the statement.
+- **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or
+  `current_date - 7`. Computing one argument can take up to 16 MiB of memory.
+- **Numbers of another type.** A value of a type for whole numbers becomes any type for
+  numbers that holds it exactly. So `100` fits an `INTEGER` parameter, `3000000000` does
+  not, and `9007199254740993` does not fit a `DOUBLE`. A `DECIMAL`, `REAL` or `DOUBLE`
+  becomes the nearest `REAL` or `DOUBLE`, as in a `CAST`. So `0.1` works, and a `DOUBLE`
+  for a `REAL` parameter loses digits without an error. A number with a decimal point,
+  such as `16777217.0`, is a `DECIMAL`. For a `DECIMAL` parameter it is an error if a
+  digit would be lost, and a `REAL` or `DOUBLE` always needs a `CAST`.
+- **Other types.** These need no `CAST`: a `DATE` for a `TIMESTAMP`, unless the type of the
+  date is `DATE64` and the timestamp counts whole seconds; a timestamp without a
+  time zone, as UTC, for one with a zone; timestamps and times for a finer unit; and text
+  or binary for its large type and back. A quoted date, time, timestamp, `DECIMAL`,
+  `BOOLEAN` or `BLOB` works too, if nothing of it is lost. `'2024-02-29 12:34:56'` for a
+  `DATE` is an error. Everything else needs a `CAST`.
+- **What it cannot pass yet.** Columns of another table, subqueries, and arguments by
+  name. A parameter cannot be a list, a struct or a map. A persistent view cannot call the
+  function, but a temporary view can.
+- **Threads.** `bind` runs on the thread that called `Sql` or `Execute`, and several
+  threads can call it at once. It may wait and may use the session. If it plans SQL that
+  makes the same call again, that statement fails with "cyclic call of table function".
+- **Cancelling.** This works as for the lookup of a table: `context.cancel()` tells `bind`
+  to give up. See [Cancel a lookup that waits](#cancel-a-lookup-that-waits). Do not use this
+  token in `open` or in the source: it can end with the planning. A query that is cancelled
+  while it runs calls `RequestCancel()` of its source, as for any table.
+- **Errors.** An exception from `bind` reaches the caller unchanged, unless the statement
+  was cancelled. Then the statement says that.
+- **Names.** The rules are those of [scalar functions](#call-your-own-function): use a
+  prefix, such as `acme_`. One name can stand for a scalar and a table function.
+- **Lifetime.** `UnregisterTableFunction(name)`, a new registration of the name and
+  `Session::Close()` make the session drop the function. Queries that are already planned
+  keep working, except after `Close()`. None of these waits for a `bind` that runs on
+  another thread. Do not keep the session in `bind`: `context.session()` gives it to you,
+  and one function can then serve several sessions. `context` ends when `bind` returns.
 
 ## Call your own function
 

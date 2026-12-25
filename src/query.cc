@@ -4,11 +4,14 @@
 #include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
+#include "utf8.h"
 #include "timeseries/asof_join.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
+#include <ranges>
 #include <span>
+#include <unordered_map>
 
 namespace quixote::detail {
 Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
@@ -81,14 +84,135 @@ struct StreamData {
   std::shared_ptr<CancelTarget> cancel = std::make_shared<CancelTarget>();
 };
 
+namespace {
+uint64_t Plus(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+uint64_t Times(uint64_t a, uint64_t b) {
+  uint64_t product;
+  return __builtin_mul_overflow(a, b, &product) ? UINT64_MAX : product;
+}
+
+// What a query over tables can give its threads to do, at most.
+class RowLimits {
+ public:
+  explicit RowLimits(size_t contexts) : contexts_(contexts) {}
+  struct Limits {
+    uint64_t rows, most;  // that a part gives, and that any step inside it gives or tests
+    // Into how many pieces the work is divided. A bound for rows is a bad measure for threads: 3,000 by 3,000
+    // rows can become 9 million, but the join hands out its left side in pieces of 4,096 rows, so one thread
+    // does it all. 63 others that look for work made that six times slower.
+    uint64_t pieces;
+    uint64_t texts;  // batches that are work for a thread of their own, however few rows they have
+  };
+  // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
+  // not known here, and a function of the host may wait, so that other threads have to go on.
+  std::optional<Limits> Of(const Input& input, const BoundPlan& plan) {
+    CheckStack();
+    // A plan can read one part many times. Counting must not take longer than the threads save.
+    if (!parts_left_) return {};
+    --parts_left_;
+    Limits out{};
+    if (input.table) {
+      out.rows = input.table->num_rows();
+      out.pieces = Pieces(out.rows, 4096);
+      const auto texts = Texts(*input.table);
+      if (!texts) return {};
+      out.texts = *texts;
+    } else if (input.join) {
+      const auto left = Of(*input.join->left.input, *input.join->left.plan);
+      if (!left) return {};
+      const auto right = Of(*input.join->right.input, *input.join->right.plan);
+      if (!right) return {};
+      out = Join(*input.join, *left, *right);
+    } else if (input.set_op) {
+      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
+      if (!left) return {};
+      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
+      if (!right) return {};
+      out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces),
+             Plus(left->texts, right->texts)};
+    } else {
+      return {};
+    }
+    // No step gives more rows than it reads, but an aggregate without keys gives one row for none, and so does
+    // a subquery that stands for a value. From the last step to the first:
+    uint64_t above = UINT64_MAX;
+    bool one = false, sorts = false;
+    for (auto stage = &plan; stage; stage = stage->upstream.get()) {
+      if (stage->call) return {};
+      sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
+      if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
+      one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
+    }
+    out.most = std::max({out.most, out.rows, uint64_t{one}});
+    // Sorts and windows divide the rows that a join gives, which can be many more than it read. Most joins
+    // give far fewer than they could, so this is not worth all threads. Groups of these rows are few.
+    if (sorts) out.pieces = std::max(out.pieces, std::min(Times(out.pieces, 4), Pieces(out.rows, kRowsPerContext)));
+    out.rows = std::min(one ? 1 : out.rows, above);
+    return out;
+  }
+
+ private:
+  static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
+  // The offsets tell how much text a batch has, without reading it. But a table can have very many batches,
+  // and a query may need only the first one.
+  std::optional<uint64_t> Texts(const Table& table) {
+    const auto& fields = table.schema().fields;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (!fields[i].type.has_byte_offsets()) continue;
+      for (const auto& batch : table.batches()) {
+        if (bytes / kTextPerContext >= contexts_) break;
+        if (!batches_left_) return {};
+        --batches_left_;
+        if (!batch.num_rows()) continue;
+        const auto& column = Columns(batch)[i];
+        bytes += StringOffset(column, column.offset + batch.num_rows()) - StringOffset(column, column.offset);
+      }
+    }
+    return std::min<uint64_t>(table.batches().size(), bytes / kTextPerContext);
+  }
+  static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
+    const auto pairs = Times(left.rows, right.rows);
+    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
+    switch (join.type) {
+      case JoinType::Inner: case JoinType::Cross: break;
+      case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
+      case JoinType::Right: out.rows = std::max(pairs, right.rows); break;
+      case JoinType::Full: out.rows = std::max(pairs, Plus(left.rows, right.rows)); break;
+      case JoinType::LeftSemi: case JoinType::LeftAnti: out.rows = left.rows; break;
+      case JoinType::RightSemi: case JoinType::RightAnti: out.rows = right.rows; break;
+    }
+    if (join.filter) {
+      // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
+      out.most = std::max(out.most, pairs);
+      out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
+    }
+    return out;
+  }
+  size_t contexts_, parts_left_ = 4096, batches_left_ = 1024;
+};
+}  // namespace
+
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");
-  if (data.input->table) {
-    const auto rows = data.input->table->num_rows();
-    contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / 32768 + (rows % 32768 != 0)));
+  if (contexts == 1) return contexts;
+  const auto enough = [&](uint64_t rows, uint64_t rows_per_context) {
+    return std::min<uint64_t>(contexts, std::max<uint64_t>(1, rows / rows_per_context + (rows % rows_per_context != 0)));
+  };
+  if (data.input->table) return enough(data.input->table->num_rows(), kRowsPerContext);
+  if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
+    const uint64_t all = contexts, rows_per_context = RowsPerContext();
+    // Tests want contexts that race, also those that find nothing to do.
+    if (rows_per_context == kRowsPerContext) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
+    return std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
   }
   return contexts;
+}
+
+std::atomic<uint64_t>& RowsPerContext() {
+  static std::atomic<uint64_t> rows = kRowsPerContext;
+  return rows;
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
@@ -197,6 +321,14 @@ Query detail::QueryAccess::Nullable(const Query& query) {
     return out;
   }));
 }
+Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
+  return Query(QueryData::Derive(query.data_, [schema = std::move(schema)](const auto& plan) {
+    auto out = BindInput(plan.schema);
+    out.schema = schema;
+    out.upstream = std::make_shared<BoundPlan>(plan);
+    return out;
+  }));
+}
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;
   auto data = std::make_shared<QueryData>(*query.data_);
@@ -216,13 +348,20 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   const auto& fields = other.schema().fields;
   if (schema.fields.size() != fields.size())
     throw EngineError(ErrorCode::Invalid, "set operation inputs must have the same column count");
+  bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
-    if (kind != SetKind::UnionAll && field.type.is_nested())
-      throw EngineError(ErrorCode::Type, "nested set comparison keys are unsupported");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
     field.nullable |= fields[i].nullable;
+    nested = nested || field.type.is_nested();
+  }
+  if (nested && kind != SetKind::UnionAll) {
+    const auto encode = [](const Query& query) { return Query(QueryData::Derive(query.data_, BindNestedKeys)); };
+    const auto keys = SetOperation(encode(left), encode(other), kind);
+    return Query(QueryData::Derive(keys.data_, [types = NestedTypes(schema)](const auto& plan) {
+      return BindNestedValues(plan, types);
+    }));
   }
   auto branches = std::make_shared<detail::SetPlan>(
       JoinChild{data->input, data->plan}, JoinChild{other.data_->input, other.data_->plan}, kind);
@@ -329,82 +468,135 @@ Query Query::Sort(std::vector<SortKey> keys) const {
 const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
 namespace {
-std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
+// Writes a plan as text. A part with several readers stands in the text once for each of them. If parts
+// inside it have several readers too, that multiplies. So a join, set operation or recursion that would
+// stand there more than eight times has a number, and only the first place shows its inputs.
+class PlanText {
+ public:
+  std::string Write(const detail::QueryData& query) {
+    const Part root{query.input.get(), query.plan.get()};
+    Visit(*root.input);
+    places_[root.input] = 1;
+    for (const auto* input : std::views::reverse(order_)) {
+      const auto places = places_.at(input);
+      if (places > kMostPlaces) numbers_.emplace(input, 0);
+      for (const auto& below : Inputs(*input))
+        if (const auto it = places_.find(below.input); it != places_.end())
+          it->second = std::min(kMostPlaces + 1, it->second + (places > kMostPlaces ? 1 : places));
+    }
+    Write(root);
+    return std::move(text_);
+  }
+
+ private:
+  static constexpr size_t kMostPlaces = 8;
+  struct Part {
+    const detail::Input* input;
+    const detail::BoundPlan* plan;
+  };
+  static std::vector<Part> Inputs(const detail::Input& input) {
+    const auto parts = [](const detail::JoinChild& a, const detail::JoinChild& b) {
+      return std::vector<Part>{{a.input.get(), a.plan.get()}, {b.input.get(), b.plan.get()}};
+    };
+    if (input.set_op) return parts(input.set_op->left, input.set_op->right);
+    if (input.join) return parts(input.join->left, input.join->right);
+    if (input.iterate) return parts(input.iterate->seed, {input.iterate->step->input, input.iterate->step->plan});
+    return {};
+  }
+  static std::string_view Name(const detail::Input& input) {
+    if (input.set_op) {
+      constexpr std::string_view names[] = {"union all", "Intersect", "IntersectAll", "Except", "ExceptAll"};
+      return names[static_cast<size_t>(input.set_op->kind)];
+    }
+    if (input.join) {
+      if (input.join->asof) return input.join->asof->forward ? "forward as-of join" : "as-of join";
+      constexpr std::string_view names[] = {"inner join", "left join", "semi join", "anti join", "cross join",
+                                            "right join", "full join", "right semi join", "right anti join"};
+      return names[static_cast<unsigned>(input.join->type)];
+    }
+    if (input.iterate) return input.iterate->distinct ? "recursive union" : "recursive union all";
+    return input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
+  }
+  void Visit(const detail::Input& input) {
+    detail::CheckStack();
+    const auto inputs = Inputs(input);
+    if (inputs.empty() || !places_.try_emplace(&input).second) return;
+    for (const auto& below : inputs) Visit(*below.input);
+    order_.push_back(&input);
+  }
+  void Write(const Part& part);
+
+  std::unordered_map<const detail::Input*, size_t> places_, numbers_;
+  std::vector<const detail::Input*> order_;  // each one after its inputs
+  size_t last_number_ = 0;
+  std::string text_;
+};
+
+void PlanText::Write(const Part& part) {
   detail::CheckStack();
-  std::string result;
-  if (input.set_op) {
-    const auto& [left, right, kind] = *input.set_op;
-    constexpr std::string_view names[] = {"union all", "Intersect", "IntersectAll", "Except", "ExceptAll"};
-    result = std::string(names[static_cast<size_t>(kind)]) + " (" + ExplainPlan(*left.input, *left.plan) + ", " +
-             ExplainPlan(*right.input, *right.plan) + ")";
-  } else if (input.join) {
-    const auto& join = *input.join;
-    constexpr std::string_view kinds[] = {
-        "inner", "left", "semi", "anti", "cross", "right", "full", "right semi", "right anti"};
-    if (join.asof) result = join.asof->forward ? "forward as-of" : "as-of";
-    else result = kinds[static_cast<unsigned>(join.type)];
-    result += " join (";
-    result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
-    result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
-  } else if (input.iterate) {
-    const auto& recursion = *input.iterate;
-    result = std::string(recursion.distinct ? "recursive union (" : "recursive union all (") +
-             ExplainPlan(*recursion.seed.input, *recursion.seed.plan) + ", " +
-             ExplainPlan(*recursion.step->input, *recursion.step->plan) + ")";
-  } else {
-    result = input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
+  text_ += Name(*part.input);
+  const auto number = numbers_.find(part.input);
+  const bool known = number != numbers_.end() && number->second;
+  if (number != numbers_.end()) {
+    if (!known) number->second = ++last_number_;
+    text_ += " #" + std::to_string(number->second);
+  }
+  if (const auto inputs = Inputs(*part.input); !inputs.empty() && !known) {
+    text_ += " (";
+    Write(inputs[0]);
+    text_ += ", ";
+    Write(inputs[1]);
+    text_ += ")";
   }
   std::vector<const detail::BoundPlan*> stages;
-  for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
+  for (auto stage = part.plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
   for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
     const auto& stage = **it;
     if (stage.window) {
-      result += " -> window";
+      text_ += " -> window";
       continue;
     }
     if (stage.call) {
-      result += " -> call " + stage.call->function->name;
+      text_ += " -> call " + stage.call->function->name;
       continue;
     }
     if (stage.single_row) {
-      result += " -> single row";
+      text_ += " -> single row";
       continue;
     }
     if (!stage.order.empty()) {
-      result += " -> sort [";
+      text_ += " -> sort [";
       for (std::size_t i = 0; i < stage.order.size(); ++i) {
         const auto& key = stage.order[i];
-        if (i) result += ", ";
-        result += stage.schema.fields[key.column].name;
-        result += key.descending ? " desc" : " asc";
-        result += key.nulls_first ? " nulls first" : " nulls last";
+        if (i) text_ += ", ";
+        text_ += stage.schema.fields[key.column].name;
+        text_ += key.descending ? " desc" : " asc";
+        text_ += key.nulls_first ? " nulls first" : " nulls last";
       }
-      result += "]";
+      text_ += "]";
       continue;
     }
     if (stage.row_limit) {
-      result += " -> limit " + std::to_string(*stage.row_limit);
-      if (stage.row_offset) result += " offset " + std::to_string(stage.row_offset);
+      text_ += " -> limit " + std::to_string(*stage.row_limit);
+      if (stage.row_offset) text_ += " offset " + std::to_string(stage.row_offset);
       continue;
     }
-    if (!stage.predicates.empty()) result += " -> filter";
-    result += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
+    if (!stage.predicates.empty()) text_ += " -> filter";
+    text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
     // A group lists its keys, then the values it computes for each group.
     const auto keys = stage.distinct == detail::BoundPlan::Distinct::Rows ? 0 : stage.keys.size();
     for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) {
-      if (i != 0) result += keys && i == keys ? "; " : ", ";
-      result += stage.schema.fields[i].name;
+      if (i != 0) text_ += keys && i == keys ? "; " : ", ";
+      text_ += stage.schema.fields[i].name;
     }
-    result += "]";
+    text_ += "]";
   }
-  return result;
 }
-
 }  // namespace
 
-std::string Query::Explain() const { return ExplainPlan(*data_->input, *data_->plan); }
+std::string Query::Explain() const { return PlanText().Write(*data_); }
 
 Table Query::Collect(ExecutionOptions options) const {
   return detail::QueryAccess::StartCollect(*this, options).Finish();
@@ -443,17 +635,20 @@ std::optional<Batch> ResultStream::Next() {
   std::optional<Batch> result;
   try {
     auto& output = *data_->output;
+    bool wake = true;
     {
       std::unique_lock lock(output.mutex);
       output.changed.wait(lock, [&] { return output.failed || output.finished || output.batch.has_value(); });
       if (!output.failed && output.batch) {
         data_->query->TransferOutput(*output.batch);
-        result = std::move(output.batch);
-        output.batch.reset();
+        result = output.TakeBatch();
+        // A longer queue is filled again when half of it is free.
+        if (output.max_buffered > 1)
+          wake = output.Count() <= output.max_buffered / 2 && std::exchange(output.producer_blocked, false);
       }
     }
     if (result) {
-      data_->query->Wake();
+      if (wake) data_->query->Wake();
     } else {
       data_->query->Wait();
       data_->eof = true;
@@ -519,12 +714,22 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     output->op->Parent(writer);
   }
   if (output->producer_bound) {
+    auto& bound = *output->producer_bound;
     const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
-    if (count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
-        overlap.working_bytes(*output->producer_bound, count, limit) < limit - output->producer_bound->working_bytes)
+    const auto overlaps = [&](uint64_t producer_bytes) {
+      return producer_bytes < limit && count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
+             overlap.working_bytes(bound, count, limit) < limit - producer_bytes;
+    };
+    // What a scan reads ahead takes memory too. If there is not enough for both, a second row group goes first.
+    const auto ahead = MaxReadAhead(producers, limit), with_ahead = bound.working_bytes + ahead;
+    const bool two_groups = overlaps(bound.working_bytes);
+    output->ahead_bytes = (two_groups ? overlaps(with_ahead) : with_ahead < limit / 2) ? ahead : 0;
+    if (two_groups) {
       preparations = count;
-    else
+      bound.working_bytes += output->ahead_bytes;
+    } else {
       output->producer_bound.reset();
+    }
   }
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();

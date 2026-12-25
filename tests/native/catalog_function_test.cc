@@ -16,6 +16,9 @@
 #include <thread>
 #include <vector>
 
+#if defined(__GLIBC__)
+#include <pthread.h>
+#endif
 #include "active_statement.h"
 #include "array_fixture.h"
 #include "failing_new.h"
@@ -479,6 +482,17 @@ void CyclesAreReported() {
   };
   f.session.RegisterCatalog("renewed", renewing);
   FAILS_WITH("cyclic", f.session.Sql("SELECT * FROM renewed.s.t"));
+  // A catalog that always needs another table does not overflow the stack, neither on the way in nor when the
+  // error passes through all the lookups.
+  f.session.RegisterCatalog("endless", [&](const auto& context, auto, std::string_view table) -> std::optional<Query> {
+    return context.session().Sql("SELECT * FROM endless.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
+  });
+  FAILS_WITH("nest", f.session.Sql("SELECT * FROM endless.s.t0"));
+  f.session.RegisterCatalog("executes", [&](const auto&, auto, std::string_view table) -> std::optional<Query> {
+    (void)f.session.Execute("SELECT * FROM executes.s.t" + std::to_string(std::stoll(std::string(table.substr(1))) + 1));
+    return {};
+  });
+  FAILS_WITH("nest", f.session.Sql("SELECT * FROM executes.s.t0"));
   // The same name in another session is another table.
   Session other(f.runtime, 16 << 20);
   other.RegisterCatalog("feedback", [&](const auto&, auto, auto) { return other.FromTable(Reviews({1, 2}, {1, 2})); });
@@ -514,6 +528,25 @@ void CancelReachesAWaitingLookup() {
 }
 
 // The host may answer, fail or not know the table. Once it was told to stop, the statement was cancelled.
+// glibc ends a thread by unwinding its stack. That is no exception, and C++ ends the process if a handler keeps it.
+// Python before 3.14 ends its threads this way when it shuts down.
+void ALookupCanEndItsThread() {
+#if defined(__GLIBC__)
+  Fixture f;
+  f.session.RegisterCatalog("ends", [](const auto&, auto, auto) -> std::optional<Query> { pthread_exit(nullptr); });
+  for (void* (*run)(void*) : {
+           +[](void* session) -> void* { (void)static_cast<Session*>(session)->Sql("WITH a AS (SELECT * FROM ends.s.t) SELECT * FROM a"); return session; },
+           +[](void* session) -> void* { (void)static_cast<Session*>(session)->Execute("SELECT * FROM ends.s.t"); return session; }}) {
+    pthread_t thread;
+    void* result = &f;
+    CHECK(pthread_create(&thread, nullptr, run, &f.session) == 0 && pthread_join(thread, &result) == 0);
+    CHECK(result == nullptr);  // It never came back from the lookup.
+  }
+  f.session.Cancel();  // finds no statement of the ended threads
+  CHECK(f.Run("SELECT count(*) FROM feedback.public.reviews") == Cells{3});
+#endif
+}
+
 void NothingCountsAfterCancel() {
   Fixture f;
   const std::function<std::optional<Query>()> endings[]{
@@ -867,6 +900,43 @@ void ACancelNeedsNoMemory() {
     FailNewAfter(-1);
     CHECK(code == ErrorCode::Cancelled);
   }
+}
+
+// The same goes for a query that runs. The thread that cancels has no memory left.
+void CancellingAQueryNeedsNoMemory() {
+  Fixture f;
+  const auto source = std::make_shared<HeldSource>(true);
+  Planning running([&] { (void)f.session.FromSource(source).Collect(); });
+  source->entered.wait();
+  FailNewAfter(0);
+  f.session.Cancel();
+  FailNewAfter(-1);
+  CHECK(running.Join() == ErrorCode::Cancelled);
+}
+
+// Whenever a cancel comes, a statement ends with the error of the host or as cancelled, and its token says the
+// same. The host can keep the token for work that it still has to stop.
+void TheErrorAgreesWithTheToken() {
+  Fixture f;
+  std::optional<CancelToken> kept;  // of this statement, if it got as far as asking
+  f.session.RegisterCatalog("remote", [&](const auto& context, auto, auto) -> std::optional<Query> {
+    kept = context.cancel();
+    throw ProviderError("no such table there");
+  });
+  std::atomic<bool> over{false};
+  std::thread canceller([&] { while (!over) f.session.Cancel(); });
+  int differ = 0;
+  for (int run = 0; run < 4000; ++run) {
+    bool cancelled = false;
+    kept.reset();
+    try { f.session.Execute("SELECT * FROM remote.s.t"); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+    catch (const ProviderError&) {}
+    differ += kept && cancelled != kept->cancelled();
+  }
+  over = true;
+  canceller.join();
+  if (differ) throw std::runtime_error("different in " + std::to_string(differ) + " runs");
 }
 
 // A statement that only reads decides at its end whether it was cancelled, also if planning ends with an
@@ -1243,12 +1313,14 @@ int main() {
       {"registration", RegistrationRules},                {"lifetime", FunctionsLiveInTheSessionAlone},
       {"no lock", LookupsHoldNoLock},                     {"cycles", CyclesAreReported},
       {"cancel", CancelReachesAWaitingLookup},            {"after cancel", NothingCountsAfterCancel},
+      {"ended thread", ALookupCanEndItsThread},
       {"close", CloseReachesAWaitingLookup},              {"tokens", EachStatementHasItsOwnToken},
       {"other session", CancelReachesAQueryOfAnotherSession},
       {"cancel decides", CancelDecidesBeforeItTells},     {"cancel between steps", CancelBetweenTheStepsOfAStatement},
       {"cancel at any time", CancelAtAnyTime},            {"other lookups", CancelReachesTheOtherLookups},
       {"reads end", TheEndDecidesForReads},               {"first error", AQueryKeepsItsFirstError},
       {"after a cancel", WhatFollowsACancelIsNotHit},     {"no memory", ACancelNeedsNoMemory},
+      {"query without memory", CancellingAQueryNeedsNoMemory}, {"error and token", TheErrorAgreesWithTheToken},
       {"closed", ClosedSessionsStartNoStatement},
       {"objects", CatalogsAreObjects},                    {"script", CancelBetweenTwoStatementsOfAScript},
       {"script stops", ACancelledScriptChangesNothingMore}, {"nested knows", ANestedStatementKnowsBeforeItIsTold},
