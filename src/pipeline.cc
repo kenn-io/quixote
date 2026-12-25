@@ -17,6 +17,7 @@
 #include "group_choice.h"
 #include "distinct_group.h"
 #include "radix_group.h"
+#include "spent_rows.h"
 #include "spill.h"
 #include "utf8.h"
 #include "string_ops_view.h"
@@ -883,31 +884,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
-      FreeSpent(query);
+      spent_.Free(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
   }
 
-  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
-  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
-  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
-  void Spend(std::optional<Batch>& batch) {
-    if (batch && IsForeign(*batch, *budget_)) {
-      spent_.push_back(*batch);
-      has_spent_.store(true, std::memory_order_relaxed);
-    }
-    batch.reset();
-  }
-  void FreeSpent(QueryState& query) {
-    if (!has_spent_.load(std::memory_order_relaxed)) return;
-    std::vector<Batch> spent;
-    {
-      std::lock_guard lock(mutex_);
-      spent.swap(spent_);
-      has_spent_.store(false, std::memory_order_relaxed);
-    }
-    query.Wake();
-  }
+  // Drops a batch while mutex_ is held.
+  void Spend(std::optional<Batch>& batch) { spent_.Take(batch, *budget_); }
 
   // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
   // the merge and others not. The query then fails, but contexts that wait for the lock get it before
@@ -4211,8 +4194,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
-  std::vector<Batch> spent_;  // See Spend.
-  std::atomic<bool> has_spent_{false};
+  SpentRows spent_;
 };
 struct LazyPipeline {
   std::mutex mutex;

@@ -10,6 +10,7 @@
 #include "group_hash.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
+#include "spent_rows.h"
 #include "spill.h"
 #include "swiss_table.h"
 #include "text_hash.h"
@@ -1217,10 +1218,17 @@ Column CopyStringRun(const std::shared_ptr<QueryBudget>& budget, const Column& c
 
 class BuildStore {
  public:
-  BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
-      : integer_(plan, r), plan_(plan), batches_(r), views_(r), widths_(r), key_columns_(r),
+  BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r, SpentRows* spent = nullptr)
+      : integer_(plan, r), plan_(plan), spent_(spent), batches_(r), views_(r), widths_(r), key_columns_(r),
         rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
+
+  // Before the store goes: its rows of the application go at the end of the step.
+  void SpendRows(const QueryBudget& budget) {
+    if (!spent_) return;
+    spent_->Take(batches_, budget);
+    for (const auto& column : key_columns_) spent_->Take(column, budget);
+  }
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
     size_t rows = 0, valid_rows = 0;
@@ -2041,6 +2049,7 @@ class BuildStore {
           : CopyStringRun(budget, col, 0, rows);
       if (!key_columns_.empty()) {
         auto& kept = key_columns_[batch * plan_.right_keys.size() + k];
+        if (spent_) spent_->Take(kept, *budget);
         kept = std::move(copy);
         if (SingleStringKey()) views_[batch] = PayloadView(kept);
         continue;
@@ -2050,6 +2059,7 @@ class BuildStore {
       owned[c] = std::move(copy);
     }
     if (owned.empty()) return;
+    if (spent_) spent_->Take(std::span(&batches_[batch], 1), *budget);
     batches_[batch] = MakeSinkBatch(budget, batches_[batch].schema(), rows, owned);
     for (const auto c : plan_.right_keys)
       views_[batch * owned.size() + c] = PayloadView(Columns(batches_[batch])[c]);
@@ -2253,6 +2263,7 @@ class BuildStore {
 
   IntegerIndex integer_;
   const JoinPlan& plan_;
+  SpentRows* const spent_;  // For rows of the application, if there can be some.
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<PayloadView> views_;
   std::pmr::vector<uint8_t> widths_;
@@ -2338,8 +2349,9 @@ class GraceJoin {
     uint8_t depth = 0;
   };
  public:
-  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts)
-      : plan_(plan), budget_(budget), r_(r),
+  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r, size_t contexts,
+            SpentRows& spent)
+      : plan_(plan), budget_(budget), r_(r), spent_(spent),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
         buffer_(r), flush_(r), matches_(r), others_(r), emitted_(r), parts_(r),
@@ -2459,6 +2471,7 @@ class GraceJoin {
       build_eof_ = true;
       if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
+    spent_.Take(batch, *budget_);
     q.Wake();
     return InvokeResult::Ready;
   }
@@ -2512,6 +2525,7 @@ class GraceJoin {
       }
       if (!batch) probe_eof_ = true;
       else if (batch->num_rows()) staged_.push_back(*batch);
+      spent_.Take(batch, *budget_);
       q.Wake();
       return InvokeResult::Ready;
     }
@@ -2735,6 +2749,8 @@ class GraceJoin {
     auto slice = MakeSinkBatch(budget_, batch.schema(), n, columns);
     input_offset_ += n;
     if (input_offset_ == batch.num_rows()) {
+      // Another context can write all slices before this one is through here.
+      spent_.Take(std::span(&batch, 1), *budget_);
       staged_.pop_front();
       input_offset_ = 0;
     }
@@ -2936,6 +2952,7 @@ class GraceJoin {
   }
 
   void WriteBuckets(QueryState& q) {
+    std::pmr::vector<Batch> spent(r_);  // Rows of the application go when the others can go on.
     std::pmr::vector<Column> gathered(r_);
     std::pmr::vector<SpillRow> rows(r_);
     // Claiming a bucket acquires the flush it belongs to. A task that starts
@@ -2966,6 +2983,7 @@ class GraceJoin {
         if (flush_.build) part.build_rows += rows.size();
       }
       if (unwritten_.fetch_sub(1) == 1) {
+        for (const auto& frame : flush_.frames) if (IsForeign(frame, *budget_)) spent.push_back(frame);
         flush_.frames.clear();
         flush_.rows.clear();
         writing_ = false;
@@ -3228,6 +3246,7 @@ class GraceJoin {
   const JoinPlan& plan_;
   std::shared_ptr<QueryBudget> budget_;
   BudgetResource* r_;
+  SpentRows& spent_;
   const size_t contexts_;
   const bool roomy_;
   size_t building_ = 0, next_build_ = 0, built_ = 0;
@@ -3291,7 +3310,7 @@ class JoinState {
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
+        store_(std::in_place, plan, resource_.get(), &spent_), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(plan.filter && std::ranges::all_of(
             plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
         publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()) {
@@ -3301,6 +3320,9 @@ class JoinState {
          plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
       sequence_.emplace();
   }
+
+  // At the end of each step, without a lock.
+  void FreeSpent(QueryState& query) { spent_.Free(query); }
 
   // A build side that spills tells the source nothing.
   void SetBounds(const JoinBounds& bounds) { bounds_ = bounds; }
@@ -3767,13 +3789,14 @@ class JoinState {
   // The probe scan drops every row without a match, so no row needs an index.
   void SettleInScan(std::atomic<bool>& built) {
     filter_only_ = true;
+    store_->SpendRows(*budget_);
     store_.reset();
     locals_.clear();
     built = true;
   }
   // Every probe range and every range of build rows has published its own buffers. Freeing the
-  // build side of a large join takes many milliseconds, and it can run host code or the cancel
-  // hook of a query. So this holds no lock meanwhile, and the next stage does not wait for it.
+  // build side of a large join takes many milliseconds. So this holds no lock meanwhile, and the
+  // next stage does not wait for it. Rows of the application go last, see SpentRows.
   InvokeResult FinishProbe(QueryState& query, OutputState& output) {
     const auto announce = [&] {
       std::lock_guard lock(output.mutex);
@@ -3789,6 +3812,7 @@ class JoinState {
       announce();
       query.Wake();
     }
+    store_->SpendRows(*budget_);
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
@@ -3969,6 +3993,7 @@ class JoinState {
   std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
   std::optional<JoinSequence> sequence_;
+  SpentRows spent_;
   std::optional<BuildStore> store_;
   MatchedBits matched_build_;
   // Set under mutex_ when the probe input has ended and every probe range has
@@ -4007,7 +4032,7 @@ class SpillableJoinState final : public JoinState {
  public:
   SpillableJoinState(const std::shared_ptr<BudgetResource>& r, const std::shared_ptr<QueryBudget>& budget,
                      const JoinPlan& plan, size_t contexts)
-      : JoinState(r, budget, plan, contexts), grace_(plan, budget, r.get(), contexts) {}
+      : JoinState(r, budget, plan, contexts), grace_(plan, budget, r.get(), contexts, spent_) {}
 
   InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
@@ -4128,8 +4153,11 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
           r, query.budget(), *plan, contexts);
       lazy->state->SetBounds(bounds);
     });
-    if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
-    return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
+    auto& state = lazy->spill ? *lazy->spill : *lazy->state;
+    const auto result = lazy->spill ? lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get())
+                                    : state.Invoke(query, index, *left, *right, *output, *built, filters.get());
+    state.FreeSpent(query);
+    return result;
   };
 }
 }  // namespace quixote::detail

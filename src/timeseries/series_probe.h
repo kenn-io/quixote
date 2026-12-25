@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "../join.h"
+#include "../spent_rows.h"
 #include "series_index.h"
 
 namespace quixote::detail {
@@ -77,6 +78,7 @@ class SeriesProbe {
   InvokeResult Finish(OutputState& output);
 
   const size_t probe_rows_;
+  SpentRows spent_;
   // Whether a context may take rows of the right input.
   std::atomic<bool> collecting_{true};
   // The tasks of a phase that nobody has started, and those that are not finished. The last one to finish

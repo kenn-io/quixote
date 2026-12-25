@@ -12,8 +12,10 @@ SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_p
 
 InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right,
                                  OutputState& output, std::atomic<bool>& built) {
-  if (!built.load(std::memory_order_acquire)) return Build(query, right, output, built);
-  return Probe(query, context, left, output);
+  const auto result = built.load(std::memory_order_acquire) ? Probe(query, context, left, output)
+                                                            : Build(query, right, output, built);
+  spent_.Free(query);
+  return result;
 }
 
 // Runs a task of the phase at hand, or takes more rows if the index does not have all of them yet.
@@ -49,7 +51,8 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       if (!batch) break;
       any = true;
       if (output.op) output.op->BuildInput(batch->num_rows());
-      index_->Append(budget_, std::move(*batch));
+      if (batch->num_rows()) index_->Append(budget_, std::move(*batch));
+      else spent_.Take(batch, *budget_);
     }
   }
   if (finished) return Advance(query, output, built);
@@ -104,7 +107,7 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     if (!current_) return leave(finished && assigned_ == published_ ? Finish(output) : InvokeResult::Waiting);
     if (output.op) output.op->ProbeInput(current_->num_rows());
     position_ = 0;
-    if (!current_->num_rows()) current_.reset();
+    if (!current_->num_rows()) spent_.Take(current_, *budget_);
   }
   std::optional<Batch> batch = current_;
   const Range range{*batch, position_, size_t(std::min<uint64_t>(probe_rows_, current_->num_rows() - position_))};
@@ -154,11 +157,10 @@ bool SeriesProbe::Publish(OutputState& output) {
 
 // Called with the lock held, when every range is published.
 InvokeResult SeriesProbe::Finish(OutputState& output) {
+  spent_.Take(index_->batches(), *budget_);
   index_.reset();
   locals_.clear();
   Release();
-  // Not before: freeing rows can run host code or the cancel hook of a query, and the hook of this one
-  // takes the lock.
   std::lock_guard out(output.mutex);
   output.finished = true;
   output.Notify();
