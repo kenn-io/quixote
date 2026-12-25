@@ -119,11 +119,33 @@ uint64_t LiteralMask(std::string_view page, std::span<const uint32_t> offsets,
   return predicate.negate ? ~word & (UINT64_MAX >> (64 - offsets.size())) : word;
 }
 
+template <class T>
+T ByteSwap(T value) {
+  if constexpr (sizeof(T) == 2) return __builtin_bswap16(value);
+  else if constexpr (sizeof(T) == 4) return __builtin_bswap32(value);
+  else return __builtin_bswap64(value);
+}
+
 // Choose physical decoding once per batch, including selected hydration. Page
 // leases may be unaligned and FIXED_LEN_BYTE_ARRAY values are signed big-endian.
 template <class Word, class Fn>
 void VisitDecoder(ValueEncoding encoding, Fn&& fn) {
   if (encoding.big_endian) {
+    // More than half a word: the first and the last half of one, which overlap and agree where they do.
+    using Half = std::conditional_t<sizeof(Word) == 4, uint16_t, std::conditional_t<sizeof(Word) == 8, uint32_t, uint64_t>>;
+    if (encoding.bytes >= sizeof(Half)) {
+      fn([last = encoding.bytes - sizeof(Half)](const std::byte* data) {
+        const auto half = [](const std::byte* at) {
+          Half value;
+          std::memcpy(&value, at, sizeof(value));
+          if constexpr (std::endian::native == std::endian::little) value = ByteSwap(value);
+          return value;
+        };
+        const Word high = static_cast<std::make_signed_t<Half>>(half(data));
+        return static_cast<Word>(high * (Word{1} << (8 * last)) | static_cast<Word>(half(data + last)));
+      });
+      return;
+    }
     fn([width = encoding.bytes](const std::byte* data) {
       using Unsigned = std::conditional_t<sizeof(Word) == 4, uint32_t,
                        std::conditional_t<sizeof(Word) == 8, uint64_t, UInt128>>;
@@ -221,7 +243,7 @@ Buffer DecodedPages::Take(int64_t offset, const Page& page) {
 ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder,
     Type type, bool nullable, int64_t rows,
     Codec codec, ValueEncoding encoding, DecodedPages* pages, bool save_pages)
-    : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), rows_left_(rows),
+    : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), dictionary_encoding_(encoding), rows_left_(rows),
       nullable_(nullable) {
   if (type.is_nested()) return;
   if (type == Type::Boolean && encoding.bytes == 1) return;
@@ -479,28 +501,30 @@ void ColumnReader::FinishPage(Page page) {
     dictionary_size_ = page.num_values;
     // A decimal dictionary often uses INT64 for precision even when every
     // actual unscaled value fits INT32. Narrow the dictionary once so scans
-    // can gather and compare twice as many values per vector.
-    if (type_.id() == TypeId::Decimal128 && physical_.bytes == 8 && !physical_.big_endian &&
+    // can gather and compare twice as many values per vector. Entries in byte
+    // arrays become numbers here, so that not every row has to turn them around.
+    if (type_.id() == TypeId::Decimal128 && physical_.bytes <= 8 && (physical_.big_endian || physical_.bytes == 8) &&
         std::endian::native == std::endian::little && dictionary_size_) {
-      const auto* src = dictionary_.data();
-      auto value = [&](size_t i) {
-        int64_t v;
-        std::memcpy(&v, src + 8*i, 8);
-        return v;
-      };
-      uint32_t i = 0;
-      while (i < dictionary_size_ && value(i) == static_cast<int32_t>(value(i))) ++i;
-      if (i == dictionary_size_) {
+      VisitDecoder<int64_t>(physical_, [&](auto decode) {
+        const auto* src = dictionary_.data();
+        auto value = [&](size_t i) { return decode(src + physical_.bytes * i); };
+        uint32_t i = 0;
+        while (i < dictionary_size_ && value(i) == static_cast<int32_t>(value(i))) ++i;
+        const bool narrow = i == dictionary_size_;
+        if (!narrow && !physical_.big_endian) return;
         try {
-          auto packed = MutableBuffer::Allocate(budget_, size_t(i) * 4);
-          auto* out = reinterpret_cast<int32_t*>(packed.data());
-          for (uint32_t j = 0; j < i; ++j) out[j] = static_cast<int32_t>(value(j));
+          auto packed = MutableBuffer::Allocate(budget_, size_t{dictionary_size_} * (narrow ? 4 : 8));
+          const auto pack = [&]<class T>(T* out) {
+            for (uint32_t j = 0; j < dictionary_size_; ++j) out[j] = static_cast<T>(value(j));
+          };
+          if (narrow) pack(reinterpret_cast<int32_t*>(packed.data()));
+          else pack(reinterpret_cast<int64_t*>(packed.data()));
           dictionary_ = std::move(packed).Freeze();
-          narrow_dictionary_ = true;
+          dictionary_encoding_ = {static_cast<uint8_t>(narrow ? 4 : 8), false};
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit) throw;
         }
-      }
+      });
     }
     if (type_.integer_bits() && type_.integer_bits() < 32 && physical_.bytes == 4 && !physical_.big_endian &&
         std::endian::native == std::endian::little) {
@@ -551,7 +575,7 @@ void ColumnReader::FinishPage(Page page) {
   indices_.Reset({}, 0);
   dictionary_indices_ = page.encoding == format::Encoding::RLE_DICTIONARY ||
                         page.encoding == format::Encoding::PLAIN_DICTIONARY;
-  encoding_ = dictionary_indices_ && narrow_dictionary_ ? ValueEncoding{4, false} : physical_;
+  encoding_ = dictionary_indices_ ? dictionary_encoding_ : physical_;
   plain_strings_.reset();
   delta_strings_.reset();
   if (type_ == Type::Boolean) {
@@ -1174,11 +1198,11 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 // False only if the filter is known to reject every entry of the dictionary.
 bool ColumnReader::MayPassDictionary() const {
   // The entries of a big-endian decimal are not in the layout of a column.
-  if (std::endian::native != std::endian::little || physical_.big_endian || dictionary_size_ > max_entries_) return true;
+  if (std::endian::native != std::endian::little || dictionary_encoding_.big_endian || dictionary_size_ > max_entries_) return true;
   constexpr uint32_t batch = 4096;
   try {
     Column entries{dictionary_};
-    if (type_.id() == TypeId::Decimal128) entries.value_width = narrow_dictionary_ ? 4 : physical_.bytes;
+    if (type_.id() == TypeId::Decimal128) entries.value_width = dictionary_encoding_.bytes;
     if (type_.integer_bits() && type_.integer_bits() < 32) entries = PackNarrow(std::move(entries), dictionary_size_);
     BudgetResource resource(budget_);
     KernelScratch scratch(&resource);
