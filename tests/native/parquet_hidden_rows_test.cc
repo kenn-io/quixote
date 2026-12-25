@@ -111,6 +111,10 @@ const char* const kQueries[] = {
     "SELECT id, o, w FROM t WHERE o < s OR y || 'x' = CAST(id * 3 AS VARCHAR) || o",
     "SELECT count(*), count(o), max(o) FROM t WHERE coalesce(o, w) > s",
     "SELECT id, l[1], st.t FROM t WHERE len(l) = 3 AND st.n % 3 = 1",
+    // Conditions that hold for every row, by the statistics of the whole file or only without the hidden rows.
+    "SELECT count(*), sum(id), sum(k) FROM t WHERE id >= 0",
+    "SELECT count(*), count(k), min(k), max(id), min(s) FROM t WHERE id >= 0",
+    "SELECT count(*), min(id), max(w) FROM t WHERE big < 100 AND id IS NOT NULL",
     // Sums that read the filter together with the values.
     "SELECT CAST(sum(p * q) AS DOUBLE) FROM t WHERE id >= 1000 AND id < 9000 AND p BETWEEN 10 AND 500 AND q < 24",
     "SELECT sum(k) FROM t WHERE id < 9000",
@@ -127,6 +131,8 @@ const char* const kQueries[] = {
     "SELECT g, count(*), sum(id) FROM t GROUP BY g",
     "SELECT g, CAST(sum(q) AS DOUBLE) FROM t GROUP BY g HAVING sum(q) > 170",
     "SELECT s, count(DISTINCT k), min(w) FROM t GROUP BY s",
+    "SELECT s, count(*), sum(id) FROM t GROUP BY s",
+    "SELECT o, count(*), sum(k) FROM t GROUP BY o",
     "SELECT DISTINCT x FROM t",
     "SELECT sum(r) FROM (SELECT row_number() OVER (ORDER BY id) * k AS r FROM t)",
     // Joins with hidden keys on either side. `u` has all rows.
@@ -251,10 +257,53 @@ void SplitRowGroups() {
     session.RegisterQuery("t", given);
     for (const size_t contexts : {1, 4, 16}) {
       const auto profile = *session.Sql(sql).Collect({.max_contexts = contexts, .profile = true}).profile();
-      CHECK(std::ranges::count_if(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; }) == (contexts == 1 ? 0 : 4));
+      // The best rows are fetched by a second scan, which can divide the group again.
+      const auto parts = std::ranges::count_if(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; });
+      CHECK(contexts == 1 ? parts == 0 : parts >= 4);
       Expect(Ask(session, sql, {.max_contexts = contexts}), want, sql, std::to_string(contexts) + " contexts");
     }
   }
+}
+
+// The best rows of a large group are found first and their other columns fetched at the end, by several
+// threads. The rows to fetch lie at the borders of the parts, and between them there is little else to see.
+void FetchBetweenHiddenRows() {
+  Folder folder;
+  Session session(MakeTestRuntime({16, 2, 1 << 30}));
+  const std::string best = "id IN (0, 49999, 50000, 120000, 199999)";
+  const auto path = folder.Write(session, "SELECT id, CASE WHEN " + best + " THEN 1 WHEN id >= 199000 THEN 1000 ELSE -1 END AS k,"
+      " 'text' || CAST(id * 31 AS VARCHAR) AS w, CASE WHEN id % 2 = 1 THEN NULL ELSE 'even' || CAST(id AS VARCHAR) END AS e,"
+      " CASE WHEN id % 4 = 3 THEN NULL ELSE id + 5 END AS v FROM (SELECT range AS id FROM range(0, 200000)) ORDER BY id",
+      {.row_group_rows = 200000, .page_rows = 4096});
+  const std::string sql = "SELECT id, w, e, v FROM t ORDER BY k, id LIMIT 5";
+  const auto row = [](int64_t id) {
+    const auto text = std::to_string(id);
+    return text + "|text" + std::to_string(id * 31) + "|" + (id % 2 ? "null" : "even" + text) + "|" + (id % 4 == 3 ? "null" : std::to_string(id + 5));
+  };
+  const auto ask = [&](std::vector<RowRange> hidden, uint64_t visible, int parts, const std::vector<std::string>& want) {
+    session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = std::move(hidden)}}));
+    for (const size_t contexts : {1, 4, 16}) {
+      const auto table = session.Sql(sql).Collect({.max_contexts = contexts, .profile = true});
+      CHECK(Rows(table) == want);
+      const auto profile = *table.profile();
+      // Both passes go through the whole file, and neither counts a hidden row.
+      CHECK((ScannedRows(profile) == std::pair{visible, visible}));
+      const auto fetch = std::ranges::find(profile.operators, "Fetch", &OperatorProfile::name);
+      CHECK(fetch != profile.operators.end() && fetch->rows_in == visible && fetch->rows_out == 5);
+      uint64_t rows = 0;
+      int divided = 0;
+      for (const auto& span : profile.spans) {
+        if (span.operator_id != fetch->id || !span.name.starts_with("ParquetScan.Row")) continue;
+        rows += span.rows;
+        divided += span.name == "ParquetScan.RowRange";
+      }
+      CHECK(rows == visible && divided == (contexts == 1 ? 0 : parts));
+    }
+  };
+  // Each part has a row to fetch, and hidden rows only between them.
+  ask({{1, 49999}, {50001, 120000}, {120001, 199000}}, 1004, 4, {row(0), row(49999), row(50000), row(120000), row(199999)});
+  // One part has no row at all, so nobody reads it.
+  ask({{1, 50000}, {50001, 199000}}, 1002, 3, {row(0), row(50000), row(199999), row(199000), row(199001)});
 }
 
 std::string fixtures;
@@ -420,6 +469,7 @@ int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[]{
       {"every query", EveryQueryLeavesThemOut},
       {"split row groups", SplitRowGroups},
+      {"fetch", FetchBetweenHiddenRows},
       {"uneven pages", UnevenPages},
       {"long text", LongTextInHiddenRows},
       {"two versions", TwoVersionsOfOneFile},

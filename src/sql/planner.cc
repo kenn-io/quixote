@@ -163,6 +163,21 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   return q.Select(std::move(proj));
 }
 
+ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
+  ExprAst value, name, access;
+  value.kind = ExprKind::Column;
+  value.text = column.name;
+  value.physical = column.physical;
+  name.kind = ExprKind::String;
+  name.text = field;
+  access.kind = ExprKind::Call;
+  access.text = "struct_field";
+  value.pos = name.pos = access.pos = pos;
+  access.args = {std::move(value), std::move(name)};
+  SetNesting(access);
+  return access;
+}
+
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing) {
   const std::string fq = detail::FoldAscii(qualifier);
@@ -779,23 +794,39 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
   std::optional<std::pair<Relation, Relation>> inputs;
   if (residuals.empty() && !eqs.empty() && (!left.keys.empty() || !right.keys.empty())) inputs.emplace(left, right);
   std::vector<std::string> left_keys, right_keys;
-  if (!eqs.empty()) {
-    std::vector<Expr> lproj, rproj;
-    for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
-    for (const auto& c : right.columns) rproj.push_back(Col(c.physical));
-    for (const auto& [la, ra] : eqs) {
-      auto lb = BindExpr(st, la, left.columns);
-      auto rb = BindExpr(st, ra, right.columns);
-      auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
-      std::string lk = st.FreshCol("__jk");
-      std::string rk = st.FreshCol("__jk");
-      lproj.push_back(std::move(lu.expr).Alias(lk));
-      rproj.push_back(std::move(ru.expr).Alias(rk));
-      left_keys.push_back(std::move(lk));
-      right_keys.push_back(std::move(rk));
+  // A key that is a column of its input joins under its own name. Any other key is
+  // computed into a column that the join's output drops again.
+  std::vector<Expr> left_computed, right_computed;
+  auto add_key = [&](Expr key, const Relation& side, std::vector<std::string>& keys, std::vector<Expr>& computed) {
+    const auto& node = detail::ExprAccess::Get(key);
+    if (node.op == detail::Op::Column && std::ranges::find(keys, node.name) == keys.end() &&
+        std::ranges::find(side.columns, node.name, &ColumnRef::physical) != side.columns.end()) {
+      keys.push_back(node.name);
+      return;
     }
-    left.query = left.query.Select(std::move(lproj));
-    right.query = right.query.Select(std::move(rproj));
+    keys.push_back(st.FreshCol("__jk"));
+    computed.push_back(std::move(key).Alias(keys.back()));
+  };
+  for (const auto& [la, ra] : eqs) {
+    auto lb = BindExpr(st, la, left.columns);
+    auto rb = BindExpr(st, ra, right.columns);
+    auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
+    add_key(std::move(lu.expr), left, left_keys, left_computed);
+    add_key(std::move(ru.expr), right, right_keys, right_computed);
+  }
+  // Leave an input that already has exactly its columns as it is. A projection between
+  // two joins, even one that changes nothing but a name, is a pipeline stage of its own.
+  auto project = [](Relation& side, const std::vector<Expr>& computed) {
+    if (computed.empty() && std::ranges::equal(side.query.schema().fields, side.columns, {}, &Field::name,
+                                               &ColumnRef::physical)) return;
+    std::vector<Expr> columns;
+    for (const auto& c : side.columns) columns.push_back(Col(c.physical));
+    columns.insert(columns.end(), computed.begin(), computed.end());
+    side.query = side.query.Select(std::move(columns));
+  };
+  if (!eqs.empty()) {
+    project(left, left_computed);
+    project(right, right_computed);
   }
 
   std::vector<ColumnRef> combined = left.columns;
@@ -813,8 +844,8 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                      ? left.query.Join(right.query, {}, {}, JoinType::Cross, res_expr)
                      : left.query.Join(right.query, left_keys, right_keys, JoinType::Inner, res_expr);
 
-  // Drop temporary join key columns (__jk*) so combined schema matches `combined` exactly.
-  if (!left_keys.empty()) {
+  // Drop the computed keys, so that the output has exactly the columns of `combined`.
+  if (!left_computed.empty() || !right_computed.empty()) {
     std::vector<Expr> clean;
     clean.reserve(combined.size());
     for (const auto& c : combined) clean.push_back(Col(c.physical));
@@ -1749,12 +1780,35 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
 // SELECT / GROUP BY / WINDOW / ORDER BY / SET OPS
 // ============================================================================
 
+// name.* where no table has this name: the struct column and its fields, as columns of a table.
+static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const ExprAst& star,
+                                                                       const std::vector<ColumnRef>& cols) {
+  const auto folded = detail::FoldAscii(star.qualifier);
+  if (folded.empty() || std::ranges::find(cols, folded, &ColumnRef::folded_qualifier) != cols.end()) return {};
+  if (std::ranges::none_of(cols, [&](const auto& c) { return !c.hidden && c.folded_name == folded; })) return {};
+  const auto* column = ResolveColumn(cols, "", star.qualifier, star.pos);
+  if (column->type.id() != TypeId::kStruct)
+    Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
+                       column->type.ToString(), ErrorCode::Type);
+  std::vector<ColumnRef> fields;
+  for (const auto& f : column->type.fields()) {
+    auto name = detail::FoldAscii(f.name);
+    // s.a and s."A" read the same field, so there is no way to name the other one.
+    if (const auto same = std::ranges::find(fields, name, &ColumnRef::folded_name); same != fields.end())
+      Fail(star.pos, star.qualifier + ".* is not supported for a struct with the fields '" + same->name + "' and '" + f.name +
+                         "', which differ only in case", ErrorCode::NotImplemented);
+    fields.push_back({column->name, folded, f.name, std::move(name), column->physical, f.type});
+  }
+  return {column, std::move(fields)};
+}
+
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols) {
   std::vector<SelectItemAst> out;
   for (const auto& it : items) {
     if (it.expr.kind == ExprKind::Star) {
       const std::string fq = detail::FoldAscii(it.expr.qualifier);
+      const auto [value, fields] = FieldsOfStar(it.expr, cols);
       size_t matched = 0;
       std::vector<bool> excluded(it.exclude.size()), replaced(it.replace.size());
       auto exclude = [&](const ColumnRef& c) {
@@ -1777,7 +1831,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           return source != cols.end() && exclude(*source);
         });
       };
-      for (const auto& c : cols) {
+      for (const auto& c : value ? fields : cols) {
         if (c.second_name || (!fq.empty() && c.folded_qualifier != fq)) continue;
         if (!c.hidden || !fq.empty()) ++matched;
         if (exclude(c) || merged_from_excluded(c)) continue;
@@ -1790,7 +1844,9 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         expanded.expr.qualifier = c.qualifier;
         expanded.expr.text = c.name;
         expanded.expr.physical = c.physical;
-        expanded.alias = c.name;
+        // A field has its name without an alias. An alias would stand for the field in the rest of the query.
+        if (value) expanded.expr = FieldOf(*value, c.name, it.expr.pos);
+        else expanded.alias = c.name;
         for (size_t i = 0; i < it.replace.size(); ++i) {
           if (detail::FoldAscii(it.replace[i]) != c.folded_name) continue;
           if (replaced[i])
@@ -3167,6 +3223,31 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     // Rewrite any SELECT / HAVING / ORDER BY AST nodes that match a GROUP BY key or collected aggregate
     // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
     // and window functions over aggregates completely seamless!
+    // s.a can also be a field of the struct s, which is a key as a whole.
+    auto field_of_key = [&](const ExprAst& ast) QUIXOTE_OWN_FRAME -> ExprAst {
+      if (ast.qualifier.empty() || ResolveColumn(pre_cols, ast.qualifier, ast.text, ast.pos, true)) return ast;
+      ExprAst key;
+      key.kind = ExprKind::Column;
+      key.pos = ast.pos;
+      key.text = ast.qualifier;
+      for (const auto& gk : genv.keys) {
+        if (!gk.ast || !AstStructurallyEqual(key, *gk.ast, &pre_cols)) continue;
+        key.text = key.physical = gk.physical;
+        ExprAst name;
+        name.kind = ExprKind::String;
+        name.pos = ast.pos;
+        name.text = ast.text;
+        ExprAst field;
+        field.kind = ExprKind::Call;
+        field.pos = ast.pos;
+        field.text = "struct_field";
+        field.args.push_back(std::move(key));
+        field.args.push_back(std::move(name));
+        SetNesting(field);
+        return field;
+      }
+      return ast;
+    };
     auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
       detail::CheckStack(ast.nesting);
       if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
@@ -3237,7 +3318,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       // If a bare column was NOT in GROUP BY, verify it's not an ungrouped column!
       if (ast.kind == ExprKind::Column && ast.physical.empty()) {
         // Note: could be an output alias in ORDER BY (handled later), so only check inside SELECT/HAVING.
-        return ast;
+        return field_of_key(ast);
       }
       ExprAst out = ast;
       for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
@@ -3702,6 +3783,87 @@ void RequireSameColumnCount(const Relation& left, const Relation& right, Positio
                 " vs " + std::to_string(right.columns.size()) + ")");
 }
 
+// INTERSECT or EXCEPT without ALL as a join, if that is likely to take less. A set operation groups the rows
+// of both sides. The join only makes the rows of one side distinct, and looks for them in the other one, which
+// a file scan can answer without reading most of the rows. `left` and `right` have the same types.
+std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, const Query& right, bool intersect) {
+  constexpr double kFewRows = 10'000;  // Then neither takes long, and one step is simpler than several.
+  const auto& names = left.schema().fields;
+  const auto other_fields = right.schema().fields;
+  bool integers = names.size() <= 2;
+  for (const auto& field : names) {
+    // A join compares numbers with a fraction in its own way, and has no nested keys.
+    if (field.type.is_floating() || field.type.is_nested()) return std::nullopt;
+    integers = integers && (field.type == Type::Int64 || field.type == Type::Int32 || field.type == Type::Date32);
+  }
+  if (names.empty() || st.inferred_params) return std::nullopt;
+  const double lrows = EstimateCardinality(left), rrows = EstimateCardinality(right);
+  const double few = std::min(lrows, rrows), many = std::max(lrows, rrows);
+  // Without a short way for the keys, distinct rows and a join together take longer than one grouping.
+  if (many < kFewRows || (!integers && few * 4 > many)) return std::nullopt;
+
+  Schema schema = left.schema();
+  for (size_t i = 0; i < names.size(); ++i) schema.fields[i].nullable |= other_fields[i].nullable;
+
+  // The rows of the result come from `kept`. Those of an INTERSECT are in both sides.
+  const bool from_right = intersect && rrows < lrows;
+  const auto renamed = [&](const Query& query, std::vector<std::string>& keys) {
+    std::vector<Expr> columns;
+    for (const auto& field : query.schema().fields) {
+      keys.push_back(st.FreshCol("__sk"));
+      columns.push_back(Col(field.name).Alias(keys.back()));
+    }
+    return query.Select(std::move(columns));
+  };
+  std::vector<std::string> kept_keys, other_keys;
+  Query kept = renamed(from_right ? right : left, kept_keys);
+  const Query other = renamed(from_right ? left : right, other_keys);
+  const auto join = [&](const Query& rows) {
+    const auto type = intersect ? JoinType::LeftSemi : JoinType::LeftAnti;
+    return EstimateCardinality(rows) <= EstimateCardinality(other)
+        ? other.Join(rows, other_keys, kept_keys, FlipJoinType(type))
+        : rows.Join(other, kept_keys, other_keys, type);
+  };
+  const auto result = [&](const Query& rows) {
+    std::vector<Expr> output;
+    for (size_t i = 0; i < names.size(); ++i) output.push_back(Col(kept_keys[i]).Alias(names[i].name));
+    return detail::QueryAccess::WithSchema(rows.Select(std::move(output)), std::move(schema));
+  };
+
+  // NULL is equal to NULL here, but not in a join.
+  std::vector<Expr> kept_nulls, other_nulls;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (!names[i].nullable || !other_fields[i].nullable) continue;
+    kept_nulls.push_back(Col(kept_keys[i]).IsNull());
+    other_nulls.push_back(Col(other_keys[i]).IsNull());
+  }
+  if (kept_nulls.empty()) return result(join(kept.Distinct()));
+
+  // Rows with a NULL in such a column go through a set operation of their own. So each side is read twice, and has
+  // to be a plain scan. Holding the distinct rows instead is only for a few of them, since they would have to fit
+  // into memory.
+  constexpr double kHeldRows = 100'000;
+  if (!FilteredScan(other)) return std::nullopt;
+  const bool held = !FilteredScan(kept);
+  if (held) {
+    if (EstimateCardinality(kept) > kHeldRows) return std::nullopt;
+    kept = detail::QueryAccess::ReadWhole(kept.Distinct());
+  }
+  const Expr kept_null = FoldBalanced(std::move(kept_nulls), &Expr::Or);
+  const auto part = [&](Expr condition) {
+    const auto rows = kept.Filter(std::move(condition));
+    return held ? rows : rows.Distinct();
+  };
+  Query candidates = other.Filter(FoldBalanced(std::move(other_nulls), &Expr::Or));
+  // A larger side is read again only if there is a row with a NULL to look for.
+  if (EstimateCardinality(kept) < EstimateCardinality(other))
+    candidates = candidates.Join(kept.Filter(kept_null).Limit(1), {}, {}, JoinType::LeftSemi, Lit(true));
+  const Query with_null = part(kept_null);
+  const Query parts[] = {join(part(kept_null.Not())),
+                         intersect ? with_null.Intersect(candidates) : with_null.Except(candidates)};
+  return result(detail::UnionAllInOrder(parts));
+}
+
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right,
                       const std::vector<OrderAst>& order_by,
                       std::optional<uint64_t> limit, uint64_t offset) {
@@ -3731,6 +3893,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
   Query lq = left.query.Select(std::move(lproj));
   Query rq = right.query.Select(std::move(rproj));
   Query combined = [&]() {
+    if (op.kind == SetOpKind::Intersect || op.kind == SetOpKind::Except)
+      if (auto joined = SetOperationAsJoin(st, lq, rq, op.kind == SetOpKind::Intersect)) return std::move(*joined);
     switch (op.kind) {
       case SetOpKind::UnionAll: return lq.UnionAll(std::move(rq));
       case SetOpKind::Union: return lq.UnionAll(std::move(rq)).Distinct();
@@ -3893,7 +4057,6 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
   const bool distinct = op->kind == SetOpKind::Union;
   Relation rows{first.query, first.columns};
   for (auto& c : rows.columns) {
-    if (distinct && c.type.is_nested()) Fail(op->pos, "UNION cannot compare lists, structs or maps; use UNION ALL", ErrorCode::Type);
     c.physical = st.FreshCol();
     c.nullable = true;
   }
@@ -3969,12 +4132,14 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     }
   }
 
+  const bool nested = distinct && std::ranges::any_of(rows.columns, [](const auto& c) { return c.type.is_nested(); });
   bool recursive = false;
   std::optional<Relation> last;
   const auto step = [&](const Query& working) {
     last = plan_last(working);
     recursive = detail::QueryAccess::Reads(last->query, working);
     if (!recursive) return working;  // not used
+    if (nested) Fail(op->pos, "a recursive UNION cannot compare lists, structs or maps; use UNION ALL", ErrorCode::Type);
     RequireSameColumnCount(first, *last, op->pos);
     std::vector<Expr> cast;
     for (size_t i = 0; i < rows.columns.size(); ++i) {
@@ -3998,7 +4163,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     return last->query.Select(std::move(cast));
   };
   const Query start = seed();
-  rows.query = detail::QueryAccess::Iterate(start, step, distinct, EstimateCardinality(start));
+  rows.query = detail::QueryAccess::Iterate(start, step, distinct && !nested, EstimateCardinality(start));
   if (!recursive && levels.size() == 1)
     return CombineSetOp(st, *op, std::move(first), std::move(*last), ast.order_by, ast.limit, ast.offset);
   ctes.clear();
@@ -4991,7 +5156,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   }, [&] {
     // A query says itself whether it was cancelled before it failed. Any other error can have come from the
     // cancel, for example because Close() has dropped a catalog.
-    if (!query_runs) statement.Check();
+    if (!query_runs) statement.Finish();
   });
 }
 

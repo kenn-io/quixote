@@ -152,7 +152,7 @@ void MistakesAreErrors() {
     };
     for (const auto& bad : {cut, empty}) Fails(ErrorCode::Invalid, [&] { (void)scan(bad); });
     session.RegisterQuery("damaged", scan(damaged));
-    const auto message = Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT max(s) FROM damaged").Collect(); });
+    const auto message = Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT s FROM damaged").Collect(); });
     CHECK(message.find("upload 7") != std::string::npos);
   }
 }

@@ -667,6 +667,53 @@ void SwissTable::grow_double() {
   assert(id == num_inserted_);
 }
 
+void SwissTable::init_for_merge(uint32_t groups, int bits) {
+  int log_blocks = bits;
+  while (groups >= num_groups_for_resize(log_blocks)) {
+    if (log_blocks == 29) throw EngineError(ErrorCode::ResourceLimit, "too many groups");
+    ++log_blocks;
+  }
+  const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks));
+  blocks_.assign(num_bytes_total_blocks(stride, log_blocks) / 8, 0);
+  for (size_t i = 0; i < size_t{1} << log_blocks; ++i) blocks_[i * (stride / 8)] = kHighBitOfEachByte;
+  hashes_.clear();
+  log_blocks_ = log_blocks;
+  bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(log_blocks);
+  bits_shift_for_block_ = ComputeBitsShiftForBlock(log_blocks);
+  num_inserted_ = groups;
+}
+
+bool SwissTable::insert_new_group(uint32_t group, uint32_t hash, uint32_t last_block) {
+  const auto words = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks_)) / 8;
+  uint32_t block = block_id_from_hash(hash, log_blocks_);
+  auto empty = blocks_[size_t{block} * words] & kHighBitOfEachByte;
+  while (!empty) {
+    if (block == last_block) return false;
+    block = (block + 1) & ((1u << log_blocks_) - 1);
+    empty = blocks_[size_t{block} * words] & kHighBitOfEachByte;
+  }
+  insert_into_empty_slot(global_slot_id(block, std::countl_zero(empty) / 8), hash, group);
+  return true;
+}
+
+void SwissTable::merge_part(const SwissTable& source, uint32_t part, int bits, uint32_t first_group,
+                            std::pmr::vector<Overflow>& overflow) {
+  assert(bits > 0 && bits <= log_blocks_);
+  const uint32_t last_block = ((part + 1) << (log_blocks_ - bits)) - 1;
+  uint32_t group = first_group;
+  for (const auto& page : source.hashes_) {
+    for (const auto shifted : page) {
+      const auto hash = shifted >> bits | part << (bits_hash_ - bits);
+      if (!insert_new_group(group, hash, last_block)) overflow.push_back({group, hash});
+      ++group;
+    }
+  }
+}
+
+void SwissTable::insert_overflow(const std::pmr::vector<Overflow>& overflow) {
+  for (const auto [group, hash] : overflow) insert_new_group(group, hash, 1u << log_blocks_);
+}
+
 void SwissTable::init() {
   log_blocks_ = 0;
   bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(log_blocks_);

@@ -80,7 +80,7 @@ Nested
 schemas remain unsupported. Other flat types may be omitted, including strings
 and booleans; requesting them fails. External column files, encryption,
 unsupported codecs/encodings and invalid ranges fail when their columns are
-opened. Omitted columns' data is not read. There is no statistics-based skipping. Files must remain
+opened. Omitted columns' data is not read. Files must remain
 unchanged while a scan or derived query exists. Queries are repeatable against
 the open file.
 
@@ -102,7 +102,26 @@ See [decimal execution](design/decimals.md) for arithmetic semantics.
 The temporary generated metadata object, statistics and key/value metadata are
 discarded. Execution binds separate predicate and output
 column lists, remaps them once, and reads pages from their union. A count
-without column references uses metadata row counts. Each context owns one row
+without column references uses metadata row counts.
+
+`MIN`, `MAX` and `COUNT` of plain columns, without a filter or groups, are answered from the
+statistics of each row group that has good ones (`State::HasSummary`). The other row
+groups are read, and both can occur in one query. A bound is good if it is a value of the column.
+Parquet also allows bounds outside the data:
+
+- The marks `is_min_value_exact` and `is_max_value_exact` say that it is one. Quixote, DuckDB
+  and PyArrow 26 write them. Text, binary values, unsigned integers and decimals in byte
+  arrays need them.
+- Signed integers, dates, timestamps and decimals stored as integers also count without the
+  marks if the old fields `min` and `max` name the same values, or are the only ones. Those
+  are the extremes by definition. Older writers fill in both.
+- `FLOAT` and `DOUBLE` never count: statistics leave out NaN, which is the greatest value in
+  Quixote, and may name either zero. `BOOLEAN` is read, too.
+
+Nobody looks at the pages then. Damage to them, which reading the column would report as an
+error, stays unnoticed by such a query. A file that has changed since planning is still an error.
+
+Each context owns one row
 group and exclusive cursors. Positional reads use the fixed I/O pool; one CPU
 invocation processes page slices and their kernels until it reaches 32K source
 rows, waits for I/O, or fills its output slot. Slices retain page boundaries;

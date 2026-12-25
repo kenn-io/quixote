@@ -4,6 +4,9 @@ file(GLOB quixote_zstd_sources CONFIGURE_DEPENDS
   "${quixote_zstd_root}/common/*.c"
   "${quixote_zstd_root}/compress/*.c"
   "${quixote_zstd_root}/decompress/*.c")
+# Our own file includes this one and says where its functions begin.
+list(REMOVE_ITEM quixote_zstd_sources "${quixote_zstd_root}/decompress/zstd_decompress_block.c")
+list(APPEND quixote_zstd_sources "${CMAKE_CURRENT_SOURCE_DIR}/src/parquet/zstd_decompress_block.c")
 # zstd's x86-64 assembly is ELF/Mach-O only; zstd also disables it on Windows.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT WIN32)
