@@ -807,7 +807,7 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
     std::vector<Binding> values;
     if (pack.fields.size() > 1)
       for (const auto& [_, value] : pack.fields)
-        if (value->op != Op::TypedNull) values.push_back(Bind(*value, input, false, extract));
+        if (value->op != Op::TypedNull || Numeric(value->type)) values.push_back(Bind(*value, input, false, extract));
     std::optional<Type> common;
     const auto differs = [&](const Binding& value) { return value.field.type != values.front().field.type; };
     if (!values.empty() && !values.front().field.type.is_nested() && std::ranges::any_of(values, differs))

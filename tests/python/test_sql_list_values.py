@@ -57,6 +57,8 @@ def expect_duckdb(session, duck, sql):
     "[{'a': NULL}, {'b': 1}]::STRUCT(a DATE, b VARCHAR)[]", "TRY_CAST(['1', 'x'] AS INTEGER[])", "TRY_CAST([{'a': NULL, 'b': 'x'}] AS STRUCT(a DATE, b INTEGER)[])", "coalesce([NULL], [])::DATE[]",
     "(CASE WHEN true THEN [NULL] ELSE [] END)::DATE[]",
     "[1, NULL]::VARCHAR[]", "[NULL, 1.5, 2]::VARCHAR[]", "list_value(true, NULL)::VARCHAR[]", "[[1, NULL], []]::VARCHAR[][]", "{'a': [1, NULL]}::STRUCT(a VARCHAR[])", "TRY_CAST(['x', NULL, '1'] AS INTEGER[])",
+    # Only the element that is wanted is converted.
+    "([{'a': '1', 'b': NULL}, {'a': 'bad', 'b': NULL}])[1]::STRUCT(a INTEGER, b DATE)", "([{'a': 'bad', 'b': []}, {'a': '1', 'b': [NULL]}])[-1]::STRUCT(a INTEGER, b DATE[])",
     "[NULL][1]::DATE", "coalesce([NULL][1], 'x')", "coalesce([[], [NULL]][2][1], 'x')", "[[NULL][1], 'x']", "[NULL][1] = DATE '2024-01-01'", "coalesce([NULL][0], 'x')", "[1, 2][0]", "list_element([1, 2], 0)",
     # What has no type yet gets one from outside, also through these. They compare 10 and 9 as numbers before that.
     "greatest([], [])::DATE[]", "least([NULL], [])::DATE[]", "coalesce(greatest([], []), ['x'])",
@@ -169,7 +171,7 @@ def test_python_list_values(session):
     assert got.to_pydict() == {"a": [[1, 5], [2, 5], [3, 5]], "b": [[1.0, 1.5], [2.0, None], [3.0, 2.0]], "c": [[], [], []], "d": [["x"], [None], ["z"]], "e": [1, 1, 1]}
     assert got.schema.field("c").type.value_type == pa.date32()
     # A cast gives the same with and without a projection before it.
-    for value, to in ((qe.list_(9007199254740993, 0.0), t.int64), (qe.list_(1, 2.5), t.utf8)):
+    for value, to in ((qe.list_(9007199254740993, 0.0), t.int64), (qe.list_(1, 2.5), t.utf8), (qe.list_(9007199254740993, qe.lit_null(t.float64)), t.int64), (qe.list_(qe.lit_null(t.float64), 1), t.utf8)):
         both = [query.select(value.cast(t.list_(to)).alias("v")), query.select(value.alias("v")).select(qe.col("v").cast(t.list_(to)).alias("v"))]
         assert pa.table(both[0].collect()).to_pydict() == pa.table(both[1].collect()).to_pydict()
     lists = qe.list_(qe.list_(1), qe.list_(2.5), qe.list_()).cast(t.list_(t.list_(t.utf8)))

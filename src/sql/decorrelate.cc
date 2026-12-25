@@ -1470,9 +1470,12 @@ Expr CastUntyped(const Expr& expr, const Type& from, const std::shared_ptr<const
     case detail::Op::TypedNull: return LitNull(type);
     case detail::Op::Cast: return child(node.left);
     case detail::Op::Coalesce: return Coalesce({child(node.left), child(node.right)});
-    case detail::Op::ListElement:
-      return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(from), UntypedPart("", untyped), Type::List(type), try_cast)
-          .ListElement(node.value);
+    case detail::Op::ListElement: {
+      // The other elements stay as they are. One of them may not fit the type.
+      const auto known = ResolveUntyped(from, untyped, type);
+      const auto list = CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(from), UntypedPart("", untyped), Type::List(known), try_cast);
+      return known == type ? list.ListElement(node.value) : cast(list.ListElement(node.value));
+    }
     case detail::Op::Greatest: case detail::Op::Least: case detail::Op::NullIf: {
       // These compare the values. So the parts that have a type keep it until then: 9 is less than 10, but '9' is not.
       const auto known = ResolveUntyped(from, untyped, type);
