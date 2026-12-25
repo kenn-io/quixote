@@ -417,8 +417,8 @@ void EncodedBlocks() {
     }
   }
   // Two bytes reach 65535 back. What stands before that has to be written once more.
-  const auto far = noise(100);
-  const auto encoded = [&](size_t distance) { return EncodeAndCheck(far + std::string(distance - far.size(), 'a') + far + noise(30)); };
+  const auto marker = noise(100);
+  const auto encoded = [&](size_t distance) { return EncodeAndCheck(marker + std::string(distance - marker.size(), 'a') + marker + noise(30)); };
   for (int i = 0; i < 2; ++i) {
     CHECK(encoded(65534)[i] + 80 < encoded(65536)[i] && encoded(65535)[i] + 80 < encoded(65536)[i]);
     CHECK(encoded(65536)[i] <= encoded(65537)[i] + 2);
