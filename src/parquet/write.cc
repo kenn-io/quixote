@@ -72,12 +72,13 @@ class Compressor {
       return output;
     }
     if (!context_) context_ = ZSTD_createCCtx_advanced({Allocate, Free, this});
-    if (error_) std::rethrow_exception(error_);
+    // Zstd can go on after an allocation that failed. So a trial without enough memory does not end the write.
+    if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     if (!context_) throw std::bad_alloc();
     const auto bound = ZSTD_compressBound(input.size());
     if (output.size() < bound) output.resize(bound);
     const auto size = ZSTD_compressCCtx(context_, output.data(), output.size(), input.data(), input.size(), 1);
-    if (error_) std::rethrow_exception(error_);
+    if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     if (ZSTD_isError(size)) throw EngineError(ErrorCode::Internal, ZSTD_getErrorName(size));
     return {output.data(), size};
   }
@@ -765,16 +766,24 @@ class ColumnEncoder {
     // The page is little-endian, and the encoder reads native words.
     if (std::endian::native != std::endian::little || !count || !use_deltas_.value_or(true)) return false;
     const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
-    Bytes deltas(raw_.get_allocator());
-    bool use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
-    if (use && !use_deltas_ && compression != ParquetCompression::Uncompressed) {
-      const auto size = [&](const Bytes& page) {
-        return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
-      };
-      use = worth(size(deltas), size(raw_));
+    bool use = false;
+    try {
+      Bytes deltas(raw_.get_allocator());
+      use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
+      if (use && !use_deltas_ && compression != ParquetCompression::Uncompressed) {
+        const auto size = [&](const Bytes& page) {
+          return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
+        };
+        use = worth(size(deltas), size(raw_));
+      }
+      // The buffer of the page keeps its capacity for the columns that follow.
+      if (use) raw_.assign(deltas.begin(), deltas.end());
+    } catch (const EngineError& error) {
+      // An optional trial must fit the current query grant.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      use = false;
     }
     if (!use_deltas_ && count >= 128) use_deltas_ = use;
-    if (use) raw_.swap(deltas);
     return use;
   }
 

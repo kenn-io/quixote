@@ -152,6 +152,17 @@ def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
         assert pq.read_table(tmp_path / f"{codec}.parquet").equals(table)
 
 
+def test_each_row_group_chooses_with_its_first_page(tmp_path):
+    generator = random.Random(6)
+    ordered, mixed = list(range(1000)), [generator.randrange(2**64) for _ in range(1000)]
+    table = pa.table({"t": pa.array(mixed + ordered + ordered + mixed, pa.uint64())})
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.from_arrow(table).write_parquet(tmp_path / "t.parquet", row_group_rows=2000, page_rows=1000)
+    footer = pq.read_metadata(tmp_path / "t.parquet")
+    assert [set(footer.row_group(i).column(0).encodings) - {"RLE"} for i in range(2)] == [{"PLAIN"}, {"PLAIN", "DELTA_BINARY_PACKED"}]
+    check(tmp_path / "t.parquet", table)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("kind", KINDS, ids=str)
 def test_integers_at_the_ends_of_their_range(tmp_path, kind, nested):
