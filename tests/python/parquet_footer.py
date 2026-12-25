@@ -45,6 +45,14 @@ def edit_statistics(path, column, change, column_orders=True):
     _replace(path, data[:end], footer)
 
 
+def converted_types(path):
+    """The old annotation of each column as the footer has it, or None. pyarrow shows one of its own for files without."""
+    data = path.read_bytes()
+    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    footer = _read_struct(io.BytesIO(data[end:-8]))
+    return [element[6][1] if 6 in element else None for element in footer[2][1][1] if 1 in element]
+
+
 def declare_precision(path, column, precision):
     """Change how many digits a decimal column says that it has, and leave its values alone."""
     data = path.read_bytes()

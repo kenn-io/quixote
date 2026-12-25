@@ -1,4 +1,5 @@
 """TIME and TIMESTAMP columns in files that Quixote writes, as PyArrow, DuckDB and Quixote itself read them."""
+import base64
 import os
 
 import duckdb
@@ -7,12 +8,15 @@ import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
+from parquet_footer import converted_types
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 PER_SECOND = {"s": 1, "ms": 1000, "us": 1_000_000, "ns": 1_000_000_000}
 NAMES = {"ms": "milliseconds", "us": "microseconds", "ns": "nanoseconds"}
+# TIME_MILLIS, TIME_MICROS, TIMESTAMP_MILLIS and TIMESTAMP_MICROS. There is none for nanoseconds.
+OLD = {("time", "ms"): 7, ("time", "us"): 8, ("timestamp", "ms"): 9, ("timestamp", "us"): 10}
 
 
 def in_file(unit):
@@ -69,14 +73,13 @@ def test_type_and_values(tmp_path, kind):
     assert column.physical_type == ("INT32" if kind in (pa.time32("s"), pa.time32("ms")) else "INT64")
     assert column.logical_type.type == ("TIMESTAMP" if timestamp else "TIME")
     assert f"isAdjustedToUTC={str(utc).lower()}, timeUnit={NAMES[in_file(unit)]}" in str(column.logical_type)
-    # The old annotation stands for UTC, and has no nanoseconds.
-    old = {"ms": "TIMESTAMP_MILLIS", "us": "TIMESTAMP_MICROS"}.get(in_file(unit), "NONE") if utc else "NONE"
-    assert (column.converted_type or "NONE") == old
+    # The format demands the old annotation without UTC, too.
+    assert converted_types(path) == [OLD.get(("timestamp" if timestamp else "time", in_file(unit)))]
 
     want = [None if v is None else v * scale for v in values]
     back = file.read()["t"]
     assert back.type == written(kind, unit) and ticks(back) == want
-    # PyArrow writes the same types.
+    # PyArrow writes the same type.
     pq.write_table(pa.table({"t": as_type(values, kind)}), tmp_path / "arrow.parquet")
     assert str(pq.ParquetFile(tmp_path / "arrow.parquet").schema.column(0)) == str(column)
 
@@ -105,6 +108,14 @@ def test_statistics_and_page_index(tmp_path, kind):
         assert chunk.has_column_index and chunk.has_offset_index
         assert chunk.statistics.null_count == 20
         assert [chunk.statistics.min_raw, chunk.statistics.max_raw] == [low * scale, high * scale]
+    with duckdb.connect() as db:
+        db.execute("SET TimeZone = 'UTC'")
+        pages = db.execute("SELECT row_group_id * 200 + first_row_index, num_rows, min_value, max_value, null_count, boundary_order "
+                           "FROM parquet_page_index(?) WHERE path_in_schema = 't' ORDER BY 1", [str(path)]).fetchall()
+        assert [page[:2] for page in pages] == [(first, 50) for first in range(0, 400, 50)]
+        for first, count, low, high, nulls, order in pages:
+            want = db.execute(f"SELECT min(t)::VARCHAR, max(t)::VARCHAR FROM '{path}' WHERE i >= {first} AND i < {first + count}").fetchone()
+            assert (low, high) == want and nulls == 5 and order == "ASCENDING"
     # A reader that skips row groups and pages by these limits finds the same rows.
     text = "TIME '00:00:00'" if not pa.types.is_timestamp(kind) else "TIMESTAMPTZ '1970-01-01 00:00:00+00'" if kind.tz else "TIMESTAMP '1970-01-01'"
     at = f"{text} + INTERVAL {250 * 1000 // PER_SECOND[unit] if unit in ('s', 'ms') else 0} MILLISECOND"
@@ -130,11 +141,12 @@ def test_encodings(tmp_path, kind, values, encoding):
     scale = 1000 if unit == "s" else 1
     path = tmp_path / "t.parquet"
     file = write(path, pa.table({"t": as_type(values, kind)}), compression="uncompressed")
-    encodings = file.metadata.row_group(0).column(0).encodings
+    chunk = file.metadata.row_group(0).column(0)
     # Only 32-bit times are tried with deltas so far, which are smaller for them even without order.
     if encoding != "RLE_DICTIONARY":
         encoding = "DELTA_BINARY_PACKED" if pa.types.is_time32(kind) else "PLAIN"
-    assert encoding in encodings
+    # A page with the entries of a dictionary is PLAIN as well.
+    assert encoding in chunk.encodings and chunk.has_dictionary_page == (encoding == "RLE_DICTIONARY")
     assert ticks(file.read()["t"]) == [v * scale for v in values]
     with duckdb.connect() as db:
         assert db.execute(f"SELECT count(DISTINCT t), min(t) = max(t) FROM '{path}'").fetchone() == (len(set(values)), False)
@@ -154,16 +166,36 @@ def test_inside_nested_values(tmp_path, kind):
     path = tmp_path / "t.parquet"
     file = write(path, table)
     back, stored = file.read(), written(kind, unit)
-    # The file also holds the schema of Arrow, because of the nested and the long columns. Both must agree.
     assert back.schema.field("t").type == stored and back.schema.field("list").type.value_type == stored
+    # The file also holds the schema of Arrow, because of the nested and the long columns. It must say the same.
+    arrow = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(file.metadata.metadata[b"ARROW:schema"])))
+    assert [arrow.field("t").type, arrow.field("list").type.value_type, arrow.field("struct").type.field("t").type,
+            arrow.field("map").type.item_type] == [stored] * 4
+    assert set(converted_types(path)) >= {OLD.get(("timestamp" if pa.types.is_timestamp(kind) else "time", in_file(unit)))}
     assert back.schema.field("long").type == pa.large_string()
     times = lambda *values: [None if v is None else v * scale for v in values]
     assert ticks(back["list"].combine_chunks().flatten()) == times(1, None, 3, 4)
     assert ticks(back["struct"].combine_chunks().field("t")) == times(5, None, 7)
     assert ticks(back["map"].combine_chunks().items) == times(8, None, 9)
     assert ticks(back["t"]) == times(10, None, 11)
+    pq.write_table(table, tmp_path / "arrow.parquet")
     with duckdb.connect() as db:
-        assert db.execute(f"SELECT len(list), list[1] = list[1], struct.s FROM '{path}'").fetchall() == [(3, True, "a"), (0, None, "b"), (1, True, None)]
+        ours, theirs = (db.execute(f"SELECT list::VARCHAR, struct::VARCHAR, map::VARCHAR, t::VARCHAR FROM '{tmp_path / name}'").fetchall()
+                        for name in ("t.parquet", "arrow.parquet"))
+    assert ours == theirs and len(ours) == 3
+
+
+@pytest.mark.parametrize("unit", PER_SECOND)
+@pytest.mark.parametrize("nested", [False, True])
+def test_times_outside_the_day_are_refused(tmp_path, unit, nested):
+    """Arrow and C++ can hold them. DuckDB rejects a file that does."""
+    day = 86_400 * PER_SECOND[unit]
+    for value in (-1, day):
+        times = as_type([0, value], time_type(unit))
+        table = pa.table({"t": pa.ListArray.from_arrays([0, 1, 2], times) if nested else times})
+        with pytest.raises(ValueError, match="Parquet TIME requires values from 00:00:00 to before 24:00:00"):
+            write(tmp_path / "t.parquet", table)
+        assert not (tmp_path / "t.parquet").exists()
 
 
 def test_seconds_that_do_not_fit(tmp_path):

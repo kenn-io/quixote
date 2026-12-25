@@ -301,13 +301,12 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       logical.write(&p);
     }
     if (field.type.id() == TypeId::Timestamp) {
-      const bool utc = !field.type.timezone().empty();
       const auto unit = WireUnit(field.type.unit());
-      // The old annotation means UTC and has no nanoseconds.
-      if (utc && !unit.__isset.NANOS)
+      // The old annotation has no nanoseconds. The format demands it without UTC too, although old readers take it for UTC.
+      if (!unit.__isset.NANOS)
         I32(p, 6, unit.__isset.MILLIS ? format::ConvertedType::TIMESTAMP_MILLIS : format::ConvertedType::TIMESTAMP_MICROS);
       format::TimestampType stamp;
-      stamp.__set_isAdjustedToUTC(utc);
+      stamp.__set_isAdjustedToUTC(!field.type.timezone().empty());
       stamp.__set_unit(unit);
       format::LogicalType logical;
       logical.__set_TIMESTAMP(stamp);
@@ -315,9 +314,12 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       logical.write(&p);
     }
     if (field.type.is_time()) {
+      const auto unit = WireUnit(field.type.unit());
+      if (!unit.__isset.NANOS)
+        I32(p, 6, unit.__isset.MILLIS ? format::ConvertedType::TIME_MILLIS : format::ConvertedType::TIME_MICROS);
       format::TimeType time;
       time.__set_isAdjustedToUTC(false);
-      time.__set_unit(WireUnit(field.type.unit()));
+      time.__set_unit(unit);
       format::LogicalType logical;
       logical.__set_TIME(time);
       p.writeFieldBegin("logicalType", T_STRUCT, 10);
