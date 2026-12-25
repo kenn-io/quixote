@@ -631,6 +631,16 @@ class Parser {
       if (!AtSym(")")) {
         do {
           const auto opt = detail::FoldAscii(ParseIdent());
+          if (opt == "compression_level") {
+            const auto& t = Peek();
+            const auto* end = t.text.data() + t.text.size();
+            int level = 0;
+            if (t.kind != TokKind::Number || std::from_chars(t.text.data(), end, level).ptr != end)
+              Fail(t.pos, "expected an integer for COMPRESSION_LEVEL");
+            c.compression_level = level;
+            Advance();
+            continue;
+          }
           std::string val;
           if (Peek().kind == TokKind::String || Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) {
             val = detail::FoldAscii(Advance().text);

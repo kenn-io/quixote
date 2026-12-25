@@ -339,6 +339,7 @@ struct CopyAst {
   std::string path;
   std::string format = "parquet";
   std::string compression;  // Empty: the format's default.
+  std::optional<int> compression_level;
   bool overwrite = true;
 };
 

@@ -3045,9 +3045,10 @@ void EnableParquetSql(Session& session) {
     return ScanExpandedParquet(s, paths, std::nullopt).schema();
   };
   hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
-                   bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
+                   std::optional<int> compression_level, bool overwrite, ExecutionOptions options, const std::function<bool()>& cancelled) {
     ParquetWriteOptions wo;
     wo.overwrite = overwrite;
+    wo.compression_level = compression_level;
     if (compression.empty() || compression == "zstd") wo.compression = ParquetCompression::Zstd;
     else if (compression == "uncompressed" || compression == "none") wo.compression = ParquetCompression::Uncompressed;
     else if (compression == "snappy") wo.compression = ParquetCompression::Snappy;

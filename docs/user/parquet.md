@@ -50,6 +50,9 @@ the files have not changed, and drops the rest.
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
 per page. Use `compression="snappy"`, `"lz4"`, `"gzip"` or `"uncompressed"` to change the codec.
+Zstd uses level 1, the fastest. Pass `compression_level=9`, or any level up to 22,
+for smaller files that take more time and memory to write. In SQL, write
+`COPY t TO 't.parquet' (FORMAT PARQUET, COMPRESSION_LEVEL 9)`.
 Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.

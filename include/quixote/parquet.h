@@ -19,6 +19,8 @@ struct ParquetWriteOptions {
   uint32_t row_group_rows = 131072;
   uint32_t page_rows = 8192;
   bool overwrite = false;
+  // For Zstd only: from 1, the fastest and the default, to 22, the smallest files.
+  std::optional<int> compression_level;
 };
 QUIXOTE_EXPORT void WriteParquet(const Query&, const std::string& path,
     ParquetWriteOptions = {}, ExecutionOptions = {});
