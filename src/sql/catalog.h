@@ -3,6 +3,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -177,6 +178,14 @@ struct HostAnswer {
   StoredCatalogObject table;
 };
 using HostTables = std::map<HostName, std::deque<HostAnswer>>;
+
+// The catalogs of hosts that a statement reads, each with what Catalog::Begin() has returned, which can be nothing.
+struct CatalogRead {
+  std::shared_ptr<Catalog> catalog;
+  std::shared_ptr<CatalogTransaction> transaction = {};
+  bool beginning = true;
+};
+using CatalogReads = std::list<CatalogRead>;
 
 // One consistent view of a session's temporary and main schemas, its host functions and
 // its host catalogs, taken once per statement so every table reference in it reads the same

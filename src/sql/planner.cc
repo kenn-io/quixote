@@ -140,7 +140,10 @@ StatementState::StatementState(const detail::ActiveStatement& active, detail::Ca
                                std::optional<int64_t> time_us)
     : active(active), catalog(std::move(catalog)),
       time_us(time_us.value_or(std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count())) {}
+          std::chrono::system_clock::now().time_since_epoch()).count())),
+      catalog_reads(active.Reads() ? *active.Reads() : own_reads_), previous_reads_(active.SetReads(&catalog_reads)) {}
+
+StatementState::~StatementState() { active.SetReads(previous_reads_); }
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
@@ -556,10 +559,39 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::
   return answers.back().table;
 }
 
-const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, Catalog& catalog) {
-  return AnswerOfHost(st, {detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, {}, nullptr,
-                      ref.catalog + "." + ref.schema + "." + ref.name, ref.pos,
-                      [&](const BindContext& context) { return catalog.ResolveTable(context, ref.schema, ref.name); });
+// What the catalog has begun for this statement. Null if it does not do that.
+CatalogTransaction* TransactionOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const TableRefAst& ref) {
+  auto& reads = st.statement.catalog_reads;
+  if (const auto known = std::ranges::find(reads, catalog, &detail::CatalogRead::catalog); known != reads.end()) {
+    // The host reads the catalog to begin with it.
+    if (known->beginning) Fail(ref.pos, "cyclic catalog lookup: " + ref.catalog + "." + ref.schema + "." + ref.name);
+    return known->transaction.get();
+  }
+  const auto read = reads.insert(reads.end(), {catalog});
+  detail::WithCleanup([&] {
+    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->Begin(context); });
+  }, [&] { reads.erase(read); });
+  read->beginning = false;
+  return read->transaction.get();
+}
+
+const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, const std::shared_ptr<Catalog>& catalog) {
+  const auto version = VersionOf(st, ref);
+  auto* transaction = TransactionOf(st, catalog, ref);
+  if (version && !transaction)
+    Fail(ref.at.front().pos, "catalog '" + ref.catalog + "' has no versions of its tables", ErrorCode::NotImplemented);
+  std::vector<Value> key;
+  auto shown = ref.catalog + "." + ref.schema + "." + ref.name;
+  if (version) {
+    key = {Value::Int64(static_cast<int64_t>(version->kind)), version->value};
+    shown += " at " + version->value.ToString();
+  }
+  return AnswerOfHost(st, {detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, nullptr, shown,
+                      ref.pos, [&](const BindContext& context) {
+    const TableName name{ref.schema, ref.name};
+    if (version) return transaction->ResolveTableAt(context, name, *version);
+    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, ref.schema, ref.name);
+  });
 }
 
 // The table that a call of a host's function in FROM stands for.
@@ -586,6 +618,8 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   const std::string folded_schema = detail::FoldAscii(ref.schema);
   const std::string folded_catalog = detail::FoldAscii(ref.catalog);
   const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+  if (!ref.at.empty() && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(st.catalog.main_catalog->default_catalog())))
+    Fail(ref.at.front().pos, "only a table of a registered catalog has versions, and not '" + ref.name + "'");
 
   // 1. Unqualified name: check CTEs -> per-call tables -> session_queries -> temp -> database
   if (ref.schema.empty() && ref.catalog.empty()) {
@@ -668,7 +702,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
     if (!st.allow_temp_in_view)
       Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
-    return ExpandStoredObject(st, LookUpHostTable(st, ref, *host), true, disp_qual, aliases, ref.pos);
+    return ExpandStoredObject(st, LookUpHostTable(st, ref, host), true, disp_qual, aliases, ref.pos);
   }
   if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);

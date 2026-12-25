@@ -141,7 +141,12 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   the statement as a registered query with its own version, so all references read one
   `Query`. `StatementState::host_tables` is shared by every planner state of a statement.
   Looking up a name that the thread is already looking up is an error, as a cyclic
-  view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
+  view is. `Catalog::Begin` can return an object for the statement that answers instead,
+  so that all tables come from one snapshot. `StatementState::catalog_reads` has these
+  objects until the last planning ends. A statement that the host plans to find an answer
+  uses those of the statement around it, which it finds through
+  `ActiveStatement::Reads`. A version in `AT (...)` is part of the key of an answer,
+  like the arguments of a table function. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
   catalogs, so it never asks one.
 - **Active statements** (`ActiveStatement`): the runtime lists each statement from
   before it is parsed until it ends, so that a cancel finds it while it is planned and

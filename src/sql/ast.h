@@ -188,6 +188,9 @@ struct TableRefAst {
   bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
+  // AT (VERSION => value) or AT (TIMESTAMP => value) behind the name of a table: the value, or nothing.
+  std::vector<ExprAst> at;
+  bool at_time = false;
   // For Join:
   detail::TreePtr<TableRefAst> left;
   detail::TreePtr<TableRefAst> right;

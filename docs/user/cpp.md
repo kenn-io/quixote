@@ -253,6 +253,34 @@ The program prints `lookup: eu.orders` and `total=55`.
 Instead of a function you can register a `std::shared_ptr` to your own class that
 derives from `Catalog` and overrides `ResolveTable`. It gets the same arguments.
 
+### One moment for all tables of a statement
+
+This feature is experimental and can still change.
+
+If somebody commits while a statement is planned, two of its tables could be from different
+moments. To prevent that, override `Begin` in your class. Quixote calls it before the first
+table of your catalog that a statement names. All tables of the statement then come from the
+object that it returns. The same object can give a table as it was before:
+
+```cpp
+--8<-- "examples/cpp/catalog_versions.cc"
+```
+
+The program prints `now=140` and `change=20`.
+
+- **What shares the object.** All tables of one statement, also those in a view that you plan
+  with `context.session()` to answer a lookup. Each statement of a script has its own object,
+  and so do statements on other threads.
+- **How long it lives.** Until the statement is planned, or fails. No row has been read then.
+  So the queries that you return must keep what they need, for example a pin of the snapshot.
+  A plan can run several times or never.
+- **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
+  **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression,
+  and they stand before the alias.
+- **No such version.** Throw an exception that says why. Quixote never reads the current table
+  instead. If your class does not override `ResolveTableAt`, `AT` is an error, and so it is
+  for a table that is not in your catalog.
+
 ### Cancel a lookup that waits
 
 `Session::Cancel()` cancels all statements and queries of the session, and so does

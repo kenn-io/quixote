@@ -1429,6 +1429,13 @@ void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog
 
 std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
 
+std::shared_ptr<CatalogTransaction> Catalog::Begin(const BindContext&) { return {}; }
+
+std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, const TableName& name, const TableVersion&) {
+  throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
+                                                   " has no versions of its tables");
+}
+
 void Session::RegisterCatalog(std::string name,
                               std::function<std::optional<Query>(const BindContext& context, std::string_view schema,
                                                                  std::string_view table)> resolve) {

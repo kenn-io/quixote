@@ -29,7 +29,7 @@ void ActiveStatements::CancelLocked(const SessionState* session, CancelledTokens
 ActiveStatement::ActiveStatement(const Session& session, const ActiveStatement* script)
     : all_(RuntimeAccess::Statements(session)), session_(RuntimeAccess::State(session)),
       cancel_(Outer(script) ? Outer(script)->token() : CancelToken{}),
-      context_(session, cancel_.token()) {
+      context_(session, cancel_.token()), asked_by_(asking_host) {
   // A thread that no longer exists can have held the lock below when the process forked.
   if (RuntimeAccess::IsForkedChild(session))
     throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
@@ -77,6 +77,12 @@ void ActiveStatement::Leave() noexcept {
 void ActiveStatement::Finish() {
   Leave();
   Check();
+}
+
+std::list<CatalogRead>* ActiveStatement::Reads() const noexcept {
+  for (const auto* statement = this; statement; statement = statement->asked_by_)
+    if (statement->session_ == session_ && statement->reads_) return statement->reads_;
+  return nullptr;
 }
 
 void ActiveStatement::Check() const {
