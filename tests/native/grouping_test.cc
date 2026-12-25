@@ -3966,8 +3966,10 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
         CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
     };
     for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
-    // These keep all groups, in whatever order the rows come. The two short inputs are enough for them.
-    if (batches < 120) for (const auto& shape : others) check(shape, 64 << 20);
+    // These keep all groups, in whatever order the rows come. The two short inputs are enough for them, and for a
+    // filter by the count the one where thousands of groups pass it.
+    for (const auto& shape : others)
+      if (batches < 120 || (limit == 16 << 20 && &shape == &others[1])) check(shape, 64 << 20);
   }
 }
 

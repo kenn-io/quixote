@@ -125,28 +125,64 @@ void LargerStepsKeepTheGroups() {
   SwissTable table(resource);
   Keys keys(resource);
   map(table, keys, 0, 3000);
+  int size = table.log_blocks();
+  table.reserve(20'000);  // Without spare memory it stays as it is.
+  CHECK(table.log_blocks() == size);
+  table.share(uint64_t{1} << 40, 16);
   table.reserve(20'000);
-  const int size = table.log_blocks();
+  size = table.log_blocks();
   map(table, keys, 0, 20'000);
   CHECK(table.log_blocks() == size && keys.stored.size() == 20'000);
   table.reserve(100);  // Never smaller.
+  // Full, it grows by two doublings, and by one when the memory has become scarce.
   map(table, keys, 0, 60'000);
-  CHECK(table.log_blocks() == size + 2 && keys.stored.size() == 60'000);
+  CHECK(table.log_blocks() == size + 2);
+  table.share(1 << 20, 16);
+  map(table, keys, 0, 120'000);
+  CHECK(table.log_blocks() == size + 3 && keys.stored.size() == 120'000);
+}
 
-  // With much free memory a full table grows by two doublings, with little by one.
-  for (const uint64_t free : {uint64_t{1} << 40, uint64_t{1} << 10}) {
-    SwissTable grows(resource);
-    Keys own(resource);
-    known.clear();
-    for (uint32_t end = 1000; end <= 40'000; end += 1000) {
-      const int before = grows.log_blocks();
-      grows.share(free, 16);
-      map(grows, own, end - 1000, end);
-      if (end > 1000 && grows.log_blocks() != before) CHECK(grows.log_blocks() == before + (free > (1 << 20) ? 2 : 1));
+// The larger step is for tables that take at most an eighth of the free memory together, at their new size.
+void LargerStepsKeepToTheirShare() {
+  auto* resource = std::pmr::new_delete_resource();
+  swiss_util::TempVectorStack scratch(resource, 64 * 1024);
+  struct Case { uint64_t free; uint32_t groups; int size; };
+  // Four blocks of 16 bytes and 64 behind them are 128 bytes, 16 blocks are 320. One block is full with four groups,
+  // two with 8, four with 16. A single batch can need several steps.
+  for (const auto [free, groups, size] : {Case{8 * 16 * 128, 4, 2}, Case{8 * 16 * 128 - 1, 4, 1},
+                                          Case{8 * 16 * 320, 16, 4}, Case{8 * 16 * 320 - 1, 16, 3},
+                                          // 64 blocks take 24 bytes each, because their numbers have two bytes.
+                                          Case{8 * 16 * 1600, 64, 6}, Case{8 * 16 * 1600 - 1, 64, 5}}) {
+    SwissTable table(resource);
+    Keys keys(resource);
+    table.share(free, 16);
+    std::vector<Key> values;
+    std::vector<uint32_t> hashes, ids(groups);
+    for (uint32_t k = 0; k < groups; ++k) {
+      values.push_back(k);
+      hashes.push_back(k * 2654435769u);
     }
-    map(grows, own, 0, 40'000);
-    CHECK(own.stored.size() == 40'000);
+    keys.Map(table, scratch, values, hashes, ids);
+    CHECK(table.log_blocks() == size && keys.stored.size() == groups);
   }
+}
+
+// The first of two equal new keys fills the table. The second must find it after the larger step.
+void EqualNewKeysAcrossALargerStep() {
+  auto* resource = std::pmr::new_delete_resource();
+  swiss_util::TempVectorStack scratch(resource, 8192);
+  SwissTable table(resource);
+  Keys keys(resource);
+  table.share(uint64_t{1} << 40, 1);
+  const std::array<Key, 8> values{0, 1, 2, 3, 3, 0, 4, 4};
+  const std::array<uint32_t, 8> hashes{1u << 30, 1u << 30, UINT32_MAX, UINT32_MAX, UINT32_MAX, 1u << 30, 7, 7};
+  std::array<uint32_t, 8> groups;
+  for (size_t first = 0; first < values.size(); first += first ? 5 : 3) {
+    const size_t n = first ? 5 : 3;
+    keys.Map(table, scratch, std::span(values).subspan(first, n), std::span(hashes).subspan(first, n), std::span(groups).subspan(first, n));
+  }
+  CHECK(table.log_blocks() == 2 && keys.stored.size() == 5);
+  for (size_t i = 0; i < values.size(); ++i) CHECK(keys.stored.at(groups[i]) == values[i]);
 }
 
 void MixedHomeBlocksAfterOverflow() {
@@ -286,6 +322,8 @@ int main() {
   DuplicatesNullsAndStampCollisions();
   MixedRetriesAcrossGrowth();
   LargerStepsKeepTheGroups();
+  LargerStepsKeepToTheirShare();
+  EqualNewKeysAcrossALargerStep();
   MixedHomeBlocksAfterOverflow();
   OverflowWrapAndCompactIdGrowth();
   AllocationAndCallbackFailuresUnwind();

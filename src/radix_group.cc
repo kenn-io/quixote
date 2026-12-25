@@ -1390,7 +1390,10 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     if (deferring_.load(std::memory_order_relaxed)) {
       const size_t groups = targets_[p].state->size() + queued;
       targets_[p].state->Reserve(groups);
-      if (part.swiss) part.swiss->reserve(groups);
+      if (part.swiss) {
+        part.swiss->share(FreeBytes(), std::min(workers_.size(), num_partitions_));
+        part.swiss->reserve(groups);
+      }
     } else {
       MakeRoom(p, added);
     }

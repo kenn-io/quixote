@@ -633,13 +633,14 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
 void SwissTable::reserve(size_t groups) {
   int next = log_blocks_;
   while (next < 29 && groups >= static_cast<size_t>(num_groups_for_resize(next))) ++next;
-  if (next > log_blocks_) grow(next);
+  if (next > log_blocks_ && bytes_for(next) <= spare_bytes_) grow(next);
 }
 
 void SwissTable::grow_when_full() {
   if (log_blocks_ == 29)
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  grow(std::min(29, log_blocks_ + doublings_));
+  const int next = std::min(29, log_blocks_ + 2);
+  grow(bytes_for(next) <= spare_bytes_ ? next : log_blocks_ + 1);
 }
 
 void SwissTable::grow(int next) {
