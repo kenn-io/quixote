@@ -983,6 +983,46 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
   return *st.prepared;
 }
 
+// Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,
+// and a function can give something else each time.
+bool IsPlainValue(const sql::ExprAst& value) {
+  using enum sql::ExprKind;
+  switch (value.kind) {
+    case Number: case String: case Boolean: case Null: case Date: case Timestamp: case Decimal: case Param: return true;
+    case Unary: case Cast: return value.ast_depth < 8 && std::ranges::all_of(value.args, IsPlainValue);
+    default: return false;
+  }
+}
+
+// Whether a statement is INSERT ... VALUES with one row of plain values.
+bool InsertsPlainRow(const sql::StatementAst& stmt) {
+  const auto* insert = std::get_if<sql::InsertAst>(&stmt.body);
+  if (!insert || !insert->query) return false;
+  const auto& query = *insert->query;
+  const auto* values = std::get_if<sql::ValuesAst>(&query.body);
+  return values && values->rows.size() == 1 && query.ctes.empty() && query.order_by.empty() && !query.limit && !query.offset &&
+         std::ranges::all_of(values->rows[0], IsPlainValue);
+}
+
+void ShiftParameters(sql::ExprAst& value, int64_t by) {
+  if (value.kind == sql::ExprKind::Param) value.param_index += by;
+  for (auto& part : value.args) ShiftParameters(part, by);
+}
+
+// An INSERT of one row as one of `rows` rows, each with its own parameters.
+sql::StatementAst RepeatRow(const sql::StatementAst& stmt, size_t rows) {
+  auto repeated = stmt;
+  auto& insert = std::get<sql::InsertAst>(repeated.body);
+  insert.query = std::make_shared<sql::QueryAst>(*insert.query);
+  auto& values = std::get<sql::ValuesAst>(insert.query->body).rows;
+  for (size_t r = 1; r < rows; ++r) {
+    values.push_back(values.front());
+    for (auto& value : values.back()) ShiftParameters(value, static_cast<int64_t>(r * stmt.param_count));
+  }
+  repeated.param_count = rows * stmt.param_count;
+  return repeated;
+}
+
 // Parameter rows for one execution: exactly one positional value per placeholder.
 // An empty result means bound data with zero rows, which runs nothing.
 std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt) {
@@ -1088,7 +1128,54 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         batch_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
       }
-      for (const auto& params : param_rows) {
+      const auto execute = [&](const sql::StatementAst& stmt, const std::vector<sql::BoundParam>& params) {
+        SqlExecutionResult result;
+        {
+          // DDL collects inside the SQL layer; StatementCancel reaches it via both the
+          // session and the operation cancellation token checked during planning,
+          // collection startup, and publication.
+          ScopedFlag ddl(st.ddl_running);
+          result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
+        }
+        if (result.rows_affected >= 0) {
+          affected += result.rows_affected;
+          any_count = true;
+        }
+        return result;
+      };
+      // Many rows for one INSERT go in together, some at a time, because most of what an INSERT costs does not depend on
+      // its rows. If one of them fails, none of these is in the table yet. Then they go in one by one, so that the rows
+      // before it are there, and the error is its own.
+      constexpr size_t kMostRows = 128, kMostText = 1 << 20;
+      bool together = statements.size() == 1 && param_rows.size() > 1 && InsertsPlainRow(statements.front());
+      std::optional<sql::StatementAst> repeated;
+      size_t repeated_rows = 0;
+      for (size_t next = 0; next < param_rows.size(); ++next) {
+        if (together) {
+          std::vector<sql::BoundParam> all;
+          size_t rows = 0, text = 0;
+          for (; rows < kMostRows && next + rows < param_rows.size(); ++rows) {
+            const auto& row = param_rows[next + rows];
+            for (const auto& value : row) text += value.text_val.size();
+            if (rows && text > kMostText) break;
+            all.insert(all.end(), row.begin(), row.end());
+          }
+          if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
+          if (rows > 1) {
+            if (repeated_rows != rows) repeated = RepeatRow(statements.front(), rows);
+            repeated_rows = rows;
+            try {
+              const auto result = execute(*repeated, all);
+              if (out) count = result.rows_affected;
+              next += rows - 1;
+              continue;
+            } catch (const EngineError& error) {
+              if (error.code() == ErrorCode::Cancelled) throw;
+              together = false;
+            }
+          }
+        }
+        const auto& params = param_rows[next];
         for (size_t i = 0; i < statements.size(); ++i) {
           if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
           const auto& stmt = statements[i];
@@ -1124,18 +1211,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
             if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
             continue;
           }
-          SqlExecutionResult result;
-          {
-            // DDL collects inside the SQL layer; StatementCancel reaches it via both the
-            // session and the operation cancellation token checked during planning,
-            // collection startup, and publication.
-            ScopedFlag ddl(st.ddl_running);
-            result = sql::ExecuteStatement(session, stmt, no_tables, {}, params, cancelled, {}, batch_time_us);
-          }
-          if (result.rows_affected >= 0) {
-            affected += result.rows_affected;
-            any_count = true;
-          }
+          const auto result = execute(stmt, params);
           // As DuckDB does, a statement without result rows returns a Count column: one
           // row with the affected row count when known (CREATE TABLE AS), else none.
           if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
