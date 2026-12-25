@@ -56,6 +56,16 @@ class HiddenRows {
       rows += std::min(ranges_[at].end, end) - std::max(ranges_[at].begin, begin);
     return rows;
   }
+  // The position behind the first `rows` rows to see. It can be behind the last one of the scan.
+  uint64_t EndOfFirst(uint64_t rows) const {
+    uint64_t end = rows;
+    for (auto range = ranges_.begin(); range != ranges_.end() && range->begin < end; ++range) {
+      const auto hidden = range->end - range->begin;
+      if (end > UINT64_MAX - hidden) return UINT64_MAX;
+      end += hidden;
+    }
+    return end;
+  }
   // The first row to see from `row` on. It can be behind the last one of the scan.
   uint64_t NextVisible(size_t& at, uint64_t row) const {
     Advance(at, row);

@@ -22,6 +22,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -413,6 +414,39 @@ void SmallMemoryAndStreams() {
   CHECK(dropped.Next());
 }
 
+// The rows that a limit takes can lie anywhere behind hidden ones. Here each row group has one to see, or two.
+void LimitBehindHiddenRows() {
+  // A limit of a few rows would run on one thread, which does not read ahead.
+  const uint64_t rows_per_context = detail::RowsPerContext().exchange(1);
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 1 << 30}), 1 << 30);  // Enough memory to read ahead.
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 12000)", {.row_group_rows = 1000, .page_rows = 100});
+  std::vector<RowRange> hidden;
+  std::vector<int64_t> visible;
+  for (uint64_t group = 0; group < 12000; group += 1000) {
+    hidden.push_back({group, group + 900});
+    visible.push_back(static_cast<int64_t>(group) + 901);
+    if (group % 3000) visible.push_back(static_cast<int64_t>(group) + 1000);
+    hidden.push_back({group + 901, group + (group % 3000 ? 999 : 1000)});
+  }
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = hidden}}));
+  for (size_t limit = 0; limit <= visible.size() + 1; ++limit) {
+    const auto sql = "SELECT id + 1 AS id FROM t LIMIT " + std::to_string(limit);
+    const auto rows = std::min(limit, visible.size());
+    std::vector<int64_t> got;
+    auto stream = session.Sql(sql).Stream();
+    while (const auto batch = stream.Next()) {
+      const auto& id = detail::Columns(*batch)[0];
+      const auto* values = reinterpret_cast<const int64_t*>(id.values.data()) + id.offset;
+      got.insert(got.end(), values, values + batch->num_rows());
+    }
+    CHECK((got == std::vector(visible.begin(), visible.begin() + rows)));
+    CHECK(session.Sql(sql).Collect().num_rows() == rows);
+  }
+  CHECK((Rows(session.Sql("SELECT id + 1 FROM t LIMIT 2 OFFSET 17").Collect()) == std::vector<std::string>{"11000", "11901"}));
+  detail::RowsPerContext() = rows_per_context;
+}
+
 // Groups that are hidden as a whole are not read, and no count shows hidden rows.
 void WhatAProfileShows() {
   Folder folder;
@@ -485,6 +519,7 @@ int main(int argc, char** argv) {
       {"long text", LongTextInHiddenRows},
       {"two versions", TwoVersionsOfOneFile},
       {"small memory", SmallMemoryAndStreams},
+      {"limit", LimitBehindHiddenRows},
       {"profile", WhatAProfileShows},
       {"join filter", WhatAJoinFilterCounts},
       {"mistakes", MistakesAreErrors},

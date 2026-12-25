@@ -763,7 +763,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       ahead_ = std::make_unique<ReadAhead>();
       ahead_->max_bytes = std::min(bytes, output_->ahead_bytes);
       // Without a filter, the rows that a limit takes are the first ones of the file.
-      if (!filtered_ && plan_->distinct == BoundPlan::Distinct::None) ahead_->end = output_->wanted_rows;
+      if (!filtered_ && plan_->distinct == BoundPlan::Distinct::None)
+        ahead_->end = input_->scan->EndOfFirst(output_->wanted_rows);
       ahead_->rows = std::min(ahead_->max_rows, ReadAheadSettings().first_rows.load());
       // Behind a filter or a join, a limit needs an unknown number of rows. The lead does not grow for it.
       if (output_->may_stop && ahead_->end == UINT64_MAX) ahead_->max_rows = ahead_->rows;

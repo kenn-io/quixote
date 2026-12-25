@@ -954,6 +954,7 @@ class Plan final : public ScanPlan {
     return hidden ? rows - hidden->Count(group.ordinal, group.ordinal + rows) : rows;
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
+  uint64_t EndOfFirst(uint64_t rows) const override { return hidden ? hidden->EndOfFirst(rows) : rows; }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,
       const std::vector<bool>& wanted) const override {
