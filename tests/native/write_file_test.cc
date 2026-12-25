@@ -7,7 +7,6 @@
 #include "quixote/query.h"
 #include "check.h"
 #include <atomic>
-#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -101,8 +100,7 @@ void ReleaseFunctionsHoldNothingUp(const std::string& path, uint64_t limit, size
 }
 }  // namespace
 
-int main(int argc, char** argv) {
-  if (argc > 1) { const int c = std::atoi(argv[1]); ReleaseFunctionsHoldNothingUp("/dev/shm/x678-" + std::to_string(getpid()), c == 2 ? 1 << 20 : 4 << 20, c == 3 ? 4 : 1, c == 3 ? 3 : 2, c == 3 ? 4 : 3); return 0; }
+int main() {
   char pattern[] = "quixote-write-XXXXXX";
   CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern), path = dir / "data.parquet";
