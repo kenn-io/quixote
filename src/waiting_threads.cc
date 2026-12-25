@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace quixote::detail {
@@ -116,6 +117,10 @@ class WaitingThreads final : public Executor {
       Settle();
       if (closed_) return;
       Add(*self);
+      // A source with small batches has the next task already. Then this thread need not go to sleep.
+      lock.unlock();
+      std::this_thread::yield();
+      lock.lock();
       while (!self->ready.wait_for(lock, idle_time_, [&] { return self->task || closed_; }))
         if (self->has_worker) return End(self, lock);
       if (!self->task) return;
