@@ -121,6 +121,29 @@ void ACancelReachesARunningOpen() {
   }
 }
 
+// The query is over at once, but RequestCancel() finds neither a source nor an evaluator any more.
+void AnOpenThatCancelsItselfIsTold() {
+  for (const std::string sql : kBoth) {
+    Fixture f;
+    CancelToken kept;
+    std::atomic<int> told{0};
+    CancelCallback callback;
+    const auto cancel = [&](const CancelToken& token) {
+      kept = token;
+      callback = token.OnCancel([&] { ++told; });
+      f.session.Cancel();
+    };
+    f.source = [&](const CancelToken& token) { cancel(token); return std::make_shared<Source>(OneRow); };
+    f.function = [&](const CancelToken& token) {
+      cancel(token);
+      return std::make_shared<Evaluator>([](const Batch& arguments) { return arguments; });
+    };
+    CHECK(Fails([&] { f.session.Sql(sql).Collect(); }) == ErrorCode::Cancelled);
+    CHECK(kept.cancelled() && told == 1);
+    f.Idle();
+  }
+}
+
 // Nobody cancels here. The first row is enough for the LIMIT, and by then the host works on the next ones.
 void ALimitIsACancelToo() {
   for (const std::string from : {"host_t", "(SELECT host_f(n) AS n FROM endless)"}) {
@@ -308,6 +331,7 @@ void ACancelOfOneExecutionLeavesTheOtherAlone() {
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"open", ACancelReachesARunningOpen},
+      {"itself", AnOpenThatCancelsItselfIsTold},
       {"limit", ALimitIsACancelToo},
       {"failure", AFailureElsewhereReachesARunningOpen},
       {"order", TheTokenComesBeforeRequestCancel},

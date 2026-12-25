@@ -709,13 +709,17 @@ struct LoneStep {
     channel->internal_sink = output->internal_sink = true;
     const auto function = std::make_shared<const detail::HostFunction>(detail::HostFunction{
         {{Type::Int64}, Type::Int64,
-         [evaluate = std::move(evaluate)](const CallRequest&) { return std::make_shared<Scripted>(evaluate); }}, "acme_same"});
+         [this, evaluate = std::move(evaluate)](const CallRequest& request) {
+           token = request.cancel;
+           return std::make_shared<Scripted>(evaluate);
+         }}, "acme_same"});
     const auto bound = detail::BindCall(detail::BindInput(kStepInput), function, {Col("x")}, "y");
     step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 2, 8 << 20);
   }
   std::shared_ptr<detail::OutputState> channel = std::make_shared<detail::OutputState>(),
                                        output = std::make_shared<detail::OutputState>();
   detail::PreparedPipeline step;
+  CancelToken token;  // Of its evaluator.
 };
 
 void AStepWakesOthersWithoutItsLocks() {
@@ -815,6 +819,29 @@ void AStepFreesBatchesWithoutItsLocks() {
     CHECK(!HookInLine::Result(*query) && !HookInLine::Result(*others));
     CHECK(hooked == freed);
   }
+}
+
+void AStoppedStepTellsItsToken() {
+  // A LIMIT stops the step first and tells the host right after that. A call can return in between, and
+  // then the evaluator is gone.
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 8 << 20);
+  LoneStep lone([&](const Batch& arguments) {
+    lone.output->stopped = true;
+    return arguments;
+  });
+  bool done = false;
+  auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
+    if (std::exchange(done, true)) return detail::InvokeResult::Finished;
+    lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
+    return lone.step.invoke(state, context);
+  });
+  query->Wait();
+  CHECK(lone.token.cancelled());
+  int told = 0;
+  const auto late = lone.token.OnCancel([&] { ++told; });
+  lone.step.cancel_sources();
+  CHECK(told == 1);
 }
 
 void AStepLeavesItsContextFree() {
@@ -1265,7 +1292,7 @@ int main() {
       {"one I/O thread", QueriesShareOneIoThread},       {"lifetime", TheSessionLetsGoOfAFunction},
       {"recursion", ARecursionCallsTheHostInItsSeedAlone}, {"evaluator back", AStoppedCallGivesItsEvaluatorBack},
       {"wake", AStepWakesOthersWithoutItsLocks},
-      {"free", AStepFreesBatchesWithoutItsLocks},
+      {"free", AStepFreesBatchesWithoutItsLocks},          {"stopped step", AStoppedStepTellsItsToken},
       {"context", AStepLeavesItsContextFree},          {"finished rows", RowsDoNotWaitForACall},
 #ifdef QUIXOTE_TEST_PARQUET
       {"Parquet decimals", DecimalsFromParquetArriveWhole},

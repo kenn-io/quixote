@@ -121,14 +121,19 @@ class CallStep {
   // A step whose rows nobody needs is not run again, but its query can go on for long. The host
   // gets its evaluator back when the last call is over.
   void DropIfStopped() noexcept {
+    CancelledTokens to_tell;
     Dropped dropped;
     std::optional<Batch> ready;
-    const std::scoped_lock lock(mutex_, cancel_mutex_);
-    if (calling_ || !output_->stopped) return;
-    dropped.rows.swap(rows_);
-    ready.swap(ready_);
-    dropped.evaluator.swap(evaluator_);
-    cancel_.End();
+    {
+      const std::scoped_lock lock(mutex_, cancel_mutex_);
+      if (calling_ || !output_->stopped) return;
+      dropped.rows.swap(rows_);
+      ready.swap(ready_);
+      dropped.evaluator.swap(evaluator_);
+      // RequestCancel() can still be on its way here, and finds nobody then.
+      cancel_.Cancel(to_tell);
+    }
+    to_tell.Tell();
   }
 
   // With mutex_ held. Returns whether there are rows now. If not, `empty` can be a batch without
