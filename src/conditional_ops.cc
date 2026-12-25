@@ -12,8 +12,10 @@
 #include "decimal.h"
 #include "expression_reuse.h"
 #include "kernels_ext.h"
+#include "kernels_visit.h"
 #include "range_selection.h"
 #include "stack_guard.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 namespace {
@@ -179,6 +181,11 @@ class Side {
       lanes = block_.data();
     }
   }
+  // The lanes from this row on if they can be read as they are, else null.
+  const Lane* Ready(uint64_t row) const {
+    if (constant_) return block_.data();
+    return checks_ ? nullptr : LanesInPlace<Lane>(from_, {row, 1, nullptr});
+  }
   bool HasNulls() const { return from_.validity; }
   bool CanFail() const { return from_.errors || checks_; }
   RowBits Valid(const LaneRows& rows) const { return ReadBits(from_.validity, from_.offset, rows, true); }
@@ -189,6 +196,8 @@ class Side {
     const auto valid = Valid(rows), too_large = Pack(too_large_, rows.count);
     return Combine([&](size_t w) { return failed.words[w] | (too_large.words[w] & valid.words[w]); });
   }
+
+  const Vector& from() const { return from_; }
 
   // Of the rows that were loaded last.
   const Lane* lanes;
@@ -229,6 +238,58 @@ void AtLeast(const Type& type, const Lane* a, const Lane* b, uint64_t count, Mas
   compare([](Lane lane) { return lane; });
 }
 
+// How NULLIF compares its arguments in blocks. What it cannot compare so goes row by row.
+enum class SameBy { Lane, Number, Double, Midnight, Row };
+
+SameBy HowToCompare(const Type& a, const Type& b) {
+  const bool decimal = a.id() == TypeId::Decimal128, other_decimal = b.id() == TypeId::Decimal128;
+  if (a.is_floating() || b.is_floating()) return decimal || other_decimal ? SameBy::Double : SameBy::Number;
+  if (decimal && other_decimal) return a.scale() == b.scale() ? SameBy::Lane : SameBy::Row;
+  if (a == b || (a.integer_bits() && b.integer_bits() && a != Type::UInt64 && b != Type::UInt64)) return SameBy::Lane;
+  if ((a == Type::Date32 && b.id() == TypeId::Timestamp) || (a.id() == TypeId::Timestamp && b == Type::Date32)) return SameBy::Midnight;
+  return SameBy::Row;
+}
+
+// The rows where two numbers, or points in time, differ. A NaN is equal to another one.
+template <class Lane>
+void Differ(SameBy by, const Type& a_type, const Vector& left, const Lane* a, const Type& b_type, const Vector& right,
+            const Lane* b, const LaneRows& rows, Mask& mask) {
+  const auto unless = [&](const auto& same) {
+    for (uint64_t i = 0; i < rows.count; ++i) mask[i] = -int64_t{!same(i)};
+  };
+  const auto numbers = [&](const auto& x, const auto& y) { unless([&](uint64_t i) { return (x(i) == y(i)) | ((x(i) != x(i)) & (y(i) != y(i))); }); };
+  if (by == SameBy::Double) {
+    Doubles x, y;
+    LoadDoubles(left, a_type, rows, x);
+    LoadDoubles(right, b_type, rows, y);
+    return numbers([&](uint64_t i) { return x[i]; }, [&](uint64_t i) { return y[i]; });
+  }
+  if constexpr (std::is_same_v<Lane, int64_t>) {
+    if (by == SameBy::Number) {
+      // Calls then(x), where x(i) is a lane of this type as a DOUBLE.
+      const auto as_double = [](const Type& type, const int64_t* lanes, const auto& then) {
+        if (type == Type::Float64) then([=](uint64_t i) { return std::bit_cast<double>(lanes[i]); });
+        else if (type == Type::Float32) then([=](uint64_t i) { return static_cast<double>(Float32Value(lanes[i])); });
+        else if (type == Type::UInt64) then([=](uint64_t i) { return static_cast<double>(static_cast<uint64_t>(lanes[i])); });
+        else then([=](uint64_t i) { return static_cast<double>(lanes[i]); });
+      };
+      return as_double(a_type, a, [&](const auto& x) { as_double(b_type, b, [&](const auto& y) { numbers(x, y); }); });
+    }
+    if (by == SameBy::Midnight) {
+      // A day that the timestamps do not reach equals none.
+      const bool day_first = a_type == Type::Date32;
+      const auto *days = day_first ? a : b, *ticks = day_first ? b : a;
+      const auto day = 86'400 * TicksPerSecond((day_first ? b_type : a_type).unit());
+      return unless([&](uint64_t i) {
+        int64_t start;
+        const bool reached = !__builtin_mul_overflow(days[i], day, &start);
+        return reached & (start == ticks[i]);
+      });
+    }
+  }
+  unless([&](uint64_t i) { return a[i] == b[i]; });
+}
+
 struct Results {
   uint8_t* validity;  // Null if no result can be null.
   uint8_t* errors;    // Null if none can fail.
@@ -240,6 +301,7 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
             Selection selection, Lane* values, Results& results) {
   Mask take;
   Block<Lane> chosen;
+  const auto same_by = expr.op == Op::NullIf ? HowToCompare(expr.left->type, expr.right->type) : SameBy::Lane;
   // Without nulls and errors the lanes of the mask are enough.
   const bool needs_bits = results.validity || results.errors ||
                           (expr.op != Op::IfElse && expr.op != Op::NullIf && (yes.HasNulls() || no.HasNulls()));
@@ -248,7 +310,7 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
     const LaneRows rows{at, std::min<uint64_t>(chosen.size(), total - at), selection ? selection->data() + at : nullptr};
     const auto n = rows.count;
     yes.Load(rows);
-    no.Load(rows);
+    if (same_by != SameBy::Double) no.Load(rows);
     const auto valid_yes = yes.Valid(rows), valid_no = no.Valid(rows);
     RowBits taken, undecided{};  // Undecided by an error in the condition.
     if (expr.op == Op::IfElse) {
@@ -272,13 +334,10 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
     } else if constexpr (!std::is_same_v<Lane, std::string_view>) {
       // GREATEST and LEAST take a value beside a null, and the first one of two that are equal. NULLIF takes
       // the second side, a null, if both are equal.
-      if (expr.op == Op::Least) AtLeast(expr.type, no.lanes, yes.lanes, n, take);
+      if (expr.op == Op::NullIf)
+        Differ(same_by, expr.left->type, yes.from(), yes.lanes, expr.right->type, no.from(), no.lanes, rows, take);
+      else if (expr.op == Op::Least) AtLeast(expr.type, no.lanes, yes.lanes, n, take);
       else AtLeast(expr.type, yes.lanes, no.lanes, n, take);
-      if (expr.op == Op::NullIf) {
-        Mask reverse;
-        AtLeast(expr.type, no.lanes, yes.lanes, n, reverse);
-        for (uint64_t i = 0; i < n; ++i) take[i] = ~(take[i] & reverse[i]);
-      }
       if (needs_bits) taken = Pack(take, n);
       if (expr.op != Op::NullIf && (yes.HasNulls() || no.HasNulls())) {
         taken = Combine([&](size_t w) { return (taken.words[w] & valid_yes.words[w]) | ~valid_no.words[w]; });
@@ -314,6 +373,152 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
     }), rows, results.validity);
   }
 }
+
+// The most arms of a CASE that are done in one go.
+constexpr size_t kMostArms = 16;
+
+// For the first conditions of a chain of CASEs in one another, the rows that take each arm, as one bit for each row
+// and `words` words for each arm. The last ones are the rows that no arm takes. An arm looks only at the rows
+// that are still open. Returns how many arms that are, or none if the chain is not that simple.
+QUIXOTE_OWN_FRAME size_t RowsOfArms(const BoundExpr& expr, const KernelScratch& scratch, std::span<const Column> batch,
+                                    uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals,
+                                    std::pmr::vector<int64_t>& bits, std::array<const BoundExpr*, kMostArms>& arms) {
+  const auto words = (count + 63) / 64;
+  const KeptResults::Rows rows{begin, count, selection, narrow_decimals};
+  PredicateMask test;
+  size_t size = 0;
+  const auto* next = &expr;
+  for (; size < kMostArms && next->op == Op::IfElse && next->type == expr.type; next = next->otherwise.get()) {
+    // A part that something else needs too is computed on its own.
+    if (size && scratch.reuse && scratch.reuse->Repeats(*next, rows) != RepeatedParts::kNone) break;
+    if (!test.Bind(*next->left, batch, begin)) break;
+    if (!size) {
+      bits.resize((kMostArms + 1) * words);
+      std::fill_n(bits.data(), words, selection ? 0 : -1);
+      if (selection) for (const auto row : *selection) bits[row / 64] |= static_cast<int64_t>(uint64_t{1} << (row % 64));
+      else if (count % 64) bits[words - 1] = static_cast<int64_t>((uint64_t{1} << (count % 64)) - 1);
+    }
+    auto *taken = bits.data() + size * words, *open = taken + words;
+    uint64_t left = 0;
+    for (uint64_t w = 0; w < words; ++w) {
+      const auto before = static_cast<uint64_t>(taken[w]);
+      const auto hits = before ? test.Mask(w * 64, static_cast<unsigned>(std::min<uint64_t>(64, count - w * 64)), before) : 0;
+      taken[w] = static_cast<int64_t>(hits);
+      open[w] = static_cast<int64_t>(before & ~hits);
+      left |= before & ~hits;
+    }
+    arms[size++] = next;
+    if (!left) break;
+  }
+  return size;
+}
+
+// Writes the values of one arm to the rows that take it.
+template <class Lane>
+void TakeArm(Side<Lane>& arm, const int64_t* rows_taken, uint64_t count, Lane* values, Results& results) {
+  constexpr uint64_t kBlock = std::tuple_size_v<Block<Lane>>;
+  std::array<uint32_t, kBlock> few;
+  for (uint64_t at = 0; at < count; at += kBlock) {
+    const auto n = std::min(kBlock, count - at), words = (n + 63) / 64;
+    RowBits taken{};
+    std::memcpy(taken.words.data(), rows_taken + at / 64, words * 8);
+    uint64_t size = 0;
+    for (uint64_t w = 0; w < words; ++w) size += std::popcount(taken.words[w]);
+    if (!size) continue;
+    LaneRows rows{at, n, nullptr};
+    if (size <= n / 4) {
+      auto* next = few.data();
+      for (uint64_t w = 0; w < words; ++w)
+        for (auto word = taken.words[w]; word; word &= word - 1) *next++ = static_cast<uint32_t>(at + w * 64 + std::countr_zero(word));
+      if (const auto* const lanes = arm.Ready(at)) {
+        for (uint64_t i = 0; i < size; ++i) values[few[i]] = lanes[few[i] - at];
+      } else {
+        rows = {at, size, few.data()};
+        taken.words.fill(UINT64_MAX);
+        arm.Load(rows);
+        for (uint64_t i = 0; i < size; ++i) values[few[i]] = arm.lanes[i];
+      }
+    } else {
+      arm.Load(rows);
+      if (size == n) {
+        std::copy_n(arm.lanes, n, values + at);
+      } else {
+        Mask take;
+        Unpack(taken, n, take);
+        Select(take, arm.lanes, values + at, n, values + at);
+      }
+    }
+    // The bitmaps begin with zeros, and every row takes one arm.
+    const auto write = [&](const RowBits& bits, uint8_t* bitmap) {
+      if (rows.selected) return WriteBits(bits, rows, bitmap);
+      std::array<uint64_t, kLaneBlock / 64> all;
+      std::memcpy(all.data(), bitmap + at / 8, words * 8);
+      for (uint64_t w = 0; w < words; ++w) all[w] |= bits.words[w] & taken.words[w];
+      std::memcpy(bitmap + at / 8, all.data(), words * 8);
+    };
+    RowBits failed{};
+    if (results.errors && arm.CanFail()) {
+      failed = arm.Failed(rows);
+      write(failed, results.errors);
+      for (uint64_t w = 0; w < words; ++w) results.failed |= (failed.words[w] & taken.words[w]) != 0;
+    }
+    // A row that failed counts as valid, so that its error is found.
+    if (results.validity) {
+      const auto valid = arm.Valid(rows);
+      write(Combine([&](size_t w) { return valid.words[w] | failed.words[w]; }), results.validity);
+    }
+  }
+}
+
+// An arm, the rows that take it as bits, and its values.
+struct Arm {
+  const BoundExpr* expr;
+  const int64_t* rows;
+  Vector values;
+};
+
+// Not inline, because EvaluateArms calls itself for a CASE in an arm, and the blocks here are large.
+QUIXOTE_OWN_FRAME Vector TakeArms(const BoundExpr& expr, std::span<const Arm> taken, uint64_t count, Selection selection,
+                                  KernelScratch::Slot& out) {
+  const auto words = (count + 63) / 64;
+  Vector result;
+  const auto run = [&]<class Lane>(std::pmr::vector<Lane>& values) {
+    if (std::is_same_v<Lane, std::string_view> && selection) values.assign(count, Lane{});  // As in EvaluateChoice.
+    else values.resize(count);
+    Results results{};
+    const auto any = [&](const auto& test) { return std::ranges::any_of(taken, test); };
+    if (any([](const Arm& arm) { return arm.values.validity; })) {
+      out.validity.assign(words * 8, 0);
+      result.validity = results.validity = out.validity.data();
+    }
+    const auto rescales = [&](const Arm& arm) { return expr.type.id() == TypeId::Decimal128 && arm.expr->type.scale() != expr.type.scale(); };
+    if (any([&](const Arm& arm) { return arm.values.errors || rescales(arm); })) {
+      out.errors.assign(words * 8, 0);
+      results.errors = out.errors.data();
+    }
+    for (const auto& arm : taken) {
+      Side<Lane> side(arm.values, arm.expr->type, expr.type);
+      TakeArm(side, arm.rows, count, values.data(), results);
+    }
+    if (results.failed) result.errors = out.errors.data();
+    if constexpr (std::is_same_v<Lane, std::string_view>) result.strings = values.data();
+    else result.values = reinterpret_cast<const std::byte*>(values.data());
+  };
+  if (expr.type.has_byte_offsets()) {
+    run(out.strings);
+  } else if (expr.type.id() != TypeId::Decimal128) {
+    result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
+    run(out.values);
+  } else if (expr.type.precision() <= 18 && std::ranges::none_of(taken, [](const Arm& arm) { return arm.values.kind == Vector::Decimal128; })) {
+    result.kind = Vector::Decimal64;
+    run(out.values);
+  } else {
+    result.kind = Vector::Decimal128;
+    run(out.decimals);
+  }
+  return result;
+}
+
 // What it costs to compute an expression for a row that does not need it.
 enum class Cost {
   Low,   // It runs in blocks, or its result is there already.
@@ -431,11 +636,10 @@ bool EvaluateChoice(const BoundExpr& expr, const Vector& left, const Vector& rig
   if (text && !decide && expr.op != Op::Coalesce) return false;
   const auto &yes = decide ? right : left, &no = decide ? other : right;
   const auto &yes_type = decide ? expr.right->type : expr.left->type, &no_type = decide ? expr.otherwise->type : expr.right->type;
-  // NULLIF compares decimals of any scales.
-  if (decimal && null_if && (yes_type.scale() != expr.type.scale() || no_type.scale() != expr.type.scale())) return false;
+  if (null_if && HowToCompare(yes_type, no_type) == SameBy::Row) return false;
 
   const auto run = [&]<class Lane>(std::pmr::vector<Lane>& values) {
-    Side<Lane> a(yes, yes_type, expr.type), b(no, no_type, expr.type);
+    Side<Lane> a(yes, yes_type, expr.type), b(no, no_type, null_if ? no_type : expr.type);
     if (text && selection) values.assign(count, Lane{});  // Skipped rows must not keep views into another batch.
     else values.resize(count);
     Results results{};
@@ -467,6 +671,35 @@ bool EvaluateChoice(const BoundExpr& expr, const Vector& left, const Vector& rig
     result.kind = Vector::Decimal128;
     run(out.decimals);
   }
+  return true;
+}
+
+bool EvaluateArms(KernelScratch& scratch, size_t slot, const BoundExpr& expr, std::span<const Column> batch,
+                  uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals, Vector& result) {
+  if (expr.op != Op::IfElse || expr.otherwise->op != Op::IfElse || !count) return false;
+  if (scratch.next == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  auto* const memory = scratch.slots.get_allocator().resource();
+  std::array<const BoundExpr*, kMostArms> arms;
+  const auto size = RowsOfArms(expr, scratch, batch, begin, count, selection, narrow_decimals,
+                               scratch.slots[scratch.next].values, arms);
+  if (!size) return false;
+  const auto* const bits = scratch.slots[scratch.next++].values.data();
+  const auto words = (count + 63) / 64;
+  // Of the arms that some row takes, and of the rest.
+  std::pmr::vector<Arm> taken(memory);
+  taken.reserve(size + 1);
+  for (size_t k = 0; k <= size; ++k) {
+    const auto* const rows_taken = bits + k * words;
+    if (std::all_of(rows_taken, rows_taken + words, [](int64_t word) { return !word; })) continue;
+    const auto& value = k < size ? *arms[k]->right : *arms[size - 1]->otherwise;
+    const Vector decides{Vector::Bitmap, reinterpret_cast<const std::byte*>(rows_taken)};
+    const auto rows = RowsThatNeed(scratch, Op::IfElse, value, false, decides, begin, count, selection, narrow_decimals);
+    const KeptResults::Some some(scratch, selection, rows);
+    taken.push_back({&value, rows_taken, Evaluate(scratch, value, batch, begin, count, rows, narrow_decimals)});
+  }
+  // Texts can borrow the bytes of what is below.
+  if (!expr.type.has_byte_offsets()) scratch.next = slot + 1;
+  result = TakeArms(expr, taken, count, selection, scratch.slots[slot]);
   return true;
 }
 }  // namespace quixote::detail

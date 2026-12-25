@@ -55,6 +55,9 @@ bool SecondGoesFirst(const KernelScratch&, const BoundExpr& expr, uint64_t begin
 // The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.
 bool EvaluateCondition(KernelScratch&, const BoundExpr& condition, std::span<const Column>, uint64_t begin, uint64_t count,
                        Selection, Vector& result);
+// CASE with several arms whose conditions are simple. Its result lies in `slot`. False if they are not that simple.
+bool EvaluateArms(KernelScratch&, size_t slot, const BoundExpr& expr, std::span<const Column>, uint64_t begin, uint64_t count,
+                  Selection, bool narrow_decimals, Vector& result);
 // A numeric lane as a floating-point number.
 double NumericValue(Int128 lane, Type type);
 Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count);
@@ -147,6 +150,9 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 // Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
 // A lane of a UInt64 has its bits.
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
+using Doubles = std::array<double, kLaneBlock>;
+// Loads numbers of any type as DOUBLEs.
+void LoadDoubles(const Vector&, const Type&, const LaneRows&, Doubles& to);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :

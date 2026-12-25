@@ -448,6 +448,61 @@ template <class T>
   });
 }
 
+namespace {
+// Whether two numbers of which one is a floating-point number, or two points in time, are equal, whatever their types
+// are. The numbers are compared as DOUBLE, as = does it.
+bool SameValue(Int128 a, const Type& a_type, Int128 b, const Type& b_type) {
+  if (a_type.is_floating() || b_type.is_floating()) {
+    const auto number = [](Int128 lane, const Type& type) {
+      if (type.is_floating()) return FloatValue(lane, type);
+      Int128 converted = 0;
+      ConvertNumeric(lane, type, Type::Float64, converted);
+      return FloatValue(converted, Type::Float64);
+    };
+    return !FloatCompare(number(a, a_type), number(b, b_type));
+  }
+  const auto nanos = [](Int128 ticks, const Type& type) {
+    if (type == Type::Date32) return ticks * 86'400 * 1'000'000'000;
+    return ticks * (1'000'000'000 / (type.is_date() ? 1000 : TicksPerSecond(type.unit())));
+  };
+  return a_type == b_type ? a == b : nanos(a, a_type) == nanos(b, b_type);
+}
+
+// NULLIF of two numbers, or points in time, that EvaluateChoice does not compare in blocks.
+void NullIfByRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t count, Selection selection,
+                 KernelScratch::Slot& out, Vector& result) {
+  const auto &a = expr.left->type, &b = expr.right->type;
+  const bool decimal = expr.type.id() == TypeId::Decimal128;
+  // The digits after the point of a whole number or a decimal, and -1 for other types.
+  const auto digits = [](const Type& type) { return type.id() == TypeId::Decimal128 ? type.scale() : type.integer_bits() ? 0 : -1; };
+  const int a_digits = digits(a), b_digits = digits(b);
+  out.validity.assign((count + 7) / 8, 0);
+  out.errors.assign((count + 7) / 8, 0);
+  result.validity = out.validity.data();
+  for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+    const auto row = selection ? (*selection)[j] : j;
+    bool valid = Valid(left, row), failed = Failed(left, row);
+    if (valid && Valid(right, row)) {
+      failed |= Failed(right, row);
+      if (!failed)
+        valid = a_digits >= 0 && b_digits >= 0 ? CompareDecimal(ReadLane(left, row), a_digits, ReadLane(right, row), b_digits) != 0
+                                               : !SameValue(ReadLane(left, row), a, ReadLane(right, row), b);
+    }
+    if (valid && !failed) {
+      // A decimal that is larger than its type stays as it is.
+      if (decimal && a == expr.type) out.decimals[row] = ReadLane(left, row);
+      else if (decimal) failed = !ConvertNumeric(ReadLane(left, row), a, expr.type, out.decimals[row]);
+      else out.values[row] = static_cast<int64_t>(ReadLane(left, row));
+    }
+    if (failed) {
+      bits::SetBitTo(out.errors.data(), row, true);
+      result.errors = out.errors.data();
+    }
+    bits::SetBitTo(out.validity.data(), row, valid || failed);
+  }
+}
+}  // namespace
+
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
                       const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out,
                       const QueryState* query) {
@@ -472,6 +527,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.values.resize(count);
     result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
     result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  }
+  if (expr.op == Op::NullIf && !string) {
+    NullIfByRow(expr, left, right, count, selection, out, result);
+    return result;
   }
   if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity &&
       !left.errors && !selection) {
@@ -589,15 +648,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     if (expr.op == Op::NullIf) {
       if (valid && Valid(right, row)) {
         failed |= Failed(right, row);
-        if (!failed)
-          valid = string ? text_at(row) != *ReadString(right, row)
-                         : CompareDecimal(ReadLane(left, row), expr.left->type.scale(),
-                                          ReadLane(right, row), expr.right->type.scale()) != 0;
+        if (!failed) valid = text_at(row) != *ReadString(right, row);
       }
-      if (valid && !failed) {
-        if (string) out.strings[row] = text_at(row);
-        else failed = !ConvertNumeric(ReadLane(left, row), expr.left->type, expr.type, out.decimals[row]);
-      }
+      if (valid && !failed) out.strings[row] = text_at(row);
     } else if (expr.op == Op::Between) {
       const auto p_type = expr.left->type;
       const auto lo_type = expr.right->type;
