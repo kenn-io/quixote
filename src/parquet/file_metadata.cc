@@ -1006,13 +1006,25 @@ bool WrapsElement(const WireNode& list) {
          wrapper.field.name != "array" && wrapper.field.name != list.field.name + "_tuple";
 }
 
-// Adds the ID of the field and of those inside it to `ids`, depth first, or -1 for one that has none.
+// A repeated field without a LIST around it is a list and its element in one. A file has one ID for both. This has
+// another one for the element, if there is a mapping by name.
+using ElementIds = std::unordered_map<const format::SchemaElement*, int32_t>;
+// The IDs of a field and of those inside it, depth first, or -1 for one that has none.
+struct FieldIds {
+  const ElementIds& elements;
+  std::vector<int32_t> found = {};
+  void Add(const format::SchemaElement& f, bool element) {
+    if (const auto own = element ? elements.find(&f) : elements.end(); own != elements.end()) found.push_back(own->second);
+    else found.push_back(f.__isset.field_id && f.field_id >= 0 ? f.field_id : -1);
+  }
+};
+
 Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector<ValueEncoding>& encodings,
-                   std::vector<int32_t>& ids, bool repeated_element = false) {
+                   FieldIds& ids, bool repeated_element = false) {
   const auto& f = node.field;
   const bool nullable = f.repetition_type == format::FieldRepetitionType::OPTIONAL;
   const auto repeated = format::FieldRepetitionType::REPEATED;
-  ids.push_back(f.__isset.field_id && f.field_id >= 0 ? f.field_id : -1);
+  ids.Add(f, repeated_element);
   if (f.repetition_type == repeated && !repeated_element) {
     auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
     return {f.name, Type::List(std::move(item)), false};
@@ -1067,35 +1079,46 @@ struct LeafPlan {
   std::vector<bool> whole;
   // Whether the field IDs are those of ParquetFile::field_ids and not of the file.
   bool ids_by_name = false;
+  ElementIds element_ids;
 };
 
 // Gives each field of a file the ID that its name has in the table, or none.
 class IdsByName {
  public:
-  IdsByName(std::vector<format::SchemaElement>& schema, const ParquetFieldIds& ids) : schema_(schema), ids_(ids) {}
-  // `name` is that of the field, or its role in a list or a map.
-  void Set(const WireNode& node, const std::string& name) {
+  IdsByName(LeafPlan& plan, const ParquetFieldIds& ids) : schema_(plan.schema), elements_(plan.element_ids), ids_(ids) {}
+  // `name` is that of the field, or its role in a list or a map. `element` says that a LIST around it repeats it.
+  void Set(const WireNode& node, const std::string& name, bool element = false) {
     CheckStack();
     path_.push_back(name);
     auto& field = schema_[static_cast<size_t>(&node.field - schema_.data())];
-    const auto found = ids_.by_name.find(path_);
-    field.__isset.field_id = found != ids_.by_name.end();
-    if (field.__isset.field_id) field.field_id = found->second;
+    const auto id = [&] {
+      const auto found = ids_.by_name.find(path_);
+      return found == ids_.by_name.end() ? -1 : found->second;
+    };
+    field.__set_field_id(id());
+    const bool both = field.repetition_type == format::FieldRepetitionType::REPEATED && !element;
+    if (both) {
+      path_.push_back("element");
+      elements_.emplace(&field, id());
+    }
     // The group between a list or a map and what is in it is no field. If the file has another number of groups
     // there, ResolveField() says so.
     const bool list = IsList(field), map = IsMap(field);
     if ((list || map) && node.children.size() == 1) {
       const auto& group = node.children.front();
       if (map) for (size_t i = 0; i < std::min<size_t>(group.children.size(), 2); ++i) Set(group.children[i], i ? "value" : "key");
-      else Set(WrapsElement(node) ? group.children.front() : group, "element");
+      else if (WrapsElement(node)) Set(group.children.front(), "element");
+      else Set(group, "element", true);
     } else {
       for (const auto& child : node.children) Set(child, child.field.name);
     }
+    if (both) path_.pop_back();
     path_.pop_back();
   }
 
  private:
   std::vector<format::SchemaElement>& schema_;
+  ElementIds& elements_;
   const ParquetFieldIds& ids_;
   std::vector<std::string> path_;
 };
@@ -1170,7 +1193,7 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   if (table) {
     const auto has_id = [](const auto& field) { return field.__isset.field_id && field.field_id >= 0; };
     if (field_ids && (field_ids->always || std::none_of(plan->schema.begin() + 1, plan->schema.end(), has_id))) {
-      IdsByName ids(plan->schema, *field_ids);
+      IdsByName ids(*plan, *field_ids);
       for (const auto& node : plan->roots) ids.Set(node, node.field.name);
       plan->ids_by_name = true;
     }
@@ -1818,13 +1841,13 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     }
     const auto hint = hints_by_name.find(roots[index].field.name);
     std::vector<ValueEncoding> encodings;
-    std::vector<int32_t> ids;
+    FieldIds ids{plan->element_ids};
     const auto column = result.schema.fields.size();
     auto field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
                               encodings, ids);
     if (table) {
       const auto& wanted = table->columns()[column];
-      ColumnCheck(wanted, ids, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
+      ColumnCheck(wanted, ids.found, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
       field.type = wanted.type;
     }
     auto& source = sources->emplace_back(field.type);

@@ -321,6 +321,45 @@ void NamesReachInsideAColumn() {
   }
 }
 
+// Old writers have lists without a group around them: one repeated field, which is the list and its item in one.
+void ARepeatedFieldHasTwoNames() {
+  Fixture f;
+  // Neither a list nor an item can be missing here, as in such a file.
+  Schema schema;
+  std::vector<Batch> batches;
+  const auto table = f.session.Sql("SELECT list(v ORDER BY v) AS l FROM (SELECT range AS id, range AS v FROM range(0, 1000) UNION ALL"
+                                   " SELECT range, range * 2 FROM range(0, 1000)) GROUP BY id ORDER BY id").Collect();
+  for (const auto& batch : table.batches()) {
+    ArrowSchema types{};
+    ArrowArray rows{};
+    ExportArray(batch, &types, &rows);
+    types.children[0]->flags &= ~ARROW_FLAG_NULLABLE;
+    types.children[0]->children[0]->flags &= ~ARROW_FLAG_NULLABLE;
+    batches.push_back(ImportArray(&types, &rows));
+    schema = batches.back().schema();
+  }
+  f.session.RegisterQuery("lists", f.session.FromTable(Table::FromBatches(schema, std::move(batches))));
+  auto file = InMemory(WithFooter(*Load(f.Write("SELECT l FROM lists")), [](auto& footer) {
+    // `required group l (LIST) { repeated group list { required int64 element } }` has the levels of `repeated int64 l`.
+    CHECK(footer.schema.size() == 4 && footer.schema[1].name == "l" && footer.schema[3].name == "element");
+    CHECK(footer.schema[1].repetition_type == 0 && footer.schema[3].repetition_type == 0);
+    auto field = footer.schema[3];
+    field.name = "l";
+    field.__set_repetition_type(footer.schema[2].repetition_type);
+    footer.schema.resize(1);
+    footer.schema.push_back(field);
+    for (auto& group : footer.row_groups) group.columns[0].meta_data.path_in_schema = {"l"};
+  }));
+  const auto type = ScanParquet(f.session, {file}).schema().fields[0].type;
+  CHECK(type == Type::List(Field{"l", Type::Int64, false}));
+  const std::vector<ParquetColumn> columns{{.name = "tags", .type = Type::List(Field{"item", Type::Int64, false}), .field_ids = {5, 6}}};
+  file.field_ids = ByName({{{"l"}, 5}, {{"l", "element"}, 6}});
+  f.session.RegisterQuery("t", ScanParquet(f.session, {file}, {.columns = columns}));
+  CHECK(f.Ask("SELECT sum(tags[1]), sum(tags[2]), count(*) FROM t") == std::vector<std::string>{"499500|999000|1000"});
+  file.field_ids = ByName({{{"l"}, 5}});
+  CHECK(Has(FailsWith(f, {file}, columns), "'tags.item' of the table has the field ID 6, and the field 'l.l' has none"));
+}
+
 void ColumnsCanBeFoundByName() {
   Fixture f;
   const auto one = f.Write("SELECT range AS id, 'a' || CAST(range AS VARCHAR) AS s, 1 AS more FROM range(0, 10)");
@@ -387,6 +426,7 @@ int main() {
       {"maps", MapsHaveIdsForKeysAndValues},
       {"names for IDs", ANameCanStandForAnId},
       {"names inside", NamesReachInsideAColumn},
+      {"repeated field", ARepeatedFieldHasTwoNames},
       {"by name", ColumnsCanBeFoundByName},
       {"nullable", ANullMakesAColumnNullable},
       {"no files", ATableCanHaveNoFiles},
