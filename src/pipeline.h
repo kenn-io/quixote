@@ -354,6 +354,8 @@ struct PreparedPipeline {
 // then have to wait. Up to 131,072 rows a group the order can pay for that; with 1,048,576
 // it made joins ten times as slow. A test can lower it.
 std::atomic<uint64_t>& OrderedBuildGroupRows();
+// Whether the plan gives the columns of `schema` as they are.
+bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema);
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);

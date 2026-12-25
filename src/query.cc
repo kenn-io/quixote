@@ -8,6 +8,7 @@
 #include "timeseries/asof_join.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <ranges>
 #include <span>
@@ -102,6 +103,11 @@ class RowLimits {
     // does it all. 63 others that look for work made that six times slower.
     uint64_t pieces;
     uint64_t texts;  // batches that are work for a thread of their own, however few rows they have
+    // The arms of a UNION ALL run one after another, so by itself it has only the pieces and texts of its
+    // largest arm. But a step above it can work on the rows of all arms at once.
+    uint64_t all_rows, all_texts;
+    uint64_t work;     // rows that all tables have, and their texts as so many rows
+    uint64_t changes;  // from one arm to the next
   };
   // Nothing where it is not certain. How many rows files, streams, tables of the host and recursions have is
   // not known here, and a function of the host may wait, so that other threads have to go on.
@@ -114,25 +120,31 @@ class RowLimits {
     if (input.table) {
       out.rows = input.table->num_rows();
       out.pieces = Pieces(out.rows, 4096);
-      const auto texts = Texts(*input.table);
-      if (!texts) return {};
-      out.texts = *texts;
+      const auto bytes = TextBytes(*input.table);
+      if (!bytes) return {};
+      out.texts = out.all_texts = std::min<uint64_t>(input.table->batches().size(), *bytes / kTextPerContext);
+      out.all_rows = out.rows;
+      out.work = Plus(out.rows, *bytes / 100);
     } else if (input.join) {
-      const auto left = Of(*input.join->left.input, *input.join->left.plan);
+      auto left = Of(*input.join->left.input, *input.join->left.plan);
       if (!left) return {};
-      const auto right = Of(*input.join->right.input, *input.join->right.plan);
+      auto right = Of(*input.join->right.input, *input.join->right.plan);
       if (!right) return {};
+      WorkOnAllArms(*left);
+      WorkOnAllArms(*right);
       out = Join(*input.join, *left, *right);
     } else if (input.set_op) {
       const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
       if (!left) return {};
       const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
       if (!right) return {};
-      out = {Plus(left->rows, right->rows), std::max(left->most, right->most), Plus(left->pieces, right->pieces),
-             Plus(left->texts, right->texts)};
+      out = {Plus(left->rows, right->rows), std::max(left->most, right->most), std::max(left->pieces, right->pieces),
+             std::max(left->texts, right->texts), Plus(left->all_rows, right->all_rows), Plus(left->all_texts, right->all_texts),
+             Plus(left->work, right->work), Plus(Plus(left->changes, right->changes), 1)};
     } else {
       return {};
     }
+    if (input.set_op && (input.set_op->kind != SetKind::UnionAll || !IsIdentityProjection(plan, input.schema))) WorkOnAllArms(out);
     // No step gives more rows than it reads, but an aggregate without keys gives one row for none, and so does
     // a subquery that stands for a value. From the last step to the first:
     uint64_t above = UINT64_MAX;
@@ -148,14 +160,19 @@ class RowLimits {
     // give far fewer than they could, so this is not worth all threads. Groups of these rows are few.
     if (sorts) out.pieces = std::max(out.pieces, std::min(Times(out.pieces, 4), Pieces(out.rows, kRowsPerContext)));
     out.rows = std::min(one ? 1 : out.rows, above);
+    out.all_rows = std::min(out.all_rows, out.rows);
     return out;
   }
 
  private:
+  static void WorkOnAllArms(Limits& in) {
+    in.pieces = std::max(in.pieces, Pieces(in.all_rows, kRowsPerContext));
+    in.texts = std::max(in.texts, in.all_texts);
+  }
   static uint64_t Pieces(uint64_t rows, uint64_t size) { return rows / size + (rows % size != 0); }
   // The offsets tell how much text a batch has, without reading it. But a table can have very many batches,
   // and a query may need only the first one.
-  std::optional<uint64_t> Texts(const Table& table) {
+  std::optional<uint64_t> TextBytes(const Table& table) {
     const auto& fields = table.schema().fields;
     uint64_t bytes = 0;
     for (size_t i = 0; i < fields.size(); ++i) {
@@ -169,11 +186,13 @@ class RowLimits {
         bytes += StringOffset(column, column.offset + batch.num_rows()) - StringOffset(column, column.offset);
       }
     }
-    return std::min<uint64_t>(table.batches().size(), bytes / kTextPerContext);
+    return bytes;
   }
   static Limits Join(const JoinPlan& join, const Limits& left, const Limits& right) {
     const auto pairs = Times(left.rows, right.rows);
-    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts)};
+    Limits out{pairs, std::max(left.most, right.most), Plus(left.pieces, right.pieces), Plus(left.texts, right.texts),
+               Plus(left.all_rows, right.all_rows), Plus(left.all_texts, right.all_texts), Plus(left.work, right.work),
+               Plus(left.changes, right.changes)};
     switch (join.type) {
       case JoinType::Inner: case JoinType::Cross: break;
       case JoinType::Left: out.rows = join.asof ? left.rows : std::max(pairs, left.rows); break;
@@ -204,8 +223,15 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
     // Tests want contexts that race, also those that find nothing to do.
-    if (rows_per_context == kRowsPerContext) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
-    return std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
+    const bool in_tests = rows_per_context != kRowsPerContext;
+    if (!in_tests) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
+    const auto busy = std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
+    if (in_tests || !limits->changes) return busy;
+    // Each change to the next arm wakes all threads. So c threads take work / c + changes * c * kRowsPerWake, in
+    // the time for one row. That is least where both parts are equal. With 1,000 arms of 1,000 rows, 32 threads
+    // made a sort five times slower than 4.
+    const auto fastest = std::sqrt(static_cast<double>(limits->work) / static_cast<double>(limits->changes) / kRowsPerWake);
+    return fastest >= static_cast<double>(busy) ? busy : std::max<uint64_t>(1, static_cast<uint64_t>(fastest));
   }
   return contexts;
 }
