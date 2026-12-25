@@ -5,41 +5,12 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <utility>
 
 namespace quixote::detail::parquet_block {
 namespace {
 using Bytes = std::pmr::vector<std::byte>;
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
-
-void SnappyLiteral(Bytes& out, std::span<const std::byte> literal) {
-  if (literal.empty()) return;
-  uint32_t n = literal.size() - 1;
-  if (n < 60) {
-    out.push_back(std::byte(n << 2));
-  } else {
-    const unsigned width = (std::bit_width(n) + 7) / 8;
-    out.push_back(std::byte((59 + width) << 2));
-    for (unsigned i = 0; i < width; ++i) out.push_back(std::byte(n >> (8 * i)));
-  }
-  out.insert(out.end(), literal.begin(), literal.end());
-}
-
-void Lz4Length(Bytes& out, size_t length) {
-  if (length < 15) return;
-  length -= 15;
-  while (length >= 255) {
-    out.push_back(std::byte{255});
-    length -= 255;
-  }
-  out.push_back(std::byte(length));
-}
-
-void Lz4Literal(Bytes& out, std::span<const std::byte> literal, size_t match_code) {
-  const size_t literals = std::min<size_t>(literal.size(), 15);
-  out.push_back(std::byte((literals << 4) | std::min<size_t>(match_code, 15)));
-  Lz4Length(out, literal.size());
-  out.insert(out.end(), literal.begin(), literal.end());
-}
 
 // The fast loops for Snappy and LZ4 take whole tags, or sequences, with their data, by these rules:
 //
@@ -332,61 +303,155 @@ bool Decoder::Advance(size_t& quantum) {
   }
 }
 
+namespace {
+// The encoder looks up every four bytes in a table that holds, for their hash, the last position where they stood.
+// If the same bytes are still there, it extends the match in both directions, and writes the bytes since the last
+// match and then the match. Both formats reach 64 KiB back with two bytes.
+constexpr unsigned kMostHashBits = 14;
+constexpr size_t kMostDistance = 65535;
+constexpr size_t kLeastMatch = 4;
+// No match begins in the last bytes of the input, so that sixteen can be read from each place before a match. LZ4
+// wants twelve of them, and the last five bytes as they are.
+constexpr size_t kTail = 16;
+
+uint32_t Load32(const std::byte* at) {
+  uint32_t word;
+  std::memcpy(&word, at, sizeof(word));
+  return word;
+}
+
+// How many bytes from `at` on are the same as those from `from` on, up to `end`.
+size_t MatchLength(const std::byte* from, const std::byte* at, const std::byte* end) {
+  const auto* const begin = at;
+  for (; end - at >= 8; at += 8, from += 8) {
+    uint64_t a, b;
+    std::memcpy(&a, from, 8);
+    std::memcpy(&b, at, 8);
+    if (const auto different = a ^ b) {
+      const auto bits = std::endian::native == std::endian::little ? std::countr_zero(different) : std::countl_zero(different);
+      return size_t(at - begin) + bits / 8;
+    }
+  }
+  while (at < end && *from == *at) ++at, ++from;
+  return at - begin;
+}
+
+// Most literals are short. Those before a match can be copied as sixteen bytes. The last ones have no bytes behind them.
+template <bool kBeforeMatch>
+std::byte* Copy(std::byte* out, std::span<const std::byte> bytes) {
+  if (kBeforeMatch && bytes.size() <= 16) Copy16(out, bytes.data());
+  else if (!bytes.empty()) std::memcpy(out, bytes.data(), bytes.size());
+  return out + bytes.size();
+}
+
+struct Snappy {
+  static constexpr size_t kLastLiterals = 0;
+  template <bool kBeforeMatch>
+  static std::byte* Literals(std::byte* out, std::span<const std::byte> bytes) {
+    if (bytes.empty()) return out;
+    const auto n = static_cast<uint32_t>(bytes.size() - 1);
+    if (n < 60) {
+      *out++ = std::byte(n << 2);
+    } else {
+      const unsigned width = (std::bit_width(n) + 7) / 8;
+      *out++ = std::byte((59 + width) << 2);
+      for (unsigned i = 0; i < width; ++i) *out++ = std::byte(n >> (8 * i));
+    }
+    return Copy<kBeforeMatch>(out, bytes);
+  }
+  static std::byte* Match(std::byte* out, size_t distance, size_t length) {
+    while (length) {
+      // At most 64 at once. The rest should be long enough for the short form.
+      const auto count = length <= 64 ? length : std::min(length - kLeastMatch, size_t{64});
+      if (count >= 4 && count <= 11 && distance < 2048) {
+        *out++ = std::byte((distance >> 8) << 5 | (count - 4) << 2 | 1);
+        *out++ = std::byte(distance);
+      } else {
+        *out++ = std::byte((count - 1) << 2 | 2);
+        *out++ = std::byte(distance);
+        *out++ = std::byte(distance >> 8);
+      }
+      length -= count;
+    }
+    return out;
+  }
+  static std::byte* Sequence(std::byte* out, std::span<const std::byte> literals, size_t distance, size_t length) {
+    return Match(Literals<true>(out, literals), distance, length);
+  }
+  static std::byte* Last(std::byte* out, std::span<const std::byte> literals) { return Literals<false>(out, literals); }
+};
+
+struct Lz4 {
+  static constexpr size_t kLastLiterals = 5;
+  static std::byte* Length(std::byte* out, size_t length) {
+    if (length < 15) return out;
+    for (length -= 15; length >= 255; length -= 255) *out++ = std::byte{255};
+    *out++ = std::byte(length);
+    return out;
+  }
+  template <bool kBeforeMatch>
+  static std::byte* Literals(std::byte* out, std::span<const std::byte> bytes, size_t match) {
+    *out++ = std::byte(std::min<size_t>(bytes.size(), 15) << 4 | std::min<size_t>(match, 15));
+    return Copy<kBeforeMatch>(Length(out, bytes.size()), bytes);
+  }
+  static std::byte* Sequence(std::byte* out, std::span<const std::byte> literals, size_t distance, size_t length) {
+    out = Literals<true>(out, literals, length - kLeastMatch);
+    *out++ = std::byte(distance);
+    *out++ = std::byte(distance >> 8);
+    return Length(out, length - kLeastMatch);
+  }
+  static std::byte* Last(std::byte* out, std::span<const std::byte> literals) { return Literals<false>(out, literals, 0); }
+};
+
+template <class Format>
+std::byte* EncodeBlock(std::span<const std::byte> input, std::pmr::vector<uint32_t>& table, std::byte* out) {
+  size_t literal = 0;  // Where the bytes begin that are not written yet.
+  if (input.size() > kTail) {
+    const auto bits = std::min<unsigned>(kMostHashBits, std::bit_width(input.size()));
+    // Zero is the position of the first bytes, so an empty slot needs no check of its own.
+    table.assign(size_t{1} << bits, 0);
+    const auto slot = [&](uint32_t word) -> uint32_t& { return table[(word * 2654435761U) >> (32 - bits)]; };
+    const auto* const in = input.data();
+    const auto* const end = in + input.size() - Format::kLastLiterals;
+    const size_t last = input.size() - kTail;
+    // The steps grow while nothing matches. So data that does not compress costs little.
+    for (size_t pos = 1, misses = 0; pos <= last;) {
+      const auto word = Load32(in + pos);
+      const size_t from = std::exchange(slot(word), static_cast<uint32_t>(pos));
+      const auto distance = pos - from;
+      if (distance > kMostDistance || Load32(in + from) != word) {
+        pos += 1 + misses++ / 32;
+        continue;
+      }
+      misses = 0;
+      const auto after = pos + kLeastMatch + MatchLength(in + from + kLeastMatch, in + pos + kLeastMatch, end);
+      while (pos > literal && pos > distance && in[pos - 1] == in[pos - 1 - distance]) --pos;
+      out = Format::Sequence(out, input.subspan(literal, pos - literal), distance, after - pos);
+      literal = pos = after;
+      if (pos <= last) slot(Load32(in + pos - 2)) = pos - 2;
+    }
+  }
+  return Format::Last(out, input.subspan(literal));
+}
+}  // namespace
+
 void Encode(ParquetCompression codec, std::span<const std::byte> input,
             std::pmr::vector<uint32_t>& table, Bytes& output) {
   if (input.size() > INT32_MAX)
     throw EngineError(ErrorCode::ResourceLimit, "Parquet block exceeds page size limit");
-  const bool snappy = codec == ParquetCompression::Snappy;
-  output.clear();
-  if (snappy) {
+  // A match is at least a byte shorter than what it stands for, which pays for the tag of the bytes before it. Only
+  // the lengths of long runs of literals remain, and these are less than a byte for 60. The rest is for the header, the
+  // last literals and copies of sixteen bytes.
+  output.resize(input.size() + input.size() / 60 + 32);
+  auto* out = output.data();
+  if (codec == ParquetCompression::Snappy) {
     uint32_t length = input.size();
-    while (length >= 128) {
-      output.push_back(std::byte((length & 127) | 128));
-      length >>= 7;
-    }
-    output.push_back(std::byte(length));
+    for (; length >= 128; length >>= 7) *out++ = std::byte((length & 127) | 128);
+    *out++ = std::byte(length);
+    out = EncodeBlock<Snappy>(input, table, out);
+  } else {
+    out = EncodeBlock<Lz4>(input, table, out);
   }
-
-  // Both formats can use four-byte matches and a two-byte offset. Retain only
-  // the most recent position per hash; size the budgeted table for this page.
-  const unsigned bits = std::min<unsigned>(12, std::bit_width(input.size()));
-  if (input.size() >= 12) table.assign(size_t{1} << bits, UINT32_MAX);
-  size_t literal = 0, pos = 0;
-  while (input.size() - pos >= 12) {
-    uint32_t word;
-    std::memcpy(&word, input.data() + pos, 4);
-    auto& slot = table[(word * 2654435761U) >> (32 - bits)];
-    const size_t prev = slot;
-    slot = pos;
-    if (prev >= pos || pos - prev > UINT16_MAX || std::memcmp(input.data() + prev, input.data() + pos, 4)) {
-      ++pos;
-      continue;
-    }
-    const size_t distance = pos - prev;
-    size_t match = 4;
-    // Leave the five final literals required by LZ4 block readers.
-    const size_t limit = input.size() - pos - (snappy ? 0 : 5);
-    while (match < limit && input[prev + match] == input[pos + match]) ++match;
-    const auto literals = input.subspan(literal, pos - literal);
-    if (snappy) {
-      SnappyLiteral(output, literals);
-      for (size_t left = match; left;) {
-        const auto count = std::min<size_t>(left, 64);
-        output.push_back(std::byte(((count - 1) << 2) | 2));
-        output.push_back(std::byte(distance));
-        output.push_back(std::byte(distance >> 8));
-        left -= count;
-      }
-    } else {
-      Lz4Literal(output, literals, match - 4);
-      output.push_back(std::byte(distance));
-      output.push_back(std::byte(distance >> 8));
-      Lz4Length(output, match - 4);
-    }
-    pos += match;
-    literal = pos;
-  }
-  if (snappy) SnappyLiteral(output, input.subspan(literal));
-  else Lz4Literal(output, input.subspan(literal), 0);
+  output.resize(out - output.data());
 }
 }  // namespace quixote::detail::parquet_block

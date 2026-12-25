@@ -42,6 +42,8 @@ int64_t FloatKey(Float value) {
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&, const QueryState* query = nullptr);
 // CASE, COALESCE, GREATEST, LEAST and NULLIF, or false for an operator or types that EvaluateExprOp has to do.
+// Whether the operator computes blocks of rows, and not one row after the other, which takes many times as long.
+bool RunsInBlocks(Op op);
 bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, const Vector& other, uint64_t count,
                     Selection, KernelScratch::Slot&, Vector& result);
 // The rows for which to compute an operand of CASE, COALESCE, AND or OR once `decides`, the first one, is known:
@@ -50,6 +52,8 @@ bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, c
 // `otherwise` is the last operand of a CASE.
 Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
                        uint64_t count, Selection, bool narrow_decimals);
+// Whether the operator computes many rows at once. All others go row by row.
+bool RunsInBlocks(Op);
 // Whether AND or OR should compute its second operand first, because only the first one is expensive.
 bool SecondGoesFirst(const KernelScratch&, const BoundExpr& expr, uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
 // The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.
