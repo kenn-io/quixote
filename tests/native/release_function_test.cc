@@ -3,6 +3,7 @@
 // function is code of the application: it can wait for something that the query still has to do, or cancel it. So no
 // lock may be held around it that the rest of the query needs.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <latch>
@@ -14,10 +15,12 @@
 
 #include "batch.h"
 #include "check.h"
+#include "executor.h"
 #include "memory.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
@@ -140,6 +143,16 @@ int main(int argc, char** argv) {
     if (argc > 2) std::cerr << statement << "\n";
     Waits(runtime, statement, "t");
     if (statement.find(" u") != std::string::npos) Waits(runtime, statement, "u");
+  }
+  // With one thread for all calls of the application. If a call held rows for longer than it has to, their release
+  // function would wait on that thread for the next call.
+  const auto narrow = detail::RuntimeAccess::Make({4, 1, 64 << 20}, MakeTestExecutor,
+                                                  [] { return detail::MakeWaitingThreads(std::chrono::hours(1), 1); });
+  for (const auto& statement : kStatements) {
+    if (!only.empty() && only != statement) continue;
+    if (argc > 2) std::cerr << "one thread: " << statement << "\n";
+    Waits(narrow, statement, "t");
+    if (statement.find(" u") != std::string::npos) Waits(narrow, statement, "u");
   }
   for (const auto* statements : {&kStatements, &kShortStatements})
     for (const auto& statement : *statements)

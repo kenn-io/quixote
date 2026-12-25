@@ -341,7 +341,7 @@ void SessionTest() {
     Batch Evaluate(const Batch& arguments) override { return arguments; }
     void RequestCancel() noexcept override {}
   };
-  session.RegisterFunction("same", {Type::Int64}, Type::Int64, [] { return std::make_shared<Same>(); });
+  session.RegisterFunction("same", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Same>(); }});
   const auto run = [&](const std::string& sql) -> std::string {
     try {
       const Query query = session.Sql(sql);
