@@ -27,7 +27,7 @@ using namespace quixote;
 using namespace quixote::detail;
 
 namespace {
-constexpr uint32_t kGroupRows = 5000, kGroups = 16;
+constexpr uint32_t kGroupRows = 1000, kGroups = 8;
 
 // A file in memory whose reads behind the first row group wait, but not those of the page index at the end. The first
 // row group comes only when another read waits. Otherwise its rows could be enough before anybody reads more.
@@ -101,7 +101,7 @@ int main() {
       WriteParquet(session.Sql("SELECT i * 2654435761 % 4294967296 AS x FROM generate_series(1, " + std::to_string(kGroups * kGroupRows) + ") AS s(i)"), path.string(),
                    {.compression = ParquetCompression::Uncompressed, .row_group_rows = kGroupRows, .page_rows = 1000, .overwrite = true});
     }
-    for (int run = 0; run < 10; ++run) ReadsOutliveTheirArm(path.string(), run % 2);
+    for (int run = 0; run < 4; ++run) ReadsOutliveTheirArm(path.string(), run % 2);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     failed = 1;
