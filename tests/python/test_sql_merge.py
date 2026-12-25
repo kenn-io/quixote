@@ -312,6 +312,24 @@ def test_the_new_version_has_to_fit_the_memory_limit(session):
     assert rows_of(session, "SELECT count(*), count(*) FILTER (WHERE v = 'b') FROM t") == [(4096, 8)]
 
 
+# New rows and changed ones come from two steps, and the limit holds for both together: about 1 MiB of texts that are
+# written again, and 250 KiB of new ones.
+def test_new_and_changed_rows_have_to_fit_together(session):
+    rows = pa.table({"k": range(4096), "v": ["a" * 256] * 4096})
+    batches = pa.RecordBatchReader.from_batches(rows.schema, rows.to_batches(max_chunksize=512))
+    session.execute("CREATE TABLE t AS SELECT * FROM s", tables={"s": batches})
+    source = pa.table({"k": [*range(0, 4096, 512), *range(5000, 6000)], "v": ["b" * 256] * 1008})
+    session.execute("CREATE TABLE s AS SELECT * FROM x", tables={"x": source})
+    update, insert = "WHEN MATCHED THEN UPDATE SET v = s.v ", "WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v)"
+    with pytest.raises(qe.ResourceLimitError):
+        session.execute(JOIN + update + insert, memory_limit=1_200_000)
+    assert rows_of(session, "SELECT count(*), max(v) FROM t") == [(4096, "a" * 256)]
+    # Each alone fits.
+    session.execute(JOIN + update, memory_limit=1_200_000)
+    session.execute(JOIN + insert, memory_limit=1_200_000)
+    assert rows_of(session, "SELECT count(*), count(*) FILTER (WHERE v LIKE 'b%') FROM t") == [(5096, 1008)]
+
+
 # Even new rows depend on the keys that the table had.
 @pytest.mark.parametrize("clause", ["MATCHED THEN DELETE", "NOT MATCHED THEN INSERT VALUES (s.k)"])
 @pytest.mark.parametrize("other", ["INSERT INTO t VALUES (7)",

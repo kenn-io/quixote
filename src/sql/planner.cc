@@ -4733,7 +4733,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     query_runs = false;
     return table;
   };
-  const auto build = [&](size_t count, StatementRunner::MakeBatch make) -> std::vector<Batch> {
+  const auto build = [&](size_t count, StatementRunner::MakeBatch make, uint64_t taken) -> std::vector<Batch> {
     check_cancelled();
     const auto binding = detail::RuntimeAccess::Bind(session);
     detail::RuntimeAccess::CheckExternal(binding);  // or nothing here could wait for the job
@@ -4747,6 +4747,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     job->make = std::move(make);
     job->batches.resize(count);
     const auto threads = detail::RuntimeAccess::CpuCapacity(binding);
+    const auto limit = detail::RuntimeAccess::MemoryLimit(binding, options.memory_limit);
     const auto running = detail::RuntimeAccess::Start(
         binding, [job](detail::QueryState& query, size_t) {
           const auto i = job->next.fetch_add(1);
@@ -4756,7 +4757,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
           if (job->made.fetch_add(1) + 1 == job->batches.size())
             for (const auto& batch : job->batches) query.TransferOutput(*batch);
           return detail::InvokeResult::Ready;
-        }, detail::RuntimeAccess::MemoryLimit(binding, options.memory_limit), {},
+        }, limit - std::min(taken, limit - 1), {},
         std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})));
     // `make` can use what is on the stack of the caller, so nothing may still run after an exception.
     struct Drain {

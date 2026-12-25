@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "batch.h"
+#include "nested.h"
 #include "query.h"
 #include "sort.h"
 
@@ -212,7 +213,7 @@ Table WithPlaces(const Table& table, const StatementRunner& run) {
     auto columns = SliceColumns(batches[b], 0);
     columns.push_back({std::move(places).Freeze()});
     return detail::MakeBatch(budget, schema, rows, columns);
-  }));
+  }, 0));
 }
 
 Table ApplyChanges(const Table& table, const TableChanges& changes, const StatementRunner& run) {
@@ -254,12 +255,19 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
       if (begin < added[b].num_rows()) make({.batch = b, .begin = begin, .rows = added[b].num_rows() - begin, .added = true});
   }
 
+  // The new version has values of the changes beside the batches that are made here. New rows alone need no copy.
+  uint64_t taken = 0;
+  if (std::ranges::any_of(pieces, [](const auto& p) { return p.second.changes.has_value(); })) {
+    for (const auto& batch : added)
+      for (size_t c = 0; c < changes.rows.schema().fields.size(); ++c)
+        taken += detail::ColumnRangeBytes(changes.rows.schema().fields[c].type, detail::Columns(batch)[c], 0, batch.num_rows());
+  }
   const NewVersion version(table, changes);
   auto made = run.build(pieces.size(), [&](const auto& budget, size_t i) {
     const auto& piece = pieces[i].second;
     if (piece.changes) return version.Changed(budget, piece);
     return piece.added ? version.NewRows(budget, piece) : version.Unchanged(budget, piece);
-  });
+  }, taken);
   for (size_t i = 0; i < pieces.size(); ++i) batches[pieces[i].first] = std::move(made[i]);
   std::vector<Batch> out;
   for (auto& batch : batches)
