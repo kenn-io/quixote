@@ -144,7 +144,9 @@ Other programs must not use more than half a processor on the socket that we mea
 
 - Before every few queries the tool checks the load. If others use more, it waits.
 - During every query it records how much they used. If it was more than half a processor on
-  average over any 20 seconds, the result is set aside and measured again.
+  average over any 20 seconds, the result is set aside and measured again. The same happens if it
+  was more than one whole processor beside a single query. Other programs can also make a short
+  query faster, because they keep the processors awake.
 - A shared lock file keeps our own benchmarks apart. We copy no files while a machine
   measures.
 

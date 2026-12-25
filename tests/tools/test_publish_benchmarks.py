@@ -587,6 +587,16 @@ def test_a_busy_stretch_counts_although_the_whole_run_was_quiet(data: Path, turn
         publish.collect(data)
 
 
+def test_a_burst_beside_one_query_keeps_a_result_off_the_page(data: Path):
+    path = round_of(data) / result_name("polars", 64, WARM_SESSION)
+    report = json.loads(path.read_text())
+    report["queries"][3]["turn"] = {"wall_s": 1.0, "cpu_s": 1.0, "other_cpu_s": 5.0}
+    path.write_text(json.dumps(report))
+    change(path.parent, lambda suite: next(run for run in suite["runs"] if run["result"] == path.name).update(sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    with pytest.raises(ValueError, match="other programs were too busy beside Q04 of polars"):
+        publish.collect(data)
+
+
 def test_files_that_matter_at_one_thread_count_have_a_row(data: Path):
     for number in (1, 2):
         path = round_of(data, name="tpch-100-v2", number=number) / result_name("polars", 8, WARM_SESSION)
