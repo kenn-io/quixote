@@ -519,9 +519,9 @@ bool BudgetResource::do_is_equal(const std::pmr::memory_resource& other) const n
   return this == &other;
 }
 
-void BudgetResource::Export() {
+uint64_t BudgetResource::Export() {
   std::lock_guard lock(mutex_);
-  if (exported_) return;
+  if (exported_) return 0;
   closing_.store(true, std::memory_order_seq_cst);
   if (allocating_.load(std::memory_order_seq_cst) != 0) {
     closing_.store(false, std::memory_order_seq_cst);
@@ -530,8 +530,10 @@ void BudgetResource::Export() {
   // A deallocation that began before closing_ was set finishes its count first.
   while (releasing_.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
   std::lock_guard ledger_lock(state_->ledger->mutex);
-  ExportLocked(*state_, live_bytes_.load(std::memory_order_relaxed));
+  const auto bytes = live_bytes_.load(std::memory_order_relaxed);
+  ExportLocked(*state_, bytes);
   exported_ = true;
+  return bytes;
 }
 
 class Allocation {
@@ -553,7 +555,7 @@ class Allocation {
   Allocation(std::shared_ptr<MemoryLedger> ledger, std::shared_ptr<void> owner,
              std::span<const std::byte> bytes)
       : foreign_ledger_(std::move(ledger)), ledger_(foreign_ledger_.get()), external_owner_(std::move(owner)),
-        data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
+        origin(external_owner_.get()), data(const_cast<std::byte*>(bytes.data())), size(bytes.size()) {
     if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
     if (bytes.size() != 0 && (external_owner_.use_count() == 0 || !data)) {
       throw EngineError(ErrorCode::Invalid, "imported bytes need an owner and data");
@@ -576,11 +578,12 @@ class Allocation {
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();
   }
-  void Export() {
+  uint64_t Export() {
     std::lock_guard lock(ledger_->mutex);
-    if (!state_ || exported_) return;
+    if (!state_ || exported_) return 0;
     ExportLocked(*state_, size);
     exported_ = true;
+    return size;
   }
   // Keeps the ledger too. Foreign memory has no budget.
   std::shared_ptr<BudgetState> state_;
@@ -588,6 +591,7 @@ class Allocation {
   MemoryLedger* const ledger_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   std::shared_ptr<void> external_owner_;
+  const void* origin = this;  // Buffer::Storage
   std::byte* data = nullptr;
   std::size_t size;
   std::size_t alignment_ = 1;
@@ -604,6 +608,11 @@ const std::byte* Buffer::data() const noexcept {
 
 std::size_t Buffer::capacity() const noexcept { return owner_ ? owner_->size : 0; }
 
+Buffer::Storage Buffer::storage() const noexcept {
+  if (!owner_) return {};
+  return {owner_->origin, owner_->data, owner_->size};
+}
+
 std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* target) const noexcept {
   if (!owner_ || owner_->ledger_ == target) return {nullptr, 0};
   return {owner_.get(), owner_->size};
@@ -611,6 +620,10 @@ std::pair<const void*, std::size_t> Buffer::ForeignOwner(const MemoryLedger* tar
 
 bool Buffer::ChargedTo(const QueryBudget& budget) const noexcept {
   return !owner_ || owner_->state_ == budget.state();
+}
+
+bool Buffer::ChargedTo(const BudgetResource& resource) const noexcept {
+  return !owner_ || owner_->state_ == resource.state_;
 }
 
 Buffer Buffer::Slice(std::size_t offset, std::size_t length) const {
@@ -626,7 +639,7 @@ void Buffer::Compact(const std::shared_ptr<QueryBudget>& budget) {
   }
 }
 
-void Buffer::Export() const { if (owner_) owner_->Export(); }
+uint64_t Buffer::Export() const { return owner_ ? owner_->Export() : 0; }
 
 Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                          std::pmr::unordered_map<const void*, Buffer>& owners) const {
@@ -634,6 +647,7 @@ Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
   auto it = owners.find(owner_.get());
   if (it == owners.end()) {
     auto imported = Import(ledger, owner_, {owner_->data, owner_->size});
+    imported.owner_->origin = owner_->origin;
     it = owners.emplace(owner_.get(), std::move(imported)).first;
   }
   return it->second.Slice(offset_, length_);

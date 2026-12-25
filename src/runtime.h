@@ -102,8 +102,9 @@ class QueryState {
   void Wait() const;
   void Export(const Buffer& buffer);
   void Export(const Batch& batch);
-  void TransferOutput(const Batch& batch);
-  void TransferOutput(const Table& table);
+  // Both return the bytes that the caller holds now, without storage that it shares with others.
+  uint64_t TransferOutput(const Batch& batch);
+  uint64_t TransferOutput(const Table& table);
  private:
   friend struct RuntimeState;
   enum class Phase { Admission, Active, Stopping, Finalizing, Done };

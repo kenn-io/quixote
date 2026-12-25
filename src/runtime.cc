@@ -1214,13 +1214,13 @@ void QueryState::Export(const Batch& batch) {
   runtime_->PumpTasks();
 }
 
-void QueryState::TransferOutput(const Batch& batch) {
+uint64_t QueryState::TransferOutput(const Batch& batch) {
   std::lock_guard lock(runtime_->mutex);
   if (error_) std::rethrow_exception(error_);
-  ExportBatch(batch);
+  return ExportBatch(batch);
 }
 
-void QueryState::TransferOutput(const Table& table) {
+uint64_t QueryState::TransferOutput(const Table& table) {
   QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_export_begin, this);)
   std::lock_guard lock(runtime_->mutex);
   QUIXOTE_TRACE(
@@ -1231,7 +1231,7 @@ void QueryState::TransferOutput(const Table& table) {
     } export_end{this};
   )
   if (error_) std::rethrow_exception(error_);
-  ExportTableBuffers(table);
+  return ExportTableBuffers(table);
 }
 
 std::size_t RuntimeAccess::IoCapacity(const SessionBinding& binding) {
