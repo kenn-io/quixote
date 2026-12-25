@@ -1130,6 +1130,23 @@ void FetchPositionsDirectAndMultiFile(const Session& session, const TempDir& dir
       CHECK(Strings(tbl, 1) == texts);
     }
   }
+
+  // No context reads more than its part, unless the parts would be too small.
+  auto many = std::make_shared<std::pmr::vector<uint64_t>>();
+  for (uint64_t i = 0; i < 1000; ++i) many->push_back(i * 7);
+  auto few = make_pos({1, 500, 8999});
+  const auto largest_read = [&](const auto& positions, std::size_t contexts) {
+    auto fetch = long_plan->FetchPositions(positions);
+    const auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch))
+                         .Collect({.max_contexts = contexts, .profile = true});
+    uint64_t rows = 0;
+    for (const auto& span : tbl.profile()->spans)
+      if (span.name == "VortexScan.Read") rows = std::max(rows, span.rows);
+    return rows;
+  };
+  CHECK(largest_read(many, 1) > 250);
+  CHECK(largest_read(many, 4) <= 250);
+  CHECK(largest_read(few, 4) == 3);
 }
 
 void LateMaterializedTopK(const Session& session, const TempDir& dir) {

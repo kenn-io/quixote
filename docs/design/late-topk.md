@@ -243,11 +243,11 @@ filter:
 The Vortex scan implements the same capability through the C interface's row
 selection (`vx_scan_options.selection`, which includes only the listed row
 indices). Global positions are split by file, translated to file-local
-positions, and cut into one piece for each context, so that they fetch at the
-same time. A piece has 64 to 2,048 positions, and at most 32 contexts share a
-fetch. Smaller pieces cost more than they save, because each one starts a Vortex
-scan and can decode a chunk that another piece has decoded. Files without
-positions are skipped. Vortex reads data itself, so unlike Parquet the I/O it
+positions, and cut into about one piece for each of up to 32 contexts, so that
+they fetch at the same time. A piece has 64 to 2,048 positions, or what is left
+of its file. Each piece starts a Vortex scan and can decode a chunk that another
+piece has decoded, so a fixed small size made a fetch on one thread slower. Files
+without positions are skipped. Vortex reads data itself, so unlike Parquet the I/O it
 skips is up to its own reader; E1 found that a scattered fetch can read most of
 the file.
 

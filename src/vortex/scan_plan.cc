@@ -64,7 +64,8 @@ constexpr std::size_t kFileGranules = 16;
 
 // Cuts a fetch by position so that its contexts can share it. Every piece starts
 // a Vortex scan of its own and can decode a chunk that another piece decodes too.
-// So the pieces are only as small as it takes to give each context one.
+// So the pieces are only as small as it takes to give each of up to 32 contexts one.
+// The last piece of a file can be smaller.
 std::vector<Granule> ShareFetch(const std::vector<Granule>& files, uint64_t positions, std::size_t contexts) {
   constexpr std::size_t kMaxFetchContexts = 32, kMinFetchRows = 64, kMaxFetchRows = 2048;
   const std::size_t sharing = std::clamp<std::size_t>(contexts, 1, kMaxFetchContexts);
@@ -181,10 +182,10 @@ std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
 
 class State final : public ScanState {
  public:
-  State(std::shared_ptr<const Files> files, const std::vector<Granule>& granules,
+  State(std::shared_ptr<const Files> files, std::vector<Granule> granules,
         std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, std::size_t contexts,
         Pushdown pushdown, std::span<const ScanKeyFilter> runtime_filters)
-      : files_(std::move(files)), granules_(granules), budget_(std::move(budget)),
+      : files_(std::move(files)), granules_(std::move(granules)), budget_(std::move(budget)),
         resource_(std::make_shared<BudgetResource>(budget_)), filtering_(projection.filtering),
         reduction_(projection.scalar_reduction || projection.grouped_reduction), pushdown_(pushdown) {
     // Read the union of predicate and output columns once, in schema order.
