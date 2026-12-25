@@ -615,7 +615,7 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
                                       slot_ids, temp_stack, equal_impl, append_impl,
                                       callback_ctx);
     if (out_of_capacity) {
-      grow_double();
+      grow_when_full();
       // Reset start slot ids for still unprocessed input keys.
       //
       for (uint32_t i = 0; i < num_ids; ++i) {
@@ -630,10 +630,19 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
   return;
 }
 
-void SwissTable::grow_double() {
+void SwissTable::reserve(size_t groups) {
+  int next = log_blocks_;
+  while (next < 29 && groups >= static_cast<size_t>(num_groups_for_resize(next))) ++next;
+  if (next > log_blocks_) grow(next);
+}
+
+void SwissTable::grow_when_full() {
   if (log_blocks_ == 29)
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  const int next = log_blocks_ + 1;
+  grow(std::min(29, log_blocks_ + doublings_));
+}
+
+void SwissTable::grow(int next) {
   const int stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(next));
   const uint32_t block_count = 1u << next;
   std::pmr::vector<uint64_t> blocks(num_bytes_total_blocks(stride, next) / 8, 0, blocks_.get_allocator());

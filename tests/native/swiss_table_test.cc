@@ -99,6 +99,56 @@ void MixedRetriesAcrossGrowth() {
   }
 }
 
+// A table can get its size at once or grow in larger steps. It must find all groups after that, and grow again.
+void LargerStepsKeepTheGroups() {
+  auto* resource = std::pmr::new_delete_resource();
+  swiss_util::TempVectorStack scratch(resource, 64 * 1024);
+  std::vector<uint32_t> known;  // The group of each key.
+  const auto map = [&](SwissTable& table, Keys& keys, uint32_t begin, uint32_t end) {
+    for (uint32_t first = begin; first < end; first += 1000) {
+      std::vector<Key> values;
+      std::vector<uint32_t> hashes;
+      for (uint32_t k = first; k < std::min(end, first + 1000); ++k) {
+        values.push_back(k);
+        // Every hundredth key starts in the last block and overflows into the first.
+        hashes.push_back(k % 100 ? k * 2654435769u : UINT32_MAX);
+      }
+      std::vector<uint32_t> groups(values.size());
+      keys.Map(table, scratch, values, hashes, groups);
+      for (uint32_t i = 0; i < groups.size(); ++i) {
+        CHECK(keys.stored.at(groups[i]) == values[i]);
+        if (first + i == known.size()) known.push_back(groups[i]);
+        CHECK(known.at(first + i) == groups[i]);
+      }
+    }
+  };
+  SwissTable table(resource);
+  Keys keys(resource);
+  map(table, keys, 0, 3000);
+  table.reserve(20'000);
+  const int size = table.log_blocks();
+  map(table, keys, 0, 20'000);
+  CHECK(table.log_blocks() == size && keys.stored.size() == 20'000);
+  table.reserve(100);  // Never smaller.
+  map(table, keys, 0, 60'000);
+  CHECK(table.log_blocks() == size + 2 && keys.stored.size() == 60'000);
+
+  // With much free memory a full table grows by two doublings, with little by one.
+  for (const uint64_t free : {uint64_t{1} << 40, uint64_t{1} << 10}) {
+    SwissTable grows(resource);
+    Keys own(resource);
+    known.clear();
+    for (uint32_t end = 1000; end <= 40'000; end += 1000) {
+      const int before = grows.log_blocks();
+      grows.share(free, 16);
+      map(grows, own, end - 1000, end);
+      if (end > 1000 && grows.log_blocks() != before) CHECK(grows.log_blocks() == before + (free > (1 << 20) ? 2 : 1));
+    }
+    map(grows, own, 0, 40'000);
+    CHECK(own.stored.size() == 40'000);
+  }
+}
+
 void MixedHomeBlocksAfterOverflow() {
   auto* resource = std::pmr::new_delete_resource();
   SwissTable table(resource);
@@ -235,6 +285,7 @@ int main() {
   EarlyFilterBitmapAndSlots();
   DuplicatesNullsAndStampCollisions();
   MixedRetriesAcrossGrowth();
+  LargerStepsKeepTheGroups();
   MixedHomeBlocksAfterOverflow();
   OverflowWrapAndCompactIdGrowth();
   AllocationAndCallbackFailuresUnwind();

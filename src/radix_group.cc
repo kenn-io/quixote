@@ -1241,7 +1241,9 @@ void RadixGroupState::IngestStagedChunk(size_t p, const StagedChunk& chunk,
 // tables of all partitions, they grow in smaller steps.
 void RadixGroupState::MakeRoom(size_t p, size_t rows) {
   auto& state = *targets_[p].state;
-  if (block_bytes_ && state.ReservedBytes() * num_partitions_ > FreeBytes()) state.ReserveMore(rows);
+  const auto free = FreeBytes();
+  if (block_bytes_ && state.ReservedBytes() * num_partitions_ > free) state.ReserveMore(rows);
+  if (auto& lookup = partitions_[p].swiss) lookup->share(free, num_partitions_);
 }
 
 size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
@@ -1384,9 +1386,14 @@ bool RadixGroupState::DrainPartitionFinal(size_t p, size_t max_rows) {
     }
     EnsurePartitionInitialized(p);
     const size_t added = partial ? size_t(partial->num_rows()) : size_t(chunk->count);
-    // Almost every row that still waits starts a group, so the arrays need not grow step by step.
-    if (deferring_.load(std::memory_order_relaxed)) targets_[p].state->Reserve(targets_[p].state->size() + queued);
-    else MakeRoom(p, added);
+    // Almost every row that still waits starts a group, so the arrays and the lookup need not grow step by step.
+    if (deferring_.load(std::memory_order_relaxed)) {
+      const size_t groups = targets_[p].state->size() + queued;
+      targets_[p].state->Reserve(groups);
+      if (part.swiss) part.swiss->reserve(groups);
+    } else {
+      MakeRoom(p, added);
+    }
     queued -= std::min(queued, added);
     part.queued_rows.store(queued, std::memory_order_relaxed);
     if (partial) {

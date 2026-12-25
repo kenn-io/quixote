@@ -53,6 +53,15 @@ class SwissTable {
 
   void cleanup();
 
+  // Makes room for so many groups at once, so that the table need not grow step by step.
+  void reserve(size_t groups);
+  // So many tables like this one share the free memory. A full one grows to four times its size instead of twice, which
+  // moves its groups half as often but can leave more of it empty. So it does that only while all tables together would
+  // take at most an eighth of the free memory after it.
+  void share(uint64_t free_bytes, size_t tables) {
+    doublings_ = 4 * blocks_.capacity() * sizeof(uint64_t) * tables <= free_bytes / 8 ? 2 : 1;
+  }
+
   void prefetch_blocks(int count, const uint32_t* hashes) const;
 
   void early_filter(const int num_keys, const uint32_t* hashes,
@@ -236,7 +245,8 @@ class SwissTable {
                              const EqualImpl& equal_impl, const AppendImpl& append_impl,
                              void* callback_ctx);
 
-  void grow_double();
+  void grow_when_full();
+  void grow(int log_blocks);
   // False if there is no empty slot from the block of the hash up to `last_block`. With the number of blocks as
   // `last_block`, the search goes on at the first one.
   bool insert_new_group(uint32_t group, uint32_t hash, uint32_t last_block);
@@ -275,6 +285,7 @@ class SwissTable {
   // branching on whether log_blocks_ + bits_stamp_ > bits_hash_).
   int bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(log_blocks_);
   int bits_shift_for_block_ = ComputeBitsShiftForBlock(log_blocks_);
+  int doublings_ = 1;  // Of a full table, at once.
   // Number of keys inserted into hash table
   uint32_t num_inserted_ = 0;
 
