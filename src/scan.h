@@ -27,6 +27,12 @@ struct ScanWork {
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
 };
+// What a scan knows of rows that it has skipped, for the summaries of its projection.
+struct ScanSummary {
+  explicit ScanSummary(std::pmr::memory_resource* resource) : extremes(resource), present(resource) {}
+  std::pmr::vector<Column> extremes;  // Two rows for each output: its least and its greatest value, or two NULLs.
+  std::pmr::vector<uint64_t> present;  // For each output, how many values are not NULL.
+};
 struct ScanResult {
   ScanStatus status;
   // Of a Ready slice without a `selection`: the projection's filters if it is filtering, and
@@ -35,6 +41,8 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  // Of a Skipped slice, if the query needs to know more about it than that. Valid until Next, as `columns` are.
+  const ScanSummary* summary = nullptr;
   // The first can also be set while a context waits: it reads for its next row group then,
   // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
@@ -174,6 +182,9 @@ class ScanPlan {
   // The most that one context holds of its input while it reads these columns,
   // other than the text it decodes. Nothing if the scan cannot tell.
   virtual std::optional<uint64_t> LargestReadBytes(const ScanProjection&, uint64_t /*cap*/) const { return {}; }
+  // Removes conditions that metadata proves for every row that the others leave.
+  // Column indices are in scan schema coordinates.
+  virtual void DropSettled(std::vector<std::shared_ptr<const BoundExpr>>& /*predicates*/) const {}
   // Metadata-only filter selectivity and surviving-group column bounds without data I/O.
   // Predicate column indices must be in scan schema coordinates. `wanted` has an entry for
   // each column of the schema. The bounds of a column that is not wanted stay unknown,
