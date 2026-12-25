@@ -8,7 +8,9 @@
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
+#include <ranges>
 #include <span>
+#include <unordered_map>
 
 namespace quixote::detail {
 Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
@@ -216,13 +218,20 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
   const auto& fields = other.schema().fields;
   if (schema.fields.size() != fields.size())
     throw EngineError(ErrorCode::Invalid, "set operation inputs must have the same column count");
+  bool nested = false;
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
-    if (kind != SetKind::UnionAll && field.type.is_nested())
-      throw EngineError(ErrorCode::Type, "nested set comparison keys are unsupported");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
     field.nullable |= fields[i].nullable;
+    nested = nested || field.type.is_nested();
+  }
+  if (nested && kind != SetKind::UnionAll) {
+    const auto encode = [](const Query& query) { return Query(QueryData::Derive(query.data_, BindNestedKeys)); };
+    const auto keys = SetOperation(encode(left), encode(other), kind);
+    return Query(QueryData::Derive(keys.data_, [types = NestedTypes(schema)](const auto& plan) {
+      return BindNestedValues(plan, types);
+    }));
   }
   auto branches = std::make_shared<detail::SetPlan>(
       JoinChild{data->input, data->plan}, JoinChild{other.data_->input, other.data_->plan}, kind);
@@ -329,82 +338,135 @@ Query Query::Sort(std::vector<SortKey> keys) const {
 const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
 namespace {
-std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
+// Writes a plan as text. A part with several readers stands in the text once for each of them. If parts
+// inside it have several readers too, that multiplies. So a join, set operation or recursion that would
+// stand there more than eight times has a number, and only the first place shows its inputs.
+class PlanText {
+ public:
+  std::string Write(const detail::QueryData& query) {
+    const Part root{query.input.get(), query.plan.get()};
+    Visit(*root.input);
+    places_[root.input] = 1;
+    for (const auto* input : std::views::reverse(order_)) {
+      const auto places = places_.at(input);
+      if (places > kMostPlaces) numbers_.emplace(input, 0);
+      for (const auto& below : Inputs(*input))
+        if (const auto it = places_.find(below.input); it != places_.end())
+          it->second = std::min(kMostPlaces + 1, it->second + (places > kMostPlaces ? 1 : places));
+    }
+    Write(root);
+    return std::move(text_);
+  }
+
+ private:
+  static constexpr size_t kMostPlaces = 8;
+  struct Part {
+    const detail::Input* input;
+    const detail::BoundPlan* plan;
+  };
+  static std::vector<Part> Inputs(const detail::Input& input) {
+    const auto parts = [](const detail::JoinChild& a, const detail::JoinChild& b) {
+      return std::vector<Part>{{a.input.get(), a.plan.get()}, {b.input.get(), b.plan.get()}};
+    };
+    if (input.set_op) return parts(input.set_op->left, input.set_op->right);
+    if (input.join) return parts(input.join->left, input.join->right);
+    if (input.iterate) return parts(input.iterate->seed, {input.iterate->step->input, input.iterate->step->plan});
+    return {};
+  }
+  static std::string_view Name(const detail::Input& input) {
+    if (input.set_op) {
+      constexpr std::string_view names[] = {"union all", "Intersect", "IntersectAll", "Except", "ExceptAll"};
+      return names[static_cast<size_t>(input.set_op->kind)];
+    }
+    if (input.join) {
+      if (input.join->asof) return input.join->asof->forward ? "forward as-of join" : "as-of join";
+      constexpr std::string_view names[] = {"inner join", "left join", "semi join", "anti join", "cross join",
+                                            "right join", "full join", "right semi join", "right anti join"};
+      return names[static_cast<unsigned>(input.join->type)];
+    }
+    if (input.iterate) return input.iterate->distinct ? "recursive union" : "recursive union all";
+    return input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
+  }
+  void Visit(const detail::Input& input) {
+    detail::CheckStack();
+    const auto inputs = Inputs(input);
+    if (inputs.empty() || !places_.try_emplace(&input).second) return;
+    for (const auto& below : inputs) Visit(*below.input);
+    order_.push_back(&input);
+  }
+  void Write(const Part& part);
+
+  std::unordered_map<const detail::Input*, size_t> places_, numbers_;
+  std::vector<const detail::Input*> order_;  // each one after its inputs
+  size_t last_number_ = 0;
+  std::string text_;
+};
+
+void PlanText::Write(const Part& part) {
   detail::CheckStack();
-  std::string result;
-  if (input.set_op) {
-    const auto& [left, right, kind] = *input.set_op;
-    constexpr std::string_view names[] = {"union all", "Intersect", "IntersectAll", "Except", "ExceptAll"};
-    result = std::string(names[static_cast<size_t>(kind)]) + " (" + ExplainPlan(*left.input, *left.plan) + ", " +
-             ExplainPlan(*right.input, *right.plan) + ")";
-  } else if (input.join) {
-    const auto& join = *input.join;
-    constexpr std::string_view kinds[] = {
-        "inner", "left", "semi", "anti", "cross", "right", "full", "right semi", "right anti"};
-    if (join.asof) result = join.asof->forward ? "forward as-of" : "as-of";
-    else result = kinds[static_cast<unsigned>(join.type)];
-    result += " join (";
-    result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
-    result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
-  } else if (input.iterate) {
-    const auto& recursion = *input.iterate;
-    result = std::string(recursion.distinct ? "recursive union (" : "recursive union all (") +
-             ExplainPlan(*recursion.seed.input, *recursion.seed.plan) + ", " +
-             ExplainPlan(*recursion.step->input, *recursion.step->plan) + ")";
-  } else {
-    result = input.table ? "table" : input.scan ? "scan" : input.source || input.open ? "stream" : "working table";
+  text_ += Name(*part.input);
+  const auto number = numbers_.find(part.input);
+  const bool known = number != numbers_.end() && number->second;
+  if (number != numbers_.end()) {
+    if (!known) number->second = ++last_number_;
+    text_ += " #" + std::to_string(number->second);
+  }
+  if (const auto inputs = Inputs(*part.input); !inputs.empty() && !known) {
+    text_ += " (";
+    Write(inputs[0]);
+    text_ += ", ";
+    Write(inputs[1]);
+    text_ += ")";
   }
   std::vector<const detail::BoundPlan*> stages;
-  for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
+  for (auto stage = part.plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
   for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
     const auto& stage = **it;
     if (stage.window) {
-      result += " -> window";
+      text_ += " -> window";
       continue;
     }
     if (stage.call) {
-      result += " -> call " + stage.call->function->name;
+      text_ += " -> call " + stage.call->function->name;
       continue;
     }
     if (stage.single_row) {
-      result += " -> single row";
+      text_ += " -> single row";
       continue;
     }
     if (!stage.order.empty()) {
-      result += " -> sort [";
+      text_ += " -> sort [";
       for (std::size_t i = 0; i < stage.order.size(); ++i) {
         const auto& key = stage.order[i];
-        if (i) result += ", ";
-        result += stage.schema.fields[key.column].name;
-        result += key.descending ? " desc" : " asc";
-        result += key.nulls_first ? " nulls first" : " nulls last";
+        if (i) text_ += ", ";
+        text_ += stage.schema.fields[key.column].name;
+        text_ += key.descending ? " desc" : " asc";
+        text_ += key.nulls_first ? " nulls first" : " nulls last";
       }
-      result += "]";
+      text_ += "]";
       continue;
     }
     if (stage.row_limit) {
-      result += " -> limit " + std::to_string(*stage.row_limit);
-      if (stage.row_offset) result += " offset " + std::to_string(stage.row_offset);
+      text_ += " -> limit " + std::to_string(*stage.row_limit);
+      if (stage.row_offset) text_ += " offset " + std::to_string(stage.row_offset);
       continue;
     }
-    if (!stage.predicates.empty()) result += " -> filter";
-    result += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
+    if (!stage.predicates.empty()) text_ += " -> filter";
+    text_ += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
               !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
     // A group lists its keys, then the values it computes for each group.
     const auto keys = stage.distinct == detail::BoundPlan::Distinct::Rows ? 0 : stage.keys.size();
     for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) {
-      if (i != 0) result += keys && i == keys ? "; " : ", ";
-      result += stage.schema.fields[i].name;
+      if (i != 0) text_ += keys && i == keys ? "; " : ", ";
+      text_ += stage.schema.fields[i].name;
     }
-    result += "]";
+    text_ += "]";
   }
-  return result;
 }
-
 }  // namespace
 
-std::string Query::Explain() const { return ExplainPlan(*data_->input, *data_->plan); }
+std::string Query::Explain() const { return PlanText().Write(*data_); }
 
 Table Query::Collect(ExecutionOptions options) const {
   return detail::QueryAccess::StartCollect(*this, options).Finish();

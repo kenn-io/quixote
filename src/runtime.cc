@@ -51,6 +51,13 @@ bool IsCancellation(const std::exception_ptr& error) noexcept {
     return false;
   }
 }
+
+// Copies share the text, so a query can fail with one when no memory is left. Never destroyed: a thread can
+// cancel until the end.
+const EngineError& QueryCancelled() {
+  static const auto& error = *new EngineError(ErrorCode::Cancelled, "query cancelled");
+  return error;
+}
 }  // namespace
 
 struct RuntimeState : MemoryObserver {
@@ -79,7 +86,9 @@ struct RuntimeState : MemoryObserver {
   RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor)
       : options(options), ledger(std::make_shared<MemoryLedger>()),
         cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)),
-        metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes()) {}
+        metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes()) {
+    (void)QueryCancelled();  // before it is needed
+  }
 
   bool IsForkedChild() const noexcept {
 #ifndef _WIN32
@@ -248,7 +257,7 @@ struct RuntimeState : MemoryObserver {
 
   void CancelLocked(QueryState& query) noexcept {
     if (query.published_) return;
-    try { throw EngineError(ErrorCode::Cancelled, "query cancelled"); }
+    try { throw EngineError(QueryCancelled()); }
     catch (...) { FailLocked(query, std::current_exception()); }
   }
 

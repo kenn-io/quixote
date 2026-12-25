@@ -548,21 +548,7 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
     if (!ast.qualifier.empty()) {
       if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
           sc && sc->type.id() == TypeId::kStruct) {
-        ExprAst column;
-        column.kind = ExprKind::Column;
-        column.pos = ast.pos;
-        column.text = sc->name;
-        column.physical = sc->physical;
-        ExprAst field;
-        field.kind = ExprKind::String;
-        field.pos = ast.pos;
-        field.text = ast.text;
-        ExprAst access;
-        access.kind = ExprKind::Call;
-        access.pos = ast.pos;
-        access.text = "struct_field";
-        access.args = {std::move(column), std::move(field)};
-        ast = std::move(access);
+        ast = FieldOf(*sc, ast.text, ast.pos);
         return;
       }
     }
@@ -633,7 +619,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
       for (const auto& ord : a.window->order_by) self(self, ord.expr);
     }
   };
-  std::unordered_set<std::string> aliases;
+  std::unordered_set<std::string> aliases, fields;
   bool star = false;
   auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
   // ORDER BY may use the names the query gives, not those a star brings along.
@@ -642,9 +628,13 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   }
   for (auto& it : items) {
     // A star names its columns physically, which binding takes as already checked for a group.
-    if (aggregate && it.expr.kind == ExprKind::Column &&
-        std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
-      it.expr.physical.clear();
+    const bool field = it.expr.kind == ExprKind::Call && it.expr.text == "struct_field" && it.expr.args.size() == 2;
+    auto& column = field ? it.expr.args[0] : it.expr;
+    // ORDER BY may name a field on its own. No input column has this name.
+    if (field && it.alias.empty()) fields.insert(detail::FoldAscii(it.expr.args[1].text));
+    if (aggregate && column.kind == ExprKind::Column &&
+        std::ranges::find(inner_cols, column.physical, &ColumnRef::physical) != inner_cols.end())
+      column.physical.clear();
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) {
       check_no_unresolved_window(check_no_unresolved_window, it.expr);
@@ -676,6 +666,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
     check_no_unresolved_window(check_no_unresolved_window, o.expr);
     RefuseHostCalls(st, o.expr, "a correlated subquery");
     if (uses_alias(uses_alias, o.expr) || ContainsSubquery(o.expr)) continue;
+    if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && fields.count(detail::FoldAscii(o.expr.text))) continue;
     ExprAst item = o.expr;
     BindOuterRefsToPhysical(item, inner_cols, outer_cols);
     bind_checked(item);

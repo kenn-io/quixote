@@ -682,7 +682,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   const bool has_nulls = expr.nullable && (left.validity || right.validity);
-  if (bool failed = false; EvaluateIntegers(expr, left, right, count, selection, out.values.data(),
+  if (bool failed = false; EvaluateNumbers(expr, left, right, count, selection, out.values.data(),
                                             has_nulls ? out.validity.data() : nullptr,
                                             CanFailOnARow(expr.op) ? out.errors.data() : nullptr, failed)) {
     if (!has_nulls) result.validity = nullptr;

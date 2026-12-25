@@ -1,4 +1,5 @@
 """The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.metadata
 import os
 
@@ -6,6 +7,7 @@ import pyarrow as pa
 import pytest
 
 adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+import adbc_driver_manager  # noqa: E402
 import quixote.adbc as qadbc  # noqa: E402
 
 
@@ -35,6 +37,33 @@ def test_parameters_and_ddl(conn):
         cur.execute("CREATE TABLE base AS SELECT x FROM (VALUES (1), (2), (3)) t(x)")
         cur.execute("SELECT sum(x) AS s FROM base WHERE x >= ?", (2,))
         assert cur.fetchall() == [(5,)]
+
+
+def test_cancel_reaches_the_schema_of_a_view(conn):
+    # Each view reads the one before it twice, so that planning the last one takes a while.
+    with conn.cursor() as cur:
+        cur.execute("CREATE VIEW v0 AS SELECT 1 AS x")
+        for i in range(1, 11):
+            cur.execute(f"CREATE VIEW v{i} AS SELECT a.x FROM v{i - 1} a JOIN v{i - 1} b ON a.x = b.x")
+    raw = conn.adbc_connection
+    with ThreadPoolExecutor(1) as pool:
+        # A cancel can come before the lookup begins or after it has decided. Then another one follows.
+        for _ in range(200):
+            lookup = pool.submit(lambda: raw.get_table_schema(catalog=None, db_schema=None, table_name="v10"))
+            accepted = 0
+            while not lookup.done():
+                try:
+                    raw.cancel()
+                    accepted += 1
+                except adbc_driver_manager.ProgrammingError as error:
+                    assert "no operation to cancel" in str(error)
+            if error := lookup.exception():
+                assert isinstance(error, adbc_driver_manager.OperationalError) and "cancelled" in str(error) and accepted
+                break
+        else:
+            pytest.fail("no lookup was cancelled")
+    with pytest.raises(adbc_driver_manager.ProgrammingError, match="no operation to cancel"):
+        raw.cancel()
 
 
 def test_ingest_and_metadata(conn):
