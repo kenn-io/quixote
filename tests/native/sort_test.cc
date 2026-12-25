@@ -13,10 +13,12 @@
 #include "window.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <latch>
 #include <mutex>
@@ -1755,104 +1757,191 @@ void ShortQueryRunsDuringWindowReduction(bool ordered) {
   CHECK(delivered == rows);
 }
 
-// A sort with a large limit looks for its bound, and drops the rows after it, a few batches at a time.
+// The tests of large limits shrink the sizes at which the sort looks for a bound, so that some dozens of rows are enough:
+// heaps for limits of up to 4, and a sample of 10 rows.
+constexpr quixote::detail::SortStepRows kSmallLimits{.output = 8, .heap = 4, .heaps = 4, .sample = 10};
+
+struct LimitedSort {
+  quixote::Schema schema;
+  std::vector<std::pair<uint64_t, quixote::Batch>> batches;  // With the place of their first row in the source.
+  std::vector<quixote::SortKey> keys;
+  uint64_t limit;
+};
+
+// Counts `cuts` with one context only.
+quixote::Table SortWithLimit(const LimitedSort& sort, size_t contexts, size_t* cuts = nullptr) {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  channel->ordered_output = false;
+  channel->internal_sink = true;
+  channel->max_buffered = sort.batches.size() + 1;
+  for (const auto& [ordinal, batch] : sort.batches) channel->PushBatch(batch, ordinal);
+  channel->finished = true;
+  channel->Notify();
+  auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(sort.schema), sort.keys));
+  plan->row_limit = sort.limit;
+  auto invoke = MakeSortPipeline(std::make_shared<Input>(sort.schema, channel), plan, output, true, contexts);
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    const auto before = cuts ? channel->Count() : 0;
+    const auto result = invoke(state, index);
+    // A call that leaves the input alone, although there is some, looks for a bound or drops rows.
+    if (before && channel->Count() == before) ++*cuts;
+    std::lock_guard lock(output->mutex);
+    if (!output->table) return result;
+    state.Wake();
+    return InvokeResult::Finished;
+  }, {}, {}, contexts);
+  query->Wait();
+  return *output->table;
+}
+
+using MaybeValues = std::vector<std::optional<int64_t>>;
+
+// The rows of a stable sort by these values, with nulls last or first.
+std::vector<Cell> StableOrder(const MaybeValues& values, bool descending, bool nulls_first, size_t limit) {
+  std::vector<int64_t> order(values.size());
+  std::iota(order.begin(), order.end(), int64_t{0});
+  std::ranges::stable_sort(order, [&](int64_t a, int64_t b) {
+    if (!values[a] || !values[b]) return values[a].has_value() != values[b].has_value() && values[a].has_value() != nulls_first;
+    return descending ? *values[a] > *values[b] : *values[a] < *values[b];
+  });
+  return {order.begin(), order.begin() + limit};
+}
+
+// Keys for the tests of limits, from numbers of at most 40 bits. `width` is that of the values of a decimal.
+quixote::detail::Column LimitKeys(const std::shared_ptr<quixote::detail::QueryBudget>& storage, quixote::Type type,
+                                  std::span<const std::optional<int64_t>> values, size_t width) {
+  using namespace quixote::detail;
+  if (type == Type::Utf8) {
+    std::vector<std::string> texts;
+    // All of the same length, so that they sort like the numbers.
+    for (const auto value : values) texts.push_back(std::to_string((int64_t{1} << 50) + value.value_or(0)));
+    return MakeStrings(storage, values.size(), 4, [&](size_t i) { return values[i] ? StringValue(texts[i]) : StringValue(); });
+  }
+  const bool nulls = !std::ranges::all_of(values, [](const auto& value) { return value.has_value(); });
+  auto out = MutableBuffer::Allocate(storage, values.size() * width);
+  auto valid = MutableBuffer::Allocate(storage, (values.size() + 7) / 8);
+  std::memset(out.data(), 0, out.size());
+  std::memset(valid.data(), 0, valid.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!values[i]) continue;
+    valid.data()[i / 8] |= std::byte(1U << (i % 8));
+    const Int128 number = *values[i];
+    const double real = double(*values[i]) / 2;
+    // Little-endian, so these are the lowest bytes of a number.
+    if (type == Type::Float64) std::memcpy(out.data() + i * width, &real, width);
+    else std::memcpy(out.data() + i * width, &number, width);
+  }
+  const bool narrow = type.id() == TypeId::Decimal128 && width < 16;
+  return Column(std::move(out).Freeze(), nulls ? std::move(valid).Freeze() : Buffer(), 0, uint8_t(narrow ? width : 0));
+}
+
+// A limit gives the rows of a stable sort. That is easy to get wrong for a limit that is too large for a heap: the sort
+// guesses a bound from a sample, counts, and drops rows of batches that come later, in any order and with decimals of 4,
+// 8 or 16 bytes. Hundreds of small inputs, always the same ones, meet these in many combinations.
+void LimitsAreStableSorts() {
+  using namespace quixote::detail;
+  const Schema id_schema{{{"id", Type::Int64, false, {}}}, {}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  for (unsigned seed = 0; seed < 600; ++seed) {
+    std::mt19937 random(seed);
+    const auto pick = [&](auto... options) {
+      const std::array all{int64_t(options)...};
+      return all[random() % all.size()];
+    };
+    // In these, only the place in the input decides, and the sort drops most batches as soon as it has a bound.
+    const bool ties = seed % 8 == 0;
+    ScopedSortSteps steps({.order = size_t(pick(12, 1000)), .output = 8, .heap = 4, .heaps = 4, .sample = size_t(ties ? 1000 : pick(10, 40, 1000))});
+    const auto type = std::array{Type(Type::Int64), Type(Type::Float64), Type::Decimal128(18, 0), Type::Decimal128(18, 0), Type(Type::Utf8)}[seed % 5];
+    const Schema schema{{{"k", type, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+    const auto rows = ties ? 400 : pick(30, 400), most = ties ? 4 : pick(4, 150), distinct = ties ? 1 : pick(3, 40, 1000),
+               trend = ties ? 0 : pick(-20, -1, 0, 0, 1), nulls = ties ? 0 : pick(0, 0, 10, 80);
+    std::vector<std::pair<int64_t, int64_t>> parts;  // The first row of each batch, and how many it has.
+    for (int64_t first = 0; first < rows; first += parts.back().second)
+      parts.emplace_back(first, std::min<int64_t>(rows - first, 1 + random() % most));
+    if (pick(0, 1)) std::ranges::shuffle(parts, random);  // Otherwise they arrive in the order of the source.
+    std::vector<std::pair<uint64_t, Batch>> batches;
+    MaybeValues values(rows);
+    int64_t arrived = 0;
+    for (const auto& [first, count] : parts) {
+      const size_t width = type.id() == TypeId::Decimal128 ? pick(4, 8, 16) : 8;
+      const auto scale = type.id() == TypeId::Decimal128 && width > 4 ? int64_t{1} << 32 : 1;
+      std::vector<Cell> ids;
+      for (auto row = first; row < first + count; ++row, ++arrived) {
+        if (int64_t(random() % 100) >= nulls) values[row] = (int64_t(random() % distinct) - distinct / 2 + trend * arrived) * scale;
+        ids.push_back(row);
+      }
+      const std::vector<Column> columns{LimitKeys(storage, type, std::span(values).subspan(first, count), width),
+                                        Columns(FixtureBatch(id_schema, {ids}))[0]};
+      batches.emplace_back(first, MakeSinkBatch(storage, schema, count, columns));
+    }
+    const bool descending = pick(0, 1), nulls_first = pick(0, 1), second_key = pick(0, 0, 1);
+    const auto limit = std::min(rows, pick(2, 3, 5, 7, 20));
+    LimitedSort sort{schema, batches, {{"k", descending, nulls_first}}, uint64_t(limit)};
+    auto expected = StableOrder(values, descending, nulls_first, limit);
+    if (second_key) {  // It puts equal rows into the opposite order.
+      sort.keys.push_back({"id", true, false});
+      expected = StableOrder({values.rbegin(), values.rend()}, descending, nulls_first, limit);
+      for (auto& row : expected) row = rows - 1 - *row;
+    }
+    CHECK(Values(SortWithLimit(sort, pick(1, 1, 3)), 1) == expected);
+  }
+}
+
+// The first search for a bound looks at every fourth of 40 rows. Here those come before all others, so fewer rows than the
+// limit come before the bound that they suggest. In the second case, that is hard to see: the third batch stores its
+// decimals in 4 bytes, and none of them can be compared with the bound without losing its upper half.
+void MisleadingSampleGivesNoBound(bool decimals) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps(kSmallLimits);
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const Schema schema{{{"k", decimals ? Type::Decimal128(18, 0) : Type(Type::Int64), true, {}}, {"id", Type::Int64, false, {}}}, {}};
+  const Schema id_schema{{{"id", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kRows = 60, kBatch = 10;
+  std::vector<std::pair<uint64_t, Batch>> batches;
+  MaybeValues values;
+  for (int64_t first = 0; first < kRows; first += kBatch) {
+    const bool narrow = decimals && first == 20;
+    std::vector<Cell> ids;
+    for (auto row = first; row < first + kBatch; ++row) {
+      // The later rows come right after the bound, which is row 30 or 38. One of them belongs to the result.
+      const int64_t number = row >= 40 ? (decimals ? 39 : 31) : row % 4 == 2 ? row : 1000 + row;
+      values.push_back(narrow || !decimals ? number : (number - 2000) * (int64_t{1} << 32));
+      ids.push_back(row);
+    }
+    const std::vector<Column> columns{LimitKeys(storage, schema.fields[0].type, std::span(values).subspan(first, kBatch), narrow ? 4 : 8),
+                                      Columns(FixtureBatch(id_schema, {ids}))[0]};
+    batches.emplace_back(first, MakeSinkBatch(storage, schema, kBatch, columns));
+  }
+  CHECK(Values(SortWithLimit({schema, batches, {{"k"}}, 9}, 1), 1) == StableOrder(values, false, false, 9));
+}
+
+// The search for a bound works on a few batches at a time.
 void LargeLimitWorksInSteps() {
   using namespace quixote::detail;
-  ScopedSortSteps steps({.order = 250, .output = 1000});
-  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
-  Session session(runtime, 32 << 20);
+  auto sizes = kSmallLimits;
+  sizes.order = 12;
+  ScopedSortSteps steps(sizes);
   const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  std::vector<std::pair<uint64_t, Batch>> batches;
   // The values fall in pairs. So all rows win when they come, and the first of two equal ones goes first.
-  constexpr int64_t kRows = 40'000, kBatch = 100, kLimit = 2'049;
-  std::vector<Batch> batches;
+  constexpr int64_t kRows = 320, kBatch = 5;
+  MaybeValues values;
   for (int64_t row = 0; row < kRows; row += kBatch) {
     std::vector<Cell> k, id;
     for (int64_t i = row; i < row + kBatch; ++i) {
-      k.push_back((kRows - 1 - i) / 2);
+      values.push_back((kRows - 1 - i) / 2);
+      k.push_back(values.back());
       id.push_back(i);
     }
-    batches.push_back(FixtureBatch(schema, {k, id}));
+    batches.emplace_back(row, FixtureBatch(schema, {k, id}));
   }
-  auto query = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, std::move(batches))))
-      .Sort({{"k"}}).Limit(kLimit);
-  auto result = query.Collect({.profile = true});
-  std::vector<Cell> expected;
-  for (int64_t i = 0; i < kLimit; ++i) expected.push_back(kRows - 2 - i + 2 * (i % 2));
-  CHECK(Values(result, 1) == expected);
-  const auto cuts = std::ranges::count_if(result.profile()->spans, [](const TraceSpan& span) { return span.name == "Sort.Cut"; });
-  CHECK(cuts > 100);  // Each looks at no more than three batches.
-}
-
-// Decimals of one column can be stored in 4, 8 or 16 bytes from batch to batch. The best rows so far then come from
-// another width than the next ones, both in a heap and as the bound of a large limit.
-void LimitsOverDecimalsOfMixedWidths(bool misleading) {
-  using namespace quixote::detail;
-  const Schema schema{{{"d", Type::Decimal128(18, 0), true, {}}, {"id", Type::Int64, false, {}}}, {}};
-  // The first search for a bound looks at every third row of three batches of 4,096. If those are `misleading`, far
-  // fewer rows come before the bound than the sample says.
-  const int64_t batch_rows = misleading ? 4096 : 1000, batch_count = misleading ? 4 : 15;
-  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
-  std::vector<Batch> batches;
-  std::vector<std::optional<int64_t>> values;
-  for (int64_t b = 0; b < batch_count; ++b) {
-    // Small numbers in 4 bytes. In 8 and 16 bytes they are multiples of 2^32, whose lowest 4 bytes are zero.
-    const size_t kind = (b + misleading) % 3, width = std::array{4, 8, 16}[kind];
-    const int64_t scale = std::array{int64_t{1}, int64_t{1} << 32, int64_t{1000} << 32}[kind];
-    auto numbers = MutableBuffer::Allocate(storage, batch_rows * width);
-    auto valid = MutableBuffer::Allocate(storage, (batch_rows + 7) / 8);
-    std::memset(numbers.data(), 0, numbers.size());
-    std::memset(valid.data(), 0, valid.size());
-    std::vector<Cell> ids;
-    for (int64_t i = 0; i < batch_rows; ++i) {
-      const auto id = b * batch_rows + i;
-      const auto number = id * 7919 % 2001;
-      ids.push_back(id);
-      if (misleading) values.push_back((id % 3 == 1 ? -1 - number : number) * scale);
-      else values.push_back(id % 10 == 3 ? std::nullopt : std::optional{(number - 1000) * scale});
-      if (!values.back()) continue;
-      valid.data()[i / 8] |= std::byte(1U << (i % 8));
-      const Int128 value = *values.back();
-      std::memcpy(numbers.data() + i * width, &value, width);  // Little-endian, so these are its lowest bytes.
-    }
-    const Schema id_schema{{{"id", Type::Int64, false, {}}}, {}};
-    const std::vector<Column> columns{
-        Column(std::move(numbers).Freeze(), std::move(valid).Freeze(), 0, uint8_t(width == 16 ? 0 : width)),
-        Columns(FixtureBatch(id_schema, {ids}))[0]};
-    batches.push_back(MakeSinkBatch(storage, schema, batch_rows, columns));
-  }
-  std::vector<int64_t> order(values.size());
-  for (const bool descending : {false, true}) {
-    std::iota(order.begin(), order.end(), int64_t{0});
-    std::ranges::stable_sort(order, [&](int64_t a, int64_t b) {
-      if (!values[a] || !values[b]) return values[a].has_value() && !values[b];  // Nulls come last.
-      return descending ? *values[a] > *values[b] : *values[a] < *values[b];
-    });
-    for (const size_t contexts : {1, 4}) {
-      for (const uint64_t limit : {3, 700, 2049, 3500}) {
-        auto runtime = MakeTestRuntime({4, 1, 256 << 20});
-        Session session(runtime, 192 << 20);
-        auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
-        channel->ordered_output = false;
-        channel->internal_sink = true;
-        channel->max_buffered = batches.size() + 1;
-        for (size_t b = 0; b < batches.size(); ++b) channel->PushBatch(batches[b], b * batch_rows);
-        channel->finished = true;
-        channel->Notify();
-        auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"d", descending, false}}));
-        plan->row_limit = limit;
-        auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, true, contexts);
-        auto query = RuntimeAccess::Start(session, [invoke = std::move(invoke), output](QueryState& state, size_t index) {
-          const auto result = invoke(state, index);
-          std::lock_guard lock(output->mutex);
-          if (!output->table) return result;
-          state.Wake();
-          return InvokeResult::Finished;
-        }, {}, {}, contexts);
-        query->Wait();
-        CHECK(Values(*output->table, 1) == std::vector<Cell>(order.begin(), order.begin() + limit));
-      }
-    }
-  }
+  size_t cuts = 0;
+  CHECK(Values(SortWithLimit({schema, batches, {{"k"}}, 9}, 1, &cuts), 1) == StableOrder(values, false, false, 9));
+  // A step looks at three batches at most, and the first search alone has eight.
+  CHECK(cuts >= 12);
 }
 
 void UnorderedOrdinalSortPreservesTies() {
@@ -1959,32 +2048,6 @@ void UnorderedOrdinalSortPreservesTies() {
         CHECK(*id[i - 1] < *id[i]);
       }
     }
-  }
-
-  // A limit that is too large for a heap. Each batch wins against most rows before it. So the bound leaves few enough of
-  // them to copy those, after 68 batches, and they keep their places. Rows tie across batches that do not arrive in the
-  // order of the source.
-  {
-    const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
-    constexpr int64_t kBatches = 71, kBatch = 500, kLimit = 2'049;
-    std::vector<std::pair<uint64_t, Batch>> batches;
-    std::vector<std::pair<int64_t, int64_t>> sorted;
-    for (int64_t i = 0; i < kBatches; ++i) {
-      const auto first = i * i * i % kBatches * kBatch;  // Any order would do that is not regular.
-      std::vector<Cell> k, id;
-      for (int64_t row = first; row < first + kBatch; ++row) {
-        k.push_back(4 * (kBatches - i) + row % 12);
-        id.push_back(row);
-        sorted.emplace_back(*k.back(), row);
-      }
-      batches.emplace_back(first, FixtureBatch(schema, {k, id}));
-    }
-    std::ranges::sort(sorted);
-    auto top = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
-    top->row_limit = kLimit;
-    std::vector<Cell> expected;
-    for (int64_t i = 0; i < kLimit; ++i) expected.push_back(sorted[i].second);
-    CHECK(Values(run(schema, top, batches), 1) == expected);
   }
 }
 
@@ -3960,8 +4023,9 @@ int main() {
   ParallelSortMaterializeNarrowDecimals();
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
+  LimitsAreStableSorts();
+  for (const bool decimals : {false, true}) MisleadingSampleGivesNoBound(decimals);
   LargeLimitWorksInSteps();
-  for (const bool misleading : {false, true}) LimitsOverDecimalsOfMixedWidths(misleading);
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);

@@ -489,7 +489,7 @@ class SortState {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         unordered_input_(input_->channel && !input_->channel->ordered_output),
         spill_ordinals_(unordered_input_ || track_row_ordinals),
-        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order),
+        contexts_(std::max<std::size_t>(1, contexts)), order_rows_(steps.order), sample_rows_(steps.sample),
         batches_(resource_.get()), order_(resource_.get()), batch_numbers_(resource_.get()),
         next_row_ordinal_(next_row_ordinal),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
@@ -498,7 +498,7 @@ class SortState {
         emit_ring_(resource_.get()),
         emit_resources_(resource_.get()), emit_chunk_rows_(std::max<std::size_t>(1, steps.output)) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
-    heap_ = plan_->row_limit && *plan_->row_limit <= RowOrder::run_rows;
+    heap_ = plan_->row_limit && *plan_->row_limit <= steps.heap;
     if (heap_) position_ = plan_->row_offset;
     if (resource_->ledger()->spill) {
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
@@ -1483,7 +1483,6 @@ class SortState {
     bool exact = false, short_memory = false;
   };
   static constexpr uint64_t kCutRows = 4, kCopyRows = 10;
-  static constexpr size_t kCutSample = 4096;
 
   // Whether a third of the memory is in use.
   bool ShortOfMemory() const {
@@ -1513,7 +1512,7 @@ class SortState {
 
   std::optional<Bound> FindCandidate(uint64_t limit) {
     std::pmr::vector<SortRow> sample(resource_.get());
-    const auto stride = std::max(1.0, double(cut_.rows) / kCutSample);
+    const auto stride = std::max(1.0, double(cut_.rows) / double(sample_rows_));
     uint64_t start = 0;
     auto next = stride / 2;
     for (size_t b = 0; b < batches_.size(); start += batches_[b++].num_rows())
@@ -1901,7 +1900,7 @@ class SortState {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_, unordered_input_, spill_ordinals_, input_finished_ = false, sorted_ = false, published_ = false;
-  const std::size_t contexts_, order_rows_;
+  const std::size_t contexts_, order_rows_, sample_rows_;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
   std::size_t indexed_batches_ = 0;
@@ -1937,10 +1936,6 @@ class SortState {
   uint64_t emit_next_ordinal_ = 0, emit_drain_ordinal_ = 0, emit_rewind_ordinal_ = UINT64_MAX;
   bool emit_serial_fallback_ = false, emit_finishing_ = false, emit_ring_waiters_ = false;
 };
-
-// Up to this limit each thread keeps a heap of its own. Every heap has to fill, so with a larger limit a bound for the
-// rows of a sort takes less time (see SortState::Cut). The two meet between 4,000 and 8,000 rows at 4 to 64 threads.
-constexpr uint64_t kParallelTopKMaxRows = 8192;
 
 struct HeapEntry {
   uint32_t batch;
@@ -4160,7 +4155,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
       const bool spill_enabled = resource->ledger()->spill != nullptr;
       size_t workers = 0;
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
-          *plan->row_limit <= kParallelTopKMaxRows &&
+          *plan->row_limit <= lazy->steps.heaps &&
           (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
         const uint64_t k = *plan->row_limit;
         bool fixed_only = true;

@@ -17,6 +17,10 @@ struct SortRow { std::size_t batch; uint64_t row; };
 // shrink the steps for one submission without changing any worker's state.
 struct SortStepRows {
   std::size_t order = 65536, output = 32768;
+  // The largest limits for which one context keeps a heap, and each context one of its own. The two ways to sort with a
+  // larger limit meet between 4,000 and 8,000 rows at 4 to 64 threads, because each heap has to fill. The other way is
+  // to look for a bound in a sample of this size (see SortState::Cut).
+  std::size_t heap = 2048, heaps = 8192, sample = 4096;
 };
 inline thread_local SortStepRows sort_step_rows;
 

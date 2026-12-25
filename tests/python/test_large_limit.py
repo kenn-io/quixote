@@ -1,5 +1,8 @@
 """ORDER BY ... LIMIT with a limit that is too large for a heap. The sort finds a bound in a sample of the rows and drops
-those after it. The rows, and which of several equal ones they are, must be those of a stable sort."""
+those after it. The rows, and which of several equal ones they are, must be those of a stable sort.
+
+The native tests sort_test and spill_test shrink the sizes and cover most cases with some dozens of rows. The tests here
+use the real sizes, and files."""
 
 import decimal
 import os
@@ -22,20 +25,12 @@ def shuffled(n):
     return values
 
 
-def rising(n):
-    return list(range(n))
-
-
 def falling(n):
     return list(range(n, 0, -1))
 
 
 def few(n):  # Many rows are equal to any bound.
     return [i * 7 % 5 for i in range(n)]
-
-
-def misleading(n):  # The sample of two batches is every fourth row, and they are the least ones.
-    return [i if i % 4 == 2 else 1_000_000 + i for i in range(n)]
 
 
 TYPES = {
@@ -68,10 +63,9 @@ def ids(result):
     return pa.table(result).column("id").to_pylist()
 
 
-@pytest.mark.parametrize("shape", [shuffled, rising, falling, few, misleading])
 @pytest.mark.parametrize("kind", TYPES)
-def test_rows_are_those_of_a_stable_sort(kind, shape):
-    for nulls in (False, True):
+def test_rows_are_those_of_a_stable_sort(kind):
+    for shape, nulls in [(shuffled, False), (few, True)]:
         values, table = rows_of(shape, kind, nulls, 5 * BATCH)
         with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
             session.register("t", table)
@@ -121,55 +115,3 @@ def test_file_whose_decimals_have_two_widths(tmp_path, workers, as_integer):
                     query = f"SELECT d FROM t ORDER BY d {order} LIMIT {limit}"
                     got = pa.table(session.sql(query).collect()).column("d").to_pylist()
                     assert got == [values[i] for i in expected], query
-
-
-@pytest.mark.parametrize("spill", [False, True])
-@pytest.mark.parametrize("shape", [shuffled, falling, few])
-def test_memory_depends_on_the_limit(tmp_path, shape, spill):
-    """The subquery makes its own texts, 30 MB in all. The query may only take 8 MiB. The rows of falling input all win
-    when they come, so the bound has to move on with them. If the first key has few values, the second one decides."""
-    values, table = rows_of(shape, "int64", False, 100_000)
-    expected = stable(values, False, False)[: HEAP + 1]
-    query = f"SELECT id, s FROM (SELECT k, id, lpad(id::VARCHAR, 300, 'x') AS s FROM t) q ORDER BY k, id LIMIT {HEAP + 1}"
-    with make_runtime(cpu_threads=1, **({"spill_directory": tmp_path} if spill else {})) as runtime:
-        with qe.Session(runtime) as session:
-            session.register("t", table)
-            result = session.sql(query).collect(memory_limit=8 << 20)
-            assert ids(result) == expected
-            assert pa.table(result).column("s")[0].as_py() == f"{expected[0]:x>300}"
-
-
-def test_spilling_goes_on_when_the_bound_drops_nothing(tmp_path):
-    """With 4 MiB, a run takes at most 32,768 rows. The sort looks for a bound at 16,384 rows, and again when the run is
-    full. More than a tenth of the rows sort before it, so none are dropped, and the run has to be written."""
-    values, table = rows_of(falling, "int64", False, 100_000)
-    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
-        session.register("t", table)
-        for limit in (3000, 3500, 4000):
-            result = session.sql(f"SELECT id FROM t ORDER BY k LIMIT {limit}").collect(memory_limit=4 << 20, profile=True)
-            assert ids(result) == stable(values, False, False)[:limit]
-            assert result.profile.total_spilled_bytes > 0
-
-
-@pytest.mark.parametrize("values", [1, 17])
-def test_memory_depends_on_the_limit_among_equal_keys(values):
-    """Only their place in the input tells these rows apart. An index of all rows would take 6 MiB or more."""
-    rows = 200_000
-    table = pa.table({"k": [i % values for i in range(rows)], "id": range(rows)})
-    expected = [i for k in range(values) for i in range(k, rows, values)][: HEAP + 1]
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        session.register("t", pa.Table.from_batches(table.to_batches(max_chunksize=BATCH)))
-        result = session.sql(f"SELECT id FROM t ORDER BY k LIMIT {HEAP + 1}").collect(memory_limit=2 << 20)
-        assert ids(result) == expected
-
-
-def test_a_bound_needs_no_memory_for_other_columns():
-    """The first search for a bound picks row 2,306 of these, whose text is larger than the memory limit. No such row is
-    in the result, and the sort only refers to the texts of a table."""
-    rows = 5 * BATCH
-    large = "x" * (3 << 20)
-    table = pa.table({"k": range(rows), "id": range(rows), "s": [large if 2300 <= i < 2312 else "s" for i in range(rows)]})
-    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
-        session.register("t", pa.Table.from_batches(table.to_batches(max_chunksize=BATCH)))
-        result = session.sql(f"SELECT id, s FROM t ORDER BY k LIMIT {HEAP + 1}").collect(memory_limit=2 << 20)
-        assert ids(result) == list(range(HEAP + 1))
