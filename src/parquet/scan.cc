@@ -282,6 +282,7 @@ bool Untouched(LocalFile::Version now, const LocalFile::Version& planned) {
 
 // Fails unless this is the file that was planned. Its time of change also moves with a new hard link, other permissions
 // or another owner. If nothing else is different, the footer decides: with the same one, a new plan would be the same.
+// New data in place goes unnoticed only if somebody has also set the old time of writing back and the footer is the same.
 void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
   if (!Untouched(file.version(), planned) && !footer.IsFooterOf(file)) FileChanged();
 }
