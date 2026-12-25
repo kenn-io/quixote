@@ -1363,6 +1363,46 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, less)) == 7);
 
   CHECK(contexts(few.UnionAll(few)) == 1 && contexts(twenty.UnionAll(twenty)) == 2 && contexts(twenty.Intersect(twenty)) == 2);
+  // The arms of a union run one after another, so its largest arm says how many threads have something to do.
+  const auto arms = [](Query query, int doublings) {
+    while (doublings--) query = query.UnionAll(query);
+    return query;
+  };
+  const auto small_arms = arms(some, 10), large_arms = arms(twenty, 6), million = arms(table(1'000'000), 0);
+  CHECK(contexts(small_arms, up_to_30) == 1 && contexts(large_arms, up_to_30) == 5);
+  // A step above works on the rows of all arms. But each change of the arm wakes all threads, which takes longer
+  // than what more of them save if the arms are small.
+  const auto counted = [](const Query& rows) { return rows.GroupBy({Col("x")}, {CountRows().Alias("c")}); };
+  const auto above = [&](const Query& rows) {
+    std::vector<size_t> threads;
+    for (const auto& query : {rows.Sort({{"x"}}), counted(rows), rows.Distinct(), rows.Except(few),
+                              rows.Select({Col("x").Add(Lit(int64_t{1})).Alias("y")}), rows.Filter(Col("x").Less(Lit(int64_t{5})))})
+      threads.push_back(contexts(query, up_to_30));
+    return threads;
+  };
+  CHECK(std::ranges::all_of(above(small_arms), [](size_t threads) { return threads >= 8 && threads <= 11; }));
+  CHECK(above(large_arms) == std::vector<size_t>(6, 30));
+  // A large arm beside many small ones: the fewer changes, the more threads.
+  CHECK(contexts(million.UnionAll(few), up_to_30) == 30 && contexts(million.UnionAll(arms(few, 8)), up_to_30) == 16);
+  // With a limit, the first arm can be the only one that runs, so nothing is known about the changes. A sort, or a group,
+  // needs the rows of all arms.
+  const auto mixed = million.UnionAll(arms(few, 8));
+  CHECK(contexts(mixed.Limit(1), up_to_30) == 30 && contexts(counted(mixed.Limit(1)), up_to_30) == 30);
+  CHECK(contexts(mixed.Sort({{"x"}}).Limit(1), up_to_30) < 30 && contexts(counted(mixed).Limit(1), up_to_30) < 30);
+
+  // Nobody knows what a row costs in these: a function that goes row by row, a window, a join, in an arm or above.
+  // They keep the threads that they have without this rule, one for each arm if there are enough.
+  const auto matches = [](const Query& rows) { return rows.Select({Col("x").Cast(Type::Utf8).RegexpLike("1+").Alias("x")}); };
+  const auto lower = [](const Query& rows) { return rows.Filter(Col("x").Cast(Type::Utf8).Lower().Equal(LitUtf8("a"))); };
+  const auto pairs = [&](const Query& rows) { return rows.Join(some, {}, {}, JoinType::Inner, less).Select({Col("x")}); };
+  const auto cross = [&](const Query& rows) { return rows.Join(some, {}, {}, JoinType::Cross).Select({Col("x")}); };
+  const auto keyed = [&](const Query& rows) { return join(rows, some); };
+  for (const auto& step : std::vector<std::function<Query(const Query&)>>{matches, lower, numbered, pairs, cross, keyed})
+    CHECK(contexts(step(small_arms), up_to_30) == 30 && contexts(arms(step(some), 10).Distinct(), up_to_30) == 30);
+  CHECK(contexts(matches(million).UnionAll(matches(arms(few, 8))), up_to_30) == 30);
+  const auto structs = session.FromTable(Table::FromBatches({}, {Batch::WithoutColumns({}, 1000)})).Select({StructPack({{"a", Lit(int64_t{1})}}).Alias("l")}).Collect();
+  CHECK(contexts(arms(session.FromTable(structs), 10).Distinct(), up_to_30) == 30);
+
   // An aggregate without keys gives one row, also for none, and so does a subquery that stands for a value.
   // A limit gives no more than it says. What they read counts.
   const auto sum = many.Select({Col("x").Sum().Alias("s")});
@@ -1417,11 +1457,14 @@ void LongTextsTakeThreadsForFewRows() {
     return detail::InputContexts(detail::QueryAccess::Data(query), options);
   };
   const auto one = table(1, detail::kTextPerContext), three = table(3, detail::kTextPerContext), small = table(3, 10);
-  CHECK(contexts(one.UnionAll(one)) == 2 && contexts(three.UnionAll(one)) == 4 && contexts(small.UnionAll(small)) == 1);
+  // One arm of a union after the other goes to the threads, but a step above can have the texts of all.
+  const auto distinct = [](const Query& a, const Query& b) { return a.UnionAll(b).Distinct(); };
+  CHECK(contexts(one.UnionAll(one)) == 1 && contexts(three.UnionAll(one)) == 3 && contexts(small.UnionAll(small)) == 1);
+  CHECK(contexts(distinct(one, one)) == 2 && contexts(distinct(three, one)) == 4 && contexts(distinct(small, small)) == 1);
   CHECK(contexts(one.Join(small, {"x"}, {"x"})) == 1 && contexts(small.Join(three, {"x"}, {"x"}).Limit(1)) == 3);
   // One batch with much text is still work for one thread, and many batches with little are, too.
   const auto large = table(1, 3 * detail::kTextPerContext), quarters = table(4, detail::kTextPerContext / 4);
-  CHECK(contexts(large.UnionAll(small)) == 1 && contexts(quarters.UnionAll(quarters)) == 2);
+  CHECK(contexts(distinct(large, small)) == 1 && contexts(distinct(quarters, quarters)) == 2);
   CHECK(contexts(three.UnionAll(three), {.max_contexts = 2}) == 2);
   // Looking at very many batches would take longer than the threads save. Without texts there is nothing to look at.
   const auto numbers = session.FromTable(Table::FromBatches({}, std::vector<Batch>(5000, Batch::WithoutColumns({}, 2))));

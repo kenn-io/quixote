@@ -179,6 +179,7 @@ enum class Op {
   FirstValue,
   LastValue,
   NthValue,
+  EwmMean,  // `decimal` holds the bits of alpha. Or `right` and `name` are the half-life as a count and a unit.
   Lag,
   Lead,
   StructPack,
@@ -321,6 +322,8 @@ struct ExprAccess {
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
   static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
+  // NULLIF as in SQL: the result has the type of `a`, and the two are compared by their values, whatever their types are.
+  static Expr NullIfEqual(Expr a, Expr b);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
   static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
@@ -328,6 +331,9 @@ struct ExprAccess {
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr LastDay(Expr date);
   static Expr TimeBucket(Expr value, int64_t width);
+  // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
+  // One that has no equal of their type, such as 2.5 among integers, is not found.
+  static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
@@ -477,6 +483,9 @@ bool CanFailOnAnyRow(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
+// Whether the operator can fail on a row although its operands did not, or could if its result
+// were stored: text can outgrow the offsets of a batch.
+bool OperatorCanFail(const BoundExpr& expr);
 class TopKCutoff;
 // What an aggregate without groups needs to know of a column.
 struct SummaryNeed {

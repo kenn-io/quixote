@@ -3,6 +3,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 #include "grouping.h"
@@ -46,6 +47,8 @@ class Iteration {
             std::vector<SharedReader> kept, std::shared_ptr<OutputState> output, Schema schema, size_t contexts, uint64_t limit,
             std::optional<uint64_t> quota, bool spill_enabled);
   InvokeResult Invoke(QueryState& query, size_t context);
+  // Nobody needs more rows. Tells that to the application, if a round waits for it. On any thread.
+  void RequestCancel() noexcept;
 
  private:
   struct Round {
@@ -91,6 +94,9 @@ class Iteration {
   static constexpr uint64_t kClosed = 1, kInside = 2;
   std::atomic<uint64_t> gate_{kClosed};
   std::unique_ptr<Round> round_;
+  std::mutex cancel_mutex_;
+  std::shared_ptr<const std::function<void()>> cancel_round_;  // Null between two rounds.
+  bool cancelled_ = false;
   // Whether a context is still inside the round since its last call, because of a read.
   struct alignas(64) Held { bool value = false; };
   std::vector<Held> held_;

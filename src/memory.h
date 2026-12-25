@@ -9,6 +9,7 @@
 #include <span>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 #ifndef _WIN32
 #include <sys/types.h>
 #include <unistd.h>
@@ -22,9 +23,13 @@ namespace quixote::detail {
 
 uint64_t CurrentForkEpoch() noexcept;
 
+class QueryBudget;
 struct MemoryObserver {
   virtual ~MemoryObserver() = default;
   virtual void MemoryChanged() noexcept = 0;
+  // A budget of this size for work outside of a query, or null if so much is not free right now or a query waits for
+  // memory. Whoever has closed it calls MemoryLedger::NotifyRelease, because a query can be waiting by then.
+  virtual std::shared_ptr<QueryBudget> TryReserve(uint64_t) { return {}; }
 };
 
 // Output retains accounting, but only a weak reference to an admission observer.
@@ -97,6 +102,12 @@ class MetadataCharge {
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState() = default;
+  // Memory of the query that it can do without, such as what a scan has read ahead. When the query runs out of memory,
+  // it calls `give_back(owner)`, on any thread. The caller can hold any lock of a stage. So that must neither allocate
+  // from the budget nor take a lock under which somebody does.
+  void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
+  // After this, nobody calls it any more.
+  void RemoveSpare(void* owner) noexcept;
   // Returns the working bytes of all queries with these, or nothing if an optional request does not fit.
   virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
   std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
@@ -127,6 +138,14 @@ struct BudgetState {
   };
   uint64_t reservation;
   MetadataCharge metadata;
+
+ private:
+  struct Spare {
+    void* owner;
+    void (*give_back)(void* owner) noexcept;
+  };
+  std::mutex spare_mutex_;
+  std::vector<Spare> spare_;
 };
 
 class QueryBudget {
@@ -165,12 +184,14 @@ class BudgetResource : public std::pmr::memory_resource {
  public:
   explicit BudgetResource(const std::shared_ptr<QueryBudget>& budget,
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
-  void Export();
+  uint64_t Export();  // as for a Buffer
+  bool SameBudget(const BudgetResource& other) const noexcept { return state_ == other.state_; }
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
   void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
   bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
+  friend class Buffer;
   std::shared_ptr<BudgetState> state_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   MetadataCharge metadata_;
@@ -218,11 +239,21 @@ class Buffer {
   std::size_t size() const noexcept { return length_; }
   // The size of the whole allocation this view keeps alive.
   std::size_t capacity() const noexcept;
+  struct Storage {
+    // What is freed as a whole: an allocation of the engine, or everything that one import from outside brought along.
+    const void* origin = nullptr;
+    const void* data = nullptr;  // the part of it that this view keeps alive, with `bytes`
+    std::size_t bytes = 0;
+  };
+  Storage storage() const noexcept;
   bool ChargedTo(const QueryBudget& budget) const noexcept;
+  bool ChargedTo(const BudgetResource& resource) const noexcept;  // to the budget of the resource
   Buffer Slice(std::size_t offset, std::size_t length) const;
   // Detach a view from a larger allocation before retaining it by visible size.
   void Compact(const std::shared_ptr<QueryBudget>& budget);
-  void Export() const;
+  // Moves the allocation from the working memory of its query to what the caller holds. Returns its bytes, or 0 if
+  // it was there already or came from outside.
+  uint64_t Export() const;
   Buffer ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                     std::pmr::unordered_map<const void*, Buffer>& owners) const;
   static Buffer Copy(const std::shared_ptr<QueryBudget>& budget,

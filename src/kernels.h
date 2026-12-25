@@ -179,17 +179,20 @@ class BuiltText {
   size_t NextRoom() const { return blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity()); }
   // Gives back the last bytes of the room that Allocate gave last.
   void Return(size_t size) { blocks_.back().resize(blocks_.back().size() - size); }
-  // Forgets the strings and keeps one block for the next batch.
-  void Clear();
+  // Forgets the strings and keeps one block for the next batch, if it has no more than `keep` bytes.
+  void Clear(size_t keep = kLastBlock);
+  // The length of all strings that were forgotten since the last call.
+  uint64_t TakeForgotten() { return std::exchange(forgotten_, 0); }
   uint64_t Bytes() const {
     uint64_t bytes = 0;
     for (const auto& block : blocks_) bytes += block.capacity();
     return bytes;
   }
- private:
   // Blocks double from the first size to the last; a longer string gets a block to itself.
   static constexpr size_t kFirstBlock = 4096, kLastBlock = size_t{1} << 20;
+ private:
   std::pmr::vector<std::pmr::vector<char>> blocks_;
+  uint64_t forgotten_ = 0;
 };
 
 struct NestedScratch;
@@ -206,10 +209,11 @@ struct KernelScratch {
     // The strings this slot's expression built, and one it is building.
     BuiltText built;
     std::pmr::string building;
-    // Before a batch of built strings. A very long string's storage is not kept.
-    void ResetBuilt() {
-      built.Clear();
-      if (building.capacity() > (size_t{1} << 20)) std::pmr::string(building.get_allocator()).swap(building);
+    // Before a batch of built strings, or after one if others need the memory. A very long string's storage is
+    // not kept.
+    void ResetBuilt(size_t keep = BuiltText::kLastBlock) {
+      built.Clear(keep);
+      if (building.capacity() > keep) std::pmr::string(building.get_allocator()).swap(building);
     }
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;
@@ -257,8 +261,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
+// A long list or text can take a while to build. With a query, both functions stop when that is cancelled.
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage);
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage,
+    const QueryState* query = nullptr);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 // Rows for a count of distinct tuples: the keys of the count, and one or zero
@@ -266,5 +272,5 @@ void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>&, BudgetResource*, const BoundPlan& count_plan,
                    const GroupState& tuples, size_t begin, size_t count);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,
-    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count);
+    const BoundPlan&, const GroupState&, std::size_t begin, std::size_t count, const QueryState* query = nullptr);
 }  // namespace quixote::detail

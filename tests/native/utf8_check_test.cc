@@ -2,6 +2,7 @@
 // The vector versions of the UTF-8 check against the scalar one, and the scalar
 // one against the ranges that the standard gives.
 #include "check.h"
+#include "regex_engine.h"
 #include "utf8_check.h"
 #include <array>
 #include <initializer_list>
@@ -63,7 +64,35 @@ std::string Encode(uint32_t c) {
 }
 }
 
+// REGEXP_REPLACE that takes one field out of a text and drops the rest. Whether whole blocks of the rest are looked at,
+// and from which character on, must not change the answer. Blocks cannot tell one character that is not ASCII from
+// another, so they are of no use for a class that leaves some of them out.
+void RestOfAText() {
+  struct Case { std::string_view rest; std::vector<std::string_view> matching, others; };
+  const std::string many = "ππππππππ", ascii(100, 'z'), long_text = many + ascii + many;
+  const Case cases[] = {
+    {"[^;]*", {many, long_text, "é", "\n", ""}, {";", "π;", "ππππππ;π"}},
+    {".*", {many, long_text, "é", ";"}, {"\n", "π\n", "ππππππ\nπ"}},
+    {"[^;é]*", {many, long_text, "\n", "雪"}, {"é", "πé", "ππππππé", "ππππππ;"}},
+    {"[^\\n雪]*", {many, long_text, "é", ";"}, {"雪", "π雪", "ππππππ雪π", "ππππππ\n"}},
+  };
+  for (const auto& [rest, matching, others] : cases) {
+    for (const int decoded_first : {0, 1, 4, 100}) {
+      const auto program = CompileRegex("^id:([^;]+);" + std::string(rest) + "$", "\\1", decoded_first);
+      const auto rewrite = BorrowedRewrite(*program);
+      CHECK(rewrite);
+      for (const bool matches : {true, false})
+        for (const auto end : matches ? matching : others)
+          for (const auto& before : {std::string(), ascii}) {
+            const auto text = "id:field;" + before + std::string(end);
+            CHECK(rewrite(*program, text) == (matches ? "field" : text));
+          }
+    }
+  }
+}
+
 int main() {
+  RestOfAText();
   // Every code point, 64 to a string, and every surrogate.
   std::string text;
   for (uint32_t c = 0; c < 0x110000; ++c) {

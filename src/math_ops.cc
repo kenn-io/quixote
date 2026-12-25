@@ -150,7 +150,7 @@ double Apply(MathFunction function, double x) {
   return x;
 }
 
-using Doubles = std::array<double, kLaneBlock>;
+}  // namespace
 
 void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Doubles& to) {
   LaneBlock lanes;
@@ -174,6 +174,7 @@ void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Dou
   else ForAll(rows.count, [&](uint64_t i) { to[i] = static_cast<double>(lanes[i]); });
 }
 
+namespace {
 // The part of a number from 0 to below 2^52 before the point. A larger number has nothing behind it.
 constexpr double kNoFraction = 0x1p52;
 inline double Whole(double magnitude) {
