@@ -584,7 +584,8 @@ struct GroupContext {
   // under the pipeline's lock; the state itself belongs to its context.
   uint32_t settled = 0;
   uint32_t batches = 0;
-  uint64_t input_rows = 0;
+  // The rows this context grouped, and the rows it read before the filter.
+  uint64_t input_rows = 0, read_rows = 0;
   // Whether the state held its groups as a bitmap after this context's last
   // batch: one bit and a small count for each, where the ordinary form has a
   // full entry. Read by other contexts under the pipeline's lock, like `settled`.
@@ -598,7 +599,7 @@ struct GroupContext {
     state.reset();
     key_storage.reset();
     batches = 0;
-    input_rows = 0;
+    input_rows = read_rows = 0;
     bitmap = false;
   }
 };

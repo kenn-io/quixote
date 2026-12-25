@@ -649,8 +649,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
-    if (input_->table) input_rows_ = input_->table->num_rows();
-    else if (const auto rows = input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows) input_rows_ = *rows;
+    const auto known_rows = input_->table ? std::optional<uint64_t>(input_->table->num_rows())
+        : input_->scan ? input_->scan->EstimatedRows() : input_->estimated_rows;
+    input_rows_known_ = known_rows.has_value();
+    if (known_rows) input_rows_ = *known_rows;
     has_distinct_ = DistinctState::HasDistinct(*plan);
     if (has_distinct_) {
       distinct_plan_ = std::allocate_shared<DistinctPlan>(ResourceAllocator<DistinctPlan>(resource_));
@@ -1539,6 +1541,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           groups_[index].state && groups_[index].state->PackedRows() <= groups_[index].state->size() / 2 &&
           RadixGroupState::Eligible(*plan_, groups_.size(), false, SumPredicate() != nullptr)) {
         groups_[index].input_rows += selection ? selection->size() : count;
+        groups_[index].read_rows += count;
         const auto batches = ++groups_[index].batches;
         const auto& g = *groups_[index].state;
         const size_t scaled_activate = std::clamp<size_t>(
@@ -1547,10 +1550,16 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         size_t threshold = (budget_->state()->limit / groups_.size() < (64ULL << 20))
             ? RadixGroupState::kTightActivateGroups
             : scaled_activate;
-        if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed))
+        // The rows that this context can expect to group, if the filter goes on as it began.
+        const auto rows = groups_[index].input_rows, read = std::max<uint64_t>(1, groups_[index].read_rows);
+        const double expected = double(input_rows_) / double(groups_.size()) * double(rows) / double(read);
+        bool early = input_rows_known_ && RadixGroupState::PartitionEarly(g.size(), rows, expected);
+        if (const size_t set = PartitionedGroupingActivationGroups().load(std::memory_order_relaxed)) {
           threshold = set;
+          early = false;
+        }
         if (!g.compact_sums() && g.KeyRanges().empty() && g.OrderedKeys().empty() &&
-            ((batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
+            (early || (batches >= 2 && g.size() > threshold) || g.size() > threshold * 2) &&
             std::ranges::none_of(groups_, [](const GroupContext& context) { return context.bitmap; })) {
           const auto headroom = GroupHeadroom();
           // If almost every row starts a group, the initial table buys
@@ -4175,6 +4184,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false, collect_;
   uint64_t input_rows_ = uint64_t{1} << 20;  // Before any filter. A guess if nobody knows.
+  bool input_rows_known_ = false;
   GroupPruning pruning_;
   std::shared_ptr<const BoundPlan> prefix_;
   const SumFilter* SumPredicate() const { return std::get_if<SumFilter>(&pruning_); }

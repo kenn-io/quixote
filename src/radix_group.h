@@ -112,6 +112,9 @@ class RadixGroupState {
  public:
   static constexpr size_t kActivateGroups = 131072;
   static constexpr size_t kTightActivateGroups = 16384;
+  // See PartitionEarly.
+  static constexpr size_t kPredictedGroups = 32768;
+  static constexpr uint64_t kEarlyContextRows = 81920;
   // Where a context looks for the staged row of a key. They fill half of the
   // first-level cache.
   static constexpr size_t kRecentSlots = 4096;
@@ -157,6 +160,14 @@ class RadixGroupState {
   RadixGroupState& operator=(const RadixGroupState&) = delete;
 
   static bool Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter);
+  // Whether to make the partitions before a context reaches its limit of groups,
+  // because its first `rows` rows show that it would. They hold `groups` groups,
+  // more than the first rows would if there were kPredictedGroups in all, each as
+  // likely as the others. Keys that repeat more often than others make it wait.
+  //
+  // Partitions cost memory and time to set up. An input that brings a context fewer
+  // than kEarlyContextRows rows is too small to repay that.
+  static bool PartitionEarly(size_t groups, uint64_t rows, double expected_rows);
   static std::optional<std::pair<size_t, size_t>> ChooseConfig(
       const BoundPlan& plan, size_t contexts, uint64_t headroom_bytes);
 

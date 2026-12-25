@@ -10,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <tuple>
 
@@ -197,6 +198,13 @@ std::atomic<size_t>& PartitionedGroupingActivationGroups() {
 
 bool RadixGroupState::Eligible(const BoundPlan& plan, size_t contexts, bool has_prefix, bool has_sum_filter) {
   return contexts >= 2 && !has_prefix && !has_sum_filter && RadixGroupLayout::Supports(plan);
+}
+
+bool RadixGroupState::PartitionEarly(size_t groups, uint64_t rows, double expected_rows) {
+  if (groups <= kTightActivateGroups || expected_rows < double(kEarlyContextRows)) return false;
+  // Of G equally likely groups, `rows` rows hold G * (1 - exp(-rows / G)) on average.
+  constexpr double all = kPredictedGroups;
+  return double(groups) > -all * std::expm1(-double(rows) / all);
 }
 
 std::optional<std::pair<size_t, size_t>> RadixGroupState::ChooseConfig(
