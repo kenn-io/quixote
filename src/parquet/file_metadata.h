@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <array>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -10,8 +12,19 @@
 #include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
+class ConstantColumn;
+class HiddenRows;
+class TableColumns;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
-struct ValueEncoding { uint8_t bytes; bool big_endian; };
+struct ValueEncoding {
+  uint8_t bytes;
+  bool big_endian;
+  // Not 0 if the file has narrower numbers than the column: their width. The reader widens each page and the
+  // footer each bound, so that whatever comes after them only sees numbers of `bytes`.
+  uint8_t stored = 0;
+};
+// Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
+void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
 struct IndexBlock {
   int64_t offset = 0;
   int32_t length = 0;
@@ -51,24 +64,30 @@ struct ColumnIndexes {
 // a column once. Threads may call every member at the same time.
 class FooterColumns {
  public:
-  // Where a column's leaves are in `positions`, and what decides how to read their bounds.
+  // Where a column's leaves are in `positions`, and what decides how to read their bounds. A column that the
+  // file does not have has no leaves.
   struct Source {
     struct Leaf { size_t slot; bool type_order; };
     Type type;
     std::vector<Leaf> leaves;
+    uint8_t stored = 0;  // As in ValueEncoding, for a column that is not nested.
   };
   using Sources = std::vector<Source>;
+
+  // The values of the columns that the file does not have, and null for the others. Empty if it has all.
+  using Constants = std::vector<std::shared_ptr<const ConstantColumn>>;
 
   // `positions` holds, for each row group, where the chunk of each leaf begins in `footer`.
   // Every chunk has been checked.
   FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes, std::shared_ptr<const Sources>,
-                std::vector<int64_t> rows, std::vector<uint32_t> positions,
+                std::vector<int64_t> rows, std::vector<uint32_t> positions, Constants,
                 std::shared_ptr<MemoryLedger>);
   ~FooterColumns();
   FooterColumns(const FooterColumns&) = delete;
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
+  const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
     const auto* kept = columns_[column].load(std::memory_order_acquire);
@@ -77,6 +96,13 @@ class FooterColumns {
   ColumnIndexes Indexes(size_t column, size_t group) const;
   // The leaves of a nested column.
   std::vector<ColumnRange> Nested(size_t column, size_t group) const;
+  // The size of a column in a row group, with its leaves. The number of data pages is a guess from the size if the
+  // writer does not say.
+  struct Extent {
+    double compressed = 0, plain = 0, pages = 1;
+    double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
+  };
+  Extent ExtentOf(size_t column, size_t group) const;
 
  private:
   struct Column {
@@ -86,6 +112,8 @@ class FooterColumns {
     std::optional<MetadataCharge> charge;
   };
   ColumnRange ReadRange(size_t column, size_t group) const;
+  // With the bounds as they are in the file.
+  ColumnRange ReadStoredRange(const Source& source, size_t group) const;
   const uint8_t* Position(size_t group, const Source::Leaf& leaf) const {
     return footer_.get() + positions_[group * slots_ + leaf.slot];
   }
@@ -94,6 +122,9 @@ class FooterColumns {
   std::shared_ptr<const Sources> sources_;
   std::vector<int64_t> rows_;
   std::vector<uint32_t> positions_;
+  Constants constants_;
+  // For each column with wider numbers than the file has: the bounds of each row group.
+  std::vector<std::vector<std::array<int64_t, 2>>> wide_bounds_;
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;
@@ -110,6 +141,8 @@ struct RowGroup {
   ColumnRange Column(size_t c) const { return footer->Range(c, index); }
   ColumnIndexes Indexes(size_t c) const { return footer->Indexes(c, index); }
   std::vector<ColumnRange> Nested(size_t c) const { return footer->Nested(c, index); }
+  // The value of a column that the file does not have, or null. No bytes of the file belong to such a column.
+  const ConstantColumn* Constant(size_t c) const { return footer->Constant(c); }
 };
 struct NestedLeaf { ParquetLeaf path; ValueEncoding encoding; };
 struct FileLayout {
@@ -142,8 +175,14 @@ class FooterReader {
 };
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns.
+// With the columns of a `table`, every file must have those instead or a value for them.
+struct TableFile {
+  std::string_view name;  // for errors
+  const std::map<std::string, Value>* values;  // see ParquetFile
+};
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
-                                        const std::shared_ptr<MemoryLedger>&, const Share& = {});
+                                        const std::shared_ptr<MemoryLedger>&, const Share& = {},
+                                        const TableColumns* table = nullptr, std::span<const TableFile> table_files = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
@@ -154,7 +193,8 @@ bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_
                    int64_t rows, std::pmr::vector<PageLocation>&);
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end);
+                 std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
+                 const HiddenRows* hidden = nullptr);
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.

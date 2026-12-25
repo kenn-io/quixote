@@ -5,6 +5,7 @@
 #include "batch.h"
 #include "expression.h"
 #include "memory.h"
+#include "nested.h"
 #include "query.h"
 #include "runtime.h"
 #include "scan_predicate.h"
@@ -21,6 +22,7 @@
 #include <list>
 #include <ranges>
 #include <sstream>
+#include <typeinfo>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -116,6 +118,30 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
     return detail::Column{std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), 4};
   });
   return Table::FromBatches(std::move(schema), {std::move(batch)});
+}
+
+Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit, size_t batch_rows,
+                      size_t batch_text) {
+  const auto node = [&](size_t r, size_t c) -> const detail::ExprNode& { return detail::ExprAccess::Get(rows[r][c]); };
+  for (size_t c = 0; c < schema.fields.size(); ++c)
+    for (size_t r = 0; r < rows.size() && !schema.fields[c].nullable; ++r)
+      schema.fields[c].nullable = node(r, c).op == detail::Op::TypedNull;
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), memory_limit);
+  std::vector<Batch> batches;
+  for (size_t begin = 0, end = 0; begin < rows.size(); begin = end) {
+    for (size_t text = 0; end < rows.size() && end - begin < batch_rows; ++end) {
+      for (size_t c = 0; c < schema.fields.size(); ++c) text += node(end, c).name.size();
+      if (text > batch_text && end > begin) break;
+    }
+    batches.push_back(detail::BuildBatch(budget, schema, end - begin, [&](size_t c) {
+      const auto& type = schema.fields[c].type;
+      return detail::PackCells(budget, type, end - begin, [&](size_t i) -> detail::CellValue {
+        const auto& value = node(begin + i, c);
+        return {value.op == detail::Op::Literal, type.id() == TypeId::Decimal128 ? value.decimal : value.value, value.name, {}};
+      });
+    }));
+  }
+  return Table::FromBatches(std::move(schema), std::move(batches));
 }
 
 std::string TooManyNames(size_t names, size_t columns) {
@@ -337,6 +363,11 @@ std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& r
   return expanded;
 }
 
+bool IsLiteralOf(const Expr& expr, const Type& type) {
+  const auto& node = detail::ExprAccess::Get(expr);
+  return (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull) && node.type == type;
+}
+
 Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& rows,
                     Position pos, std::string qualifier,
                     const std::vector<std::string>* col_aliases = nullptr,
@@ -413,21 +444,48 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
                         std::move(col_untyped_params)});
   }
 
+  // Rows of literals that follow each other become one table. Every other row is a branch of a union, and the
+  // scheduler looks through all branches for each step.
   std::vector<Query> parts;
-  for (size_t r = 0; r < bound_rows.size(); ++r) {
-    std::vector<Expr> proj;
-    proj.reserve(ncols);
-    for (size_t c = 0; c < ncols; ++c) {
-      if (unified[c]) {
-        auto cv = CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos);
-        proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
-      } else {
-        auto cv = DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
-        proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
+  const auto add_row = [&](std::vector<Expr> row) {
+    for (size_t c = 0; c < ncols; ++c) row[c] = row[c].Alias(phys_names[c]);
+    parts.push_back(one_row.Select(std::move(row)));
+  };
+  const auto memory_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(st.session), {});
+  std::vector<std::vector<Expr>> literals;
+  const auto add_literals = [&] {
+    const auto run = std::exchange(literals, {});
+    if (run.size() > 1) {
+      Schema schema;
+      for (size_t c = 0; c < ncols; ++c) schema.fields.push_back({phys_names[c], out_cols[c].type, false, {}});
+      try {
+        parts.push_back(st.session.FromTable(TableOfLiterals(std::move(schema), run, memory_limit)));
+        return;
+      } catch (const EngineError& error) {
+        // A query that reads one row after the other can do with less memory than all of them take.
+        if (error.code() != ErrorCode::ResourceLimit) throw;
       }
     }
-    parts.push_back(one_row.Select(std::move(proj)));
+    std::ranges::for_each(run, add_row);
+  };
+  for (size_t r = 0; r < bound_rows.size(); ++r) {
+    std::vector<Expr> row;
+    row.reserve(ncols);
+    bool literal = true;
+    for (size_t c = 0; c < ncols; ++c) {
+      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
+                              : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
+      row.push_back(FoldConstantVal(st, std::move(value)).expr);
+      literal = literal && IsLiteralOf(row.back(), out_cols[c].type);
+    }
+    if (literal) {
+      literals.push_back(std::move(row));
+    } else {
+      add_literals();
+      add_row(std::move(row));
+    }
   }
+  add_literals();
   return {detail::UnionAllInOrder(parts), std::move(out_cols)};
 }
 
@@ -4915,7 +4973,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       affected = static_cast<int64_t>(changes.rows.num_rows());
       rows = ApplyChanges(read, changes, run);
     } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) throw;
+      if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string(changing->verb) + " " + changing->name + ": " + e.what());
     }
     PublishRewrite(*cat, prepared.stored, changing->name, std::move(*rows), cancelled, changing->pos);
