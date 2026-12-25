@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
   }
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
   int waited = 0;
-  for (const auto* statements : {&kStatements, &kJoins})
+  for (const auto* statements : {&kStatements, &kShortStatements, &kJoins})
     for (const auto& statement : *statements) {
       if (!only.empty() && only != statement) continue;
       if (argc > 2) std::cerr << "with too little memory: " << statement << "\n";

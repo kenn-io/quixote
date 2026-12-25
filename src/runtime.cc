@@ -354,13 +354,14 @@ struct RuntimeState : MemoryObserver {
   // sources, because a release function can wait for that.
   template <class Step>
   void RunStep(QueryState& query, const Step& step) {
-    const ReleaseScope released;
+    ReleaseScope released;
     try { step(); }
     catch (...) {
       if (!released.empty()) {
-        auto error = query.IsTerminal() ? nullptr : std::current_exception();  // Goes after the lock, see FailLocked.
+        auto error = std::current_exception();  // Goes after the lock, see FailLocked.
         std::lock_guard lock(mutex);
-        if (error) FailLocked(query, std::move(error));
+        // As Complete() does it after this.
+        if (!(query.phase_ == QueryState::Phase::Stopping && IsCancellation(error))) FailLocked(query, std::move(error));
         if (CleanupDueLocked()) HandOverLocked();
       }
       throw;
