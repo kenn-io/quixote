@@ -1300,7 +1300,7 @@ class WindowState {
     const auto& column = Columns(batches_[b])[fn.column];
     const auto type = input_.schema.fields[fn.column].type;
     const auto view = ColumnVector(type, column);
-    const auto begin = starts_[b], end = begin + batches_[b].num_rows();
+    const size_t begin = starts_[b], end = begin + batches_[b].num_rows();
     const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
     const auto has_value = [&](size_t row) { return !valid || bits::GetBit(valid, column.offset + row - begin); };
     const bool by_row = fn.frame->unit == WindowFrame::Unit::Rows;
