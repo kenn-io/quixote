@@ -266,9 +266,16 @@ void Decoder::Lz4Sequences(size_t& quantum) {
     const size_t distance = uint8_t(next[0]) | size_t{uint8_t(next[1])} << 8;
     next += 2;
     if (length == 19) {
-      const auto more = uint8_t(*next++);
+      const auto more = uint8_t(*next);
       length += more;
-      if (more == 255 || size_t(out_end - match) < length + kMostWritten) break;
+      if (more == 255 || size_t(out_end - match) < length + kMostWritten) {
+        // The literals are done, and Lz4Sequence goes on with the match.
+        in = next - 2;
+        out = match;
+        match_nibble_ = 15;
+        break;
+      }
+      ++next;
     }
     if (distance < 16 || distance > size_t(match - begin)) {
       if (!distance || distance > size_t(match - begin)) break;
