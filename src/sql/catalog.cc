@@ -208,9 +208,10 @@ namespace {
 // The batches of `table` and the rows of `added` behind them. A few rows join the batches before them that are not
 // larger, as one new batch. So with one row at a time, sizes grow as in 1, 2, 4 and so on: each row is copied once for
 // each doubling, and the table has few batches, which queries read faster. A batch that has enough rows or bytes for
-// one step of a query stays as it is. Nothing if there is nothing to join.
+// one step of a query stays as it is, and so do large rows, such as long texts: a batch less saves a query about a
+// microsecond, and to copy 32 KB takes longer. Nothing if there is nothing to join.
 std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, const Table& table, const Table& added) {
-  constexpr uint64_t kMostRows = 32768;
+  constexpr uint64_t kMostRows = 32768, kMostRowBytes = 32 << 10;
   const auto most_bytes = joined_batch_bytes;
   const auto& schema = table.schema();
   uint64_t rows = 0, bytes = 0;
@@ -219,7 +220,7 @@ std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, con
     auto size = bytes;
     for (size_t c = 0; c < schema.fields.size() && size <= most_bytes; ++c)
       size += ColumnRangeBytes(schema.fields[c].type, Columns(batch)[c], 0, batch.num_rows());
-    if (size > most_bytes) return false;
+    if (size > most_bytes || size > (rows + batch.num_rows()) * kMostRowBytes) return false;
     rows += batch.num_rows();
     bytes = size;
     return true;

@@ -69,6 +69,17 @@ def test_a_query_keeps_the_rows_it_began_with(session):
     assert rows(session)["k"].to_pylist() == list(range(11))
 
 
+@pytest.mark.parametrize(("size", "batches"), [(40_000, 6), (20_000, 2)])
+def test_large_rows_stay_as_they_are(session, size, batches):
+    """To copy a long text takes longer than what a query saves with one batch less."""
+    session.register("one", pa.table({"s": ["x" * size]}))
+    session.execute("CREATE TABLE t (s VARCHAR)")
+    for _ in range(6):
+        session.execute("INSERT INTO t SELECT s FROM one")
+    got = rows(session)["s"]
+    assert got.to_pylist() == ["x" * size] * 6 and got.num_chunks == batches
+
+
 def test_executemany_leaves_few_batches():
     adbc = pytest.importorskip("adbc_driver_manager.dbapi")
     assert adbc
