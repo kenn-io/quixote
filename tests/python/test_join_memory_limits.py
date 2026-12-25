@@ -29,6 +29,7 @@ def tables():
         # A null of the struct takes about 500 bytes.
         "z": pa.table({"id": pa.array(range(BUILD), pa.int64()), "st": pa.StructArray.from_arrays(
             [pa.array(range(BUILD), pa.int64())] * 60, names=[f"f{i}" for i in range(60)])}),
+        "none": pa.table({"id": pa.array([], pa.int64()), **{f"s{j}": pa.array([], pa.string()) for j in range(64)}}),
         "w": pa.table({"k": pa.array(range(375), pa.int64()), "wide": [f"{i}" * 4000 for i in range(375)]}),
     }
 
@@ -52,6 +53,7 @@ QUERIES = {
         "SELECT * FROM w LEFT JOIN (SELECT id % 2500 * 100 AS j, c0 FROM b) AS b ON w.k = b.j AND w.k + b.c0 >= 0",
         None),
     "nulls for the build side": ("SELECT p.u, z.st FROM p LEFT JOIN z ON p.k = z.id + 25000 AND p.k < z.id", PROBE),
+    "no build rows": ("SELECT * FROM p LEFT JOIN none ON p.k = none.id", PROBE),
     "nulls for the probe side": ("SELECT z.st, b.id FROM z RIGHT JOIN b ON z.id + 25000 = b.id", BUILD),
 }
 
@@ -89,13 +91,13 @@ def test_more_memory_never_makes_a_join_fail(tmp_path, name):
     check(tmp_path, name, [1.5, 2, 3, 5] if name == "text key" else [1, 1.5, 2, 3, 5])
 
 
-def test_with_fewer_cores_than_threads(tmp_path):
-    """Many threads can hold a batch then while they wait for a core."""
-    if not hasattr(os, "sched_setaffinity"):
-        pytest.skip("needs a way to choose the cores of a thread")
-    cores = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, sorted(cores)[:2])  # the threads of a runtime take this over from the one that makes it
-    try:
-        check(tmp_path, "one long text", [0.75, 1, 1.25, 1.5])
-    finally:
-        os.sched_setaffinity(0, cores)
+if hasattr(os, "sched_setaffinity"):
+
+    def test_with_fewer_cores_than_threads(tmp_path):
+        """Many threads can hold a batch then while they wait for a core."""
+        cores = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, sorted(cores)[:2])  # the threads of a runtime take this over from the one that makes it
+        try:
+            check(tmp_path, "one long text", [0.75, 1, 1.25, 1.5])
+        finally:
+            os.sched_setaffinity(0, cores)

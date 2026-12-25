@@ -3880,10 +3880,13 @@ class JoinState {
   void SizeRanges(uint32_t rows) {
     const auto build_rows = std::max<size_t>(1, store_->row_count());
     if (!sized_) {
-      copied_.build_bytes = store_->AllBytes(copied_.right) / build_rows;
+      // A probe row without a partner takes nulls, also if there is no build row to go by.
+      uint64_t nulls = 0;
+      for (auto c : copied_.right) nulls += NullBytes(plan_.right.plan->schema.fields[c].type);
+      copied_.build_bytes = std::max(nulls, store_->AllBytes(copied_.right) / build_rows);
       // Other contexts wait for this loop. With more rows, count the bytes of each match instead.
       copied_.build_largest = build_rows * copied_.right.size() <= (1 << 18) && !Nested(plan_.right, copied_.right) ?
-          store_->LargestRow(copied_.right) : kUnknown;
+          std::max(nulls, store_->LargestRow(copied_.right)) : kUnknown;
       left_nested_ = Nested(plan_.left, copied_.left);
       sized_ = true;
     }
