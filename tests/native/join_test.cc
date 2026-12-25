@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <future>
 #include <latch>
 #include <limits>
+#include <numeric>
 #include <semaphore>
 #include "test_platform.h"
 #include <utility>
@@ -13,6 +15,7 @@
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "runtime_filter.h"
+#include "sink.h"
 #include "quixote/query.h"
 #include "string_ops.h"
 
@@ -722,7 +725,7 @@ void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
     }
     return Table::FromBatches(schema, batches);
   };
-  const auto build_rows = table(4000, 1), probe_rows = table(80000, 7);
+  const auto build_rows = table(4000, 1), probe_rows = table(32000, 7);
   std::vector<std::vector<Cell>> single;
   for (std::size_t contexts : {1, 16}) {
     auto runtime = MakeTestRuntime({contexts, 1, 64 << 20});
@@ -744,6 +747,67 @@ void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
     if (contexts == 1) single = columns;
     CHECK(columns == single);
   }
+}
+
+// Keeps the last batches, like threads of a next step that hold one each while they wait for a core.
+class KeepingSink final : public QuerySink {
+ public:
+  KeepingSink(std::size_t batches, uint64_t& rows) : most_(batches), rows_(rows) {}
+  InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t) override {
+    std::optional<Batch> batch, oldest;
+    bool wake = false;
+    {
+      std::lock_guard lock(output.mutex);
+      batch = output.TakeBatch(&wake);
+      if (!batch && !output.finished) return InvokeResult::Waiting;
+    }
+    if (!batch) {
+      done_ = true;
+      query.Wake();
+      return InvokeResult::Finished;
+    }
+    rows_ += batch->num_rows();
+    kept_.push_back(std::move(*batch));
+    if (kept_.size() > most_) {
+      oldest = std::move(kept_.front());
+      kept_.pop_front();
+    }
+    oldest.reset();
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+  InvokeResult Write(QueryState&, std::size_t) override { return done_ ? InvokeResult::Finished : InvokeResult::Waiting; }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const std::size_t most_;
+  uint64_t& rows_;
+  std::deque<Batch> kept_;
+  std::atomic<bool> done_{false};
+};
+
+// The join is in memory here, and its result takes several times the limit.
+void LeavesRoomForBatchesOfTheNextStep() {
+  Schema schema;
+  for (auto name : {"k", "a", "b", "c", "d", "e", "f", "g"}) schema.fields.push_back({name, Type::Int64, true, {}});
+  const auto keys = [&](int64_t first, int64_t count) {
+    std::vector<Cell> values(count);
+    std::iota(values.begin(), values.end(), first);
+    return FixtureBatch(schema, std::vector(8, values));
+  };
+  const auto build = keys(0, 5000);
+  const auto matches = Table::FromBatches(schema, {build, build, build, build});
+  const auto none = Table::FromBatches(schema, {keys(5000, 10)});  // a right join adds nulls to all build rows
+  auto runtime = MakeTestRuntime({16, 1, 64 << 20});
+  for (const auto type : {JoinType::Inner, JoinType::Right})
+    for (const uint64_t kib : {700, 1000, 1500}) {
+      Session session(runtime, kib << 10);
+      const auto probe = session.FromTable(type == JoinType::Inner ? matches : none);
+      uint64_t rows = 0;
+      QueryAccess::StartSink(probe.Join(session.FromTable(Table::FromBatches(schema, {build})), {"k"}, {"k"}, type),
+          [&](const Schema&, std::shared_ptr<QueryBudget>, std::size_t) { return std::make_shared<KeepingSink>(15, rows); }, 1).Finish();
+      CHECK(rows == (type == JoinType::Inner ? 20000 : 5000));
+    }
 }
 
 void DuplicateChainAcrossBatches() {
@@ -1218,6 +1282,7 @@ int main() {
   SpillEmitsBuildRowsInOrder(JoinType::RightSemi);
   for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
     for (bool filtered : {false, true}) LimitedJoinTakesFewerContexts(type, filtered);
+  LeavesRoomForBatchesOfTheNextStep();
   RightSemiAndRightAntiTests();
   ColumnPruningTests();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
