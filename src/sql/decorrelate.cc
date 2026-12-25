@@ -1418,6 +1418,14 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     }
     return {Type::Struct(std::move(common)), parts->parts.empty() ? nullptr : parts};
   }
+  if (all([](const Type& t) { return t.id() == TypeId::kMap; })) {
+    std::vector<Shaped> keys, items;
+    for (const auto* v : typed) {
+      keys.push_back({v->type.key_field().type, nullptr});
+      items.push_back({v->type.item_field().type, nullptr});
+    }
+    return {Type::Map(CommonShape(keys, pos).type, CommonShape(items, pos).type), nullptr};
+  }
   // Beside a DOUBLE, decimals are doubles from the start. On their own they may need too many digits.
   const bool floats = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.is_floating(); });
   const auto number = [&](const Type& t) { return floats && t.id() == TypeId::Decimal128 ? Type(Type::Float64) : t; };
@@ -1738,7 +1746,8 @@ static std::shared_ptr<const Untyped> CommonUntyped(const BoundVal& a, const Bou
   return parts;
 }
 
-std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+// Two values that take each other's place, as in IF. Structs among them can have different fields.
+static std::pair<BoundVal, BoundVal> UnifyValues(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
   if (a.is_untyped_null && b.is_untyped_null) {
     const Type t = (HasUntypedParam(a) || HasUntypedParam(b)) ? PlaceholderType(st) : Type::Int32;
     return {{RewriteUntypedNullExpr(std::move(a.expr), t), t, false, a.literal_ast, {}, a.has_param},
@@ -1785,11 +1794,16 @@ void RequireSameFields(const Type& a, const Type& b, Position pos) {
   check(b, a);
 }
 
+// Two values that are compared.
+std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+  if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, pos);
+  return UnifyValues(st, std::move(a), std::move(b), pos);
+}
+
 // Comparison operands: decimals (and integers compared with decimals) keep their own
 // precision and scale, because the engine compares mixed-scale decimals exactly and a
 // shared type may need more than 38 digits.
 std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
-  if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, pos);
   if (!a.is_untyped_null && !b.is_untyped_null &&
       (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
     if (a.type.id() != TypeId::Decimal128) {
@@ -3519,7 +3533,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
           b = CoerceTo(st, std::move(b), *expected_type, ast.args[1].pos);
         }
-        if (!a.is_untyped_null && !b.is_untyped_null) RequireSameFields(a.type, b.type, ast.pos);
         auto parts = CommonUntyped(a, b, ast.pos);
         auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
         return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params), false, std::move(parts)};
@@ -3543,7 +3556,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           e = CoerceTo(st, std::move(e), *expected_type, ast.args[2].pos);
         }
         auto parts = CommonUntyped(t, e, ast.pos);
-        auto [tu, eu] = UnifyPair(st, std::move(t), std::move(e), ast.pos);
+        auto [tu, eu] = UnifyValues(st, std::move(t), std::move(e), ast.pos);
         return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, untyped, nullptr, std::move(untyped_params), false, std::move(parts)};
       }();
 

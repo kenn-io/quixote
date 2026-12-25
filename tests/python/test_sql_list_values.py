@@ -125,11 +125,22 @@ def test_sql_insert_list_and_struct_values(session, duck):
     ("SELECT [[1::DECIMAL(38,0)], [0::DECIMAL(38,38)]]", TypeError, "38 decimal digits"),
     # A comparison asks for the same fields on both sides. DuckDB gives NULL to the others.
     ("SELECT {'a': 1} = {'b': 1}", TypeError, "only one of the compared structs has a field"), ("SELECT st = {'a': 1} FROM t", TypeError, "has a field 'b'"), ("SELECT [{'a': 1}] IN ([{'a': 1, 'c': 2}])", TypeError, "has a field 'c'"),
-    ("SELECT nullif({'a': NULL}, {'b': NULL})", TypeError, "has a field 'b'"), ("SELECT {'a': 1} BETWEEN {'b': 0} AND {'a': 5}", TypeError, "has a field 'b'"),
+    ("SELECT nullif({'a': NULL}, {'b': NULL})", TypeError, "has a field 'b'"), ("SELECT {'a': NULL} = ALL (SELECT {'b': NULL})", TypeError, "has a field 'b'"), ("SELECT {'a': 1} IN (SELECT {'b': 1})", TypeError, "has a field 'b'"),
+    ("SELECT {'a': i} IN (SELECT {'b': u.i} FROM t u WHERE u.s = t.s) FROM t", TypeError, "has a field 'b'"), ("SELECT * FROM (SELECT {'a': 1} AS x) p JOIN (SELECT {'b': 1} AS y) q ON p.x = q.y", TypeError, "has a field 'b'"),
+    ("SELECT i FROM t WHERE EXISTS (SELECT 1 FROM t u WHERE {'a': u.i} = {'b': t.i})", TypeError, "has a field"), ("SELECT {'a': 1} BETWEEN {'b': 0} AND {'a': 5}", TypeError, "has a field 'b'"),
 ])
 def test_sql_list_and_struct_value_errors(session, sql, error, message):
     with pytest.raises(error, match=message):
         session.sql(sql).collect()
+
+
+def test_maps_find_a_common_type_in_any_order(session):
+    kinds = {"a": pa.decimal128(38, 0), "b": pa.decimal128(38, 38), "c": pa.float64()}
+    session.register("numbers", pa.table({name: pa.array([None if name != "c" else [("k", 1.5)]], pa.map_(pa.string(), kind)) for name, kind in kinds.items()}))
+    for order in ("a, b, c", "c, b, a", "b, c, a"):
+        assert pa.table(session.sql(f"SELECT coalesce({order}) AS v FROM numbers").collect())["v"].to_pylist() == [[("k", 1.5)]]
+    with pytest.raises(TypeError, match="38 decimal digits"):
+        session.sql("SELECT coalesce(a, b) FROM numbers")
 
 
 def test_maps_of_structs_are_compared_by_the_same_fields(session):
@@ -177,6 +188,8 @@ def test_python_list_values(session):
     for value, to in ((qe.list_(9007199254740993, 0.0), t.int64), (qe.list_(1, 2.5), t.utf8), (qe.list_(9007199254740993, qe.lit_null(t.float64)), t.int64), (qe.list_(qe.lit_null(t.float64), 1), t.utf8)):
         both = [query.select(value.cast(t.list_(to)).alias("v")), query.select(value.alias("v")).select(qe.col("v").cast(t.list_(to)).alias("v"))]
         assert pa.table(both[0].collect()).to_pydict() == pa.table(both[1].collect()).to_pydict()
+    days = qe.list_(datetime.date(1970, 1, 2), qe.lit_null(t.date64())).cast(t.list_(t.int64))
+    assert pa.table(query.limit(1).select(days.alias("v")).collect())["v"].to_pylist() == [[86_400_000, None]]
     lists = qe.list_(qe.list_(1), qe.list_(2.5), qe.list_()).cast(t.list_(t.list_(t.utf8)))
     assert pa.table(query.limit(1).select(lists.alias("v")).collect())["v"].to_pylist() == [[["1"], ["2.5"], []]]
     with pytest.raises(TypeError, match="a list requires compatible argument types"):
