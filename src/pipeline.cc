@@ -109,43 +109,40 @@ uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
 }
 
 // About how long the texts are that an expression computes for a row: how often it holds the texts of the row, and
-// how many bytes it adds. A length that is not a constant is a guess. Parts can be shared very often, so this stops
-// after `nodes`.
+// how many bytes it adds. A length that is not a constant is a guess. `built` gets the texts that are built on the way
+// and are not in the result. Parts can be shared very often, so this stops after `nodes`.
 struct TextSize {
   double times = 0, bytes = 0;
+  void Add(const TextSize& other) { times += other.times; bytes += other.bytes; }
 };
-TextSize ComputedText(const BoundExpr& expr, size_t& nodes) {
+TextSize ComputedText(const BoundExpr& expr, size_t& nodes, TextSize& built) {
   CheckStack();
   if (!nodes || expr.op == Op::Column) return {.times = 1};
   --nodes;
   if (expr.op == Op::Literal) return {.bytes = static_cast<double>(expr.text.size())};
   TextSize size;
-  const auto add = [&](const auto& operand) {
-    if (!operand) return;
-    const auto part = ComputedText(*operand, nodes);
-    size.times += part.times;
-    size.bytes += part.bytes;
+  const auto add = [&](const auto& operand, TextSize& to) {
+    if (operand) to.Add(ComputedText(*operand, nodes, built));
   };
-  add(expr.left);
+  add(expr.left, size);
   if (expr.op == Op::Repeat || expr.op == Op::LPad || expr.op == Op::RPad) {
     const bool constant = expr.right->op == Op::Literal;
     const auto length = constant ? std::max(0.0, static_cast<double>(expr.right->value)) : 1024;
-    // Counts multiply, so they need a limit to stay numbers. The text is built before it is repeated, even if that
-    // makes it shorter.
+    // Counts multiply, so they need a limit to stay numbers.
     constexpr double most = 1e9;
     if (expr.op == Op::Repeat) {
-      const auto count = std::max(1.0, length);
-      size = {std::min(size.times * count, most), std::min(size.bytes * count, most)};
+      built.Add(size);
+      size = {std::min(size.times * length, most), std::min(size.bytes * length, most)};
     } else {
       size.bytes = std::min(size.bytes + length, most);
     }
-    if (!constant) add(expr.right);
-    add(expr.otherwise);
+    if (!constant) add(expr.right, built);
+    add(expr.otherwise, built);
     return size;
   }
-  add(expr.right);
-  add(expr.otherwise);
-  for (const auto& field : expr.fields) add(field);
+  add(expr.right, size);
+  add(expr.otherwise, size);
+  for (const auto& field : expr.fields) add(field, size);
   return size;
 }
 
@@ -2202,9 +2199,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     size_t nodes = 10'000;
     const auto read = [&](const BoundExpr& e, bool copied) {
       found |= (copied && holds_text(e.type)) || ScratchSlots(e, cap) == cap;
-      const auto [times, bytes] = ComputedText(e, nodes);
-      size.times += times;
-      size.bytes += bytes;
+      size.Add(ComputedText(e, nodes, size));
       VisitColumnRefs(e, [&](size_t c) {
         if (holds_text(input_->schema.fields[c].type) && std::ranges::find(texts.columns, c) == texts.columns.end())
           texts.columns.push_back(static_cast<uint32_t>(c));
