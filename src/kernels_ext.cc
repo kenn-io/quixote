@@ -7,6 +7,7 @@
 #include "string_ops.h"
 #include "text_hash.h"
 #include "vendor/arrow/bit_util.h"
+#include <cassert>
 #include <cmath>
 #include <limits>
 
@@ -40,16 +41,6 @@ Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, ui
 double NumericValue(Int128 lane, Type type) { return Number(lane, type); }
 
 namespace {
-
-double RoundHalfToEven(double x) noexcept {
-  // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
-  if (!std::isfinite(x) || std::fabs(x) >= 0x1p52) return x;
-  const double lo = std::floor(x);
-  const double frac = x - lo;
-  if (frac > 0.5) return lo + 1.0;
-  if (frac < 0.5) return lo;
-  return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
-}
 
 bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
   const auto exponent = (bits >> 23) & 255;
@@ -88,6 +79,7 @@ void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> sel
 
 Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
                      std::span<const uint32_t> selection) {
+  assert(!Dictionary(column));
   if (column.offset_width == 8 || selection.empty() || column.validity.size())
     return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); });
   const auto* src = column.values.data();
@@ -333,7 +325,7 @@ bool ExtendedOp(const BoundExpr& e) {
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
                       bool& failed) {
-  if (EvaluateIntegers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
+  if (EvaluateNumbers(e, left, right, count, selected, out.values.data(), validity, errors, failed)) return;
   auto type = e.left->type;
   if (e.op == Op::Cast && e.type == Type::Float64 && type.id() == TypeId::Decimal128) {
     // This cast always works, so a row needs nothing but its number.

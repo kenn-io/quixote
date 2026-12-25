@@ -133,14 +133,16 @@ std::optional<StringPredicate> StringPredicate::Bind(const BoundExpr& predicate)
   }
   if (column->op != Op::Column || !column->type.is_text()) return {};
   result.column = column->column;
-  if (e->op == Op::Like) result.literals = LikeLiterals::Parse(e->text);
+  const bool ignore_case = e->op == Op::Like && e->value;
+  if (e->op == Op::Like) result.literals = LikeLiterals::Parse(e->text, ignore_case);
   if (e->op == Op::Contains) result.literals.first = e->text;
-  if (!result.literals.first.empty()) result.search = NativeLiteralSearch();
+  if (!result.literals.first.empty()) result.search = NativeLiteralSearch(ignore_case);
   return result;
 }
 
 bool StringPredicate::Matches(std::string_view text) const {
-  if (search) return literals.Matches(text, search) != negate;
+  if (search)
+    return (expr->value ? literals.MatchesIgnoringCase(text, search) : literals.Matches(text, search)) != negate;
   bool match;
   switch (expr->op) {
     case Op::Equal: case Op::NotEqual:
@@ -154,7 +156,9 @@ bool StringPredicate::Matches(std::string_view text) const {
     case Op::StartsWith: match = text.starts_with(expr->text); break;
     case Op::EndsWith: match = text.ends_with(expr->text); break;
     case Op::Contains: match = ContainsString(text, expr->text, NativeByteSearch()); break;
-    case Op::Like: match = LikeString(text, expr->text, NativeByteSearch()); break;
+    case Op::Like:
+      match = expr->value ? ILikeString(text, expr->text) : LikeString(text, expr->text, NativeByteSearch());
+      break;
     default: throw EngineError(ErrorCode::Internal, "invalid dictionary predicate");
   }
   return match != negate;
@@ -199,6 +203,10 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
     case Op::InExprs:
       return IsNonThrowingScanExpr(*e.left) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
+    // Decimals of other scales can become too large.
+    case Op::IfElse:
+      return (e.type.id() != TypeId::Decimal128 || (e.right->type == e.type && e.otherwise->type == e.type)) &&
+             IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
     case Op::SimpleCase:
       return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.otherwise) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });

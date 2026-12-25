@@ -235,6 +235,47 @@ void SearchViewReferences() {
   CHECK(selected[0] == 0 && selected[1] == 3);
 }
 
+// The long s and the Kelvin sign match s and k when case is ignored. The search over views has to find them
+// in a short text, which is inside the view, and in a long one, which is behind a reference.
+void SearchViewsIgnoringCase() {
+  const std::array<std::string, 6> texts{"TASK", "ta\u017fk", "tas\u212a", "a long text with a Task",
+                                         "a long text with a ta\u017f\u212a", "a long text without it"};
+  std::string bytes;
+  uint8_t slots[6][16]{};
+  for (size_t i = 0; i < texts.size(); ++i) {
+    const auto size = static_cast<int32_t>(texts[i].size());
+    std::memcpy(slots[i], &size, 4);
+    if (size <= 12) {
+      std::memcpy(slots[i] + 4, texts[i].data(), size);
+      continue;
+    }
+    const int32_t place[]{0, static_cast<int32_t>(bytes.size())};
+    std::memcpy(slots[i] + 4, texts[i].data(), 4);
+    std::memcpy(slots[i] + 8, place, 8);
+    bytes += texts[i];
+  }
+  const auto size = static_cast<int64_t>(bytes.size());
+  const void* buffers[]{nullptr, slots, bytes.data(), &size};
+  ArrowSchema type{.format = "vu", .release = [](ArrowSchema* s) { s->release = nullptr; }};
+  ArrowArray array{.length = 6, .null_count = 0, .offset = 0, .n_buffers = 4, .buffers = buffers,
+                   .release = [](ArrowArray* a) { a->release = nullptr; }};
+  ArrowStrings column(type, array);
+  const auto count = [&](const Expr& filter, bool negate) {
+    auto plan = detail::BindFilter(detail::BindInput(Schema{{{"s", Type::Utf8, true, {}}}, {}}), filter);
+    auto predicate = *detail::StringPredicate::Bind(*plan.predicates.front());
+    predicate.negate = negate;
+    ArrowMatches search(column, predicate, std::pmr::get_default_resource());
+    uint32_t rows[6]{};
+    return search.Refine(0, rows, true);
+  };
+  for (const char* pattern : {"%aSk%", "%A%k%", "ta_K", "%task"}) {
+    const size_t found = pattern[0] == 't' ? 3 : 5;
+    CHECK(count(Col("s").ILike(LitUtf8(pattern)), false) == found);
+    CHECK(count(Col("s").ILike(LitUtf8(pattern)), true) == 6 - found);
+  }
+  CHECK(count(Col("s").Like("%Task%"), false) == 1 && count(Col("s").Like("%a%k%"), false) == 2);
+}
+
 void CorruptFileFailsCleanly(Session& s) {
   TempDir dir;
   const auto path = dir.File("corrupt.vortex");
@@ -298,6 +339,7 @@ int main(int argc, char** argv) {
   ImportNormalizesDictionaryAndViews(session);
   ArrowDictionaryFilters();
   SearchViewReferences();
+  SearchViewsIgnoringCase();
   CorruptFileFailsCleanly(session);
   ReadsUpstreamFixture(fixtures);
   UnsupportedDtypeNamesColumn(session, fixtures);

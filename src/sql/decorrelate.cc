@@ -10,6 +10,7 @@
 #include "quantile.h"
 #include "query.h"
 #include "regex_engine.h"
+#include "temporal.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <cmath>
@@ -388,8 +389,7 @@ BoundVal ConstTimestampValue(const ConstTimestamp& c, Position pos) {
 }
 
 bool IsIsInSupportedType(Type t) {
-  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date() || t == Type::TimestampUs() ||
-         t == Type::TimestampUtc();
+  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date();
 }
 
 std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
@@ -408,8 +408,6 @@ std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
   if (target.is_binary()) return InValue{BinaryValue{node.name}};
   if (target == Type::Date32) return InValue{DateValue{node.value * 86400000LL}};
   if (target == Type::Date64()) return InValue{DateValue{node.value}};
-  if (target == Type::TimestampUs() || target == Type::TimestampUtc())
-    return InValue{TimestampValue{node.value, target == Type::TimestampUtc()}};
   return std::nullopt;
 }
 
@@ -548,21 +546,7 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
     if (!ast.qualifier.empty()) {
       if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
           sc && sc->type.id() == TypeId::kStruct) {
-        ExprAst column;
-        column.kind = ExprKind::Column;
-        column.pos = ast.pos;
-        column.text = sc->name;
-        column.physical = sc->physical;
-        ExprAst field;
-        field.kind = ExprKind::String;
-        field.pos = ast.pos;
-        field.text = ast.text;
-        ExprAst access;
-        access.kind = ExprKind::Call;
-        access.pos = ast.pos;
-        access.text = "struct_field";
-        access.args = {std::move(column), std::move(field)};
-        ast = std::move(access);
+        ast = FieldOf(*sc, ast.text, ast.pos);
         return;
       }
     }
@@ -633,7 +617,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
       for (const auto& ord : a.window->order_by) self(self, ord.expr);
     }
   };
-  std::unordered_set<std::string> aliases;
+  std::unordered_set<std::string> aliases, fields;
   bool star = false;
   auto items = check_items ? ExpandSelectStars(sel.items, inner_cols) : sel.items;
   // ORDER BY may use the names the query gives, not those a star brings along.
@@ -642,9 +626,13 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
   }
   for (auto& it : items) {
     // A star names its columns physically, which binding takes as already checked for a group.
-    if (aggregate && it.expr.kind == ExprKind::Column &&
-        std::ranges::find(inner_cols, it.expr.physical, &ColumnRef::physical) != inner_cols.end())
-      it.expr.physical.clear();
+    const bool field = it.expr.kind == ExprKind::Call && it.expr.text == "struct_field" && it.expr.args.size() == 2;
+    auto& column = field ? it.expr.args[0] : it.expr;
+    // ORDER BY may name a field on its own. No input column has this name.
+    if (field && it.alias.empty()) fields.insert(detail::FoldAscii(it.expr.args[1].text));
+    if (aggregate && column.kind == ExprKind::Column &&
+        std::ranges::find(inner_cols, column.physical, &ColumnRef::physical) != inner_cols.end())
+      column.physical.clear();
     star = star || it.expr.kind == ExprKind::Star;
     if (check_items) {
       check_no_unresolved_window(check_no_unresolved_window, it.expr);
@@ -676,6 +664,7 @@ void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const Sel
     check_no_unresolved_window(check_no_unresolved_window, o.expr);
     RefuseHostCalls(st, o.expr, "a correlated subquery");
     if (uses_alias(uses_alias, o.expr) || ContainsSubquery(o.expr)) continue;
+    if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && fields.count(detail::FoldAscii(o.expr.text))) continue;
     ExprAst item = o.expr;
     BindOuterRefsToPhysical(item, inner_cols, outer_cols);
     bind_checked(item);
@@ -1199,6 +1188,133 @@ void NarrowComparisonLiterals(const BoundVal& probe, std::span<BoundVal> items) 
     item.expr = detail::ExprAccess::Make({detail::Op::Literal, {}, value, type});
     item.type = type;
   }
+}
+
+// Whether a timestamp is one of `ticks` of its unit, or of those and NULL.
+Expr InTicks(const Expr& value, Type type, std::vector<detail::Int128> ticks, bool null) {
+  auto list = std::make_shared<detail::InList>();
+  std::ranges::sort(ticks);
+  list->integers = std::move(ticks);
+  list->has_null = null;
+  list->element_type = std::move(type);
+  return detail::ExprAccess::In(value, std::move(list));
+}
+
+// The same for a list of values of that type, if all are literals.
+std::optional<Expr> InTicks(const Expr& value, const Type& type, std::span<const BoundVal> items) {
+  std::vector<detail::Int128> ticks;
+  for (const auto& item : items) {
+    const auto& node = detail::ExprAccess::Get(item.expr);
+    if (node.op == detail::Op::Literal) ticks.push_back(node.value);
+    else if (node.op != detail::Op::TypedNull) return {};
+  }
+  // As = does, a comparison with nothing but NULL does not compute the value.
+  if (ticks.empty()) return LitNull(Type::Boolean);
+  const bool null = ticks.size() < items.size();
+  return InTicks(value, type, std::move(ticks), null);
+}
+
+// A timestamp compared with constants of other units. Casting the timestamp to the finer
+// unit would hide the bounds of its row groups, and fail where that unit does not reach the
+// constant. So this finds the ticks of its own unit that the constant lies between instead.
+class TickComparison {
+ public:
+  // Nothing if `value` is no timestamp, if `constants` are not all dates, timestamps, quoted ones or
+  // NULL, or if none of them has another unit.
+  static std::optional<TickComparison> Find(PlannerState& st, const BoundVal& value, std::span<const BoundVal> constants, Position pos) {
+    if (value.type.id() != TypeId::Timestamp || value.is_untyped_null) return {};
+    // A quoted constant has the common type of the others.
+    auto common = value.type;
+    bool converted = false;
+    for (const auto& c : constants) {
+      // An unbound parameter must still infer its type from all the operands.
+      if (c.has_param && st.inferred_params && st.params.empty()) return {};
+      const auto op = detail::ExprAccess::Get(c.expr).op;
+      if (op != detail::Op::Literal && op != detail::Op::TypedNull) return {};
+      if (c.is_untyped_null || IsQuotedStringLiteral(c)) continue;
+      if (!c.type.is_date() && c.type.id() != TypeId::Timestamp) return {};
+      converted |= op == detail::Op::Literal && c.type != value.type;
+      common = CommonSqlType(common, c.type, pos);
+    }
+    if (!converted) return {};
+    TickComparison found{value};
+    const auto to = kNanos / detail::TicksPerSecond(value.type.unit());
+    for (const auto& constant : constants) {
+      const auto c = IsQuotedStringLiteral(constant) ? CoerceTo(st, constant, common, pos) : constant;
+      const auto& node = detail::ExprAccess::Get(c.expr);
+      if (node.op == detail::Op::TypedNull) {
+        found.ticks_.emplace_back();
+        continue;
+      }
+      const auto of = c.type == Type::Date32 ? 86'400 * kNanos : c.type.is_date() ? kNanos / 1000 : kNanos / detail::TicksPerSecond(c.type.unit());
+      const auto nanos = Wide(node.value) * of;
+      const auto last = nanos / to - (nanos % to < 0);
+      found.ticks_.push_back(Around{last + (nanos % to != 0), last});
+    }
+    return found;
+  }
+
+  Expr Compare(std::string_view op) const {
+    const auto [first, last] = ticks_.front().value();
+    if (op == "=") return first == last && Fits(first) ? value_.Equal(Tick(first)) : Never();
+    if (op == "!=") return first == last && Fits(first) ? value_.NotEqual(Tick(first)) : Always();
+    const bool less = op.front() == '<';
+    const auto bound = op == "<" || op == ">=" ? first : last;
+    if (!Fits(bound)) return less == (bound > 0) ? Always() : Never();
+    if (less) return op == "<" ? value_.Less(Tick(bound)) : value_.LessEqual(Tick(bound));
+    return op == ">" ? value_.Greater(Tick(bound)) : value_.GreaterEqual(Tick(bound));
+  }
+
+  // Between the first constant and the second.
+  Expr Between(bool symmetric) const {
+    auto low = ticks_[0], high = ticks_[1];
+    // With one unknown end in either order, every value could be in the range. The value is still
+    // compared, because computing it can fail.
+    const bool unknown = symmetric && (!low || !high);
+    if (symmetric && !unknown && std::pair(high->first, high->last) < std::pair(low->first, low->last)) std::swap(low, high);
+    if (!unknown && ((low && low->first > kMost) || (high && high->last < kLeast) || (low && high && low->first > high->last)))
+      return Never();
+    return detail::ExprAccess::Between(value_, low ? Tick(std::clamp(low->first, kLeast, kMost)) : LitNull(type_),
+                                       high ? Tick(std::clamp(high->last, kLeast, kMost)) : LitNull(type_), unknown);
+  }
+
+  // Equal to one of the constants.
+  Expr In() const {
+    std::vector<detail::Int128> ticks;
+    bool null = false;
+    for (const auto& c : ticks_) {
+      null |= !c;
+      if (c && c->first == c->last && Fits(c->first)) ticks.push_back(c->first);
+    }
+    return ticks.empty() && !null ? Never() : InTicks(value_, type_, std::move(ticks), null);
+  }
+
+ private:
+  using Wide = __int128;
+  static constexpr int64_t kNanos = 1'000'000'000;
+  static constexpr Wide kLeast = std::numeric_limits<int64_t>::min(), kMost = std::numeric_limits<int64_t>::max();
+  struct Around { Wide first, last; };  // The first tick from the constant on, and the last one up to it.
+
+  explicit TickComparison(const BoundVal& value) : value_(value.expr), type_(value.type) {}
+  static bool Fits(Wide tick) { return tick >= kLeast && tick <= kMost; }
+  Expr Tick(Wide tick) const { return LitTicks(static_cast<int64_t>(tick), type_); }
+  // NULL for a NULL, as every comparison.
+  Expr Never() const { return value_.Less(Tick(kLeast)); }
+  Expr Always() const { return value_.GreaterEqual(Tick(kLeast)); }
+
+  Expr value_;
+  Type type_;
+  std::vector<std::optional<Around>> ticks_;  // Nothing for NULL.
+};
+
+// Apart from BindExpr, whose frames add up in a deep expression.
+QUIXOTE_OWN_FRAME std::optional<Expr> CompareTicks(PlannerState& st, std::string_view op, const BoundVal& l, const BoundVal& r, Position pos) {
+  constexpr std::pair<std::string_view, std::string_view> kTurned[] = {{"=", "="}, {"!=", "!="}, {"<", ">"}, {"<=", ">="}, {">", "<"}, {">=", "<="}};
+  const auto turned = std::ranges::find(kTurned, op, &std::pair<std::string_view, std::string_view>::first);
+  if (turned == std::end(kTurned)) return {};
+  if (const auto ticks = TickComparison::Find(st, l, {&r, 1}, pos)) return ticks->Compare(op);
+  if (const auto ticks = TickComparison::Find(st, r, {&l, 1}, pos)) return ticks->Compare(turned->second);
+  return {};
 }
 
 // Decimal precision for an integer operand meeting a Decimal128 operand.
@@ -2647,6 +2763,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
       }();
       // Comparisons
+      if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
       if (IsSqlIntegerLiteral(l.literal_ast)) NarrowComparisonLiterals(r, {&l, 1});
       else NarrowComparisonLiterals(l, {&r, 1});
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
@@ -2676,6 +2793,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
                                   BindExpr(st, ast.args[1], cols, group_env, windows),
                                   BindExpr(st, ast.args[2], cols, group_env, windows)};
+      if (const auto ticks = TickComparison::Find(st, ops[0], std::span(ops).subspan(1), ast.pos)) {
+        Expr res = ticks->Between(ast.flag2);
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
+      }
       NarrowComparisonLiterals(ops[0], std::span(ops).subspan(1));
       // As in DuckDB, a quoted bound takes the common type of the other typed operands:
       // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
@@ -2743,12 +2864,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       const auto& pat_node = detail::ExprAccess::Get(pat.expr);
       Expr res = Lit(false);
       if (pat_node.op == detail::Op::Literal) {
-        // ILIKE always uses the Unicode case-insensitive regex so folding agrees regardless of
-        // whether ESCAPE is specified or whether the input contains non-ASCII fold targets (e.g. 'K').
-        if (!ast.extra.empty() || ast.flag2) {
+        // Ignoring the case of other characters takes the folding table of the regex.
+        const bool ascii = std::ranges::all_of(pat_node.name, [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+        if (!ast.extra.empty() || (ast.flag2 && !ascii)) {
           res = lhs.expr.RegexpLike(LikeToRegex(pat_node.name, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
         } else {
-          res = lhs.expr.Like(pat_node.name);
+          res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr)) : lhs.expr.Like(pat_node.name);
         }
       } else {
         res = ast.flag2 ? lhs.expr.ILike(std::move(pat.expr), ast.extra)
@@ -2811,6 +2932,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       for (size_t i = 1; i < ast.args.size(); ++i) {
         items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
       }
+      if (const auto ticks = TickComparison::Find(st, probe, items, ast.pos)) {
+        Expr res = ticks->In();
+        return {ast.flag ? res.Not() : std::move(res), Type::Boolean, false, nullptr};
+      }
       NarrowComparisonLiterals(probe, items);
       const std::optional<Type> unified = UnifyComparisonList(st, probe, items, ast.pos);
       if (!unified) {
@@ -2823,6 +2948,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       const Type target = *unified;
 
+      if (auto ticks = target.id() == TypeId::Timestamp ? InTicks(probe.expr, target, items) : std::nullopt)
+        return {ast.flag ? ticks->Not() : std::move(*ticks), Type::Boolean, false, nullptr};
       // Prefer fast Expr::IsIn when all items are literals of a supported type.
       bool can_use_isin = IsIsInSupportedType(target);
       std::vector<InValue> in_vals;

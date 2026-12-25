@@ -212,6 +212,50 @@ void BoundedMemoryWorkBeforeFault(bool empty, bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// CASE and COALESCE read bitmaps that start at any bit, in buffers without a byte to spare.
+void ChoicesInBlocks() {
+  using detail::Op;
+  const auto bit = [](const std::vector<uint8_t>& bits, uint64_t i) { return bits[i / 8] >> (i % 8) & 1; };
+  detail::BoundExpr column{Op::Column, Type::Int64, true}, flag{Op::Column, Type::Boolean, true};
+  detail::BoundExpr conditional{Op::IfElse, Type::Int64, true}, coalesce{Op::Coalesce, Type::Int64, true};
+  conditional.left = std::make_shared<detail::BoundExpr>(flag);
+  conditional.right = conditional.otherwise = coalesce.left = coalesce.right = std::make_shared<detail::BoundExpr>(column);
+  for (const uint64_t rows : {1, 7, 8, 9, 63, 64, 65, 127, 129, 255, 256, 257, 300, 513}) {
+    for (const uint64_t offset : {0, 1, 7, 13}) {
+      const auto total = offset + rows;
+      std::vector<int64_t> a(total), b(total);
+      std::vector<uint8_t> valid_a((total + 7) / 8), valid_b = valid_a, take = valid_a, known = valid_a, errors((rows + 7) / 8);
+      for (uint64_t i = 0; i < total; ++i) a[i] = static_cast<int64_t>(i), b[i] = -a[i] - 1;
+      const auto fill = [](std::vector<uint8_t>& bits, unsigned seed) { for (auto& byte : bits) byte = static_cast<uint8_t>(seed = seed * 75 + 74); };
+      fill(valid_a, 1), fill(valid_b, 2), fill(take, 3), fill(known, 4), fill(errors, 5);
+      const auto bytes = [](const auto& values) { return reinterpret_cast<const std::byte*>(values.data()); };
+      detail::Vector left{detail::Vector::Integers, bytes(a), valid_a.data(), offset}, right{detail::Vector::Integers, bytes(b), valid_b.data(), offset};
+      right.errors = errors.data();
+      const detail::Vector condition{detail::Vector::Bitmap, bytes(take), known.data(), offset};
+      std::vector<uint32_t> odd;
+      for (uint32_t i = 1; i < rows; i += 2) odd.push_back(i);
+      for (const bool all : {true, false}) {
+        const auto selection = all ? detail::Selection{} : detail::Selection{odd};
+        for (const auto* expr : {&conditional, &coalesce}) {
+          const bool decide = expr == &conditional;
+          detail::KernelScratch::Slot out(std::pmr::new_delete_resource());
+          detail::Vector result;
+          CHECK(decide ? detail::EvaluateChoice(*expr, condition, left, right, rows, selection, out, result)
+                       : detail::EvaluateChoice(*expr, left, right, {}, rows, selection, out, result));
+          for (uint64_t i = all ? 0 : 1; i < rows; i += all ? 1 : 2) {
+            const auto at = offset + i;
+            const bool first = decide ? bit(take, at) && bit(known, at) : bit(valid_a, at);
+            const bool failed = !first && bit(errors, i), valid = bit(first ? valid_a : valid_b, at);
+            CHECK((result.errors && bits::GetBit(result.errors, i)) == failed);
+            CHECK(detail::IsValid(result, i) == (valid || failed));
+            if (valid && !failed) CHECK(detail::ReadLane(result, i) == (first ? a[at] : b[at]));
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void LiteralQueries() {
@@ -557,6 +601,49 @@ void CastsOfNestedValues() {
   CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
 }
 
+// The lengths of a foreign list column whose first row is not at the start of a
+// byte of the bitmap. No buffer has a byte more than its rows need, so a memory
+// checker sees a read behind it, and the offsets are not aligned.
+void LengthsOfAForeignListColumn() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto type = Type::List(Type::Int64);
+  const Schema schema{{{"l", type, true}}};
+  const auto import = [&](std::shared_ptr<std::vector<std::byte>> bytes, size_t skip) {
+    return Buffer::Import(ledger, bytes, std::span(*bytes).subspan(skip));
+  };
+  for (const uint64_t first : {0, 3, 7}) {
+    for (const uint64_t rows : {1, 5, 8, 61}) {
+      const auto end = first + rows;
+      auto bitmap = std::make_shared<std::vector<std::byte>>((end + 7) / 8);
+      auto offsets = std::make_shared<std::vector<std::byte>>(1 + (end + 1) * sizeof(int32_t));
+      std::vector<Cell> expected;
+      int32_t elements = 0;
+      for (uint64_t row = 0; row <= end; ++row) {
+        std::memcpy(offsets->data() + 1 + row * sizeof(int32_t), &elements, sizeof(int32_t));
+        if (row == end) break;
+        const bool valid = row % 3 != 1;
+        const int32_t length = row * 5 % 7;
+        if (valid) (*bitmap)[row / 8] |= std::byte(1 << row % 8);
+        if (row >= first) expected.push_back(valid ? Cell{length} : Cell{});
+        elements += length;
+      }
+      Column lists;
+      lists.offset = first;
+      lists.validity = import(bitmap, 0);
+      lists.offsets = import(offsets, 1);
+      lists.children = NestedColumns::Make(budget, type, elements, [&](size_t) {
+        return Column{MutableBuffer::Allocate(budget, elements * sizeof(int64_t)).Freeze()};
+      });
+      const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, rows, std::vector{lists})}));
+      CHECK(Values(query.Select({Col("l").ListLength()}).Collect()) == expected);
+    }
+  }
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -601,6 +688,17 @@ void DecimalQueries() {
     CHECK(sum.schema().fields[0].type == Type::Decimal128(38, 1));
     detail::Int128 value; std::memcpy(&value, detail::Columns(sum.batches()[0])[0].values.data(), 16);
     CHECK(value == detail::Int128{9000000000000000000LL} * 10000000000000000000ULL);
+  }
+  // The magnitude of this number does not fit in a signed 64-bit integer.
+  const Schema smallest{{{"x", Type::Decimal128(19, 0), false, {}}}, {}};
+  const auto least = session.FromTable(Table::FromBatches(smallest, {FixtureBatch(smallest, {{INT64_MIN}})}));
+  const auto magnitude = -detail::Int128{INT64_MIN};
+  for (const auto& [expression, expected] : std::vector<std::pair<Expr, detail::Int128>>{
+           {Col("x").Abs(), magnitude}, {Col("x").Floor(), -magnitude}, {Col("x").Ceil(), -magnitude},
+           {Col("x").Round(-1), -magnitude - 2}, {Col("x").Trunc(-2), -magnitude + 8}}) {
+    const auto rounded = least.Select({expression}).Collect();
+    detail::Int128 value; std::memcpy(&value, detail::Columns(rounded.batches()[0])[0].values.data(), 16);
+    CHECK(value == expected);
   }
   const Schema nullable{{{"y", Type::Decimal128(38, 0), true, {}}}, {}};
   auto null_input = session.FromTable(Table::FromBatches(nullable, {FixtureBatch(nullable, {{{}}}, 3, true)}));
@@ -1204,6 +1302,131 @@ std::vector<Cell> Drain(ResultStream& stream, std::vector<Cell> values = {}) {
     values.insert(values.end(), more.begin(), more.end());
   }
   return values;
+}
+
+// The tables of most native tests have a few rows, and their joins and unions are to run on all threads, so that
+// these race. Without the number that MakeTestRuntime sets, they would run on one, and all tests would still pass.
+void JoinsAndUnionsInTestsRunOnAllThreads() {
+  auto runtime = MakeTestRuntime({4, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  const auto three = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2, 3}})}));
+  for (const auto& query : {three.Join(three, {"x"}, {"x"}), three.UnionAll(three)})
+    CHECK(detail::InputContexts(detail::QueryAccess::Data(query), {}) == 4);
+}
+
+void QueriesOverFewRowsTakeFewThreads() {
+  auto runtime = MakeTestRuntime({8, 1, 64 << 20});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  Session session(runtime, 32 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  // Only the number of rows matters, so the tables have no columns.
+  const auto table = [&](size_t rows) {
+    return session.FromTable(Table::FromBatches({}, {Batch::WithoutColumns({}, rows)})).Select({Lit(int64_t{1}).Alias("x")});
+  };
+  const auto contexts = [](const Query& query, ExecutionOptions options = {}) {
+    return detail::InputContexts(detail::QueryAccess::Data(query), options);
+  };
+  const auto few = table(100), some = table(1000), many = table(40000), none = table(0);
+  CHECK(contexts(few) == 1 && contexts(many) == 2 && contexts(none) == 1);
+
+  // Every row can meet every other one.
+  const auto join = [](const Query& a, const Query& b, JoinType type = JoinType::Inner) {
+    return a.Join(b, {"x"}, {"x"}, type).Select({Col("x")});
+  };
+  const auto twenty = table(20000);
+  CHECK(contexts(join(few, few)) == 1);
+  // These can become 400 million rows. By the rows that the join reads, two threads would be enough.
+  CHECK(contexts(join(twenty, twenty)) == 8);
+  // But a join hands out its rows in pieces of 4096, and each of these tables is one piece.
+  CHECK(contexts(join(some, some)) == 2 && contexts(join(join(some, some), some)) == 3 && contexts(join(twenty, some)) == 6);
+  // What sorts the rows of a join has more to do than these pieces show, if they can be many. Groups are few.
+  const auto numbered = [](const Query& rows) { return rows.Window({}, {{"x"}}, {RowNumber().Alias("n")}); };
+  const auto groups = join(some, some).GroupBy({Col("x")}, {CountRows().Alias("c")});
+  const ExecutionOptions up_to_30{.max_contexts = 30};
+  CHECK(contexts(join(some, some).Sort({{"x"}}), up_to_30) == 8 && contexts(numbered(join(some, some)), up_to_30) == 8);
+  CHECK(contexts(join(twenty, some).Sort({{"x"}}).Limit(1), up_to_30) == 24 && contexts(join(join(some, some).Sort({{"x"}}), few), up_to_30) == 9);
+  CHECK(contexts(groups.Sort({{"x"}}), up_to_30) == 2 && contexts(numbered(groups), up_to_30) == 2);
+  CHECK(contexts(numbered(join(some, some)).GroupBy({Col("n")}, {CountRows().Alias("m")}).Sort({{"n"}}), up_to_30) == 8);
+  CHECK(contexts(join(some, few).Sort({{"x"}}), up_to_30) == 4 && contexts(join(few, few).Sort({{"x"}}), up_to_30) == 1);
+  CHECK(contexts(some.UnionAll(some).Sort({{"x"}}), up_to_30) == 1);
+  // The pieces are smaller if a condition is to be tested. Without keys, they hold a number of pairs.
+  const auto less = Col("x").Less(Col("x_right"));
+  CHECK(contexts(twenty.Join(some, {"x"}, {"x"}, JoinType::Inner, less)) == 8);
+  CHECK(contexts(some.Join(some, {}, {}, JoinType::Inner, less)) == 8);
+  CHECK(contexts(join(many, none)) == 2 && contexts(join(many, few).Limit(1)) == 8);
+  // Rows without a partner stay in an outer join. A semi or anti join gives each row of one side at most once.
+  CHECK(contexts(join(twenty, none, JoinType::Left)) == 1 && contexts(join(twenty, twenty, JoinType::Full)) == 8);
+  CHECK(contexts(join(twenty, none, JoinType::Full).UnionAll(join(none, twenty, JoinType::Full))) == 2);
+  for (const auto type : {JoinType::LeftSemi, JoinType::LeftAnti, JoinType::RightSemi, JoinType::RightAnti})
+    CHECK(contexts(join(twenty, twenty, type)) == 1);
+  CHECK(contexts(few.Join(twenty, {"x"}, {"x"}, JoinType::LeftSemi, less)) == 7);
+
+  CHECK(contexts(few.UnionAll(few)) == 1 && contexts(twenty.UnionAll(twenty)) == 2 && contexts(twenty.Intersect(twenty)) == 2);
+  // An aggregate without keys gives one row, also for none, and so does a subquery that stands for a value.
+  // A limit gives no more than it says. What they read counts.
+  const auto sum = many.Select({Col("x").Sum().Alias("s")});
+  CHECK(contexts(sum) == 2 && contexts(sum.Join(few, {}, {}, JoinType::Cross)) == 2);
+  for (const auto& nothing : {none, many.Limit(0)}) {
+    for (const auto& one : {nothing.Select({Col("x").Sum().Alias("s")}), detail::QueryAccess::SingleRow(nothing).Select({Col("x").Alias("s")})}) {
+      const auto pairs = one.Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")});
+      CHECK(contexts(pairs.Join(twenty, {}, {}, JoinType::Cross)) == 8);
+      CHECK(contexts(one.Limit(0).Join(twenty, {}, {}, JoinType::Cross).Select({Col("x").Alias("y")}).Join(few, {}, {}, JoinType::Cross)) <= 2);
+    }
+  }
+  CHECK(contexts(join(some.Limit(10), some)) == 1 && contexts(join(some.Distinct(), some)) == 2);
+  CHECK(contexts(join(few, few).GroupBy({Col("x")}, {CountRows().Alias("n")}).Sort({{"x"}})) == 1);
+
+  // The numbers of rows can be too large to multiply. No tables hold so many, but joins can.
+  auto wide = join(some, some);
+  for (int i = 0; i < 8; ++i) wide = join(wide, some);
+  CHECK(contexts(wide) == 8 && contexts(wide.UnionAll(wide)) == 8);
+  // The option is an upper bound.
+  CHECK(contexts(join(twenty, twenty), {.max_contexts = 3}) == 3 && contexts(join(few, few), {.max_contexts = 3}) == 1);
+
+  // Nobody knows how many rows these have.
+  const auto stream = session.FromSource(std::make_shared<WaitingSource>(FixtureBatch(schema, {{1}})));
+  const auto forever = detail::QueryAccess::Iterate(few, [](const Query& rows) { return rows; }, true);
+  for (const auto& unknown : {stream, forever})
+    CHECK(contexts(unknown) == 8 && contexts(join(few, unknown)) == 8 && contexts(unknown.UnionAll(few)) == 8);
+
+  // Each level reads the one below twice, and there are no rows that would end the counting.
+  auto twice = none;
+  for (int i = 0; i < 60; ++i) twice = twice.UnionAll(twice);
+  CHECK(contexts(twice) == 8);
+  CHECK(join(few, few).Collect().num_rows() == 10000);
+  detail::RowsPerContext() = in_tests;
+}
+
+// A row can hold a whole document, and few of them can be much work. A batch of few rows goes to one thread.
+void LongTextsTakeThreadsForFewRows() {
+  auto runtime = MakeTestRuntime({8, 1, 64 << 20});
+  const uint64_t in_tests = detail::RowsPerContext().exchange(detail::kRowsPerContext);
+  Session session(runtime, 32 << 20);
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  const Schema schema{{{"x", Type::Int64, false}, {"s", Type::Utf8, true}}};
+  const std::array<int64_t, 2> keys{1, 2};
+  // Two rows in each batch. The first one has the text, the second one has none.
+  const auto table = [&](size_t batches, uint64_t bytes) {
+    const std::string text(bytes, 'a');
+    const std::vector<Column> columns{Column{Buffer::Copy(budget, std::as_bytes(std::span(keys)))},
+                                      MakeStrings(budget, 2, 4, [&](size_t i) { return i ? StringValue{} : StringValue{text}; })};
+    return session.FromTable(Table::FromBatches(schema, std::vector<Batch>(batches, MakeBatch(budget, schema, 2, columns))));
+  };
+  const auto contexts = [](const Query& query, ExecutionOptions options = {}) {
+    return detail::InputContexts(detail::QueryAccess::Data(query), options);
+  };
+  const auto one = table(1, detail::kTextPerContext), three = table(3, detail::kTextPerContext), small = table(3, 10);
+  CHECK(contexts(one.UnionAll(one)) == 2 && contexts(three.UnionAll(one)) == 4 && contexts(small.UnionAll(small)) == 1);
+  CHECK(contexts(one.Join(small, {"x"}, {"x"})) == 1 && contexts(small.Join(three, {"x"}, {"x"}).Limit(1)) == 3);
+  // One batch with much text is still work for one thread, and many batches with little are, too.
+  const auto large = table(1, 3 * detail::kTextPerContext), quarters = table(4, detail::kTextPerContext / 4);
+  CHECK(contexts(large.UnionAll(small)) == 1 && contexts(quarters.UnionAll(quarters)) == 2);
+  CHECK(contexts(three.UnionAll(three), {.max_contexts = 2}) == 2);
+  // Looking at very many batches would take longer than the threads save. Without texts there is nothing to look at.
+  const auto numbers = session.FromTable(Table::FromBatches({}, std::vector<Batch>(5000, Batch::WithoutColumns({}, 2))));
+  CHECK(contexts(table(5000, 10).UnionAll(small)) == 8 && contexts(numbers.UnionAll(numbers)) == 1);
+  detail::RowsPerContext() = in_tests;
 }
 
 void LimitEndsTheReadsOfASharedPart(std::size_t workers) {
@@ -3333,6 +3556,7 @@ void BuiltTextKeepsStringsUntilCleared() {
 
 int main() {
   try {
+    ChoicesInBlocks();
     BuiltTextKeepsStringsUntilCleared();
     TraceIdIgnoresHostLocale();
     FusedIntegerProfile();
@@ -3482,6 +3706,7 @@ int main() {
     TryCastTests();
     CastsBetweenTextAndBytes();
     CastsOfNestedValues();
+    LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
@@ -3509,6 +3734,9 @@ int main() {
     SelectionAcrossBatches();
     SelectionGrowthBudget();
     ExpressionScratchBudget();
+    JoinsAndUnionsInTestsRunOnAllThreads();
+    QueriesOverFewRowsTakeFewThreads();
+    LongTextsTakeThreadsForFewRows();
     UnionSourceLifetime();
     SelfJoinOfAStreamUnderAUnion();
     for (const std::size_t workers : {1, 2, 4}) RowsArriveWhileASharedPartReads(workers);

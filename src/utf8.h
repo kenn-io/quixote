@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "batch.h"
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -20,7 +21,13 @@ inline int64_t StringOffset(const Column& column, uint64_t index) {
   return StringOffset(column.offsets.data(), index, column.offset_width);
 }
 using StringValue = std::optional<std::string_view>;
+// The entries of a text column whose rows a scan has left as numbers, or null if the column has its text. Then
+// `values` has a uint32_t for each row, and any number under a null. Only what reads group keys knows of them.
+inline const Column* Dictionary(const Column& column) {
+  return column.children && column.children->type.has_byte_offsets() ? &column.children->columns.front() : nullptr;
+}
 inline StringValue StringAt(const Column& column, uint64_t row) {
+  assert(!Dictionary(column));
   const auto index = column.offset + row;
   if (column.validity.size() && !(uint8_t(column.validity.data()[index / 8]) & (1u << (index % 8))))
     return std::nullopt;

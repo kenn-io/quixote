@@ -305,12 +305,11 @@ def test_cancel_during_run_generation(tmp_path):
     batch = pa.record_batch({"x": range(4096)})
     with qe.Runtime(spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
         def batches():
-            for _ in range(100):
-                if runtime.stats()["spilled_bytes"]:
-                    entered.set()
-                    assert release.wait(10)
-                    return
+            # On a busy machine many batches are read before the first spill counts. So this has no last batch until then.
+            while not runtime.stats()["spilled_bytes"]:
                 yield batch
+            entered.set()
+            assert release.wait(10)
 
         source = pa.RecordBatchReader.from_batches(batch.schema, batches())
         with session.from_arrow(source).sort("x").stream(memory_limit="8 MiB") as stream:
