@@ -78,24 +78,13 @@ struct EntryStrings {
 
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r)
-      : keys(r), valid(r), hashes(r), ids(r), entries(r), changed(r), run_starts(r), run_rows(r) {}
+      : keys(r), valid(r), hashes(r), ids(r), entries(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
-  // Neighboring rows with the same key are a run. For each row whether it starts one, and of each run the place of
-  // its first row among the rows of the batch that are grouped, and that row.
-  std::pmr::vector<uint8_t> changed;
-  std::pmr::vector<uint32_t> run_starts, run_rows;
-  RunGauge run_gauge{64};  // A look reads 1,024 rows of a batch.
-  // Gives back their memory, and looks for the next ones later.
-  void DropRuns() {
-    changed = std::pmr::vector<uint8_t>(changed.get_allocator());
-    run_starts = std::pmr::vector<uint32_t>(changed.get_allocator());
-    run_rows = std::pmr::vector<uint32_t>(changed.get_allocator());
-    run_gauge.Long(1, 1);
-  }
+  RunGauge run_gauge{64};  // When to look for neighboring rows with the same keys. A look reads 1,024 rows of a batch.
   // Whether two keys are single bytes, which have a faster way than runs. The first batch finds out.
   bool byte_pairs = true;
 };

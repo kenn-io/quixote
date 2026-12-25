@@ -20,13 +20,14 @@ class RunGauge {
     return false;
   }
   bool Long(size_t rows, size_t runs) {
-    if (runs * kLeast <= rows) {
-      wait_ = backoff_ = 0;
-      return true;
+    if (runs * kLeast > rows) {
+      Miss();
+      return false;
     }
-    wait_ = backoff_ = std::clamp<uint32_t>(2 * backoff_, 1, most_);
-    return false;
+    wait_ = backoff_ = 0;
+    return true;
   }
+  void Miss() { wait_ = backoff_ = std::clamp<uint32_t>(2 * backoff_, 1, most_); }
 
  private:
   static constexpr size_t kLeast = 3;  // Rows of a run, on average.

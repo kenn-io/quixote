@@ -681,7 +681,7 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
 } catch (const EngineError& error) {
   if (error.code() == ErrorCode::Cancelled) throw;
   // The rows are staged one by one, which finds the same fault again.
-  w.run_gauge.Long(1, 1);
+  w.run_gauge.Miss();
   return 0;
 }
 

@@ -260,13 +260,12 @@ void AppendGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const
     groups.ObserveSample(runs, sampled_runs, std::span(added).first(std::min(texts, added.size())));
   }
 }
-// The group of each row in `work.ids`.
+// The group of each row, in the first of `work.ids`.
 void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
              uint64_t count, Selection selection, GroupState& groups) {
   const auto rows = selection ? selection->size() : count;
   const auto keys = plan.keys.size();
   auto& work = groups.scratch;
-  work.ids.resize(rows);
   // Only a state that may append keeps a sample. An appended batch counts
   // its own, block by block; a looked-up batch is counted after it is mapped.
   const bool observe = groups.MayAppend() && !groups.Appending();
@@ -349,58 +348,72 @@ void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colu
                         : groups.FindOrInsert(key, valid, work.hashes[r]);
     }
   }
-  if (observe) groups.ObserveLookups(work.ids, groups_before, strings_before);
+  if (observe) groups.ObserveLookups(std::span(work.ids).first(rows), groups_before, strings_before);
 }
 
-// Finds the runs of a batch, if they are long enough to look up only their first rows. A few rows decide that, and
-// after a batch without such runs the next ones go without a look, more of them each time.
-bool FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
-              uint64_t count, Selection selection, GroupState& groups) try {
-  constexpr size_t kSample = 1024;
+// The rows of a batch that start a run, as bits. A search that needs no memory of the query cannot make one fail.
+constexpr size_t kMostRunRows = 32'768, kRunTile = 1024;
+using RunStarts = std::array<uint64_t, kMostRunRows / 64>;
+
+// Finds the runs of a batch, if they are long enough to look up only their first rows, and returns how many. Else
+// zero. It stops as soon as the runs are too short, and after such a batch the next ones go without a look, more of
+// them each time. The first rows of the runs come to the end of `work.ids`, which nobody uses yet.
+size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
+                uint64_t count, Selection selection, GroupState& groups, RunStarts& starts) try {
   auto& work = groups.scratch;
   const size_t rows = selection ? selection->size() : count;
   // One integer column is looked up about as fast as neighbors are compared.
-  const auto& first = *plan.keys.front();
-  const bool integers = plan.keys.size() == 1 && first.op == Op::Column &&
-      (first.type == Type::Int32 || first.type == Type::Int64 || first.type == Type::Date32);
+  const auto& key = *plan.keys.front();
+  const bool integers = plan.keys.size() == 1 && key.op == Op::Column &&
+      (key.type == Type::Int32 || key.type == Type::Int64 || key.type == Type::Date32);
   const bool byte_pairs = plan.keys.size() == 2 && work.byte_pairs;
-  if (rows < 64 || integers || byte_pairs || groups.Appending() || !work.run_gauge.Look()) return false;
+  if (rows < 64 || rows > kMostRunRows || integers || byte_pairs || groups.Appending() || !work.run_gauge.Look()) return 0;
+  alignas(uint64_t) std::array<uint8_t, kRunTile> changed;
   size_t runs = 0;
-  const auto look = [&](size_t n) {
-    work.changed.resize(n);
-    MarkKeyChanges(scratch, plan.keys, input, begin, selection ? count : n,
-                   selection ? Selection(selection->first(n)) : selection, work.changed);
-    runs = std::ranges::count(work.changed, uint8_t{1});
-    return work.run_gauge.Long(n, runs);
-  };
-  // The rest of the batch can differ from its first rows.
-  if (!look(std::min(rows, kSample)) || (rows > kSample && !look(rows))) return false;
-  work.run_starts.resize(runs);
-  work.run_rows.resize(runs);
-  size_t n = 0;
-  for (size_t r = 0; r < rows; ++r) if (work.changed[r]) work.run_starts[n++] = static_cast<uint32_t>(r);
-  for (size_t i = 0; i < runs; ++i) work.run_rows[i] = selection ? (*selection)[work.run_starts[i]] : work.run_starts[i];
-  return true;
+  for (size_t first = 0; first < rows; first += kRunTile) {
+    const size_t n = std::min(kRunTile, rows - first);
+    // The first row of a tile always starts a run.
+    MarkKeyChanges(scratch, plan.keys, input, selection ? begin : begin + first, selection ? count : n,
+                   selection ? Selection(selection->subspan(first, n)) : selection, std::span(changed).first(n));
+    std::fill(changed.begin() + n, changed.end(), uint8_t{0});
+    for (size_t w = 0; w * 64 < n; ++w) {
+      uint64_t bits = 0;
+      for (size_t b = 0; b < 8; ++b) {
+        uint64_t marks;
+        std::memcpy(&marks, changed.data() + w * 64 + b * 8, sizeof(marks));
+        bits |= (marks * 0x0102040810204080 >> 56) << (b * 8);  // The lowest bit of each byte.
+      }
+      starts[first / 64 + w] = bits;
+      for (; bits; bits &= bits - 1) work.ids[runs++] = static_cast<uint32_t>(first + w * 64 + std::countr_zero(bits));
+    }
+    if (!work.run_gauge.Long(first + n, runs)) return 0;
+  }
+  if (selection) for (size_t i = 0; i < runs; ++i) work.ids[i] = (*selection)[work.ids[i]];
+  std::copy_n(work.ids.begin(), runs, work.ids.begin() + (rows - runs));  // At most a third of the rows start a run.
+  return runs;
 } catch (const EngineError& error) {
   if (error.code() == ErrorCode::Cancelled) throw;
-  // The rows are looked up one by one, in the memory that the search leaves. A fault in a key is found there again.
-  groups.scratch.DropRuns();
-  return false;
+  // A key cannot be computed. The rows are looked up one by one, which finds the same fault again.
+  groups.scratch.run_gauge.Miss();
+  return 0;
 }
 
 void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
                uint64_t count, Selection selection, GroupState& groups) {
-  if (!FindRuns(scratch, plan, input, begin, count, selection, groups))
-    return MapRows(scratch, plan, input, begin, count, selection, groups);
-  auto& work = groups.scratch;
-  MapRows(scratch, plan, input, begin, count, Selection(work.run_rows), groups);
-  const size_t rows = selection ? selection->size() : count;
-  work.ids.resize(rows);
-  // From the last run on, as each lies at or behind the place of its number.
-  for (size_t i = work.run_starts.size(), end = rows; i-- > 0;) {
-    const auto id = work.ids[i];
-    std::fill(work.ids.begin() + work.run_starts[i], work.ids.begin() + end, id);
-    end = work.run_starts[i];
+  RunStarts starts;
+  const size_t runs = FindRuns(scratch, plan, input, begin, count, selection, groups, starts);
+  if (!runs) return MapRows(scratch, plan, input, begin, count, selection, groups);
+  const std::span ids(groups.scratch.ids.data(), selection ? selection->size() : count);
+  MapRows(scratch, plan, input, begin, count, Selection(ids.last(runs)), groups);
+  // Now the group of each run, in their order. From the last one on, as each starts at or behind its number.
+  size_t end = ids.size();
+  for (size_t i = runs, w = (ids.size() + 63) / 64; w-- > 0;) {
+    for (auto bits = starts[w]; bits;) {
+      const size_t bit = std::bit_width(bits) - 1, start = w * 64 + bit;
+      std::fill(ids.begin() + start, ids.begin() + end, ids[--i]);
+      end = start;
+      bits ^= uint64_t{1} << bit;
+    }
   }
 }
 }  // namespace

@@ -216,35 +216,41 @@ void ErrorsAreThoseOfSingleRows() {
   CHECK(has(error([&] { values({modulo.Min(), division.Count()}); }), "modulo"));
 }
 
-// The groups of 32,768 rows, or of the selected ones, within so much memory.
-size_t GroupsWithin(size_t limit, const std::vector<Expr>& keys, const std::vector<std::vector<Cell>>& columns,
-                    Selection selection = {}) {
+// The most memory that grouping the rows takes at a time, or the selected ones.
+uint64_t PeakBytes(const std::vector<Expr>& keys, const std::vector<std::vector<Cell>>& columns, Selection selection = {}) {
   const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
   const auto input = FixtureBatch(kSchema, columns);
-  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+  const auto ledger = std::make_shared<MemoryLedger>();
+  const auto budget = std::make_shared<QueryBudget>(ledger, 64 << 20);
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
   GroupState groups(&resource, plan, &resource);
   AccumulateGroups(scratch, plan, Columns(input), 0, columns[0].size(), selection, groups);
   uint64_t rows = 0;
   for (const auto& group : groups.accumulators()) rows += group.count;
-  CHECK(rows == (selection ? selection->size() : columns[0].size()));
-  return groups.size();
+  CHECK(groups.size() == 2 && rows == (selection ? selection->size() : columns[0].size()));
+  return ledger->stats().peak_working_bytes;
 }
 
-// A search for runs must not fail a query that fits without it. The number of the group of each row takes 128 KiB.
-void ASearchFailsNoQuery() {
-  std::vector<std::vector<Cell>> columns(4);
-  // The first 1,024 rows are one run, and the others have none.
-  for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column.push_back(i < 1024 ? 0 : i % 2);
-  CHECK(GroupsWithin(256 << 10, {Col("k"), Col("m"), Col("v")}, columns) == 2);
-  // Few selected rows, and a key that is computed for each of them without a buffer.
+// A search for runs must not fail a query that fits without it. So it takes no memory of the query, whether it finds
+// runs, finds none, or finds them only in the first rows.
+void ASearchTakesNoMemory() {
+  const auto rows = [](const auto& key) {
+    std::vector<std::vector<Cell>> columns(4);
+    for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column.push_back(key(i));
+    return columns;
+  };
+  const auto none = rows([](int64_t i) { return i % 2; }), runs = rows([](int64_t i) { return i / 8 % 2; }),
+             misleading = rows([](int64_t i) { return i < 1024 ? 0 : i % 2; });
   std::vector<uint32_t> some;
-  for (uint32_t i = 0; i < 64; ++i) some.push_back(1024 + i * 100);
-  CHECK(GroupsWithin(64 << 10, {Col("k").Add(Lit(int64_t{1}))}, columns, some) == 1);
-  // The marks fit and the places of the runs do not.
-  for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column[i] = i / 8 % 2;
-  CHECK(GroupsWithin(170 << 10, {Col("k"), Col("m"), Col("v")}, columns) == 2);
+  for (uint32_t i = 0; i < 100; ++i) some.push_back(1024 + i * 101);
+  const auto computed = Col("k").Add(Lit(int64_t{1}));
+  for (const auto& keys : {std::vector<Expr>{Col("k"), Col("m"), Col("v")}, std::vector<Expr>{computed}}) {
+    const auto usual = PeakBytes(keys, none);
+    CHECK(PeakBytes(keys, runs) <= usual);
+    CHECK(PeakBytes(keys, misleading) <= usual);
+    CHECK(PeakBytes(keys, misleading, some) <= PeakBytes(keys, none, some) && PeakBytes(keys, none, some) < usual / 8);
+  }
 }
 
 // The digits of a float sum depend on the order of the additions, so its rows stay single.
@@ -300,7 +306,7 @@ int main() {
     EqualRanksKeepTheFirstOfARun();
     RowsOfARunAreHandedBack();
     ErrorsAreThoseOfSingleRows();
-    ASearchFailsNoQuery();
+    ASearchTakesNoMemory();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
