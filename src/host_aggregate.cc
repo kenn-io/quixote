@@ -122,6 +122,17 @@ uint64_t ColumnBytes(const Column& column) {
   return bytes;
 }
 
+// Cuts groups by the hash of all their keys. GroupState::Partition can choose a part by the bits that also choose
+// a key's place in the table. Then the keys of one part crowd into a few places, and finding them takes many steps.
+void SplitGroups(const GroupState& groups, GroupState::Buckets& parts) {
+  const auto mean = groups.size() / parts.size();
+  for (auto& part : parts) part.reserve(mean + mean / 8);
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const uint32_t mixed = groups.PartitionHash(groups.Key(i), groups.Valid(i)) * 0x9e3779b1U;
+    parts[(uint64_t{mixed} * parts.size()) >> 32].push_back(static_cast<uint32_t>(i));
+  }
+}
+
 // Each context first groups the rows it gets, with states of its own. Then the states of equal groups are
 // merged, and the results leave in ranges of groups. No lock is held in a call to the host.
 class HostGroupStep {
@@ -371,7 +382,7 @@ class HostGroupStep {
     if (s >= sources_.size()) return InvokeResult::Waiting;
     auto& source = sources_[s];
     source.parts.emplace(parts_, &*memory_);
-    source.groups->groups.Split(*source.parts);
+    SplitGroups(source.groups->groups, *source.parts);
     if (divided_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == sources_.size()) {
       phase_.store(Phase::Merge, std::memory_order_release);
       query.Wake();

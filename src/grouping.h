@@ -328,10 +328,6 @@ class GroupState {
   // those keys is in `heavy`: then all of their keys decide.
   void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0,
                  std::span<const uint32_t> heavy = {}) const;
-  // Cuts all groups by the hash of all their keys, for a merge that finds the groups of a bucket with MapGroups.
-  // Partition can choose a bucket by the bits that also choose a key's place in the table. Then the keys of one
-  // bucket crowd into a few places, and finding them takes many steps.
-  void Split(Buckets&) const;
   // Adds the hashes of the first `prefix` keys of every `step`th row.
   void SamplePrefixes(size_t prefix, size_t step, std::pmr::vector<uint32_t>& hashes) const;
   size_t PackedRows() const {
