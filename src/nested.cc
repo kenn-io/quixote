@@ -465,6 +465,40 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 }
 }  // namespace
 
+namespace {
+// The lengths of the lists in a column, from its offsets alone. A NULL list can
+// have elements in storage, so its value means nothing.
+Vector ListLengths(const Vector& lists, uint64_t count, Selection selection, KernelScratch::Slot& out) {
+  Vector result{.kind = Vector::Integers};
+  out.values.resize(count);
+  auto fill = [&]<class Offset>() {
+    const auto* ends = lists.nested_column->offsets.data();
+    auto* values = out.values.data();
+    const auto length = [&](uint64_t row) {
+      return int64_t{LoadOffset<Offset>(ends, lists.offset + row + 1)} - LoadOffset<Offset>(ends, lists.offset + row);
+    };
+    if (selection) for (const auto row : *selection) values[row] = length(row);
+    else for (uint64_t row = 0; row < count; ++row) values[row] = length(row);
+  };
+  if (lists.nested_column->offset_width == 8) fill.template operator()<int64_t>();
+  else fill.template operator()<int32_t>();
+  result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  if (!lists.validity || !count) return result;
+  // The values start at zero, so the bitmap has to as well.
+  out.validity.resize((count + 7) / 8);
+  const auto* bits = lists.validity + lists.offset / 8;
+  const unsigned shift = lists.offset % 8;
+  const auto last = (shift + count - 1) / 8;
+  for (uint64_t i = 0; i < out.validity.size(); ++i) {
+    unsigned byte = bits[i] >> shift;
+    if (shift && i < last) byte |= unsigned(bits[i + 1]) << (8 - shift);
+    out.validity[i] = static_cast<uint8_t>(byte);
+  }
+  result.validity = out.validity.data();
+  return result;
+}
+}  // namespace
+
 Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
                       std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection) {
   auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
@@ -552,6 +586,9 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
   const auto b = expr.right ? operand(*expr.right) : Vector{};
   const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
   auto& out = scratch.slots[slot];
+  // Other lists are rows of another vector, encoded, or a view of a map.
+  if (expr.op == Op::ListLength && a.nested_column && !a.nested_rows && !a.packed_fields && !a.errors)
+    return ListLengths(a, count, selection, out);
   out.validity.assign((count + 7) / 8, 0);
   out.errors.assign((count + 7) / 8, 0);
   result.validity = out.validity.data();
