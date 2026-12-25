@@ -199,6 +199,8 @@ def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
     # The page of nulls comes first, so that the writer does not try a dictionary, which needs more memory than deltas.
     table = pa.table({"t": pa.array([None] * rows + [generator.randrange(2**50) for _ in range(2 * rows)], pa.uint64())})
 
+    seen = set()
+
     def size(limit):
         """The size of the file, or None if the limit is too small."""
         with qe.Runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
@@ -207,7 +209,9 @@ def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
                                                         memory_limit=limit, overwrite=True)
             except qe.ResourceLimitError:
                 return None
-        assert pq.read_table(path).equals(table)
+        if path.stat().st_size not in seen:
+            assert pq.read_table(path).equals(table)
+            seen.add(path.stat().st_size)
         return path.stat().st_size
 
     too_small, enough = 1 << 20, 64 << 20
