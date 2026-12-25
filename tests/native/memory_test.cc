@@ -491,16 +491,16 @@ void ResourceHandoff() {
 }
 
 void FreeLargeBlocksOfANode() {
-  // Two nodes. The blocks of 2 and 4 MiB are the last two numbers of a line.
+  // Two nodes. The blocks of 2 and 4 MiB are the last two numbers of a line. Those for devices do not count.
   constexpr std::string_view text =
       "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      2 \n"
       "Node 0, zone   Normal 695429 311321 631961 355899 187993  48779  43394  16861   4029     10      3 \n"
       "Node 1, zone   Normal      5      5      5      5      5      5      5      5      5      0      0 \n";
-  CHECK(FreeInLargeBlocks(text, 0) == (1 * 2 + 2 * 4 + 10 * 2 + 3 * 4) * (uint64_t{1} << 20));
+  CHECK(FreeInLargeBlocks(text, 0) == (10 * 2 + 3 * 4) * (uint64_t{1} << 20));
   CHECK(FreeInLargeBlocks(text, 1) == 0);
   CHECK(!FreeInLargeBlocks(text, 2));
   // Cut off within the second line, as by a buffer that is too small.
-  CHECK(FreeInLargeBlocks(text.substr(0, 120), 0) == (1 * 2 + 2 * 4) * (uint64_t{1} << 20));
+  CHECK(FreeInLargeBlocks(text.substr(0, 120), 0) == 0);
   for (const std::string_view other : {"", "\n\n", "Node", "Node x, zone Normal 1", "Node 0", "nothing like it"})
     CHECK(!FreeInLargeBlocks(other, 0));
   CHECK(LargePagesOnRequest("always [madvise] never\n"));
@@ -511,20 +511,20 @@ void LargePagesAreAskedForOnce() {
   constexpr uint64_t MiB = 1 << 20;
   LargePageAccount account;
   const char blocks[4]{};
-  // Three quarters of 4,000 MiB, in two parts. The memory still counts as free until it is used.
-  CHECK(account.Take(&blocks[0], 2000 * MiB, 4000 * MiB) == 2000 * MiB);
-  CHECK(account.Take(&blocks[1], 2000 * MiB, 4000 * MiB) == 1000 * MiB);
-  CHECK(account.Take(&blocks[2], 2000 * MiB, 4000 * MiB) == 0);
+  // Half of 6,000 MiB, in two parts. The memory still counts as free until it is used.
+  CHECK(account.Take(&blocks[0], 2000 * MiB, 6000 * MiB) == 2000 * MiB);
+  CHECK(account.Take(&blocks[1], 2000 * MiB, 6000 * MiB) == 1000 * MiB);
+  CHECK(account.Take(&blocks[2], 2000 * MiB, 6000 * MiB) == 0);
   // The first block is in use now. Nobody knows that, so the two still take the place of what is free.
-  CHECK(account.Take(&blocks[2], 2000 * MiB, 2000 * MiB) == 0);
+  CHECK(account.Take(&blocks[2], 2000 * MiB, 4000 * MiB) == 0);
   // It is freed, and so is one that has not asked.
   account.GiveBack(&blocks[0]);
   account.GiveBack(&blocks[2]);
-  CHECK(account.Take(&blocks[3], 5000 * MiB, 4000 * MiB) == 2000 * MiB);
+  CHECK(account.Take(&blocks[3], 5000 * MiB, 6000 * MiB) == 2000 * MiB);
   account.GiveBack(&blocks[1]);
   account.GiveBack(&blocks[3]);
   // Whole large pages only.
-  CHECK(account.Take(&blocks[0], 100 * MiB, 7 * MiB) == 4 * MiB);
+  CHECK(account.Take(&blocks[0], 100 * MiB, 11 * MiB) == 4 * MiB);
 }
 
 void LargeResourceHandoff() {

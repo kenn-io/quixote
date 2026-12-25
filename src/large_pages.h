@@ -18,7 +18,8 @@ inline constexpr uint64_t kLargePagesFrom = 16 * kLargePage;  // Smaller blocks 
 // The bytes in free blocks of 2 MiB and more on a NUMA node, from the text of /proc/buddyinfo. A line
 // of it has the free blocks of 4 KiB in a zone, then those of 8 KiB, and so on:
 //   Node 0, zone   Normal   6954   3113    631    355    187     48     43     16      4      5      2
-// Nothing if the text has no such line for the node.
+// Without the low zones that devices need. Linux gives their last few GB to nobody else, so on a large machine
+// they look free and are not. Nothing if the text has no line for the node.
 inline std::optional<uint64_t> FreeInLargeBlocks(std::string_view buddyinfo, unsigned node) {
   constexpr unsigned kLargeOrder = 9;
   std::optional<uint64_t> bytes;
@@ -40,9 +41,9 @@ inline std::optional<uint64_t> FreeInLargeBlocks(std::string_view buddyinfo, uns
       return value;
     };
     if (word() != "Node" || number() != node || word() != "zone") continue;
-    word();  // The name of the zone.
+    const bool low = word().starts_with("DMA");
     for (unsigned order = 0; const auto blocks = number(); ++order)
-      if (order >= kLargeOrder) bytes = bytes.value_or(0) + (*blocks << (order + 12));
+      if (order >= kLargeOrder) bytes = bytes.value_or(0) + (low ? 0 : *blocks << (order + 12));
   }
   return bytes;
 }
@@ -53,17 +54,16 @@ inline std::optional<uint64_t> FreeInLargeBlocks(std::string_view buddyinfo, uns
 inline bool LargePagesOnRequest(std::string_view enabled) { return enabled.find("[madvise]") != enabled.npos; }
 
 // The large pages that a runtime has asked for and not given back. Memory leaves the free blocks only when
-// somebody touches it, which can be long after it was allocated. So the runtime asks for no more than the
-// free blocks hold beside all that it has asked for already. What it has touched of that counts twice, so
-// it leaves about half of the free blocks to others: another process does not see what this one has asked
-// for and not touched yet.
+// somebody touches it, which can be long after it was allocated. So all that a runtime has asked for has to fit
+// into the free blocks once more, whether it is touched by now or not. Another process does not see what this
+// one has asked for and not touched yet. So each takes at most half of the free blocks: two that start at the
+// same moment then have enough, and more than two can still have to wait.
 class LargePageAccount {
  public:
   // Returns how many of the bytes the block at `data` can ask for if `free` bytes are in free large blocks.
   // That can be only the first part of them.
   uint64_t Take(const void* data, uint64_t bytes, uint64_t free) noexcept {
-    // The system keeps some blocks for itself.
-    const auto room = free / 4 * 3;
+    const auto room = free / 2;
     std::lock_guard lock(mutex_);
     const auto taken = std::min(bytes, room - std::min(room, asked_)) & ~(kLargePage - 1);
     if (!taken) return 0;
