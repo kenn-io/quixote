@@ -749,6 +749,37 @@ void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
   }
 }
 
+// A copy of all these texts is larger than the usual batch of a join with such a limit. If all rows stay and there is
+// room for the input batch in each context, the join hands it on and copies nothing. Otherwise it copies a part at a time.
+void SemiJoinHandsOnABatchWhoseRowsAllStay() {
+  constexpr int64_t kRows = 4000;
+  std::vector<Cell> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  const Schema schema{{{"id", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 128 << 20});
+  Session session(runtime, 32 << 20);
+  const auto numbers = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {ids})}));
+  const auto probe = session.Sql("SELECT id, CAST(id % 50 AS VARCHAR) AS k, lpad(CAST(id AS VARCHAR), 2000, 'x') AS t FROM n", {{"n", numbers}}).Collect();
+  CHECK(probe.batches().size() == 1);
+  for (const int64_t keys : {50, 49})
+    for (const uint64_t mib : {24, 8}) {
+      const auto build = session.Sql("SELECT CAST(id AS VARCHAR) AS k FROM n WHERE id < " + std::to_string(keys), {{"n", numbers}}).Collect();
+      Session limited(runtime, mib << 20);
+      auto stream = limited.FromTable(probe).Join(limited.FromTable(build), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
+      const bool whole = keys == 50 && mib == 24;
+      std::size_t parts = 0;
+      std::vector<Cell> found;
+      while (auto part = stream.Next()) {
+        ++parts;
+        CHECK((Columns(*part)[2].values.data() == Columns(probe.batches().front())[2].values.data()) == whole);
+        for (auto value : Values(Table::FromBatches(part->schema(), {*part}))) found.push_back(value);
+      }
+      auto expected = ids;
+      std::erase_if(expected, [&](Cell id) { return *id % 50 >= keys; });
+      CHECK((parts == 1) == whole && found == expected);
+    }
+}
+
 // Keeps the last batches, like threads of a next step that hold one each while they wait for a core.
 class KeepingSink final : public QuerySink {
  public:
@@ -1304,6 +1335,7 @@ int main() {
   SpillEmitsBuildRowsInOrder(JoinType::RightSemi);
   for (auto type : {JoinType::Inner, JoinType::Left, JoinType::Full, JoinType::LeftSemi, JoinType::RightSemi})
     for (bool filtered : {false, true}) LimitedJoinTakesFewerContexts(type, filtered);
+  SemiJoinHandsOnABatchWhoseRowsAllStay();
   LeavesRoomForBatchesOfTheNextStep();
   LeavesRoomBehindAJoinOnDisk();
   RightSemiAndRightAntiTests();

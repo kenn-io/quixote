@@ -26,6 +26,13 @@ def tables():
         # The usual text is short, but every tenth row of `f` finds one that is not.
         "o": pa.table({"id": pa.array(range(BUILD), pa.int64()), "s": ["x" * (8000 if i == 7 else 5) for i in range(BUILD)]}),
         "f": pa.table({"k": pa.array([7 if i % 10 == 0 else i * 7919 % BUILD for i in range(PROBE)], pa.int64())}),
+        # The same in several batches and with nulls, on the other side of the join, and in rows next to each other.
+        "parts": pa.concat_tables(pa.table({"id": pa.array(range(i, i + 500), pa.int64()), "s": [
+            None if j % 5 == 0 else "x" * (8000 if j == 7 else 5) for j in range(i, i + 500)]}) for i in range(0, BUILD, 500)),
+        "q": pa.table({"k": pa.array(range(BUILD), pa.int64()), "s": ["x" * (8000 if i == 7 else 5) for i in range(BUILD)]}),
+        "many": pa.table({"id": pa.array([7 if i % 10 == 0 else i for i in range(BUILD)], pa.int64())}),
+        "ids": pa.table({"id": pa.array(range(40_000), pa.int64())}),
+        "start": pa.table({"k": pa.array(range(40_000), pa.int64()), "s": ["x" * (8000 if i < 1000 else 5) for i in range(40_000)]}),
         # A null of the struct takes about 500 bytes.
         "z": pa.table({"id": pa.array(range(BUILD), pa.int64()), "st": pa.StructArray.from_arrays(
             [pa.array(range(BUILD), pa.int64())] * 60, names=[f"f{i}" for i in range(60)])}),
@@ -46,6 +53,9 @@ QUERIES = {
     "sum": ("SELECT sum(length(s) + length(t) + c0 + c1 + c2 + c3 + c4 + c5 + u) FROM p JOIN b ON p.k = b.id", 1),
     "long texts": ("SELECT * FROM p JOIN l ON p.k = l.id", PROBE),
     "one long text": ("SELECT * FROM f JOIN o ON f.k = o.id", PROBE),
+    "one long text in several batches": ("SELECT * FROM f JOIN parts ON f.k = parts.id", PROBE),
+    "one long text with many matches": ("SELECT * FROM q JOIN many ON q.k = many.id", BUILD),
+    "long texts in a row": ("SELECT * FROM start JOIN ids ON start.k = ids.id", 40_000),
     "one long text and a condition": ("SELECT * FROM f JOIN o ON f.k = o.id AND f.k + o.id >= 0", PROBE),
     # Most rows of `w` pass the join without a candidate for the condition. Every hundredth has two matches, so
     # the join has to copy the rows and cannot hand on a part of the table.
@@ -89,6 +99,24 @@ def check(directory, name, limits):
 def test_more_memory_never_makes_a_join_fail(tmp_path, name):
     # The join is on disk with the smaller limits and in memory with the last one. A text key needs a larger index.
     check(tmp_path, name, [1.5, 2, 3, 5] if name == "text key" else [1, 1.5, 2, 3, 5])
+
+
+@pytest.mark.parametrize("name", [name for name in QUERIES if name.startswith(("one long text", "long texts in a row"))])
+def test_a_batch_that_is_cut_keeps_its_rows(name):
+    """The texts of the first rows do not fit into one batch here, so the others follow in the next ones."""
+    query = QUERIES[name][0].replace("SELECT *", "SELECT k, id, s")
+    names = query.split()
+    left, right = (tables()[names[i]] for i in (names.index("FROM") + 1, names.index("JOIN") + 1))
+    texts = {k: s for t in (left, right) if "s" in t.column_names for k, s in zip(t[0].to_pylist(), t["s"].to_pylist())}
+    matches = {}
+    for id in right["id"].to_pylist():
+        matches[id] = matches.get(id, 0) + 1
+    expected = [(k, k, texts[k]) for k in left["k"].to_pylist() for _ in range(matches.get(k, 0))]
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime, query_memory_limit=6 * 2**20) as session:
+        for table in ("f", "o", "parts", "q", "many", "start", "ids"):
+            session.register(table, tables()[table])
+        batches = list(pa.RecordBatchReader.from_stream(session.sql(query).stream()))
+    assert [row for batch in batches for row in zip(*(column.to_pylist() for column in batch.columns))] == expected
 
 
 if hasattr(os, "sched_setaffinity"):
