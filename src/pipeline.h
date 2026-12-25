@@ -153,6 +153,7 @@ struct OutputState {
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
+  std::atomic<bool> end_announced{false};  // The threads that sleep have been told that it has finished.
   std::atomic<bool> stopped{false}, limit_reached{false};
 };
 
@@ -186,6 +187,7 @@ struct SharedResult {
   std::shared_ptr<BudgetResource> resource;
   std::optional<std::pmr::vector<Batch>> packed;
   size_t next = 0, active = 0;
+  bool announced = false;  // The threads that sleep have been told that there is something to copy.
 };
 // One reader of a shared part, until it takes the rows or is no longer there. The last one frees them.
 class SharedReader {

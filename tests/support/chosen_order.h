@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "executor.h"
+#include "join.h"
+#include "runtime.h"
+#include "shared_subplan.h"
+
+// The CPU threads of a runtime, for tests of who wakes whom. Tasks wait here until the test runs them, each one step of
+// one context, in an order that a seed determines. If none is left and the query has not finished, a wake is missing.
+// So a test needs no clock to find that out, and can repeat it.
+class ChosenOrder : public quixote::detail::Executor {
+ public:
+  explicit ChosenOrder(std::size_t contexts) : contexts_(contexts) {}
+
+  // A runtime with this executor, which the runtime owns.
+  static std::pair<std::shared_ptr<quixote::Runtime>, ChosenOrder*> Make(quixote::RuntimeOptions options) {
+    static thread_local ChosenOrder* made;
+    // Small tables have to use all contexts and divide the build side of a join, as in MakeTestRuntime().
+    quixote::detail::PartLimits().rows_per_part = 2;
+    quixote::detail::RowsPerContext() = 1;
+    auto runtime = quixote::detail::RuntimeAccess::Make(options, [](std::size_t contexts) -> std::unique_ptr<Executor> {
+      auto executor = std::make_unique<ChosenOrder>(contexts);
+      made = executor.get();
+      return executor;
+    });
+    return {std::move(runtime), made};
+  }
+
+  void Seed(uint64_t seed) { random_.seed(seed); }
+
+  // Runs tasks, on as many threads, until none waits or runs.
+  void RunAll(std::size_t threads = 1) {
+    std::vector<std::thread> others;
+    for (std::size_t i = 1; i < threads; ++i) others.emplace_back([this] { Work(); });
+    Work();
+    for (auto& other : others) other.join();
+  }
+
+  bool Submit(std::function<void()> task) override {
+    std::lock_guard lock(mutex_);
+    if (closed_) return false;
+    tasks_.push_back(std::move(task));
+    changed_.notify_one();
+    return true;
+  }
+  std::size_t capacity() const noexcept override { return contexts_; }
+  std::size_t metadata_bytes() const noexcept override { return sizeof(*this); }
+  bool IsWorker() const noexcept override { return works_; }
+  void Drain() override { RunAll(); }
+  void Close() override {
+    RunAll();
+    std::lock_guard lock(mutex_);
+    closed_ = true;
+  }
+
+ private:
+  void Work() {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      changed_.wait(lock, [&] { return !tasks_.empty() || !running_; });
+      if (tasks_.empty()) {
+        changed_.notify_all();
+        return;
+      }
+      auto& chosen = tasks_[random_() % tasks_.size()];
+      std::swap(chosen, tasks_.back());
+      auto task = std::move(tasks_.back());
+      tasks_.pop_back();
+      ++running_;
+      lock.unlock();
+      const bool worked = std::exchange(works_, true);
+      task();
+      task = {};
+      works_ = worked;
+      lock.lock();
+      --running_;
+    }
+  }
+
+  static inline thread_local bool works_ = false;
+  const std::size_t contexts_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<std::function<void()>> tasks_;
+  std::size_t running_ = 0;
+  bool closed_ = false;
+  std::mt19937_64 random_;
+};
