@@ -742,6 +742,8 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   // Evaluate the same expression on intervals delimited by every indexed
   // filter column. A null count is exact on a subinterval only for all/none.
   const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
+  // As for a row group, only a condition that can fail keeps those behind it from being used.
+  const auto can_fail = std::ranges::find_if(predicates, [](const auto& e) { return CanFailOnAnyRow(*e); }) - predicates.begin();
   uint64_t runtime_pruned = 0;
   for (int64_t start = begin; start < limit;) {
     int64_t end = limit;
@@ -767,8 +769,8 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
     bool match = true;
     for (const auto& expr : predicates) {
       auto result = Matches(*expr, layout, rows, selected, stats_at);
-      if (!result) break;
-      if (!*result) { match = false; break; }
+      if (!result && &expr - predicates.data() >= can_fail) break;
+      if (result && !*result) { match = false; break; }
     }
     const bool static_match = match;
     for (const auto& key : keys) {
@@ -845,7 +847,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
       return true;
     };
     for (const auto& expr : projection.predicates) {
-      if (!intersect(intersect, *expr)) break;
+      if (!intersect(intersect, *expr) && CanFailOnAnyRow(*expr)) break;
       if (lower.value && upper.value) {
         int cmp = compare(*lower.value, *upper.value);
         if (cmp > 0 || (cmp == 0 && (lower.open || upper.open))) return true;
@@ -860,8 +862,9 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
   const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
-    if (!possible) break;
-    if (!*possible) return expr.get();
+    // A condition behind this one counts too, unless this one can fail: then its rows have to be computed.
+    if (!possible && CanFailOnAnyRow(*expr)) break;
+    if (possible && !*possible) return expr.get();
   }
   return nullptr;
 }

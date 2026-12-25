@@ -197,18 +197,19 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   }
   uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
-  bool first = !prefix;
+  // Whether the next condition sees every row. Then it needs no list of rows, which costs more than a loop over a block.
+  bool all = !prefix;
   const auto predicates = std::span(plan.predicates).first(std::min(end, plan.predicates.size()));
-  const auto ranges = first ? BindScanRanges(predicates, input, begin) : FilterRanges{};
+  const auto ranges = all ? BindScanRanges(predicates, input, begin) : FilterRanges{};
   if (ranges.size) {
     active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
     if (!active) return {};
-    first = false;
+    all = active == count;
   }
   for (const auto& predicate : predicates.subspan(prefix ? prefix->predicates : ranges.predicates)) {
-    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), first ? count : active, first);
+    active = Narrow(scratch, *predicate, input, begin, count, selection.data(), active, all);
     if (!active) break;
-    first = false;
+    all = active == count;
   }
   return {selection.data(), active};
 }

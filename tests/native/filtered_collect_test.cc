@@ -91,38 +91,53 @@ void OrderedNullableRanges(std::size_t workers, std::size_t contexts) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Cheap conditions go first, and none passes one that can fail.
-void CheapConditionsGoFirst() {
+// Simple conditions go before the first costly one, and none passes one that can fail. All others stay as written.
+void SimpleConditionsGoFirst() {
   const Schema schema{{{"x", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
-  const auto order = [&](const std::vector<Expr>& conditions, bool file) {
+  // A letter for each condition.
+  const auto order = [&](const std::vector<Expr>& conditions) {
     auto plan = BindInput(schema);
     for (const auto& condition : conditions) plan = BindFilter(plan, condition);
-    OrderConditions(plan, file);
+    if (auto ordered = OrderConditions(plan.predicates)) plan.predicates = *ordered;
     std::string result;
     for (const auto& e : plan.predicates) {
-      if (e->op == Op::RegexpLike || e->op == Op::Contains) result += e->op == Op::RegexpLike ? 'R' : 'S';
-      else if (e->op == Op::Less) result += e->left->op == Op::Column ? 'X' : 'L';
-      else if (e->op == Op::Equal) result += e->left->op == Op::Column ? 'T' : e->left->op == Op::Modulo ? 'M' : 'C';
-      else result += '?';
+      switch (e->op) {
+        case Op::RegexpLike: result += 'R'; break;
+        case Op::Contains: result += 'S'; break;
+        case Op::And: result += '&'; break;
+        case Op::IsNull: result += 'N'; break;
+        case Op::Less: result += e->left->op == Op::Column ? 'X' : 'L'; break;
+        case Op::Equal: result += e->left->op == Op::Column ? 'T' : e->left->op == Op::Modulo ? 'M' : 'C'; break;
+        default: result += '?';
+      }
     }
     return result;
   };
-  const auto regex = Col("s").RegexpLike("a+b"), search = Col("s").Contains("ab"), text = Col("s").Equal(LitUtf8("ab"));
   const auto number = [](int64_t value) { return Lit(value); };
-  const auto length = number(3).Less(Col("s").Length()), modulo = Col("x").Modulo(number(7)).Equal(number(1));
-  const auto range = Col("x").Less(number(5)), cast = Col("s").Cast(Type::Int64).Equal(number(1));
-  CHECK(order({regex, length, search, text, modulo, range}, false) == "XMTSLR");
-  // A scan tests the texts while they are still encoded.
-  CHECK(order({regex, length, search, text, modulo, range}, true) == "STXMLR");
-  CHECK(order({regex, range, cast, length, modulo}, false) == "XRCML");
-  CHECK(order({cast, range}, false) == "CX" && order({regex, cast, range}, true) == "RCX");
-  // An AND comes apart only if no part of it can fail.
-  CHECK(order({regex.And(range)}, false) == "XR" && order({regex.And(cast)}, false).size() == 1);
+  const auto s = Col("s"), x = Col("x");
+  const auto regex = s.RegexpLike("a+b"), search = s.Contains("ab"), text = s.Equal(LitUtf8("ab")), null = s.IsNull();
+  const auto length = number(3).Less(s.Length()), modulo = x.Modulo(number(7)).Equal(number(1));
+  const auto range = x.Less(number(5)), equal = x.Equal(number(5)), cast = s.Cast(Type::Int64).Equal(number(1));
+  CHECK(order({regex, length, search, text, modulo, null, range}) == "NXRLSTM");
+  CHECK(order({search, range}) == "XS" && order({length, range}) == "XL" && order({text, regex, equal}) == "TTR");
+  // Any other order can be the good one, so it stays.
+  CHECK(order({modulo, range}) == "MX" && order({text, range}) == "TX" && order({null, search}) == "NS");
+  CHECK(order({length, search}) == "LS" && order({regex, length}) == "RL" && order({regex, modulo}) == "RM");
+  CHECK(order({regex, x.Cast(Type::Float64).Less(Lit(5.0))}) == "RL");
+  // Not past a condition that can fail, nor the other way round.
+  CHECK(order({regex, range, cast, length, equal}) == "XRCTL");
+  CHECK(order({cast, range}) == "CX" && order({regex, cast, range}) == "RCX");
+  // An AND comes apart only for a simple part behind a costly one, and only if no part can fail. The costly parts
+  // stay together, because one condition computes what they share only once.
+  CHECK(order({regex.And(range)}) == "XR" && order({range.And(regex)}) == "&" && order({regex.And(cast).And(range)}) == "&");
+  CHECK(order({range.And(null)}) == "&" && order({s.Upper().Equal(LitUtf8("A")).And(s.Upper().Equal(LitUtf8("B")))}) == "&");
+  CHECK(order({s.Upper().Equal(LitUtf8("A")).And(range).And(s.Upper().Equal(LitUtf8("B")))}) == "X&");
+  CHECK(order({regex.And(range).And(length).And(null)}) == "&&" && order({regex, length.And(range)}) == "XRL");
 }
 
 int main() {
   try {
-    CheapConditionsGoFirst();
+    SimpleConditionsGoFirst();
     FailureAndCancellationStayBounded(false);
     FailureAndCancellationStayBounded(true);
     for (auto workers : {1U, 4U})

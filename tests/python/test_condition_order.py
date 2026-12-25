@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""The conditions of a WHERE run in an order of the engine's choice, cheap ones first. Neither the answer nor an error may
-depend on how they are written, except that a condition protects those after it from the rows that it drops."""
+"""Simple conditions of a WHERE can run before a costly one, and the statistics of a file count for all of them. Neither the
+answer nor an error may depend on how they are written, except that a condition protects those after it from the rows that
+it drops."""
 import itertools
 import os
 
@@ -81,3 +82,23 @@ def test_statistics_count_behind_a_costly_condition(tmp_path, costly):
         for where in (f"{costly} AND id < 600", f"id < 600 AND {costly}"):
             result = session.sql(f"SELECT count(*) FROM t WHERE {where}").collect(profile=True)
             assert sum(op["row_groups_pruned"] for op in result.profile.operators) == ROWS // GROUP - 2, where
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+def test_pages_are_left_out_behind_a_costly_condition(tmp_path):
+    path = tmp_path / "t.parquet"
+    pq.write_table(TABLE, path, data_page_size=1000, write_batch_size=100, write_page_index=True, use_dictionary=False)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("t", path)
+
+        def pruned(where):
+            result = session.sql(f"SELECT count(*), sum(id) FROM t WHERE {where}").collect(profile=True)
+            assert pa.table(result).to_pylist() == [{"count(*)": 600, "sum(id)": 600 * 599 // 2}]
+            return sum(op["pages_pruned"] for op in result.profile.operators)
+
+        first = pruned("id < 600 AND length(mode) > 2")
+        assert first > 0
+        assert pruned("length(mode) > 2 AND id < 600") == first
+        # The cast has to see every row, because it can fail on one.
+        with pytest.raises(ValueError, match="(?i)cast|convert|integer"):
+            pruned("CAST(digits AS INTEGER) >= 0 AND id < 0")
