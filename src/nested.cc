@@ -587,7 +587,8 @@ Vector TakeValues(const Type& type, const Column& column, uint64_t count, const 
 Vector FieldOfColumn(const BoundExpr& expr, const Vector& structs, uint64_t count, const Selection& selection,
                      KernelScratch::Slot& out, NestedScratch& nested) {
   const auto field = FieldView(expr.type, structs, expr.column);
-  if (!structs.validity || field.validity == structs.validity) return field;
+  // The same bitmap has other nulls from another offset on.
+  if (!structs.validity || (field.validity == structs.validity && field.offset == structs.offset)) return field;
   const auto& column = structs.nested_column->children->columns[expr.column];
   const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, row); });
   auto result = TakeValues(expr.type, column, count, selection, out, nested, [first = structs.offset](uint64_t row) { return static_cast<int64_t>(first + row); });

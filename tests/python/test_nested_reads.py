@@ -57,6 +57,19 @@ def test_a_field_of_a_struct(session, typ, struct_nulls, field_nulls, parent, ch
     assert read(session, "v.f", column) == want
 
 
+@pytest.mark.parametrize("typ", [pa.int64(), pa.bool_(), pa.string(), pa.list_(pa.int32())], ids=str)
+def test_a_struct_and_its_field_share_a_bitmap(session, typ):
+    # The field starts one bit later in it, so other rows are null there.
+    bitmap = pa.py_buffer(bytes([0b10110110]))
+    stored = pa.array(values(typ, 8), typ)
+    field = pa.Array.from_buffers(typ, 7, [bitmap, *stored.buffers()[1:1 + (3 if pa.types.is_string(typ) else 1)]], offset=1,
+                                  children=[stored.values] if pa.types.is_list(typ) else None)
+    column = pa.Array.from_buffers(pa.struct([("f", typ)]), 7, [bitmap], children=[field])
+    want = [row and row["f"] for row in column.to_pylist()]
+    assert want.count(None) > column.null_count
+    assert read(session, "v.f", column) == want
+
+
 def lists(typ, large, nulls):
     """Lists of 0 to 3 values. A null list has values in storage."""
     sizes = [i * 7 % 4 for i in range(120)]
