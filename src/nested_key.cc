@@ -290,10 +290,14 @@ int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, ui
                             static_cast<size_t>(StringOffset(level.offsets, at + 1, level.offset_width) - start));
   };
   const auto bit = [](const Level& level, uint64_t at) { return int(bits::GetBit(reinterpret_cast<const uint8_t*>(level.values), at)); };
+  const auto compare_text = [&](std::string_view x, std::string_view y) {
+    stop.Add(std::min(x.size(), y.size()));
+    return x.compare(y);
+  };
   for (uint64_t i = 0; i < count; ++i) {
     int order;
     if (both(i, order))
-      order = a.kind == Level::Kind::Text ? text(a, row + i).compare(text(b, other + i))
+      order = a.kind == Level::Kind::Text ? compare_text(text(a, row + i), text(b, other + i))
             : a.kind == Level::Kind::Bit ? bit(a, row + i) - bit(b, other + i)
                                          : CompareValues(a, row + i, b, other + i, stop);
     if (order) return order;
