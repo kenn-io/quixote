@@ -10,8 +10,8 @@
 #include "group_hash.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
-#include "spent_rows.h"
 #include "spill.h"
+#include "state_lock.h"
 #include "swiss_table.h"
 #include "text_hash.h"
 #include "utf8.h"
@@ -1223,12 +1223,6 @@ class BuildStore {
         rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
 
-  // Before the store goes: rows of the application go at the end of the step.
-  void KeepRows(const QueryBudget& budget) const {
-    for (const auto& batch : batches_) SpentRows::Keep(batch, budget);
-    for (const auto& column : key_columns_) SpentRows::Keep(column, budget);
-  }
-
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
     size_t rows = 0, valid_rows = 0;
     for (const auto& batch : staged) {
@@ -2048,7 +2042,6 @@ class BuildStore {
           : CopyStringRun(budget, col, 0, rows);
       if (!key_columns_.empty()) {
         auto& kept = key_columns_[batch * plan_.right_keys.size() + k];
-        SpentRows::Keep(kept, *budget);
         kept = std::move(copy);
         if (SingleStringKey()) views_[batch] = PayloadView(kept);
         continue;
@@ -2058,7 +2051,6 @@ class BuildStore {
       owned[c] = std::move(copy);
     }
     if (owned.empty()) return;
-    SpentRows::Keep(batches_[batch], *budget);
     batches_[batch] = MakeSinkBatch(budget, batches_[batch].schema(), rows, owned);
     for (const auto c : plan_.right_keys)
       views_[batch * owned.size() + c] = PayloadView(Columns(batches_[batch])[c]);
@@ -2428,7 +2420,6 @@ class GraceJoin {
     }
     if (!staged_.empty() && (spilled_ || build_eof_)) {
       if (spilled_) return WriteInput(q, index, true, lock);
-      SpentRows::Keep(staged_.front(), *budget_);  // The store can take over the keys alone.
       store.Append(staged_.front(), local(0).lookup, q, contexts_ > 1 && store.HasHashedKeys());
       staged_.pop_front();
       return InvokeResult::Ready;
@@ -2438,7 +2429,7 @@ class GraceJoin {
     std::optional<Batch> batch;
     {
       std::lock_guard lock(right.mutex);
-      batch = SpentRows::Take(right, *budget_);
+      batch = right.TakeBatch();
       if (auto* op = ProfileScope::Current(); op && batch) op->BuildInput(batch->num_rows());
       if (!batch && !right.finished) return InvokeResult::Waiting;
     }
@@ -2516,7 +2507,7 @@ class GraceJoin {
       std::optional<Batch> batch;
       {
         std::lock_guard lock(left.mutex);
-        batch = SpentRows::Take(left, *budget_);
+        batch = left.TakeBatch();
         if (auto* op = ProfileScope::Current(); op && batch) op->ProbeInput(batch->num_rows());
         if (!batch && !left.finished) return InvokeResult::Waiting;
       }
@@ -2719,7 +2710,6 @@ class GraceJoin {
   // partitions outside it. A flush waits for every slice taken before it.
   InvokeResult WriteInput(QueryState& q, size_t index, bool build, std::unique_lock<std::mutex>& lock) {
     const Batch batch = staged_.front();
-    SpentRows::Keep(batch, *budget_);
     const auto& keys = build ? plan_.right_keys : plan_.left_keys;
     // Include varlen payload bytes when bounding the input to a gather.
     const uint64_t first = input_offset_;
@@ -2932,7 +2922,7 @@ class GraceJoin {
       flush_helpers_ = std::min<size_t>({contexts_ - 2, q.io_threads() - 2, 3});
     unwritten_ = kPartitions + 1;
     next_bucket_ = 0;
-    q.StartIO(index, [this, &q] { SpentRows::Run(q, [&] { WriteBuckets(q); }); });
+    q.StartIO(index, [this, &q] { WriteBuckets(q); });
     if (contexts_ > 1 && budget_->state()->limit >= (64 << 20)) q.Wake();
     return InvokeResult::Ready;
   }
@@ -2942,7 +2932,7 @@ class GraceJoin {
   bool JoinFlush(QueryState& q, size_t index) {
     if (!writing_ || !flush_helpers_ || next_bucket_ >= kPartitions + 1) return false;
     --flush_helpers_;
-    q.StartIO(index, [this, &q] { SpentRows::Run(q, [&] { WriteBuckets(q); }); });
+    q.StartIO(index, [this, &q] { WriteBuckets(q); });
     return true;
   }
 
@@ -2977,7 +2967,6 @@ class GraceJoin {
         if (flush_.build) part.build_rows += rows.size();
       }
       if (unwritten_.fetch_sub(1) == 1) {
-        for (const auto& frame : flush_.frames) SpentRows::Keep(frame, *budget_);
         flush_.frames.clear();
         flush_.rows.clear();
         writing_ = false;
@@ -3409,8 +3398,8 @@ class JoinState {
         std::optional<Batch> batch;
         // Serialize channel removal and append so the index retains build order.
         // A context decoding the next scan batch need not drain this one first.
-        std::unique_lock append(mutex_, std::try_to_lock);
-        if (!append || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
+        StateLock append(mutex_, broken_, std::try_to_lock);
+        if (!append || broken_ || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
           return InvokeResult::Waiting;
         const bool defer_keys = locals_.size() > 1 && (store_->HasHashedKeys() ||
             (!resource_->ledger()->spill && store_->CanDeferIntegerKeys()));
@@ -3427,7 +3416,7 @@ class JoinState {
         for (;;) {
           {
             std::lock_guard lock(right.mutex);
-            batch = SpentRows::Take(right, *budget_, &wake_producer);
+            batch = right.TakeBatch(&wake_producer);
             if (!batch && !right.finished) {
               if (appended_rows) break;
               return InvokeResult::Waiting;
@@ -3468,9 +3457,10 @@ class JoinState {
               if (!base) sequence_.reset();
               else sequence_->matches = false;
             }
-            // This step ends after rows of the application, so that they go soon.
+            // Rows of the application go after the lock, because their release function can do anything.
             const bool foreign = IsForeign(*batch, *budget_);
-            store_->Append(std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            store_->Append(foreign ? *batch : std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
+            wake |= foreign;
             if (defer_keys && rows) deferred_keys_ = true;
             appended_rows += rows;
             if (foreign || appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
@@ -3612,7 +3602,7 @@ class JoinState {
       if (!left.has_batch.load(std::memory_order_acquire) && !left.finished.load(std::memory_order_acquire))
         return InvokeResult::Waiting;
       bool wake_producer = false;
-      // Freed after both locks, because that can take long.
+      // Freed after both locks, because that can run host code or the cancel hook of a query.
       std::array<std::optional<Batch>, 8> taken;
       {
         std::unique_lock left_lock(left.mutex, std::try_to_lock);
@@ -3623,14 +3613,15 @@ class JoinState {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           std::optional<Batch> forwarded;
           if (plan_.output_columns.empty() && plan_.schema.fields.size() == left.batch->schema().fields.size()) {
-            forwarded = SpentRows::Take(left, *budget_, &wake_producer);
+            forwarded = left.TakeBatch(&wake_producer);
           } else {
             const auto probe = Columns(*left.batch);
             std::pmr::vector<Column> projected(resource_.get());
             projected.reserve(plan_.schema.fields.size());
             for (auto col : plan_.output_columns) projected.push_back(probe[col]);
             forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
-            taken[forwarded_count] = SpentRows::Take(left, *budget_, &wake_producer);
+            taken[forwarded_count] = left.TakeBatch(&wake_producer);
+            wake_producer |= IsForeign(*taken[forwarded_count], *budget_);
           }
           const auto rows = forwarded->num_rows();
           output.PushBatch(std::move(*forwarded));
@@ -3658,7 +3649,8 @@ class JoinState {
     }
     // Freed after the lock and the wake, as above.
     std::optional<Batch> probed;
-    std::unique_lock lock(mutex_);
+    StateLock lock(mutex_, broken_);
+    if (broken_) return InvokeResult::Waiting;
     if (ended_) return InvokeResult::Finished;
     // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
     if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
@@ -3687,8 +3679,8 @@ class JoinState {
           if (!publisher_.Add(local.ordinal, local.pending, output, ordered)) return leave(InvokeResult::OutputBlocked);
         }
         if (local.lane == local.count) {
-          if (local.left) SpentRows::Keep(*local.left, *budget_);
           probed.swap(local.left);
+          wake |= probed && IsForeign(*probed, *budget_);
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
           if (ordered) wake |= publisher_.Publish(output);
@@ -3701,7 +3693,7 @@ class JoinState {
         bool more;
         {
           std::lock_guard in(left.mutex);
-          current_ = SpentRows::Take(left, *budget_, &consumed);
+          current_ = left.TakeBatch(&consumed);
           if (output.op && current_) output.op->ProbeInput(current_->num_rows());
           more = !left.finished || !publisher_.Idle();
         }
@@ -3777,14 +3769,13 @@ class JoinState {
   // The probe scan drops every row without a match, so no row needs an index.
   void SettleInScan(std::atomic<bool>& built) {
     filter_only_ = true;
-    store_->KeepRows(*budget_);
     store_.reset();
     locals_.clear();
     built = true;
   }
   // Every probe range and every range of build rows has published its own buffers. Freeing the
-  // build side of a large join takes many milliseconds. So this holds no lock meanwhile, and the
-  // next stage does not wait for it. Rows of the application go last, see SpentRows.
+  // build side of a large join takes many milliseconds, and it can run host code or the cancel
+  // hook of a query. So this holds no lock meanwhile, and the next stage does not wait for it.
   InvokeResult FinishProbe(QueryState& query, OutputState& output) {
     const auto announce = [&] {
       std::lock_guard lock(output.mutex);
@@ -3793,14 +3784,13 @@ class JoinState {
     };
     // What is not freed yet still counts against the query. So the next stage begins before that
     // only if hardly any of the limit is in use. Else it could spill, or fail, for memory that it
-    // gets a moment later. Rows of the application do not count, so they can always go last.
+    // gets a moment later.
     const auto& state = budget_->state();
     const bool early = state->Available() >= state->limit - state->limit / 16;
     if (early) {
       announce();
       query.Wake();
     }
-    store_->KeepRows(*budget_);
     store_.reset();
     matched_build_.Clear();
     locals_.clear();
@@ -4006,6 +3996,7 @@ class JoinState {
   std::atomic<size_t> filter_zero_tasks_{0}, next_filter_zero_{0}, completed_filter_zero_{0};
   std::atomic<size_t> filter_insert_tasks_{0}, next_filter_insert_{0}, completed_filter_insert_{0};
   std::mutex mutex_;
+  std::atomic<bool> broken_{false};  // See StateLock.
   bool deferred_keys_ = false;
   bool filter_only_ = false;
   JoinBounds bounds_;
@@ -4024,11 +4015,12 @@ class SpillableJoinState final : public JoinState {
   InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (in_memory_) return JoinState::Invoke(query, index, left, right, output, built, filters);
-    std::unique_lock lock(mutex_, std::defer_lock);
+    StateLock lock(mutex_, broken_, std::defer_lock);
     // During replay only the owner of the next range can publish it. That
     // worker must observe the current output slot even if a peer holds the lock.
     if (built) lock.lock();
     else if (!lock.try_lock()) return InvokeResult::Waiting;
+    if (broken_) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
     if (built) return grace_.Replay(query, index, left, output, local, lock);
@@ -4140,10 +4132,8 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
           r, query.budget(), *plan, contexts);
       lazy->state->SetBounds(bounds);
     });
-    return SpentRows::Run(query, [&] {
-      if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
-      return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
-    });
+    if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
+    return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
   };
 }
 }  // namespace quixote::detail

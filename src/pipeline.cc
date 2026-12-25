@@ -18,6 +18,7 @@
 #include "distinct_group.h"
 #include "radix_group.h"
 #include "spill.h"
+#include "state_lock.h"
 #include "utf8.h"
 #include "string_ops_view.h"
 #include "filtered_collect.h"
@@ -892,43 +893,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
-      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
   }
 
-  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
-  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
-  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
-  void Spend(std::optional<Batch>& batch) {
-    if (batch && IsForeign(*batch, *budget_)) {
-      spent_.push_back(*batch);
-      has_spent_.store(true, std::memory_order_relaxed);
-    }
-    batch.reset();
-  }
-  void FreeSpent(QueryState& query) {
-    if (!has_spent_.load(std::memory_order_relaxed)) return;
-    std::vector<Batch> spent;
-    {
-      std::lock_guard lock(mutex_);
-      spent.swap(spent_);
-      has_spent_.store(false, std::memory_order_relaxed);
-    }
-    query.Wake();
-  }
-
-  // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
-  // the merge and others not. The query then fails, but contexts that wait for the lock get it before
-  // the runtime knows. So the state is marked first, and they leave it alone.
-  class StateLock : public std::unique_lock<std::mutex> {
-   public:
-    explicit StateLock(Pipeline& pipeline) : unique_lock(pipeline.mutex_), broken_(pipeline.broken_) {}
-    ~StateLock() { if (std::uncaught_exceptions() > exceptions_) broken_ = true; }
-
-   private:
-    std::atomic<bool>& broken_;
-    const int exceptions_ = std::uncaught_exceptions();
+  // Holds mutex_. After an error, some group tables can be ready for the merge and others not.
+  struct StateLock : detail::StateLock {
+    explicit StateLock(Pipeline& pipeline) : detail::StateLock(pipeline.mutex_, pipeline.broken_) {}
   };
 
   template<bool spillable>
@@ -2113,9 +2084,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      // A table keeps its batches, so nothing of the application can run here.
-      if (input_->table) current_.reset();
-      else Spend(current_);
+      current_.reset();
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2175,10 +2144,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        // Spent before the import, which can fail.
-        const auto received = *current_;
-        if (!input_->table) Spend(current_);
-        current_ = ImportBatch(budget_, resource_.get(), received, !input_->table);
+        current_ = ImportBatch(budget_, resource_.get(), *current_, !input_->table);
       }
     }
     if (eof_) return {};
@@ -2294,13 +2260,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
       drained = true;
-      if (quota_met) Spend(batch);
+      if (quota_met) batch.reset();
       if (!batch) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
         skipped_rows_ += skip;
         if (skip == batch->num_rows()) {
-          Spend(batch);
+          batch.reset();
           continue;
         }
         const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
@@ -2318,8 +2284,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          Spend(current_);
-          Spend(received_);
+          current_.reset();
+          received_.reset();
           enough_ = output_->limit_reached = true;
         }
       }
@@ -2339,8 +2305,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
-    Spend(current_);
-    Spend(received_);
+    current_.reset();
+    received_.reset();
     enough_ = output_->limit_reached = true;
   }
 
@@ -4260,8 +4226,6 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
-  std::vector<Batch> spent_;  // See Spend.
-  std::atomic<bool> has_spent_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include "series_probe.h"
-#include "../spent_rows.h"
 
 namespace quixote::detail {
 SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -13,9 +12,8 @@ SeriesProbe::SeriesProbe(std::shared_ptr<BudgetResource> resource, std::shared_p
 
 InvokeResult SeriesProbe::Invoke(QueryState& query, size_t context, OutputState& left, OutputState& right,
                                  OutputState& output, std::atomic<bool>& built) {
-  return SpentRows::Run(query, [&] {
-    return built.load(std::memory_order_acquire) ? Probe(query, context, left, output) : Build(query, right, output, built);
-  });
+  if (!built.load(std::memory_order_acquire)) return Build(query, right, output, built);
+  return Probe(query, context, left, output);
 }
 
 // Runs a task of the phase at hand, or takes more rows if the index does not have all of them yet.
@@ -45,7 +43,7 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       std::optional<Batch> batch;
       {
         std::lock_guard in(right.mutex);
-        batch = SpentRows::Take(right, *budget_, &wake);
+        batch = right.TakeBatch(&wake);
         finished = !batch && right.finished;
       }
       if (!batch) break;
@@ -100,7 +98,7 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     bool finished;
     {
       std::lock_guard in(left.mutex);
-      current_ = SpentRows::Take(left, *budget_, &consumed);
+      current_ = left.TakeBatch(&consumed);
       finished = left.finished;
     }
     if (!current_) return leave(finished && assigned_ == published_ ? Finish(output) : InvokeResult::Waiting);
@@ -109,7 +107,6 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     if (!current_->num_rows()) current_.reset();
   }
   std::optional<Batch> batch = current_;
-  SpentRows::Keep(*batch, *budget_);  // Until the result is out: later ones wait for it.
   const Range range{*batch, position_, size_t(std::min<uint64_t>(probe_rows_, current_->num_rows() - position_))};
   const auto ordinal = assigned_++;
   position_ += range.count;
@@ -157,10 +154,11 @@ bool SeriesProbe::Publish(OutputState& output) {
 
 // Called with the lock held, when every range is published.
 InvokeResult SeriesProbe::Finish(OutputState& output) {
-  for (const auto& batch : index_->batches()) SpentRows::Keep(batch, *budget_);
   index_.reset();
   locals_.clear();
   Release();
+  // Not before: freeing rows can run host code or the cancel hook of a query, and the hook of this one
+  // takes the lock.
   std::lock_guard out(output.mutex);
   output.finished = true;
   output.Notify();

@@ -265,15 +265,17 @@ int main(int argc, char** argv) {
     }
   }
   CHECK(!only.empty() || spilling->stats().total_spilled_bytes > 0);
-  for (const auto& statement : kJoins) {
-    if (!only.empty() && only != statement) continue;
-    int waited = 0;
-    for (const bool texts : {false, true}) for (uint64_t limit = 64 << 10; limit < (1 << 20); limit += 64 << 10) {
-      if (argc > 2) std::cerr << statement << (texts ? ", texts" : "") << ", with too little memory: " << (limit >> 10) << " KiB\n";
-      waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
+  int waited = 0;
+  for (const auto* statements : {&kStatements, &kJoins})
+    for (const auto& statement : *statements) {
+      if (!only.empty() && only != statement) continue;
+      if (argc > 2) std::cerr << "with too little memory: " << statement << "\n";
+      const bool texts = statements == &kJoins;
+      for (uint64_t limit = 12 << 10; limit < (1 << 20); limit += limit / 4)
+        waited += Fails(runtime, statement, limit, {.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true});
     }
-    if (argc > 2) std::cerr << waited << " waited\n";
-  }
+  if (argc > 2) std::cerr << waited << " waited\n";
+  CHECK(!only.empty() || waited > 0);
   for (const auto& on : {runtime, spilling}) {
     const auto stats = on->stats();
     CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
