@@ -5023,9 +5023,19 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   if (known == columns.size()) return false;
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
   if (const auto costs = input->scan->CostsOf(columns)) {
-    if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
-    // The fetched rows stay in memory until all are there, and one pass could write them to disk.
-    if (spill_enabled && static_cast<double>(k) * costs->row_bytes > static_cast<double>(limit) / 4) return false;
+    // The fetched rows stay in memory until all are there. Most of them come alone, from a page of their own. Then
+    // each value has buffers of its own, which take about 160 bytes.
+    const auto rows = static_cast<double>(k);
+    const auto fetched = rows * (costs->row_bytes + 160. * static_cast<double>(columns.size()));
+    // One pass can write rows to disk. If it may not, each context holds a batch and about twice the best rows.
+    const auto one_pass = spill_enabled || !costs->text_sizes_known ? 0.
+        : static_cast<double>(contexts) * costs->row_bytes * (4096 + 2 * rows);
+    if (std::max(fetched, one_pass) > static_cast<double>(limit) / 4) {
+      // Memory is short, so the smaller one is the better one.
+      if (fetched > one_pass) return false;
+    } else if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) {
+      return false;
+    }
   } else if (const auto rows = input->scan->EstimatedRows(); rows && total_k > *rows / kLateTopKMaxRatio) {
     return false;
   }

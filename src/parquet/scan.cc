@@ -899,6 +899,7 @@ class Plan final : public ScanPlan {
         column.bytes += (extent.compressed + extent.plain) * costs.rows / sampled;
         column.plain += extent.plain * costs.rows / sampled;
         costs.row_bytes += extent.decoded / sampled;
+        costs.text_sizes_known &= extent.text_sizes_known;
         column.pages += extent.pages * costs.rows / sampled;
       }
     }
