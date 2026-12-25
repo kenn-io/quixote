@@ -65,7 +65,8 @@ class QUIXOTE_EXPORT TableWriter {
   virtual ~TableWriter() = default;
   // `rows` has at least one row. The reference is valid during the call. A copy of the batch keeps its memory, which
   // then counts toward the limit of the runtime. The query still reads its tables, and fills one more batch
-  // meanwhile. So do not wait for something that one of its sources holds, and run no query on the same runtime.
+  // meanwhile. So do not wait for something that one of its sources holds. To collect another query of the same runtime
+  // is an error in here, because there may be no memory for both.
   virtual void Insert(const Batch& rows);
   // All rows have come, or there were none. The query has ended without an error.
   virtual void Finish() = 0;

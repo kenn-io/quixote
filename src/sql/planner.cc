@@ -4799,7 +4799,7 @@ const HostWrite* HostTarget(PlannerState& st, const InsertAst& ins) {
   detail::CheckStack();  // The host can run another INSERT to find its answer.
   st.statement.ReadAlone();
   const auto shown = ins.catalog + "." + ins.schema + "." + ins.name;
-  write = HostWrite::To(st.statement.active, ReadOf(st, catalog, shown, ins.pos).transaction, ins, shown);
+  write = HostWrite::To(st.statement.active, catalog, ReadOf(st, catalog, shown, ins.pos).transaction, ins, shown);
   return write.get();
 }
 

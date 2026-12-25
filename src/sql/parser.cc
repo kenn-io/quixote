@@ -493,7 +493,10 @@ class Parser {
     // A parenthesized column list, not a parenthesized query.
     if (AtSym("(") && !LookaheadIsQuery()) ins.columns = ParseColumnAliasList();
     ins.query = std::make_shared<QueryAst>(ParseQuery());
-    if (AtKw("returning")) Fail(Peek().pos, "INSERT does not support RETURNING", ErrorCode::NotImplemented);
+    // After a table or an expression, it was read as an alias.
+    const bool alias = tokens_[pos_ - 1].folded == "returning" && Peek().kind != TokKind::Eof && !AtSym(";");
+    if (alias || AtKw("returning"))
+      Fail(tokens_[alias ? pos_ - 1 : pos_].pos, "INSERT does not support RETURNING", ErrorCode::NotImplemented);
     return ins;
   }
 

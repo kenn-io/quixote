@@ -29,12 +29,12 @@ void CatalogTransaction::Commit(const CancelToken&) {
 void CatalogTransaction::Rollback() noexcept {}
 
 namespace sql {
-HostWrite::HostWrite(std::shared_ptr<CatalogTransaction> transaction, std::string name)
-    : transaction_(std::move(transaction)), name_(std::move(name)) {}
+HostWrite::HostWrite(std::shared_ptr<Catalog> catalog, std::shared_ptr<CatalogTransaction> transaction, std::string name)
+    : catalog_(std::move(catalog)), transaction_(std::move(transaction)), name_(std::move(name)) {}
 
-std::unique_ptr<HostWrite> HostWrite::To(const detail::ActiveStatement& statement, std::shared_ptr<CatalogTransaction> transaction,
-                                         const InsertAst& ins, std::string shown) {
-  std::unique_ptr<HostWrite> write(new HostWrite(std::move(transaction), std::move(shown)));
+std::unique_ptr<HostWrite> HostWrite::To(const detail::ActiveStatement& statement, std::shared_ptr<Catalog> catalog,
+                                         std::shared_ptr<CatalogTransaction> transaction, const InsertAst& ins, std::string shown) {
+  std::unique_ptr<HostWrite> write(new HostWrite(std::move(catalog), std::move(transaction), std::move(shown)));
   const auto& name = write->name_;
   const auto read_only = [&] { Fail(ins.pos, "cannot INSERT into " + name + ": its catalog is read-only"); };
   if (!write->transaction_) read_only();
@@ -78,6 +78,7 @@ int64_t HostWrite::Insert(const detail::ActiveStatement& statement, const Query&
     to_tell.Tell();
   };
   const auto with_statement = statement.token().OnCancel(tell);
+  error_stands = true;  // From here on, each error says itself whether the statement was cancelled before.
   (void)statement.AskHost([&](const BindContext&) {
     writer_ = target_->open({WriteKind::Insert, std::move(columns), stop.token()});
     return true;
@@ -87,8 +88,8 @@ int64_t HostWrite::Insert(const detail::ActiveStatement& statement, const Query&
   uint64_t count = 0;
   std::exception_ptr refused;  // what the host has thrown
   try {
-    auto stream = QueryAccess::StartStream(rows, options, tell);
-    error_stands = true;  // From here on, each error says itself whether the statement was cancelled before.
+    // Somebody can have closed the session, which also cancels the statement.
+    auto stream = WithCleanup([&] { return QueryAccess::StartStream(rows, options, tell); }, check_cancelled);
     const auto on_cancel = statement.token().OnCancel(QueryAccess::CancelHandle(stream));
     check_cancelled();
     const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), UINT64_MAX);
@@ -97,7 +98,7 @@ int64_t HostWrite::Insert(const detail::ActiveStatement& statement, const Query&
       const Batch checked = MakeBatch(budget, schema, batch->num_rows(), Columns(*batch));
       try {
         (void)statement.AskHost([&](const BindContext&) {
-          writer_->Insert(checked);
+          RuntimeAccess::GiveRows(statement.session(), [&] { writer_->Insert(checked); });
           return true;
         });
       } catch (...) {

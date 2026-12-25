@@ -313,8 +313,13 @@ void Names() {
   for (const std::string catalog : {"function", "plain", "reader"})
     CHECK(Has(Fails([&] { f.Run("INSERT INTO " + catalog + ".s.t VALUES (1, 2)"); }, ErrorCode::Invalid),
               "cannot INSERT into " + catalog + ".s.t: its catalog is read-only"));
-  CHECK(f.session.Execute("SELECT * FROM t").table->num_rows() == 1);
-  CHECK(Has(Fails([&] { f.Run("INSERT INTO store.s.t VALUES (1, 2) RETURNING id"); }, ErrorCode::NotImplemented), "RETURNING"));
+  CHECK(f.session.Execute("SELECT * FROM t").table->num_rows() == 1 && f.Empty());
+  // After a table or an expression, this could also be an alias.
+  for (const std::string rows : {"VALUES (1, 2)", "SELECT id, v FROM t", "SELECT 1, 2", "SELECT id, v FROM t WHERE v > 1"})
+    for (const std::string returned : {"id", "*", "id, v"})
+      CHECK(Has(Fails([&] { f.Run("INSERT INTO store.s.t " + rows + " RETURNING " + returned); }, ErrorCode::NotImplemented),
+                "INSERT does not support RETURNING"));
+  CHECK(f.Run("INSERT INTO store.s.t SELECT returning.id, 3 FROM t returning; INSERT INTO t SELECT 1, 2 AS returning") == 1);
 }
 
 void AFailureLeavesNothing() {
@@ -437,6 +442,15 @@ void TheFirstErrorCounts() {
     f.store->on_call = [&](const std::string& call, const CancelToken&) { if (call.starts_with("insert")) taken.count_down(); };
     CHECK(Fails<SourceError>([&] { f.Run("INSERT INTO store.s.t SELECT x, x FROM feed LIMIT 1"); }) == "behind the limit");
     CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "open 0 1", "insert 1", "abandon", "rollback"}));
+  }
+  // Somebody cancels while the host cleans up after its own error.
+  for (const std::string where : {"open 0 1", "insert 1", "finish"}) {
+    Fixture f;
+    f.store->on_call = [&](const std::string& call, const CancelToken&) {
+      if (call == where) throw StoreError("full");
+      if (call == "rollback") f.session.Cancel();
+    };
+    CHECK(Fails<StoreError>([&] { f.Run("INSERT INTO store.s.t VALUES (1, 2)"); }) == "full");
   }
   // The query has already ended without an error when the host refuses the last batch.
   {
@@ -575,6 +589,53 @@ void StatementsInsideOfCalls() {
   CHECK(f.Column(0, "log") == (Cells{1, 1, 2, 3}) && f.Column(0).size() == 3);
 }
 
+// While the host takes rows, their query keeps its memory, so another one could wait for it for ever.
+void NoQueryWhileItTakesRows() {
+  Fixture f;
+  f.session.Execute("CREATE TABLE mine AS SELECT 1 AS id, 2 AS v");
+  const std::vector<std::function<void()>> refused{
+      [&] { (void)f.session.Execute("SELECT * FROM mine"); }, [&] { (void)f.session.Sql("SELECT * FROM mine").Collect(); },
+      [&] { (void)f.session.Sql("SELECT * FROM mine").Stream().Next(); }, [&] { f.session.Execute("INSERT INTO mine VALUES (3, 4)"); },
+      [&] { f.session.Execute("INSERT INTO store.s.log VALUES (1)"); }, [&] { f.session.Close(); }};
+  for (const auto& run : refused) {
+    f.store->on_call = [&](const std::string& call, const CancelToken&) { if (call.starts_with("insert")) run(); };
+    CHECK(Has(Fails([&] { f.Run("INSERT INTO store.s.t VALUES (1, 2)"); }, ErrorCode::Invalid), "TableWriter::Insert()"));
+    CHECK(f.Empty() && f.Column(0, "log").empty());
+  }
+  // To plan one, to cancel, and a query of another runtime are fine.
+  Fixture other;
+  f.store->on_call = [&](const std::string& call, const CancelToken&) {
+    if (!call.starts_with("insert")) return;
+    (void)f.session.Sql("SELECT * FROM mine");
+    CHECK(other.session.Execute("SELECT 1").table->num_rows() == 1);
+  };
+  CHECK(f.Run("INSERT INTO store.s.t VALUES (1, 2)") == 1);
+  f.store->on_call = [&](const std::string& call, const CancelToken& cancel) {
+    if (!call.starts_with("insert")) return;
+    f.session.Cancel();
+    CHECK(cancel.cancelled());
+  };
+  Fails([&] { f.Run("INSERT INTO store.s.t VALUES (1, 2)"); }, ErrorCode::Cancelled);
+  CHECK(f.Column(0) == Cells{1});
+}
+
+// The application takes the catalog from the session while a statement writes to it.
+void TheCatalogStaysUntilTheEnd() {
+  for (const std::string where : {"target s.t", "open 0 1", "insert 1", "commit"}) {
+    Fixture f;
+    const std::weak_ptr<Store> store = f.store;
+    f.store->on_call = [&](const std::string& call, const CancelToken&) {
+      if (call == where) {
+        f.session.UnregisterCatalog("store");
+        f.store.reset();
+      }
+      CHECK(!store.expired());
+    };
+    CHECK(f.Run("INSERT INTO store.s.t VALUES (1, 2)") == 1);
+    CHECK(store.expired());
+  }
+}
+
 // Each allocation of the calling thread fails once. The rows are there if and only if the statement says so.
 void WithoutMemory() {
   Fixture f;
@@ -633,6 +694,8 @@ int main() {
       {"one moment", ItReadsWhatWasThere},
       {"each run", EachRunIsAStatement},
       {"statements inside", StatementsInsideOfCalls},
+      {"no query inside", NoQueryWhileItTakesRows},
+      {"unregistered", TheCatalogStaysUntilTheEnd},
       {"failed allocations", WithoutMemory},
       {"more rows than memory", MoreRowsThanMemory},
   };

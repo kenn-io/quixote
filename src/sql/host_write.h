@@ -18,8 +18,8 @@ namespace quixote::sql {
 class HostWrite {
  public:
   // Asks for the table that `ins` names. `shown` is that name for errors.
-  static std::unique_ptr<HostWrite> To(const detail::ActiveStatement& statement, std::shared_ptr<CatalogTransaction> transaction,
-                                       const InsertAst& ins, std::string shown);
+  static std::unique_ptr<HostWrite> To(const detail::ActiveStatement& statement, std::shared_ptr<Catalog> catalog,
+                                       std::shared_ptr<CatalogTransaction> transaction, const InsertAst& ins, std::string shown);
   ~HostWrite();
   HostWrite(const HostWrite&) = delete;
   HostWrite& operator=(const HostWrite&) = delete;
@@ -34,8 +34,10 @@ class HostWrite {
                  ExecutionOptions options, const std::function<bool()>& cancelled, bool& error_stands);
 
  private:
-  HostWrite(std::shared_ptr<CatalogTransaction> transaction, std::string name);
+  HostWrite(std::shared_ptr<Catalog> catalog, std::shared_ptr<CatalogTransaction> transaction, std::string name);
 
+  // Its transaction can refer to it, and the application can take it from the session meanwhile.
+  const std::shared_ptr<Catalog> catalog_;
   const std::shared_ptr<CatalogTransaction> transaction_;
   const std::string name_;
   std::optional<WriteTarget> target_;

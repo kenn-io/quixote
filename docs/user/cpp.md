@@ -319,17 +319,19 @@ The program prints `copied=2` and `refused, orders=4`.
   whatever their order in the statement. `WriteRequest::columns` says which ones. Quixote
   casts them to the types in `schema` and refuses a null in a column that is not nullable. To
   leave out such a column is an error, unless you list it in `columns_with_default` and fill
-  it yourself.
+  it yourself. Fields inside of lists, maps and structs should be nullable in `schema`: a
+  required one only takes rows from a column that has it too.
 - **Memory.** The input can be larger than memory, because the query waits while you are in
   `Insert`. If you keep a batch, its memory counts toward the limit of the runtime.
 - **Small batches.** Batches come as the query makes them. `INSERT ... VALUES` gives each row
   in a batch of its own. If each of your calls to a server or each file has a cost, collect
   rows first.
-- **What `Insert` must not do.** The query is still running. Do not start another one on the
-  same runtime, which can wait forever for its memory, and do not wait for something that a
-  source of the query holds, such as the last connection of a pool. In `open`, `Finish` and
-  `Commit` you can run queries. A statement in there has a `Begin` of its own, so do not hold a
-  lock that it needs.
+- **What `Insert` must not do.** The query is still running and keeps its memory. So
+  `Execute`, `Collect()` and `ResultStream::Next()` on the same runtime fail with an error in
+  there. Do not wait for another thread that calls them, or for something that a source of the
+  query holds, such as the last connection of a pool. In `open`, `Finish` and `Commit` you can
+  run queries. A statement in there has a `Begin` of its own, so do not hold a lock that it
+  needs.
 - **Reading the same table.** `INSERT INTO t SELECT * FROM t` reads while it writes. Answer
   `ResolveTable` with the table as it was at `Begin`, without the new rows.
 - **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
