@@ -3956,23 +3956,32 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
                         lc.untyped_null && rc.untyped_null, std::move(out_untyped_params), lc.written_name});
   }
   // A UNION that reads another one removes its duplicates too. So a chain of them does that once, at its end, and
-  // not again after each part. The casts of each part stay, as they can make values equal.
-  const auto repeated = [](const Relation& side) {
-    return side.union_rows && SameQuery(side.query, side.union_rows->result) ? &side.union_rows->repeated : nullptr;
+  // not again after each part. The casts of each part stay, as they can make values equal. But a side that is converted
+  // here comes without its duplicates: there can be millions of them, and each would be converted.
+  const auto repeats = [&](const Relation& side) {
+    if (!side.union_rows || !SameQuery(side.query, side.union_rows->result)) return false;
+    for (size_t i = 0; i < out_cols.size(); ++i)
+      if (!side.columns[i].untyped_null && side.columns[i].type != out_cols[i].type) return false;
+    return true;
   };
-  const auto* lrows = repeated(left);
-  const auto* rrows = repeated(right);
+  const bool lrepeats = repeats(left), rrepeats = repeats(right);
   std::optional<Query> all_rows;
-  if (op.kind == SetOpKind::Union || (op.kind == SetOpKind::UnionAll && (lrows || rrows)))
-    all_rows = (lrows ? *lrows : left.query).Select(lproj).UnionAll((rrows ? *rrows : right.query).Select(rproj));
-  Query lq = left.query.Select(std::move(lproj));
-  Query rq = right.query.Select(std::move(rproj));
-  Query combined = [&]() {
+  Query combined = [&]() -> Query {
+    if (op.kind == SetOpKind::Union) {
+      all_rows = (lrepeats ? left.union_rows->repeated : left.query).Select(std::move(lproj))
+                     .UnionAll((rrepeats ? right.union_rows->repeated : right.query).Select(std::move(rproj)));
+      return all_rows->Distinct();
+    }
+    Query lq = left.query.Select(lproj);
+    Query rq = right.query.Select(rproj);
+    if (op.kind == SetOpKind::UnionAll && (lrepeats || rrepeats))
+      all_rows = (lrepeats ? left.union_rows->repeated.Select(std::move(lproj)) : lq)
+                     .UnionAll(rrepeats ? right.union_rows->repeated.Select(std::move(rproj)) : rq);
     if (op.kind == SetOpKind::Intersect || op.kind == SetOpKind::Except)
       if (auto joined = SetOperationAsJoin(st, lq, rq, op.kind == SetOpKind::Intersect)) return std::move(*joined);
     switch (op.kind) {
+      case SetOpKind::Union: break;
       case SetOpKind::UnionAll: return lq.UnionAll(std::move(rq));
-      case SetOpKind::Union: return all_rows->Distinct();
       case SetOpKind::Intersect: return lq.Intersect(std::move(rq), false);
       case SetOpKind::IntersectAll: return lq.Intersect(std::move(rq), true);
       case SetOpKind::Except: return lq.Except(std::move(rq), false);
@@ -3980,7 +3989,6 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     }
     return lq;
   }();
-
   std::shared_ptr<const UnionRows> union_rows;
   if (all_rows) union_rows = std::make_shared<UnionRows>(UnionRows{combined, std::move(*all_rows)});
 

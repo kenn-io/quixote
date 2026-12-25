@@ -106,7 +106,8 @@ def test_only_one_side_is_made_distinct():
         assert "join" not in plan("SELECT x FROM large INTERSECT ALL SELECT x FROM small")
 
 
-# How often each statement removes duplicates. Only a UNION that reads another one can do its work too.
+# How often each statement removes duplicates. Only a UNION that reads another one can do its work too, and only
+# if the rows need no conversion in between: `d` has another type than the others.
 CHAINS = {
     "{a} UNION {b} UNION {c}": 1,
     "{a} UNION ALL {b} UNION {c}": 1,
@@ -116,12 +117,17 @@ CHAINS = {
     "({a} UNION {b}) UNION ALL {c}": 1,
     "({a} UNION {b} ORDER BY x LIMIT 2) UNION {c}": 2,
     "{a} UNION {b} UNION BY NAME SELECT 7 AS y, x FROM c": 1,
+    "{a} UNION {b} UNION {d}": 2,
+    "{d} UNION {a} UNION {b}": 1,
+    "{d} UNION ({a} UNION {b})": 2,
+    "{a} UNION {b} UNION {d} UNION {c} UNION {d}": 2,
 }
 
 
 @pytest.mark.parametrize("statement", CHAINS)
 def test_a_chain_of_unions_removes_duplicates_once(statement):
-    tables = {"a": pa.table({"x": [1, 2, 2, None]}), "b": pa.table({"x": [2, 3, 3, None]}), "c": pa.table({"x": [3.0, 1.5, 4.0, 4.0]})}
+    tables = {"a": pa.table({"x": [1, 2, 2, None]}), "b": pa.table({"x": [2, 3, 3, None]}), "c": pa.table({"x": [3, 5, 4, 4]}),
+              "d": pa.table({"x": [3.0, 1.5, 4.0, 4.0]})}
     session, duck = qe.Session(), duckdb.connect()
     for name, table in tables.items():
         session.register(name, table)
