@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: MIT
+"""A query that brings an Arrow table along imports only the columns that it reads. The others are neither checked nor
+converted, and nothing of them can get out. A registered table is imported and checked as a whole."""
+import gc
+import struct
+import weakref
+
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+FALLING = pa.py_buffer(struct.pack("=4i", 0, 3, 2, 4))
+
+
+def _damaged(kind):
+    text = pa.Array.from_buffers(pa.string(), 3, [None, FALLING, pa.py_buffer(b"abcd")])
+    if kind == "text":
+        return text
+    if kind == "struct":
+        return pa.StructArray.from_arrays([text], ["s"])
+    if kind == "list":
+        return pa.Array.from_buffers(pa.list_(pa.int32()), 3, [None, FALLING], children=[pa.array([1, 2, 3, 4], pa.int32())])
+    return pa.DictionaryArray.from_arrays(pa.array([0, 9, 1], pa.int8()), pa.array(["a", "b"]), safe=False)
+
+
+@pytest.mark.parametrize("kind, message", [("text", "descending"), ("list", "descending"), ("struct", "descending"), ("dictionary", "out of range")])
+@pytest.mark.parametrize("source", ["table", "reader"])
+def test_damage_is_found_in_the_columns_that_a_query_reads(kind, message, source):
+    column = _damaged(kind)
+    good = pa.record_batch({"k": [1, 2, 3], "bad": pa.array([None] * 3, column.type), "n": [1, 1, 1]})
+    table = pa.Table.from_batches([good, pa.record_batch({"k": [4, 5, 6], "bad": column, "n": [2, 2, 2]})])
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        def ask(query):
+            tables = {"t": table if source == "table" else table.to_reader()}
+            return pa.table(session.sql(query, tables=tables).collect()).to_pylist()
+
+        assert ask("SELECT sum(k) AS a, max(n) AS b FROM t") == [{"a": 21, "b": 2}]
+        assert ask("SELECT count(*) AS a FROM t") == [{"a": 6}]
+        # A statement before this one has not made the column any better.
+        for query in ("SELECT bad FROM t", "SELECT * FROM t", "SELECT count(bad) FROM t", "SELECT k FROM t WHERE bad IS NOT NULL",
+                      "SELECT a.k FROM t a JOIN t b ON a.k = b.k WHERE b.bad IS NULL", "SELECT k FROM (SELECT * FROM t) WHERE bad IS NOT NULL"):
+            with pytest.raises(ValueError, match=message):
+                ask(query)
+        assert ask("SELECT min(k) AS a FROM t") == [{"a": 1}]
+        with pytest.raises(ValueError, match=message):
+            session.from_arrow(table if source == "table" else table.to_reader()).collect()
+        with pytest.raises(ValueError, match=message):
+            session.register("t", table if source == "table" else table.to_reader())
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+def _wide():
+    n = 700
+    table = pa.table({
+        "id": pa.array(range(n), pa.int64()),
+        "text": [None if i % 7 == 0 else f"é{i}" for i in range(n)],
+        "view": pa.array([f"a longer text {i}" if i % 3 else "x" for i in range(n)], pa.string_view()),
+        "code": pa.array([("a", "b", None)[i % 3] for i in range(n)]).dictionary_encode(),
+        "items": pa.array([None if i % 5 == 0 else [f"{i}"] * (i % 3) for i in range(n)], pa.list_(pa.string())),
+        "pair": pa.array([{"x": i, "y": f"{i % 9}"} for i in range(n)], pa.struct([("x", pa.int32()), ("y", pa.string())])),
+        "flag": pa.array([i % 2 == 0 for i in range(n)]),
+        "id2": pa.array([i // 2 for i in range(n)], pa.int32()),
+    })
+    # Slices, so that the columns begin at an offset, in batches of different sizes.
+    return pa.concat_tables([table.slice(3, 200), table.slice(210, 0), table.slice(250, 401)])
+
+
+QUERIES = [
+    "SELECT id2, id FROM t WHERE flag ORDER BY id", "SELECT items, text FROM t WHERE id % 4 = 1 ORDER BY id", "SELECT code, count(*) AS n FROM t GROUP BY code ORDER BY code",
+    "SELECT max(view) AS a, min(text) AS b FROM t", "SELECT pair, pair AS again FROM t ORDER BY id DESC LIMIT 9", "SELECT count(*) AS n FROM t", "SELECT 1 AS one FROM t LIMIT 3",
+    "SELECT a.id, b.text FROM t a JOIN t b ON a.id = b.id2 WHERE a.flag ORDER BY a.id, b.id", "SELECT id FROM t UNION ALL SELECT id2 FROM t ORDER BY 1",
+    "SELECT t.id FROM t WHERE t.id IN (SELECT id2 FROM t WHERE code = 'a') ORDER BY 1", "WITH w AS (SELECT * FROM t) SELECT x.view, y.flag FROM w x, w y WHERE x.id = y.id + 1 ORDER BY x.id",
+    "SELECT * FROM t ORDER BY id", "SELECT id, sum(id2) OVER (ORDER BY id) AS s FROM t ORDER BY id", "SELECT DISTINCT flag, code FROM t ORDER BY 1, 2 NULLS LAST",
+]
+
+
+@pytest.mark.parametrize("query", QUERIES)
+def test_queries_give_the_same_rows_as_over_a_registered_table(query):
+    table = _wide()
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as registered, qe.Session(runtime) as session:
+        registered.register("t", table)
+        want = pa.table(registered.sql(query).collect())
+        for source in (table, table.to_reader()):
+            assert pa.table(session.sql(query, tables={"t": source}).collect()).equals(want)
+
+
+def test_a_reader_runs_once_and_the_table_is_let_go():
+    table = _wide()
+    alive = weakref.ref(table)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        once = session.from_arrow(table.to_reader()).select("id")
+        assert pa.table(once.collect()).num_rows == table.num_rows
+        with pytest.raises(ValueError, match="stream input has already been executed"):
+            once.collect()
+        result = session.from_arrow(table).select("id").limit(5).collect()
+        never = session.from_arrow(table).select("text")
+        del table, once
+        assert pa.table(result)["id"].to_pylist() == [3, 4, 5, 6, 7]
+        del result, never
+        gc.collect()
+        assert alive() is None
+    assert runtime.stats()["working_live_bytes"] == runtime.stats()["held_bytes"] == 0
+
+
+def test_errors_of_a_producer_keep_their_type():
+    class Broken(Exception):
+        pass
+
+    def batches():
+        yield pa.record_batch({"a": [1], "b": ["x"]})
+        raise Broken("no more")
+
+    schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        with pytest.raises(Exception, match="no more"):
+            session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches())).select("a").collect()
+    assert runtime.stats()["working_live_bytes"] == 0

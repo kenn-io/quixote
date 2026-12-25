@@ -5,6 +5,7 @@
 #include "interchange/internal.h"
 #include "c_producer.h"
 #include "failing_new.h"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -260,6 +261,60 @@ void Streams() {
   CHECK((static_cast<const unsigned char*>(first.children[0]->buffers[0])[0] & 2) == 0);
   schema.release(&schema); first.release(&first); second.release(&second);
   CHECK(counts->arrays == 2);
+}
+
+// Only the chosen columns of a stream are imported. Each batch is given back once and as a whole.
+void SelectedColumns() {
+  using namespace quixote::detail::interop;
+  const Schema schema{{{"a", Type::Int64, false}, {"b", Type::Int64, true}, {"c", Type::Int64, false}}, {}};
+  const auto table = Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}, {{}, 4}, {5, 6}}), FixtureBatch(schema, {{7}, {8}, {9}})});
+  const auto open = [&](std::vector<size_t> columns) {
+    ArrowArrayStream stream{};
+    ExportTable(table, &stream);
+    const auto whole = ImportStream(&stream);
+    CHECK(HasColumns(*whole));
+    const auto part = SelectColumns(whole, columns);
+    // The first one has nothing left.
+    CHECK(!HasColumns(*whole) && !whole->Next());
+    return part;
+  };
+  const auto two = open({2, 1});
+  CHECK(two->schema() == (Schema{{schema.fields[2], schema.fields[1]}, {}}));
+  const auto first = two->Next(), second = two->Next();
+  CHECK(first && second && !two->Next() && first->schema() == two->schema());
+  const auto read = Table::FromBatches(two->schema(), {*first, *second});
+  CHECK(Values(read) == (std::vector<Cell>{5, 6, 9}) && Values(read, 1) == (std::vector<Cell>{{}, 4, 8}));
+  const auto none = open({});
+  CHECK(none->Next()->num_rows() == 2 && none->Next()->num_rows() == 1 && !none->Next());
+
+  for (const bool damaged : {false, true}) {
+    auto counts = std::make_shared<CCounts>();
+    ArrowArrayStream stream{};
+    ProduceStream(&stream, counts);
+    if (damaged) {
+      // A batch with fewer columns than the stream has said.
+      static int (*next)(ArrowArrayStream*, ArrowArray*);
+      next = std::exchange(stream.get_next, [](ArrowArrayStream* from, ArrowArray* out) {
+        const auto status = next(from, out);
+        if (out->release) out->n_children = 0;
+        return status;
+      });
+    }
+    const auto source = SelectColumns(ImportStream(&stream), std::array<size_t, 1>{0});
+    bool rejected = false;
+    int batches = 0;
+    try { while (source->Next()) ++batches; }
+    catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+    CHECK(rejected == damaged && batches == (damaged ? 0 : 2));
+    CHECK(counts->arrays == (damaged ? 1 : 2) && counts->streams == 1);
+  }
+  // A cancel before the first read releases the stream at once.
+  auto counts = std::make_shared<CCounts>();
+  ArrowArrayStream stream{};
+  ProduceStream(&stream, counts);
+  const auto source = SelectColumns(ImportStream(&stream), std::array<size_t, 1>{0});
+  source->RequestCancel();
+  CHECK(counts->streams == 1 && counts->pulls == 0);
 }
 
 void PrimitiveAndEmpty() {
@@ -1343,7 +1398,7 @@ int main() {
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
   converted::MapDictionaryKeyNullability();
-  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); LimitReleasesForeignInputOutsidePublication(); }

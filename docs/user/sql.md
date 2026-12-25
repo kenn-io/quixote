@@ -31,7 +31,8 @@ creating a separate runtime. Pass `primary_key=[...]` to
 [declare the table's key](#declare-a-primary-key).
 
 To use a source for one statement only, pass `tables={"name": source}` to
-`sql()` or `execute()`.
+`sql()` or `execute()`. From an Arrow table or stream, the statement then takes
+only the columns that it needs.
 
 ## Query Polars and Arrow variables directly
 

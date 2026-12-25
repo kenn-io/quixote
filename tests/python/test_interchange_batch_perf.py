@@ -43,7 +43,7 @@ def test_descending_interior_offset_in_unaligned_slice(large, nested):
 
 @pytest.mark.parametrize("kind", ["text", "list", "struct"])
 @pytest.mark.parametrize("source", ["table", "reader"])
-def test_offsets_are_checked_in_columns_that_a_query_leaves_out(kind, source):
+def test_offsets_are_checked_in_all_columns_of_a_registered_table(kind, source):
     """A query takes the batches of a table without another check, so none with bad offsets may get into one."""
     offsets = pa.py_buffer(struct.pack("=4i", 0, 3, 2, 4))
     text = pa.Array.from_buffers(pa.string(), 3, [None, offsets, pa.py_buffer(b"abcd")])
@@ -53,8 +53,7 @@ def test_offsets_are_checked_in_columns_that_a_query_leaves_out(kind, source):
     table = pa.Table.from_batches([good, pa.record_batch({"k": [4, 5, 6], "bad": column})])
     with make_runtime() as runtime, qe.Session(runtime) as session:
         with pytest.raises(ValueError, match="descending"):
-            query = session.from_arrow(table if source == "table" else table.to_reader())
-            query.select("k").collect()
+            session.register("t", table if source == "table" else table.to_reader())
     assert runtime.stats()["working_live_bytes"] == 0
 
 
