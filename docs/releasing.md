@@ -137,8 +137,7 @@ to their executed modules. `SHA256SUMS` covers every supplied file.
 Keep the original cohort unchanged and reassemble from exact producer inputs. Do
 not relabel a previous source or binary as newly qualified. The November 11
 local C71/C72 kit remains historical evidence with its original source scope.
-The ledger records the current hosted cohort and handoff rehearsal. Merging
-source changes does not approve a release or publish a package.
+Merging source changes does not approve a release or publish a package.
 
 Review the advertised workflows against these installed checks before handoff,
 using the candidate's own sources and receipts. Finding a test in the checkout

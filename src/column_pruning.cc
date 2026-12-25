@@ -4,7 +4,9 @@
 #include "scan_predicate.h"
 #include "window.h"
 #include "iterate.h"
+#include "host_aggregate.h"
 #include "host_function.h"
+#include "timeseries/window_join.h"
 #include <algorithm>
 #include <cstdint>
 #include <set>
@@ -33,12 +35,13 @@ bool WindowFunctionHasInput(Op op) {
   return op != Op::RowNumber && op != Op::Rank && op != Op::DenseRank && op != Op::CountRows;
 }
 
-enum class StageKind { SingleRow, Window, Call, Sort, Limit, Aggregate, Project };
+enum class StageKind { SingleRow, Window, Call, HostGroups, Sort, Limit, Aggregate, Project };
 
 StageKind Classify(const BoundPlan& stage) {
   if (stage.single_row) return StageKind::SingleRow;
   if (stage.window) return StageKind::Window;
   if (stage.call) return StageKind::Call;
+  if (stage.host_groups) return StageKind::HostGroups;
   if (!stage.order.empty()) return StageKind::Sort;
   if (stage.row_limit) return StageKind::Limit;
   if (stage.aggregate) return StageKind::Aggregate;
@@ -129,6 +132,18 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
       for (size_t i = 0; i < call.pass_through.size(); ++i)
         if (kept[i]) in[call.pass_through[i]] = 1;
       if (kept.back()) CollectRefs(call.arguments.values, in);
+      break;
+    }
+    case StageKind::HostGroups: {
+      // The planner asks for no aggregate that nobody reads.
+      kept.assign(kept.size(), 1);
+      const auto& step = *stage.host_groups;
+      CollectRefs(step.groups.keys, in);
+      CollectRefs(step.groups.values, in);
+      for (const auto& call : step.calls) {
+        CollectRefs(call.arguments.values, in);
+        CollectRefs(call.arguments.predicates, in);
+      }
       break;
     }
     case StageKind::Aggregate: {
@@ -516,6 +531,22 @@ std::shared_ptr<const BoundPlan> RewriteStage(const BoundPlan& stage,
     return out;
   }
 
+  if (kind == StageKind::HostGroups) {
+    actual_out = wanted_out;
+    auto out = std::make_shared<BoundPlan>(stage);
+    out->upstream = std::move(pruned_upstream);
+    auto step = std::make_shared<HostGroupPlan>(*stage.host_groups);
+    const auto remap_all = [&](auto& exprs) { for (auto& expr : exprs) expr = remap(expr); };
+    remap_all(step->groups.keys);
+    remap_all(step->groups.values);
+    for (auto& call : step->calls) {
+      remap_all(call.arguments.values);
+      remap_all(call.arguments.predicates);
+    }
+    out->host_groups = std::move(step);
+    return out;
+  }
+
   if (kind == StageKind::Aggregate) {
     actual_out = wanted_out;
     auto out = std::make_shared<BoundPlan>();
@@ -619,6 +650,7 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
       new_join->asof = join.asof;
       new_join->asof->left_time = lmap.slots[join.asof->left_time];
       new_join->asof->right_time = rmap.slots[join.asof->right_time];
+      if (join.asof->aggregates) new_join->asof->aggregates = KeepAggregates(*join.asof->aggregates, rmap.cols);
     }
 
     if (!join.combined.fields.empty()) {
