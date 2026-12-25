@@ -87,6 +87,8 @@ class FooterColumns {
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
+  // Whether the file ends with this footer, byte for byte.
+  bool IsFooterOf(const File&) const;
   const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
@@ -96,6 +98,13 @@ class FooterColumns {
   ColumnIndexes Indexes(size_t column, size_t group) const;
   // The leaves of a nested column.
   std::vector<ColumnRange> Nested(size_t column, size_t group) const;
+  // The size of a column in a row group, with its leaves. The number of data pages is a guess from the size if the
+  // writer does not say.
+  struct Extent {
+    double compressed = 0, plain = 0, pages = 1;
+    double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
+  };
+  Extent ExtentOf(size_t column, size_t group) const;
 
  private:
   struct Column {
@@ -172,6 +181,7 @@ class FooterReader {
 struct TableFile {
   std::string_view name;  // for errors
   const std::map<std::string, Value>* values;  // see ParquetFile
+  const ParquetFieldIds* field_ids = nullptr;  // there too
 };
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
                                         const std::shared_ptr<MemoryLedger>&, const Share& = {},

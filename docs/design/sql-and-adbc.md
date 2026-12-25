@@ -171,9 +171,19 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   the call is never folded, pushed down, copied or pruned as an expression. Every other
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
   can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
+- **Host aggregates** (`Session::RegisterAggregate`): the parser marks calls of registered names, so
+  every rule for aggregates in a statement holds for them. A `GROUP BY` with such a call is a plan step
+  of its own (`src/host_aggregate.cc`), and no rewrite moves across it. The ordinary grouping has many
+  special paths, and each of them would have to know about states that only the host can read. Quixote
+  owns one state for each group. Threads group their rows apart from each other, then merge. With more
+  groups than threads, each thread merges one part of them from all sources, and a state that only one
+  thread has goes over as it is. With fewer groups, threads merge the states of a group two at a time.
+  States stay in memory, so at the memory limit the query ends.
 - **Host table functions** (`Session::RegisterTableFunction`): kept in the same snapshot, in
-  a map of their own. `table_functions.cc` evaluates the arguments of a call in `FROM` to
-  literals of the declared types, and `CallTableFunction` asks the host for a `Query`. It
+  a map of their own. `table_functions.cc` puts the arguments of a call in `FROM`, by position
+  or by name, into the order of the declaration and evaluates them to literals of the declared
+  types. Nothing stands for an argument that the call leaves out, which is not the same as NULL.
+  `CallTableFunction` asks the host for a `Query`. It
   shares `StatementState::host_tables` with host catalogs, by the function's name and the
   exact values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
   when the planner plans a part of the statement twice, and a call that is already running
@@ -210,6 +220,8 @@ Header split avoids circularity (`query.h` includes `runtime.h` and defines
   - `bool UnregisterCatalog(std::string_view name);`
   - `void RegisterFunction(std::string name, std::vector<Type> arguments, Type result, <function () -> shared_ptr<FunctionEvaluator>>);`
   - `bool UnregisterFunction(std::string_view name);`
+  - `void RegisterAggregate(std::string name, AggregateFunction function);`, whose types are in `quixote/aggregate_function.h`
+  - `bool UnregisterAggregate(std::string_view name);`
   - `void RegisterTableFunction(std::string name, TableFunction function);`, whose types are in `quixote/table_function.h`
   - `bool UnregisterTableFunction(std::string_view name);`
   - `std::vector<CatalogEntry> ListTables() const;`

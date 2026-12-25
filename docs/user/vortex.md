@@ -158,6 +158,4 @@ planning and Arrow export, and exclude file conversion and table registration.
 The [Vortex reference](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md)
 lists supported filters and shows
 [how to repeat the comparison](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md#compare-sql-speed-on-parquet-and-vortex).
-See the
-[development results](https://github.com/kenn-io/quixote/blob/main/docs/development-progress.md#vortex-scan-and-writer)
-for measurements and limitations.
+It also lists the [known gaps](https://github.com/kenn-io/quixote/blob/main/docs/vortex.md#known-gaps).

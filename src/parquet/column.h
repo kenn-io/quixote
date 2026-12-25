@@ -105,6 +105,9 @@ class ColumnReader {
   Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  // For text or binary data: as Read, but the rows that are not in `selection` have no bytes.
+  Column ReadSpread(uint32_t count, std::span<const uint32_t> selection,
+                    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare. The terms belong to the scan and apply to this
   // column for the whole row group, including dictionary-to-PLAIN changes.
   // With entry_filters the caller tests more conditions on the dictionary's
