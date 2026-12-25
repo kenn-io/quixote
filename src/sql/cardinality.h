@@ -16,6 +16,10 @@ struct QueryStats {
   bool has_parquet_probe = false;
   // Full-domain NDV per output column (std::nullopt when unknown or not asked for).
   std::vector<std::optional<double>> col_ndv;
+  // Of a grouping by several columns: how many it has, and which output columns are among them without statistics
+  // of their own. Their NDV is the number of groups, although many groups can agree in one of them.
+  size_t group_keys = 0;
+  std::vector<bool> is_group_key;
 };
 
 struct JoinCardEstimate {

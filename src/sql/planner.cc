@@ -1078,6 +1078,9 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
           auto pb = CoerceTo(st, BindExpr(st, f, leaves[i].columns, nullptr, nullptr, Type::Boolean),
                              Type::Boolean, f.pos);
           if (!IsNonThrowingBound(leaves[i].columns, pb.expr)) continue;
+          // It is tested on the pairs of the join again. On all rows of the table, a text for each row costs more
+          // than the join if the filter keeps most of them.
+          if (ComputesText(leaves[i].columns, pb.expr)) continue;
           f.follows = true;
           factors[i].push_back(std::move(f));
         }

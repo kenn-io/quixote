@@ -43,17 +43,29 @@ def test_a_condition_that_cannot_fail_leaves_the_join_order_free(session, name):
     assert pa.table(result)["n"].to_pylist() == [sum(map(bool, rows))]
 
 
-def test_a_free_join_order_still_compares_all_keys_early(session):
-    # Each row of a month meets the month before and the month after it. These two have shop and item in common,
-    # but no month, so a join of the two alone gives every pair of months.
+def test_groupings_that_agree_in_some_of_their_keys_do_not_meet_first(session):
+    # Each month meets the month before and the month after it. These two agree in shop and item, but nothing says
+    # which months they are, so a join of the two alone gives every pair of months.
     rows = [(f"shop {s}", f"item {i}", m, 1.0 + s + i + m) for s in range(2) for i in range(2) for m in range(4)]
-    session.register("months", session.from_arrow(pa.table(list(map(list, zip(*rows))), ["shop", "item", "month", "total"])).collect())
-    result = session.sql("""SELECT count(*) AS n FROM months a, months b, months c
+    session.register("months", session.from_arrow(pa.table(list(map(list, zip(*rows))), ["shop", "item", "month", "price"])).collect())
+    result = session.sql("""WITH m AS (SELECT shop, item, month, sum(price) AS total FROM months GROUP BY shop, item, month)
+        SELECT count(*) AS n FROM m a, m b, m c
         WHERE a.shop = b.shop AND a.item = b.item AND a.shop = c.shop AND a.item = c.item AND a.month = b.month + 1
           AND a.month = c.month - 1 AND abs(a.total - b.total) / c.total > 0""").collect(profile=True)
     joins = [op["rows_out"] for op in result.profile.operators if op["name"] == "HashJoin"]
     assert len(joins) == 2 and max(joins) <= len(rows)
     assert pa.table(result)["n"].to_pylist() == [2 * 2 * 2]
+
+
+def test_a_text_is_not_computed_for_a_whole_table_to_help_a_join(session):
+    # Every item passes the part of the OR that is about it alone. The join leaves few rows to compute a text for.
+    query = """SELECT count(*) AS n FROM items, shops WHERE items.item = shops.shop AND
+        ((left(items.code, 1) = '1' AND shops.size = 1) OR (left(items.code, 1) = '1' AND shops.size = 2))"""
+    result = session.sql(query).collect(profile=True)
+    assert pa.table(result)["n"].to_pylist() == [2]
+    join = next(op for op in result.profile.operators if op["name"] == "HashJoin")
+    assert not any(op["name"] == "Filter" and op["rows_in"] == 12 for op in result.profile.operators)
+    assert join["rows_in"] <= 12 + 7
 
 
 FAILS = {

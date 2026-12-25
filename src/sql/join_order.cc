@@ -32,6 +32,20 @@ bool IsNonThrowingBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
   });
 }
 
+bool ComputesText(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema sc;
+  sc.fields.reserve(cols.size());
+  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  const auto computes = [](const auto& self, const detail::BoundExpr& e) -> bool {
+    detail::CheckStack();
+    if (e.type.has_byte_offsets() && e.op != detail::Op::Column && e.op != detail::Op::Literal && e.op != detail::Op::TypedNull) return true;
+    return (e.left && self(self, *e.left)) || (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise)) ||
+           std::ranges::any_of(e.fields, [&](const auto& field) { return self(self, *field); });
+  };
+  const auto plan = detail::BindFilter(detail::BindInput(sc), expr);
+  return std::ranges::any_of(plan.predicates, [&](const auto& p) { return computes(computes, *p); });
+}
+
 bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& expr) {
   Schema sc;
   sc.fields.reserve(cols.size());
@@ -226,15 +240,17 @@ bool HasOverlapSet(const std::set<size_t>& a, const std::set<size_t>& b) {
   return false;
 }
 
-// Helper to look up schema-indexed col_ndv for a leaf's ColumnRef.
-std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
-  if (col_idx >= leaf.columns.size()) return std::nullopt;
-  const std::string& phys = leaf.columns[col_idx].physical;
+// Where the column of a leaf's ColumnRef is in the schema of its query, or SIZE_MAX.
+size_t LeafField(const Relation& leaf, size_t col_idx) {
+  if (col_idx >= leaf.columns.size()) return SIZE_MAX;
   const auto& fields = detail::QueryAccess::OutputSchema(leaf.query).fields;
-  for (size_t i = 0; i < fields.size() && i < stats.col_ndv.size(); ++i) {
-    if (fields[i].name == phys) return stats.col_ndv[i];
-  }
-  return std::nullopt;
+  const auto field = std::ranges::find(fields, leaf.columns[col_idx].physical, &Field::name);
+  return field == fields.end() ? SIZE_MAX : field - fields.begin();
+}
+
+std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  const auto field = LeafField(leaf, col_idx);
+  return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
 }
 
 // Preserves original FROM-clause connected left-deep join order when a multi-leaf
@@ -588,6 +604,30 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
     }
   }
 
+  // Pairs of groupings that a join compares by some of their keys and by nothing else. Many groups agree in these,
+  // or the others would not be keys, so each row can meet several on the other side.
+  std::vector<uint32_t> repeating(n <= 32 ? n : 0);
+  for (size_t a = 0; a < repeating.size(); ++a) {
+    for (size_t b = 0; b < n; ++b) {
+      const uint32_t in_a = uint32_t{1} << a, in_b = uint32_t{1} << b;
+      size_t keys = 0;
+      bool others = a == b || std::ranges::any_of(direct_eqs, [&](const auto& de) {
+        return (de.lhs_mask == in_a && de.rhs_mask == in_b) || (de.lhs_mask == in_b && de.rhs_mask == in_a);
+      });
+      for (const auto& ec : equiv_classes) {
+        if (others || !(ec.leaf_mask & in_a) || !(ec.leaf_mask & in_b)) continue;
+        for (const auto& m : ec.members) {
+          if (m.leaf != a && m.leaf != b) continue;
+          const auto& stats = leaf_stats[m.leaf];
+          const auto field = LeafField(leaves[m.leaf], m.col_idx);
+          others = others || field >= stats.is_group_key.size() || !stats.is_group_key[field];
+        }
+        ++keys;
+      }
+      if (!others && keys && keys < std::min(leaf_stats[a].group_keys, leaf_stats[b].group_keys)) repeating[a] |= in_b;
+    }
+  }
+
   // 4. Plan join tree: DPccp for N <= 12, cost-based greedy for N > 12.
   std::vector<JoinTreeNode> tree_nodes;
   int root_node = -1;
@@ -692,8 +732,7 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         double rows = 0.0;
         double base_rows = 0.0;
         double cost = std::numeric_limits<double>::infinity();
-        size_t guesses = 0;  // How many equalities of these joins have an effect that nobody knows,
-        size_t early = 0;    // and the sum of this over all of the joins.
+        size_t repeating = 0;  // How many of its joins are between two such groupings.
         bool has_parquet_probe = false;
       };
       std::vector<DpEntry> dp(num_masks);
@@ -746,23 +785,19 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
-        // The values of a key without statistics count as unique. Then one equality looks as good as four, but
-        // it can give many more rows. So between equal costs, the joins that compare more of these come first.
-        const size_t guesses = P.guesses + B.guesses + std::ranges::count_if(key_ndvs, [&](const auto& ndvs) {
-          return ndvs.first.value_or(P.base_rows) >= P.base_rows && ndvs.second.value_or(B.base_rows) >= B.base_rows;
-        });
-        const size_t early = P.early + B.early + guesses;
+        const size_t repeats = P.repeating + B.repeating +
+            (std::has_single_bit(g1) && std::has_single_bit(g2) && (repeating[std::countr_zero(g1)] & g2) ? 1 : 0);
         auto& dst = dp[probe_l | build_l];
         const bool tie = std::abs(total_cost - dst.cost) <= 1e-9 * total_cost;
-        if (!dst.valid || (tie ? early > dst.early : total_cost < dst.cost)) {
+        // The estimate takes each key for unique if nothing is known about it, and so misses these.
+        if (!dst.valid || (tie ? repeats < dst.repeating : total_cost < dst.cost)) {
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
           dst.rows = out_rows;
           dst.base_rows = est.base_rows;
           dst.cost = total_cost;
-          dst.guesses = guesses;
-          dst.early = early;
+          dst.repeating = repeats;
           dst.has_parquet_probe = P.has_parquet_probe;
         }
       };
