@@ -80,6 +80,7 @@ struct GroupScratch {
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
   std::pmr::vector<GroupHash> hashes;
+  // After AccumulateGroups, the group of each row that it grouped, in the order of the selection.
   std::pmr::vector<uint32_t> ids;
   std::pmr::vector<EntryStrings> entries;  // Of each key, if a scan has handed over a dictionary.
 };
@@ -170,6 +171,14 @@ class GroupState {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   void Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
            std::span<const uint32_t> hashes, std::span<uint32_t> ids);
+  uint32_t FindOrInsert(std::span<const int64_t> key, std::span<const uint8_t> valid, uint32_t hash) {
+    uint32_t id = 0;
+    Map(key, valid, {&hash, 1}, {&id, 1});
+    return id;
+  }
+  uint32_t FindOne(int64_t value, uint8_t valid) {
+    return FindOrInsert({&value, 1}, {&valid, 1}, HashNumericGroupKey(value, valid));
+  }
 #else
   uint32_t FindOne(int64_t value, uint8_t valid) {
     const auto hash = HashGroupKey(0, value, valid);
@@ -371,6 +380,9 @@ class GroupState {
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);
+  // Finds or adds the keys of these groups of `source`, and writes which group each of them is here. Unlike
+  // Merge, this leaves the aggregates to the caller. Neither state may hold its groups in a packed form.
+  void MapGroups(const GroupState& source, std::span<const uint32_t> rows, std::span<uint32_t> ids);
   void Reset();
   void DropLookup();
   // After DropLookup, while this context still owns the entire partition.

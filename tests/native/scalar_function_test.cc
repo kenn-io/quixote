@@ -1118,6 +1118,9 @@ void StatementsCanStoreResults() {
       {"CREATE OR REPLACE TABLE m AS SELECT id, @(x) AS x FROM t", kEveryX},
       {"UPDATE m SET x = @(x)", kEveryX},
       {"UPDATE m SET x = @(x) WHERE id > 3", {-2, 0, 3}},
+      // Each clause calls the function for its own rows only.
+      {"MERGE INTO m USING t ON m.id = t.id AND t.id > 4 WHEN MATCHED THEN UPDATE SET x = @(t.x) "
+       "WHEN NOT MATCHED AND t.id > 3 THEN INSERT VALUES (t.id + 10, @(t.x), 0)", {-2, 0, 3}},
   };
   ForEach(writes, [](const Write& c) {
     Fixture builtin, hosted;
@@ -1155,6 +1158,9 @@ const std::vector<Refused> kRefused{
     {"INSERT INTO m VALUES (7, @(CAST(-1 AS BIGINT)), 1)", "VALUES"},
     {"DELETE FROM m WHERE @(x) > 2", "WHERE"},
     {"UPDATE m SET g = 0 WHERE @(x) > 2", "WHERE"},
+    {"MERGE INTO m USING t ON m.id = @(t.x) WHEN MATCHED THEN DO NOTHING", "ON"},
+    {"MERGE INTO m USING (t JOIN t b ON t.id = @(b.x)) ON m.id = t.id WHEN MATCHED THEN DO NOTHING", "ON"},
+    {"MERGE INTO m USING t ON m.id = t.id WHEN MATCHED AND @(t.x) > 2 THEN DELETE", "WHEN"},
     // Arguments that do not exist yet right after FROM and WHERE.
     {"SELECT @(max(x)) FROM t", "aggregate"},
     {"SELECT @(row_number() OVER (ORDER BY id)) FROM t", "window"},

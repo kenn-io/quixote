@@ -203,6 +203,10 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
     case Op::InExprs:
       return IsNonThrowingScanExpr(*e.left) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
+    // Decimals of other scales can become too large.
+    case Op::IfElse:
+      return (e.type.id() != TypeId::Decimal128 || (e.right->type == e.type && e.otherwise->type == e.type)) &&
+             IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
     case Op::SimpleCase:
       return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.otherwise) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
@@ -374,13 +378,16 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
     auto& leaf = leaves_[size++];
     steps_[size_++] = Step::Leaf;
     leaf.invert = invert;
+    leaf.texts = {};
     if (auto range = BindIntegerRange(e, input, begin)) {
       leaf.op = Op::Between;
       leaf.range = *range;
       return true;
     }
     if (!e.left) return false;
-    auto* field = PhysicalColumn(e.left.get());
+    const bool equality = e.op == Op::Equal || e.op == Op::NotEqual;
+    const bool reversed = equality && e.left->op == Op::Literal && e.left->type.has_byte_offsets();
+    auto* field = PhysicalColumn((reversed ? e.right : e.left).get());
     if (field->op != Op::Column) return false;
     const auto& column = input[field->column];
     auto offset = column.offset + begin;
@@ -390,6 +397,20 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
       return true;
     }
     const auto& type = field->type;
+    if (type.has_byte_offsets()) {
+      const auto& text = reversed ? e.left : e.right;
+      if (equality ? text->op != Op::Literal : e.op != Op::IsIn || e.membership->strings.size() > 8) return false;
+      leaf.op = Op::Equal;
+      leaf.other = &column;
+      leaf.texts = equality ? std::span(&text->text, 1) : std::span(e.membership->strings);
+      leaf.invert ^= e.op == Op::NotEqual;
+      if (!equality && leaf.invert && e.membership->has_null) {
+        leaf.texts = {};
+        leaf.invert = false;
+      }
+      leaf.range = {nullptr, Validity(column), offset, 0, 0, 0};
+      return true;
+    }
     unsigned width = type.integer_bits() / 8;
     if (e.op == Op::IsIn) {
       if (!width || e.membership->integers.size() > 8) return false;
@@ -419,13 +440,66 @@ bool PredicateMask::Bind(const BoundExpr& expr, std::span<const Column> input, u
   return bind(bind, expr, false);
 }
 
+namespace {
+template <class Word>
+Word ReadWord(const char* from) {
+  Word word;
+  std::memcpy(&word, from, sizeof(word));
+  return word;
+}
+
+// Which of the texts at these offsets are this one. Its first and its last word can overlap, and are all of a
+// text of up to two. A text of another length is not read, and there is no branch for it.
+template <class Offset, class Word>
+uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count) noexcept {
+  const auto size = text.size(), last = size - sizeof(Word);
+  const auto head = ReadWord<Word>(text.data()), tail = ReadWord<Word>(text.data() + last);
+  uint64_t mask = 0;
+  auto start = LoadOffset<Offset>(offsets, 0);
+  for (unsigned i = 0; i < count; ++i) {
+    const auto end = LoadOffset<Offset>(offsets, i + 1);
+    const bool fits = static_cast<size_t>(end - start) == size;
+    const char* at = fits ? bytes + start : text.data();
+    bool same = fits & (ReadWord<Word>(at) == head) & (ReadWord<Word>(at + last) == tail);
+    if (size > 2 * sizeof(Word) && same) same = std::memcmp(at, text.data(), size) == 0;
+    mask |= uint64_t{same} << i;
+    start = end;
+  }
+  return mask;
+}
+
+template <class Offset>
+uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count) noexcept {
+  if (text.size() >= 8) return EqualTexts<Offset, uint64_t>(offsets, bytes, text, count);
+  if (text.size() >= 4) return EqualTexts<Offset, uint32_t>(offsets, bytes, text, count);
+  if (text.size() >= 2) return EqualTexts<Offset, uint16_t>(offsets, bytes, text, count);
+  if (text.size() == 1) return EqualTexts<Offset, uint8_t>(offsets, bytes, text, count);
+  uint64_t mask = 0;
+  for (unsigned i = 0; i < count; ++i)
+    mask |= uint64_t{LoadOffset<Offset>(offsets, i) == LoadOffset<Offset>(offsets, i + 1)} << i;
+  return mask;
+}
+}  // namespace
+
+uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count) const noexcept {
+  const auto* offsets = other->offsets.data() + first * other->offset_width;
+  const auto* bytes = reinterpret_cast<const char*>(other->values.data());
+  uint64_t matches = 0;
+  for (const auto& text : texts)
+    matches |= other->offset_width == 8 ? EqualTexts<int64_t>(offsets, bytes, text, count)
+                                        : EqualTexts<int32_t>(offsets, bytes, text, count);
+  return matches;
+}
+
 uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count) const noexcept {
   uint64_t valid = UINT64_MAX >> (64 - count);
   if (range.validity) valid &= ValidityMask(range.validity, range.offset + row, count);
   if (op == Op::IsNull || op == Op::IsNotNull)
     return (op == Op::IsNotNull) != invert ? valid : ~valid & (UINT64_MAX >> (64 - count));
   uint64_t matches = 0;
-  if (op == Op::Between || op == Op::IsIn) {
+  if (op == Op::Equal && !range.width) {
+    matches = Texts(range.offset + row, count);
+  } else if (op == Op::Between || op == Op::IsIn) {
     auto test = range;
     test.validity = nullptr;
     if (op == Op::Between) {

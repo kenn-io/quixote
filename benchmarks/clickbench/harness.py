@@ -12,6 +12,7 @@ from benchmarks import first_run as first_runs
 from benchmarks.clickbench.compare import compare_tables
 from benchmarks.clickbench.spec import CLICKBENCH_SPECS
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks.kept_queries import KeptQueries
 from benchmarks.tpch.cpus import Turns
 from benchmarks.tpch.harness import host_info, naming_failure, time_runs, warm_times
 
@@ -150,8 +151,12 @@ def time_queries(
     register = register or (lambda: None)
     if not first_run:
         register()
+    kept = KeptQueries.from_environment()
     for qid in selected:
         qname = f"Q{qid:02d}"
+        if qname in kept.records:
+            records.append(kept.records[qname])
+            continue
         failure = ""
         # A machine that is never quiet ends the run. Only a query's own failure may be recorded.
         with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
@@ -181,6 +186,7 @@ def time_queries(
         if not failure:
             records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times,
                             **({"turn": turn} if turn else {})})
+            kept.add(records[-1])
             print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
         else:
             records.append(
