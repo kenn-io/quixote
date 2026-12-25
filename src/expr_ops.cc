@@ -6,6 +6,7 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
+#include "runtime.h"
 #include "digest.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
@@ -559,7 +560,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     return result;
   }
   std::optional<RegexMatcher> regex;
-  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
+  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource(), query ? query->TableOf(expr.regex) : nullptr);
   const ShortStringSet short_set(expr);
   // Keep the origin and differences wide enough for both signed and unsigned
   // 64-bit keys. Only the final bit index is restricted to the word.
@@ -574,7 +575,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   const auto search = NativeByteSearch();
   const auto count_utf8 = expr.op == Op::Length || expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
-  const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
+  const bool ignore_case = expr.op == Op::Like && expr.value;
+  const auto any_case_search = ignore_case ? NativeLiteralSearch(true) : nullptr;
+  const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text, ignore_case) : LikeLiterals{};
   const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos || expr.op == Op::Replace
                                   ? NativeLiteralSearch() : nullptr;
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
@@ -1054,8 +1057,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Contains: out.values[row] = ContainsString(text_at(row), expr.text, search); break;
         case Op::Like: {
           const auto text = text_at(row);
-          out.values[row] = literal_search ? literals.Matches(text, literal_search)
-                                           : LikeString(text, expr.text, search);
+          if (ignore_case)
+            out.values[row] = literal_search ? literals.MatchesIgnoringCase(text, any_case_search) : ILikeString(text, expr.text);
+          else
+            out.values[row] = literal_search ? literals.Matches(text, literal_search) : LikeString(text, expr.text, search);
           break;
         }
         case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;
