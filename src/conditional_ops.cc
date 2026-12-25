@@ -342,8 +342,8 @@ QUIXOTE_OWN_FRAME size_t RowsOfArms(const BoundExpr& expr, const KernelScratch& 
     if (!size) {
       bits.resize((kMostArms + 1) * words);
       std::fill_n(bits.data(), words, selection ? 0 : -1);
-      if (selection) for (const auto row : *selection) bits[row / 64] |= int64_t{1} << (row % 64);
-      else if (count % 64) bits[words - 1] = (int64_t{1} << (count % 64)) - 1;
+      if (selection) for (const auto row : *selection) bits[row / 64] |= static_cast<int64_t>(uint64_t{1} << (row % 64));
+      else if (count % 64) bits[words - 1] = static_cast<int64_t>((uint64_t{1} << (count % 64)) - 1);
     }
     auto *taken = bits.data() + size * words, *open = taken + words;
     uint64_t left = 0;
