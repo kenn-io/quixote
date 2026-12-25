@@ -109,18 +109,29 @@ def test_joins_top_k_and_limits(session):
             assert ask(session, query.format(file))[0].equals(ask(session, query.format("memory"))[0]), (query, file)
 
 
-def test_threads_that_split_a_row_group(tmp_path):
-    rows = 400_000
-    table = pa.table({"seq": pa.array(range(rows), pa.int64()), "other": pa.array(range(rows), pa.int32()),
-                      "value": pa.array([i * 7919 % 1000 for i in range(rows)], pa.int64())})
+@pytest.mark.parametrize("index", [False, True])
+def test_threads_that_split_a_settled_row_group(tmp_path, index):
+    # Threads share only row groups of more than 65,536 rows. The filter on `seq` cuts through the first one and holds in all
+    # of the second one. If it held in both, the scan would never see it.
+    group = 70_000
+    table = pa.table({"seq": pa.array(range(2 * group), pa.int64()), "other": pa.array(range(2 * group), pa.int32()),
+                      "value": pa.array([i * 7919 % 1000 for i in range(2 * group)], pa.int64())})
+    path = tmp_path / "t.parquet"
+    pq.write_table(table, path, row_group_size=group, write_page_index=index, use_dictionary=False)
     with make_runtime(cpu_threads=4, io_threads=2) as runtime, qe.Session(runtime) as session:
-        for index in (False, True):
-            path = tmp_path / f"{index}.parquet"
-            pq.write_table(table, path, row_group_size=rows, write_page_index=index)
-            session.register("t", path)
-            for where, first in (("seq >= 0", 0), ("seq >= 0 AND other >= 250001", 250_001), ("seq < 400000 AND value < 1000 AND other > 9", 10)):
-                answer, _ = ask(session, f"SELECT count(*) AS n, sum(value) AS v FROM t WHERE {where}", 4)
-                assert answer.to_pylist() == [{"n": rows - first, "v": sum(table["value"][first:].to_pylist())}], (where, index)
+        session.register("t", path)
+        def run(where):
+            result = session.sql(f"SELECT count(*) AS n, sum(value) AS v FROM t WHERE {where}").collect(profile=True, max_contexts=4)
+            pages = sum(op["pages_total"] - op["pages_pruned"] for op in result.profile.operators if op["name"] == "ParquetScan")
+            return pa.table(result).to_pylist(), pages, sum(span["name"] == "ParquetScan.RowRange" for span in result.profile.spans)
+        for where, first in (("seq >= 20000", 20_000), ("seq >= 20000 AND other >= 100001", 100_001)):
+            answer, pages, ranges = run(where)
+            assert answer == [{"n": 2 * group - first, "v": sum(table["value"][first:].to_pylist())}]
+            assert ranges > 1
+            # The statistics prove nothing about `seq + 0`, so it is read everywhere.
+            assert pages < run(where.replace("seq", "seq + 0"))[1]
+        # The second row group alone is left, and there `seq` costs no page at all.
+        assert pages == run("other >= 100001")[1]
 
 
 def test_only_the_edges_of_a_range_are_read(session):
