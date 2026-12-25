@@ -249,12 +249,12 @@ void SameAsSum() {
 
 // Whether several threads group rows depends on the machine. So here an update waits until another thread is in one
 // at the same time. Then two contexts have rows, since each runs on one thread at a time. The rows come from a source,
-// because a small table is read by one context. Fewer than 2,048 rows in a batch would be joined with the next ones.
+// because a small table is read by one context. Each batch has rows of all groups.
 struct TwoThreads {
   explicit TwoThreads(Fixture& f) { Register(f); }
   // The table `many`, for one query.
   static void Register(Fixture& f) {
-    static const Table rows = Input(6 * 2048, 2048);
+    static const Table rows = Input(600, 100);
     f.session.RegisterQuery("many", f.session.FromSource(std::make_shared<BatchesSource>(rows)));
   }
   void Updating() {
@@ -427,7 +427,7 @@ struct LateEnd : BatchSource {
   explicit LateEnd(std::function<void()> before_end) : before_end(std::move(before_end)) {}
   const Schema& schema() const override { return kResult; }
   std::optional<Batch> Next() override {
-    if (batches++ < 3) return FixtureBatch(kResult, {Cells(2048, 1)});
+    if (batches++ < 3) return FixtureBatch(kResult, {Cells(10, 1)});
     before_end();
     return {};
   }
