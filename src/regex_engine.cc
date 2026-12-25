@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
-#include <limits>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -127,14 +126,18 @@ struct SymbolSet {
   }
   size_t ConsumeRun(std::string_view text, size_t pos) const { return Run<false>(text, pos); }
   // Whether a run from here on ends with the text.
-  bool ConsumesRest(std::string_view text, size_t pos) const { return Run<true>(text, pos) == text.size(); }
+  bool ConsumesRest(std::string_view text, size_t pos, int blocks_from) const {
+    return Run<true>(text, pos, blocks_from) == text.size();
+  }
 
  private:
   // The end of the run. If only a run up to the end of the text is of use, `rest`, it may return any other place.
   template <bool rest>
-  size_t Run(std::string_view text, size_t pos) const {
-    // A few characters that are not ASCII are decoded one by one. For more of them it pays to look at whole blocks.
-    [[maybe_unused]] int few = rest && all_non_ascii && excluded_ascii > 0 ? 4 : std::numeric_limits<int>::max();
+  size_t Run(std::string_view text, size_t pos, [[maybe_unused]] int blocks_from = 0) const {
+    // The first few characters that are not ASCII are decoded one by one. For more of them it pays to look at whole
+    // blocks, but these cannot tell one such character from another. Zero stands for never.
+    [[maybe_unused]] int until_blocks = rest && all_non_ascii && excluded_ascii > 0 ? blocks_from : 0;
+    [[maybe_unused]] const auto blocks_begin = [&] { return until_blocks && !--until_blocks; };
     [[maybe_unused]] const auto check_blocks = [&] {
       return ValidUtf8Without(static_cast<uint8_t>(excluded_ascii), reinterpret_cast<const uint8_t*>(text.data()), pos, text.size())
           ? text.size() : pos;
@@ -164,7 +167,7 @@ struct SymbolSet {
           pos += std::countr_zero(mask);
           if (text[pos] == excluded_ascii) return pos;
           do {
-            if constexpr (rest) if (!few--) return check_blocks();
+            if constexpr (rest) if (blocks_begin()) return check_blocks();
             if (!Consume(text, pos)) return pos;
           } while (pos < text.size() && static_cast<unsigned char>(text[pos]) >= 128);
         }
@@ -182,7 +185,7 @@ struct SymbolSet {
         const auto stops = (word | ((diff - ones) & ~diff)) & (ones << 7);
         pos += std::countr_zero(stops) / 8;
         if (!stops) continue;
-        if constexpr (rest) if (static_cast<unsigned char>(text[pos]) >= 128 && !few--) return check_blocks();
+        if constexpr (rest) if (static_cast<unsigned char>(text[pos]) >= 128 && blocks_begin()) return check_blocks();
         if (!Consume(text, pos)) return pos;
       }
     }
@@ -245,6 +248,8 @@ struct RegexProgram {
   // The bytes that can begin a match. Unset if a match can be empty.
   std::optional<std::array<bool, 256>> first_bytes;
   std::optional<DelimitedCapture> delimited;
+  // The first character that is not ASCII from which on whole blocks are checked, counted from one, or zero for never.
+  int blocks_from = 0;
   std::vector<Inst> code;
   std::vector<SymbolSet> symbols;
   // >= 0: disjoint ASCII exit Consume pc; -1: End(0) tail loop; -2: not a fast loop.
@@ -707,7 +712,7 @@ std::string_view MatchDelimited(const RegexProgram& program, std::string_view te
   pos = program.symbols[plan.field].ConsumeRun(text, pos);
   if (pos == begin || pos == text.size() || text[pos] != plan.delimiter) return {};
   const size_t end = pos;
-  if (!program.symbols[plan.tail].ConsumesRest(text, end + 1)) return {};
+  if (!program.symbols[plan.tail].ConsumesRest(text, end + 1, program.blocks_from)) return {};
   // A greedy optional prefix must leave at least one character for the field.
   if (end - begin > plan.field_prefix.size() && StartsWithLiteral(text.substr(begin), plan.field_prefix))
     begin += plan.field_prefix.size();
@@ -765,8 +770,9 @@ constexpr size_t stride = 128;
 }
 
 std::shared_ptr<const RegexProgram> CompileRegex(std::string_view pattern,
-                                                 std::optional<std::string_view> replacement) {
+                                                 std::optional<std::string_view> replacement, int decoded_first) {
   auto program = std::make_shared<RegexProgram>();
+  program->blocks_from = Utf8BlocksAreFast() ? decoded_first + 1 : 0;
   Compiler(pattern, *program).Run(replacement);
   return program;
 }
