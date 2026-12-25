@@ -134,6 +134,14 @@ def test_sql_list_and_struct_value_errors(session, sql, error, message):
         session.sql(sql).collect()
 
 
+def test_a_struct_with_two_names_that_differ_in_case(session):
+    session.register("twice", pa.table({"s": pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], ["a", "A"])}))
+    assert pa.table(session.sql("SELECT [s, s] AS v FROM twice").collect())["v"].chunk(0).values.field(1).to_pylist() == [2, 2]
+    for sql in ("SELECT [s, {'b': 3}] FROM twice", "SELECT coalesce(s, {'a': 3}) FROM twice", "SELECT s FROM twice UNION ALL SELECT {'b': 3}"):
+        with pytest.raises(TypeError, match="two fields of the struct have the name 'A'"):
+            session.sql(sql)
+
+
 def test_maps_find_a_common_type_in_any_order(session):
     kinds = {"a": pa.decimal128(38, 0), "b": pa.decimal128(38, 38), "c": pa.float64()}
     session.register("numbers", pa.table({name: pa.array([None if name != "c" else [("k", 1.5)]], pa.map_(pa.string(), kind)) for name, kind in kinds.items()}))

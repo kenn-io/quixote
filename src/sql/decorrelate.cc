@@ -1403,6 +1403,7 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     std::vector<std::pair<std::string, std::vector<Shaped>>> fields;
     std::unordered_map<std::string, size_t> places;
     for (const auto* v : typed) {
+      RequireDistinctFields(v->type, pos);
       for (const auto& field : v->type.fields()) {
         const auto place = places.try_emplace(detail::FoldAscii(field.name), fields.size());
         if (place.second) fields.push_back({field.name, {}});

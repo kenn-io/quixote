@@ -155,18 +155,22 @@ CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
     return CellAt(type.fields().front().type, v.column->children->columns[0], StringOffset(*v.column, row) + i);
   return CellAt(type.fields()[i].type, v.column->children->columns[i], row);
 }
-bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
+bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b, StopCheck* stop) {
+  if (stop) stop->Add(64);  // about as much work
   if (!a.valid || !b.valid) return a.valid == b.valid;
   if (type.is_nested()) {
     const auto n = type.has_list_offsets() ? ListSize(a.nested) : type.fields().size();
     if (type.has_list_offsets() && n != ListSize(b.nested)) return false;
     for (uint64_t i = 0; i < n; ++i) {
       if (!CellsEqual(type.fields()[type.has_list_offsets() ? 0 : i].type,
-                      ChildAt(type, a.nested, i), ChildAt(type, b.nested, i))) return false;
+                      ChildAt(type, a.nested, i), ChildAt(type, b.nested, i), stop)) return false;
     }
     return true;
   }
-  if (type.has_byte_offsets()) return a.text == b.text;
+  if (type.has_byte_offsets()) {
+    if (stop && a.text.size() == b.text.size()) stop->Add(a.text.size());
+    return a.text == b.text;
+  }
   if (type.is_floating()) return !FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
   return a.number == b.number;
 }
@@ -679,7 +683,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       if (valid && !failed) {
         const auto& type = expr.left->type;
         if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
-          value = {true, CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row)) == (expr.op == Op::Equal)};
+          value = {true, CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row), &stop) == (expr.op == Op::Equal)};
         } else {
           const int order = CompareCells(type, CellAt(type, a, row), CellAt(type, b, row), &stop);
           value = {true, expr.op == Op::Less ? order < 0 : order <= 0};
@@ -731,7 +735,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
           if (n) {
             const auto needle = CellAt(expr.right->type,b,row);
             for (uint64_t i = 0; i < n; ++i) {
-              if (CellsEqual(type.fields().front().type, ChildAt(type, v, i), needle)) { value.number = 1; break; }
+              if (CellsEqual(type.fields().front().type, ChildAt(type, v, i), needle, &stop)) { value.number = 1; break; }
             }
           }
         }
@@ -739,7 +743,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         failed = error(b);
         if (!failed) {
           const auto right = CellAt(type,b,row);
-          const bool equal = right.valid && CellsEqual(type,left,right);
+          const bool equal = right.valid && CellsEqual(type, left, right, &stop);
           value = equal ? CellValue{} : left;  // NullIf
         }
       }

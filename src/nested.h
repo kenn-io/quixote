@@ -39,7 +39,7 @@ CellValue DecodeCell(const Type&, std::string_view);
 inline bool ComparesNested(const BoundExpr& e) {
   return (e.op == Op::Equal || e.op == Op::NotEqual || e.op == Op::Less || e.op == Op::LessEqual) && e.left->type.is_nested();
 }
-bool CellsEqual(const Type&, const CellValue&, const CellValue&);
+bool CellsEqual(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
 // Which one goes first, as a negative or positive number or zero, in the order of the keys in nested_key.h.
 int CompareCells(const Type&, const CellValue&, const CellValue&, StopCheck* stop = nullptr);
 // `query` as in CopyRuns.

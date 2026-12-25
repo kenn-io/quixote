@@ -249,12 +249,13 @@ void StopWithTheirQuery() {
       CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
       // Both have looked for a cancel before there is one. So they can notice it only within the list.
       const NestedOrder order(type, list, list, std::pmr::get_default_resource(), &query);
-      StopCheck stop(&query, "comparison cancelled"), text_stop(&query, "comparison cancelled");
+      StopCheck stop(&query, "comparison cancelled"), text_stop(&query, "comparison cancelled"), equal_stop(&query, "comparison cancelled");
       const auto long_cell = CellAt(type, long_vector, 0);
       const NestedOrder text_order(texts_type, text_list, text_list, std::pmr::get_default_resource(), &query);
       const auto text_cell = CellAt(texts_type, text_vector, 0);
       CHECK(order.Compare(0, 0) == 0 && CompareCells(type, long_cell, long_cell, &stop) == 0);
       CHECK(text_order.Compare(0, 0) == 0 && CompareCells(texts_type, text_cell, text_cell, &text_stop) == 0);
+      CHECK(CellsEqual(type, long_cell, long_cell, &equal_stop));
       const std::function<void()> calls[]{
           // The cancel comes when the key is read.
           [&] {
@@ -270,6 +271,7 @@ void StopWithTheirQuery() {
           [&] { CompareCells(type, long_cell, long_cell, &stop); },
           [&] { text_order.Compare(0, 0); },
           [&] { CompareCells(texts_type, text_cell, text_cell, &text_stop); },
+          [&] { CellsEqual(type, long_cell, long_cell, &equal_stop); },
       };
       for (const auto& call : calls) {
         try {
@@ -285,7 +287,7 @@ void StopWithTheirQuery() {
     } catch (const EngineError& error) {
       stopped += error.code() == ErrorCode::Cancelled;
     }
-    CHECK(stopped == 9);
+    CHECK(stopped == 10);
   }
 }
 
