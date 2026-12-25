@@ -442,6 +442,9 @@ bool Column::ChargedTo(const QueryBudget& budget) const {
   return values.ChargedTo(budget) && validity.ChargedTo(budget) && offsets.ChargedTo(budget) &&
          (!children || std::ranges::all_of(children->columns, [&](const Column& c) { return c.ChargedTo(budget); }));
 }
+bool IsForeign(const Batch& batch, const QueryBudget& budget) {
+  return !std::ranges::all_of(Columns(batch), [&](const Column& c) { return c.ChargedTo(budget); });
+}
 void RequireCanonicalBatch(const Batch& batch) {
   for (const auto& column : Columns(batch))
     if (column.value_width)

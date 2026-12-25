@@ -796,9 +796,8 @@ class ColumnEncoder {
     return encoding;
   }
 
-  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression) {
-    if (compression == ParquetCompression::Uncompressed) return page.size();
-    return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
+  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression, Bytes& output) {
+    return std::min(page.size(), compressor_.Encode(compression, page, output).size());
   }
 
   // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
@@ -812,14 +811,20 @@ class ColumnEncoder {
     const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
     bool use = false;
     try {
-      Bytes deltas(raw_.get_allocator());
+      // The comparison must not make the write fail, also not after it has succeeded. How large a buffer gets that has to
+      // grow depends on what it held before, and on the standard library. So the comparison has its own ones, which are
+      // gone before the page needs memory, and those of the page grow as if nothing had been compared.
+      Bytes deltas(raw_.get_allocator()), trial(raw_.get_allocator());
       use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
       if (use && compression != ParquetCompression::Uncompressed) {
         const auto share = double(deltas.size()) / raw_.size();
         const auto few = std::min<size_t>(raw_.size(), 4096);
-        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression)) / few;
+        trial.reserve(few + few / 4);  // Enough for each codec.
+        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression, trial)) / few;
         if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
-          use = worth(CompressedSize(deltas, compression), CompressedSize(raw_, compression));
+          const auto coded = CompressedSize(deltas, compression, trial);
+          Bytes(trial.get_allocator()).swap(trial);
+          use = worth(coded, CompressedSize(raw_, compression, encoded_));
           use_deltas_ = use;
           delta_share_ = share;
           plain_sample_ = sample;
@@ -831,8 +836,7 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
-      // Buffers for a small sample are in the way of those for the whole page, which it needs now.
-      Bytes(encoded_.get_allocator()).swap(encoded_);
+      // What the codec keeps from a small sample is in the way of what it needs for the whole page now.
       compressor_.Release();
     }
     if (!use_deltas_) use_deltas_ = use;

@@ -73,44 +73,58 @@ class Writer final : public QuerySink {
   }
 
   InvokeResult Write(QueryState& query, std::size_t index) override {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (in_flight_) return InvokeResult::Waiting;
     if (pending_) {
       in_flight_ = true;
-      query.StartIO(index, [this, &query, batch = std::move(*pending_)] {
+      auto batch = *std::exchange(pending_, std::nullopt);
+      // A query that has ended drops the batch at once. That can run host code.
+      lock.unlock();
+      query.StartIO(index, [this, &query, batch = std::move(batch)] {
         if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
         sink_.Push(batch);
         if (auto* op = ProfileScope::Current()) op->Output(batch.num_rows());
         Done(query);
       });
-      pending_.reset();
       query.Wake();
       return InvokeResult::Waiting;
     }
     if (!finished_) return InvokeResult::Waiting;
     if (published_) return InvokeResult::Finished;
     in_flight_ = true;
-    // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
-    query.StartPublish(index, [this, &query] {
-      if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
-      sink_.Close();
-      // Writing the footer can take a while; a cancellation or failure that
-      // arrived meanwhile must not publish. Only the rename itself remains.
-      if (IsCancelled() || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
-      output_.Publish();
-      query.MarkPublished();
-      {
-        std::lock_guard done(mutex_);
-        published_ = true;
-      }
-      Done(query);
-    });
+    if (!closed_) {
+      // Closing encodes the rows that Vortex still holds, so it runs beside work that a LIMIT cut off. The file must
+      // not appear before that work has ended.
+      query.StartIO(index, [this, &query] {
+        if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
+        sink_.Close();
+        if (query.IsLastTask()) return Publish(query);
+        {
+          std::lock_guard done(mutex_);
+          closed_ = true;
+        }
+        Done(query);
+      });
+    } else {
+      query.StartPublish(index, [this, &query] { Publish(query); });
+    }
     return InvokeResult::Waiting;
   }
 
   void RequestCancel() noexcept override { cancelled_ = true; }
 
  private:
+  // Closing can take a while; a cancellation or failure that arrived meanwhile must not publish.
+  void Publish(QueryState& query) {
+    if (IsCancelled() || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
+    output_.Publish();
+    query.MarkPublished();
+    {
+      std::lock_guard done(mutex_);
+      published_ = true;
+    }
+    Done(query);
+  }
   void Done(QueryState& query) {
     {
       std::lock_guard lock(mutex_);
@@ -127,7 +141,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<BudgetResource> scratch_;
   std::mutex mutex_;
   std::optional<Batch> pending_;
-  bool finished_ = false, in_flight_ = false, published_ = false;
+  bool finished_ = false, in_flight_ = false, closed_ = false, published_ = false;
   std::atomic<bool> cancelled_{false};
   std::function<bool()> cancel_check_;
 };
