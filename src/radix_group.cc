@@ -856,8 +856,11 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
     // looks for its key among the rows there. If it finds none, `entry` is
     // where to note its own place.
     auto tag = [&](size_t r) { return static_cast<uint32_t>(h64[r] >> 32) & 0xffff0000u; };
+    const bool look = layout_.mergeable && !w.tiles_without_look;
+    size_t joined = 0;
+    if (w.tiles_without_look) --w.tiles_without_look;
     auto merged = [&](size_t p, size_t r, uint32_t*& entry) {
-      if (!layout_.mergeable) return false;
+      if (!look) return false;
       const auto* src = rows_base + r * stride;
       entry = &w.recent[((h64[r] >> 20) ^ (static_cast<size_t>(src[4]) * 0x9e5)) & (kRecentSlots - 1)];
       auto& st = w.staging[p];
@@ -872,7 +875,10 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
         continue;
       }
       uint32_t* entry = nullptr;
-      if (merged(p, r, entry)) continue;
+      if (merged(p, r, entry)) {
+        ++joined;
+        continue;
+      }
       auto& st = w.staging[p];
       const auto* texts = tile_strs.data() + r * text_count;
       if (text_count) {
@@ -902,6 +908,10 @@ std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScr
       ++st.count;
       if (st.count == chunk_rows_ || st.text.size() >= kChunkTextBytes) FlushChunkToPartition(w, p);
       else if (entry) *entry = tag(r) | st.count;
+    }
+    if (look && !layout_.extreme_texts.empty()) {
+      w.look_backoff = joined >= n / 4 ? 0 : std::clamp<uint32_t>(2 * w.look_backoff, 1, 64);
+      w.tiles_without_look = w.look_backoff;
     }
   }
   return w.own_rows;

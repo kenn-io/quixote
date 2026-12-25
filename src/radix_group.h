@@ -298,6 +298,9 @@ class RadixGroupState {
     // row in the partition's chunk, from one. The row itself decides whether
     // the entry is still good.
     std::pmr::vector<uint32_t> recent;
+    // Beside MIN or MAX of a text, few rows may join although keys repeat. After such a tile, the next ones do not
+    // look for a row to join, up to 64 of them.
+    uint32_t tiles_without_look = 0, look_backoff = 0;
     std::pmr::vector<std::byte> tile_rows;
     std::pmr::vector<uint64_t> tile_h64;
     std::pmr::vector<uint8_t> tile_part;

@@ -3053,6 +3053,12 @@ void RowsJoinIfTheStagedTextsStay() {
   for (const auto& name : names) falling.push_back({1, 1, name, {}});
   CHECK((run(falling, {a.Min(), CountRows()}, 300) == TextRows{{"I:1", "S:700", "I:300"}}));
   CHECK((run(falling, {a.Max(), CountRows()}, 2) == TextRows{{"I:1", "S:999", "I:300"}}));
+  // Rows are staged 1,024 at a time. After a tile without a join the next one does not look, and the one after it does.
+  falling.clear();
+  for (int i = 0; i < 1024; ++i) names.push_back(std::to_string(9999 - i));
+  for (int i = 0; i < 1024; ++i) falling.push_back({1, 1, names[300 + i], {}});
+  for (int i = 0; i < 2048; ++i) falling.push_back({1, 1, "z", {}});
+  CHECK((run(falling, {a.Min(), CountRows()}, 1024 + 1024 + 4) == TextRows{{"I:1", "S:8976", "I:3072"}}));
   const std::string large(70'000, 'x');
   CHECK((run({{1, 1, large, {}}, {1, 1, large, {}}, {1, 1, "y", {}}, {1, 1, "z", {}}}, {a.Min(), CountRows()}, 3) ==
          TextRows{{"I:1", "S:" + large, "I:4"}}));
