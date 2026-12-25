@@ -153,8 +153,7 @@ class NewVersion {
   // The rows of one or more pieces with their changes, as one batch.
   Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces) const {
     const auto& piece = pieces.front();
-    // The rows are the same ones as before, so they share the columns that do not change.
-    const bool one = pieces.size() == 1 && piece.changes && !piece.removed && !piece.copy;
+    const bool same = pieces.size() == 1 && !piece.removed;  // the rows are the same ones as before
     uint64_t rows = 0, changed = 0;
     for (const auto& p : pieces) {
       changed += Check(p);
@@ -173,7 +172,7 @@ class NewVersion {
     if (!updated_at_.empty()) {
       const auto first_change = std::ranges::find_if(pieces, [](const Piece& p) { return p.changes.has_value(); });
       const auto* begin = first_change == pieces.end() ? nullptr : &first_change->changes->first;
-      if (one && changed == rows && begin->row() + changed <= changes_.rows.batches()[begin->batch()].num_rows()) {
+      if (same && begin && changed == rows && begin->row() + changed <= changes_.rows.batches()[begin->batch()].num_rows()) {
         // Every row changes, and the new values lie side by side.
         const auto values = SliceColumns(changes_.rows.batches()[begin->batch()], begin->row());
         for (const auto& [column, at] : updated_at_) columns[column] = values[at];
@@ -196,7 +195,7 @@ class NewVersion {
         gather(updated_, updated_at_, from);
       }
     }
-    if (!one && !others_at_.empty()) {
+    if ((!same || piece.copy) && !others_at_.empty()) {
       std::pmr::vector<detail::SortRow> from(&scratch);
       from.reserve(rows);
       ForEachRow(pieces, [&](size_t p, uint64_t row, const ChangeCursor*) { from.push_back({p, row}); });
@@ -365,40 +364,48 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
 
   // The batches of the new version in order: as they are, or the pieces to make one from.
   std::vector<std::variant<Batch, std::vector<Piece>>> parts;
+  parts.reserve(old.size() + added.size());
   constexpr uint64_t kSmallBytes = 2 << 20;  // of a batch that is cheap to copy
   constexpr uint64_t kMostBytes = 16 << 20;  // that one step reads, so that all threads get some
   struct Room {
     uint64_t rows, bytes;
   };
   std::optional<Room> room;  // in the last part, if more pieces can join it
-  const auto put = [&](Piece piece) {
+  const auto put = [&](Piece& piece) {
     const Batch& batch = old[piece.batch];
-    const bool whole = piece.rows == batch.num_rows(), anew = piece.removed || copy;
+    const bool whole = piece.rows == batch.num_rows();
     // Each batch costs all later queries, so small neighbors become one, but only once for a table: any two of them fit
     // into one batch.
-    const bool few_rows = changes.tidy && whole && piece.rows < most / 2;
-    uint64_t size = 0;
-    for (size_t c = 0; c < fields.size() && (anew || few_rows); ++c)
-      size += detail::ColumnRangeBytes(fields[c].type, detail::Columns(batch)[c], piece.begin, piece.rows);
-    if (!anew && !(few_rows && size < kSmallBytes)) {
+    const bool small = changes.tidy && (whole || copy) && piece.rows < most / 2;
+    if (whole && !piece.changes && !copy && !small) {
       room.reset();
-      if (whole && !piece.changes) parts.push_back(batch);
-      else parts.push_back(std::vector{std::move(piece)});
+      parts.push_back(batch);
       return;
     }
-    // Neighbors of which all columns are made anew can become one batch at no further cost.
+    uint64_t size = 0;
+    for (size_t c = 0; c < fields.size() && (piece.removed || small); ++c)
+      size += detail::ColumnRangeBytes(fields[c].type, detail::Columns(batch)[c], piece.begin, piece.rows);
     piece.copy = copy;
+    if (!piece.removed && !(small && size < kSmallBytes)) {
+      room.reset();
+      parts.push_back(std::vector{piece});
+      return;
+    }
+    // Where rows go away, all columns are made anew. So neighbors can become one batch at no further cost.
     const auto stay = piece.rows - std::min(piece.rows, piece.removed);
     if (!room || stay > room->rows || size > room->bytes) {
       room = Room{most, std::max(size, kMostBytes)};
       parts.push_back(std::vector<Piece>());
     }
-    std::get<1>(parts.back()).push_back(std::move(piece));
+    std::get<1>(parts.back()).push_back(piece);
     *room = {room->rows - stay, room->bytes - size};
   };
-  const auto change = for_each_piece(ChangeCursor(changes.rows), [&](Piece piece) {
-    for (; copy && piece.rows > most; piece.begin += most, piece.rows -= most) put({.batch = piece.batch, .begin = piece.begin, .rows = most});
-    put(std::move(piece));
+  const auto change = for_each_piece(ChangeCursor(changes.rows), [&](Piece&& piece) {
+    for (; copy && piece.rows > most; piece.begin += most, piece.rows -= most) {
+      Piece part{.batch = piece.batch, .begin = piece.begin, .rows = most};
+      put(part);
+    }
+    put(piece);
   });
   if (!change.AtEnd()) {
     if (!change.IsNewRow()) throw EngineError(ErrorCode::Internal, "a change has no row in the table");
@@ -413,7 +420,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
     if (!pieces) continue;
     const auto& piece = pieces->front();
     if (pieces->size() == 1 && !piece.added && !piece.changes && !piece.copy && piece.rows == old[piece.batch].num_rows()) {
-      parts[i] = Batch(old[piece.batch]);  // a small batch without a neighbor to join
+      parts[i] = Batch(old[piece.batch]);  // a batch with few rows, but nothing was joined with it
       continue;
     }
     to_make.push_back(i);
@@ -428,6 +435,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
   });
   for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
   std::vector<Batch> out;
+  out.reserve(parts.size());
   for (auto& part : parts)
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
   auto next = Table::FromBatches(table.schema(), std::move(out));
