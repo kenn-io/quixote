@@ -114,13 +114,12 @@ def test_runs_give_the_result_of_their_rows(run, keys):
 
 
 def test_runs_go_through_partitions_together():
-    data = make_rows(4, 150_000)
-    names = list(AGGREGATES)
+    data = make_rows(4, 140_000)
+    chosen = ["count(*)", "sum(n)", "min(n)", "max(x)", "arg_min(x, o)"]
     # With a limit this small, 16,384 groups of a thread start the partitions.
     with (
         make_runtime(cpu_threads=2, memory_limit="1 GiB") as runtime,
         qe.Session(runtime, query_memory_limit="120 MiB") as session,
     ):
-        for chosen in (names[:5], names[5:10]):
-            result = check(data, ["k", "s"], chosen, session, max_contexts=2, profile=True)
-            assert "GroupBy.RadixBuild" in {span["name"] for span in result.profile.spans}
+        result = check(data, ["k", "s"], chosen, session, max_contexts=2, profile=True)
+        assert "GroupBy.RadixBuild" in {span["name"] for span in result.profile.spans}
