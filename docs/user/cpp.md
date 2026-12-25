@@ -311,7 +311,7 @@ series with the name `roots`:
 
 - The name of the series is a text. It decides which columns the call has.
 - A call can leave out `start`, because it is registered as optional. SQL gives it by
-  name, `start => 90`.
+  name, `start => 95`.
 - An `EngineError` with `ErrorCode::Invalid` tells the user what is wrong with an
   argument. The example checks the name and the size of `stop`.
 - `context.cancel()` ends the wait for a server if the statement is cancelled.
@@ -342,13 +342,14 @@ The details:
   function that treats both alike needs only `is_null()`. `call.given("start")` tells them
   apart: it is false for an argument that was left out, and true for a NULL that somebody
   wrote. If you hand the arguments on to a service, ask `given` and do not skip every NULL.
-- **Arguments.** `call["stop"]` and `call.arguments()[0]` give a `Value` of the type that
-  you registered. Read whole numbers with `as_int64()` or `as_uint64()`, a `REAL` or
-  `DOUBLE` with `as_double()`, a `DECIMAL` with `as_decimal()`, text and binary with
-  `as_string()`, and a `BOOLEAN` with `as_bool()`. These fail for NULL, so ask `is_null()`
-  first. `as_int64()` also reads dates, times and timestamps, in the unit of the type: a
-  `Date32` counts days and a `Date64` milliseconds. `ToString()` works for every type. A
-  copy of `call` can outlive the statement.
+- **Arguments.** `call["stop"]` gives a `Value` of the type that you registered, and so
+  does `call.arguments()[1]`, since `stop` is the second parameter. Read whole numbers
+  with `as_int64()` or `as_uint64()`, a `REAL` or `DOUBLE` with `as_double()`, a `DECIMAL`
+  with `as_decimal()`, text and binary with `as_string()`, and a `BOOLEAN` with
+  `as_bool()`. These fail for NULL, so ask `is_null()` first. `as_int64()` also reads
+  dates, times and timestamps, in the unit of the type: a `Date32` counts days and a
+  `Date64` milliseconds. `ToString()` works for every type. A copy of `call` can outlive
+  the statement.
 - **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or
   `current_date - 7`. Computing one argument can take up to 16 MiB of memory.
 - **Numbers of another type.** A value of a type for whole numbers becomes any type for

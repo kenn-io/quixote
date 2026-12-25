@@ -155,7 +155,7 @@ int main() {
                                                               {"start", Type::Int64, /*optional=*/true}},
                                                 .bind = BindSeries});
 
-  Print(session, "SELECT sum(square) AS total FROM acme_series('squares', 100, start => 90) AS t WHERE n >= 95");
+  Print(session, "SELECT sum(square) AS total FROM acme_series('squares', 100, start => 95) AS t WHERE n >= 90");
   // Both calls are the same, so BindSeries runs once.
   Print(session, "SELECT count(*) AS pairs FROM acme_series('cubes', 10) a "
                  "JOIN acme_series(stop => 5 + 5, name => 'cubes') b ON b.n = a.cube");

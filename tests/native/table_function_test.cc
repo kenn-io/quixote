@@ -352,7 +352,7 @@ void OtherArgumentsAreRefused() {
 }
 
 // A host with acme_page(count, size, label), of which a call can leave out the last two. It records what each
-// bind was given, with "-" for an argument that was left out.
+// bind was given, with "-" for an argument that was left out and "null" for NULL.
 void AddPage(Fixture& f) {
   f.session.RegisterTableFunction("acme_page", {{{"count", Type::Int64}, {"size", Type::Int64, true}, {"label", Type::Utf8, true}},
                                                 [&f](const BindContext& context, const Call& call) {
@@ -360,7 +360,7 @@ void AddPage(Fixture& f) {
     std::string text = call["count"].ToString();
     for (const std::string name : {"size", "label"}) {
       CHECK(call.given(name) || (call[name].is_null() && call[name].type() == (name == "size" ? Type::Int64 : Type::Utf8)));
-      text += "|" + (call.given(name) ? call[name].ToString() : "-");
+      text += "|" + (!call.given(name) ? "-" : call[name].is_null() ? "null" : call[name].ToString());
     }
     f.host.binds.push_back(text);
     FAILS_WITH("the table function has no parameter 'who', only: count, size, label", call.given("who"));
@@ -383,16 +383,18 @@ void ArgumentsByName() {
   CHECK(bound("acme_page(4, \"SIZE\" := 1 + 2, Label=>upper('x'))") == Texts{"4|3|X"});
   CHECK(bound("acme_page(count=>-4)") == Texts{"-4|-|-"});
   // The function can tell an argument that was left out from one that is NULL.
-  CHECK(bound("acme_page(4, size => NULL)") == Texts{"4|NULL|-"});
+  CHECK(bound("acme_page(4, size => NULL)") == Texts{"4|null|-"});
+  CHECK(bound("acme_page(4, label => 'NULL')") == Texts{"4|-|NULL"});
 
   // All spellings with the same values are one call.
   CHECK(bound("acme_page(4, 3) a, acme_page(4, size => 3) b, acme_page(size => 3, count => 4) c, ACME_PAGE(2 + 2, SIZE := 3) d") ==
         Texts{"4|3|-"});
   CHECK(bound("acme_page(4) a, acme_page(4, NULL) b, acme_page(4, label => NULL) c, acme_page(count => 4) d, acme_page(4, size => NULL) e") ==
-        (Texts{"4|-|-", "4|NULL|-", "4|-|NULL"}));
+        (Texts{"4|-|-", "4|null|-", "4|-|null"}));
   f.session.Execute("CREATE TABLE kept (v BIGINT)");
   f.session.Execute("INSERT INTO kept SELECT * FROM acme_page(label => CAST(now() AS VARCHAR), count => 1)");
-  CHECK(f.host.TakeBinds().size() == 1);
+  const auto binds = f.host.TakeBinds();
+  CHECK(binds.size() == 1 && binds[0].starts_with("1|-|20") && f.Run("SELECT v FROM kept") == Cells{1});
 }
 
 // None of these asks the host.
@@ -416,6 +418,9 @@ void NamesThatDoNotFit() {
   // The error is about the parameter with that name.
   fails(ErrorCode::Type, what + "takes int64 for 'size', got utf8 a; use CAST", "acme_page(label => 'b', count => 1, size => lower('A'))");
   fails(ErrorCode::NotImplemented, "requires constant arguments", "t, acme_page(4, size => a)");
+  fails(ErrorCode::NotImplemented, "requires constant arguments", "t, acme_page(4, size => a = 3)");
+  // A wrong name comes before a wrong value.
+  fails(ErrorCode::Invalid, what + "has no parameter 'pages'", "t, acme_page(a, pages => 3)");
   fails(ErrorCode::NotImplemented, "cannot take a subquery as an argument", "acme_page(4, size => (SELECT 3))");
   CHECK(f.host.TakeBinds().empty());
 
@@ -695,6 +700,14 @@ void CyclesAreReported() {
   calls("acme_a", [](int64_t) { return "SELECT * FROM acme_b(2)"; });
   calls("acme_b", [](int64_t) { return "SELECT * FROM acme_a(1)"; });
   FAILS_WITH("cyclic call of table function: acme_a", f.session.Sql("SELECT * FROM acme_a(1)"));
+  // One without the optional argument is not the call with a NULL. With it, it is, however that is written.
+  f.session.RegisterTableFunction("acme_fill", {{{"n", Type::Int64}, {"size", Type::Int64, true}}, [&](const BindContext&, const Call& call) {
+    const auto again = !call.given("size") ? "SELECT * FROM acme_fill(4, size => NULL)" : call["n"].as_int64() == 4 ?
+                       "SELECT 5::BIGINT AS n" : "SELECT * FROM acme_fill(size => NULL, n => 6)";
+    return f.session.Sql(again);
+  }});
+  CHECK(f.Run("SELECT n FROM acme_fill(4)") == Cells{5});
+  FAILS_WITH("cyclic call of table function: acme_fill", f.session.Sql("SELECT * FROM acme_fill(6, NULL)"));
   // Another function by the same name is not the one that runs. One that always finds another does not end either.
   f.session.RegisterTableFunction("acme_first", {{}, [&](const BindContext& context, const Call&) {
     f.session.RegisterTableFunction("acme_first", {{}, [](const BindContext& inner, const Call&) { return inner.session().Sql("SELECT 7::BIGINT AS n"); }});
@@ -746,7 +759,15 @@ void ParametersTakeTheDeclaredTypes() {
   CHECK(infer("SELECT * FROM acme_both(small => $2, day => $1)") == (Known{Type::Date32, Type::Int32}));
   FAILS_WITH("table function 'acme_both' requires a value for 'day', 'small'", f.session.Sql("SELECT * FROM acme_both()"));
   FAILS_WITH("table function 'acme_both' requires a value for 'day'", infer("SELECT * FROM acme_both(small => ?)"));
+  // The second one looks for types only, because the first has no value.
   FAILS_AS(NotImplemented, "takes its arguments by position only", infer("SELECT * FROM range(stop => ?)"));
+  FAILS_AS(NotImplemented, "takes its arguments by position only", infer("SELECT 1 FROM acme_both(?, 1) a, range(stop => ?) b"));
+  // One value for two parameters has the type of the first one that the function declares.
+  f.session.RegisterTableFunction("acme_event", {{{"day", Type::Date32}, {"stamp", Type::TimestampUs()}}, [&](const BindContext&, const Call&) {
+    return f.session.Sql("SELECT 1::BIGINT AS a");
+  }});
+  for (const std::string call : {"$1, $1", "day => $1, stamp => $1", "stamp => $1, day => $1"})
+    CHECK(infer("SELECT * FROM acme_event(" + call + ")") == Known{Type::Date32});
   CHECK(infer("SELECT * FROM acme_both(DATE '2024-01-01', ? + 1)") == Known{Type::Int64});
   CHECK(infer("SELECT * FROM acme_both(?, 1) x JOIN acme_both(NULL, ?) y ON x.a = y.a") == (Known{Type::Date32, Type::Int32}));
   // The host never sees a value that is not known.
