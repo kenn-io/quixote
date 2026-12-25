@@ -206,6 +206,7 @@ class HostGroupStep {
       for (const auto& pile : *piles_)
         for (void* state : std::span(pile.states).subspan(pile.next)) Destroy(pile, state);
     piles_.reset();
+    pairs_.reset();
     whole_.reset();
     sources_.clear();
     for (auto& context : contexts_) {
@@ -391,6 +392,7 @@ class HostGroupStep {
     const auto groups = whole_->size(), calls = step_.calls.size();
     piles_.emplace(&*memory_);
     piles_->reserve(CheckedSize(groups, calls));
+    size_t merges = 0;
     for (size_t c = 0; c < calls; ++c) {
       whole_->states[c].resize(groups);
       for (size_t g = 0; g < groups; ++g) {
@@ -411,9 +413,13 @@ class HostGroupStep {
     }
     for (auto& pile : *piles_) {
       pile.left = pile.states.size();
+      merges += pile.left - 1;
       if (pile.left > 1) ++piles_left_;
       else TakeResult(pile);
     }
+    pairs_.emplace(&*memory_);
+    pairs_->reserve(merges);
+    for (uint32_t p = 0; p < piles_->size(); ++p) pairs_->insert(pairs_->end(), (*piles_)[p].Waiting() / 2, p);
   }
 
   static void TakeResult(Pile& pile) {
@@ -442,10 +448,10 @@ class HostGroupStep {
         if (parts_claimed_ == parts_) return InvokeResult::Waiting;
         context.number = parts_claimed_++;
       } else {
-        const auto found = std::ranges::find_if(*piles_, [](const auto& pile) { return pile.Waiting() > 1; });
-        if (found == piles_->end()) return InvokeResult::Waiting;
-        context.pile = size_t(found - piles_->begin());
-        for (void*& state : context.pair) state = found->states[found->next++];
+        if (next_pair_ == pairs_->size()) return InvokeResult::Waiting;
+        context.pile = (*pairs_)[next_pair_++];
+        auto& pile = (*piles_)[context.pile];
+        for (void*& state : context.pair) state = pile.states[pile.next++];
       }
     }
     if (!context.pair[0]) {
@@ -467,6 +473,8 @@ class HostGroupStep {
       if (--pile.left == 1) {
         TakeResult(pile);
         --piles_left_;
+      } else if (pile.Waiting() % 2 == 0) {
+        pairs_->push_back(static_cast<uint32_t>(context.pile));
       }
     }
     query.Wake();
@@ -633,6 +641,9 @@ class HostGroupStep {
   std::atomic<size_t> divided_{0}, divided_done_{0};
   std::mutex mutex_;  // For what follows.
   std::optional<std::pmr::vector<Pile>> piles_;
+  // The pile of each pair that can be merged, in the order in which the pairs came up. There is room for all.
+  std::optional<std::pmr::vector<uint32_t>> pairs_;
+  size_t next_pair_ = 0;
   size_t piles_left_ = 0, parts_claimed_ = 0, parts_done_ = 0;
 };
 }  // namespace
