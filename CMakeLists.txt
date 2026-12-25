@@ -232,7 +232,7 @@ if(QUIXOTE_BUILD_PARQUET)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
     src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/constant_column.cc src/parquet/rle.cc src/parquet/delta.cc
-    src/parquet/write_values.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
+    src/parquet/write_values.cc src/parquet/write_dictionary.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
     src/vendor/thrift/transport/TBufferTransports.cpp)
@@ -1082,6 +1082,11 @@ if(BUILD_TESTING)
   target_link_libraries(value_test PRIVATE Quixote::core)
   add_test(NAME value COMMAND value_test)
   set_tests_properties(error value PROPERTIES LABELS core)
+  add_executable(safe_expression_test tests/native/safe_expression_test.cc)
+  target_include_directories(safe_expression_test PRIVATE src tests/support)
+  target_link_libraries(safe_expression_test PRIVATE Quixote::core)
+  add_test(NAME safe_expression COMMAND safe_expression_test)
+  set_tests_properties(safe_expression PROPERTIES LABELS core TIMEOUT 10)
   add_executable(sql_test tests/native/sql_test.cc tests/support/failing_new.cc)
   target_include_directories(sql_test PRIVATE src tests/support)
   target_link_libraries(sql_test PRIVATE Quixote::core)

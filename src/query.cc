@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "query.h"
 #include "iterate.h"
+#include "kernels_ext.h"
 #include "host_function.h"
 #include "shared_subplan.h"
 #include "task_trace.h"
@@ -9,6 +10,7 @@
 #include "timeseries/window_join.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <ranges>
 #include <span>
@@ -193,6 +195,112 @@ class RowLimits {
   }
   size_t contexts_, parts_left_ = 4096, batches_left_ = 1024;
 };
+
+// How many threads a UNION ALL of many small tables pays for. Its arms run one after another, and each change to the next
+// one wakes all threads of the query, also if there is nothing to do for them. This is only about tables and steps for
+// which a row costs about the same everywhere. What a join, a window, a function that goes row by row, or a list costs
+// is not known here. Such a query keeps the threads that it has by `RowLimits`.
+class UnionThreads {
+ public:
+  struct Work {
+    uint64_t rows, texts;  // and batches with enough text for a thread of their own
+    uint64_t busy;     // threads that the largest arm has something for, or a step above that works on the rows of all arms
+    uint64_t work;     // rows that all steps read, and their texts as so many rows
+    uint64_t changes;  // from one arm to the next
+    // With c threads, a query takes work / c for the rows and changes * c * kRowsPerWake for the changes. That is least
+    // where both are equal.
+    uint64_t Threads() const {
+      const auto fastest = std::sqrt(static_cast<double>(work) / static_cast<double>(changes) / kRowsPerWake);
+      return std::max<uint64_t>(1, fastest < static_cast<double>(busy) ? static_cast<uint64_t>(fastest) : busy);
+    }
+  };
+  // Nothing if there is anything whose cost is not known.
+  std::optional<Work> Of(const Input& input, const BoundPlan& plan) {
+    CheckStack();
+    if (!parts_left_) return {};
+    --parts_left_;
+    if (input.set_op && CanStopEarly(plan)) return {};
+    Work out{};
+    if (input.table) {
+      const auto bytes = TextBytes(*input.table);
+      if (!bytes) return {};
+      const auto rows = input.table->num_rows();
+      out = {rows, std::min<uint64_t>(input.table->batches().size(), *bytes / kTextPerContext), 0, rows + *bytes / 100, 0};
+      out.busy = Busy(out);
+    } else if (input.set_op) {
+      const auto left = Of(*input.set_op->left.input, *input.set_op->left.plan);
+      if (!left) return {};
+      const auto right = Of(*input.set_op->right.input, *input.set_op->right.plan);
+      if (!right) return {};
+      out = {Plus(left->rows, right->rows), Plus(left->texts, right->texts), std::max(left->busy, right->busy),
+             Plus(left->work, right->work), Plus(Plus(left->changes, right->changes), 1)};
+      if (input.set_op->kind != SetKind::UnionAll) out.busy = std::max(out.busy, Busy(out));
+    } else {
+      return {};
+    }
+    if (IsIdentityProjection(plan, input.schema)) return out;
+    out.busy = std::max(out.busy, Busy(out));
+    std::vector<const BoundPlan*> stages;
+    for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
+    for (const auto* stage : std::views::reverse(stages)) {
+      if (stage->window || stage->call) return {};
+      size_t parts = 0;
+      for (const auto* exprs : {&stage->values, &stage->predicates, &stage->keys})
+        for (const auto& e : *exprs) if (!IsPlain(*e, parts)) return {};
+      out.work = Plus(out.work, Times(out.rows, 1 + parts / 16));
+      if (stage->single_row || (stage->aggregate && stage->keys.empty())) out.rows = 1;
+      if (stage->row_limit) out.rows = std::min(out.rows, *stage->row_limit);
+    }
+    return out;
+  }
+
+ private:
+  // A limit without a sort or a grouping below it can end the query before the later arms run.
+  static bool CanStopEarly(const BoundPlan& plan) {
+    bool early = false;  // as the lowest step that decides it says
+    for (auto stage = &plan; stage; stage = stage->upstream.get()) {
+      if (stage->aggregate || !stage->order.empty()) early = false;
+      else if (stage->row_limit) early = true;
+    }
+    return early;
+  }
+  static uint64_t Busy(const Work& work) {
+    constexpr uint64_t kPiece = 4096;  // which one thread takes at a time
+    return std::max(work.rows / kPiece + (work.rows % kPiece != 0), work.texts);
+  }
+  bool IsPlain(const BoundExpr& e, size_t& parts) {
+    CheckStack();
+    if (!exprs_left_) return false;
+    --exprs_left_;
+    ++parts;
+    switch (e.op) {
+      case Op::Sum: case Op::Count: case Op::CountRows: case Op::Avg: case Op::Min: case Op::Max:
+      case Op::BitAnd: case Op::BitOr: case Op::BitXor: break;
+      default: if (!RunsInBlocks(e.op)) return false;
+    }
+    const auto plain = [&](const auto& part) { return !part || IsPlain(*part, parts); };
+    return plain(e.left) && plain(e.right) && plain(e.otherwise) && std::ranges::all_of(e.fields, plain);
+  }
+  // Nothing for a table with lists, structs or maps, or with very many batches.
+  std::optional<uint64_t> TextBytes(const Table& table) {
+    const auto& fields = table.schema().fields;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < fields.size(); ++i) {
+      if (fields[i].type.is_nested()) return {};
+      if (!fields[i].type.has_byte_offsets()) continue;
+      for (const auto& batch : table.batches()) {
+        if (!batches_left_) return {};
+        --batches_left_;
+        if (!batch.num_rows()) continue;
+        const auto& column = Columns(batch)[i];
+        bytes += StringOffset(column, column.offset + batch.num_rows()) - StringOffset(column, column.offset);
+      }
+    }
+    return bytes;
+  }
+  // Counting must not take longer than the threads save.
+  size_t parts_left_ = 4096, exprs_left_ = 4096, batches_left_ = 4096;
+};
 }  // namespace
 
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
@@ -206,8 +314,12 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   if (const auto limits = RowLimits(contexts).Of(*data.input, *data.plan)) {
     const uint64_t all = contexts, rows_per_context = RowsPerContext();
     // Tests want contexts that race, also those that find nothing to do.
-    if (rows_per_context == kRowsPerContext) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
-    return std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
+    const bool in_tests = rows_per_context != kRowsPerContext;
+    if (!in_tests) contexts = std::min<uint64_t>(contexts, std::max<uint64_t>(1, limits->pieces));
+    const auto busy = std::max<uint64_t>(enough(limits->most, rows_per_context), std::min<uint64_t>(all, limits->texts));
+    if (in_tests || busy == 1) return busy;
+    const auto arms = UnionThreads().Of(*data.input, *data.plan);
+    return arms && arms->changes ? std::min(busy, arms->Threads()) : busy;
   }
   return contexts;
 }
