@@ -117,11 +117,12 @@ def test_which_pages_are_skipped(tmp_path, version):
 
 @pytest.mark.parametrize("index", [True, False])
 def test_other_filter_columns_skip_the_same_rows(tmp_path, index):
-    # Two row groups of four pages for each column. No n is 4, and every m is 1.
+    # Two row groups of four pages for each column. No n is 4, and every m is 1. With
+    # statistics for the other columns, the scan would not read them at all.
     table = pa.table({"m": [1] * 128, "n": [3, 5] * 64, "i": range(128)})
     path = str(tmp_path / "t.parquet")
     pq.write_table(table, path, row_group_size=64, max_rows_per_page=16, write_batch_size=16, use_dictionary=["m", "n"],
-                   write_page_index=index)
+                   write_page_index=index, write_statistics=["n"])
     with make_runtime() as rt, qe.Session(rt) as session:
         session.register("t", path)
         # Only the first page of the other column is loaded before n is known to reject.
