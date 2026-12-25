@@ -267,8 +267,33 @@ class Pusher {
 };
 }  // namespace
 
+namespace {
+bool Tests(const BoundPlan* stage) {
+  for (; stage; stage = stage->upstream.get())
+    if (!stage->predicates.empty()) return true;
+  return false;
+}
+
+// Whether there is a grouping below a condition. `tested` says that one is above this part. Most plans have none, and
+// small queries notice what it takes to look for a place for each condition.
+bool GroupsBelowCondition(const JoinChild& part, bool tested) {
+  CheckStack();
+  for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
+    if (tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return true;
+    tested = tested || !stage->predicates.empty();
+  }
+  if (const auto* join = part.input->join.get())
+    return GroupsBelowCondition(join->left, tested || Tests(join->right.plan.get())) ||
+           GroupsBelowCondition(join->right, tested || Tests(join->left.plan.get()));
+  if (const auto* both = part.input->set_op.get())
+    return GroupsBelowCondition(both->left, tested) || GroupsBelowCondition(both->right, tested);
+  return false;
+}
+}  // namespace
+
 void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& producers) {
-  if (producers.empty() && !root.plan->upstream && !root.input->join && !root.input->set_op) return;
+  if (!GroupsBelowCondition(root, false) &&
+      std::ranges::none_of(producers, [](const auto& p) { return GroupsBelowCondition({p.input, p.plan}, false); })) return;
   Pusher pusher;
   root = pusher.Run(root);
   for (auto& producer : producers) {
