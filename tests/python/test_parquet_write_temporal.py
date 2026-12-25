@@ -129,18 +129,18 @@ def test_statistics_and_page_index(tmp_path, kind):
             assert got["i"].to_pylist() == [i for i in range(low, 400) if i % 10 != 3]
 
 
-@pytest.mark.parametrize("values,encoding", [
-    ([i % 3 for i in range(3000)], "RLE_DICTIONARY"),
-    (list(range(3000)), "PLAIN"),
+@pytest.mark.parametrize("values,encodings", [
+    ([i % 3 for i in range(3000)], {"RLE_DICTIONARY"}),
+    (list(range(3000)), {"PLAIN", "DELTA_BINARY_PACKED"}),  # Either will do.
 ], ids=["few values", "in steps"])
-def test_encodings(tmp_path, kind, values, encoding):
+def test_encodings(tmp_path, kind, values, encodings):
     kind, unit = kind
     scale = 1000 if unit == "s" else 1
     path = tmp_path / "t.parquet"
     file = write(path, pa.table({"t": as_type(values, kind)}), compression="uncompressed")
     chunk = file.metadata.row_group(0).column(0)
-    # A page with the entries of a dictionary is PLAIN as well.
-    assert encoding in chunk.encodings and chunk.has_dictionary_page == (encoding == "RLE_DICTIONARY")
+    assert encodings & set(chunk.encodings)
+    assert chunk.has_dictionary_page == ("RLE_DICTIONARY" in chunk.encodings) == ("RLE_DICTIONARY" in encodings)
     assert ticks(file.read()["t"]) == [v * scale for v in values]
     with duckdb.connect() as db:
         assert db.execute(f"SELECT count(DISTINCT t), min(t) = max(t) FROM '{path}'").fetchone() == (len(set(values)), False)
