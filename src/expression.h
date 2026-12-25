@@ -178,6 +178,7 @@ enum class Op {
   FirstValue,
   LastValue,
   NthValue,
+  EwmMean,  // `decimal` holds the bits of alpha. Or `right` and `name` are the half-life as a count and a unit.
   Lag,
   Lead,
   StructPack,

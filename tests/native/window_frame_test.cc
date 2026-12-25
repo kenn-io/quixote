@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <numeric>
 #include <set>
@@ -94,6 +95,71 @@ void FramesFromCpp() {
   CHECK(rejects(ErrorCode::Invalid, CountRows(), {{"k"}, {"v"}}, {Unit::Range, -1, 0}));
   CHECK(rejects(ErrorCode::Type, CountRows(), {{"k"}}, {Unit::Rows, Col("v"), 0}));
   CHECK(rejects(ErrorCode::Invalid, Col("v").NthValue(0), {{"k"}}, {}));
+}
+
+// The expected values are the sums of weight times value over the sums of weights, by hand.
+void DecayedMeansFromCpp() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const std::vector<std::vector<Cell>> rows{{1, 2, 2, 5, {}}, {10, 20, {}, 40, 50}};
+  const auto check = [&](Expr mean, std::vector<std::optional<double>> expected) {
+    const auto cells = RunFrame(schema, rows, {{"k"}}, std::move(mean), {});
+    CHECK(cells.size() == expected.size());
+    for (size_t i = 0; i < cells.size(); ++i) {
+      CHECK(cells[i].has_value() == expected[i].has_value());
+      if (cells[i]) CHECK(std::abs(std::bit_cast<double>(*cells[i]) - *expected[i]) < 1e-12);
+    }
+  };
+  // Each row back halves the weight, also the row without a value.
+  check(Col("v").EwmMean(0.5), {10, 25 / 1.5, 25 / 1.5, 46.25 / 1.375, 73.125 / 1.6875});
+  check(Col("v").EwmMean(0.5, false), {10, 15, 15, (0.25 * 15 + 0.5 * 40) / 0.75, (95.0 / 3 + 50) / 2});
+  // Each step of k halves it. Rows with equal k have equal weights, and no k has no distance.
+  check(Col("v").EwmMeanByTime(1), {10, 25 / 1.5, 25 / 1.5, 43.125 / 1.1875, {}});
+  for (const double alpha : {0.0, 1.5, std::nan("")}) {
+    bool rejected = false;
+    try {
+      (void)Col("v").EwmMean(alpha);
+    } catch (const EngineError& error) {
+      rejected = error.code() == ErrorCode::Invalid;
+    }
+    CHECK(rejected);
+  }
+}
+
+// A mean goes on where the last step of five rows ended, and starts afresh with each partition. The expected
+// values come from the definition: a weighted mean over all rows of the partition so far.
+void DecayedMeansAcrossRanges() {
+  using namespace quixote::detail;
+  Scoped steps(sort_step_rows, SortStepRows{.output = 5});
+  const Schema schema{{{"p", Type::Int64, false, {}}, {"o", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> partitions, positions, values;
+  for (const auto& [partition, rows] : {std::pair<int64_t, int64_t>{0, 3}, {1, 17}, {2, 1}, {3, 4}}) {
+    for (int64_t i = 0; i < rows; ++i) {
+      partitions.push_back(partition);
+      positions.push_back(int64_t(positions.size()));
+      values.push_back((partition + i) % 4 == 0 ? Cell{} : Cell{(7 * i + 3 * partition) % 11 - 4});
+    }
+  }
+  const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {partitions, positions, values}, 3, true)});
+  Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
+  for (const bool partitioned : {true, false}) {
+    const auto result = session.FromTable(input)
+        .Window(partitioned ? std::vector<std::string>{"p"} : std::vector<std::string>{}, {{"o"}},
+                {Col("v").EwmMean(0.5).Alias("mean"), Col("v").Count().Alias("n")})
+        .Sort({{"o"}}).Collect();
+    const auto means = Values(result, 3);
+    CHECK(means.size() == values.size());
+    for (size_t row = 0; row < values.size(); ++row) {
+      double sum = 0, weights = 0;
+      for (size_t other = 0; other <= row; ++other) {
+        if (!values[other] || (partitioned && partitions[other] != partitions[row])) continue;
+        const auto weight = std::exp2(double(other) - double(row));
+        sum += weight * double(*values[other]);
+        weights += weight;
+      }
+      CHECK(means[row].has_value() == (weights > 0));
+      if (means[row]) CHECK(std::abs(std::bit_cast<double>(*means[row]) - sum / weights) < 1e-12);
+    }
+  }
 }
 
 // Contexts evaluate ranges of whole partitions at once, and each range starts its frames
@@ -587,6 +653,8 @@ void CancelledFrameStops() {
 int main() {
   CancelledFrameStops();
   FramesFromCpp();
+  DecayedMeansFromCpp();
+  DecayedMeansAcrossRanges();
   FramesAcrossPartitionRanges();
   FramesAcrossRowRanges();
   RunningTotalsAcrossRowRanges();
