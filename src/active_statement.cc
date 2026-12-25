@@ -79,7 +79,7 @@ void ActiveStatement::Finish() {
   Check();
 }
 
-std::list<CatalogRead>* ActiveStatement::Reads() const noexcept {
+StatementReads* ActiveStatement::Reads() const noexcept {
   for (const auto* statement = this; statement; statement = statement->asked_by_)
     if (statement->session_ == session_ && statement->reads_) return statement->reads_;
   return nullptr;

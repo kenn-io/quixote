@@ -268,9 +268,12 @@ object that it returns. The same object can give a table as it was before:
 
 The program prints `now=140` and `change=20`.
 
-- **What shares the object.** All tables of one statement, also those in a view that you plan
-  with `context.session()` to answer a lookup. Each statement of a script has its own object,
-  and so do statements on other threads.
+- **What shares the object.** All tables of one statement, also those in SQL that you run with
+  `context.session()` to answer a lookup, such as a view. That SQL also sees the same catalogs
+  and the same `now()` as the statement around it. A table that both name is looked up once.
+  Otherwise each statement has its own object, also in a script and on other threads.
+- **Calls inside calls.** While you plan such a view, Quixote asks the same object for its
+  tables. So do not hold a lock that your lookup takes.
 - **How long it lives.** Until the statement is planned, or fails. No row has been read then.
   So the queries that you return must keep what they need, for example a pin of the snapshot.
   A plan can run several times or never.

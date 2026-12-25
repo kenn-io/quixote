@@ -28,7 +28,7 @@ struct CatalogEntry {
   Schema table_schema;
 };
 
-// The name of a table in a host's catalog, spelled as in the statement.
+// The name of a table in a host's catalog, spelled as in the statement. Valid during the call that gets it.
 struct TableName {
   std::string_view schema, table;
 };
@@ -43,10 +43,12 @@ struct TableVersion {
 };
 
 // EXPERIMENTAL: this can still change. What a catalog gives to one statement, so that all tables of the statement
-// are from one moment. Quixote makes one call at a time, on the thread that plans the statement and without a
-// lock. It releases the object when the statement is planned, or cannot be, and before any row is read. So a
-// query must keep what it needs itself, such as a pin of the snapshot. It can be dropped without a run, or run
-// several times.
+// are from one moment. All calls come on the thread that plans the statement, without a lock of Quixote. One can
+// come inside another: if an answer needs SQL, such as that of a view, the tables in it are looked up here before
+// the first call has returned. So do not hold a lock of your own for that time, and take the token from the
+// context of each call.
+// Quixote releases the object when the statement is planned, or cannot be, and before it reads any row. So a query
+// must keep what it needs itself, such as a pin of the snapshot. It can be dropped without a run, or run several times.
 class QUIXOTE_EXPORT CatalogTransaction {
  public:
   virtual ~CatalogTransaction() = default;
@@ -63,8 +65,8 @@ class QUIXOTE_EXPORT Catalog {
  public:
   virtual ~Catalog() = default;
   // EXPERIMENTAL: this can still change. Comes before the first table of this catalog that a statement names. All
-  // tables of the statement come from what it returns, also those of a statement that the host plans on the same
-  // thread and session to find a table, such as a view. Statements can overlap, so each has its own.
+  // tables of the statement come from what it returns, also those of statements that the host plans or runs on the
+  // same thread and session to find a table, such as a view. Statements can overlap, so each has its own.
   // Unless this is overridden, or if it returns nothing, Quixote asks ResolveTable() below.
   virtual std::shared_ptr<CatalogTransaction> Begin(const BindContext& context);
   // Returns the table as a query of `context.session()`, or nothing if there is no such table. Quixote calls

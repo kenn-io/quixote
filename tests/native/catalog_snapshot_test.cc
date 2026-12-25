@@ -49,6 +49,8 @@ class Lake : public Catalog {
   std::atomic<bool> versions = true, transactions = true;
   std::function<void(const std::string&)> before_answer = [](const std::string&) {};
   std::function<void(const BindContext&)> on_begin = [](const BindContext&) {};
+  std::function<void()> replace;
+  std::function<Table(const std::string&)> script;
 
   Calls TakeCalls() {
     std::lock_guard lock(mutex_);
@@ -105,6 +107,13 @@ class Lake : public Catalog {
     if (table == "both") return session.Sql("SELECT a.v AS v, b.v AS w FROM lake.s.a, lake.s.b");
     if (table == "before") return session.Sql("SELECT c.v, p.v AS w FROM lake.s.a c, lake.s.a AT (VERSION => 1) p");
     if (table == "itself") return session.Sql("SELECT * FROM lake.s.itself");
+    if (table == "under_another_name") return session.Sql("SELECT * FROM sea.s.under_another_name");
+    if (table == "clock") return session.Sql("SELECT v FROM lake.s.a AT (TIMESTAMP => now())");
+    if (table == "script") return session.FromTable(script("SELECT 1; SELECT x.v AS v, y.v AS w FROM lake.s.a x, lake.s.b y"));
+    if (table == "replace") {
+      replace();
+      return session.Sql("SELECT v FROM lake.s.a");
+    }
     return Row(session, {{"v", version}});
   }
   std::mutex mutex_;
@@ -171,7 +180,26 @@ void AViewOfTheHostReadsTheSameMoment() {
   f.lake->before_answer = [&](const std::string& table) { if (table != "both") ++f.lake->version; };
   // The first table of the statement is the view, whose tables are looked up by a statement inside the lookup.
   CHECK(f.Ask("SELECT both.v, both.w, a.v FROM lake.s.both, lake.s.a") == (Cells{1, 1, 1}));
-  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.both", "s.a", "s.b", "s.a"}));
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.both", "s.a", "s.b"}));
+  // It has the clock of the statement around it. Both ask for one moment, so there is one lookup.
+  f.Ask("SELECT x.v, y.v FROM lake.s.a AT (TIMESTAMP => now()) AS x, lake.s.clock AS y");
+  CHECK(f.lake->TakeCalls().size() == 3);
+  // A script that finds an answer belongs to the statement as well.
+  f.lake->script = [&](const std::string& sql) { return f.session.Execute(sql).table.value(); };
+  const auto now = f.lake->version.load();
+  CHECK(f.Ask("SELECT s.v, s.w, c.v FROM lake.s.script AS s, lake.s.c AS c") == (Cells{now, now, now}));
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.script", "s.a", "s.b", "s.c"}));
+  // Somebody registers another catalog by this name in the middle. The next statement reads that one.
+  auto later = std::make_shared<Lake>();
+  later->version = 1000;
+  f.lake->replace = [&] { f.session.RegisterCatalog("lake", later); };
+  f.lake->before_answer = [](const std::string&) {};
+  const auto then = f.lake->version.load();
+  CHECK(f.Ask("SELECT t.v, x.v, z.v FROM lake.s.a t, lake.s.replace x, lake.s.b z") == (Cells{then, then, then}));
+  CHECK(later->TakeCalls().empty());
+  CHECK(f.Ask("SELECT v FROM lake.s.a") == Cells{1000});
+  f.session.RegisterCatalog("lake", f.lake);
+  f.lake->before_answer = [&](const std::string& table) { if (table != "both") ++f.lake->version; };
   // The view begins with a catalog that the statement has not named, and the statement goes on with it.
   auto other = std::make_shared<Lake>();
   other->version = 50;
@@ -195,11 +223,11 @@ void ACatalogBeginsOnce() {
   // One catalog with two names.
   f.session.RegisterCatalog("sea", f.lake);
   f.lake->before_answer = [&](const std::string&) { ++f.lake->version; };
-  CHECK(f.Ask("SELECT a.v, b.v FROM lake.s.a, sea.s.b") == (Cells{1, 1}));
-  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.a", "s.b"}));
+  CHECK(f.Ask("SELECT a.v, b.v, c.v, d.v FROM lake.s.a, sea.s.b, sea.s.a AS c, lake.s.a AT (VERSION => 1) AS d") == (Cells{1, 1, 1, 1}));
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.a", "s.b", "a number int64 1"}));
   // Nothing to begin with is an answer too.
   f.lake->transactions = false;
-  CHECK(f.Ask("SELECT a.v, b.v FROM lake.s.a, lake.s.b") == (Cells{3, 4}));
+  CHECK(f.Ask("SELECT a.v, b.v FROM lake.s.a, lake.s.b") == (Cells{4, 5}));
   CHECK(f.lake->TakeCalls() == (Calls{"begin", "plain s.a", "plain s.b"}));
   // No catalog, no Begin().
   CHECK(f.Ask("SELECT 1") == Cells{1});
@@ -210,6 +238,9 @@ void ACatalogBeginsOnce() {
   CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.b"); }), "cyclic catalog lookup: lake.s.a"));
   f.lake->on_begin = [](const BindContext&) {};
   CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.itself"); }), "cyclic catalog lookup: lake.s.itself"));
+  f.lake->TakeCalls();
+  CHECK(Has(Fails([&] { f.Ask("SELECT * FROM lake.s.under_another_name"); }), "cyclic catalog lookup: sea.s.under_another_name"));
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.under_another_name"}));
 }
 
 void TheTransactionEndsWithThePlanning() {
@@ -259,19 +290,25 @@ void ACancelReleasesIt() {
 
 void StatementsOverlap() {
   Fixture f;
-  std::latch both(2);
-  f.lake->on_begin = [&](const BindContext&) {
-    ++f.lake->version;
-    both.arrive_and_wait();
+  // One statement stops in its first lookup until another one, which begins after a commit, has read everything.
+  std::latch first(1), second(1);
+  std::atomic<int> begun = 0;
+  std::atomic<bool> waits = true;
+  f.lake->on_begin = [&](const BindContext&) { if (begun++) ++f.lake->version; };
+  f.lake->before_answer = [&](const std::string&) {
+    if (!waits.exchange(false)) return;
+    first.count_down();
+    second.wait();
   };
-  // Each reads one moment, whichever that is.
-  const auto reads = [&] {
+  const auto read = [&](int64_t version) {
     const auto row = f.session.Sql("SELECT a.v, b.v FROM lake.s.a, lake.s.b").Collect();
-    CHECK(Values(row, 0) == Values(row, 1));
+    CHECK(Values(row, 0) == Cells{version} && Values(row, 1) == Cells{version});
   };
-  std::jthread other(reads);
-  reads();
-  other.join();
+  std::jthread one([&] { read(1); });
+  first.wait();
+  read(2);
+  second.count_down();
+  one.join();
   CHECK(f.lake->open == 0);
 }
 
@@ -303,7 +340,15 @@ void TablesAtAVersion() {
   // now() is one time for the statement and for a view in it.
   f.Ask("SELECT x.v FROM lake.s.a AT (TIMESTAMP => now()) x, lake.s.a AT (TIMESTAMP => now()) y");
   CHECK(f.lake->TakeCalls().size() == 2);
-  CHECK(f.session.Sql("DESCRIBE SELECT * FROM lake.s.renamed AT (VERSION => 3)").Collect().num_rows() == 2);
+  // The names are those of the version.
+  const auto names = [&](const std::string& at) { return f.session.Sql("SELECT * FROM lake.s.renamed" + at).schema(); };
+  CHECK(names(" AT (VERSION => 2)").fields[0].name == "amount" && names("").fields[0].name == "tax");
+  CHECK(f.session.Sql("DESCRIBE SELECT * FROM lake.s.renamed AT (VERSION => 2)").Collect().num_rows() == 2);
+  f.session.Execute("CREATE TABLE copy AS SELECT v FROM lake.s.a AT (VERSION => 2)");
+  f.lake->TakeCalls();
+  f.session.Execute("INSERT INTO copy SELECT * FROM lake.s.a AT (VERSION => 1)");
+  CHECK(f.lake->TakeCalls() == (Calls{"begin", "a number int64 1"}));
+  CHECK(f.Ask("SELECT min(v), max(v), count(*) FROM copy") == (Cells{1, 2, 2}));
   // In a view of the host, and in one of the session.
   CHECK(f.Ask("SELECT * FROM lake.s.before") == (Cells{4, 1}));
   f.session.Execute("CREATE TEMP VIEW old AS SELECT v FROM lake.s.a AT (VERSION => 2)");

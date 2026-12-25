@@ -133,15 +133,27 @@ std::vector<std::string> NamesOfReference(std::vector<std::string> names, const 
 }
 }  // namespace
 
+namespace {
+// The catalogs of the host are those that were registered when the statement around this one started, if any.
+detail::CatalogSnapshot SnapshotFor(const detail::ActiveStatement& active) {
+  auto snapshot = detail::CatalogAccess::Get(active.session())->Snapshot();
+  if (const auto* outer = active.Reads()) snapshot.hosts = outer->hosts;
+  return snapshot;
+}
+int64_t TimeFor(const detail::ActiveStatement& active) {
+  if (const auto* outer = active.Reads()) return outer->time_us;
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
 StatementState::StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us)
-    : StatementState(active, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
+    : StatementState(active, SnapshotFor(active), time_us) {}
 
 StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
-    : active(active), catalog(std::move(catalog)),
-      time_us(time_us.value_or(std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count())),
-      catalog_reads(active.Reads() ? *active.Reads() : own_reads_), previous_reads_(active.SetReads(&catalog_reads)) {}
+    : active(active), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+      reads(active.Reads() ? *active.Reads() : own_reads_), own_reads_{this->catalog.hosts, this->time_us},
+      previous_reads_(active.SetReads(&reads)) {}
 
 StatementState::~StatementState() { active.SetReads(previous_reads_); }
 
@@ -522,24 +534,25 @@ struct ActiveLookup {
   const Session* session;
   const detail::HostName* name;
   const std::vector<Value>* arguments;
-  const TableFunction* function;
+  const void* host;  // the function or the catalog
   const ActiveLookup* outer;
 };
 thread_local const ActiveLookup* active_lookup = nullptr;
 
-// Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`.
+// Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`. For a
+// table of a catalog, that is its version. `answers` are those of the function or the catalog, which is `host`.
 // `shown` is the name for errors. An error of the host reaches the caller as it is, unless the statement was
 // cancelled. To answer, the host may register another `function` by the same name and call that: this is no
 // cycle.
 template <class Ask>
-const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::HostName& name,
-                                              const std::vector<Value>& arguments, const TableFunction* function,
+const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTables& answers, const detail::HostName& name,
+                                              const std::vector<Value>& arguments, const void* host, bool function,
                                               const std::string& shown, Position pos, const Ask& ask) {
-  if (const auto known = st.statement.host_tables.find(name); known != st.statement.host_tables.end())
+  if (const auto known = answers.find(name); known != answers.end())
     for (const auto& answer : known->second)
       if (answer.arguments == arguments) return answer.table;
   for (auto* lookup = active_lookup; lookup; lookup = lookup->outer)
-    if (lookup->session == &st.session && *lookup->name == name && lookup->function == function &&
+    if (lookup->session == &st.session && *lookup->name == name && lookup->host == host &&
         *lookup->arguments == arguments)
       Fail(pos, (function ? "cyclic call of table function: " : "cyclic catalog lookup: ") + shown);
   struct Scope {
@@ -547,47 +560,48 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::
     ~Scope() { active_lookup = active_lookup->outer; }
   };
   const auto query = st.statement.active.AskHost([&](const BindContext& context) {
-    const ActiveLookup lookup{&st.session, &name, &arguments, function, active_lookup};
+    const ActiveLookup lookup{&st.session, &name, &arguments, host, active_lookup};
     const Scope scope(lookup);
     return ask(context);
   });
   if (!query) Fail(pos, "unknown table or view: " + shown);
   if (!detail::QueryAccess::BelongsTo(st.session, *query))
     Fail(pos, (function ? "the query from table function '" : "table '") + shown + "' does not belong to this session");
-  auto& answers = st.statement.host_tables[name];
-  answers.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
-  return answers.back().table;
+  auto& of_name = answers[name];
+  of_name.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
+  return of_name.back().table;
 }
 
-// What the catalog has begun for this statement. Null if it does not do that.
-CatalogTransaction* TransactionOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const TableRefAst& ref) {
-  auto& reads = st.statement.catalog_reads;
-  if (const auto known = std::ranges::find(reads, catalog, &detail::CatalogRead::catalog); known != reads.end()) {
+// The catalog among those that the statement reads. Its Begin() is called when it comes there.
+detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const TableRefAst& ref) {
+  auto& catalogs = st.statement.reads.catalogs;
+  if (const auto known = std::ranges::find(catalogs, catalog, &detail::CatalogRead::catalog); known != catalogs.end()) {
     // The host reads the catalog to begin with it.
     if (known->beginning) Fail(ref.pos, "cyclic catalog lookup: " + ref.catalog + "." + ref.schema + "." + ref.name);
-    return known->transaction.get();
+    return *known;
   }
-  const auto read = reads.insert(reads.end(), {catalog});
+  const auto read = catalogs.insert(catalogs.end(), {catalog});
   detail::WithCleanup([&] {
     read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->Begin(context); });
-  }, [&] { reads.erase(read); });
+  }, [&] { catalogs.erase(read); });
   read->beginning = false;
-  return read->transaction.get();
+  return *read;
 }
 
 const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, const std::shared_ptr<Catalog>& catalog) {
   const auto version = VersionOf(st, ref);
-  auto* transaction = TransactionOf(st, catalog, ref);
+  auto& read = ReadOf(st, catalog, ref);
+  auto* const transaction = read.transaction.get();
   if (version && !transaction)
     Fail(ref.at.front().pos, "catalog '" + ref.catalog + "' has no versions of its tables", ErrorCode::NotImplemented);
   std::vector<Value> key;
   auto shown = ref.catalog + "." + ref.schema + "." + ref.name;
   if (version) {
-    key = {Value::Int64(static_cast<int64_t>(version->kind)), version->value};
+    key = {version->value};  // Its type tells a number, a name and a time apart.
     shown += " at " + version->value.ToString();
   }
-  return AnswerOfHost(st, {detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, nullptr, shown,
-                      ref.pos, [&](const BindContext& context) {
+  return AnswerOfHost(st, read.tables, {"", detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, catalog.get(), false,
+                      shown, ref.pos, [&](const BindContext& context) {
     const TableName name{ref.schema, ref.name};
     if (version) return transaction->ResolveTableAt(context, name, *version);
     return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, ref.schema, ref.name);
@@ -603,8 +617,8 @@ Relation CallTableFunction(PlannerState& st, const std::string& name, const Tabl
     if (st.ends_at_unknown) throw UnboundTableParam{};
     Fail(ref.pos, "table function '" + name + "' needs a value for each parameter of the statement in its arguments");
   }
-  const auto& table = AnswerOfHost(st, {"", "", detail::FoldAscii(name)}, *arguments, &function, name, ref.pos,
-                                 [&](const BindContext& context) {
+  const auto& table = AnswerOfHost(st, st.statement.function_tables, {"", "", detail::FoldAscii(name)}, *arguments, &function, true,
+                                 name, ref.pos, [&](const BindContext& context) {
     return std::optional(detail::TableFunctionAccess::Bind(context, function, *arguments));
   });
   return ExpandStoredObject(st, table, true, ref.alias.empty() ? name : ref.alias,
