@@ -463,6 +463,9 @@ def is_non_engine_only(filenames: list[str]) -> bool:
         normalized = name.removeprefix("./")
         if normalized.startswith(_NON_ENGINE_PREFIXES):
             continue
+        # Scripts and programs of their own. Not so below experiments/, from where the engine's build can include a file.
+        if normalized.rpartition("/")[0] == "benchmarks":
+            continue
         if normalized.lower().endswith(".md"):
             continue
         if normalized in _DOCS_ONLY_FILES:

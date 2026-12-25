@@ -3479,8 +3479,8 @@ measured on Apple Silicon.
   326 passed, 12 expected skips for unsupported metadata/catalog/transaction
   features and negative-scale decimals). The wheel workflow runs the validation
   suite against candidate wheels on Linux, macOS and Windows. Parquet does not
-  yet read or write non-microsecond timestamps, zones other than UTC or
-  time-of-day types.
+  yet write non-microsecond timestamps or zones other than UTC, and does not
+  read or write time-of-day types.
 
 ## Parquet files with V2 encodings
 
@@ -4320,8 +4320,9 @@ Silicon.
   The last partition in a sorted batch travels with the next range.
   Completed ranges wait their turn to publish, which costs some memory. The
   next note says how.
-  Short batches, a partition spanning an entire batch or insufficient
-  room for the pending results switch the remaining input to one reader.
+  Insufficient room for the pending results switches the remaining input to
+  one reader. A partition of several batches makes one large range, unless a
+  function can repeat a long string in every row: that switches to one reader too.
   Nested columns and budgets below 64 MiB per context keep the serial evaluator.
   Text columns did too, until the note on them below. With a spill directory the
   ranges may take an eighth of the budget, so that 256 MiB per context are needed.

@@ -423,6 +423,12 @@ class State final : public ScanState {
   // Slots whose output is a string length. Empty if there are none.
   std::pmr::vector<bool> lengths_ = std::pmr::vector<bool>(&resource_);
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
+  // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
+  std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
+  bool single_bytes_as_text_ = false;
+  bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
+  // An output that no filter has read, with all rows or a selection.
+  Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   Column LengthOutput(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
   std::size_t eager_columns_;
   bool late_search_ = false;
@@ -863,6 +869,9 @@ class Plan final : public ScanPlan {
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection);
   }
+  void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection) const override {
+    detail::ProjectCodedText(plan, projection);
+  }
   bool CanUseCutoff(size_t) const override { return !positions && !coverage && !reuse; }
   bool IsPositionFetch() const override { return positions != nullptr; }
   // One context reads a whole row group, and those that read later ones wait for it.
@@ -1095,6 +1104,13 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       if (std::ranges::find(projection.byte_lengths, projection.outputs[i]) != projection.byte_lengths.end())
         lengths_[output_columns_[i]] = true;
+  }
+  if (!projection.coded_text.empty()) {
+    coded_.resize(selected_.size());
+    single_bytes_as_text_ = projection.single_bytes_as_text;
+    for (size_t i = 0; i < projection.outputs.size(); ++i)
+      if (std::ranges::find(projection.coded_text, projection.outputs[i]) != projection.coded_text.end())
+        coded_[output_columns_[i]] = true;
   }
   nested_selected_ = std::ranges::any_of(selected_, [&](auto c) { return plan.schema().fields[c].type.is_nested(); });
   // Keep dictionary IDs or PLAIN page offsets through selection only when
@@ -1775,6 +1791,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
+      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin, single_bytes_as_text_);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {
@@ -2133,6 +2150,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         context.filters.push_back(reader.FilterStrings(count, context.levels, terms ? context.mask : context.unused_mask));
       } else if (!deferred && OutputsLength(context.filters.size())) {
         context.filters.push_back(reader.ReadLengths(count, {}, context.levels, context.indices));
+      } else if (!deferred) {
+        context.filters.push_back(ReadColumn(context, context.filters.size(), count, {}));
       } else context.filters.push_back(reader.Read(count, context.levels));
     }
     // A top-K without a filter keeps every row until the key is read first.
@@ -2744,6 +2763,13 @@ Column State::LengthOutput(Context& context, size_t slot, uint32_t rows,
   return output.Finish();
 }
 
+Column State::ReadColumn(Context& context, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection) {
+  auto& reader = context.columns[slot].reader;
+  if (OutputsCoded(slot))
+    if (auto coded = reader.ReadCoded(rows, selection, context.levels, context.indices)) return std::move(*coded);
+  return selection ? reader.ReadSelected(rows, *selection, context.levels, context.indices) : reader.Read(rows, context.levels);
+}
+
 ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
                           std::span<const uint32_t> selection) {
   auto& context = contexts_[index];
@@ -2760,8 +2786,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
       } else if (OutputsLength(output_columns_[i])) {
         output.push_back(LengthOutput(context, output_columns_[i], rows, selection));
       } else {
-        output.push_back(context.columns[output_columns_[i]].reader.ReadSelected(
-            rows, selection, context.levels, context.indices));
+        output.push_back(ReadColumn(context, output_columns_[i], rows, selection));
       }
     }
     context.saved_offset += selection.size();
@@ -2778,7 +2803,9 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
     if (OutputsLength(c)) {
       output.push_back(LengthOutput(context, c, rows, compact ? std::optional(selection) : std::nullopt));
     } else if (context.encoded_filter && c < eager_columns_ && context.columns[c].reader.CanFilterStrings()) {
-      output.push_back(context.columns[c].reader.GatherStrings(context.filters[c], selection));
+      auto& reader = context.columns[c].reader;
+      auto coded = OutputsCoded(c) ? reader.GatherCoded(context.filters[c], rows, selection) : std::nullopt;
+      output.push_back(coded ? std::move(*coded) : reader.GatherStrings(context.filters[c], selection));
     } else if (c < eager_columns_) {
       output.push_back(!compact || selection.size() == rows ? context.filters[c] :
           GatherColumn(budget_, plan_.metadata.schema.fields[selected_[c]], context.filters[c], selection,
@@ -2788,9 +2815,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
           GatherColumn(budget_, plan_.metadata.schema.fields[selected_[c]], context.key_values, selection,
                        preserve_storage_));
     } else {
-      auto& reader = context.columns[c].reader;
-      output.push_back(compact ? reader.ReadSelected(rows, selection, context.levels, context.indices) :
-                                reader.Read(rows, context.levels));
+      output.push_back(ReadColumn(context, c, rows, compact ? std::optional(selection) : std::nullopt));
     }
   }
   if (saving_) saving_->Save(budget_, context.group, context.row - rows, rows, selection, output);

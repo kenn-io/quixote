@@ -145,7 +145,8 @@ StageRequirement RequireForStage(const BoundPlan& stage, size_t in_width, const 
     case StageKind::Project: {
       CollectRefs(stage.predicates, in);
       for (size_t i = 0; i < stage.values.size(); ++i) {
-        if (!kept[i] && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
+        // Reading keys fails only if the values are too many for one batch, which matters only if they are read.
+        if (!kept[i] && stage.values[i]->op != Op::DecodeKey && !IsNonThrowingScanExpr(*stage.values[i])) kept[i] = 1;
         if (kept[i]) VisitColumnRefs(*stage.values[i], [&](size_t c) { in[c] = 1; });
       }
       break;

@@ -131,16 +131,20 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false};
     return Type::Date32;
   }
-  const bool legacy_time = field.__isset.converted_type &&
-                           field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
-  if (set.TIMESTAMP || legacy_time) {
+  const bool legacy_millis = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MILLIS;
+  const bool legacy_micros = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
+  if (set.TIMESTAMP || legacy_millis || legacy_micros) {
     const auto& stamp = logical.TIMESTAMP;
-    if ((field.__isset.converted_type && !legacy_time) ||
-        (field.__isset.logicalType && (!set.TIMESTAMP || !stamp.unit.__isset.MICROS ||
-                                     stamp.unit.__isset.MILLIS || stamp.unit.__isset.NANOS)))
-      Unsupported("expected Parquet TIMESTAMP(MICROS)");
+    const auto& unit = stamp.unit.__isset;
+    // The annotations of old files have no nanoseconds. If both kinds are there, they must agree.
+    const bool millis = set.TIMESTAMP ? unit.MILLIS : legacy_millis, micros = set.TIMESTAMP ? unit.MICROS : legacy_micros,
+               nanos = set.TIMESTAMP && unit.NANOS;
+    if (millis + micros + nanos != 1 || (field.__isset.logicalType && !set.TIMESTAMP) ||
+        (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)))
+      Unsupported("unsupported Parquet TIMESTAMP annotation");
     encoding = {8, false};
-    return !set.TIMESTAMP || stamp.isAdjustedToUTC ? Type::TimestampUtc() : Type::TimestampUs();
+    const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
+    return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
   Unsupported("unsupported Parquet INT64 annotation");
 }
