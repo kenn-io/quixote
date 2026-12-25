@@ -2170,21 +2170,31 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
     // many times the texts of its rows, and so many bytes for each row.
     double times = 8, row_bytes = 0;
-    double factor = 1;  // How much of the guess the batches take.
-    double Guess(double input, double rows) const { return factor * (times * input + row_bytes * rows); }
+    // How much of the guess the batches take, and how much of the bytes for each row alone. An expression can cut long
+    // texts to a fixed length. The first factor is then very small, and does not tell what comes of short texts.
+    double factor = 1, row_factor = 1;
+    double Guess(double input, double rows) const {
+      return std::max(factor * (times * input + row_bytes * rows), row_factor * row_bytes * rows);
+    }
     struct Taken {
-      double bytes = 0, factor = 1;  // The guess for a batch, and its factor.
-      bool cut = false;              // Whether the guess has made it smaller.
+      double bytes = 0;                  // The guess for a batch.
+      double input = 0, rows = 0;        // What it was for,
+      double factor = 1, row_factor = 1; // and with which factors.
+      bool cut = false;                  // Whether the guess has made it smaller.
     };
     std::vector<Taken> taken;  // The last batch of each context.
-    // The factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
+    void Note(const Taken& batch, double made) {
+      const auto each_row = row_bytes * batch.rows;
+      Follow(factor, batch.factor, made / (times * batch.input + each_row), batch.cut);
+      if (each_row > 0) Follow(row_factor, batch.row_factor, std::min(made / each_row, 1.0), batch.cut);
+    }
+    // A factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
     // results do not make the next batches very large. But it falls after every batch that was cut and took less: after
     // a very long text, or with a wrong guess, a few batches later they have their size back. Contexts that have taken
     // their batches with the same factor finish together, and only the first of them lowers it.
-    void Note(const Taken& batch, double made) {
-      const auto seen = batch.factor * made / batch.bytes;
+    static void Follow(double& factor, double used, double seen, bool cut) {
       if (seen > factor) factor = seen;
-      else if (batch.cut && batch.factor == factor) factor = std::max(seen, factor / 2);
+      else if (cut && used == factor) factor = std::max(seen, factor / 2);
     }
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
   };
@@ -2237,8 +2247,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // while there is such a row, all others need room beside it too. Called with mutex_ held.
   uint64_t RowsWithRoom(size_t index, uint64_t count) {
     const auto share = static_cast<double>(MakingShare());
+    double input = 0;
     const auto guess = [&] {
-      return texts_->Guess(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
+      input = static_cast<double>(InputBytes(*current_, position_, count));
+      return texts_->Guess(input, static_cast<double>(count));
     };
     const auto all = count;
     auto bytes = guess();
@@ -2263,7 +2275,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, texts_->factor, count < all};
+    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all};
     return count;
   }
 
