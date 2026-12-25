@@ -267,10 +267,11 @@ void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
   }
   pack(bits.size());
 }
-// The dictionary of a flat column covers its whole row group: up to so many bytes and entries, and numbers for so many
-// values. Later pages of a larger row group can use the dictionary, but they add nothing to it.
-constexpr size_t kMostDictionaryBytes = 1 << 20;
-constexpr size_t kMostEntries = 1 << 16;
+// The dictionary of a flat column covers its whole row group, but it may only be as large as so many PLAIN pages. A scan
+// that needs a single row has to read it first, and that should not take much longer than reading one page. A limit in
+// bytes would not do: long texts gain most from a dictionary, and their pages are large as well.
+constexpr size_t kMostDictionaryPages = 2;
+// So many values get a number. Later pages of a larger row group can use the dictionary, but add nothing to it.
 constexpr size_t kMostNumbers = 1 << 20;
 
 class ColumnEncoder {
@@ -735,7 +736,7 @@ class ColumnEncoder {
       Pack(field.type, values);
       column_rows_ += count;
       if (numbers_.size() + values.size() <= kMostNumbers) {
-        if (!AddValues(field.type, values, double(rows) / column_rows_)) dictionary_.reset();
+        if (!AddValues(field.type, values, double(rows) / column_rows_, options.page_rows)) dictionary_.reset();
         more = dictionary_ && column_rows_ < rows;
       }
       if (!more && dictionary_ && !ChooseDictionary(slices, rows, field, options)) dictionary_.reset();
@@ -743,18 +744,18 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       dictionary_.reset();
-      std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_);  // The pages need the memory now.
       more = false;
     }
     if (more) return false;
-    if (!dictionary_) numbers_.clear();
+    // Not only cleared: with a small limit, the pages need this memory now.
+    if (!dictionary_) std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_);
     column_rows_ = slice_index_ = slice_offset_ = nan_count = 0;
     return true;
   }
 
   // Numbers the values of a page and adds the new ones to the dictionary. The answer is false if the dictionary gets too
   // large, or if the column will probably be smaller without it: `scale` is how many times as many rows it has in all.
-  bool AddValues(Type type, std::span<const std::string_view> values, double scale) {
+  bool AddValues(Type type, std::span<const std::string_view> values, double scale, size_t page_rows) {
     if (values.empty()) return true;
     const size_t lane = raw_.size() / values.size();
     const auto before = numbers_.size();
@@ -768,12 +769,16 @@ class ColumnEncoder {
     NumberValues(values.subspan(head), plain.subspan(head * lane), true, *dictionary_, numbers.subspan(head));
 
     const auto entries = dictionary_->size(), bytes = dictionary_->bytes(lane);
-    if (entries > kMostEntries || bytes > kMostDictionaryBytes) return false;
     if (lane) plain_bytes_ += raw_.size();
     else for (const auto value : values) plain_bytes_ += value.size() + 4;
+    const auto most_entries = kMostDictionaryPages * page_rows;
+    const auto most_bytes = double(plain_bytes_) / numbers_.size() * most_entries;
+    if (entries > most_entries || bytes > most_bytes) return false;
     if (scale > 1 && (numbers_.size() < 4096 || tail < 256)) return true;  // Too few to judge by.
     const auto fresh = double(entries - known) / tail, now = double(numbers_.size());
     const auto at_the_end = std::min(entries + now * (scale - 1) * fresh, fresh < 1 ? entries / (1 - fresh) : INFINITY);
+    // This is an estimate, so it has to be clearly too much.
+    if (at_the_end * bytes / entries > 1.5 * most_bytes) return false;
     const auto numbers_size = now * scale * std::bit_width(static_cast<uint64_t>(at_the_end) - 1) / 8;
     if (!other_share_) {  // How much of PLAIN the other encoding takes. For texts and floats that is not known yet.
       other_share_ = 1;
@@ -1027,8 +1032,9 @@ class ColumnEncoder {
 uint64_t EncoderAllowance(const ParquetWriteOptions& options) {
   // Per-page dictionary nodes, value views, levels and length streams plus
   // the compressor workspace. Raw string bytes are counted from their spans.
-  // A dictionary takes up to 2 MiB with its table, and four bytes for each number.
-  return uint64_t(options.page_rows) * 160 + (3u << 20) + 4 * std::min<uint64_t>(options.row_group_rows, kMostNumbers);
+  // A dictionary takes about 64 bytes for each entry with its table, and four for each number.
+  return uint64_t(options.page_rows) * (160 + 64 * kMostDictionaryPages) + (1u << 20) +
+         4 * std::min<uint64_t>(options.row_group_rows, kMostNumbers);
 }
 
 uint64_t FixedPayloadWidth(Type type) {

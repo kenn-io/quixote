@@ -106,6 +106,18 @@ def test_the_dictionary_is_given_up_if_it_does_not_help(tmp_path):
     assert not any(footer.column(i).has_dictionary_page for i in range(3))
 
 
+def test_a_dictionary_is_as_large_as_two_pages_at_most(tmp_path):
+    """A scan of one row has to read it first. Long texts have large pages, so their dictionary can be large as well."""
+    generator, rows = random.Random(4), 20_000
+    texts = lambda length, different: [generator.randbytes(length) for _ in range(different)]
+    table = pa.table({f"{length} x {different}": pa.array(generator.choices(texts(length, different), k=rows), pa.binary())
+                      for length, different in [(20, 1500), (20, 3000), (4000, 1500)]})
+    path = tmp_path / "t.parquet"
+    write(path, table, page_rows=1000)
+    footer = pq.read_metadata(path).row_group(0)
+    assert [footer.column(i).has_dictionary_page for i in range(3)] == [True, False, True]
+
+
 def test_equal_values_in_a_row_take_little_space(tmp_path):
     table = pa.table({"x": [f"value {i // 400:03}" for i in range(40_000)]})
     path = tmp_path / "t.parquet"
@@ -113,6 +125,34 @@ def test_equal_values_in_a_row_take_little_space(tmp_path):
     chunk = pq.read_metadata(path).row_group(0).column(0)
     # 100 texts with their lengths, and a few bytes for each run. With seven bits for each row it would be 35,000 bytes more.
     assert chunk.has_dictionary_page and chunk.total_compressed_size < 100 * 13 + 100 * 5 + 500
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd"])
+@pytest.mark.parametrize("different", [1000, 9000])
+def test_more_memory_never_makes_a_write_fail(tmp_path, codec, different):
+    """With little memory the column has no dictionary, and with more it has one. All limits in between are enough as well."""
+    generator, rows, path = random.Random(5), 40_000, tmp_path / "t.parquet"
+    values = [f"{generator.getrandbits(64):016x}" for _ in range(different)]
+    table = pa.table({"x": generator.choices(values, k=rows), "y": pa.array(generator.choices(range(2**40, 2**40 + 2**35, 2**20), k=rows), pa.uint64())})
+
+    def dictionaries(limit):
+        """How many columns have a dictionary, or None if the limit is too small."""
+        with qe.Runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+            try:
+                session.from_arrow(table).write_parquet(path, compression=codec, memory_limit=limit, overwrite=True)
+            except qe.ResourceLimitError:
+                return None
+        assert pq.read_table(path).equals(table)
+        return sum(pq.read_metadata(path).row_group(0).column(i).has_dictionary_page for i in range(2))
+
+    too_small, enough = 1 << 18, 64 << 20
+    most = dictionaries(enough)
+    assert most
+    while enough - too_small > 1 << 14:
+        middle = (too_small + enough) // 2
+        too_small, enough = (too_small, middle) if dictionaries(middle) is not None else (middle, enough)
+    found = [dictionaries(enough + (step << 16)) for step in range(32)]
+    assert None not in found and most in found
 
 
 def test_a_row_group_with_more_rows_than_a_dictionary_numbers(tmp_path):
