@@ -676,12 +676,15 @@ void ReadingAheadNeedsNoMoreMemory() {
       // The same with numbers of four bytes that take hardly any in the file, and eight in the table.
       {Pages("SELECT CAST(range AS INTEGER) AS n FROM range(250001)", 250'001, 250'000), "SELECT n FROM t WHERE n = 250000",
        {{.name = "n", .type = Type::Int64}}},
+      // And with texts, which need offsets even if they are empty.
+      {Pages("SELECT CASE WHEN range < 250000 THEN '' ELSE 'x' END AS s FROM range(250001)", 250'001, 250'000), "SELECT s FROM t WHERE s = 'x'"},
   };
   for (const auto& [bytes, sql, columns] : cases) {
     Session session(MakeTestRuntime({1, 1, 256 * MiB}), 64 * MiB);
     session.RegisterQuery("t", ScanParquet(session, {{.file = std::make_shared<Remote>(bytes)}}, ParquetScanOptions{.columns = columns}));
-    const auto fits = [&](Way way, uint64_t limit) {
+    const auto fits = [&](Way way, uint64_t limit, int64_t window = 0) {
       const Reads reads_by(way);
+      if (window) detail::parquet_scan::HostReadAhead().window = window;
       try { return session.Sql(sql).Collect({.memory_limit = limit}).num_rows() > 0; }
       catch (const EngineError& error) {
         CHECK(error.code() == ErrorCode::ResourceLimit);
@@ -692,7 +695,8 @@ void ReadingAheadNeedsNoMoreMemory() {
     while (!fits(Way::Pages, least)) least += least / 16;
     CHECK(least < 32 * MiB);
     // A little more, because batches that wait for the caller count too, and their number varies.
-    for (uint64_t limit = least + least / 8; limit < std::max(8 * least, 8 * MiB); limit += limit / 16) CHECK(fits(Way::Groups, limit));
+    for (uint64_t limit = least + least / 8; limit < std::max(8 * least, 8 * MiB); limit += limit / 16)
+      CHECK(fits(Way::Groups, limit) && fits(Way::Groups, limit, 300'000));  // With a short window, a small limit is plenty.
   }
 }
 

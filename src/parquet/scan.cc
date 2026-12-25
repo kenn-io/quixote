@@ -561,6 +561,7 @@ struct Context {
   size_t interval = 0;
   uint64_t profile_start = 0;
   bool observe_keys = false, checked_payload_index = false, dense_positions = false;
+  bool skips_index = false;  // Of this row group. See SkipsIndex().
   bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   // `encoded_filter` says that `mask` holds the rows to test, and that text may still be encoded.
   // `unread` says that the slice of a scan without filters has hidden rows. Hydrate reads the others.
@@ -1807,7 +1808,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   context.checked_payload_index = true;
   const auto& group = plan_.metadata.groups[context.group];
   const auto columns = std::span(selected_).subspan(payload.data() - context.columns.data(), payload.size());
-  if (SkipsIndex(context) || std::ranges::none_of(columns, [&](size_t c) {
+  if (context.skips_index || std::ranges::none_of(columns, [&](size_t c) {
         return group.Indexes(c).offsets.valid(context.layout->footer_start);
       })) return false;
   StartStorageRead(query, index, context, [this, &query, &context, &group, columns, payload] {
@@ -2237,7 +2238,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
             &dictionary_tests_[slot].plan, dictionary_tests_[slot].simple ? group.rows : group.rows / 16);
     }
     context.active = true;
-    const bool indexed = group.indexed && !SkipsIndex(context);
+    context.skips_index = SkipsIndex(context);
+    const bool indexed = group.indexed && !context.skips_index;
     const bool use_bounds = !nested_selected_ && indexed &&
         (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
         std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
@@ -3072,26 +3074,26 @@ void State::RequestCancel() noexcept {
   to_tell.Tell();
 }
 
-// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. Their
-// values must also fit into a window, because the index can keep a large page away from a query with little memory. If
-// the file does not say how long its texts are, that takes a full window. A context that has only a part of the group
-// needs the index to find that.
+// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. Only for
+// a query with plenty of memory: the index can keep a page away that is short in the file and long in memory, and how
+// long depends on its encoding. So every column counts with its pages and 16 bytes for each row, which is enough for
+// the values or offsets and what a decoder needs beside them. A context that has only a part of the group needs the
+// index to find that.
 bool State::SkipsIndex(const Context& context) const {
-  if (!context.host || context.split) return false;
-  const auto& group = plan_.metadata.groups[context.group];
+  constexpr int64_t kRowBytes = 16;
   const auto& limits = HostReadAhead();
-  const auto room = WindowBytes(context);
-  int64_t bytes = limits.cheap, values = room;  // What is left of both.
+  const int64_t window = limits.window;
+  if (!context.host || context.split || !window || WindowBytes(context) < window) return false;
+  const auto& group = plan_.metadata.groups[context.group];
+  int64_t bytes = limits.cheap, memory = window;  // What is left of both.
   for (const auto c : selected_) {
     if (group.Constant(c)) continue;
     const auto& column = group.Column(c);
+    if (column.uncompressed_bytes < 0 || group.rows > memory / kRowBytes) return false;
     bytes -= column.length;
-    const bool text = context.layout->schema.fields[c].type.has_byte_offsets();
-    if (text && column.logical_string_bytes < 0 && room < limits.window) return false;
-    const int64_t width = std::max<int64_t>(context.layout->encodings[c].bytes, 1);
-    if (!text && group.rows > room / width) return false;
-    values -= std::max(column.uncompressed_bytes, text ? column.logical_string_bytes : group.rows * width);
-    if (bytes < 0 || values < 0) return false;
+    memory -= group.rows * kRowBytes;
+    if (bytes < 0 || column.uncompressed_bytes > memory || column.logical_string_bytes > memory) return false;
+    memory -= std::max(column.uncompressed_bytes, column.logical_string_bytes);
   }
   return true;
 }
