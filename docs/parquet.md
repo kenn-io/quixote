@@ -59,7 +59,7 @@ got at most a quarter of what was free. So with several contexts, a query that n
 all of its limit can still fail where a scan page by page would not. A context only waits for
 requests that have some bytes of the pages it waits for. What comes later in the row group
 would hold back its rows. The page index is skipped if all columns of the row group together
-cost less than its request, and also fit into a window once they are decoded.
+cost less than its request, and if the query has memory for a full window beside them.
 
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
 starts its filter from a mask without them, and does not expand their text from a
