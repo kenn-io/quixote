@@ -16,7 +16,7 @@ qualified, with one exception that is in every build. Eligible groupings
 switch to hash partitions and SwissTable lookup once a context passes
 131,072 groups, or 16,384 with less than 64 MiB per context. Other
 groupings and the initial per-context tables keep the original lookup.
-Its [measurements](../development-progress.md#hash-partitioned-grouping-for-many-groups)
+Its [measurements](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md#hash-partitioned-grouping-for-many-groups)
 cover whole queries on Linux x86-64 and on an Apple M5 Max. The largest groupings
 (`l_partkey, l_suppkey` and 6.0 million string keys) are two to four times
 faster on both. The contexts share a `BudgetResource`. Its normal allocation

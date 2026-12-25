@@ -39,10 +39,17 @@ if a file it needs was rewritten, replaced or deleted after you built the query,
 or if a file is rewritten in place while the query reads it. To update a file
 that others may be reading, write a new one and rename it over the old one. A
 running query then finishes with the old rows or raises the error, but it never
-mixes the two. One change can go unnoticed: a file without rows that got some, if a
-`LIMIT` ends the query before it looks at that file again. To read the new file,
-build the query again. A name registered with a path does that for every statement.
-One registered with `scan_parquet(...)` keeps the files it was built with.
+mixes the two. To read the new file, build the query again. A name registered with a
+path does that for every statement. One registered with `scan_parquet(...)` keeps the
+files it was built with. A new hard link to a file or other permissions do no harm.
+
+Two changes can go unnoticed:
+
+- A file without rows got some, and a `LIMIT` ends the query before it looks at that
+  file again.
+- Somebody wrote other values into a file and then set its old time of writing back. If
+  its size and its footer are the same as before, the query reads the new values, or
+  some old and some new ones.
 
 Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if
@@ -103,6 +110,24 @@ inside it: a list has one for its items, and a map has one for its keys and one 
 If you leave out all IDs, the names find the columns. With `columns`, the list of files can be
 empty: the table has no rows then.
 
+Some files of such a table can have no IDs, because another program wrote them before they came
+into the table. The catalog knows what their names mean, and you pass that on with the file:
+
+```cpp
+auto ids = std::make_shared<const quixote::ParquetFieldIds>(
+    quixote::ParquetFieldIds{.by_name = {{{"id"}, 1}, {{"cost"}, 9}}});
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "sales-1.parquet"}, {.path = "from-spark.parquet", .field_ids = ids}}, {.columns = {
+    {.name = "id", .type = quixote::Type::Int64, .field_ids = {1}},
+    {.name = "price", .type = quixote::Type::Float64, .field_ids = {9}}}}));
+```
+
+This is the name mapping of Iceberg, and it only counts for files without any ID. A mapping of
+DuckLake also counts for files whose own IDs mean something else. Set `.always = true` for it.
+A field that is not in the mapping is no column of the table. The path of a field inside a
+struct has several names, such as `{"address", "city"}`. If the file has a value in `values`
+(see below) for a column that only the mapping finds, that value counts.
+
 A column can be younger than a file. Say with `missing` which value the rows of such a file
 have. If the value is another one for each file, as with the partitions of Hive and of most
 Delta tables, give it with the file:
@@ -116,10 +141,11 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, {
     {.name = "discount", .type = quixote::Type::Float64, .missing = quixote::Value::Float64(0.0)}}}));
 ```
 
-`quixote::Value::Null(type)` stands for NULL. A file that has the column always gives its own
-values. A file without a column that has no value either is an error. A condition on such a
-column, such as `country = 'PT'`, skips the other files without reading their rows. A text
-can have up to 1 MiB. A struct, list or map cannot be missing yet.
+`quixote::Value::Null(type)` stands for NULL. A file that has the column gives its own values,
+unless only a mapping by name finds it there. A file without a column that has no value either
+is an error. A condition on such a column, such as `country = 'PT'`, skips the other files
+without reading their rows. A text can have up to 1 MiB. A struct, list or map cannot be
+missing yet.
 
 A column can also have got a wider type. An older file may have a narrower one if every value
 fits without a decision:
@@ -157,12 +183,12 @@ query memory limit. Reduce the row group size when writing very large values.
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | TIMESTAMP(MICROS), preserving the UTC flag. Cast other units first: `CAST(t AS TIMESTAMP)` drops the digits after microseconds. |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
 | BYTE_STREAM_SPLIT | FLOAT, DOUBLE, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
-| DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
+| DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta when that is smaller than PLAIN: integers, Date32, Date64 and Timestamp, also inside lists, structs and maps, and top-level decimals with up to 18 digits. With little memory left, a page can stay PLAIN |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |

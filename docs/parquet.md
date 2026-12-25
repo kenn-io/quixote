@@ -24,18 +24,20 @@ files. Because the file never changes, the scan does not compare versions of it.
 
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
 starts its filter from a mask without them, and does not expand their text from a
-dictionary. A test of a whole dictionary can include values that only they use. It
-leaves a value that fails to the rows, as it does without hidden rows.
+dictionary, neither in a flat column nor inside a struct, list or map. A test of a whole
+dictionary can include values that only they use. It leaves a value that fails to the
+rows, as it does without hidden rows.
 A row group or a long run of hidden rows is skipped without decoding. In a profile,
 `rows_in`, `rows_out`, the rows of join filters and the rows of a span leave
 hidden rows out. The number of row groups and pages describes the file as it is.
 
 `ParquetScanOptions::columns` gives a scan the columns of a table. `TableColumns` finds
-them in each footer by field ID or by name (`FindColumns`). Everything that a file has
-stays with its partition: its names, encodings and whether a column can hold nulls. Only
-the schema of the scan is that of the table. A column that a file does not have is a
-`ConstantColumn`: a small chunk in memory with one dictionary entry and one run for each
-page, and with the statistics of its value. The rest of the scan does not know the
+them in each footer by field ID or by name (`FindColumns`). `ParquetFile::field_ids`
+gives the fields of a file their IDs by name first (`IdsByName`). Everything that a file
+has stays with its partition: its names, encodings and whether a column can hold nulls.
+Only the schema of the scan is that of the table. A column that a file does not have is
+a `ConstantColumn`: a small chunk in memory with one dictionary entry and one run for
+each page, and with the statistics of its value. The rest of the scan does not know the
 difference, except that a profile does not count these pages. If a file has narrower
 numbers than the table, `ValueEncoding::stored` is their width. The reader then widens
 each page or dictionary after it is decoded, and `FooterColumns` and the page index
@@ -117,9 +119,11 @@ discarded. Execution binds separate predicate and output
 column lists, remaps them once, and reads pages from their union. A count
 without column references uses metadata row counts.
 
-`MIN`, `MAX` and `COUNT` of plain columns, without a filter or groups, are answered from the
+`MIN`, `MAX` and `COUNT` of plain columns, without groups, are answered from the
 statistics of each row group that has good ones (`State::HasSummary`). The other row
-groups are read, and both can occur in one query. A bound is good if it is a value of the column.
+groups are read, and both can occur in one query. With a filter, the statistics also have to
+prove that all rows of the row group pass it. So a range over a table in the order of that
+column reads the row groups at its two ends. A bound is good if it is a value of the column.
 Parquet also allows bounds outside the data:
 
 - The marks `is_min_value_exact` and `is_max_value_exact` say that it is one. Quixote, DuckDB
@@ -264,7 +268,7 @@ Both entry points use the same scheduled sink. `max_contexts` limits producers
 and, independently, column preparation. Preparation is also capped by the number
 of columns and runtime CPU capacity; `max_contexts=1` is a serial encoding control.
 
-The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32 and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
+The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32, timestamps and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
 1 and explicit `compression="uncompressed"`. Row-group and page row counts must
 be positive, with page_rows no larger than row_group_rows. Schema names and
 nullability survive; Date32 output uses INT32 with DATE annotations. Decimal

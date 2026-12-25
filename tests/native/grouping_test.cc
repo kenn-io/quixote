@@ -3008,6 +3008,84 @@ void RepeatedTextKeysShareAStagedRow() {
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
+// With MIN and MAX of texts a row joins a staged row whose texts are the answer for both. Bytes compare unsigned.
+void RowsJoinIfTheStagedTextsStay() {
+  using namespace quixote::detail;
+  using TextRows = std::vector<std::vector<std::string>>;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}, {"a", Type::Utf8, true, {}},
+                       {"b", Type::Utf8, true, {}}}, {}};
+  const Schema numbers{{schema.fields[0], schema.fields[1]}, {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  struct Row { int64_t k; Cell v; StringValue a, b; };
+  const auto run = [&](const std::vector<Row>& rows, const std::vector<Expr>& values, size_t staged_rows) {
+    std::vector<Cell> k, v;
+    for (const auto& row : rows) { k.push_back(row.k); v.push_back(row.v); }
+    const auto fixed = FixtureBatch(numbers, {k, v});
+    const std::array columns{Columns(fixed)[0], Columns(fixed)[1],
+                             MakeStrings(budget, rows.size(), 4, [&](size_t i) { return rows[i].a; }),
+                             MakeStrings(budget, rows.size(), 4, [&](size_t i) { return rows[i].b; })};
+    return StageAndDrain(schema, MakeSinkBatch(budget, schema, rows.size(), columns), {Col("k")}, values, staged_rows);
+  };
+  const auto a = Col("a"), b = Col("b");
+  // Equal texts and larger ones join for MIN. The beginning of a text is smaller than the text.
+  const std::vector<Row> beginnings{{1, 1, "ab", {}}, {1, 2, "ab", {}}, {1, 3, "abc", {}}, {1, 4, "a", {}}, {1, 5, "ab", {}},
+                                    {1, 6, "", {}},   {1, 7, "a", {}},  {2, 8, "z", {}}};
+  CHECK((run(beginnings, {a.Min()}, 4) == TextRows{{"I:1", "S:"}, {"I:2", "S:z"}}));
+  CHECK((run(beginnings, {a.Max()}, 3) == TextRows{{"I:1", "S:abc"}, {"I:2", "S:z"}}));
+  // As signed bytes, 0xC3 would be smaller than an ASCII letter.
+  const std::vector<Row> high{{1, 1, "z", {}}, {1, 1, "\xC3\xA9", {}}, {1, 1, "z", {}}, {1, 1, "\xC3\xA9", {}}};
+  CHECK((run(high, {a.Min()}, 1) == TextRows{{"I:1", "S:z"}}));
+  CHECK((run(high, {a.Max()}, 2) == TextRows{{"I:1", "S:\xC3\xA9"}}));
+  // Two texts have to stay both. One row can be right for `a` and wrong for `b`.
+  const std::vector<Row> both{{1, 1, "m", "m"}, {1, 2, "n", "l"}, {1, 3, "l", "n"}, {1, 4, "n", "n"}, {1, 5, "z", "a"}, {1, 6, "m", "m"}};
+  CHECK((run(both, {a.Min(), b.Max(), Col("v").Sum(), CountRows()}, 2) == TextRows{{"I:1", "S:l", "S:n", "I:21", "I:6"}}));
+  CHECK((run(both, {a.Min(), b.Min(), Col("v").Count(), Col("v").Cast(Type::Int16).Avg()}, 5) ==
+         TextRows{{"I:1", "S:l", "S:a", "I:6", FloatCell(3.5)}}));
+  // A null joins only another one, and an empty text is no null.
+  const std::vector<Row> nulls{{1, 1, {}, "x"}, {1, {}, "b", "x"}, {1, 3, {}, "x"}, {1, 4, "", "x"}, {1, 5, {}, "x"}, {1, {}, "c", "x"},
+                               {2, 7, {}, {}},  {2, 8, {}, {}}};
+  CHECK((run(nulls, {a.Min(), a.Max(), b.Max(), CountRows()}, 5) ==
+         TextRows{{"I:1", "S:", "S:c", "S:x", "I:6"}, {"I:2", "<NULL>", "<NULL>", "<NULL>", "I:2"}}));
+  // Texts that fall for MIN never let a row join. A text too long for a shared chunk is staged each time.
+  std::vector<std::string> names;
+  for (int i = 0; i < 300; ++i) names.push_back(std::to_string(999 - i));
+  std::vector<Row> falling;
+  for (const auto& name : names) falling.push_back({1, 1, name, {}});
+  CHECK((run(falling, {a.Min(), CountRows()}, 300) == TextRows{{"I:1", "S:700", "I:300"}}));
+  CHECK((run(falling, {a.Max(), CountRows()}, 2) == TextRows{{"I:1", "S:999", "I:300"}}));
+  const std::string large(70'000, 'x');
+  CHECK((run({{1, 1, large, {}}, {1, 1, large, {}}, {1, 1, "y", {}}, {1, 1, "z", {}}}, {a.Min(), CountRows()}, 3) ==
+         TextRows{{"I:1", "S:" + large, "I:4"}}));
+  // A sum that does not fit leaves both rows as they were.
+  CHECK((run({{1, INT64_MAX, "a", {}}, {1, INT64_MAX, "b", {}}, {1, -1, "c", {}}}, {a.Min(), Col("v").Avg()}, 2) ==
+         TextRows{{"I:1", "S:a", FloatCell(6148914691236517205.0)}}));
+}
+
+// If few rows of a call join, the next one does not look for rows to join, and the one after it does again.
+void RowsLookAgainAfterACallWithoutJoins() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"a", Type::Utf8, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("a").Min(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  BudgetResource resource(budget);
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 64, 1 << 20);
+  KernelScratch scratch(&resource);
+  const std::vector<Cell> keys(4, 1);
+  const auto fixed = FixtureBatch(Schema{{schema.fields[0]}, {}}, {keys});
+  size_t staged = 0;
+  const auto stage = [&](const std::array<std::string_view, 4>& texts, size_t added) {
+    const std::array columns{Columns(fixed)[0], MakeStrings(budget, 4, 4, [&](size_t i) -> StringValue { return texts[i]; })};
+    CHECK(radix.ScatterBatch(0, scratch, columns, 0, 4, {}, 0).empty());
+    CHECK(radix.PendingRows() == (staged += added));
+  };
+  stage({"f", "e", "d", "c"}, 4);
+  stage({"x", "x", "x", "x"}, 4);
+  stage({"b", "x", "x", "x"}, 1);
+  stage({"x", "x", "x", "x"}, 0);
+  CHECK((SortedTextRows(Table::FromBatches(plan.schema, DrainAll(radix, plan, budget, resource))) ==
+         std::vector<std::vector<std::string>>{{"I:1", "S:b", "I:16"}}));
+}
+
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 class PeakResource final : public std::pmr::memory_resource {
  public:
@@ -3404,6 +3482,60 @@ void PartitionedTextKeysAcrossHandover() {
   CHECK(SortedTextRows(mixed) == (std::vector<std::vector<std::string>>{
       {"<NULL>", "S:", "I:4"}, {"<NULL>", "S:x", "I:4"}, {"I:0", "<NULL>", "I:4"}, {"I:1", "S:", "I:8"},
       {"I:1", "S:a long key that spans several words", "I:4"}, {"I:1", "S:x", "I:8"}}));
+}
+
+// The rows of a key come close together. For MIN(rise) and MAX(fall) the first one has the answer and the others join
+// it. For MAX(rise) and MIN(fall) the last one has it, and none can join. `word` changes the winner at times.
+void PartitionedTextExtremesOfRepeatedKeys() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, false, {}}, {"rise", Type::Utf8, false, {}}, {"fall", Type::Utf8, true, {}},
+                       {"word", Type::Utf8, true, {}}}, {}};
+  constexpr int rows = 600, batch_rows = 50;
+  const std::array<StringValue, 5> words{"", "\xC3\xA9", "z", {}, "zz"};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  std::map<std::string, std::array<std::vector<std::string>, 3>> groups;
+  std::map<std::string, int> counts;
+  std::vector<Batch> batches;
+  for (int begin = 0; begin < rows; begin += batch_rows) {
+    std::vector<std::string> k, rise, fall;
+    for (int i = begin; i < begin + batch_rows; ++i) {
+      k.push_back("key " + std::to_string(i / 4 + i % 3));
+      rise.push_back(std::to_string(1000 + i));
+      fall.push_back(std::to_string(9999 - i));
+      auto& group = groups[k.back()];
+      ++counts[k.back()];
+      group[0].push_back(rise.back());
+      if (i % 11) group[1].push_back(fall.back());
+      if (const auto word = words[i * 7 % 5]) group[2].emplace_back(*word);
+    }
+    const auto column = [&](auto value) { return MakeStrings(budget, batch_rows, 4, value); };
+    batches.push_back(MakeBatch(budget, schema, batch_rows, std::array{
+        column([&](size_t i) -> StringValue { return k[i]; }), column([&](size_t i) -> StringValue { return rise[i]; }),
+        column([&](size_t i) -> StringValue { return (begin + i) % 11 ? StringValue(fall[i]) : std::nullopt; }),
+        column([&](size_t i) { return words[(begin + i) * 7 % 5]; })}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  for (const bool first : {true, false}) {
+    std::vector<std::vector<std::string>> expected;
+    for (const auto& [key, group] : groups) {
+      const auto cell = [&](size_t column, bool largest) {
+        const auto& texts = group[column];
+        if (texts.empty()) return std::string("<NULL>");
+        return "S:" + (largest ? *std::ranges::max_element(texts) : *std::ranges::min_element(texts));
+      };
+      expected.push_back({"S:" + key, cell(0, !first), cell(1, first), cell(2, !first), "I:" + std::to_string(counts[key])});
+    }
+    std::sort(expected.begin(), expected.end());
+    const auto rise = Col("rise"), fall = Col("fall"), word = Col("word");
+    const auto result = session.FromSource(std::make_shared<BatchesSource>(table))
+        .GroupBy({Col("k")}, {(first ? rise.Min() : rise.Max()).Alias("a"), (first ? fall.Max() : fall.Min()).Alias("b"),
+                              (first ? word.Min() : word.Max()).Alias("c"), CountRows().Alias("n")})
+        .Collect({.max_contexts = 2, .profile = true});
+    CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    CHECK(SortedTextRows(result) == expected);
+  }
 }
 
 // Drain one row at a time before handing over a worker's groups. A NULL
@@ -3904,7 +4036,7 @@ void PartitionedFilteredAndComputedInputs() {
 // One context groups a sample of the rows, and what it finds ends the wait. If it loses its processor, the other
 // threads queue all rows meanwhile. So the tight limits are for contexts that take turns on one thread, where what
 // waits does not depend on the computer, and four threads get room for all rows.
-void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
+void GroupingThatKeepsFewGroupsFitsWithoutSpilling(bool skewed) {
   const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, false, {}}, {"one", Type::Int64, false, {}},
                        {"v", Type::Int64, true, {}}}, {}};
   constexpr int64_t kPerBatch = 4096;
@@ -3913,19 +4045,23 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
   struct Case {
     int64_t batches;
     int64_t (*group)(int64_t row);
-    uint64_t limit;
+    std::optional<uint64_t> limit;  // For the queries that keep few groups.
   };
-  const Case cases[] = {
+  const std::vector<Case> usual{
       {40, [](int64_t row) { return row; }, 14 << 20},
       // Every context sees only new groups at first, and all contexts see the same ones.
       {120, [](int64_t row) { return row % (5 * kPerBatch); }, 12 << 20},
       // The rows begin to repeat groups after the first samples.
       {120, [](int64_t row) { return row < 15 * kPerBatch ? row : row % kPerBatch; }, 16 << 20},
+      // Thousands of groups have more than one row.
+      {6, [](int64_t row) { return row % (4 * kPerBatch); }, {}},
+  };
+  const std::vector<Case> few_keys{
       // One group, or three, take all or most of the later rows. The partition that is the sample has none of them.
       {120, [](int64_t row) { return row < 5 * kPerBatch ? row : 7; }, 12 << 20},
       {80, [](int64_t row) { return row < 5 * kPerBatch || row % 8 == 0 ? row : row % 3; }, 14 << 20},
   };
-  for (const auto& [batches, group_of, limit] : cases) {
+  for (const auto& [batches, group_of, limit] : skewed ? few_keys : usual) {
     std::vector<Batch> input;
     for (int64_t batch = 0; batch < batches; ++batch) {
       std::vector<std::vector<Cell>> columns(4);
@@ -3971,8 +4107,17 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
       for (const auto& runtime : {one, four})
         CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
     };
-    for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
-    for (const auto& shape : others) check(shape, 64 << 20);
+    if (limit) for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
+    // These keep all groups, in whatever order the rows come. The short inputs are enough for them.
+    if (batches >= 120) continue;
+    for (const auto& shape : others) {
+      const auto expected = shape(parallel.FromTable(table)).Collect({.max_contexts = 1});
+      // A small table gets one context, a source the four that partitions need.
+      const auto result = shape(parallel.FromSource(std::make_shared<BatchesSource>(table)))
+          .Collect({.memory_limit = 64 << 20, .max_contexts = 4, .profile = true});
+      CHECK(SortedRows(result) == SortedRows(expected));
+      CHECK(HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    }
   }
 }
 
@@ -4239,6 +4384,8 @@ int main(int argc, char** argv) {
       StagedRowsSplitBeforeTheyOverflow();
       StagedSumsAreExact();
       RepeatedTextKeysShareAStagedRow();
+      RowsJoinIfTheStagedTextsStay();
+      RowsLookAgainAfterACallWithoutJoins();
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();
@@ -4255,8 +4402,12 @@ int main(int argc, char** argv) {
       quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
       PartitionedNullableKeysAcrossActivation();
       DistinctAggregatesStayOffThePartitions();
-      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling();
       PartitionedGroupsThatShareLongStrings();
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]).starts_with("partition-top")) {
+      quixote::detail::PartitionedGroupingActivationGroups() = kTestActivationGroups;
+      if (kPartitionedGrouping) GroupingThatKeepsFewGroupsFitsWithoutSpilling(std::string_view(argv[1]) == "partition-top-skewed");
       return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "partition-inputs") {
@@ -4268,6 +4419,7 @@ int main(int argc, char** argv) {
       PartitionedKeptNumbers();
       PartitionedDecimalsBeyond64Bits();
       PartitionedTextKeysAcrossHandover();
+      PartitionedTextExtremesOfRepeatedKeys();
       TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();
       return 0;
