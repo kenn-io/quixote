@@ -134,6 +134,7 @@ Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, E
 Expr detail::ExprAccess::TimeBucket(Expr value, int64_t width) {
   return Make({Op::TimeBucket, {}, width, Type::Date32, value.node_});
 }
+Expr detail::ExprAccess::FindValue(Op op, Expr in, Expr value) { return Make({op, {}, 1, {}, in.node_, value.node_}); }
 Expr detail::ExprAccess::SumDistinct(Expr value) {
   return Make({Op::SumDistinct, {}, 0, Type::Int64, value.node_});
 }
@@ -616,6 +617,12 @@ bool Numeric(Type t) {
   return t.integer_bits() || t.is_floating() || t.id() == TypeId::Decimal128;
 }
 
+// Whether both are numbers, or both points in time, so that their values can be compared though their types differ.
+bool CanBeEqual(const Type& a, const Type& b) {
+  const auto instant = [](const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; };
+  return (Numeric(a) && Numeric(b)) || (instant(a) && instant(b)) || (a.is_time() && b.is_time());
+}
+
 void Widen(Binding& operand, Type target) {
   if (operand.field.type == target) return;
   auto cast = std::make_shared<BoundExpr>(BoundExpr{
@@ -999,6 +1006,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (map.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map expression requires a map");
     result->left = left.expr;
     const bool lookup = node.op == Op::MapGet;
+    result->value = node.value;
     const auto& field = node.op == Op::MapKeys ? map.key_field() : map.item_field();
     result->type = lookup ? field.type : Type::List(Field{"item", field.type, field.nullable, field.metadata});
     result->nullable = lookup || left.field.nullable;
@@ -1006,7 +1014,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->right = Bind(*node.right, input, false, extract).expr;
       const auto& key = map.key_field().type;
       const auto& needle = result->right->type;
-      if (key != needle && !(key.integer_bits() && needle.integer_bits()) &&
+      if (key != needle && !(node.value && CanBeEqual(key, needle)) && !(key.integer_bits() && needle.integer_bits()) &&
           !(key.is_text() && needle.is_text()) && !(key.is_binary() && needle.is_binary()))
         throw EngineError(ErrorCode::Type, "map_get requires a compatible key");
     }
@@ -1029,7 +1037,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.right) {
         result->right = Bind(*node.right, input, false, extract).expr;
         const auto& needle = result->right->type;
-        if (needle != item && !(item.integer_bits() && needle.integer_bits()) &&
+        if (needle != item && !(node.value && CanBeEqual(item, needle)) && !(item.integer_bits() && needle.integer_bits()) &&
             !(item.is_text() && needle.is_text()) && !(item.is_binary() && needle.is_binary()))
           throw EngineError(ErrorCode::Type, "list_contains requires a compatible scalar needle");
       }

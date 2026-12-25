@@ -223,7 +223,10 @@ def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
     # where they are depends on how the standard library lets a buffer grow.
     sizes = [size(enough + (step << 12)) for step in range(128)]
     assert None not in sizes and min(sizes) == best
-    assert sizes[0] > 1.05 * best  # The pages stayed plain.
+    # So the limits begin where the comparison does not fit, and the pages stay plain. Windows has no such limits: a buffer
+    # grows in smaller steps there, and what the page needs is enough to compare.
+    if os.name != "nt":
+        assert sizes[0] > 1.05 * best
 
 
 @pytest.mark.parametrize("codec", ["snappy", "lz4", "zstd"])
