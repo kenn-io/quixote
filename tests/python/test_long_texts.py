@@ -198,6 +198,42 @@ def test_lengths_that_rise_and_fall(runtime, wave):
     assert [(i, len(x)) for i, x in rows(got)] == [(i, 2 * letters(i)) for i in range(12_000)]
 
 
+@pytest.mark.parametrize("value,expected", [
+    ("repeat(repeat(w, 500000), 0)", ""),
+    ("repeat(w, length(repeat(w, 500000)) - 999999)", "ab"),
+    ("rpad(w, 5, repeat(w, 500000))", "ababa"),
+    ("substr(repeat(w, 500000), 1, 3)", "aba"),
+], ids=["repeated zero times", "in a count", "in a padding", "of which a part stays"])
+def test_long_texts_that_the_result_does_not_show(runtime, value, expected):
+    """Each row builds 1 MB on its way to a short result. All 64 are in one batch."""
+    data = pa.table({"i": pa.array(range(64), pa.int64()), "w": ["ab"] * 64})
+    assert rows(run(runtime, f"SELECT i, {value} AS x FROM t", "24 MiB", t=data)) == [(i, expected) for i in range(64)]
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_collected_rows_of_one_batch(threads):
+    """A record batch whose filtered rows are collected has a path of its own, which takes a batch again if it is too large."""
+    n = 2560
+    batch = pa.record_batch([pa.array(range(n), pa.int64()), [text(i) for i in range(n)]], names=["i", "s"])
+    with make_runtime(cpu_threads=threads, io_threads=1) as rt, qe.Session(rt) as session:
+        def collect(query, limit, **options):
+            return session.sql(query, tables={"t": batch}).collect(memory_limit=limit, **options)
+        got = collect("SELECT i, length(concat(s, s)) AS x FROM t WHERE i % 2 = 0", "10 MiB")
+        assert rows(got.to_arrow().to_batches()) == [(i, 2 * LETTERS) for i in range(0, n, 2)]
+        got = collect("SELECT i FROM t WHERE length(concat(s, s, i::VARCHAR)) % 2 = 0", "10 MiB")
+        assert rows(got.to_arrow().to_batches()) == [(i,) for i in range(n) if len(str(i)) % 2 == 0]
+        with pytest.raises(qe.ResourceLimitError):
+            collect("SELECT concat(s, s) AS x FROM t WHERE i >= 0", "10 MiB")
+        # A few long texts do not make all batches behind them small.
+        n = 200_000
+        counts = pa.array([100_000 if i < 64 else 1 for i in range(n)], pa.int64())
+        batch = pa.record_batch([pa.array(range(n), pa.int64()), counts], names=["i", "c"])
+        got = collect("SELECT i, length(concat(repeat('ab', c), repeat('ab', c))) AS x FROM t WHERE i <> 5", "16 MiB", profile=True)
+        assert rows(got.to_arrow().to_batches()) == [(i, 400_000 if i < 64 else 4) for i in range(n) if i != 5]
+        (filtered,) = [op for op in got.profile.to_dict()["operators"] if op["name"] == "Filter"]
+        assert filtered["rows_in"] == n and filtered["batches_in"] < 200 * threads
+
+
 def test_other_batches_stay_whole(runtime, table, words):
     """What does not take much memory is taken as before, whatever else is in the table."""
     whole = ROWS // BATCH

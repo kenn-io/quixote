@@ -128,11 +128,20 @@ TextSize ComputedText(const BoundExpr& expr, size_t& nodes) {
   };
   add(expr.left);
   if (expr.op == Op::Repeat || expr.op == Op::LPad || expr.op == Op::RPad) {
-    const auto length = expr.right->op == Op::Literal ? std::max(0.0, static_cast<double>(expr.right->value)) : 1024;
-    // Counts multiply, so they need a limit to stay numbers.
+    const bool constant = expr.right->op == Op::Literal;
+    const auto length = constant ? std::max(0.0, static_cast<double>(expr.right->value)) : 1024;
+    // Counts multiply, so they need a limit to stay numbers. The text is built before it is repeated, even if that
+    // makes it shorter.
     constexpr double most = 1e9;
-    return expr.op == Op::Repeat ? TextSize{std::min(size.times * length, most), std::min(size.bytes * length, most)}
-                                 : TextSize{size.times, std::min(size.bytes + length, most)};
+    if (expr.op == Op::Repeat) {
+      const auto count = std::max(1.0, length);
+      size = {std::min(size.times * count, most), std::min(size.bytes * count, most)};
+    } else {
+      size.bytes = std::min(size.bytes + length, most);
+    }
+    if (!constant) add(expr.right);
+    add(expr.otherwise);
+    return size;
   }
   add(expr.right);
   add(expr.otherwise);
