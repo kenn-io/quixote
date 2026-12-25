@@ -230,6 +230,12 @@ void MapsHaveIdsForKeysAndValues() {
   const auto want = f.Ask("SELECT st.x, map_keys(m)[1], map_values(m)[2], map_values(st.n)[1] FROM want");
   CHECK(want.size() == 1500 && want[8] == "8|9|24|27");
   CHECK(f.Ask("SELECT both.x, map_keys(pairs)[1], map_values(pairs)[2], map_values(both.n)[1] FROM t") == want);
+  // Older files can have narrower keys and values.
+  f.session.RegisterQuery("narrow", WithMap(f.session, "SELECT range AS id, list(struct_pack(key := CAST(-range AS INTEGER),"
+      " value := CAST(range AS REAL))) AS m FROM range(0, 1500) GROUP BY range ORDER BY range"));
+  f.session.RegisterQuery("t", ScanParquet(f.session, {{.path = f.Write("SELECT m FROM narrow")}},
+                                           {.columns = {{.name = "m", .type = Type::Map(Type::Int64, Type::Float64)}}}));
+  CHECK(f.Ask("SELECT sum(map_keys(m)[1]), sum(map_values(m)[1]) FROM t") == std::vector<std::string>{"-1124250|1124250.000000"});
   CHECK(Has(FailsWith(f, {file}, columns({2, 3, 40}, {5, 6, 7, 8, 9})), "'pairs.value' of the table has the field ID 40"));
   CHECK(Has(FailsWith(f, {file}, columns({2, 3, 4}, {5, 6, 70, 8, 9})), "'both.n.key' of the table has the field ID 70"));
   CHECK(Has(FailsWith(f, {file}, columns({2, 3, 4, 5}, {6, 7, 8, 9, 10})), "3 field IDs"));

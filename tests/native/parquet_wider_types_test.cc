@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Tables whose columns have got a wider type since some of their files were written.
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -13,6 +16,7 @@
 
 #include "check.h"
 #include "parquet_compare.h"
+#include "parquet_field_ids.h"
 #include "parquet_files.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -177,6 +181,79 @@ void TheStatisticsStillCount() {
   }
 }
 
+// The column has another name in the first file, is not in the second, and has got its wide type in the third.
+// The last one still has a dropped column of that name.
+void AColumnCanChangeInEveryWay() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto file = [&](const std::string& sql, const Ids& ids) { return InMemory(WithIds(*Load(folder.Write(session, sql)), ids)); };
+  session.RegisterQuery("t", ScanParquet(session, {
+      file("SELECT range AS id, CASE WHEN range <> 1 THEN CAST(range * 2000000000 - 2000000000 AS INTEGER) END AS cost FROM range(0, 3)", {{"id", 1}, {"cost", 9}}),
+      file("SELECT range AS id FROM range(3, 5)", {{"id", 1}}),
+      file("SELECT range * 1000000000 AS price, range AS id FROM range(5, 7)", {{"id", 1}, {"price", 9}}),
+      file("SELECT range AS id, CAST(99 AS INTEGER) AS price FROM range(7, 8)", {{"id", 1}, {"price", 2}})}, {.columns = {
+      {.name = "id", .type = Type::Int64, .field_ids = {1}},
+      {.name = "price", .type = Type::Int64, .field_ids = {9}, .missing = Value::Int64(3000000000)}}}));
+  using Lines = std::vector<std::string>;
+  CHECK(Ask(session, "SELECT * FROM t") == (Lines{"0|-2000000000", "1|null", "2|2000000000", "3|3000000000", "4|3000000000", "5|5000000000", "6|6000000000", "7|3000000000"}));
+  CHECK(Ask(session, "SELECT id FROM t WHERE price > 2147483647") == (Lines{"3", "4", "5", "6", "7"}));
+  CHECK(Ask(session, "SELECT id FROM t WHERE price IN (SELECT 2000000000 + range * 3000000000 FROM range(0, 2)) ORDER BY id") == (Lines{"2", "5"}));
+  CHECK(Ask(session, "SELECT min(price), max(price), count(price) FROM t") == Lines{"-2000000000|6000000000|7"});
+}
+
+// A page that takes 14 KB in the file has 360,000 numbers. There is room for them once with eight bytes.
+void ALargePageIsWidenedInPlace() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 512 << 20})), small(MakeTestRuntime({1, 1, 512 << 20}), 4 << 20);
+  const auto path = folder.Write(session, "SELECT CAST(range AS INTEGER) AS n FROM range(0, 360000)",
+                                 {.compression = ParquetCompression::Uncompressed, .row_group_rows = 360000, .page_rows = 360000});
+  small.RegisterQuery("t", ScanParquet(small, {{.path = path}}, {.columns = {{.name = "n", .type = Type::Int64}}}));
+  CHECK(Ask(small, "SELECT n FROM t LIMIT 1") == std::vector<std::string>{"0"});
+  CHECK(Ask(small, "SELECT sum(n), count(*) FROM t WHERE n >= 359990") == std::vector<std::string>{"3599945|10"});
+}
+
+// What a scan with the old type reports or ignores, one with the wide type must not believe.
+void DamageDoesNotPass(const std::filesystem::path& fixtures) {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 512 << 20}));
+  using Lines = std::vector<std::string>;
+  const std::vector<ParquetColumn> wide{{.name = "n", .type = Type::Int64}};
+  // Bounds of eight bytes for a column of four. One of them alone is enough to doubt.
+  const auto good = Load(folder.Write(session, "SELECT CAST(1234567 AS INTEGER) AS n FROM range(0, 3)"));
+  for (const int broken : {1, 2, 3}) {
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(WithFooter(*good, [&](auto& footer) {
+      const int64_t wrong = 4296201863;
+      const std::string bytes(reinterpret_cast<const char*>(&wrong), sizeof(wrong));
+      auto& stats = footer.row_groups[0].columns[0].meta_data.statistics;
+      if (broken & 1) stats.__set_min_value(bytes), stats.__set_min(bytes);
+      if (broken & 2) stats.__set_max_value(bytes), stats.__set_max(bytes);
+    }))}, {.columns = wide}));
+    CHECK(Ask(session, "SELECT count(*) FROM t WHERE n = 1234567") == Lines{"3"});
+    CHECK(Ask(session, "SELECT count(*) FROM t WHERE n > 2147483647") == Lines{"0"});
+    CHECK(Ask(session, "SELECT min(n), max(n) FROM t") == Lines{"1234567|1234567"});
+  }
+  // One number more than there are rows in a page with delta encoding.
+  auto damaged = std::make_shared<Bytes>(*Load(fixtures / "arrow-narrow-numbers.parquet"));
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  int64_t offset = 0;
+  (void)WithFooter(*damaged, [&](auto& footer) { offset = footer.row_groups[0].columns[2].meta_data.data_page_offset; });
+  auto* bytes = reinterpret_cast<uint8_t*>(damaged->data()) + offset;
+  auto header = std::make_shared<Transport>(bytes, 200, Transport::OBSERVE);
+  quixote_thrift::thrift::protocol::TCompactProtocolT<Transport> protocol(header);
+  quixote::detail::parquet_format::PageHeader page;
+  page.read(&protocol);
+  auto* values = bytes + 200 - header->available_read();
+  uint32_t levels;
+  std::memcpy(&levels, values, 4);
+  values += 4 + levels;
+  CHECK(values[0] == 0x80 && values[1] == 1 && values[2] == 4 && (values[3] & 127) != 127);  // Blocks of 128 numbers in 4 parts.
+  ++values[3];
+  for (const auto& columns : {std::vector<ParquetColumn>{{.name = "delta", .type = Type::Int32}}, {{.name = "delta", .type = Type::Int64}}}) {
+    session.RegisterQuery("t", ScanParquet(session, {InMemory(damaged)}, {.columns = columns}));
+    CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)session.Sql("SELECT sum(delta) FROM t").Collect(); }), "delta count"));
+  }
+}
+
 void OtherTypesAreErrors() {
   Folder folder;
   Session session(MakeTestRuntime());
@@ -199,6 +276,9 @@ int main(int argc, char** argv) {
       {"every query", EveryQuerySeesTheWideType},
       {"another writer", [&] { AnotherWriter(fixtures); }},
       {"statistics", TheStatisticsStillCount},
+      {"every way", AColumnCanChangeInEveryWay},
+      {"large page", ALargePageIsWidenedInPlace},
+      {"damage", [&] { DamageDoesNotPass(fixtures); }},
       {"other types", OtherTypesAreErrors},
   };
   int failed = 0;

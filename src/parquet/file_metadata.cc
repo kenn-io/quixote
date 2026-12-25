@@ -2074,7 +2074,8 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
   }
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
-                                            constants_.capacity() * sizeof(constants_[0]) + wide_bytes);
+                                            constants_.capacity() * sizeof(constants_[0]) +
+                                            wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
 }
 
 FooterColumns::~FooterColumns() {
@@ -2088,9 +2089,10 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
   auto range = ReadStoredRange(source, group);
   if (source.stored) {
     const auto& wide = wide_bounds_[c][group];
-    // A bound of another size says nothing, as in a column of the type of the file.
+    // A bound of another size says nothing. It must not pass for one that was widened.
     const auto bound = [&](auto& stored, const int64_t& number) {
       if (stored && stored->size() == source.stored) stored = {reinterpret_cast<const char*>(&number), sizeof(number)};
+      else stored.reset(), range.exact_bounds = range.extremes = false;
     };
     bound(range.lower, wide[0]);
     bound(range.upper, wide[1]);
