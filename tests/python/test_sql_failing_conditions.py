@@ -9,12 +9,12 @@ from runtime_factory import make_runtime
 @pytest.fixture(scope="module")
 def session():
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as s:
-        n = 300
-        s.register("sales", s.from_arrow(pa.table({"day": [i % 10 for i in range(n)], "item": [i % 20 for i in range(n)],
+        n = 60
+        s.register("sales", s.from_arrow(pa.table({"day": [i % 10 for i in range(n)], "item": [i % 12 for i in range(n)],
                                                    "shop": [i % 7 for i in range(n)], "price": [i / 4 for i in range(n)]})).collect())
         s.register("days", s.from_arrow(pa.table({"day": range(10), "month": [i // 3 for i in range(10)]})).collect())
-        s.register("items", s.from_arrow(pa.table({"item": range(20), "code": [f"{10 + i % 5}-{i}" for i in range(20)], "text": ["7"] * 19 + ["x"],
-                                                   "limit_": [float(i) for i in range(20)], "pack": [i % 4 for i in range(20)]})).collect())
+        s.register("items", s.from_arrow(pa.table({"item": range(12), "code": [f"{10 + i % 5}-{i}" for i in range(12)], "text": ["7"] * 11 + ["x"],
+                                                   "limit_": [float(i) for i in range(12)], "pack": [i % 4 for i in range(12)]})).collect())
         s.register("shops", s.from_arrow(pa.table({"shop": range(7), "zip": [f"{10 + i}999" for i in range(7)], "size": range(7),
                                                    "rate": pa.array(range(7), pa.int32()).cast(pa.decimal128(12, 2))})).collect())
         yield s
@@ -38,7 +38,7 @@ def test_a_condition_that_cannot_fail_leaves_the_join_order_free(session, name):
     result = query.collect(profile=True)
     joins = [op for op in result.profile.operators if op["name"] == "HashJoin"]
     # In the order of the FROM clause, the first join would keep all sales in its hash table.
-    assert joins and max(op["build_rows"] for op in joins) < 300
+    assert joins and max(op["build_rows"] for op in joins) < 60
     rows = session.sql(f"SELECT {MOVES[name]} AS ok {JOIN}").to_arrow()["ok"].to_pylist()
     assert pa.table(result)["n"].to_pylist() == [sum(map(bool, rows))]
 
