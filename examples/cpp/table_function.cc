@@ -80,11 +80,11 @@ Batch MakeBatch(const Schema& schema, std::vector<std::vector<int64_t>> columns)
   }
 }
 
-// The rows of one call: n from 0 up to `stop`, and its powers.
+// The rows of one call: n from `start` up to `stop`, and its powers.
 class SeriesSource : public BatchSource {
  public:
-  SeriesSource(Schema schema, ScanRequest request, int64_t stop)
-      : schema_(std::move(schema)), request_(std::move(request)), stop_(stop) {
+  SeriesSource(Schema schema, ScanRequest request, int64_t start, int64_t stop)
+      : schema_(std::move(schema)), request_(std::move(request)), next_(start), stop_(stop) {
     // Leave out rows that cannot pass the filter. Quixote applies it anyway.
     for (const auto& filter : request_.filters) {
       if (filter.column == 0 && filter.min) next_ = std::max(next_, filter.min->value.as_int64());
@@ -111,13 +111,16 @@ class SeriesSource : public BatchSource {
  private:
   Schema schema_;
   ScanRequest request_;
-  int64_t next_ = 0, stop_;
+  int64_t next_, stop_;
 };
 
-// acme_series(name, stop). It runs while a statement is planned. The rows come later, from the source.
+// acme_series(name, stop, start). It runs while a statement is planned. The rows come later, from the source.
 Query BindSeries(const BindContext& context, const TableFunctionCall& call) {
-  if (call["name"].is_null() || call["stop"].is_null())
-    throw EngineError(ErrorCode::Invalid, "acme_series: the arguments cannot be NULL");
+  // A call can leave out `start`. That is not the same as NULL, although call["start"] is NULL then.
+  for (const std::string name : {"name", "stop", "start"})
+    if (call.given(name) && call[name].is_null()) throw EngineError(ErrorCode::Invalid, "acme_series: '" + name + "' cannot be NULL");
+  const auto start = call.given("start") ? call["start"].as_int64() : 0;
+  if (start < 0) throw EngineError(ErrorCode::Invalid, "acme_series: 'start' cannot be negative");
   const auto stop = call["stop"].as_int64();
   if (stop < 0 || stop > 2'000'000)  // The cube of a larger number would not fit.
     throw EngineError(ErrorCode::Invalid, "acme_series: 'stop' must be from 0 to 2000000, not " + std::to_string(stop));
@@ -125,8 +128,8 @@ Query BindSeries(const BindContext& context, const TableFunctionCall& call) {
   // If the statement is cancelled, do not wait for the server any longer.
   const auto on_cancel = context.cancel().OnCancel([&] { client.Abort(); });
   const auto schema = client.Describe(call["name"].as_string());
-  return context.session().FromSource(schema, [schema, stop](const ScanRequest& request) {
-    return std::make_shared<SeriesSource>(request.Project(schema), request, stop);
+  return context.session().FromSource(schema, [schema, start, stop](const ScanRequest& request) {
+    return std::make_shared<SeriesSource>(request.Project(schema), request, start, stop);
   });
 }
 
@@ -147,10 +150,14 @@ void Print(const Session& session, const char* sql) {
 
 int main() {
   Session session(Runtime::Make({2, 1, 64 * 1024 * 1024}), 16 * 1024 * 1024);
-  session.RegisterTableFunction("acme_series", {.parameters = {{"name", Type::Utf8}, {"stop", Type::Int64}}, .bind = BindSeries});
+  session.RegisterTableFunction("acme_series", {.parameters = {{"name", Type::Utf8},
+                                                              {"stop", Type::Int64},
+                                                              {"start", Type::Int64, /*optional=*/true}},
+                                                .bind = BindSeries});
 
-  Print(session, "SELECT sum(square) AS total FROM acme_series('squares', 100) AS t WHERE n >= 95");
+  Print(session, "SELECT sum(square) AS total FROM acme_series('squares', 100, start => 95) AS t WHERE n >= 90");
   // Both calls are the same, so BindSeries runs once.
-  Print(session, "SELECT count(*) AS pairs FROM acme_series('cubes', 10) a JOIN acme_series('cubes', 5 + 5) b ON b.n = a.cube");
+  Print(session, "SELECT count(*) AS pairs FROM acme_series('cubes', 10) a "
+                 "JOIN acme_series(stop => 5 + 5, name => 'cubes') b ON b.n = a.cube");
   Print(session, "SELECT * FROM acme_series('roots', 10)");
 }

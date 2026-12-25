@@ -10,6 +10,7 @@
 
 #include "memory.h"
 #include "executor.h"
+#include "regex_engine.h"
 #include "quixote/runtime.h"
 
 namespace quixote {
@@ -24,6 +25,18 @@ struct QueryQueueLink {
   QueryState* next = nullptr;
 };
 using Invocation = std::function<InvokeResult(QueryState&, std::size_t)>;
+
+// A context whose thread others wait for goes on for a while, because its data is in the caches of
+// that thread. Tests change the lengths and the clock.
+struct TimeSlices {
+  // Nanoseconds from the first look that finds somebody waiting.
+  std::atomic<int64_t> length{5'000'000};
+  // The same while a query waits that has no thread at all.
+  std::atomic<int64_t> length_for_new{200'000};
+  std::atomic<int64_t (*)()> now;
+  TimeSlices();
+};
+TimeSlices& TimeSliceSettings();
 
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
@@ -45,7 +58,8 @@ class QueryState {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
-  // A different query currently has runnable CPU work without an I/O dependency.
+  // A different query has runnable CPU work without an I/O dependency, and the time slice of the
+  // context on this thread is over.
   bool ShouldYield() const;
   void RestrictWorkingMemory(uint64_t additional_bytes);
   void Wake() noexcept;
@@ -57,6 +71,9 @@ class QueryState {
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
+  // The table of states for a regular expression, which all contexts of this query share. Only for a
+  // context that runs.
+  RegexTable* TableOf(const std::shared_ptr<const RegexProgram>& program) const { return regexes_.Find(program, budget_); }
   void Cancel() noexcept;
   // For the destructor of a stream. Cancel() and Wait() if it may wait, else Drop(): that cancels without
   // running a cancel hook in the code of the host that destroys the stream.
@@ -86,6 +103,7 @@ class QueryState {
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<BudgetResource> context_resource_;
   std::optional<std::pmr::vector<ExecutionContext>> contexts_;
+  mutable RegexTables regexes_;
   std::size_t context_count_, next_context_ = 0, finished_contexts_ = 0;
   std::exception_ptr error_;
   std::size_t pending_ = 0;
