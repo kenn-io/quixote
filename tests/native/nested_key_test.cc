@@ -14,6 +14,7 @@
 #include "grouping.h"
 #include "kernels.h"
 #include "memory.h"
+#include "nested_copy.h"
 #include "nested_key.h"
 #include "quixote/error.h"
 #include "runtime.h"
@@ -136,7 +137,7 @@ void KeysOrderAndDecode() {
     const auto vector = ColumnVector(type, column, 3);
     const auto same = [](size_t i) { return uint64_t{i}; };
     const auto keys = EncodeKeys(f.budget, type, vector, kRows, same);
-    const RowOrder order(type, column, column, std::pmr::get_default_resource());
+    const NestedOrder order(type, column, column, std::pmr::get_default_resource());
     for (uint64_t a = 0; a < kRows; ++a) {
       const auto left = CellAt(type, vector, a);
       CHECK(StringAt(keys, a).has_value() == left.valid);
@@ -231,6 +232,11 @@ void StopWithTheirQuery() {
     int stopped = 0;
     auto run = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
       CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
+      // Both have looked for a cancel before there is one. So they can notice it only within the list.
+      const NestedOrder order(type, list, list, std::pmr::get_default_resource(), &query);
+      StopCheck stop(&query, "comparison cancelled");
+      const auto long_cell = CellAt(type, long_vector, 0);
+      CHECK(order.Compare(0, 0) == 0 && CompareCells(type, long_cell, long_cell, &stop) == 0);
       const std::function<void()> calls[]{
           // The cancel comes when the key is read.
           [&] {
@@ -242,6 +248,8 @@ void StopWithTheirQuery() {
           [&] { EncodeKeys(query.budget(), type, vector, 20, same, &query); },
           [&] { DecodeKeys(query.budget(), type, 20, key, &query); },
           [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
+          [&] { order.Compare(0, 0); },
+          [&] { CompareCells(type, long_cell, long_cell, &stop); },
       };
       for (const auto& call : calls) {
         try {
@@ -257,7 +265,7 @@ void StopWithTheirQuery() {
     } catch (const EngineError& error) {
       stopped += error.code() == ErrorCode::Cancelled;
     }
-    CHECK(stopped == 5);
+    CHECK(stopped == 7);
   }
 }
 

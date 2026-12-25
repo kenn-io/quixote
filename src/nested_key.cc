@@ -224,7 +224,7 @@ struct Level {
   std::pmr::vector<Level> children;
 };
 
-int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, uint64_t count);
+int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, uint64_t count, StopCheck& stop);
 
 // The elements of a list, by the first row and how many there are.
 std::pair<uint64_t, uint64_t> Elements(const Level& list, uint64_t row) {
@@ -232,23 +232,27 @@ std::pair<uint64_t, uint64_t> Elements(const Level& list, uint64_t row) {
   return {begin, static_cast<uint64_t>(StringOffset(list.offsets, row + 1, list.offset_width)) - begin};
 }
 
-int CompareValues(const Level& a, uint64_t row, const Level& b, uint64_t other) {
+int CompareValues(const Level& a, uint64_t row, const Level& b, uint64_t other, StopCheck& stop) {
   if (a.kind == Level::Kind::Struct) {
     for (size_t i = 0; i < a.children.size(); ++i) {
       const auto &x = a.children[i], &y = b.children[i];
-      if (const int order = CompareRows(x, x.origin + row, y, y.origin + other, 1)) return order;
+      if (const int order = CompareRows(x, x.origin + row, y, y.origin + other, 1, stop)) return order;
     }
     return 0;
   }
   const auto [begin, size] = Elements(a, row);
   const auto [start, length] = Elements(b, other);
   const auto &x = a.children.front(), &y = b.children.front();
-  if (const int order = CompareRows(x, x.origin + begin, y, y.origin + start, std::min(size, length))) return order;
+  if (const int order = CompareRows(x, x.origin + begin, y, y.origin + start, std::min(size, length), stop)) return order;
   return (size > length) - (size < length);
 }
 
 // Compares `count` rows, which are elements or fields, up to the first difference.
-int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, uint64_t count) {
+int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, uint64_t count, StopCheck& stop) {
+  constexpr uint64_t kPiece = 1 << 16;
+  for (; count > kPiece; row += kPiece, other += kPiece, count -= kPiece)
+    if (const int order = CompareRows(a, row, b, other, kPiece, stop)) return order;
+  stop.Add(count * 16);  // as much work as 16 bytes for each
   // Whether both have a value. If not, `order` says which one goes first.
   const auto both = [&](uint64_t i, int& order) {
     const bool x = !a.valid || bits::GetBit(a.valid, row + i), y = !b.valid || bits::GetBit(b.valid, other + i);
@@ -291,7 +295,7 @@ int CompareRows(const Level& a, uint64_t row, const Level& b, uint64_t other, ui
     if (both(i, order))
       order = a.kind == Level::Kind::Text ? text(a, row + i).compare(text(b, other + i))
             : a.kind == Level::Kind::Bit ? bit(a, row + i) - bit(b, other + i)
-                                         : CompareValues(a, row + i, b, other + i);
+                                         : CompareValues(a, row + i, b, other + i, stop);
     if (order) return order;
   }
   return 0;
@@ -518,17 +522,18 @@ Column DecodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, 
   return Finish(budget, level, query);
 }
 
-struct RowOrder::Levels {
-  Levels(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource)
-      : a(type, a, resource), b(type, b, resource) {}
+struct NestedOrder::Levels {
+  Levels(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource, const QueryState* query)
+      : a(type, a, resource), b(type, b, resource), stop(query, "comparison of nested values cancelled") {}
   Level a, b;
+  StopCheck stop;
 };
-RowOrder::RowOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource)
-    : levels_(std::make_unique<Levels>(type, a, b, resource)) {}
-RowOrder::RowOrder(RowOrder&&) noexcept = default;
-RowOrder::~RowOrder() = default;
-int RowOrder::Compare(uint64_t a, uint64_t b) const { return CompareValues(levels_->a, a, levels_->b, b); }
-bool RowOrder::Equal(uint64_t a, uint64_t b) const {
+NestedOrder::NestedOrder(const Type& type, const Column& a, const Column& b, std::pmr::memory_resource* resource, const QueryState* query)
+    : levels_(std::make_unique<Levels>(type, a, b, resource, query)) {}
+NestedOrder::NestedOrder(NestedOrder&&) noexcept = default;
+NestedOrder::~NestedOrder() = default;
+int NestedOrder::Compare(uint64_t a, uint64_t b) const { return CompareValues(levels_->a, a, levels_->b, b, levels_->stop); }
+bool NestedOrder::Equal(uint64_t a, uint64_t b) const {
   if (levels_->a.kind == Level::Kind::List && Elements(levels_->a, a).second != Elements(levels_->b, b).second) return false;
   return !Compare(a, b);
 }

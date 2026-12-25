@@ -170,13 +170,14 @@ bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   return a.number == b.number;
 }
 
-int CompareCells(const Type& type, const CellValue& a, const CellValue& b) {
+int CompareCells(const Type& type, const CellValue& a, const CellValue& b, StopCheck* stop) {
+  if (stop) stop->Add(64);  // about as much work
   if (!a.valid || !b.valid) return int(b.valid) - int(a.valid);
   if (type.is_nested()) {
     const bool list = type.has_list_offsets();
     const auto n = list ? ListSize(a.nested) : type.fields().size(), m = list ? ListSize(b.nested) : n;
     for (uint64_t i = 0; i < std::min(n, m); ++i)
-      if (const int order = CompareCells(type.fields()[list ? 0 : i].type, ChildAt(type, a.nested, i), ChildAt(type, b.nested, i))) return order;
+      if (const int order = CompareCells(type.fields()[list ? 0 : i].type, ChildAt(type, a.nested, i), ChildAt(type, b.nested, i), stop)) return order;
     return (n > m) - (n < m);
   }
   if (type.has_byte_offsets()) return a.text.compare(b.text);
@@ -484,8 +485,8 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
 // Compares the rows of two columns, which cannot fail. `out` has room for the validity.
 template <class Slot>
 static void CompareStored(const BoundExpr& expr, const Vector& a, const Vector& b, uint64_t count, Selection selection,
-                          Slot& out, Vector& result, std::pmr::memory_resource* resource) {
-  const RowOrder order(expr.left->type, *a.nested_column, *b.nested_column, resource);
+                          Slot& out, Vector& result, std::pmr::memory_resource* resource, const QueryState* query) {
+  const NestedOrder order(expr.left->type, *a.nested_column, *b.nested_column, resource, query);
   const auto compare = [&](uint64_t x, uint64_t y) {
     switch (expr.op) {
       case Op::Less: return order.Compare(x, y) < 0;
@@ -634,7 +635,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     return ListLengths(a, count, selection, out);
   out.validity.assign((count + 7) / 8, 0);
   if (ComparesNested(expr) && a.nested_column && b.nested_column) {
-    CompareStored(expr, a, b, count, selection, out, result, resource);
+    CompareStored(expr, a, b, count, selection, out, result, resource, scratch.query);
     return result;
   }
   out.errors.assign((count + 7) / 8, 0);
@@ -654,6 +655,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
     result.values = reinterpret_cast<const std::byte*>(out.values.data());
   }
+  StopCheck stop(scratch.query, "comparison of nested values cancelled");
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
@@ -667,7 +669,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
           value = {true, CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row)) == (expr.op == Op::Equal)};
         } else {
-          const int order = CompareCells(type, CellAt(type, a, row), CellAt(type, b, row));
+          const int order = CompareCells(type, CellAt(type, a, row), CellAt(type, b, row), &stop);
           value = {true, expr.op == Op::Less ? order < 0 : order <= 0};
         }
       }
@@ -675,7 +677,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       failed = error(a) || error(b);
       if (!failed) {
         const auto left = CellAt(expr.type, a, row), right = CellAt(expr.type, b, row);
-        const bool first = !right.valid || (left.valid && (CompareCells(expr.type, left, right) < 0) == (expr.op == Op::Least));
+        const bool first = !right.valid || (left.valid && (CompareCells(expr.type, left, right, &stop) < 0) == (expr.op == Op::Least));
         value = first ? left : right;
       }
     } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
