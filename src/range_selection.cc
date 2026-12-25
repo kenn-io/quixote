@@ -164,31 +164,27 @@ bool StringPredicate::Matches(std::string_view text) const {
   return match != negate;
 }
 
+// Whether the operator gives a part of its first operand, a text.
+static bool TakesPart(Op op) {
+  return op == Op::Substr || op == Op::Slice || op == Op::Left || op == Op::Right || op == Op::Trim ||
+         op == Op::LTrim || op == Op::RTrim;
+}
+
 // An AND evaluates both arms on every input row. Splitting it into filters
 // evaluates later arms on survivors only, so keep checked expressions intact.
 bool IsNonThrowingScanExpr(const BoundExpr& e) {
   CheckStack();
+  // A part of a column is no longer than all of it, so it fits wherever the column does. A literal is there once,
+  // also inside a CASE, and could have a part for each row. Lower and Upper can give letters that take more bytes.
+  if (TakesPart(e.op))
+    return (e.left->op == Op::Column || TakesPart(e.left->op)) && IsNonThrowingScanExpr(*e.left) &&
+           (!e.right || IsNonThrowingScanExpr(*e.right)) && (!e.otherwise || IsNonThrowingScanExpr(*e.otherwise));
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: return true;
-    case Op::Cast: {
-      const auto from = e.left->type, to = e.type;
-      auto int_digits = [](Type t) {
-        return t.integer_bits() == 64 ? (t.is_unsigned_integer() ? 20 : 19)
-             : t.integer_bits() == 32 ? 10
-             : t.integer_bits() == 16 ? 5 : 3;
-      };
-      if (e.left->op == Op::Column &&
-          ((from == Type::Float32 && to == Type::Float64) ||
-           (from.integer_bits() && to.integer_bits() &&
-            ((from.is_unsigned_integer() == to.is_unsigned_integer() && to.integer_bits() >= from.integer_bits()) ||
-             (!to.is_unsigned_integer() && to.integer_bits() > from.integer_bits()))) ||
-           (from.integer_bits() && to.id() == TypeId::Decimal128 && !to.scale() &&
-            to.precision() >= int_digits(from)))) {
-        return true;
-      }
-      return to == Type::Int32 && e.left->op == Op::Literal && from == Type::Int64 &&
-             e.left->value >= INT32_MIN && e.left->value <= INT32_MAX;
-    }
+    // These fail for some types and operands only.
+    case Op::Cast: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide:
+    case Op::Modulo: case Op::Negate: case Op::Abs:
+      return !OperatorCanFail(e) && IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:
@@ -275,6 +271,96 @@ void SplitBooleanPredicates(BoundPlan& plan) {
         [](const auto& term) { return StringPredicate::Bind(*term).has_value(); });
   }
 }
+}
+
+namespace {
+using Condition = std::shared_ptr<const BoundExpr>;
+
+// A comparison of a column of integers, dates or times with constants, or a test for NULL: one tight loop, and next to
+// nothing for a row. Decimals, floating-point numbers and arithmetic are not: a remainder takes longer than a function
+// of a short text.
+bool IsSimple(const BoundExpr& e) {
+  CheckStack();
+  const auto number = [](const auto& side) {
+    const auto t = side ? side->type : Type::Int64;
+    return !side || ((side->op == Op::Literal || side->op == Op::Column) &&
+        (t.integer_bits() || t == Type::Boolean || t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::kTime64));
+  };
+  switch (e.op) {
+    case Op::And: return IsSimple(*e.left) && IsSimple(*e.right);
+    case Op::IsNull: case Op::IsNotNull: return e.left->op == Op::Column;
+    case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::Between:
+      return number(e.left) && number(e.right) && number(e.otherwise);
+    default: return false;
+  }
+}
+
+// Whether each row costs so much that a simple condition is always worth its place before this one: a function that
+// goes row by row, a regular expression or a search in a text.
+bool IsCostly(const BoundExpr& e) {
+  CheckStack();
+  if (const auto text = StringPredicate::Bind(e)) return text->search;
+  const auto part = [](const auto& p) { return p && IsCostly(*p); };
+  return e.regex || !RunsInBlocks(e.op) || part(e.left) || part(e.right) || part(e.otherwise) ||
+         std::ranges::any_of(e.fields, part);
+}
+
+// Moves the simple conditions that come after a costly one to the place before it. False if there is none.
+bool MoveSimpleOnes(std::span<Condition> conditions) {
+  const auto simple = [](const auto& e) { return IsSimple(*e); };
+  auto end = conditions.end();
+  while (end != conditions.begin() && !simple(end[-1])) --end;
+  const auto costly = std::find_if(conditions.begin(), end, [](const auto& e) { return IsCostly(*e); });
+  if (costly == end) return false;
+  std::stable_partition(costly, end, simple);
+  return true;
+}
+
+// Balanced, so that many of them do not nest deeply.
+Condition AllOf(std::span<const Condition> parts) {
+  if (parts.size() == 1) return parts.front();
+  const auto half = parts.size() / 2;
+  const auto left = AllOf(parts.first(half)), right = AllOf(parts.subspan(half));
+  auto both = std::make_shared<BoundExpr>(BoundExpr{Op::And, Type::Boolean, left->nullable || right->nullable});
+  both->left = left;
+  both->right = right;
+  return both;
+}
+}  // namespace
+
+std::optional<std::vector<Condition>> OrderConditions(std::span<const Condition> conditions) {
+  std::vector<Condition> ordered;
+  bool changed = false;
+  for (const auto& condition : conditions) {
+    // An AND with a costly part and a simple one behind it becomes two conditions. The others stay as they are: one
+    // condition computes a part that repeats only once, and simple tests together in one pass.
+    if (condition->op == Op::And && IsCostly(*condition) && !CanFailOnAnyRow(*condition)) {
+      std::vector<Condition> parts;
+      const auto split = [&](const auto& self, const Condition& e) -> void {
+        CheckStack();
+        if (e->op != Op::And) return parts.push_back(e);
+        self(self, e->left);
+        self(self, e->right);
+      };
+      split(split, condition);
+      if (MoveSimpleOnes(parts)) {
+        const auto costly = std::ranges::find_if(parts, [](const auto& e) { return IsCostly(*e); }) - parts.begin();
+        ordered.push_back(AllOf(std::span(parts).first(costly)));
+        ordered.push_back(AllOf(std::span(parts).subspan(costly)));
+        changed = true;
+        continue;
+      }
+    }
+    ordered.push_back(condition);
+  }
+  // A condition that can fail stays where it is, and none passes it: each row that it sees has to stay the same.
+  for (auto begin = ordered.begin(); begin != ordered.end();) {
+    const auto end = std::find_if(begin, ordered.end(), [](const auto& e) { return CanFailOnAnyRow(*e); });
+    changed |= MoveSimpleOnes({begin, end});
+    begin = end == ordered.end() ? end : end + 1;
+  }
+  if (!changed) return {};
+  return ordered;
 }
 
 void SplitScanConjunctions(BoundPlan& plan) {
@@ -449,31 +535,42 @@ Word ReadWord(const char* from) {
 }
 
 // Which of the texts at these offsets are this one. Its first and its last word can overlap, and are all of a
-// text of up to two. A text of another length is not read, and there is no branch for it.
+// text of up to two. A text of another length is not read, and there is no branch for it. Reads only the rows in
+// `few`, if there are any.
 template <class Offset, class Word>
-uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count) noexcept {
+uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count, uint64_t few) noexcept {
   const auto size = text.size(), last = size - sizeof(Word);
   const auto head = ReadWord<Word>(text.data()), tail = ReadWord<Word>(text.data() + last);
-  uint64_t mask = 0;
-  auto start = LoadOffset<Offset>(offsets, 0);
-  for (unsigned i = 0; i < count; ++i) {
-    const auto end = LoadOffset<Offset>(offsets, i + 1);
+  const auto equal = [&](Offset start, Offset end) {
     const bool fits = static_cast<size_t>(end - start) == size;
     const char* at = fits ? bytes + start : text.data();
     bool same = fits & (ReadWord<Word>(at) == head) & (ReadWord<Word>(at + last) == tail);
     if (size > 2 * sizeof(Word) && same) same = std::memcmp(at, text.data(), size) == 0;
-    mask |= uint64_t{same} << i;
+    return uint64_t{same};
+  };
+  uint64_t mask = 0;
+  if (few) {
+    for (; few; few &= few - 1) {
+      const auto i = std::countr_zero(few);
+      mask |= equal(LoadOffset<Offset>(offsets, i), LoadOffset<Offset>(offsets, i + 1)) << i;
+    }
+    return mask;
+  }
+  auto start = LoadOffset<Offset>(offsets, 0);
+  for (unsigned i = 0; i < count; ++i) {
+    const auto end = LoadOffset<Offset>(offsets, i + 1);
+    mask |= equal(start, end) << i;
     start = end;
   }
   return mask;
 }
 
 template <class Offset>
-uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count) noexcept {
-  if (text.size() >= 8) return EqualTexts<Offset, uint64_t>(offsets, bytes, text, count);
-  if (text.size() >= 4) return EqualTexts<Offset, uint32_t>(offsets, bytes, text, count);
-  if (text.size() >= 2) return EqualTexts<Offset, uint16_t>(offsets, bytes, text, count);
-  if (text.size() == 1) return EqualTexts<Offset, uint8_t>(offsets, bytes, text, count);
+uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_view text, unsigned count, uint64_t few) noexcept {
+  if (text.size() >= 8) return EqualTexts<Offset, uint64_t>(offsets, bytes, text, count, few);
+  if (text.size() >= 4) return EqualTexts<Offset, uint32_t>(offsets, bytes, text, count, few);
+  if (text.size() >= 2) return EqualTexts<Offset, uint16_t>(offsets, bytes, text, count, few);
+  if (text.size() == 1) return EqualTexts<Offset, uint8_t>(offsets, bytes, text, count, few);
   uint64_t mask = 0;
   for (unsigned i = 0; i < count; ++i)
     mask |= uint64_t{LoadOffset<Offset>(offsets, i) == LoadOffset<Offset>(offsets, i + 1)} << i;
@@ -481,24 +578,29 @@ uint64_t EqualTexts(const std::byte* offsets, const char* bytes, std::string_vie
 }
 }  // namespace
 
-uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count) const noexcept {
+uint64_t PredicateMask::Leaf::Texts(uint64_t first, unsigned count, uint64_t open) const noexcept {
   const auto* offsets = other->offsets.data() + first * other->offset_width;
   const auto* bytes = reinterpret_cast<const char*>(other->values.data());
-  uint64_t matches = 0;
-  for (const auto& text : texts)
-    matches |= other->offset_width == 8 ? EqualTexts<int64_t>(offsets, bytes, text, count)
-                                        : EqualTexts<int32_t>(offsets, bytes, text, count);
-  return matches;
+  // It takes less time to test so few of 64 rows one by one.
+  const bool few = open != UINT64_MAX >> (64 - count) && std::popcount(open) <= 16;
+  auto left = open;
+  for (const auto& text : texts) {
+    if (!left) break;
+    left &= ~(other->offset_width == 8 ? EqualTexts<int64_t>(offsets, bytes, text, count, few ? left : 0)
+                                       : EqualTexts<int32_t>(offsets, bytes, text, count, few ? left : 0));
+  }
+  return open & ~left;
 }
 
-uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count) const noexcept {
-  uint64_t valid = UINT64_MAX >> (64 - count);
+uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count, uint64_t open) const noexcept {
+  open &= UINT64_MAX >> (64 - count);
+  auto valid = open;
   if (range.validity) valid &= ValidityMask(range.validity, range.offset + row, count);
   if (op == Op::IsNull || op == Op::IsNotNull)
-    return (op == Op::IsNotNull) != invert ? valid : ~valid & (UINT64_MAX >> (64 - count));
+    return (op == Op::IsNotNull) != invert ? valid : ~valid & open;
   uint64_t matches = 0;
   if (op == Op::Equal && !range.width) {
-    matches = Texts(range.offset + row, count);
+    matches = Texts(range.offset + row, count, valid);
   } else if (op == Op::Between || op == Op::IsIn) {
     auto test = range;
     test.validity = nullptr;
@@ -521,14 +623,24 @@ uint64_t PredicateMask::Leaf::Mask(uint64_t begin, size_t row, unsigned count) c
   return valid & (invert ? ~matches : matches);
 }
 
-uint64_t PredicateMask::Mask(size_t row, unsigned count) const noexcept {
+uint64_t PredicateMask::Mask(size_t row, unsigned count, uint64_t open) const noexcept {
   if (!count) return 0;
-  if (size_ == 1) return leaves_[0].Mask(begin_, row, count);
+  if (size_ == 1) return leaves_[0].Mask(begin_, row, count, open);
   uint64_t stack[kMaxLeaves];
   size_t depth = 0, next = 0;
   for (size_t i = 0; i < size_; ++i) {
-    if (steps_[i] == Step::Leaf) stack[depth++] = leaves_[next++].Mask(begin_, row, count);
-    else {
+    if (steps_[i] == Step::Leaf) {
+      const auto& leaf = leaves_[next++];
+      // The second of two leaves need not look at a row that the first one decided.
+      const auto after = i + 1 < size_ ? steps_[i + 1] : Step::Leaf;
+      if (after == Step::Leaf) {
+        stack[depth++] = leaf.Mask(begin_, row, count, open);
+      } else {
+        auto& first = stack[depth - 1];
+        first = after == Step::And ? leaf.Mask(begin_, row, count, first) : first | leaf.Mask(begin_, row, count, open & ~first);
+        ++i;
+      }
+    } else {
       const auto right = stack[--depth];
       if (steps_[i] == Step::And) stack[depth - 1] &= right;
       else stack[depth - 1] |= right;

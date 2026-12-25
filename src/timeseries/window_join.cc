@@ -235,6 +235,8 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
   for (size_t i = 0; i < output_names.size(); ++i) {
     result.outputs.push_back(output[first_output + i]);
     result.outputs.back().name = output_names[i];
+    result.nested.emplace_back();
+    if (windowed.values[first_output + i]->op == Op::DecodeKey) result.nested.back() = std::exchange(result.outputs.back().type, Type::LargeBinary());
   }
   result.plan = std::move(inputs);
   return result;

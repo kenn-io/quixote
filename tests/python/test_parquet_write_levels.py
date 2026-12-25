@@ -226,6 +226,29 @@ def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
     assert sizes[0] > 1.05 * best  # The pages stayed plain.
 
 
+@pytest.mark.parametrize("codec", ["snappy", "lz4", "zstd"])
+def test_more_memory_never_makes_the_write_of_a_second_column_fail(tmp_path, codec):
+    """The columns share the buffers of the writer. Those of the first one are larger than the second one needs."""
+    generator, rows, path = random.Random(7), 50_000, tmp_path / "t.parquet"
+    first = pa.array([generator.randrange(-2**63, 2**63) for _ in range(3 * rows)], pa.int64())
+    five = [value for _ in range(2 * rows // 5) for value in [generator.randrange(2**40)] * 5]
+    table = pa.table({"a": first, "b": pa.array([None] * rows + five, pa.uint64())})
+
+    def works(limit):
+        with qe.Runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+            try:
+                session.from_arrow(table).write_parquet(path, compression=codec, page_rows=rows, row_group_rows=3 * rows,
+                                                        memory_limit=limit, overwrite=True)
+                return True
+            except qe.ResourceLimitError:
+                return False
+
+    limits = range(3 << 19, 7 << 19, 1 << 14)
+    results = [works(limit) for limit in limits]
+    assert results == sorted(results) and set(results) == {False, True}
+    assert pq.read_table(path).equals(table)
+
+
 @pytest.mark.parametrize("codec, value", [("gzip", lambda i: 2**40), ("snappy", lambda i: i)])
 def test_a_failed_comparison_leaves_the_memory_to_the_page(tmp_path, codec, value):
     """Doubles with the same bytes have no deltas to compare with. So they show how much memory the page itself needs."""
