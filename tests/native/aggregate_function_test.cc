@@ -238,32 +238,75 @@ void SameAsSum() {
 }
 
 // Whether several threads group rows depends on the machine. So here no thread goes on with its second batch
-// before another one has had its first. (Not with the first: a thread wakes the others only after that.) A
-// scan combines small batches, so this needs more rows than one batch can have.
+// before another one has had its first. (Not with the first: a thread wakes the others only after that.) The
+// table has several batches, and an update gets a whole one.
+struct TwoThreads {
+  TwoThreads(Fixture& f, int calls_per_batch) : calls(calls_per_batch) { f.session.RegisterTable("many", Input(200000)); }
+  void Updating() {
+    std::unique_lock lock(mutex);
+    const bool second = ++updates[std::this_thread::get_id()] == calls + 1;
+    while (second && updates.size() < 2 && !ended) {
+      lock.unlock();
+      std::this_thread::yield();
+      lock.lock();
+    }
+  }
+  // The query fails, so nobody else may come.
+  void End() {
+    std::lock_guard lock(mutex);
+    ended = true;
+  }
+  const int calls;
+  std::mutex mutex;
+  std::map<std::thread::id, int> updates;
+  bool ended = false;
+};
+
 void StatesAreMerged() {
   for (const int pairs : {1, -1}) {
     Fixture f;
-    f.session.RegisterTable("many", Input(100000));
+    TwoThreads threads(f, 1);
     detail::host_group_settings = {.merge_in_pairs = pairs};
-    std::mutex mutex;
-    std::map<std::thread::id, int> updates;
-    f.host.on_call = [&](const std::string& name) {
-      if (name != "update") return;
-      std::unique_lock lock(mutex);
-      const bool second = ++updates[std::this_thread::get_id()] == 2;
-      while (second && updates.size() < 2) {
-        lock.unlock();
-        std::this_thread::yield();
-        lock.lock();
-      }
-    };
-    const auto expected = Read(f.Run("SELECT g, sum(x) FROM many GROUP BY g"), false);
-    CHECK(Read(f.Run("SELECT g, acme_sum(x) FROM many GROUP BY g"), false) == expected);
+    f.host.on_call = [&](const std::string& name) { if (name == "update") threads.Updating(); };
+    const std::string rest = ", count(x), length(min('text ' || x)), length(list(id)) FROM many GROUP BY g";
+    const auto expected = Read(f.Run("SELECT g, sum(x)" + rest), false);
+    CHECK(Read(f.Run("SELECT g, acme_sum(x)" + rest), false) == expected);
     CHECK(f.host.merges > 0);
     CHECK((f.host.largest_merge > 1) == (pairs < 0));
     f.host.on_call = {};
     f.CheckEmpty();
   }
+}
+
+// Counts the rows that the host gets, also those with nulls.
+Aggregate<int64_t> CountingRows(size_t arguments) {
+  return {
+      .arguments = std::vector<Type>(arguments, Type::Int64),
+      .result = Type::Int64,
+      .create = [](const AggregateRequest&) { return int64_t{0}; },
+      .update = [](const Batch&, AggregateStates<int64_t> states) { for (size_t i = 0; i < states.size(); ++i) ++states[i]; },
+      .merge = [](AggregateStates<int64_t> from, AggregateStates<int64_t> into) {
+        for (size_t i = 0; i < from.size(); ++i) into[i] += from[i];
+      },
+      .finish = [](AggregateStates<const int64_t> states) {
+        Cells counts;
+        for (size_t i = 0; i < states.size(); ++i) counts.push_back(states[i]);
+        return FixtureBatch(kResult, {counts});
+      },
+  };
+}
+
+// The host does not see a row that the FILTER of its call drops, and sees the others whatever they hold.
+void FilteredRowsStayAway() {
+  Fixture f;
+  f.session.RegisterAggregate("acme_count", CountingRows(1));
+  const std::string filters = "FILTER (WHERE id % 3 = 0), # FILTER (WHERE x > 0), # FROM t GROUP BY g";
+  const auto with = [&](const std::string& call) {
+    std::string sql = "SELECT g, # " + filters;
+    for (size_t at; (at = sql.find('#')) != std::string::npos;) sql.replace(at, 1, call);
+    return sql;
+  };
+  CHECK(Read(f.Run(with("acme_count(x)")), false) == Read(f.Run(with("count(*)")), false));
 }
 
 struct HostError : std::runtime_error {
@@ -276,19 +319,23 @@ void ErrorsOfTheHost() {
     for (const int after : {0, 1, 5}) {
       for (const int pairs : {1, -1}) {
         Fixture f;
-        detail::host_group_settings = {.batch_rows = 50, .result_bytes = 1, .merge_in_pairs = pairs};
+        TwoThreads threads(f, 2);
+        detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = pairs};
         std::atomic<int> calls{0};
         f.host.on_call = [&](const std::string& name) {
-          if (name == where && calls++ == after) throw HostError(name + " broke");
+          if (name == where && calls++ == after) {
+            threads.End();
+            throw HostError(name + " broke");
+          }
+          if (name == "update") threads.Updating();
         };
         std::string found;
         try {
-          (void)f.Run("SELECT g, acme_sum(x), acme_sum(id), count(*) FROM t GROUP BY g");
+          (void)f.Run("SELECT g, acme_sum(x), acme_sum(id), count(*) FROM many GROUP BY g");
         } catch (const HostError& error) {
           found = error.what();
         }
-        // One thread can have had all the rows, and then there is nothing to merge.
-        if (where != "merge" || calls > after) CHECK(found == where + " broke");
+        CHECK(found == where + " broke");
         f.host.on_call = {};
         f.CheckEmpty();
         CHECK(f.Run("SELECT acme_sum(x) FROM t").num_rows() == 1);
@@ -318,20 +365,23 @@ void LateErrorInAStream() {
 
 void CancelInEachCall() {
   for (const std::string where : {"create", "update", "merge", "finish"}) {
-    Fixture f;
-    detail::host_group_settings = {.batch_rows = 50, .result_bytes = 1, .merge_in_pairs = -1};
-    std::atomic<bool> reached{false};
-    f.host.on_call = [&](const std::string& name) {
-      if (name == where && !reached.exchange(true)) f.session.Cancel();
-    };
-    try {
-      (void)f.Run("SELECT g, acme_sum(x) FROM t GROUP BY g");
-      CHECK(!reached);  // Only a merge can be left out.
-    } catch (const EngineError& error) {
-      CHECK(error.code() == ErrorCode::Cancelled);
+    for (const int pairs : {1, -1}) {
+      Fixture f;
+      TwoThreads threads(f, 1);
+      detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = pairs};
+      std::atomic<bool> reached{false};
+      f.host.on_call = [&](const std::string& name) {
+        if (name == where && !reached.exchange(true)) {
+          threads.End();
+          f.session.Cancel();
+        }
+        if (name == "update") threads.Updating();
+      };
+      (void)ErrorOf([&] { (void)f.Run("SELECT g, acme_sum(x) FROM many GROUP BY g"); }, ErrorCode::Cancelled);
+      CHECK(reached);
+      f.host.on_call = {};
+      f.CheckEmpty();
     }
-    f.host.on_call = {};
-    f.CheckEmpty();
   }
 }
 
@@ -380,6 +430,18 @@ void GivesBackItsBlocks() {
   f.session.RegisterAggregate("acme_second", Counting([&] { if (!held) held = f.runtime->stats().working_live_bytes; }));
   (void)f.Run("SELECT acme_second(n) FROM (SELECT id, acme_first(x) AS n FROM t GROUP BY id ORDER BY n, id) GROUP BY n", 1);
   CHECK(held > 0 && held < 6000 * sizeof(Block) / 2);
+}
+
+// Neither is anything left once a LIMIT has enough groups. Their results are still in the states then.
+void ALimitEndsTheStates() {
+  Fixture f;
+  int64_t living = -1;
+  f.session.RegisterAggregate("acme_second", Counting([&] { if (living < 0) living = f.host.living; }));
+  detail::host_group_settings = {.result_bytes = 1};
+  const std::string some = "(SELECT id, acme_sum(x) AS n FROM t GROUP BY id LIMIT 3)";
+  CHECK(Read(f.Run("SELECT count(*), acme_second(n) FROM " + some, 1), false) == (Rows{{3, 1}}));
+  CHECK(living == 0);
+  f.CheckEmpty();
 }
 
 void MemoryLimit() {
@@ -557,9 +619,11 @@ void Refusals() {
 
 int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[]{
-      {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged}, {"ErrorsOfTheHost", ErrorsOfTheHost},
+      {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged},
+      {"FilteredRowsStayAway", FilteredRowsStayAway}, {"ErrorsOfTheHost", ErrorsOfTheHost},
       {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
-      {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks}, {"StopsEarly", StopsEarly},
+      {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks},
+      {"ALimitEndsTheStates", ALimitEndsTheStates}, {"StopsEarly", StopsEarly},
       {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
       {"WrongResults", WrongResults}, {"Names", Names}, {"Refusals", Refusals}};
   int failed = 0;

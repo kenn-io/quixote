@@ -143,24 +143,15 @@ class HostGroupStep {
         settings_(host_group_settings), contexts_(contexts) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "a host grouping requires an upstream channel");
   }
-  // A state can be in a place of any context, so all of them go before the first context does.
-  ~HostGroupStep() {
-    for (auto& context : contexts_) {
-      for (void* state : context.pair)
-        if (state) Destroy((*piles_)[context.pile], state);
-      context.part.reset();
-      context.groups.reset();
-    }
-    if (piles_)
-      for (const auto& pile : *piles_)
-        for (void* state : std::span(pile.states).subspan(pile.next)) Destroy(pile, state);
-    whole_.reset();
-    sources_.clear();
-  }
+  ~HostGroupStep() { Release(); }
+
+  // Called when nobody needs more results.
+  void Stop() { const Visit visit(*this); }
 
   InvokeResult Invoke(QueryState& query, size_t index) {
+    const Visit visit(*this);
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    if (output_->stopped || output_->finished) return InvokeResult::Finished;
+    if (Ended()) return InvokeResult::Finished;
     std::call_once(started_, [&] { memory_.emplace(query.budget(), step_); });
     auto& context = contexts_[index];
     switch (phase_.load(std::memory_order_acquire)) {
@@ -175,6 +166,42 @@ class HostGroupStep {
   }
 
  private:
+  bool Ended() const { return output_->stopped || output_->finished; }
+  // The query can go on for long after the last result, or after a LIMIT has enough of them. So the last context
+  // that leaves the step after that gives back its memory. Contexts that come later see that it has ended.
+  class Visit {
+   public:
+    explicit Visit(HostGroupStep& step) : step_(step) { ++step_.visits_; }
+    Visit(const Visit&) = delete;
+    Visit& operator=(const Visit&) = delete;
+    ~Visit() {
+      if (--step_.visits_ == 0 && step_.Ended() && !step_.released_.exchange(true)) step_.Release();
+    }
+
+   private:
+    HostGroupStep& step_;
+  };
+  // Destroys the states that are left, and only then frees their places. A state can be in a place of any context.
+  void Release() noexcept {
+    for (auto& context : contexts_) {
+      for (void*& state : context.pair)
+        if (state) Destroy((*piles_)[context.pile], std::exchange(state, nullptr));
+      context.part.reset();
+      context.groups.reset();
+    }
+    if (piles_)
+      for (const auto& pile : *piles_)
+        for (void* state : std::span(pile.states).subspan(pile.next)) Destroy(pile, state);
+    piles_.reset();
+    whole_.reset();
+    sources_.clear();
+    for (auto& context : contexts_) {
+      context.places.reset();
+      context.reader.reset();
+      context.ready.reset();
+    }
+  }
+
   struct Reader {
     explicit Reader(const std::shared_ptr<QueryBudget>& budget)
         : resource(budget), scratch(&resource), selected(&resource), states(&resource) {}
@@ -364,6 +391,7 @@ class HostGroupStep {
           (*piles_)[c * groups + places[s][g]].states.push_back(from.states[c][g]);
           from.states[c][g] = nullptr;
         }
+      sources_[s].groups.reset();
     }
     for (auto& pile : *piles_) {
       pile.left = pile.states.size();
@@ -469,7 +497,10 @@ class HostGroupStep {
     context.merged = 0;
     ++context.next_source;
     // The last reader frees the groups. What the merge has not used has no state any more.
-    if (source.parts_left.fetch_sub(1, std::memory_order_acq_rel) == 1) source.groups.reset();
+    if (source.parts_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      source.groups.reset();
+      source.parts.reset();
+    }
     return InvokeResult::Ready;
   }
 
@@ -500,11 +531,7 @@ class HostGroupStep {
       std::lock_guard lock(mutex_);
       last = ++parts_done_ == parts_;
     }
-    if (last) {
-      // No state is left. The query can go on for long, so do not keep their places until it ends.
-      for (auto& other : contexts_) other.places.reset();
-      FinishOutput();
-    }
+    if (last) FinishOutput();
     query.Wake();
     return last ? InvokeResult::Finished : InvokeResult::Ready;
   }
@@ -572,6 +599,8 @@ class HostGroupStep {
   const HostGroupPlan& step_;
   const std::shared_ptr<OutputState> output_;
   const HostGroupSettings settings_;
+  std::atomic<size_t> visits_{0};
+  std::atomic<bool> released_{false};
   std::once_flag started_;
   std::optional<StateMemory> memory_;  // Outlives all states and groups.
   // The places of all states are in here, so this outlives what follows.
@@ -596,10 +625,14 @@ PreparedPipeline MakeHostGroupPipeline(std::shared_ptr<Input> input, std::shared
                                        std::shared_ptr<OutputState> output, size_t contexts, uint64_t limit) {
   auto* op = output->op;
   auto step = std::make_shared<HostGroupStep>(std::move(input), std::move(plan), std::move(output), contexts);
-  return {[op, step = std::move(step)](QueryState& query, size_t index) {
-            ProfileScope scope(op);
-            return step->Invoke(query, index);
-          },
-          limit};
+  PreparedPipeline pipeline{[op, step](QueryState& query, size_t index) {
+                              ProfileScope scope(op);
+                              return step->Invoke(query, index);
+                            },
+                            limit};
+  pipeline.cancel_sources = [step = std::weak_ptr(step)] {
+    if (const auto here = step.lock()) here->Stop();
+  };
+  return pipeline;
 }
 }  // namespace quixote::detail
