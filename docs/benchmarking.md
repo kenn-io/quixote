@@ -32,6 +32,12 @@ the time. A first run fails if Python loads a module while the clock runs, becau
 do that with its first result. Every engine registers only the tables that the query uses, so that none pays for
 files that the query does not need.
 
+**Interruptions.** Our mini-PC has other work, which comes first and stops a benchmark at any moment.
+`clickhouse-local` then goes on with its next query later, because it starts a process for each query
+anyway. All other engines start their session again. We tried going on for them too, with a new
+process for each query of TPC-H SF 10. DuckDB and DataFusion then took 3% less time, more than their
+rounds differ, and one query of chDB took more than twice as long.
+
 **Not measured: cold storage.** In both conditions the files are in the page cache of the
 operating system. Reading them from a disk first would mostly measure the disk.
 
