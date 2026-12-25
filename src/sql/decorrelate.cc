@@ -3289,7 +3289,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (exact && !IsQuotedStringLiteral(b) && detail::ExprAccess::Get(b.expr).op == detail::Op::Literal) {
           const auto constant = FoldConstantVal(st, CastTo(st, b, a.type, ast.pos, true));
           const auto back = CastTo(st, constant, b.type, ast.pos, true);
-          if (const auto same = TryFoldConstant(st.session, back.expr.Equal(b.expr), Type::Boolean)) {
+          // But a decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
+          const bool too_large = a.type.id() == TypeId::Decimal128 && detail::ExprAccess::Get(constant.expr).op == detail::Op::TypedNull;
+          const auto same = too_large ? std::nullopt : TryFoldConstant(st.session, back.expr.Equal(b.expr), Type::Boolean);
+          if (same) {
             const auto& equal = detail::ExprAccess::Get(*same);
             return keep(equal.op == detail::Op::Literal && equal.value ? NullIf(a.expr, constant.expr) : a.expr);
           }

@@ -80,6 +80,26 @@ def test_nullif_in_other_clauses(session, duck):
         assert pa.table(session.sql(sql).collect()).to_pylist() == duck.sql(sql).to_arrow_table().to_pylist()
 
 
+def test_nullif_with_a_decimal_that_is_larger_than_its_type(session):
+    # Arrow columns are taken without a look at every value.
+    def decimals(numbers, type_):
+        return pa.Array.from_buffers(type_, len(numbers), [None, pa.py_buffer(b"".join(n.to_bytes(16, "little", signed=True) for n in numbers))])
+    table = pa.table({"a": decimals([100, 7], pa.decimal128(2, 0)), "b": decimals([10**12, 150], pa.decimal128(12, 2))})
+    rows = session.sql("SELECT nullif(a, 100) IS NULL AS a, nullif(a, 100.0) IS NULL AS b, nullif(b, 10000000000) IS NULL AS c, nullif(b, 1.5) IS NULL AS d, nullif(a, 7.5) IS NULL AS e FROM u", tables={"u": table})
+    assert pa.table(rows.collect()).to_pydict() == {"a": [True, False], "b": [True, False], "c": [True, False], "d": [False, True], "e": [False, False]}
+
+
+@pytest.mark.parametrize("narrow,wide", [(pa.string(), pa.large_string()), (pa.binary(), pa.large_binary())], ids=["text", "bytes"])
+def test_nullif_of_texts_with_two_widths(session, narrow, wide):
+    values = lambda *items: [i if i is None or narrow == pa.string() else i.encode() for i in items]
+    table = pa.table({"s": pa.array(values("a", "b", None, "a longer text than twelve"), narrow), "l": pa.array(values("a", "c", "d", None), wide)})
+    for a, b, type_, left in (("s", "l", narrow, values(None, "b", None, "a longer text than twelve")), ("l", "s", wide, values(None, "c", "d", None))):
+        got = pa.table(session.sql(f"SELECT nullif({a}, {b}) AS v FROM u", tables={"u": table}).collect())["v"]
+        assert got.type == type_ and got.to_pylist() == left
+        both = pa.table(session.sql(f"SELECT nullif({a}, {b}) AS v FROM u UNION ALL SELECT {a} FROM u", tables={"u": table}).collect())["v"]
+        assert both.type == type_ and both.to_pylist() == left + table[a].to_pylist()
+
+
 def test_nullif_refuses_what_cannot_be_compared(session):
     with pytest.raises(TypeError, match="incompatible SQL types"):
         session.sql("SELECT nullif(i, day) FROM t")

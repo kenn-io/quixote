@@ -1038,8 +1038,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     auto right = Bind(*node.right, input, false, extract);
     const auto &a = left.field.type, &b = right.field.type;
     const auto instant = [](const Type& type) { return type.is_date() || type.id() == TypeId::Timestamp; };
-    // The kernel compares two numbers, or two points in time, of different types.
-    const bool mixed = node.value && a != b && ((Numeric(a) && Numeric(b)) || (instant(a) && instant(b)) || (a.is_time() && b.is_time()));
+    // The kernel compares two numbers, two points in time, or two texts with offsets of two widths.
+    const bool mixed = node.value && a != b && ((Numeric(a) && Numeric(b)) || (instant(a) && instant(b)) || (a.is_time() && b.is_time()) ||
+                                                (a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary()));
     result->type = mixed ? a : ConditionalType(left, right);
     result->nullable = true;
     result->left = left.expr;
