@@ -890,8 +890,30 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
+      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
+  }
+
+  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
+  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
+  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
+  void Spend(std::optional<Batch>& batch) {
+    if (batch && IsForeign(*batch, *budget_)) {
+      spent_.push_back(*batch);
+      has_spent_.store(true, std::memory_order_relaxed);
+    }
+    batch.reset();
+  }
+  void FreeSpent(QueryState& query) {
+    if (!has_spent_.load(std::memory_order_relaxed)) return;
+    std::vector<Batch> spent;
+    {
+      std::lock_guard lock(mutex_);
+      spent.swap(spent_);
+      has_spent_.store(false, std::memory_order_relaxed);
+    }
+    query.Wake();
   }
 
   // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
@@ -2088,7 +2110,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      current_.reset();
+      // A table keeps its batches, so nothing of the application can run here.
+      if (input_->table) current_.reset();
+      else Spend(current_);
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2131,6 +2155,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
             {
               StateLock lock(*self);
               self->received_ = std::move(batch);
+              // Moving copies the reference. The last one must not go on this thread: with rows of the application that
+              // calls a release function, which can wait for the next call.
+              batch.reset();
               self->received_ready_ = true;
               self->reading_ = false;
             }
@@ -2145,8 +2172,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        const auto received = std::exchange(current_, std::nullopt);
-        current_ = ImportBatch(budget_, resource_.get(), *received, !input_->table);
+        // Spent before the import, which can fail.
+        const auto received = *current_;
+        if (!input_->table) Spend(current_);
+        current_ = ImportBatch(budget_, resource_.get(), received, !input_->table);
       }
     }
     if (eof_) return {};
@@ -2247,9 +2276,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool DrainReady() {
     bool drained = false;
     while (ordered_.front_ready()) {
-      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
-      // query, and the hook of this one takes the lock.
-      std::optional<Batch> batch, current, received;
+      // Destroyed after the output is unlocked. A cancel takes that lock.
+      std::optional<Batch> batch;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed) return drained;
@@ -2263,11 +2291,15 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
       drained = true;
-      if (!batch || quota_met) continue;
+      if (quota_met) Spend(batch);
+      if (!batch) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
         skipped_rows_ += skip;
-        if (skip == batch->num_rows()) continue;
+        if (skip == batch->num_rows()) {
+          Spend(batch);
+          continue;
+        }
         const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
         if (rows != batch->num_rows()) {
           auto columns = Columns(*batch);
@@ -2283,8 +2315,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current.swap(current_);
-          received.swap(received_);
+          Spend(current_);
+          Spend(received_);
           enough_ = output_->limit_reached = true;
         }
       }
@@ -2294,6 +2326,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
+      // Moving copies the reference. The consumer must not be done with the batch before this one goes.
+      batch.reset();
     }
     return drained;
   }
@@ -2302,8 +2336,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   // enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
-    current_.reset();
-    received_.reset();
+    Spend(current_);
+    Spend(received_);
     enough_ = output_->limit_reached = true;
   }
 
@@ -4196,6 +4230,8 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
+  std::vector<Batch> spent_;  // See Spend.
+  std::atomic<bool> has_spent_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;

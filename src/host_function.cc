@@ -49,13 +49,15 @@ class CallStep {
       {
         std::lock_guard lock(self->mutex_);
         self->ready_ = std::move(ready);
+        ready.reset();  // Moving copies the reference. The last one must not go on this thread.
         self->position_ += count;
         if (self->position_ == self->rows_->num_rows()) used.swap(self->rows_);
         self->calling_ = false;
       }
-      used.reset();
       self->DropIfStopped();
+      // Before the rows go. Their release function can wait for what the query does next.
       query.Wake();
+      used.reset();
     });
     return while_calling_;
   }
