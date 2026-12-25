@@ -2,6 +2,7 @@
 // How MERGE makes the new version of a table: which storage it shares, and what is left of one that ends early.
 #include <algorithm>
 #include <condition_variable>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -43,16 +44,17 @@ const std::byte* Storage(const Batch& batch, size_t column) {
   return c.values.data() + c.offset * 8;
 }
 
-// Makes the batches on this thread.
-Table Apply(const Table& table, const sql::TableChanges& changes) {
+// Makes the batches on this thread, with a limit for the memory of all of them together. `held` is what the statement has
+// already.
+Table Apply(const Table& table, const sql::TableChanges& changes, uint64_t left = 1 << 20, uint64_t held = 0) {
   sql::StatementRunner run;
-  run.build = [](size_t count, const sql::StatementRunner::MakeBatch& make) {
-    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  run.held = held;
+  run.left = [&] { return left; };
+  run.build = [&](size_t count, const sql::StatementRunner::MakeBatch& make) {
+    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), left);
     std::vector<Batch> out;
-    for (size_t i = 0; i < count; ++i) {
-      out.push_back(make(budget, i));
-      detail::ExportBatch(out.back());
-    }
+    for (size_t i = 0; i < count; ++i) out.push_back(make(budget, i));
+    for (const auto& batch : out) detail::ExportBatch(batch);
     return out;
   };
   return sql::ApplyChanges(table, changes, run);
@@ -69,11 +71,13 @@ void RandomChanges() {
     const auto piece_rows = std::array{4, 48}[below(2)];
     sql::rewrite_piece_rows = static_cast<uint64_t>(piece_rows);
     std::vector<Batch> batches;
+    std::vector<size_t> offsets;
     std::vector<Row> old;
     for (size_t b = below(5); b-- > 0;) {
       std::vector<Row> rows(below(12));
       for (auto& row : rows) row = {static_cast<int64_t>(below(100)), cell(), cell()};
-      batches.push_back(BatchOf(kSchema, rows, below(9)));
+      offsets.push_back(below(9));
+      batches.push_back(BatchOf(kSchema, rows, offsets.back()));
       old.insert(old.end(), rows.begin(), rows.end());
     }
     const auto table = Table::FromBatches(kSchema, batches);
@@ -123,14 +127,28 @@ void RandomChanges() {
     CHECK(next.schema() == kSchema);
     CHECK(RowsOf(next) == kept);
 
-    // Where a batch has no change and is not small, the new version has the same one.
+    // Where a batch has no change and is not small, the new version has the same one, unless the rows without a change
+    // need less than a quarter of what they keep.
+    size_t needed = 0, kept_rows = 0;
+    for (size_t b = 0, first = 0; b < batches.size(); first += batches[b++].num_rows()) {
+      const size_t in_batch = batches[b].num_rows();
+      size_t same = 0;
+      for (size_t begin = 0; begin < in_batch; begin += 4) {
+        const auto piece = touched.begin() + static_cast<std::ptrdiff_t>(first + begin);
+        const auto length = std::min<size_t>(4, in_batch - begin);
+        if (std::none_of(piece, piece + static_cast<std::ptrdiff_t>(length), std::identity())) same += length;
+      }
+      needed += same;
+      if (same) kept_rows += in_batch + offsets[b];
+    }
+    const bool shares = piece_rows == 4 && !changes.tidy && 4 * needed >= kept_rows + 4;
     std::map<const std::byte*, const Batch*> now;
     for (const auto& batch : next.batches()) now.emplace(Storage(batch, 0), &batch);
     size_t place = 0;
     for (const auto& batch : batches) {
       const auto begin = touched.begin() + static_cast<std::ptrdiff_t>(place), end = begin + static_cast<std::ptrdiff_t>(batch.num_rows());
       place += batch.num_rows();
-      if (batch.num_rows() < 2 || piece_rows != 4 || changes.tidy) continue;
+      if (batch.num_rows() < 2 || !shares) continue;
       if (std::find(begin, end, true) == end) {
         const auto same = now.find(Storage(batch, 0));
         CHECK(same != now.end() && same->second->num_rows() == batch.num_rows());
@@ -139,7 +157,7 @@ void RandomChanges() {
       }
     }
     const bool removes = std::ranges::any_of(rows, [](const Row& row) { return row[1] == 1; });
-    if (!removes && !old.empty() && !changes.updated[0] && piece_rows == 4 && !changes.tidy) {
+    if (!removes && !old.empty() && !changes.updated[0] && shares) {
       CHECK(batches.front().num_rows() < 2 || now.contains(Storage(batches.front(), 0)));
       ++columns_shared;
     }
@@ -281,8 +299,7 @@ void OldStorageIsReleased() {
   auto table = remove(Table::FromBatches(kSchema, {large}), 32, 36);
   table = remove(table, 0, 16);
   CHECK(pinned(table) == 2);
-  const auto merged = remove(table, 0, 16, false);  // a MERGE does not look at that
-  CHECK(pinned(merged) == 1);
+  CHECK(pinned(remove(table, 0, 16, false)) == 0);  // also in a MERGE, if it changes so much
   table = remove(table, 0, 16);
   CHECK((RowsOf(table) == std::vector<Row>(rows.begin() + 36, rows.end())));
   CHECK(pinned(table) == 0);
@@ -488,6 +505,97 @@ void AnImportIsReleasedAsAWhole() {
   sql::rewrite_piece_rows = 65536;
 }
 
+// Imports of two batches can share a buffer, and still each has long texts of its own. When all texts are replaced, both
+// imports go away, also in a MERGE, although it replaces only one of three columns.
+void ImportsThatShareABuffer() {
+  sql::rewrite_piece_rows = 4;
+  const std::vector<int64_t> numbers(8, 5);
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  struct Texts {
+    std::vector<char> bytes;
+    std::vector<int32_t> offsets;
+  };
+  std::vector<std::shared_ptr<Texts>> owners;
+  std::vector<Batch> batches;
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  const auto budget = std::make_shared<detail::QueryBudget>(ledger, uint64_t{1} << 20);
+  for (const int32_t length : {1, 500}) {
+    const auto texts = std::make_shared<Texts>(Texts{std::vector<char>(static_cast<size_t>(8 * length), 'x'), {}});
+    for (int32_t row = 0; row <= 8; ++row) texts->offsets.push_back(row * length);
+    const auto import = [&](const auto& values) { return detail::Buffer::Import(ledger, texts, std::as_bytes(std::span(values))); };
+    detail::Column text(import(texts->bytes));
+    text.offsets = import(texts->offsets);
+    const detail::Column number(import(numbers));
+    batches.push_back(detail::MakeBatch(budget, schema, 8, std::array{number, number, text}));
+    owners.push_back(texts);
+  }
+  const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  std::vector<Row> all;
+  for (int64_t place = 0; place < 16; ++place) all.push_back({place, 0});
+  const auto rows = BatchOf(places, all);
+  detail::Column empty;
+  const std::vector<int32_t> zeros(17);
+  empty.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(zeros)));
+  auto fields = places.fields;
+  fields.push_back(schema.fields[2]);
+  const Schema with_text{fields, {}};
+  const auto new_texts = detail::MakeBatch(budget, with_text, 16, std::array{detail::Columns(rows)[0], detail::Columns(rows)[1], empty});
+  const auto table = Table::FromBatches(schema, std::exchange(batches, {}));
+  for (const bool tidy : {true, false}) {
+    const auto next = Apply(table, {Table::FromBatches(with_text, {new_texts}), {2}, {false, false, true}, tidy});
+    CHECK(Values(next, 1) == std::vector<Cell>(16, 5));
+    for (const auto& batch : next.batches())
+      for (const auto& column : detail::Columns(batch))
+        for (const auto& owner : owners) CHECK(column.values.storage().origin != owner.get() && column.offsets.storage().origin != owner.get());
+  }
+  sql::rewrite_piece_rows = 65536;
+}
+
+// A MERGE copies rows only if it needs no larger memory limit for that, also if its new values are much longer than the
+// old ones.
+void ACopyNeedsNoLargerLimit() {
+  sql::rewrite_piece_rows = 4;
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  const auto texts = [&](size_t count, size_t length) {
+    const std::vector<char> bytes(count * length, 'x');
+    std::vector<int32_t> offsets;
+    for (size_t row = 0; row <= count; ++row) offsets.push_back(static_cast<int32_t>(row * length));
+    detail::Column text(detail::Buffer::Copy(budget, std::as_bytes(std::span(bytes))));
+    text.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(offsets)));
+    return text;
+  };
+  // 200 numbers in storage for 4000, and in every piece one of four texts of 20 bytes becomes one of 1000.
+  const std::vector<int64_t> numbers(4000, 5);
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  const std::array columns{detail::Column(detail::Buffer::Copy(budget, std::as_bytes(std::span(numbers)))), texts(200, 20)};
+  const auto* origin = columns[0].values.storage().origin;
+  const auto batch = detail::MakeBatch(budget, schema, 200, columns);
+  std::vector<Row> rows;
+  for (int64_t place = 0; place < 200; place += 4) rows.push_back({place, 0});
+  Schema with_text{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  const auto places = BatchOf(with_text, rows);
+  with_text.fields.push_back(schema.fields[1]);
+  const auto longer = detail::MakeBatch(budget, with_text, 50, std::array{detail::Columns(places)[0], detail::Columns(places)[1], texts(50, 1000)});
+  const sql::TableChanges changes{Table::FromBatches(with_text, {longer}), {1}, {false, true}};
+  const auto smallest = [&](bool adds_up) {
+    auto table = Table::FromBatches(schema, {batch});
+    if (!adds_up) detail::SetSpareBytes(table, 1 << 30);
+    for (uint64_t left = 1024;; left += 256) {
+      try {
+        CHECK(Apply(table, changes, left, 50 * 1000).num_rows() == 200);
+        return left;
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+      }
+    }
+  };
+  CHECK(smallest(true) == smallest(false));
+  // With enough memory it does copy.
+  const auto next = Apply(Table::FromBatches(schema, {batch}), changes, 1 << 20, 50 * 1000);
+  for (const auto& b : next.batches()) CHECK(detail::Columns(b)[0].values.storage().origin != origin);
+  sql::rewrite_piece_rows = 65536;
+}
+
 void ChangesThatDoNotFit() {
   sql::TableChanges changes{Table::FromBatches(kSchema, {BatchOf(kSchema, {{1, 1, 1}, {2, 2, 2}})}), {0, 1, 2}, {true, true, true}};
   const auto table = changes.rows;
@@ -585,6 +693,82 @@ void FewStatementsCopyTheTable() {
   for (const auto* rows : {"1", "3", "70"})
     for (const auto* text : {"''", "'a'", "NULL"})
       CHECK(count("SELECT k = 0 AS b, " + std::string(text) + " || '' AS s, 0 AS v FROM range(" + rows + ") r(k)", 65536, 5, value) == 0);
+}
+
+// Adding up can take longer than a small MERGE. So it does that only when half of the values were made anew since the last
+// time, also by other statements.
+void AMergeWaitsToAddUp() {
+  sql::rewrite_piece_rows = 4;
+  auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 1});
+  Session session(runtime);
+  // 200 rows in storage for 4000.
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  std::vector<int64_t> numbers(4000);
+  std::iota(numbers.begin(), numbers.end(), 0);
+  const detail::Column column(detail::Buffer::Copy(budget, std::as_bytes(std::span(numbers))));
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const auto large = Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 200, std::array{column, column})});
+  const auto* origin = column.values.storage().origin;
+  const auto statements = [&](const std::string& between, int64_t rows_in_between) {
+    Store(session, large);
+    for (int count = 1;; ++count) {
+      CHECK(count < 60);
+      const auto k = std::to_string(4 * count);
+      CHECK(session.Execute("MERGE INTO t USING (VALUES (" + k + ")) s(k) ON t.k = s.k WHEN MATCHED THEN DELETE").rows_affected == 1);
+      const auto now = Stored(session);
+      CHECK(static_cast<int64_t>(now.num_rows()) == 200 - count + (count - 1) * rows_in_between);
+      if (std::ranges::none_of(now.batches(), [&](const Batch& b) { return detail::Columns(b)[0].values.storage().origin == origin; })) return count;
+      if (!between.empty()) session.Execute(between);
+    }
+  };
+  // Each makes the other three of four rows anew.
+  CHECK(statements("", 0) == 23);
+  // Sixteen INSERTs of a row join 32 rows that were there, so 17 * 8 + 32 * 2 are half of the 400 values.
+  CHECK(statements("INSERT INTO t VALUES (-1, 0)", 1) == 17);
+  // An UPDATE does not wait.
+  Store(session, large);
+  session.Execute("UPDATE t SET v = -1 WHERE k = 4");
+  for (const auto& batch : Stored(session).batches()) CHECK(detail::Columns(batch)[0].values.storage().origin != origin);
+
+  // A MERGE that has no memory for a copy shares the rows, as it needs none for that.
+  const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  std::vector<Row> most;
+  for (int64_t place = 0; place < 120; ++place) most.push_back({place, 1});
+  const sql::TableChanges changes{Table::FromBatches(places, {BatchOf(places, most)}), {}, {false, false}};
+  for (const uint64_t left : {4000, 100000}) {
+    const auto rest = Apply(large, changes, left);
+    CHECK(rest.num_rows() == 80);
+    CHECK((detail::Columns(rest.batches()[0])[0].values.storage().origin == origin) == (left == 4000));
+  }
+  sql::rewrite_piece_rows = 65536;
+}
+
+// An INSERT passes on how many values were made anew since somebody added up, whether it joins small batches or not. The
+// rows that it joins count as well, because their old storage can be a part of an import.
+void AnInsertCountsWhatItJoins() {
+  sql::rewrite_piece_rows = 4;
+  auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 1});
+  Session session(runtime);
+  const auto count = [&] { return -detail::SpareBytes(Stored(session)); };
+  Store(session, Numbers(400, 100));
+  CHECK(count() == 0);
+  session.Execute("MERGE INTO t USING (VALUES (5)) s(k) ON t.k = s.k WHEN MATCHED THEN DELETE");
+  CHECK(count() == 4 * 3);
+  // One row does not join the 100 before it, the next one joins the first, and a third is alone again.
+  for (const int64_t values : {12, 12 + 3, 12 + 3}) {
+    session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
+    CHECK(count() == values);
+  }
+  detail::joined_batch_bytes = 0;  // and now none is joined
+  session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
+  CHECK(count() == 15 && Stored(session).batches().back().num_rows() == 1);
+  detail::joined_batch_bytes = 1 << 20;
+  // An UPDATE adds up, and then rows with storage that nobody has looked at follow.
+  session.Execute("UPDATE t SET v = 0 WHERE k = 7");
+  CHECK(count() < 0);
+  session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
+  CHECK(count() >= 0);
+  sql::rewrite_piece_rows = 65536;
 }
 
 // Gives nothing until it is cancelled.
@@ -722,9 +906,13 @@ int main() {
   StorageIsBounded();
   EmptyListsLetGoOfTheElements();
   AnImportIsReleasedAsAWhole();
+  ImportsThatShareABuffer();
+  ACopyNeedsNoLargerLimit();
   ChangesThatDoNotFit();
   StatementsShareStorage();
   FewStatementsCopyTheTable();
+  AMergeWaitsToAddUp();
+  AnInsertCountsWhatItJoins();
   AnEarlyEndChangesNothing();
   NoProfileIsMade();
   ASourceCannotRunOne();

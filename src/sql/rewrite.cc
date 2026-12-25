@@ -8,8 +8,6 @@
 #include <numeric>
 #include <ranges>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -139,7 +137,6 @@ class NewVersion {
     for (size_t c = 0, at = 2; c < changes.updated.size(); ++c) {
       const bool has_values = std::ranges::find(changes.columns, c) != changes.columns.end();
       if (changes.updated[c]) {
-        new_storage_ = new_storage_ && std::ranges::all_of(changes.rows.batches(), [&](const Batch& b) { return detail::HasOwnStorage(b, at); });
         updated_.fields.push_back(table.schema().fields[c]);
         updated_.fields.back().nullable = true;  // checked when the batch gets its schema
         updated_at_.emplace_back(c, at);
@@ -147,6 +144,8 @@ class NewVersion {
         others_.fields.push_back(table.schema().fields[c]);
         others_at_.emplace_back(c, c);
       }
+      if (has_values)
+        new_storage_ = new_storage_ && std::ranges::all_of(changes.rows.batches(), [&](const Batch& b) { return detail::HasOwnStorage(b, at); });
       at += has_values;
     }
   }
@@ -326,45 +325,81 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
 
   // A statement that changes a few rows must not pay for the size of the table, so it shares the others. But they keep
   // all of their old storage alive, also what is gone. If they need less than a quarter of it, all rows are copied.
-  bool copy = false;
-  uint64_t spare = 0;
-  if (changes.tidy) {
-    const auto for_each_buffer = [&](const Piece& piece, bool shared, const auto& f) {
-      for (size_t c = 0; c < fields.size(); ++c)
-        if (shared == (!piece.removed && !(piece.changes && changes.updated[c])))
-          ForEachBuffer(fields[c].type, detail::Columns(old[piece.batch])[c], piece.begin, piece.rows, f);
-    };
-    uint64_t gone = 0;
+  const auto shares = [&](const Piece& piece, size_t c) { return !piece.removed && !(piece.changes && changes.updated[c]); };
+  const auto for_each_buffer = [&](const Piece& piece, size_t c, const auto& f) {
+    ForEachBuffer(fields[c].type, detail::Columns(old[piece.batch])[c], piece.begin, piece.rows, f);
+  };
+  uint64_t gone = 0, made_anew = 0;  // bytes, and values, of which those of a long text count more than others
+  if (!ChangeCursor(changes.rows).IsNewRow())
     for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
-      if (piece.changes) for_each_buffer(piece, false, [&](const auto&, uint64_t size) { gone += size; });
+      if (!piece.changes) return;
+      uint64_t all = 0, anew = 0;
+      for (size_t c = 0; c < fields.size(); ++c)
+        for_each_buffer(piece, c, [&](const auto&, uint64_t size) { all += size, anew += shares(piece, c) ? 0 : size; });
+      gone += anew;
+      made_anew += static_cast<uint64_t>(static_cast<double>(piece.rows * fields.size()) * static_cast<double>(anew) / static_cast<double>(std::max<uint64_t>(all, 1)));
     });
-    // Adding up all columns of all batches can take longer than the rest of the statement. What is written anew needs
-    // all that it keeps, so until enough old rows are gone, the last result says that there is nothing to copy.
-    spare = detail::SpareBytes(table);
-    if (gone < spare) {
-      spare -= gone;
-    } else {
-      uint64_t needed = 0, kept = 0;
-      std::unordered_set<const void*> origins;
-      for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
-        for_each_buffer(piece, true, [&](const auto& buffer, uint64_t size) {
-          origins.insert(buffer.storage().origin);
-          needed += size;
-        });
-      });
-      std::unordered_map<const void*, uint64_t> seen;  // of these origins, by address. Imports can share one, with other lengths.
-      for (const auto& batch : old)
-        for (size_t c = 0; c < fields.size(); ++c)
-          ForEachBuffer(fields[c].type, detail::Columns(batch)[c], 0, batch.num_rows(), [&](const auto& buffer, uint64_t) {
-            const auto part = buffer.storage();
-            if (!origins.contains(part.origin)) return;
-            auto& bytes = seen[part.data];
-            kept += std::max<uint64_t>(bytes, part.bytes) - bytes;
-            bytes = std::max<uint64_t>(bytes, part.bytes);
-          });
-      copy = needed < kept / 4;
-      spare = copy ? 0 : needed - kept / 4;
+  // Adding up all columns of all batches can take longer than the rest of the statement. What is written anew needs
+  // all that it keeps, so until enough old rows are gone, the last result says that there is nothing to copy. A MERGE,
+  // which can be small, waits longer: until as many values as half of the table have been made anew.
+  bool copy = false;
+  auto spare = detail::SpareBytes(table);
+  if (spare < 0) made_anew += static_cast<uint64_t>(-spare);
+  if (!gone || (spare > 0 && gone < static_cast<uint64_t>(spare))) {
+    spare -= static_cast<int64_t>(gone);
+  } else if (!changes.tidy && made_anew < table.num_rows() * fields.size() / 2) {
+    spare = -static_cast<int64_t>(made_anew);
+  } else {
+    std::vector<Piece> pieces;
+    for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) { pieces.push_back(piece); });
+    // The storage that the pieces share, or let go of, and how many bytes of it they use. Neighboring batches can be
+    // parts of the same storage, with other lengths if it is an import. Other double entries can stay, and with
+    // `origins` also those that came with another import.
+    using Storage = detail::Buffer::Storage;
+    const auto add_up = [&](bool shared, bool origins, std::vector<Storage>& parts) {
+      uint64_t used = 0;
+      for (size_t c = 0; c < fields.size(); ++c)
+        for (const auto& piece : pieces)
+          if (shares(piece, c) == shared)
+            for_each_buffer(piece, c, [&](const auto& buffer, uint64_t size) {
+              used += size;
+              const auto part = buffer.storage();
+              for (size_t i = parts.size(); i > 0 && i + 2 > parts.size(); --i)
+                if (parts[i - 1].data == part.data && (!origins || parts[i - 1].origin == part.origin)) {
+                  parts[i - 1].bytes = std::max(parts[i - 1].bytes, part.bytes);
+                  return;
+                }
+              parts.push_back(part);
+            });
+      return used;
+    };
+    const auto sum = [](const std::vector<Storage>& parts) {
+      return std::accumulate(parts.begin(), parts.end(), uint64_t{0}, [](uint64_t bytes, const Storage& part) { return bytes + part.bytes; });
+    };
+    std::vector<Storage> parts, others;
+    const auto needed = add_up(true, false, parts);
+    add_up(false, false, others);
+    auto kept = sum(parts) + sum(others);
+    if (needed < kept / 4) {
+      // That can be too much. Exactly: each storage once, and of those that go away only what comes from the same import
+      // as one that stays.
+      parts.clear();
+      others.clear();
+      add_up(true, true, parts);
+      add_up(false, true, others);
+      std::ranges::sort(parts, {}, &Storage::origin);
+      std::erase_if(others, [&](const Storage& part) { return !std::ranges::binary_search(parts, part.origin, {}, &Storage::origin); });
+      parts.insert(parts.end(), others.begin(), others.end());
+      std::ranges::sort(parts, [](const Storage& a, const Storage& b) { return std::pair(a.data, b.bytes) < std::pair(b.data, a.bytes); });
+      const auto twice = std::ranges::unique(parts, {}, &Storage::data);  // keeps the longest
+      parts.erase(twice.begin(), twice.end());
+      kept = sum(parts);
     }
+    // A MERGE could do without memory for rows that stay. So that it does not fail for that, it copies them only if
+    // they fit easily beside what it writes itself: old values again, new ones, of which `held` has a copy, and 32
+    // bytes for each row while that goes on.
+    copy = needed < kept / 4 && (changes.tidy || needed + gone + run.held + 32 * table.num_rows() < run.left() / 2);
+    spare = std::max<int64_t>(0, static_cast<int64_t>(needed) - static_cast<int64_t>(kept / 4));
   }
 
   // The batches of the new version in order: as they are, or the pieces to make one from.
@@ -381,7 +416,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
     const bool whole = piece.rows == batch.num_rows();
     // Each batch costs all later queries, so small neighbors become one, but only once for a table: any two of them fit
     // into one batch.
-    const bool small = changes.tidy && (whole || copy) && piece.rows < most / 2;
+    const bool small = (copy || (changes.tidy && whole)) && piece.rows < most / 2;
     if (whole && !piece.changes && !copy && !small) {
       room.reset();
       parts.push_back(batch);
@@ -445,7 +480,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
     if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
   auto next = Table::FromBatches(table.schema(), std::move(out));
   // The next statement has to add up again if new values are in storage that this one took for gone.
-  detail::SetSpareBytes(next, version.new_storage() ? spare : 0);
+  detail::SetSpareBytes(next, version.new_storage() ? spare : std::min<int64_t>(spare, 0));
   return next;
 }
 

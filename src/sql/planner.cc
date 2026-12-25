@@ -4847,6 +4847,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     run.held += running.HandedOver();
     return table;
   };
+  run.left = [&] { return detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), rest().memory_limit); };
   run.collect = [&](const Query& q) { return collect(q, rest()); };
   run.build = [&](size_t count, StatementRunner::MakeBatch make) -> std::vector<Batch> {
     check_cancelled();
