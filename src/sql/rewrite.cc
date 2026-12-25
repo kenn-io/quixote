@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <ranges>
 #include <span>
 #include <utility>
 
 #include "batch.h"
+#include "query.h"
 #include "sort.h"
 
 namespace quixote::sql {
@@ -26,7 +28,7 @@ std::vector<Column> SliceColumns(const Batch& batch, uint64_t begin) {
   return out;
 }
 
-// The changes one after the other.
+// A change, and the way to those behind it.
 class ChangeCursor {
  public:
   explicit ChangeCursor(const Table& changes) : batches_(changes.batches()) { Skip(); }
@@ -44,13 +46,29 @@ class ChangeCursor {
     return Bit(c.values, c.offset + row_);
   }
   void Next() { ++row_, Skip(); }
+  // Goes to the first change at `place` or behind it.
+  void SkipTo(uint64_t place) {
+    for (; !AtEnd(); ++batch_, row_ = 0) {
+      const auto& c = Place();
+      const auto* places = reinterpret_cast<const int64_t*>(c.values.data()) + c.offset;
+      const auto before = [&](uint64_t row) {
+        return (!c.validity.size() || Bit(c.validity, c.offset + row)) && static_cast<uint64_t>(places[row]) < place;
+      };
+      const auto rows = batches_[batch_].num_rows();
+      if (rows && !before(rows - 1)) {
+        row_ = *std::ranges::partition_point(std::views::iota(row_, rows), before);
+        return;
+      }
+    }
+  }
+  bool operator==(const ChangeCursor& other) const { return batch_ == other.batch_ && row_ == other.row_; }
   size_t batch() const { return batch_; }
   uint64_t row() const { return row_; }
 
  private:
   const Column& Place() const { return detail::Columns(batches_[batch_])[0]; }
   void Skip() {
-    while (batch_ < batches_.size() && row_ == batches_[batch_].num_rows()) ++batch_, row_ = 0;
+    for (; batch_ < batches_.size() && row_ == batches_[batch_].num_rows(); ++batch_) row_ = 0;
   }
   std::span<const Batch> batches_;
   size_t batch_ = 0;
@@ -62,8 +80,8 @@ struct Piece {
   size_t batch;          // of the old version, or of the changes for new rows
   uint64_t begin, rows;  // in that batch
   uint64_t first = 0;    // the place of its first row
-  std::optional<ChangeCursor> changes;  // where those of its rows start, if there are any
-  uint64_t removed = 0;
+  // The changes of its rows, if there are any, and the one behind them.
+  std::optional<std::pair<ChangeCursor, ChangeCursor>> changes;
   bool added = false;  // new rows
 };
 
@@ -79,36 +97,59 @@ class NewVersion {
     }
   }
 
-  // The old rows of a piece with their changes.
+  // The old rows of a piece with their changes. It can have no row left.
   Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, const Piece& piece) const {
+    const auto& [begin, end] = *piece.changes;
+    uint64_t changed = 0, removed = 0, next = piece.first;
+    auto last_batch = begin.batch();
+    for (auto change = begin; !(change == end); change.Next()) {
+      const auto place = change.place();
+      if (place + 1 == next)
+        throw EngineError(ErrorCode::Invalid, "more than one row of the source would change the same row of the table; "
+                                              "make the rows of the source unique, or add a condition to ON or WHEN");
+      if (place < next || place >= piece.first + piece.rows) throw EngineError(ErrorCode::Internal, "changes are not in order");
+      next = place + 1;
+      ++changed;
+      removed += change.Removes();
+      last_batch = change.batch();
+    }
     const Batch& old = table_.batches()[piece.batch];
-    detail::BudgetResource scratch(budget);
-    // Where the rows of the new batch are: 0 stands for the old batch, and the others for those of the changes.
-    std::pmr::vector<detail::SortRow> values(&scratch), stay(&scratch);
-    values.reserve(piece.rows - piece.removed);
-    if (piece.removed) stay.reserve(piece.rows - piece.removed);
-    auto change = *piece.changes;
-    const auto first_batch = change.batch();
-    auto last_batch = first_batch;
-    for (uint64_t i = 0; i < piece.rows; ++i) {
-      const auto row = piece.begin + i;
-      const bool changes = !change.AtEnd() && !change.IsNewRow() && change.place() == piece.first + i;
-      if (!changes || !change.Removes()) {
-        values.push_back(changes ? detail::SortRow{1 + change.batch() - first_batch, change.row()} : detail::SortRow{0, row});
-        if (piece.removed) stay.push_back({0, row});
-      }
-      if (changes) last_batch = change.batch(), change.Next();
-    }
-
+    const auto rows = piece.rows - removed;
     std::vector<Column> columns = SliceColumns(old, piece.begin);
-    if (!updated_.fields.empty()) {
-      std::vector<Batch> sources{Updated(budget, old, [&](size_t c) { return changes_.columns[c - 2]; })};
-      for (auto b = first_batch; b <= last_batch; ++b)
-        sources.push_back(Updated(budget, changes_.rows.batches()[b], [](size_t c) { return c; }));
-      const auto made = detail::MaterializeRows(budget, &scratch, updated_, sources, values);
-      for (size_t u = 0; u < updated_at_.size(); ++u) columns[changes_.columns[updated_at_[u] - 2]] = detail::Columns(made)[u];
+    detail::BudgetResource scratch(budget);
+    if (rows && !updated_.fields.empty()) {
+      if (changed == piece.rows && !removed && begin.batch() == last_batch) {
+        const auto all = SliceColumns(changes_.rows.batches()[last_batch], begin.row());
+        for (const auto c : updated_at_) columns[changes_.columns[c - 2]] = all[c];
+      } else {
+        // Where the rows of the new batch are: 0 stands for the old batch, and the others for those of the changes.
+        std::pmr::vector<detail::SortRow> from(&scratch);
+        from.reserve(rows);
+        auto change = begin;
+        for (uint64_t i = 0; i < piece.rows; ++i) {
+          if (change == end || change.place() != piece.first + i) {
+            from.push_back({0, piece.begin + i});
+            continue;
+          }
+          if (!change.Removes()) from.push_back({1 + change.batch() - begin.batch(), change.row()});
+          change.Next();
+        }
+        std::vector<Batch> sources{Updated(budget, old, [&](size_t c) { return changes_.columns[c - 2]; })};
+        for (auto b = begin.batch(); b <= last_batch; ++b)
+          sources.push_back(Updated(budget, changes_.rows.batches()[b], [](size_t c) { return c; }));
+        const auto made = detail::MaterializeRows(budget, &scratch, updated_, sources, from);
+        for (size_t u = 0; u < updated_at_.size(); ++u) columns[changes_.columns[updated_at_[u] - 2]] = detail::Columns(made)[u];
+      }
     }
-    if (piece.removed) {
+    if (rows && removed) {
+      std::pmr::vector<detail::SortRow> stay(&scratch);
+      stay.reserve(rows);
+      auto change = begin;
+      for (uint64_t i = 0; i < piece.rows; ++i) {
+        const bool changes = !(change == end) && change.place() == piece.first + i;
+        if (!changes || !change.Removes()) stay.push_back({0, piece.begin + i});
+        if (changes) change.Next();
+      }
       Schema others;
       std::vector<size_t> at;
       std::vector<Column> from;
@@ -122,7 +163,7 @@ class NewVersion {
       const auto made = detail::MaterializeRows(budget, &scratch, others, source, stay);
       for (size_t c = 0; c < at.size(); ++c) columns[at[c]] = detail::Columns(made)[c];
     }
-    return detail::MakeBatch(budget, table_.schema(), piece.rows - piece.removed, columns);
+    return detail::MakeBatch(budget, table_.schema(), rows, columns);
   }
 
   Batch Unchanged(const std::shared_ptr<detail::QueryBudget>& budget, const Piece& piece) const {
@@ -185,7 +226,6 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
 
   const auto most = rewrite_piece_rows;
   ChangeCursor change(changes.rows);
-  std::optional<uint64_t> last;
   uint64_t first = 0;
   for (size_t b = 0; b < old.size(); ++b) {
     const auto rows = old[b].num_rows();
@@ -196,18 +236,13 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
     };
     for (uint64_t begin = 0; begin < rows; begin += most) {
       Piece piece{.batch = b, .begin = begin, .rows = std::min(most, rows - begin), .first = first + begin};
-      for (; !change.AtEnd() && !change.IsNewRow() && change.place() < piece.first + piece.rows; change.Next()) {
-        if (last == change.place())
-          throw EngineError(ErrorCode::Invalid, "more than one row of the source would change the same row of the table; "
-                                                "make the rows of the source unique, or add a condition to ON or WHEN");
-        if (!piece.changes) piece.changes = change;
-        last = change.place();
-        piece.removed += change.Removes();
-      }
-      if (!piece.changes) continue;
+      const auto before = change;
+      change.SkipTo(piece.first + piece.rows);
+      if (change == before) continue;
+      piece.changes.emplace(before, change);
       share(begin);
       shared = begin + piece.rows;
-      if (piece.removed < piece.rows) make(std::move(piece));
+      make(std::move(piece));
     }
     share(rows);
     first += rows;
@@ -227,7 +262,150 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
   });
   for (size_t i = 0; i < pieces.size(); ++i) batches[pieces[i].first] = std::move(made[i]);
   std::vector<Batch> out;
-  for (auto& batch : batches) out.push_back(std::move(*batch));
+  for (auto& batch : batches)
+    if (batch->num_rows()) out.push_back(std::move(*batch));
   return Table::FromBatches(table.schema(), std::move(out));
+}
+
+// --- UPDATE, DELETE and MERGE as queries -----------------------------------------
+
+namespace {
+constexpr const char* kPlace = "__qx_place";
+
+ExprAst BooleanLiteral(bool value, Position pos) {
+  ExprAst out;
+  out.kind = ExprKind::Boolean;
+  out.pos = pos;
+  out.flag = value;
+  return out;
+}
+}  // namespace
+
+ExprAst PhysicalColumn(const std::string& physical, Position pos) {
+  ExprAst out;
+  out.kind = ExprKind::Column;
+  out.pos = pos;
+  out.text = out.physical = physical;
+  return out;
+}
+
+std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos) {
+  auto out = std::make_shared<TableRefAst>();
+  out->pos = pos;
+  out->planned = std::make_shared<const Relation>(std::move(rel));
+  return out;
+}
+
+std::optional<ChangingStatement> AsChanging(const StatementAst& stmt) {
+  const auto as = [](std::string_view verb, const auto& s) { return ChangingStatement{verb, s.catalog, s.schema, s.name, s.pos}; };
+  if (const auto* s = std::get_if<UpdateAst>(&stmt.body)) return as("UPDATE", *s);
+  if (const auto* s = std::get_if<DeleteAst>(&stmt.body)) return as("DELETE from", *s);
+  if (const auto* s = std::get_if<MergeAst>(&stmt.body)) return as("MERGE INTO", *s);
+  return {};
+}
+
+std::vector<const ExprAst*> ValuesOf(const std::vector<std::pair<std::string, ExprAst>>& assignments, const Schema& schema,
+                                     Position pos) {
+  std::vector<const ExprAst*> out(schema.fields.size(), nullptr);
+  std::vector<bool> taken(schema.fields.size());
+  for (const auto& [column, value] : assignments) out[StoredColumn(schema, column, taken, "UPDATE", pos)] = &value;
+  return out;
+}
+
+PreparedChanges PrepareChanges(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
+                               const StatementAst& stmt) {
+  const auto s = AsChanging(stmt).value();
+  PreparedChanges out{ResolveStoredTable(cat, snapshot, s.catalog, s.schema, s.name, s.verb, s.pos), true, {}, {}};
+  const Schema& schema = out.stored.table.schema();
+  out.updated.resize(schema.fields.size());
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) {
+    out.places = false;
+    PrepareMerge(*merge, out);
+  } else if (const auto* up = std::get_if<UpdateAst>(&stmt.body)) {
+    const auto values = ValuesOf(up->assignments, schema, up->pos);
+    for (size_t i = 0; i < values.size(); ++i) {
+      if (!values[i]) continue;
+      // An aggregate or window would change how many rows there are.
+      if (ContainsAggregate(*values[i]) || ContainsWindow(*values[i]))
+        Fail(values[i]->pos, "UPDATE values cannot use aggregate or window functions; use a scalar subquery");
+      out.updated[i] = true;
+      out.columns.push_back(i);
+    }
+  }
+  return out;
+}
+
+void ForEachValue(const StatementAst& stmt, const Schema& schema, const RecordTypes& record) {
+  const auto each = [&](const std::vector<const ExprAst*>& values) {
+    for (size_t i = 0; i < values.size(); ++i)
+      if (values[i]) record(*values[i], schema.fields[i].type);
+  };
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) {
+    record(merge->on, Type::Boolean);
+    for (const auto& c : merge->clauses) {
+      if (c.condition) record(*c.condition, Type::Boolean);
+      each(ValuesOf(c, schema));
+    }
+  } else if (const auto* up = std::get_if<UpdateAst>(&stmt.body)) {
+    each(ValuesOf(up->assignments, schema, up->pos));
+    if (up->where) record(*up->where, Type::Boolean);
+  } else if (const auto* del = std::get_if<DeleteAst>(&stmt.body)) {
+    if (del->where) record(*del->where, Type::Boolean);
+  }
+}
+
+TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places) {
+  TargetRows out{{*st.rewrite_source, {}}, {}};
+  out.rows.query = RenameToFresh(st, out.rows.query, name, out.rows.columns);
+  if (places) {
+    auto& c = out.rows.columns.back();
+    out.place = c.physical;
+    c.qualifier = c.folded_qualifier = c.name = c.folded_name = {};
+    c.hidden = true;
+  }
+  return out;
+}
+
+Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, bool removes, std::vector<ExprAst> values,
+                    const PreparedChanges& prepared, Position pos) {
+  ExprAst at;  // NULL
+  at.pos = pos;
+  if (!place.empty()) at = PhysicalColumn(place, pos);
+  std::vector<SelectItemAst> items{{CastTo(std::move(at), Type::Int64, pos), kPlace}, {BooleanLiteral(removes, pos), "__qx_removed"}};
+  for (size_t i = 0; i < values.size(); ++i) {
+    const auto column = prepared.columns[i];
+    const auto& type = prepared.stored.table.schema().fields[column].type;
+    items.push_back({CastTo(std::move(values[i]), type, pos), "__qx_value" + std::to_string(column)});
+  }
+  return PlanQuery(st, SelectFrom(PlannedTable(std::move(rows), pos), std::move(items), std::nullopt, pos)).query;
+}
+
+Query SortChanges(const Query& changes) { return changes.Sort({{kPlace}}); }
+
+std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared) {
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) return PlanMerge(st, *merge, prepared);
+  const auto* up = std::get_if<UpdateAst>(&stmt.body);
+  const auto& where = up ? up->where : std::get<DeleteAst>(stmt.body).where;
+  const auto s = AsChanging(stmt).value();
+  auto [rows, place] = ReadTarget(st, s.name, true);
+  // Before the SELECT below, so that no name in the condition can mean one of its outputs.
+  if (where) {
+    RefuseHostCalls(st, *where, "WHERE");
+    rows = PlanFromWithPredicates(st, *PlannedTable(std::move(rows), s.pos), Conjuncts(*where));
+  }
+  // A filter and a projection keep the order of the rows. The joins for a subquery do not, and nobody
+  // promises it for a function of the host.
+  bool in_order = !st.catalog.functions && !(where && ContainsSubquery(*where));
+  std::vector<ExprAst> values;
+  if (up) {
+    for (const auto* value : ValuesOf(up->assignments, prepared.stored.table.schema(), up->pos)) {
+      if (!value) continue;
+      in_order = in_order && !ContainsSubquery(*value);
+      values.push_back(*value);
+      SettleOnNames(st, values.back(), {rows}, {0});
+    }
+  }
+  auto changes = SelectChanges(st, std::move(rows), place, !up, std::move(values), prepared, s.pos);
+  return in_order ? changes : SortChanges(changes);
 }
 }  // namespace quixote::sql

@@ -158,6 +158,14 @@ void PiecesShareColumns() {
     CHECK(Storage(next.batches()[2], c) == Storage(batch, c) + 6 * 8);
   }
   CHECK(Storage(next.batches()[2], 1) == Storage(batch, 1) + 6 * 8);
+
+  // Where every row changes, the new values are taken as they are. The last piece has them in two batches.
+  const auto values = BatchOf(schema, {{0, 0, 1}, {1, 0, 2}, {2, 0, 3}, {3, 0, 4}, {4, 0, 5}, {5, 0, 6}}, 1);
+  const sql::TableChanges all{Table::FromBatches(schema, {values, BatchOf(schema, {{6, 0, 7}})}), {1}, {false, true, false}};
+  const auto replaced = ApplyChanges(table, all, OnThisThread());
+  CHECK((Values(replaced, 1) == std::vector<Cell>{1, 2, 3, 4, 5, 6, 7}));
+  CHECK(Storage(replaced.batches()[0], 1) == Storage(values, 2) && Storage(replaced.batches()[1], 1) == Storage(values, 2) + 3 * 8);
+  CHECK(Storage(replaced.batches()[2], 0) == Storage(batch, 0) + 6 * 8);
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -179,6 +187,7 @@ void ChangesThatDoNotFit() {
   CHECK(fails({{1, 0, {}, 1, 1}}, ErrorCode::Invalid));                     // `k` cannot be null
   CHECK(fails({{{}, 0, {}, 1, 1}}, ErrorCode::Invalid));
   CHECK(fails({{2, 0, 1, 1, 1}}, ErrorCode::Internal));                     // no such row
+  CHECK(fails({{1, 0, 1, 1, 1}, {0, 0, 1, 1, 1}}, ErrorCode::Internal));    // not in order
 }
 
 // --- Whole statements ------------------------------------------------------------

@@ -16,8 +16,8 @@ class QueryBudget;
 
 namespace quixote::sql {
 
-// Statements that change a stored table read one version of it and publish another (INSERT, UPDATE and DELETE in
-// planner.cc, MERGE in merge.cc).
+// Statements that change a stored table read one version of it and publish another. INSERT is in planner.cc. UPDATE,
+// DELETE and MERGE become a query for the changes, and ApplyChanges makes the new version from them.
 struct DdlTarget {
   std::shared_ptr<detail::DatabaseCatalog> db;
   std::string schema;
@@ -75,20 +75,51 @@ struct TableChanges {
 // two changes have the same place.
 Table ApplyChanges(const Table& table, const TableChanges& changes, const StatementRunner& run);
 
-// --- MERGE (merge.cc) ------------------------------------------------------------
+// --- UPDATE, DELETE and MERGE --------------------------------------------------
 
-struct PreparedMerge {
+struct ChangingStatement {
+  std::string_view verb;  // with the preposition, as in "DELETE from"
+  const std::string &catalog, &schema, &name;
+  Position pos;
+};
+// Nothing for any other statement.
+std::optional<ChangingStatement> AsChanging(const StatementAst& stmt);
+
+struct PreparedChanges {
   StoredTable stored;
-  bool places = false;  // whether it needs the places of the rows, because a clause can take rows of the table
+  bool places = false;  // whether it needs the places of the rows, because it can change rows of the table
   std::vector<size_t> columns;
   std::vector<bool> updated;  // as in TableChanges
 };
-PreparedMerge PrepareMerge(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
-                           const MergeAst& merge);
-// For each column of the table, the value that a clause gives it, or null.
+// Finds the table and checks what does not depend on the rows.
+PreparedChanges PrepareChanges(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
+                               const StatementAst& stmt);
+// The rows of TableChanges. PlannerState::rewrite_source is the table, with places if it needs them. Nothing if the
+// statement cannot change anything.
+std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, const PreparedChanges& prepared);
+// Records the types of parameters in a statement that cannot be planned yet, because a table depends on one.
+using RecordTypes = std::function<void(const ExprAst&, std::optional<Type>)>;
+void ForEachValue(const StatementAst& stmt, const Schema& schema, const RecordTypes& record);
+
+// Parts of the above for MERGE (merge.cc).
+void PrepareMerge(const MergeAst& merge, PreparedChanges& out);
+std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const PreparedChanges& prepared);
+// For each column of the table, the value that a statement or clause gives it, or null.
+std::vector<const ExprAst*> ValuesOf(const std::vector<std::pair<std::string, ExprAst>>& assignments, const Schema& schema,
+                                     Position pos);
 std::vector<const ExprAst*> ValuesOf(const MergeClauseAst& clause, const Schema& schema);
-// The rows of TableChanges. PlannerState::rewrite_source is the table, with places if it needs them. Nothing if no
-// clause changes anything.
-std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const PreparedMerge& prepared);
+
+// The table that a statement changes, by the name that it has there. No name finds the place of a row.
+struct TargetRows {
+  Relation rows;
+  std::string place;  // a physical name, empty without places
+};
+TargetRows ReadTarget(PlannerState& st, const std::string& name, bool places);
+ExprAst PhysicalColumn(const std::string& physical, Position pos);
+std::shared_ptr<TableRefAst> PlannedTable(Relation rel, Position pos);
+// One change for each of `rows`: at `place`, or a new row without one. `values` are those of the changed columns.
+Query SelectChanges(PlannerState& st, Relation rows, const std::string& place, bool removes, std::vector<ExprAst> values,
+                    const PreparedChanges& prepared, Position pos);
+Query SortChanges(const Query& changes);
 
 }  // namespace quixote::sql
