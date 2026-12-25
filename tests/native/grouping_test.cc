@@ -2271,12 +2271,12 @@ void HashTextSpreadsSimilarTexts() {
 // Rows that start groups wait in the queues, also if they arrive one partition after the
 // other, as the groups of another partitioned grouping do. The partition that serves as
 // the sample comes last here, so each of the others first has far more rows than it. A
-// key that many rows share is grouped, and no other partition with it. The minimum keeps
+// key that many rows share is grouped, and no other partition with it. BIT_XOR keeps
 // rows with the same key apart until they are grouped.
 void RowsOfNewGroupsWaitInAnyOrder() {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
-  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").BitXor(), CountRows()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
@@ -2377,13 +2377,13 @@ void RowsDoNotWaitForALateSample() {
 // One context at a time groups a partition's queued rows. A context that
 // cannot do so, here because it may drain nothing, must not queue a key that
 // most of its rows share without limit. It groups those rows itself, and they
-// join the partition's groups at end of input. The minimum keeps rows with the
+// join the partition's groups at end of input. BIT_XOR keeps rows with the
 // same key apart until they are grouped.
 void PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext() {
   using namespace quixote::detail;
   const Schema schema{{{"s", Type::Utf8, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   const Schema numbers{{{"v", Type::Int64, false, {}}}, {}};
-  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows(), Col("v").Min()});
+  const auto plan = BindGroupBy(BindInput(schema), {Col("s")}, {Col("v").Sum(), CountRows(), Col("v").BitXor()});
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
   BudgetResource resource(budget), results(budget);
   constexpr size_t partitions = 16, chunk_rows = 64, queue_bytes = 64 << 10, batch_rows = 4096;
