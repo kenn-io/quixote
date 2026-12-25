@@ -66,6 +66,10 @@ def expect_duckdb(session, duck, sql):
     "greatest({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "nullif({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)",
     "if(true, [], [])::DATE[]", "coalesce(if(true, [], []), ['x'])", "coalesce(if(false, [1], []), [2.5])",
     "nullif([NULL], [])::DATE[]", "coalesce(nullif([], []), ['x'])", "coalesce(nullif([], [NULL]), ['x'])", "coalesce([[]][1], ['x'])", "coalesce(list_element([[NULL]], -1), ['x'])", "coalesce([NULL, NULL][2], ['x'])", "coalesce([][1], 'x')",
+    # The result has the first type. A part without a type can get one later, and the comparison stays the same.
+    "nullif({'a': 1}, {'a': 1.0})", "nullif({'a': 1}, {'a': 1.5})", "nullif([1, 2], [1.0, 2.5])", "nullif([1.5], [1])", "nullif([], [1])", "nullif([NULL], ['a'])", "nullif({'a': NULL}, {'a': 1})",
+    "coalesce(nullif({'a': 9007199254740993, 'b': NULL}, {'a': 9007199254740992, 'b': NULL}), {'a': 0::DOUBLE, 'b': NULL})::STRUCT(a DOUBLE, b INTEGER)",
+    "list_contains([1, 2], 2.5)", "list_contains([1.5, 2], 2)", "list_contains([1], 99999999999)", "[1, 2, 2.5][3]",
     "list_contains([], 'x')", "list_contains([NULL], 'x')", "list_contains([], DATE '2024-01-01')", "list_contains([1], 1.0)", "list_contains([], NULL)",
     "[] BETWEEN ['a'] AND ['z']", "['b'] BETWEEN [] AND ['z']", "['b'] BETWEEN ['a'] AND [NULL]", "[1] BETWEEN [0.5] AND [2]", "[2] NOT BETWEEN [] AND [1]", "NULL BETWEEN [1] AND [2]",
     "[] IN (['', NULL], ['b'])", "[NULL] IN (['b'], [NULL])", "{'x': '', 'y': NULL} IN ({'x': NULL, 'y': NULL}, {'x': '', 'y': [1]})", "([], 1) IN ((['a'], 1), ([], 1))", "CASE [NULL] WHEN ['a'] THEN 1 WHEN [NULL] THEN 2 END",
@@ -81,6 +85,7 @@ def test_sql_list_and_struct_values(session, duck, value):
     "coalesce(l, [])", "coalesce(l, [1.5])", "coalesce(l, [NULL])", "coalesce(st, {'a': 0, 'b': 'none'})", "coalesce(st, {'b': NULL, 'a': NULL})", "l::VARCHAR[] = ['1', '2']",
     "CASE WHEN i = 1 THEN l ELSE [] END", "CASE i WHEN 1 THEN [] WHEN 2 THEN ['x'] END", "l = [1, 2]", "l = []", "l IN ([1, 2], [])", "l IN ([], [3])", "[i] IN ([1], [3])", "st = {'a': 1, 'b': 'x'}",
     "CASE WHEN i > 1 THEN [10 // (i - 1)] END",
+    "nullif([i], [2.0])", "nullif(l, [1, 2])", "nullif(l, [1.0, 2.0])", "nullif(st, {'a': 1, 'b': 'x'})", "nullif(st, {'a': 1.0, 'b': NULL})", "list_contains(l, i + 0.5)", "list_contains([i, 5], f)", "list_contains(l, i)",
 ])
 def test_sql_list_and_struct_values_of_rows(session, duck, value, rows):
     expect_duckdb(session, duck, f"SELECT i, {value} AS v FROM t {rows} ORDER BY i")
