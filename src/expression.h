@@ -184,6 +184,10 @@ enum class Op {
   ListLength,
   ListElement,
   ListContains,
+  // A list, struct or map as bytes that can be a key, and back; see nested_key.h. Both are only the
+  // whole value of a column in a projection, never a part of another expression.
+  EncodeKey,
+  DecodeKey,
   MapKeys,
   MapValues,
   MapGet,
@@ -304,7 +308,11 @@ struct ExprAccess {
     node.fields.emplace_back(std::move(name), std::move(value.node_));
   }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
+  static TreePtr<const ExprNode> Node(const Expr& expr) { return expr.node_; }
+  // The column in this place of the input, also one that is hidden. A column by name has the value 0.
+  static Expr ColumnAt(size_t place) { return Make({Op::Column, {}, static_cast<int64_t>(place) + 1}); }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
+  static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
@@ -411,6 +419,8 @@ struct BoundPlan {
   bool ExtendsRows() const { return window || call; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
+  // How many of the last columns no expression finds by their name.
+  size_t hidden = 0;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
@@ -424,6 +434,12 @@ bool BoundExprEqual(const std::shared_ptr<const BoundExpr>&, const std::shared_p
 // emitted once the distinct values have been reduced.
 std::shared_ptr<const BoundPlan> DistinctStoragePlan(const std::shared_ptr<const BoundPlan>&);
 BoundPlan BindDistinct(const BoundPlan&);
+// The types of the columns of a plan that hold the key of a list, struct or map; see nested_key.h.
+using NestedKeys = std::vector<std::optional<Type>>;
+NestedKeys NestedTypes(const Schema& schema);
+// The input with keys for its nested columns, and the plan with values again for such keys.
+BoundPlan BindNestedKeys(const BoundPlan& input);
+BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
@@ -445,6 +461,11 @@ bool CanFailOnAnyRow(const BoundExpr&);
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
 class TopKCutoff;
+// What an aggregate without groups needs to know of a column.
+struct SummaryNeed {
+  bool extremes = false;  // The least and the greatest value.
+  bool count = false;     // How many values are not NULL.
+};
 struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
@@ -459,9 +480,16 @@ struct ScanProjection {
   // Physical columns whose output slots receive Int64 byte lengths. Filter
   // slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
+  // utf8.h. A scan decides that for each batch.
+  std::vector<size_t> coded_text;
+  // Not for a dictionary of single bytes: a grouping by two such texts looks up the pair of bytes.
+  bool single_bytes_as_text = false;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
+  // One for each output if nothing else is needed of any. The scan may then skip rows and say this about them instead.
+  std::vector<SummaryNeed> summaries;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
@@ -469,5 +497,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = 
 // Turn each ByteLength of a string column that nothing else reads into an Int64
 // column, and list the columns whose output slots must then receive lengths.
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
+// List the text columns that a grouping uses as keys and for nothing else in `coded_text`.
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

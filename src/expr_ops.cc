@@ -6,6 +6,7 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "regex_engine.h"
+#include "runtime.h"
 #include "digest.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
@@ -416,138 +417,6 @@ bool DiffTemporalValues(int64_t end_raw, Type end_type, int64_t start_raw, Type 
   return true;
 }
 
-bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
-  if (expr.op == Op::Abs) {
-    if (value < 0 && __builtin_sub_overflow(Int128{0}, value, &value)) return false;
-    output = value;
-  } else {
-    const auto digits = (expr.op == Op::Round || expr.op == Op::Trunc) ? expr.value : 0;
-    const auto drop = expr.left->type.scale() - digits;
-    if (drop <= 0) output = value;
-    else if (drop > 38) output = 0;  // Nothing is left of any 128-bit number, however few digits its type has.
-    else {
-      const auto divisor = DecimalPower(drop);
-      output = value / divisor;
-      const auto remainder = value % divisor;
-      if (expr.op == Op::Floor) output -= remainder < 0;
-      else if (expr.op == Op::Ceil) output += remainder > 0;
-      else if (expr.op == Op::Round) {
-        output += (remainder >= divisor / 2) - (remainder <= -divisor / 2);
-        if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
-      } else {
-        if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
-      }
-    }
-  }
-  return FitsDecimal(output, expr.type);
-}
-
-template<typename Float>
-Float FloatMath(Op op, Float x, int64_t digits, double factor) {
-  if (op == Op::Abs) return std::abs(x);
-  if (op == Op::Floor) return std::floor(x);
-  if (op == Op::Ceil) return std::ceil(x);
-  if (!std::isfinite(x) || x == 0.) return x;
-  if (op == Op::Trunc) {
-    if (digits == 0) return std::trunc(x);
-    if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
-    if (digits < -308) return std::copysign(Float{0}, x);
-    const double ax = std::abs(static_cast<double>(x));
-    if (digits > 0) {
-      if (digits <= 308) {
-        const double scale = digits <= 22 ? static_cast<double>(DecimalPower(static_cast<int>(digits)))
-                                          : std::pow(10.0, static_cast<double>(digits));
-        const double scaled = ax * scale;
-        if (!std::isfinite(scaled)) return x;
-        return std::copysign(static_cast<Float>(std::trunc(scaled) / scale), x);
-      }
-      const double s1 = 1e160;
-      const double s2 = std::pow(10.0, static_cast<double>(digits - 160));
-      const double scaled = (ax * s1) * s2;
-      if (!std::isfinite(scaled)) return x;
-      return std::copysign(static_cast<Float>((std::trunc(scaled) / s2) / s1), x);
-    }
-    const int64_t shift = -digits;
-    const double scale = shift <= 22 ? static_cast<double>(DecimalPower(static_cast<int>(shift)))
-                                     : std::pow(10.0, static_cast<double>(shift));
-    return std::copysign(static_cast<Float>(std::trunc(ax / scale) * scale), x);
-  }
-  if (digits == 0) return std::round(x);
-  // At 324 places the decimal quantum is smaller than the least binary64 spacing.
-  if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
-  if (digits < -308) return std::copysign(0., x);
-
-  const double magnitude = std::abs(x);
-  if (factor != 0.) {
-    const double scaled = magnitude * factor;
-    // Below 2^52 every half-integer is representable. A rounded product
-    // can conceal which side of a tie it fell on only if it lands on the tie.
-    if (scaled < 0x1p52 && scaled - std::floor(scaled) != .5)
-      return std::copysign(std::round(scaled) / factor, x);
-  }
-  char text[656];  // Carry, 309 integer digits, point, 324 places, exponent and NUL.
-  text[0] = '0';
-  char* first = text + 1;
-  char* end;
-  bool round_up;
-  if (digits > 0) {
-    // Multiplying by 5^digits cannot cancel a power of two in the denominator.
-    // Thus x * 10^digits is integral or exactly halfway iff x * 2^digits is.
-    double integral;
-    const double fraction = std::modf(std::ldexp(magnitude, static_cast<int>(digits)), &integral);
-    if (fraction == 0.) return x;
-    round_up = fraction == .5;
-    // Fixed formatting rounds to nearest. For an exact tie, keep the trailing
-    // five so we can round away from zero ourselves.
-    const int places = static_cast<int>(digits) + round_up;
-    end = std::to_chars(first, std::end(text), magnitude, std::chars_format::fixed, places).ptr;
-    char* point = end - places - 1;
-    std::memmove(point, point + 1, digits);
-    end = point + digits;
-  } else {
-    // Only the integer digits decide which multiple of ten is nearest.
-    end = std::to_chars(first, std::end(text), std::trunc(magnitude), std::chars_format::fixed, 0).ptr;
-    if (-digits > end - first) return std::copysign(0., x);
-    end += digits;
-    round_up = *end >= '5';
-  }
-  if (round_up) {
-    char* digit = end - 1;
-    while (*digit == '9') {
-      *digit = '0';
-      --digit;
-    }
-    ++*digit;
-  }
-  // An integer coefficient and exponent need no locale-specific decimal point.
-  *end++ = 'e';
-  end = std::to_chars(end, std::end(text), -digits).ptr;
-  *end = '\0';
-  if constexpr (std::is_same_v<Float, float>) return std::copysign(std::strtof(text, nullptr), x);
-  else return std::copysign(std::strtod(text, nullptr), x);
-}
-}
-
-static double EvaluateMath(MathFunction function, double x) {
-  switch (function) {
-    case MathFunction::Sin: return std::sin(x);
-    case MathFunction::Cos: return std::cos(x);
-    case MathFunction::Tan: return std::tan(x);
-    case MathFunction::Cot: return 1.0 / std::tan(x);
-    case MathFunction::Asin: return std::asin(x);
-    case MathFunction::Acos: return std::acos(x);
-    case MathFunction::Atan: return std::atan(x);
-    case MathFunction::Sinh: return std::sinh(x);
-    case MathFunction::Cosh: return std::cosh(x);
-    case MathFunction::Tanh: return std::tanh(x);
-    case MathFunction::Asinh: return std::asinh(x);
-    case MathFunction::Acosh: return std::acosh(x);
-    case MathFunction::Atanh: return std::atanh(x);
-    case MathFunction::Cbrt: return std::cbrt(x);
-    case MathFunction::Degrees: return x * (180.0 / std::numbers::pi);
-    case MathFunction::Radians: return x * (std::numbers::pi / 180.0);
-  }
-  return x;
 }
 
 // The starts of the buckets for values of type T in memory. A computed date has 64 bits there.
@@ -585,6 +454,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   // A non-null input column wins every row and outlives this expression.
   // Computed vectors may point into slots reused by the next sibling.
   if (expr.op == Op::Coalesce && expr.left->op == Op::Column && !left.validity) return left;
+  if (Vector math; EvaluateMath(expr, left, right, count, selection, out, math)) return math;
   const bool decimal = expr.type.id() == TypeId::Decimal128;
   const bool string = expr.type.has_byte_offsets();
   Vector result;
@@ -668,7 +538,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   if (decimal || CanFailOnARow(expr.op) || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   const bool has_nulls = expr.nullable && (left.validity || right.validity);
-  if (bool failed = false; EvaluateIntegers(expr, left, right, count, selection, out.values.data(),
+  if (bool failed = false; EvaluateNumbers(expr, left, right, count, selection, out.values.data(),
                                             has_nulls ? out.validity.data() : nullptr,
                                             CanFailOnARow(expr.op) ? out.errors.data() : nullptr, failed)) {
     if (!has_nulls) result.validity = nullptr;
@@ -676,7 +546,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     return result;
   }
   std::optional<RegexMatcher> regex;
-  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
+  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource(), query ? query->TableOf(expr.regex) : nullptr);
   const ShortStringSet short_set(expr);
   // Keep the origin and differences wide enough for both signed and unsigned
   // 64-bit keys. Only the final bit index is restricted to the word.
@@ -691,13 +561,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   const auto search = NativeByteSearch();
   const auto count_utf8 = expr.op == Op::Length || expr.op == Op::Strpos ? NativeUtf8Counter() : nullptr;
-  const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
+  const bool ignore_case = expr.op == Op::Like && expr.value;
+  const auto any_case_search = ignore_case ? NativeLiteralSearch(true) : nullptr;
+  const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text, ignore_case) : LikeLiterals{};
   const auto literal_search = !literals.first.empty() || expr.op == Op::Strpos || expr.op == Op::Replace
                                   ? NativeLiteralSearch() : nullptr;
-  // Powers through 10^22 are exactly representable in binary64.
-  const double factor = expr.op == Op::Round && expr.type == Type::Float64 &&
-                        expr.value > 0 && expr.value <= 22
-                            ? static_cast<double>(DecimalPower(expr.value)) : 0.;
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
@@ -1009,13 +877,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: case Op::Trunc: {
           const auto value = ReadLane(left, row);
-          if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
-          else if (expr.type == Type::Float32) {
-            out.values[row] = std::bit_cast<int32_t>(FloatMath(expr.op, Float32Value(value), expr.value, 0.));
-          } else if (expr.type == Type::Float64) {
-            const auto x = std::bit_cast<double>(static_cast<int64_t>(value));
-            out.values[row] = std::bit_cast<int64_t>(FloatMath(expr.op, x, expr.value, factor));
-          } else if (expr.op == Op::Abs && value < 0) {
+          if (expr.op == Op::Abs && value < 0) {
             failed = value == IntegerMinimum(expr.type);
             if (!failed) out.values[row] = -value;
           } else if (expr.op == Op::Trunc && expr.value < 0) {
@@ -1027,23 +889,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           } else out.values[row] = static_cast<int64_t>(value);
           break;
         }
-        case Op::Sqrt: case Op::Ln: case Op::Log10: case Op::Log2: case Op::Exp: {
-          const double x = ToDouble(ReadLane(left, row), expr.left->type);
-          const double r = expr.op == Op::Sqrt ? std::sqrt(x) :
-                           expr.op == Op::Ln ? std::log(x) :
-                           expr.op == Op::Log10 ? std::log10(x) :
-                           expr.op == Op::Log2 ? std::log2(x) : std::exp(x);
-          out.values[row] = std::bit_cast<int64_t>(r);
-          break;
-        }
-        case Op::MathFunction:
-          out.values[row] = std::bit_cast<int64_t>(EvaluateMath(static_cast<MathFunction>(expr.value),
-                                                                ToDouble(ReadLane(left, row), expr.left->type)));
-          break;
-        case Op::Atan2:
-          out.values[row] = std::bit_cast<int64_t>(std::atan2(ToDouble(ReadLane(left, row), expr.left->type),
-                                                              ToDouble(ReadLane(right, row), expr.right->type)));
-          break;
         case Op::IsNan: case Op::IsInfinite: case Op::IsFinite: {
           const double x = ToDouble(ReadLane(left, row), expr.left->type);
           out.values[row] = expr.op == Op::IsNan ? std::isnan(x) : expr.op == Op::IsInfinite ? std::isinf(x) : std::isfinite(x);
@@ -1084,12 +929,6 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           const auto count = ReadLane(right, row);
           out.values[row] = count < 0 || count >= expr.type.integer_bits()
                                 ? 0 : static_cast<int64_t>(ReadLane(left, row) >> static_cast<int>(count));
-          break;
-        }
-        case Op::Power: {
-          const double x = ToDouble(ReadLane(left, row), expr.left->type);
-          const double y = ToDouble(ReadLane(right, row), expr.right->type);
-          out.values[row] = std::bit_cast<int64_t>(std::pow(x, y));
           break;
         }
         case Op::Sign: {
@@ -1162,8 +1001,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Contains: out.values[row] = ContainsString(text_at(row), expr.text, search); break;
         case Op::Like: {
           const auto text = text_at(row);
-          out.values[row] = literal_search ? literals.Matches(text, literal_search)
-                                           : LikeString(text, expr.text, search);
+          if (ignore_case)
+            out.values[row] = literal_search ? literals.MatchesIgnoringCase(text, any_case_search) : ILikeString(text, expr.text);
+          else
+            out.values[row] = literal_search ? literals.Matches(text, literal_search) : LikeString(text, expr.text, search);
           break;
         }
         case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;

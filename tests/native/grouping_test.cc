@@ -5,6 +5,7 @@
 #include "array_fixture.h"
 #include "batches_source.h"
 #include "utf8.h"
+#include "give_way.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
 #include "quixote/error.h"
@@ -28,6 +29,7 @@
 #include <optional>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include "test_platform.h"
 
 using namespace quixote;
@@ -613,6 +615,7 @@ void NativePartitionedCountDistinct() {
 // 20,011 distinct values in this batch can contribute to the result.
 void CancelDuringDistinctReduction(const Batch& input) {
   using namespace quixote::detail;
+  const GiveWayAtOnce at_once;
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session large(runtime, 8 << 20), small(runtime, 1 << 20);
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(input.schema()), {},
@@ -1316,6 +1319,7 @@ void SpillAtGroupMerge() {
 
 void MergeYieldsAndCancels(bool cancel) {
   using namespace quixote::detail;
+  const GiveWayAtOnce at_once;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys;
   for (int64_t i = 0; i < 98304; ++i) keys.push_back(i);
@@ -2189,64 +2193,79 @@ void StringPoolWidensIdsAcrossTagBoundary() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
-void HashText64BoundariesAndDiffusion() {
+void HashTextUsesEveryByte() {
   using namespace quixote::detail;
-  // Empty and null views hash identically; zero runs of different lengths diverge.
-  CHECK(HashText64(std::string_view{}) == HashText64(""));
-  std::vector<uint64_t> zero_hashes;
-  for (size_t len = 0; len <= 40; ++len) {
-    zero_hashes.push_back(HashText64(std::string(len, '\0')));
-  }
-  std::sort(zero_hashes.begin(), zero_hashes.end());
-  CHECK(std::unique(zero_hashes.begin(), zero_hashes.end()) == zero_hashes.end());
-
-  // Every length across the 32-byte 4-lane, 8-byte word, and 1..7-byte tail paths
-  // is sensitive to single-bit changes in every lane and at start, middle, and end,
-  // and invariant to alignment.
-  for (size_t len : std::array<size_t, 18>{1, 7, 8, 9, 15, 16, 23, 24, 31, 32, 33, 39, 40, 63, 64, 65, 96, 100}) {
-    std::string base(len, '\0');
-    for (size_t i = 0; i < len; ++i) base[i] = static_cast<char>(i * 31 + 7);
-    const uint64_t h = HashText64(base);
-    std::vector<size_t> positions{size_t{0}, len / 2, len - 1};
-    for (size_t lane_offset : std::array<size_t, 4>{0, 8, 16, 24}) {
-      if (lane_offset < len) positions.push_back(lane_offset);
-    }
-    for (size_t pos : positions) {
-      std::string flipped = base;
-      flipped[pos] ^= static_cast<char>(0x80);
-      CHECK(HashText64(flipped) != h);
-    }
-    std::string padded(len + 8, '\xff');
+  CHECK(HashText(std::string_view{}) == HashText(""));
+  // All lengths up to a few of the largest steps. Each text ends where its memory ends, so ASan sees a read
+  // that goes too far.
+  std::vector<uint64_t> zeros;
+  for (size_t size = 0; size <= 160; ++size) {
+    zeros.push_back(HashText(std::string(size, '\0')));
+    const auto exact = std::make_unique<char[]>(size);
+    for (size_t i = 0; i < size; ++i) exact[i] = static_cast<char>(i * 31 + 7);
+    const std::string_view text(exact.get(), size);
+    const auto hash = HashText(text);
+    // It does not matter where the text lies.
+    std::string moved(size + 8, '\xff');
     for (size_t offset = 0; offset < 8; ++offset) {
-      std::memcpy(padded.data() + offset, base.data(), len);
-      CHECK(HashText64(std::string_view(padded.data() + offset, len)) == h);
+      if (size) std::memcpy(moved.data() + offset, exact.get(), size);
+      CHECK(HashText(std::string_view(moved.data() + offset, size)) == hash);
     }
-  }
-
-  // Lane and block order affect the hash (non-commutative across every lane pair and 32-byte block).
-  const std::string a(8, 'A'), b(8, 'B'), c(8, 'C'), d(8, 'D');
-  const uint64_t abcd = HashText64(a + b + c + d);
-  CHECK(HashText64(b + a + c + d) != abcd);
-  CHECK(HashText64(a + c + b + d) != abcd);
-  CHECK(HashText64(a + b + d + c) != abcd);
-  const std::string block1 = a + b + c + d;
-  const std::string block2 = d + c + b + a;
-  CHECK(HashText64(block1 + block2) != HashText64(block2 + block1));
-
-  // Keys differing only in high nibble (0x00 vs 0x10) must spread across all 16 low-bit
-  // partitions on both the 1..7-byte tail path and the 8-byte word path.
-  for (size_t key_len : std::array<size_t, 2>{7, 8}) {
-    uint32_t seen_partitions = 0;
-    const uint32_t count = uint32_t{1} << key_len;
-    for (uint32_t mask = 0; mask < count; ++mask) {
-      char key[8];
-      for (size_t bit = 0; bit < key_len; ++bit) {
-        key[bit] = (mask & (uint32_t{1} << bit)) ? char{0x10} : char{0x00};
+    for (size_t i = 0; i < size; ++i)
+      for (const int bit : {0x01, 0x80}) {
+        exact[i] ^= static_cast<char>(bit);
+        CHECK(HashText(text) != hash);
+        exact[i] ^= static_cast<char>(bit);
       }
-      seen_partitions |= uint32_t{1} << (HashText64(std::string_view(key, key_len)) & 15u);
-    }
-    CHECK(seen_partitions == 0xffffu);
   }
+  std::ranges::sort(zeros);
+  CHECK(std::ranges::adjacent_find(zeros) == zeros.end());
+
+  // Texts of more than 48 bytes are read in three parts side by side. This one takes that step just once, so
+  // nothing after it hides that two words, or two parts, could change places.
+  std::string text;
+  for (const char letter : {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'}) text.append(8, letter);
+  const auto hash = HashText(text);
+  for (size_t a = 0; a < 8; ++a)
+    for (size_t b = 0; b < a; ++b)
+      for (const size_t words : {1, 2}) {
+        if (words == 2 && (a % 2 || b % 2)) continue;
+        auto other = text;
+        std::swap_ranges(other.begin() + 8 * a, other.begin() + 8 * (a + words), other.begin() + 8 * b);
+        CHECK(HashText(other) != hash);
+      }
+}
+
+// Callers take slots from the low bits and partitions from the high ones. Similar texts must spread over both
+// as if by chance: 65,536 of them over 256 places are 256 each, give or take 16.
+void HashTextSpreadsSimilarTexts() {
+  using namespace quixote::detail;
+  const auto spreads = [](const auto& text) {
+    std::vector<uint64_t> hashes;
+    std::array<int, 256> low{}, high{};
+    for (uint32_t i = 0; i < 65536; ++i) {
+      const auto hash = hashes.emplace_back(HashText(text(i)));
+      ++low[hash & 255];
+      ++high[hash >> 56];
+    }
+    std::ranges::sort(hashes);
+    const auto even = [](const auto& places) {
+      return std::ranges::all_of(places, [](int count) { return count > 128 && count < 384; });
+    };
+    return std::ranges::adjacent_find(hashes) == hashes.end() && even(low) && even(high);
+  };
+  const auto padded = [](uint32_t i) { auto digits = std::to_string(i); return std::string(9 - digits.size(), '0') + digits; };
+  CHECK(spreads([](uint32_t i) { return std::to_string(i); }));
+  CHECK(spreads([&](uint32_t i) { return "Customer#" + padded(i); }));
+  CHECK(spreads([&](uint32_t i) { return "https://example.com/a/long/path/to/a/page?number=" + padded(i); }));
+  CHECK(spreads([&](uint32_t i) { return padded(i) + ".example.com/a/long/path/to/a/page/that/ends/the/same"; }));
+  // Decimals are hashed by their bytes. Bits far apart, and only a few of them, differ here.
+  CHECK(spreads([](uint32_t i) { return std::string(reinterpret_cast<const char*>(&i), sizeof(i)) + std::string(12, '\0'); }));
+  CHECK(spreads([](uint32_t i) {
+    std::string bits(16, '\0');
+    for (size_t b = 0; b < 16; ++b) if (i >> b & 1) bits[b] = 0x10;
+    return bits;
+  }));
 }
 
 // Rows that start groups wait in the queues, also if they arrive one partition after the
@@ -2302,6 +2321,57 @@ void RowsOfNewGroupsWaitInAnyOrder() {
   CHECK(grouped(radix) < before + keys / 8);
   finish(radix);
   CHECK(grouped(radix) == keys);
+}
+
+// Whether the rows of all partitions wait depends on a sample of one. If the context that groups the sample loses its
+// processor, here because it may not drain anything, its rows go on arriving. The other partitions must then find out
+// for themselves that their rows repeat few keys. The minimum keeps rows with the same key apart until they are
+// grouped.
+void RowsDoNotWaitForALateSample() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  constexpr size_t partitions = 16, chunk_rows = 64, batch_rows = 4096, batches = 64, few = 4000;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  auto feed = [&](RadixGroupState& radix, size_t worker, const std::vector<Cell>& rows, size_t drain_rows) {
+    const auto input = FixtureBatch(schema, {rows, rows});
+    CHECK(radix.ScatterBatch(worker, scratch, Columns(input), 0, rows.size(), {}, drain_rows).empty());
+  };
+  auto finish = [&](RadixGroupState& radix) {
+    for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
+    for (size_t p = 0; p < partitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    return groups;
+  };
+  for (const bool repeat : {false, true}) {
+    const size_t keys = repeat ? few : batches * batch_rows;
+    std::vector<Cell> all;
+    for (size_t i = 0; i < keys; ++i) all.push_back(int64_t(i * 7919));
+    RadixGroupState usual(&resource, &resource, budget, plan, 2, partitions, chunk_rows, 64 << 10);
+    feed(usual, 0, all, SIZE_MAX);
+    CHECK(finish(usual) == keys);
+    std::unordered_set<int64_t> sampled;
+    for (size_t i = 0; i < usual.targets()[0].state->size(); ++i) sampled.insert(usual.targets()[0].state->Key(i)[0]);
+
+    RadixGroupState radix(&resource, &resource, budget, plan, 2, partitions, chunk_rows, 64 << 10);
+    radix.Defer();
+    for (size_t batch = 0; batch < batches; ++batch) {
+      std::vector<Cell> late, others;
+      for (size_t i = 0; i < batch_rows; ++i) {
+        const auto key = int64_t((batch * batch_rows + i) % keys * 7919);
+        (sampled.contains(key) ? late : others).push_back(key);
+      }
+      feed(radix, 0, late, 0);
+      feed(radix, 1, others, 4 * others.size());
+    }
+    const size_t bytes = batches * batch_rows * radix.layout().row_stride;
+    if (repeat) CHECK(radix.queued_bytes() < bytes / 4);
+    else CHECK(radix.queued_bytes() > bytes / 4);
+    CHECK(finish(radix) == keys);
+  }
 }
 
 // One context at a time groups a partition's queued rows. A context that
@@ -3561,9 +3631,10 @@ void PartitionedGroupsThatShareLongStrings() {
           .GroupBy({Col("k"), Col("s")}, {CountRows().Alias("n")})
           .Stream({.memory_limit = limit, .max_contexts = 4, .profile = true});
       std::vector<uint8_t> seen(groups);
+      size_t largest = 0;
       while (const auto batch = stream.Next()) {
         const auto& columns = Columns(*batch);
-        CHECK(columns[1].values.size() <= limit / 16);
+        largest = std::max(largest, columns[1].values.size());
         for (uint64_t i = 0; i < batch->num_rows(); ++i) {
           int64_t key, count;
           std::memcpy(&key, columns[0].values.data() + (columns[0].offset + i) * 8, 8);
@@ -3575,7 +3646,12 @@ void PartitionedGroupsThatShareLongStrings() {
         }
       }
       CHECK(std::ranges::count(seen, 1) == groups);
-      CHECK(!kPartitionedGrouping || HasSpan(stream.profile(), "GroupBy.RadixBuild"));
+      const auto profile = stream.profile();
+      CHECK(!kPartitionedGrouping || HasSpan(profile, "GroupBy.RadixBuild"));
+      // The strings of the batches that are made at the same time take an eighth of the free memory. After a spill,
+      // which a busy computer can bring about here, and without partitions one context makes all batches.
+      const bool several = kPartitionedGrouping && !profile->total_spilled_bytes;
+      CHECK(largest <= (several ? limit / 16 : limit / 8));
     }
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().spilled_bytes == 0);
     if (spill) std::filesystem::remove_all(directory);
@@ -4149,6 +4225,7 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "partitions") {
       PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext();
+      RowsDoNotWaitForALateSample();
       RowsOfNewGroupsWaitInAnyOrder();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       GrowthBytesCoverTheNextBatch();
@@ -4238,7 +4315,8 @@ int main(int argc, char** argv) {
     AnyValueStringsAreShared();
     StringPoolKeepsStringsInPlace();
     StringPoolWidensIdsAcrossTagBoundary();
-    HashText64BoundariesAndDiffusion();
+    HashTextUsesEveryByte();
+    HashTextSpreadsSimilarTexts();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanFailTheQuery();
