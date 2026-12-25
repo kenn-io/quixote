@@ -1007,11 +1007,9 @@ if(BUILD_TESTING)
   endforeach()
   foreach(target cancellation_test cancellation_tbb_test completion_wait_test completion_wait_tbb_test masked_projection_test masked_projection_portable_test)
     if(TARGET ${target})
+      # On Linux cmake/Development.cmake does this for all programs.
       if(APPLE)
         target_link_options(${target} PRIVATE -Wl,-S)
-      elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT QUIXOTE_LINK_DEBUG_INFO)
-        # The sanitizer preset is a Debug build and needs line numbers in its reports.
-        target_link_options(${target} PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-Wl,--strip-debug>")
       endif()
     endif()
   endforeach()
