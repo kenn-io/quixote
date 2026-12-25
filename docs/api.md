@@ -118,7 +118,8 @@ batches does not block the next pull, even when their total exceeds Q and R.
 and Runtime close. Stream cursors are move-only and have one consumer.
 
 `FromSource` accepts a `BatchSource` with a stable schema, serialized blocking
-`Next()` and nonblocking `RequestCancel()`. I/O runs on the separate pool. One
+`Next()` and nonblocking `RequestCancel()`. The reads run on
+[threads for code that waits](runtime.md#threads-for-code-that-waits). One
 source instance accepts one admitted execution, including across copied queries
 or repeated FromSource calls. Failed admission neither consumes nor cancels it,
 so the caller can release held results and retry. A competing execution cannot
@@ -132,7 +133,7 @@ replaces the leaf with one execution-local source of the narrowed schema
 (`table_source.cc`). That source calls `open` in its first `Next()`, claims the
 returned `BatchSource`, checks its schema and passes on at most one
 `RequestCancel()`, also when the cancel arrives during the open. It drops the
-host's source on the I/O worker at end of stream or on an error. The pipelines
+host's source on the thread of the call at end of stream or on an error. The pipelines
 see an ordinary one-shot source. Its buffers are borrowed and not charged to Q,
 except where an operator copies them, such as for a second reader or the text keys
 of a join. [The C++ guide](user/cpp.md#read-your-own-data-source) lists what
@@ -141,7 +142,7 @@ is checked and what the host must guarantee.
 A call of a host function (`Session::RegisterFunction`) is a stage of its own, like a
 window (`BoundPlan::ExtendsRows`), and nothing is moved across either. `CallStep` in
 `host_function.cc` evaluates the arguments on a CPU worker and hands them to the host on
-an I/O worker, which it holds only during the call. One context at a time takes rows, and
+a thread for code that waits. One context at a time takes rows, and
 a call starts only after the next stage has taken the last result. That bounds what a
 satisfied LIMIT wastes when calls are slow, but not to a fixed number. Column pruning
 drops a call whose result nobody reads. The step of a recursion cannot call a host

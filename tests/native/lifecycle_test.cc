@@ -299,7 +299,7 @@ void WorkerDropsTheStreamOfASecondException() {
   bool started[2]{};
   auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
     if (std::exchange(started[context], true)) return detail::InvokeResult::Waiting;
-    state.StartStreamRead([&, context] {
+    state.StartHostCall([&, context] {
       if (context == 0) {
         reading.wait();
         throw std::runtime_error("first");

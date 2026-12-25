@@ -11,7 +11,7 @@
 namespace quixote::detail {
 namespace {
 // The calls of one step in one execution. Contexts share it. One of them at a time takes rows
-// and calls the host on an I/O worker, which it holds for the length of the call and no longer.
+// and calls the host on a waiting thread, which it holds for the length of the call and no longer.
 class CallStep {
  public:
   CallStep(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
@@ -39,7 +39,7 @@ class CallStep {
     KernelScratch scratch(&resource);
     auto arguments = Project(budget, &resource, scratch, plan_->call->arguments, Columns(*rows_), position, count, {});
     // This context can hold finished rows of another stage. They must not wait for the host.
-    query.StartStreamRead([self, &query, position, count, arguments = std::move(arguments)]() mutable {
+    query.StartHostCall([self, &query, position, count, arguments = std::move(arguments)]() mutable {
       auto result = self->Call(query, std::move(arguments), count);
       std::optional<Batch> ready;
       if (result) ready = self->Extend(query, *result, position, count);
@@ -207,8 +207,8 @@ class CallStep {
   const std::shared_ptr<OutputState> output_;
   const uint64_t max_rows_;
   // What a context does while a call runs. A single one skips the stages in front, as with a full
-  // output. A read of a source that waits for new rows could take the only I/O thread otherwise,
-  // and the next call needs it. One of several reads ahead, as it does without calls.
+  // output. It can turn out that nobody needs what it would read there, and an Arrow stream that
+  // waits for new rows cannot be interrupted. One of several reads ahead, as it does without calls.
   const InvokeResult while_calling_;
   std::mutex mutex_;
   bool calling_ = false, ended_ = false;

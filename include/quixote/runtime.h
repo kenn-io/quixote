@@ -36,6 +36,8 @@ struct CatalogAccess;
 }
 struct RuntimeOptions {
   std::size_t cpu_threads = 1;
+  // For files and spilling. Sources and functions of the application can wait for as long as they like, so each
+  // of their calls has another thread, which starts when it is needed.
   std::size_t io_threads = 1;
   uint64_t memory_limit = 512 * 1024 * 1024;
   std::filesystem::path spill_directory{};
@@ -107,7 +109,7 @@ class QUIXOTE_EXPORT Session {
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
   // A table that can be read again and again. Each execution calls `open` at most
-  // once, on an I/O worker, and reads the new source it returns; planning never
+  // once, on a thread that may wait, and reads the new source it returns; planning never
   // calls it. Executions can call it at the same time. The query applies its own
   // filters to every row. `open` lives as long as the queries made from it.
   Query FromSource(Schema schema,
@@ -134,7 +136,7 @@ class QUIXOTE_EXPORT Session {
   // a statement that runs meanwhile can still call the function.
   bool UnregisterCatalog(std::string_view name);
   // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` in a SELECT list. Each
-  // execution calls `open` on an I/O thread before the first rows, at least once for each
+  // execution calls `open` on a thread that may wait before the first rows, at least once for each
   // call that runs. A call does not run if there are no rows or nobody reads its result, and
   // equal calls in one SELECT list are one call. `open` returns a new evaluator each time.
   // Executions can call it at the same time. Planning never calls it.

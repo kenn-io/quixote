@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -22,4 +23,8 @@ class Executor {
   virtual void Close() = 0;
 };
 std::unique_ptr<Executor> MakeThreadPool(std::size_t workers);
+// For tasks that can wait as long as they like. It has no thread before the first task and as many as run at the same
+// time after that. One without work for `idle_time` ends, by default two seconds.
+std::unique_ptr<Executor> MakeWaitingThreads(std::chrono::nanoseconds idle_time);
+std::unique_ptr<Executor> MakeWaitingThreads();
 }  // namespace quixote::detail
