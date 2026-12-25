@@ -47,10 +47,9 @@ class PageInput {
  public:
   static constexpr std::size_t kLookahead = 16 << 10;
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length, uint32_t initial_probe = kLookahead);
-#if defined(__APPLE__)
+  // All of the chunk is there already, so this never has to read.
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
-#endif
   size_t indexed_pages_left(int64_t begin = 0) const {
     return locations_.size() - (!locations_.empty() && locations_.front().first_row < begin);
   }
