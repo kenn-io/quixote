@@ -41,7 +41,8 @@ that others may be reading, write a new one and rename it over the old one. A
 running query then finishes with the old rows or raises the error, but it never
 mixes the two. To read the new file, build the query again. A name registered
 with a path does that for every statement. One registered with
-`scan_parquet(...)` keeps the files it was built with.
+`scan_parquet(...)` keeps the files it was built with. A new hard link to a file
+or other permissions do no harm.
 
 Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if

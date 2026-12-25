@@ -272,9 +272,18 @@ class LocalFile final : public VectoredFile {
 };
 #endif
 
-// Whether the path still leads to the file that was planned.
-void CheckPath(const std::string& path, const LocalFile::Version& planned) {
-  if (LocalFile::VersionAt(path) != planned) FileChanged();
+// Fails unless this is the file that was planned. Its time of change also moves with a new hard link, other permissions
+// or another owner. If nothing else is different, the footer decides: with the same one, a new plan would be the same.
+void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
+  if (file.version() == planned) return;
+  auto version = file.version();
+  version.changed = planned.changed;
+  if (version != planned || !footer.IsFooterOf(file)) FileChanged();
+}
+
+// Whether the path still leads to that file.
+void CheckPath(const std::string& path, const LocalFile::Version& planned, const FooterColumns& footer) {
+  if (LocalFile::VersionAt(path) != planned) CheckFile(LocalFile(path), planned, footer);
 }
 
 class Plan;
@@ -312,7 +321,7 @@ struct Context {
     unverified = true;
     if (file) return;
     opened = std::make_unique<LocalFile>(partition->path);
-    if (opened->version() != partition->version) FileChanged();
+    CheckFile(*opened, partition->version, *partition->layout.columns);
     file = vectored = opened.get();
   }
 
@@ -1189,7 +1198,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   // Fetching positions continues a scan that has done this.
   if (!plan.positions && !no_rows) {
     if (const auto* local = dynamic_cast<const LocalFile*>(plan.file.get()))
-      CheckPath(plan.path, local->version());
+      CheckPath(plan.path, local->version(), *plan.metadata.columns);
     checked_.resize(plan.bound->parts.size());
   }
   if (no_rows)
@@ -1347,7 +1356,7 @@ bool State::ClaimRange(Context& context) {
 void State::CheckEmpty() {
   if (checked_.empty() || empty_checked_.exchange(true, std::memory_order_relaxed)) return;
   for (const auto& part : plan_.bound->parts)
-    if (part->empty) CheckPath(part->path, part->version);
+    if (part->empty) CheckPath(part->path, part->version, *part->layout.columns);
 }
 
 // Without a look at its data a row group can be excluded or its rows counted. Then
@@ -1359,7 +1368,7 @@ void State::CheckUnopened(const Context& context) {
   if (context.file && context.partition == &part) return;
   std::atomic_ref checked(checked_[file]);
   if (checked.load(std::memory_order_relaxed)) return;
-  CheckPath(part.path, part.version);
+  CheckPath(part.path, part.version, *part.layout.columns);
   checked.store(1, std::memory_order_relaxed);
 }
 

@@ -1823,6 +1823,11 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             positions_.capacity() * sizeof(uint32_t));
 }
 
+bool FooterColumns::IsFooterOf(const File& file) const {
+  const auto now = FooterReader(1).Read(file);
+  return now.length == footer_bytes_ && !std::memcmp(now.bytes.get(), footer_.get(), footer_bytes_);
+}
+
 FooterColumns::~FooterColumns() {
   for (size_t c = 0; c < sources_->size(); ++c) delete columns_[c].load(std::memory_order_relaxed);
 }

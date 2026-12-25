@@ -49,8 +49,17 @@ def replace(path):
     other.replace(path)
 
 
+def rewrite_and_reset_the_time(path):
+    # Only the time of change and the footer still tell.
+    before = path.stat()
+    rewrite_in_place(path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+
+
 CHANGES = {
     "in_place": (rewrite_in_place, CHANGED),
+    "in_place_with_its_old_time": (rewrite_and_reset_the_time, CHANGED),
     "renamed_over": (replace, CHANGED),
     "shorter": (shorten, CHANGED),
     "deleted": (os.unlink, "No such file|cannot find"),
@@ -98,6 +107,41 @@ def test_a_file_that_changed_after_planning_fails_the_query(tmp_path, session, c
     for query in (planned, session.sql(STATEMENTS[statement])):
         with pytest.raises(OSError, match=message):
             query.collect()
+
+
+def add_link(path):
+    let_time_pass(path)
+    os.link(path, path.with_name(f"{path.name}.link"))
+
+
+def change_mode(path):
+    let_time_pass(path)
+    path.chmod(0o600)
+
+
+# These move the time of change, but the file is the same.
+HARMLESS = {"link": add_link, "mode": change_mode}
+
+
+@pytest.mark.parametrize("statement", STATEMENTS)
+@pytest.mark.parametrize("change", HARMLESS)
+@pytest.mark.parametrize("count", [1, 3])
+def test_another_name_or_mode_does_not_fail_the_query(tmp_path, session, count, change, statement):
+    paths = make_files(tmp_path, count)
+    with pq.ParquetWriter(tmp_path / "empty", pa.schema([("a", pa.int64())])):
+        pass
+    if count > 1:
+        paths.append(tmp_path / "empty")
+    session.register("t", session.scan_parquet(paths))
+    planned = session.sql(STATEMENTS[statement])
+    before = planned.to_arrow().to_pydict()
+    for path in paths:
+        HARMLESS[change](path)
+    assert planned.to_arrow().to_pydict() == before
+    # The new time of change does not hide what happens later.
+    rewrite_in_place(paths[0])
+    with pytest.raises(OSError, match=CHANGED):
+        planned.collect()
 
 
 @pytest.mark.parametrize("count", [1, 3])
@@ -179,6 +223,22 @@ def test_a_file_rewritten_while_it_is_read_fails_the_query(tmp_path, session, co
                 seen.update(pa.record_batch(batch).to_pydict()["a"])
     # Windows may set the time of a write only when the writer closes the file.
     assert seen == {1} or sys.platform == "win32"
+
+
+@pytest.mark.parametrize("change", HARMLESS)
+def test_files_that_get_another_name_or_mode_while_a_query_reads_them(tmp_path, session, change):
+    paths = [tmp_path / name for name in "abc"]
+    for path in paths:
+        many_groups(path, 1)
+    session.register("t", paths)
+    with session.sql("SELECT a FROM t").stream(max_contexts=1) as stream:
+        rows = pa.record_batch(next(stream)).num_rows
+        assert rows < GROUPS  # So the other two are still to be opened.
+        for path in paths:
+            HARMLESS[change](path)
+        for batch in stream:
+            rows += batch.num_rows
+    assert rows == 3 * GROUPS
 
 
 if sys.platform != "win32":
