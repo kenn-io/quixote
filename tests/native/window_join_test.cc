@@ -173,22 +173,21 @@ void PreparesFewRows() {
     Counter() { detail::window_rows_prepared = &rows; }
     ~Counter() { detail::window_rows_prepared = nullptr; }
   };
-  constexpr int64_t kSeries = 5, kRight = 5'000, kLeft = 1'000;
+  // Three series of 40 rows, and 24 left rows whose ranges have two rows each.
   Rows right(3), left(3);
-  for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % kSeries), right[1].push_back(i / kSeries), right[2].push_back(i % 7);
-  for (int64_t i = 0; i < kLeft; ++i) left[0].push_back(i % kSeries), left[1].push_back(i), left[2].push_back(i);
-  // Left rows one by one, some at a time, and all at once.
-  for (const size_t batch_rows : {size_t{1}, size_t{30}, size_t(kLeft)}) {
+  for (int64_t i = 0; i < 120; ++i) right[0].push_back(i % 3), right[1].push_back(i / 3), right[2].push_back(i);
+  for (int64_t i = 0; i < 24; ++i) left[0].push_back(i % 3), left[1].push_back(i + 5), left[2].push_back(i);
+  const auto prepared = [&](size_t batch_rows) {
     const Counter counter;
-    const auto kinds = Aggregates(left, right, {-3, 0}, batch_rows, 1, {Col("v").CountDistinct().Alias("kinds")})[0];
-    CHECK(kinds.back() == 4);
-    CHECK(counter.rows < 4 * kRight);
-  }
-  // One series from its start to its end.
-  std::ranges::fill(left[0], 0);
-  const Counter counter;
-  (void)Aggregates(left, right, {-3, 0}, 30, 1, {Col("v").CountDistinct().Alias("kinds")});
-  CHECK(counter.rows < 4 * kRight / kSeries);
+    CHECK(Aggregates(left, right, {-1, 0}, batch_rows, 1, {Col("v").CountDistinct().Alias("kinds")})[0] == V(24, 2));
+    return counter.rows.load() / 24;
+  };
+  // For each left row at most a few rows and not all 40, whether they come one by one or all at once.
+  CHECK(prepared(1) == 2);
+  CHECK(prepared(5) <= 6);
+  CHECK(prepared(24) <= 6);
+  std::ranges::fill(left[0], 0);  // One series from its start to its end.
+  CHECK(prepared(5) <= 6);
 }
 
 // The planner runs a repeated input once and builds the join again on its result.
