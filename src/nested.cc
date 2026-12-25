@@ -3,6 +3,7 @@
 #include "collected.h"
 #include "kernels_visit.h"
 #include "nested_copy.h"
+#include "simd_filter.h"
 #include <algorithm>
 #include <ranges>
 
@@ -391,11 +392,16 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
     if (column) {
       elements = start(count) - first;
       uint64_t wanted = 0;
-      each_row([&](uint64_t row) {
-        const auto begin = start(row), size = start(row + 1) - begin;
-        nested.rows[row] = {.row = begin - first, .size = size};
-        wanted += size;
-      });
+      const auto read = [&]<class Offset>(Offset) {
+        const auto* ends = column->offsets.data();
+        each_row([&](uint64_t row) {
+          const auto begin = static_cast<uint64_t>(LoadOffset<Offset>(ends, value.offset + row));
+          const auto size = static_cast<uint64_t>(LoadOffset<Offset>(ends, value.offset + row + 1)) - begin;
+          nested.rows[row] = {.row = begin - first, .size = size};
+          wanted += size;
+        });
+      };
+      if (column->offset_width == 8) read(int64_t{}); else read(int32_t{});
       hidden = wanted < elements;
       if (2 * wanted < elements) column = nullptr;
     }
@@ -435,7 +441,13 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
       if (!type.is_nested()) return false;
       const auto values = value.packed_fields ? value.packed_fields[field]
                                               : ColumnVector(type, value.nested_column->children->columns[field], value.offset);
-      for (uint64_t row = 0; row < count; ++row) if (!IsValid(value, row) && IsValid(values, row)) return true;
+      if (selection) return std::ranges::any_of(*selection, [&](uint64_t row) { return !IsValid(value, row) && IsValid(values, row); });
+      for (uint64_t at = 0; at < count; at += 64) {
+        const auto rows = static_cast<unsigned>(std::min<uint64_t>(64, count - at));
+        const auto shown = values.validity ? ValidityMask(values.validity, values.offset + at, rows) : UINT64_MAX;
+        const auto hidden = shown & ~ValidityMask(value.validity, value.offset + at, rows);
+        if (hidden << (64 - rows)) return true;
+      }
       return false;
     };
     if ((value.nested_column || value.packed_fields) && value.validity && std::ranges::any_of(std::views::iota(size_t{0}, from.fields().size()), hides)) {
