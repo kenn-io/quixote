@@ -802,14 +802,15 @@ class Plan final : public ScanPlan {
     return bytes.bytes();
   }
   // What decides how far some columns of a row group can be divided. Two parts decompress the page at the
-  // boundary between them.
+  // boundary between them, and each part decodes the dictionaries again.
   struct Paging {
-    uint64_t pages;  // Of a column, on average weighted by size. One that does not tell counts as one page.
-    bool indexed;    // Whether each reader finds its pages without a walk over the ones before.
+    uint64_t pages;         // Of a column, on average weighted by size. One that does not tell counts as one page.
+    uint64_t dictionaries;  // How many bytes the values take for each byte of the dictionaries.
+    bool indexed;           // Whether each reader finds its pages without a walk over the ones before.
   };
   Paging PagingOf(const RowGroup& group, std::span<const size_t> columns) const {
     const auto end = Layout(group).footer_start;
-    WorkingBound stored(UINT64_MAX), at_boundary(UINT64_MAX);
+    WorkingBound stored(UINT64_MAX), at_boundary(UINT64_MAX), values(UINT64_MAX), dictionaries(UINT64_MAX);
     bool indexed = group.indexed;
     for (auto c : columns) {
       if (group.Constant(c)) continue;
@@ -823,21 +824,32 @@ class Plan final : public ScanPlan {
       const auto pages = column.data_pages ? column.data_pages : located ? offsets.length / 18 : 0;
       at_boundary.Add(size / std::max<int64_t>(pages, 1));
       indexed = indexed && located;
+      const auto& type = metadata.schema.fields[c].type;
+      const bool text = type.has_byte_offsets(), known = !text || column.logical_string_bytes >= 0;
+      values.Add(group.rows, text ? type.offset_width() : (ValueBitWidth(type) + 7) / 8);
+      if (text) values.Add(known ? static_cast<uint64_t>(column.logical_string_bytes) : size);
+      // The footer has the size of the compressed one. If it says nothing about the texts, all may be dictionary.
+      if (column.dictionary_bytes)
+        dictionaries.Add(static_cast<uint64_t>(static_cast<double>(size) * column.dictionary_bytes / std::max<int64_t>(column.length, 1)));
+      else if (!known) dictionaries.Add(size);
     }
-    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), indexed};
+    return {stored.bytes() / std::max<uint64_t>(at_boundary.bytes(), 1), values.bytes() / std::max<uint64_t>(dictionaries.bytes(), 1), indexed};
   }
-  // How many parts to read a row group in if one context may read `part_bytes` ahead. As few as possible: each
-  // part decodes the dictionaries that it needs again, and more pages are decompressed twice. All of these pages
-  // together may take a third of what the row group takes, if pages are of average size. So one with a page or
-  // two for each column stays whole, and so does one that does not tell how many it has. Half would cost a text
-  // column with two pages 1.6 times the CPU time for nothing, and a quarter gains less with pages of 1 MiB.
+  // How many parts to read a row group in if one context may read `part_bytes` ahead. As few as possible, since
+  // parts repeat work. All pages at boundaries together may take a third of what the row group takes, if pages are of
+  // average size. So one with a page or two for each column stays whole, and so does one that does not tell how many
+  // it has. Half would cost a text column with two pages 1.6 times the CPU time for nothing, and a quarter gains less
+  // with pages of 1 MiB. A byte of a dictionary takes several times as long as one of the values. So each further part
+  // needs eight times as many of these. With 16 times as many, two parts took up to 1.4 times the CPU time and gained
+  // nothing, and with 23 they took half to two thirds of the time.
   // With two contexts, one reads and the caller keeps the other core busy. Parts were 3 % to 7 % slower then.
   uint64_t PartsAhead(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes, size_t contexts) const {
     if (group.rows <= range_rows || contexts <= 2) return 1;
     const auto by_bytes = 1 + (DecodedBytes(group, columns) - 1) / part_bytes;
     if (by_bytes == 1) return 1;
-    const auto [pages, indexed] = PagingOf(group, columns);
-    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + pages / 3});
+    const auto [pages, dictionaries, indexed] = PagingOf(group, columns);
+    if (dictionaries < 20) return 1;
+    const auto parts = std::min({by_bytes, 1 + (uint64_t(group.rows) - 1) / range_rows, 1 + pages / 3, 1 + dictionaries / 8});
     return indexed ? parts : std::min<uint64_t>(parts, kUnindexedReaders);
   }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,

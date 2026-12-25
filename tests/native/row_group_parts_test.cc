@@ -196,22 +196,33 @@ int main() {
   const auto dir = MakeTestDirectory("quixote-row-group-parts");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};
   const auto path = (dir / "data.parquet").string(), one_page = (dir / "one_page.parquet").string(),
-             one_group = (dir / "one_group.parquet").string();
-  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
-  std::vector<Cell> values;
-  for (int64_t i = 0; i < kGroups * kGroupRows; ++i) values.push_back(i * 7919 % 100'003);
+             one_group = (dir / "one_group.parquet").string(), two = (dir / "two.parquet").string(),
+             five = (dir / "five.parquet").string();
+  std::vector<Cell> values, two_values, five_values;
+  for (int64_t i = 0; i < kGroups * kGroupRows; ++i) {
+    values.push_back(i * 7919 % 100'003);
+    two_values.push_back(i % 2 * 7'919'000'000'007);
+    five_values.push_back(i % 5 * 7'919'000'000'007);
+  }
   {
     auto runtime = MakeTestRuntime({1, 1, kLimit});
     Session session(runtime, kLimit);
-    struct File { std::string path; uint32_t group_rows, page_rows; };
-    for (const auto& [name, group_rows, page_rows] :
-         {File{path, kGroupRows, 1}, File{one_page, kGroupRows, kGroupRows}, File{one_group, kGroups * kGroupRows, 1}})
-      WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), name,
-                   {.row_group_rows = group_rows, .page_rows = page_rows});
+    // The writer makes dictionaries for doubles, but not for integers of 64 bits.
+    struct File { std::string path; uint32_t group_rows, page_rows; const std::vector<Cell>& values; Type type = Type::Int64; };
+    for (const auto& [name, group_rows, page_rows, column, type] :
+         {File{path, kGroupRows, 1, values}, File{one_page, kGroupRows, kGroupRows, values}, File{one_group, kGroups * kGroupRows, 1, values},
+          File{two, kGroupRows, 14, two_values, Type::Float64}, File{five, kGroupRows, 14, five_values, Type::Float64}}) {
+      const Schema schema{{{"x", type, false, {}}}, {}};
+      WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {column})})), name,
+                   {.compression = ParquetCompression::Uncompressed, .row_group_rows = group_rows, .page_rows = page_rows});
+    }
   }
   ReadAheadSettings().query_bytes = 1 << 20;
   struct Case { uint64_t ahead; unsigned threads; Other other; int64_t parts; std::string file; size_t contexts = 4; };
   for (const auto& [ahead, threads, other, parts, file, contexts] : {
+           // Each part decodes the dictionary again. That of five values takes too long for a hundred rows.
+           Case{kGroupBytes / 5, 1, Other::None, 2 * kGroups, two},
+           Case{kGroupBytes / 5, 1, Other::None, 0, five},
            Case{kGroupBytes, 1, Other::None, 0, path},  // One context can hold a row group.
            Case{kGroupBytes - 1, 1, Other::None, 2 * kGroups, path},
            Case{kGroupBytes / 5, 1, Other::None, 5 * kGroups, path},
@@ -225,7 +236,7 @@ int main() {
            Case{kGroups * kGroupBytes, 1, Other::None, 4, one_group},
            Case{kGroups * kGroupBytes, 1, Other::Waits, 4, one_group}}) {
     const auto [read, found] = Read(file, ahead, threads, other, contexts);
-    CHECK(read == values);
+    CHECK(read == (file == two ? two_values : file == five ? five_values : values));
     CHECK(found == parts);
   }
   PartsShareReads(path);

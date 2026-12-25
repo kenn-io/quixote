@@ -49,6 +49,7 @@ struct ColumnRange {
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   int64_t data_pages = 0;  // Zero if the footer does not tell.
+  int64_t dictionary_bytes = 0;  // As in the file. Zero if there is none, or the footer does not tell.
   void Validate(int64_t rows, int64_t footer_start) const;
   bool operator==(const ColumnRange&) const = default;
 };
