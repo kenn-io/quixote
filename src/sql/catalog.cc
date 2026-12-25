@@ -235,7 +235,16 @@ std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, con
   if (rows) {
     std::vector<Batch> small(stored.begin() + static_cast<std::ptrdiff_t>(kept), stored.end());
     small.insert(small.end(), added.batches().begin(), added.batches().end());
-    const auto budget = std::make_shared<QueryBudget>(ledger, 4 * kMostBytes);
+    // Memory for the copy, its padding, and the list of rows to copy, if so much is free. A query that comes meanwhile
+    // can wait for it.
+    struct Notice {
+      MemoryLedger& ledger;
+      ~Notice() { ledger.NotifyRelease(); }
+    } const after_the_budget{*ledger};
+    const auto needed = 2 * bytes + rows * sizeof(SortRow) + (schema.fields.size() + 8) * 1024;
+    const auto runtime = ledger->observer.lock();
+    const auto budget = runtime ? runtime->TryReserve(needed) : nullptr;
+    if (!budget) return {};
     BudgetResource scratch(budget);
     std::pmr::vector<SortRow> order(&scratch);
     order.reserve(rows);

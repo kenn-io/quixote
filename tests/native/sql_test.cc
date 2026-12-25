@@ -1016,6 +1016,65 @@ void ReviewRegressionTests() {
     CHECK(std::ranges::all_of(next, [&](int64_t rows) { return rows == kRows; }));
   }
 
+  // Joining batches takes only memory that is free. Without it, the rows are there all the same.
+  {
+    using Mode = detail::DatabaseCatalog::IngestMode;
+    constexpr uint64_t kLimit = 16 << 20;
+    auto busy_rt = MakeTestRuntime({1, 1, kLimit});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    // One query leaves room for a few stored rows, but not for a copy.
+    auto session = detail::CatalogAccess::MakeSession(busy_rt, kLimit - 4096, shared);
+    auto catalog = detail::CatalogAccess::Get(session);
+    const auto batches = [&] { return std::get<detail::TableCatalogEntry>(shared->Lookup("main", "t")->payload).table.batches().size(); };
+    const auto add = [&](int64_t x) {
+      CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", {x}), Mode::CreateAppend) == detail::DatabaseCatalog::IngestStatus::Ok);
+    };
+    add(0);
+    {
+      auto source = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, true, {}}}, {}});
+      auto stream = session.FromSource(source).Stream();
+      source->WaitEntered();
+      add(1);
+      add(2);
+      CHECK(batches() == 3 && busy_rt->stats().peak_reserved_bytes == kLimit - 4096);
+      source->RequestCancel();
+      CHECK(!stream.Next());
+    }
+    add(3);
+    CHECK(batches() == 1);
+    CHECK(IntValues(session.Sql("SELECT x FROM t").Collect(), 0) == (std::vector<std::optional<int64_t>>{0, 1, 2, 3}));
+  }
+
+  // Memory of the host goes back to it only when the session is not locked, as the host can use the session then.
+  {
+    auto host_rt = MakeTestRuntime({1, 1, 16 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    auto session = detail::CatalogAccess::MakeSession(host_rt, 4 << 20, shared);
+    auto catalog = detail::CatalogAccess::Get(session);
+    session.Execute("CREATE TABLE t (x BIGINT)");
+    session.Execute("INSERT INTO t VALUES (1)");
+    int released = 0;
+    {
+      const Schema schema = IntTable("x", {}).schema();
+      auto* number = new int64_t{2};
+      std::shared_ptr<void> owner(number, [&](void*) {
+        catalog->CheckOpen();
+        ++released;
+        delete number;
+      });
+      auto ledger = std::make_shared<detail::MemoryLedger>();
+      auto budget = std::make_shared<detail::QueryBudget>(ledger, 1 << 20);
+      auto rows = [&] {
+        const detail::Column column{detail::Buffer::Import(ledger, std::move(owner), std::as_bytes(std::span(number, 1)))};
+        return Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 1, std::span(&column, 1))});
+      }();
+      CHECK(catalog->Ingest(*shared, "main", "t", std::move(rows), detail::DatabaseCatalog::IngestMode::Append) ==
+            detail::DatabaseCatalog::IngestStatus::Ok);
+    }
+    CHECK(released == 1);
+    CHECK(IntValues(session.Sql("SELECT x FROM t").Collect(), 0) == (std::vector<std::optional<int64_t>>{1, 2}));
+  }
+
   // A closed session cannot append to or rewrite a shared catalog.
   {
     auto closing_rt = MakeTestRuntime({1, 1, 16 << 20});

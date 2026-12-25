@@ -252,6 +252,16 @@ struct RuntimeState : MemoryObserver {
     catch (...) { FailLocked(query, std::current_exception()); }
   }
 
+  std::shared_ptr<QueryBudget> TryReserve(uint64_t bytes) override {
+    std::lock_guard lock(mutex);
+    if (closed || std::ranges::any_of(queries, [](const auto& query) { return query->phase_ == QueryState::Phase::Admission; }))
+      return {};
+    const auto stats = ledger->stats();
+    if (stats.held_bytes >= options.memory_limit || stats.active_reserved_bytes >= options.memory_limit - stats.held_bytes ||
+        bytes > options.memory_limit - stats.held_bytes - stats.active_reserved_bytes) return {};
+    return std::make_shared<QueryBudget>(ledger, bytes);
+  }
+
   void AdmitLocked() noexcept {
     for (const auto& query : queries) {
       if (query->phase_ != QueryState::Phase::Admission) continue;
