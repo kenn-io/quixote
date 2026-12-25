@@ -1475,8 +1475,8 @@ def test_fixed_width_integer_pages(tmp_path, codec, encoding):
         assert chunk.physical_type == ("INT64" if t.bit_width == 64 else "INT32")
         assert (chunk.statistics.min, chunk.statistics.max, chunk.statistics.null_count) == (lo, hi, 16)
         assert chunk.has_dictionary_page
-        ordered = footer.row_group(1).column(i)
-        assert not ordered.has_dictionary_page and "DELTA_BINARY_PACKED" in ordered.encodings
+        plain = footer.row_group(1).column(i)
+        assert not plain.has_dictionary_page and "PLAIN" in plain.encodings
 
 
 @pytest.mark.parametrize("bits", [8, 16, 32, 64])

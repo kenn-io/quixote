@@ -116,8 +116,8 @@ KINDS = [pa.int8(), pa.uint8(), pa.int16(), pa.uint16(), pa.int32(), pa.uint32()
 @pytest.mark.parametrize("nested", ["flat", "list", "struct"])
 @pytest.mark.parametrize("kind", KINDS, ids=str)
 def test_integers_in_order_become_deltas(tmp_path, kind, nested):
-    rows = 120 if kind.bit_width == 8 else 5000
-    numbers = pa.array([None if i % 50 == 7 else i for i in range(rows)], pa.int32() if kind.bit_width <= 32 else pa.int64()).cast(kind)
+    rows, first = (250, -125 if kind == pa.int8() else 0) if kind.bit_width == 8 else (5000, 0)
+    numbers = pa.array([None if i % 50 == 7 else first + i for i in range(rows)], pa.int32() if kind.bit_width <= 32 else pa.int64()).cast(kind)
     column = {"flat": lambda: numbers, "list": lambda: pa.ListArray.from_arrays(list(range(0, rows + 1, 2)), numbers),
               "struct": lambda: pa.StructArray.from_arrays([numbers], ["x"])}[nested]()
     table = pa.table({"t": column})
@@ -151,6 +151,20 @@ def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
         chunk = write(tmp_path / f"{codec}.parquet", table, compression=codec).metadata.row_group(0).column(0)
         assert ("DELTA_BINARY_PACKED" in chunk.encodings) == (codec == "uncompressed")
         assert pq.read_table(tmp_path / f"{codec}.parquet").equals(table)
+
+
+def test_pages_that_look_different_choose_again(tmp_path):
+    """After a page of numbers in order come some that repeat, which Zstd makes smaller without deltas."""
+    generator = random.Random(8)
+    repeated = [n for _ in range(6000) for n in [generator.randrange(2**28)] * 4]
+    ordered = list(range(1000))
+    size = {}
+    for name, values in {"after others": ordered + repeated, "alone": repeated, "others": ordered}.items():
+        table = pa.table({"t": pa.array(values, pa.uint32())})
+        file = write(tmp_path / f"{name}.parquet", table, page_rows=1000)
+        size[name] = file.metadata.row_group(0).column(0).total_compressed_size
+        assert pq.read_table(tmp_path / f"{name}.parquet").equals(table)
+    assert size["after others"] <= size["alone"] + size["others"] + 100
 
 
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd"])
