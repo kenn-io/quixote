@@ -67,6 +67,7 @@ const std::vector<std::string> kStatements{
     "SELECT DISTINCT k FROM t",
     "SELECT i + 1 AS x FROM t LIMIT 1550",
     "SELECT i + 1 AS x FROM t LIMIT 10 OFFSET 1500",
+    "SELECT i, k FROM t LIMIT 10 OFFSET 1500",
     "SELECT i, k FROM t ORDER BY k, i",
     "SELECT i, k FROM t ORDER BY i DESC LIMIT 3",
     "SELECT i, sum(k) OVER (ORDER BY i ROWS 2 PRECEDING) AS s FROM t",
@@ -110,9 +111,10 @@ uint64_t Rows(Session& session, const std::string& statement) {
 // build of a join, and it could be the one that waits. It does not wait on the thread that takes the results either,
 // because the query cannot go on without it.
 void Waits(const std::shared_ptr<Runtime>& runtime, const std::string& statement, const std::string& waiting) {
-  Session session(runtime, 32 << 20);
+  // The session keeps the source, so it goes first.
   std::latch asked(1);
   std::atomic<bool> done = false;
+  Session session(runtime, 32 << 20);
   const auto source = std::make_shared<ForeignRows>(
       [&, caller = std::this_thread::get_id()](int batch) { if (batch == 5 && std::this_thread::get_id() != caller) asked.wait(); },
       [&](int batch) { if (batch >= 12 && !done.exchange(true)) asked.count_down(); });

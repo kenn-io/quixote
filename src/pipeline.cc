@@ -867,14 +867,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return result;
   }
 
-  // Dropping the last reference to a batch can call a release function of the application, which can wait for what other
-  // contexts do or cancel the query. So a context that is done with one puts it here while it holds mutex_, and lets
-  // go of it later without the lock. Before that it wakes the others, which may not know yet that they can go on.
+  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
+  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
+  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
   void Spend(std::optional<Batch>& batch) {
-    if (!batch) return;
-    spent_.push_back(std::move(*batch));
+    if (batch && IsForeign(*batch, *budget_)) {
+      spent_.push_back(*batch);
+      has_spent_.store(true, std::memory_order_relaxed);
+    }
     batch.reset();
-    has_spent_.store(true, std::memory_order_relaxed);
   }
   void FreeSpent(QueryState& query) {
     if (!has_spent_.load(std::memory_order_relaxed)) return;
@@ -884,7 +885,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       spent.swap(spent_);
       has_spent_.store(false, std::memory_order_relaxed);
     }
-    if (std::ranges::any_of(spent, [&](const Batch& batch) { return IsForeign(batch, *budget_); })) query.Wake();
+    query.Wake();
   }
 
   // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
@@ -1100,7 +1101,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       ++active_;
     }
-    FreeSpent(query);
 
     std::optional<ProfileScope> work_phase;
     if (output_->op && (!scan_ || (spillable && spill_->tails[index].rows)))
@@ -2067,7 +2067,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      Spend(current_);
+      // A table keeps its batches, so nothing of the application can run here.
+      if (input_->table) current_.reset();
+      else Spend(current_);
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2124,9 +2126,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        auto received = std::exchange(current_, std::nullopt);
-        current_ = ImportBatch(budget_, resource_.get(), *received);
-        Spend(received);
+        // Spent before the import, which can fail.
+        const auto received = *current_;
+        if (!input_->table) Spend(current_);
+        current_ = ImportBatch(budget_, resource_.get(), received);
       }
     }
     if (eof_) return {};
@@ -2147,12 +2150,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainReady() {
     bool drained = false;
     while (ordered_.front_ready()) {
+      // Destroyed after the output is unlocked. A cancel takes that lock.
+      std::optional<Batch> batch;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
       uint64_t ordinal = 0;
-      auto batch = ordered_.Take(&ordinal);
+      batch = ordered_.Take(&ordinal);
       drained = true;
       if (quota_met) Spend(batch);
       if (!batch) continue;
@@ -2189,6 +2194,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
+      // Moving copies the reference. The consumer must not be done with the batch before this one goes.
+      batch.reset();
     }
     return drained;
   }
