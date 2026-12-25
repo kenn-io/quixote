@@ -2,6 +2,7 @@
 #include "nested_reader.h"
 #include "nested.h"
 #include "nested_copy.h"
+#include "hidden_rows.h"
 #include "utf8.h"
 #include <algorithm>
 #include <array>
@@ -183,11 +184,46 @@ struct LevelStep {
 struct NestedReader::Assembly {
   // Turns the levels of each page into rows of the fields above the leaf.
   struct Levels final : PageLevels {
-    Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf) : PageLevels(r, leaf), steps(r) {}
+    Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf, const HiddenRows* hidden, uint64_t first_row)
+        : PageLevels(r, leaf), steps(r), hidden(hidden), next_row(first_row), visible(r) {}
     std::pmr::vector<LevelStep> steps;
     int16_t element = 0;    // The definition that an event with a leaf value has at least.
     int16_t previous = -1;  // The definition of the last event, on any page.
     bool started = false;
+    // Only for text of which some rows are hidden: which of the events with a leaf value on this page are of a row
+    // to see, and how many events and how many of these were read.
+    const HiddenRows* hidden;
+    uint64_t next_row;
+    size_t hidden_at = 0;
+    bool row_hidden = false;
+    std::pmr::vector<uint32_t> visible;
+    uint32_t events_read = 0;
+    size_t visible_read = 0;
+
+    void FindVisible() {
+      visible.clear();
+      events_read = 0;
+      visible_read = 0;
+      uint32_t values = 0;
+      for (size_t i = 0; i < definitions.size(); ++i) {
+        if (!repetitions[i]) {
+          row_hidden = hidden->NextVisible(hidden_at, next_row) != next_row;
+          ++next_row;
+        }
+        if (definitions[i] < element) continue;
+        if (!row_hidden) visible.push_back(values);
+        ++values;
+      }
+    }
+    // Those among the next `count` events with a leaf value, counted from the first of these.
+    std::span<const uint32_t> NextVisible(uint32_t count) {
+      const auto rest = std::span(visible).subspan(visible_read);
+      const auto found = rest.first(std::ranges::lower_bound(rest, events_read + count) - rest.begin());
+      for (auto& event : found) event -= events_read;
+      visible_read += found.size();
+      events_read += count;
+      return found;
+    }
 
     void Take() override {
       if (definitions.empty()) return;
@@ -198,6 +234,7 @@ struct NestedReader::Assembly {
         else AddRows<false>(step);
       }
       previous = definitions.back();
+      if (hidden) FindVisible();
       if (!element) return;
       size_t kept = 0;
       for (const auto definition : definitions) {
@@ -242,18 +279,23 @@ struct NestedReader::Assembly {
   };
 
   Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, int64_t rows,
-           std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer, std::string_view file)
+           std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer, std::string_view file,
+           const HiddenRows* hidden, uint64_t first_row)
       : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer), file(file),
-        leaves(leaves), ranges(std::move(ranges)), root(field, &resource), scratch(&resource), parts(&resource) {}
+        hidden(hidden && hidden->Count(first_row, first_row + rows) ? hidden : nullptr), first_row(first_row),
+        leaves(leaves), ranges(std::move(ranges)), root(field, &resource), scratch(&resource), indices(&resource), parts(&resource) {}
   std::shared_ptr<QueryBudget> budget;
   BudgetResource& resource;
   ZstdDecoder& decoder;
   int64_t rows, footer;
   std::string_view file;
+  const HiddenRows* hidden;
+  uint64_t first_row;
   std::span<const NestedLeaf> leaves;
   std::vector<ColumnRange> ranges;
   Node root;
   std::pmr::vector<int16_t> scratch;
+  std::pmr::vector<uint32_t> indices;
   std::pmr::vector<Part> parts;
   std::optional<ColumnReader> reader;
   std::optional<Levels> levels;
@@ -268,7 +310,7 @@ struct NestedReader::Assembly {
       Invalid("Parquet leaf count disagrees with row group");
     range.Validate(range.values, footer);
     input = PageInput(budget, range.offset, range.length);
-    levels.emplace(&resource, path);
+    levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
     reader.emplace(budget, decoder, path.type, path.definition != 0, range.values,
                    range.codec, leaves[leaf].encoding);
     reader->SetPageLevels(*levels);
@@ -309,10 +351,11 @@ struct NestedReader::Assembly {
 
 NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field,
                            int64_t rows, std::span<const NestedLeaf> leaves,
-                           std::vector<ColumnRange> ranges, int64_t footer, std::string_view file)
+                           std::vector<ColumnRange> ranges, int64_t footer, std::string_view file,
+                           const HiddenRows* hidden, uint64_t first_row)
     : resource_(budget),
       assembly_(std::allocate_shared<Assembly>(std::pmr::polymorphic_allocator<Assembly>(&resource_),
-          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer, file)) {}
+          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer, file, hidden, first_row)) {}
 NestedReader::~NestedReader() = default;
 bool NestedReader::owns_decoder() const {
   return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();
@@ -329,7 +372,9 @@ bool NestedReader::Prepare(PageInput& input, size_t& quantum) {
       a.computing = a.reader->decoding();
       return false;
     }
-    if (const auto n = a.reader->BatchSize()) a.parts.push_back({a.reader->Read(n, a.scratch), n});
+    if (const auto n = a.reader->BatchSize())
+      a.parts.push_back({a.levels->hidden ? a.reader->ReadSpread(n, a.levels->NextVisible(n), a.scratch, a.indices)
+                                          : a.reader->Read(n, a.scratch), n});
   }
   if (!a.reader->RowsLeft()) {
     if (!input.FinishChunk()) {

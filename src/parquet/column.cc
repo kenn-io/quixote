@@ -1018,7 +1018,8 @@ void ColumnReader::SkipFilterRows(uint32_t count, std::pmr::vector<int16_t>& lev
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
   if (assembled_) { (void)Read(count, levels); return; }
-  if (CanSkipUnread(count)) {
+  // The end of a page of a nested column is checked, so its last values must be passed. See Prepare().
+  if (CanSkipUnread(count) && !page_levels_) {
     rows_left_ -= count;
     page_left_ -= count;
     return;
@@ -1048,6 +1049,36 @@ Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> sele
     case 8: return ReadSelectedTyped<int64_t>(count, selection, levels, indices);
     default: return ReadSelectedTyped<Int128>(count, selection, levels, indices);
   }
+}
+
+Column ColumnReader::ReadSpread(uint32_t count, std::span<const uint32_t> rows,
+    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+  Column text;
+  if (rows.empty()) Skip(count, levels, indices);
+  else text = ReadSelected(count, rows, levels, indices);
+  const auto spread = [&]<class Offset>() {
+    auto offsets = MutableBuffer::Allocate(budget_, (size_t{count} + 1) * sizeof(Offset));
+    auto* out = reinterpret_cast<Offset*>(offsets.data());
+    size_t next = 0;
+    for (uint32_t row = 0; row <= count; ++row) {
+      out[row] = rows.empty() ? 0 : static_cast<Offset>(StringOffset(text, text.offset + next));
+      next += next < rows.size() && rows[next] == row;
+    }
+    return std::move(offsets).Freeze();
+  };
+  const auto width = type_.offset_width();
+  MutableBuffer validity;
+  if (text.validity.size()) {
+    validity = MutableBuffer::Allocate(budget_, (size_t{count} + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto at = text.offset + i;
+      const auto valid = text.validity.data()[at / 8] >> (at % 8) & std::byte{1};
+      validity.data()[rows[i] / 8] |= valid << (rows[i] % 8);
+    }
+  }
+  return {text.values, std::move(validity).Freeze(), 0, 0,
+          width == 8 ? spread.template operator()<int64_t>() : spread.template operator()<int32_t>(), static_cast<uint8_t>(width)};
 }
 
 template <class Word>
