@@ -27,30 +27,6 @@ namespace quixote::detail {
 constinit LargePageAccount large_page_account;
 
 namespace {
-[[maybe_unused]] uintptr_t NextLargePage(const void* data) noexcept {
-  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
-}
-}  // namespace
-
-uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexcept {
-#if defined(__linux__) && defined(__x86_64__)
-  constexpr uint64_t kPlaces = 8;
-  const int saved_errno = errno;
-  uint64_t untouched = 0;
-  for (uint64_t i = 0; i < kPlaces; ++i) {
-    // In the middle of each eighth. It fails if another thread has just given the memory back.
-    const auto at = (NextLargePage(data) + (2 * i + 1) * (bytes / (2 * kPlaces))) & ~uintptr_t{4095};
-    unsigned char resident = 0;
-    if (::mincore(reinterpret_cast<void*>(at), 1, &resident) == 0 && !(resident & 1)) ++untouched;
-  }
-  errno = saved_errno;
-  return bytes / kPlaces * untouched;
-#else
-  return bytes;
-#endif
-}
-
-namespace {
 
 #ifndef _WIN32
 std::atomic<uint64_t> g_fork_epoch{0};
@@ -441,6 +417,10 @@ std::optional<uint64_t> FreeLargeBlocks() noexcept {
   return FreeInLargeBlocks(buddyinfo, node);
 }
 
+uintptr_t NextLargePage(const void* data) noexcept {
+  return (reinterpret_cast<uintptr_t>(data) + kLargePage - 1) & ~(kLargePage - 1);
+}
+
 bool SystemGivesLargePagesOnRequest() noexcept {
   static const bool on_request = [] {
     char text[64];
@@ -517,6 +497,24 @@ bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void
   return kept;
 }
 }  // namespace
+
+uint64_t UntouchedBytes([[maybe_unused]] const void* data, uint64_t bytes) noexcept {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+  constexpr uint64_t kPlaces = 8;
+  const int saved_errno = errno;
+  uint64_t untouched = 0;
+  for (uint64_t i = 0; i < kPlaces; ++i) {
+    // In the middle of each eighth. It fails if another thread has just given the memory back.
+    const auto at = (NextLargePage(data) + (2 * i + 1) * (bytes / (2 * kPlaces))) & ~uintptr_t{4095};
+    unsigned char resident = 0;
+    if (::mincore(reinterpret_cast<void*>(at), 1, &resident) == 0 && !(resident & 1)) ++untouched;
+  }
+  errno = saved_errno;
+  return bytes / kPlaces * untouched;
+#else
+  return bytes;
+#endif
+}
 
 BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
     std::shared_ptr<std::pmr::memory_resource> upstream)
