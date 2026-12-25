@@ -387,6 +387,7 @@ class State final : public ScanState {
   State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
         const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
+  std::optional<uint64_t> NextOrdinal(std::size_t) const override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
   std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t, uint32_t) override;
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
@@ -401,6 +402,8 @@ class State final : public ScanState {
   ScanResult ReadNext(QueryState&, std::size_t, uint64_t max_rows, ScanWork&);
   std::span<const uint64_t> PositionsIn(const RowGroup& group, int64_t begin, int64_t end) const;
   void PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys);
+  struct Range { size_t group; uint64_t begin, end; bool split; };
+  std::optional<Range> RangeAt(size_t ticket) const;
   bool ClaimRange(Context&);
   void CheckUnopened(const Context&);
   void CheckEmpty();
@@ -1325,21 +1328,40 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys) {
   }
 }
 
-bool State::ClaimRange(Context& context) {
-  const auto ticket = next_ticket_.fetch_add(1, std::memory_order_relaxed);
-  if (ticket >= plan_.metadata.groups.size() + boundaries_.size()) return false;
-  context.group = ticket;
-  context.begin = context.end = 0;
+std::optional<State::Range> State::RangeAt(size_t ticket) const {
+  if (ticket >= plan_.metadata.groups.size() + boundaries_.size()) return {};
+  Range range{ticket, 0, 0, false};
   if (!boundaries_.empty()) {
     const auto next = std::ranges::upper_bound(boundaries_, ticket, {}, &RangeBoundary::ticket);
-    context.group -= next - boundaries_.begin();
-    if (next != boundaries_.begin() && (next - 1)->ticket == ticket) context.begin = (next - 1)->row;
-    if (next != boundaries_.end() && next->ticket == ticket + 1) context.end = next->row;
+    range.group -= next - boundaries_.begin();
+    if (next != boundaries_.begin() && (next - 1)->ticket == ticket) range.begin = (next - 1)->row;
+    if (next != boundaries_.end() && next->ticket == ticket + 1) range.end = next->row;
   }
-  context.group = GroupAt(context.group);
-  context.split = context.begin || context.end;
-  if (!context.end) context.end = plan_.metadata.groups[context.group].rows;
+  range.group = GroupAt(range.group);
+  range.split = range.begin || range.end;
+  if (!range.end) range.end = plan_.metadata.groups[range.group].rows;
+  return range;
+}
+
+bool State::ClaimRange(Context& context) {
+  const auto range = RangeAt(next_ticket_.fetch_add(1, std::memory_order_relaxed));
+  if (!range) return false;
+  context.group = range->group;
+  context.begin = range->begin;
+  context.end = range->end;
+  context.split = range->split;
   return true;
+}
+
+std::optional<uint64_t> State::NextOrdinal(size_t index) const {
+  const auto& context = contexts_[index];
+  if (context.active && context.row != context.end) return plan_.metadata.groups[context.group].ordinal + context.row;
+  if (!order_.empty()) return {};
+  auto ticket = next_ticket_.load(std::memory_order_relaxed);
+  auto range = RangeAt(ticket);
+  while (range && range->begin == range->end) range = RangeAt(++ticket);
+  if (!range) return no_more_rows;
+  return plan_.metadata.groups[range->group].ordinal + range->begin;
 }
 
 // A file without rows has nothing to claim, but may have got some. The first context at the
