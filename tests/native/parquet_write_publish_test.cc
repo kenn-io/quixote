@@ -55,7 +55,7 @@ void WaitsForAReadAfterALimit() {
     Session session(runtime, 4 << 20);
     std::ofstream(path) << "original";
     const auto late = std::make_shared<Late>(fails);
-    session.RegisterFunction("acme_pass", {Type::Int64}, Type::Int64, [&] { return std::make_shared<Pass>(*late); });
+    session.RegisterFunction("acme_pass", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<Pass>(*late); }});
     auto operation = StartWrite(session.Sql("SELECT acme_pass(x) AS x FROM s LIMIT 3", {{"s", session.FromSource(late)}}),
                                 OpenWriteFile(path.string(), true), {}, {.max_contexts=4});
     late->began.wait();

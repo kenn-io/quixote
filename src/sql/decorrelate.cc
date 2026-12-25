@@ -13,6 +13,7 @@
 #include "temporal.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -398,11 +399,7 @@ std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
   if (node.op == detail::Op::TypedNull) return InValue{std::monostate{}};
   if (node.op != detail::Op::Literal) return std::nullopt;
   if (target.integer_bits()) {
-    if (target == Type::UInt64) {
-      const uint64_t u = static_cast<uint64_t>(node.value);
-      if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;
-      return InValue{static_cast<int64_t>(u)};
-    }
+    if (target == Type::UInt64) return InValue{static_cast<uint64_t>(node.value)};
     return InValue{node.value};
   }
   if (target.is_text()) return InValue{node.name};
@@ -1170,25 +1167,44 @@ bool IsSqlIntegerLiteral(const ExprAst* ast) {
 
 namespace {
 
+// A whole number as somebody wrote it. One that needs more than 64 bits is an exact decimal.
+BoundVal WholeNumber(const std::string& text, const ExprAst& ast) {
+  int64_t value = 0;
+  if (std::from_chars(text.data(), text.data() + text.size(), value).ec != std::errc::result_out_of_range)
+    return {Lit(ParseSqlInt64(text, ast.pos)), Type::Int64, false, &ast};
+  if (text.size() - text.find_first_not_of("-0") > 38) Fail(ast.pos, "a whole number cannot have more than 38 digits: " + text);
+  auto expr = LitDecimal(text);
+  const auto type = detail::ExprAccess::Get(expr).type;
+  return {std::move(expr), type, false, &ast};
+}
+
 // Compare at the probe's width only if every integer literal fits. A mixed
 // list or an out-of-range bound still goes through normal type resolution.
 void NarrowComparisonLiterals(const BoundVal& probe, std::span<BoundVal> items) {
   const auto type = probe.type;
   if (!type.integer_bits() || type == Type::Int64 || probe.is_untyped_null || probe.has_param) return;
+  // One that needs more than 64 bits is a decimal.
+  const auto number = [](const BoundVal& item) {
+    const auto& node = detail::ExprAccess::Get(item.expr);
+    return node.type.id() == TypeId::Decimal128 ? node.decimal : detail::Int128{node.value};
+  };
   for (const auto& item : items) {
     // An unbound parameter must still infer its type from all the operands.
     if (item.has_param) return;
     if (item.type == type || item.is_untyped_null) continue;
-    const auto& node = detail::ExprAccess::Get(item.expr);
-    if (!IsSqlIntegerLiteral(item.literal_ast) || node.op != detail::Op::Literal ||
-        !detail::FitsInteger(node.value, type)) return;
+    if (!IsSqlIntegerLiteral(item.literal_ast) || detail::ExprAccess::Get(item.expr).op != detail::Op::Literal ||
+        !detail::FitsInteger(number(item), type)) return;
   }
   for (auto& item : items) {
     if (item.type == type || item.is_untyped_null) continue;
-    const auto value = detail::ExprAccess::Get(item.expr).value;
-    item.expr = detail::ExprAccess::Make({detail::Op::Literal, {}, value, type});
+    item.expr = detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(number(item)), type});
     item.type = type;
   }
+}
+
+void NarrowComparisonLiterals(BoundVal& a, BoundVal& b) {
+  if (IsSqlIntegerLiteral(a.literal_ast)) NarrowComparisonLiterals(b, {&a, 1});
+  else NarrowComparisonLiterals(a, {&b, 1});
 }
 
 // Whether a timestamp is one of `ticks` of its unit, or of those and NULL.
@@ -2729,9 +2745,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       return {Lit(ast.flag), Type::Boolean, false, &ast};
 
     case ExprKind::Number: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-      if (!ast.flag) {
-        return {Lit(ParseSqlInt64(ast.text, ast.pos)), Type::Int64, false, &ast};
-      }
+      if (!ast.flag) return WholeNumber(ast.text, ast);
       if (ast.flag2) {
         // Fixed-point decimal literal (e.g. 0.06, 100.00, 0.0001000000).
         auto expr = LitDecimal(ast.text);
@@ -2796,9 +2810,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (ast.text == "-") {
         // Handle -9223372036854775808 (INT64_MIN) and negative decimal literals directly.
-        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) {
-          return {Lit(ParseSqlInt64("-" + ast.args[0].text, ast.pos)), Type::Int64, false, &ast};
-        }
+        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) return WholeNumber("-" + ast.args[0].text, ast);
         if (ast.args[0].kind == ExprKind::Number && ast.args[0].flag && ast.args[0].flag2) {
           auto expr = LitDecimal("-" + ast.args[0].text);
           const Type t = detail::ExprAccess::Get(expr).type;
@@ -2951,6 +2963,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        NarrowComparisonLiterals(l, r);
         auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
         return {detail::ExprAccess::IsDistinctFrom(std::move(lu.expr), std::move(ru.expr),
                                                    op == "is_not_distinct_from"),
@@ -3077,8 +3090,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       // Comparisons
       if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
-      if (IsSqlIntegerLiteral(l.literal_ast)) NarrowComparisonLiterals(r, {&l, 1});
-      else NarrowComparisonLiterals(l, {&r, 1});
+      NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
       if (op == "!=") return {lu.expr.NotEqual(ru.expr), Type::Boolean, false, nullptr};

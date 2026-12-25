@@ -299,7 +299,7 @@ void WorkerDropsTheStreamOfASecondException() {
   bool started[2]{};
   auto query = detail::RuntimeAccess::Start(session, [&](detail::QueryState& state, std::size_t context) {
     if (std::exchange(started[context], true)) return detail::InvokeResult::Waiting;
-    state.StartStreamRead([&, context] {
+    state.StartHostCall([&, context] {
       if (context == 0) {
         reading.wait();
         throw std::runtime_error("first");
@@ -357,10 +357,10 @@ void DroppedSessionCancelsBeforeItFreesItsFunctions() {
     ~Slow() { released.wait(); }
   };
   auto dropped = std::make_shared<Session>(runtime, 1 << 20);
-  dropped->RegisterFunction("acme_slow", {Type::Int64}, Type::Int64,
-                            [slow = std::shared_ptr<Slow>(new Slow{released})] {
+  dropped->RegisterFunction("acme_slow", {{Type::Int64}, Type::Int64,
+                            [slow = std::shared_ptr<Slow>(new Slow{released})](const CallRequest&) {
                               return std::shared_ptr<FunctionEvaluator>();
-                            });
+                            }});
   auto stream = dropped->FromSource(std::make_shared<Scripted>(
       [&]() -> std::optional<Batch> { connected.count_down(); released.wait(); return {}; },
       [&] { released.count_down(); })).Stream();
@@ -387,10 +387,10 @@ void TwoThreadsDropTheSameQuery() {
     std::latch &closing, &open;
     ~Gate() { closing.count_down(); open.wait(); }
   };
-  dropped->RegisterFunction("acme_gate", {Type::Int64}, Type::Int64,
-                            [gate = std::shared_ptr<Gate>(new Gate{closing, stream_dropped})] {
+  dropped->RegisterFunction("acme_gate", {{Type::Int64}, Type::Int64,
+                            [gate = std::shared_ptr<Gate>(new Gate{closing, stream_dropped})](const CallRequest&) {
                               return std::shared_ptr<FunctionEvaluator>();
-                            });
+                            }});
   ControlledCall call;
   std::optional<ResultStream> stream = dropped->FromSource(std::make_shared<Scripted>(
       [&]() -> std::optional<Batch> { call(); return {}; },

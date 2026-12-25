@@ -367,7 +367,9 @@ before doing more work. Parallel and external sorting require separate workload 
 performance target is claimed here.
 
 An explicit `Runtime` owns CPU and I/O capacity, memory admission, and query
-rotation. Sessions share a caller-supplied runtime. Creating a session does not
+rotation. Sources and functions of the application can wait without end, so they run
+on [threads of their own](../runtime.md#threads-for-code-that-waits) and not on those.
+Sessions share a caller-supplied runtime. Creating a session does not
 create a pool or arena. Closing a session cancels and drains its queries without
 closing other sessions. Closing the runtime drains all of them. Separate explicitly created runtimes have independent limits and no
 cross-runtime fairness guarantee. Their configured capacities can add. The C++ core has no hidden process-wide
