@@ -139,7 +139,7 @@ class RowLimits {
     uint64_t above = UINT64_MAX;
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-      if (stage->call) return {};
+      if (stage->call || stage->host_groups) return {};
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
@@ -575,6 +575,12 @@ void PlanText::Write(const Part& part) {
     }
     if (stage.call) {
       text_ += " -> call " + stage.call->function->name;
+      continue;
+    }
+    if (stage.host_groups) {
+      text_ += " -> group by host [";
+      for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) text_ += (i ? ", " : "") + stage.schema.fields[i].name;
+      text_ += "]";
       continue;
     }
     if (stage.single_row) {
