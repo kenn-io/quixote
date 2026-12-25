@@ -1117,6 +1117,10 @@ std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
   return index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
 }
 
+bool QueryState::IsLastTask() const noexcept {
+  std::lock_guard lock(runtime_->mutex);
+  return phase_ == Phase::Active && pending_ == 1 && !cpu_ready_ && !io_ready_;
+}
 bool QueryState::HasOutstandingIO(std::size_t index) const {
   if (index >= context_count_ || (index >= 64 && !extra_io_ready_.load(std::memory_order_acquire))) return false;
   const auto& word = index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];

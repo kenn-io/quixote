@@ -194,6 +194,42 @@ void CheckCompoundMask() {
   CHECK(predicate.Mask(64, 5) == 0b11010);
 }
 
+// Asking for some of the rows gives the same answer for them, and none for the others.
+void CheckMaskOfOpenRows() {
+  using namespace quixote;
+  const std::array<std::string, 6> texts{"", "a", "ab", "abcd", "a text with this end", "a text with that end"};
+  std::vector<Cell> x;
+  auto bytes = std::make_shared<std::vector<std::byte>>();
+  auto offsets = std::make_shared<std::vector<int32_t>>(1);
+  for (int64_t i = 0; i < 70; ++i) {
+    x.push_back(i % 7 ? Cell{i % 5} : Cell{});
+    const auto text = std::as_bytes(std::span(texts[i % 6]));
+    bytes->insert(bytes->end(), text.begin(), text.end());
+    offsets->push_back(static_cast<int32_t>(bytes->size()));
+  }
+  auto valid = std::make_shared<std::array<std::byte, 9>>();
+  valid->fill(std::byte{0b10111011});
+  const auto ledger = std::make_shared<MemoryLedger>();
+  auto columns = std::vector<Column>(1, Columns(FixtureBatch({{{"x", Type::Int64}}}, {x}, 5, true))[0]);
+  columns.emplace_back(Buffer::Import(ledger, bytes, *bytes), Buffer::Import(ledger, valid, *valid), 0, 0,
+                       Buffer::Import(ledger, offsets, std::as_bytes(std::span(*offsets))));
+  const Schema schema{{{"x", Type::Int64}, {"s", Type::Utf8}}};
+  const auto x_ = Col("x"), s_ = Col("s");
+  const auto is = [&](size_t i) { return s_.Equal(LitUtf8(texts[i])); };
+  for (const auto& expr : {is(0).Or(is(1)), is(4).Or(is(3)), is(5).Or(is(2)).Not(), x_.Less(Lit(int64_t{3})).And(is(4).Not()).Or(s_.IsNull().And(x_.Equal(Lit(int64_t{4})))),
+                           x_.IsNull().Or(is(1)).Not(), s_.IsIn({texts[0], texts[2], texts[5]}).Or(x_.IsIn({int64_t{1}, int64_t{2}}))}) {
+    const auto plan = BindFilter(BindInput(schema), expr);
+    PredicateMask predicate;
+    CHECK(plan.predicates.size() == 1 && predicate.Bind(*plan.predicates[0], columns, 1));
+    for (const unsigned count : {1u, 17u, 63u, 64u}) {
+      const auto all = predicate.Mask(3, count);
+      CHECK(all <= UINT64_MAX >> (64 - count));
+      for (const uint64_t open : {UINT64_C(0), UINT64_C(1), UINT64_C(0x8000000000000000), UINT64_C(0x0101010101010101), UINT64_C(0xfffffffffffffffe), UINT64_C(0x5a5a5a5a5a5a5a5a)})
+        CHECK(predicate.Mask(3, count, open) == (all & open));
+    }
+  }
+}
+
 void CheckCompaction() {
   GuardPage page;
   for (unsigned n = 0; n <= 129; ++n) {
@@ -471,6 +507,7 @@ int main() {
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
   CheckCompoundMask();
+  CheckMaskOfOpenRows();
   CheckCompaction();
   CheckPairMasks<int32_t>();
   CheckPairMasks<int64_t>();
