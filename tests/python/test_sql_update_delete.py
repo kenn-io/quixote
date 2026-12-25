@@ -193,15 +193,15 @@ def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_
     assert rows_of(session) != before
 
 
-# Texts of 128 KiB that a statement does not change, or that another column already has, take none of it.
-@pytest.mark.parametrize(
-    ("statement", "expected"),
-    [("UPDATE t SET k = k + 512", (512 * 512 + 511 * 256, 1)), ("UPDATE t SET w = v", (511 * 256, 256))],
-)
-def test_values_that_the_table_has_take_no_memory(session, statement, expected):
-    store(session, {"k": range(512), "v": ["a" * 256] * 512, "w": ["b"] * 512}, 512)
-    session.execute(statement, memory_limit=100_000)
-    assert rows_of(session, "SELECT sum(k), max(length(w)) FROM t") == [expected]
+# Texts of 128 KiB that a statement does not change, or that the table already has, take none of it.
+@pytest.mark.parametrize("change", ["k = k + 512", "w = v", "l = l", "s = s"])
+def test_values_that_the_table_has_take_no_memory(session, change):
+    texts = ["a" * 256] * 512
+    rows = {"k": range(512), "v": texts, "w": ["b"] * 512, "l": [[x] for x in texts], "s": [{"x": x, "y": [x]} for x in texts]}
+    store(session, rows, 512)
+    session.execute(f"UPDATE t SET {change}", memory_limit=100_000)
+    found = rows_of(session, "SELECT sum(k), max(length(w)), min(length(l[1])), min(length(s.x)), min(length(s.y[1])) FROM t")
+    assert found == [(511 * 256 + (512 * 512 if change.startswith("k") else 0), 256 if change == "w = v" else 1, 256, 256, 256)]
 
 
 # A table that was filled row by row does not stay that way. Each batch would cost every later query.

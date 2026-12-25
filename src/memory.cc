@@ -502,9 +502,9 @@ bool BudgetResource::do_is_equal(const std::pmr::memory_resource& other) const n
   return this == &other;
 }
 
-void BudgetResource::Export() {
+uint64_t BudgetResource::Export() {
   std::lock_guard lock(mutex_);
-  if (exported_) return;
+  if (exported_) return 0;
   closing_.store(true, std::memory_order_seq_cst);
   if (allocating_.load(std::memory_order_seq_cst) != 0) {
     closing_.store(false, std::memory_order_seq_cst);
@@ -513,8 +513,10 @@ void BudgetResource::Export() {
   // A deallocation that began before closing_ was set finishes its count first.
   while (releasing_.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
   std::lock_guard ledger_lock(state_->ledger->mutex);
-  ExportLocked(*state_, live_bytes_.load(std::memory_order_relaxed));
+  const auto bytes = live_bytes_.load(std::memory_order_relaxed);
+  ExportLocked(*state_, bytes);
   exported_ = true;
+  return bytes;
 }
 
 class Allocation {
@@ -559,11 +561,12 @@ class Allocation {
     if (kept) ledger_->MakeRoom(working);
     if (exported_) ledger_->NotifyRelease();
   }
-  void Export() {
+  uint64_t Export() {
     std::lock_guard lock(ledger_->mutex);
-    if (!state_ || exported_) return;
+    if (!state_ || exported_) return 0;
     ExportLocked(*state_, size);
     exported_ = true;
+    return size;
   }
   // Keeps the ledger too. Foreign memory has no budget.
   std::shared_ptr<BudgetState> state_;
@@ -609,7 +612,7 @@ void Buffer::Compact(const std::shared_ptr<QueryBudget>& budget) {
   }
 }
 
-void Buffer::Export() const { if (owner_) owner_->Export(); }
+uint64_t Buffer::Export() const { return owner_ ? owner_->Export() : 0; }
 
 Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                          std::pmr::unordered_map<const void*, Buffer>& owners) const {

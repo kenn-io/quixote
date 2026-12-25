@@ -4787,6 +4787,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   auto check_cancelled = [&] {
     if (cancelled()) detail::ThrowCancelled();
   };
+  StatementRunner run;
+  // The options, with what is left of the memory limit.
+  const auto rest = [&] {
+    auto out = options;
+    const auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), options.memory_limit);
+    if (run.held) out.memory_limit = limit - std::min(run.held, limit - 1);
+    return out;
+  };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
     auto running = detail::QueryAccess::StartCollect(q, opts);
@@ -4800,9 +4808,11 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     Table table = running.Finish();
     query_runs = false;
+    run.held += running.HandedOver();
     return table;
   };
-  const auto build = [&](size_t count, StatementRunner::MakeBatch make, uint64_t taken) -> std::vector<Batch> {
+  run.collect = [&](const Query& q) { return collect(q, rest()); };
+  run.build = [&](size_t count, StatementRunner::MakeBatch make) -> std::vector<Batch> {
     check_cancelled();
     const auto binding = detail::RuntimeAccess::Bind(session);
     detail::RuntimeAccess::CheckExternal(binding);  // or nothing here could wait for the job
@@ -4811,12 +4821,12 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       StatementRunner::MakeBatch make;
       std::vector<std::optional<Batch>> batches;
       std::atomic<size_t> next{0}, made{0};
+      uint64_t handed_over = 0;
     };
     const auto job = std::make_shared<Job>();
     job->make = std::move(make);
     job->batches.resize(count);
     const auto threads = detail::RuntimeAccess::CpuCapacity(binding);
-    const auto limit = detail::RuntimeAccess::MemoryLimit(binding, options.memory_limit);
     const auto running = detail::RuntimeAccess::Start(
         binding, [job](detail::QueryState& query, size_t) {
           const auto i = job->next.fetch_add(1);
@@ -4824,9 +4834,9 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
           job->batches[i] = job->make(query.budget(), i);
           // All of them count in the memory limit until the last one is there, as in a query that collects.
           if (job->made.fetch_add(1) + 1 == job->batches.size())
-            for (const auto& batch : job->batches) query.TransferOutput(*batch);
+            for (const auto& batch : job->batches) job->handed_over += query.TransferOutput(*batch);
           return detail::InvokeResult::Ready;
-        }, limit - std::min(taken, limit - 1), {},
+        }, detail::RuntimeAccess::MemoryLimit(binding, rest().memory_limit), {},
         std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})));
     // `make` can use what is on the stack of the caller, so nothing may still run after an exception.
     struct Drain {
@@ -4844,6 +4854,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       running->Wait();
       query_runs = false;
     }
+    run.held += job->handed_over;
     std::vector<Batch> made;
     for (auto& batch : job->batches) made.push_back(std::move(*batch));
     return made;
@@ -4951,24 +4962,15 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   if (const auto changing = AsChanging(stmt)) {
     auto statement = std::make_optional<StatementState>(active, statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
-    const StatementRunner run{[&](const Query& q, uint64_t taken) {
-      auto rest = options;
-      const auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), options.memory_limit);
-      rest.memory_limit = limit - std::min(taken, limit - 1);
-      return collect(q, rest);
-    }, build};
     const Table& read = prepared.stored.table;
     if (const auto* del = std::get_if<DeleteAst>(&stmt.body); del && !del->where) {
       PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(read.schema(), {}), cancelled, del->pos);
       return {std::nullopt, static_cast<int64_t>(read.num_rows())};
     }
-    uint64_t places = 0;
     auto planned = [&] {
       PlannerState st{session, *statement, tables, params};
       st.table_resolver = active_resolver;
-      auto rows = prepared.places ? WithPlaces(read, run) : read;
-      if (prepared.places) places = PlacesBytes(rows);
-      st.rewrite_source = session.FromTable(std::move(rows));
+      st.rewrite_source = session.FromTable(prepared.places ? WithPlaces(read, run) : read);
       return PlanChanges(st, stmt, prepared);
     }();
     statement.reset();
@@ -4976,8 +4978,10 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     std::optional<Table> rows;
     int64_t affected = 0;
     try {
-      const TableChanges changes{run.collect(*planned, places), prepared.columns, prepared.updated};
+      const auto places = run.held;
+      const TableChanges changes{run.collect(*planned), prepared.columns, prepared.updated};
       planned.reset();  // it has the places of all rows
+      run.held -= places;
       affected = static_cast<int64_t>(changes.rows.num_rows());
       rows = ApplyChanges(read, changes, run);
     } catch (const EngineError& e) {

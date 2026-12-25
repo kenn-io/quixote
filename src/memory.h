@@ -165,7 +165,7 @@ class BudgetResource : public std::pmr::memory_resource {
  public:
   explicit BudgetResource(const std::shared_ptr<QueryBudget>& budget,
       std::shared_ptr<std::pmr::memory_resource> upstream = NewDeleteResource());
-  void Export();
+  uint64_t Export();  // as for a Buffer
   const std::shared_ptr<MemoryLedger>& ledger() const noexcept { return state_->ledger; }
  private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override;
@@ -222,7 +222,9 @@ class Buffer {
   Buffer Slice(std::size_t offset, std::size_t length) const;
   // Detach a view from a larger allocation before retaining it by visible size.
   void Compact(const std::shared_ptr<QueryBudget>& budget);
-  void Export() const;
+  // Moves the allocation from the working memory of its query to what the caller holds. Returns its bytes, or 0 if
+  // it was there already or came from outside.
+  uint64_t Export() const;
   Buffer ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                     std::pmr::unordered_map<const void*, Buffer>& owners) const;
   static Buffer Copy(const std::shared_ptr<QueryBudget>& budget,

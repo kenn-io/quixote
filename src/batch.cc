@@ -398,10 +398,12 @@ Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                                                      std::move(batches), rows));
 }
 
-void ExportTableBuffers(const Table& table) {
+uint64_t ExportTableBuffers(const Table& table) {
   const auto& data = TableAccess::Get(table);
-  for (const auto& batch : data.batches) ExportBatch(batch);
-  if (data.resource) data.resource->Export();
+  uint64_t bytes = 0;
+  for (const auto& batch : data.batches) bytes += ExportBatch(batch);
+  if (data.resource) bytes += data.resource->Export();
+  return bytes;
 }
 
 namespace {
@@ -500,20 +502,19 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   return BuildBatch(budget, input.schema(), input.num_rows(), [&](size_t i) { return import(import, Columns(input)[i]); });
 }
 
-void ExportBatch(const Batch& batch) {
+uint64_t ExportBatch(const Batch& batch) {
   RequireCanonicalBatch(batch);
   const auto& data = BatchAccess::Get(batch);
+  uint64_t bytes = 0;
   auto visit = [&](auto& self, const Column& column) -> void {
-    column.values.Export();
-    column.validity.Export();
-    column.offsets.Export();
+    bytes += column.values.Export() + column.validity.Export() + column.offsets.Export();
     if (column.children) {
       for (const auto& c : column.children->columns) self(self, c);
-      column.children->resource->Export();
+      bytes += column.children->resource->Export();
     }
   };
   for (const auto& col : data.columns) visit(visit, col);
-  data.resource->Export();
+  return bytes + data.resource->Export();
 }
 
 }  // namespace quixote::detail

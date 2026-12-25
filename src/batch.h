@@ -52,11 +52,12 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
                     uint64_t rows, std::span<const Column> columns);
 void RequireCanonicalBatch(const Batch&);
 std::span<const Column> Columns(const Batch& batch);
-void ExportBatch(const Batch& batch);
+// Both return the bytes that the caller holds now and did not before (Buffer::Export).
+uint64_t ExportBatch(const Batch& batch);
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
-void ExportTableBuffers(const Table& table);
+uint64_t ExportTableBuffers(const Table& table);
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
                   const Batch& input);
 }  // namespace quixote::detail

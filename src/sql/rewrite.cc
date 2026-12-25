@@ -8,7 +8,6 @@
 #include <numeric>
 #include <ranges>
 #include <span>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -252,7 +251,7 @@ Schema SchemaWithPlaces(const Schema& schema) {
   return out;
 }
 
-Table WithPlaces(const Table& table, const StatementRunner& run) {
+Table WithPlaces(const Table& table, StatementRunner& run) {
   const auto schema = SchemaWithPlaces(table.schema());
   const auto batches = table.batches();
   std::vector<int64_t> first(batches.size());
@@ -266,14 +265,10 @@ Table WithPlaces(const Table& table, const StatementRunner& run) {
     auto columns = SliceColumns(batches[b], 0);
     columns.push_back({std::move(places).Freeze()});
     return detail::MakeBatch(budget, schema, rows, columns);
-  }, 0));
+  }));
 }
 
-uint64_t PlacesBytes(const Table& with_places) {
-  return with_places.num_rows() * sizeof(int64_t) + with_places.batches().size() * with_places.schema().fields.size() * sizeof(Column);
-}
-
-Table ApplyChanges(const Table& table, const TableChanges& changes, const StatementRunner& run) {
+Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRunner& run) {
   const auto old = table.batches(), added = changes.rows.batches();
   const auto bytes = [](const Schema& schema, const Batch& batch, uint64_t begin, uint64_t rows) {
     uint64_t sum = 0;
@@ -348,24 +343,8 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
     to_make.push_back(i);
     copies = copies || !piece.added;
   }
-  // The changes are still there while the new batches are made. New rows alone need no copy.
-  uint64_t taken = 0;
-  if (copies) {
-    // Values that the table has already, as after SET a = b, take no memory of their own. A text is found by its
-    // offsets, which it has also if it is empty.
-    const auto storage = [](const Column& c) { return c.offsets.size() ? c.offsets.data() : c.values.data(); };
-    std::unordered_set<const std::byte*> stored;
-    for (const auto& batch : old)
-      for (const auto& column : detail::Columns(batch)) stored.insert(storage(column));
-    const auto& fields = changes.rows.schema().fields;
-    for (const auto& batch : added) {
-      const auto columns = detail::Columns(batch);
-      for (size_t c = 0; c < fields.size(); ++c) {
-        const bool shared = !fields[c].type.is_nested() && stored.contains(storage(columns[c]));
-        taken += sizeof(Column) + (shared ? 0 : detail::ColumnRangeBytes(fields[c].type, columns[c], 0, batch.num_rows()));
-      }
-    }
-  }
+  // New rows alone are not copied, so they need the memory limit only once.
+  if (!copies) run.held = 0;
   const NewVersion version(table, changes);
   auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
     const auto& pieces = std::get<1>(parts[to_make[i]]);
@@ -374,7 +353,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
     // A few rows of a large batch are copied, so that they do not keep all of its memory.
     if (pieces.size() == 1 && !piece.changes && !piece.small) return version.Unchanged(budget, piece);
     return version.Changed(budget, pieces);
-  }, taken);
+  });
   for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
   std::vector<Batch> out;
   for (auto& part : parts)

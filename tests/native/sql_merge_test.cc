@@ -14,7 +14,6 @@
 #include "sql/rewrite.h"
 
 using namespace quixote;
-using sql::ApplyChanges;
 
 namespace {
 using Row = std::vector<Cell>;
@@ -42,8 +41,10 @@ const std::byte* Storage(const Batch& batch, size_t column) {
   return c.values.data() + c.offset * 8;
 }
 
-sql::StatementRunner OnThisThread() {
-  return {{}, [](size_t count, const sql::StatementRunner::MakeBatch& make, uint64_t) {
+// Makes the batches on this thread.
+Table Apply(const Table& table, const sql::TableChanges& changes) {
+  sql::StatementRunner run;
+  run.build = [](size_t count, const sql::StatementRunner::MakeBatch& make) {
     const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
     std::vector<Batch> out;
     for (size_t i = 0; i < count; ++i) {
@@ -51,7 +52,8 @@ sql::StatementRunner OnThisThread() {
       detail::ExportBatch(out.back());
     }
     return out;
-  }};
+  };
+  return sql::ApplyChanges(table, changes, run);
 }
 
 // Random tables of several batches, against what the changes mean row by row. Pieces have 4 rows, or 48, and then
@@ -115,7 +117,7 @@ void RandomChanges() {
     }
     changes.rows = Table::FromBatches(schema, parts);
 
-    const auto next = ApplyChanges(table, changes, OnThisThread());
+    const auto next = Apply(table, changes);
     kept.insert(kept.end(), added.begin(), added.end());
     CHECK(next.schema() == kSchema);
     CHECK(RowsOf(next) == kept);
@@ -153,7 +155,7 @@ void PiecesShareColumns() {
   const auto batch = BatchOf(kSchema, {{0, 10, 20}, {1, 11, 21}, {2, 12, 22}, {3, 13, 23}, {4, 14, 24}, {5, 15, 25}, {6, 16, 26}}, 5);
   const auto table = Table::FromBatches(kSchema, {batch});
   const sql::TableChanges changes{Table::FromBatches(schema, {BatchOf(schema, {{1, 1, {}}, {4, 0, -1}}, 2)}), {1}, {false, true, false}};
-  const auto next = ApplyChanges(table, changes, OnThisThread());
+  const auto next = Apply(table, changes);
   CHECK((RowsOf(next) == std::vector<Row>{{0, 10, 20}, {2, 12, 22}, {3, 13, 23}, {4, -1, 24}, {5, 15, 25}, {6, 16, 26}}));
   CHECK(next.batches().size() == 3);
   for (const size_t c : {0, 2}) {
@@ -166,7 +168,7 @@ void PiecesShareColumns() {
   const auto values = BatchOf(schema, {{0, 0, 1}, {1, 0, 2}, {2, 0, 3}, {3, 0, 4}, {4, 0, 5}}, 1);
   const auto behind = BatchOf(schema, {{5, 0, 6}, {6, 0, 7}});
   const sql::TableChanges all{Table::FromBatches(schema, {values, behind}), {1}, {false, true, false}};
-  const auto replaced = ApplyChanges(table, all, OnThisThread());
+  const auto replaced = Apply(table, all);
   CHECK((Values(replaced, 1) == std::vector<Cell>{1, 2, 3, 4, 5, 6, 7}));
   CHECK(Storage(replaced.batches()[0], 1) == Storage(values, 2) && Storage(replaced.batches()[2], 1) == Storage(behind, 2) + 8);
   CHECK(Storage(replaced.batches()[2], 0) == Storage(batch, 0) + 6 * 8);
@@ -186,8 +188,8 @@ void NearlyEmptyBatchesAreJoined() {
     batches.push_back(BatchOf(kSchema, rows, 3));
   }
   const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
-  const auto next = ApplyChanges(Table::FromBatches(kSchema, batches),
-                                 {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}}, OnThisThread());
+  const auto next = Apply(Table::FromBatches(kSchema, batches),
+                                 {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}});
   CHECK(next.num_rows() == 12 && next.batches().size() == 3);
   CHECK((RowsOf(Table::FromBatches(kSchema, {next.batches()[0]})) == std::vector<Row>{{0, {}, 0}, {10, {}, 1}, {20, {}, 2}}));
   CHECK(Storage(next.batches()[1], 0) == Storage(batches[3], 0));
@@ -207,13 +209,13 @@ void FewRowsAreCopied() {
   const auto large = BatchOf(kSchema, rows);
   const auto table = Table::FromBatches(kSchema, {one, large, one});
   const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
-  const auto next = ApplyChanges(table, {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}}, OnThisThread());
+  const auto next = Apply(table, {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}});
   CHECK((RowsOf(next) == std::vector<Row>{{0, 1, 1}, {128, 128, 128}, {0, 1, 1}}));
   CHECK(next.batches().size() == 1);
   CHECK(Storage(next.batches()[0], 0) != Storage(one, 0));
 
   const auto alone = Table::FromBatches(kSchema, {one, large});
-  const auto same = ApplyChanges(alone, {Table::FromBatches(schema, {BatchOf(schema, {{5, 1}})}), {}, {false, false, false}}, OnThisThread());
+  const auto same = Apply(alone, {Table::FromBatches(schema, {BatchOf(schema, {{5, 1}})}), {}, {false, false, false}});
   CHECK(same.num_rows() == 129);
   sql::rewrite_piece_rows = 65536;
 }
@@ -226,7 +228,7 @@ void ChangesThatDoNotFit() {
   const auto fails = [&](std::vector<Row> rows, ErrorCode code) {
     changes.rows = Table::FromBatches(schema, {BatchOf(schema, rows)});
     try {
-      (void)ApplyChanges(table, changes, OnThisThread());
+      (void)Apply(table, changes);
     } catch (const EngineError& error) {
       return error.code() == code;
     }
