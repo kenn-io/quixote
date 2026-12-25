@@ -3053,18 +3053,37 @@ void RowsJoinIfTheStagedTextsStay() {
   for (const auto& name : names) falling.push_back({1, 1, name, {}});
   CHECK((run(falling, {a.Min(), CountRows()}, 300) == TextRows{{"I:1", "S:700", "I:300"}}));
   CHECK((run(falling, {a.Max(), CountRows()}, 2) == TextRows{{"I:1", "S:999", "I:300"}}));
-  // Rows are staged 1,024 at a time. After a tile without a join the next one does not look, and the one after it does.
-  falling.clear();
-  for (int i = 0; i < 1024; ++i) names.push_back(std::to_string(9999 - i));
-  for (int i = 0; i < 1024; ++i) falling.push_back({1, 1, names[300 + i], {}});
-  for (int i = 0; i < 2048; ++i) falling.push_back({1, 1, "z", {}});
-  CHECK((run(falling, {a.Min(), CountRows()}, 1024 + 1024 + 4) == TextRows{{"I:1", "S:8976", "I:3072"}}));
   const std::string large(70'000, 'x');
   CHECK((run({{1, 1, large, {}}, {1, 1, large, {}}, {1, 1, "y", {}}, {1, 1, "z", {}}}, {a.Min(), CountRows()}, 3) ==
          TextRows{{"I:1", "S:" + large, "I:4"}}));
   // A sum that does not fit leaves both rows as they were.
   CHECK((run({{1, INT64_MAX, "a", {}}, {1, INT64_MAX, "b", {}}, {1, -1, "c", {}}}, {a.Min(), Col("v").Avg()}, 2) ==
          TextRows{{"I:1", "S:a", FloatCell(6148914691236517205.0)}}));
+}
+
+// If few rows of a call join, the next one does not look for rows to join, and the one after it does again.
+void RowsLookAgainAfterACallWithoutJoins() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"a", Type::Utf8, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("a").Min(), CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  BudgetResource resource(budget);
+  RadixGroupState radix(&resource, &resource, budget, plan, 1, 16, 64, 1 << 20);
+  KernelScratch scratch(&resource);
+  const std::vector<Cell> keys(4, 1);
+  const auto fixed = FixtureBatch(Schema{{schema.fields[0]}, {}}, {keys});
+  size_t staged = 0;
+  const auto stage = [&](const std::array<std::string_view, 4>& texts, size_t added) {
+    const std::array columns{Columns(fixed)[0], MakeStrings(budget, 4, 4, [&](size_t i) -> StringValue { return texts[i]; })};
+    CHECK(radix.ScatterBatch(0, scratch, columns, 0, 4, {}, 0).empty());
+    CHECK(radix.PendingRows() == (staged += added));
+  };
+  stage({"f", "e", "d", "c"}, 4);
+  stage({"x", "x", "x", "x"}, 4);
+  stage({"b", "x", "x", "x"}, 1);
+  stage({"x", "x", "x", "x"}, 0);
+  CHECK((SortedTextRows(Table::FromBatches(plan.schema, DrainAll(radix, plan, budget, resource))) ==
+         std::vector<std::vector<std::string>>{{"I:1", "S:b", "I:16"}}));
 }
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -3463,6 +3482,60 @@ void PartitionedTextKeysAcrossHandover() {
   CHECK(SortedTextRows(mixed) == (std::vector<std::vector<std::string>>{
       {"<NULL>", "S:", "I:4"}, {"<NULL>", "S:x", "I:4"}, {"I:0", "<NULL>", "I:4"}, {"I:1", "S:", "I:8"},
       {"I:1", "S:a long key that spans several words", "I:4"}, {"I:1", "S:x", "I:8"}}));
+}
+
+// The rows of a key come close together. For MIN(rise) and MAX(fall) the first one has the answer and the others join
+// it. For MAX(rise) and MIN(fall) the last one has it, and none can join. `word` changes the winner at times.
+void PartitionedTextExtremesOfRepeatedKeys() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Utf8, false, {}}, {"rise", Type::Utf8, false, {}}, {"fall", Type::Utf8, true, {}},
+                       {"word", Type::Utf8, true, {}}}, {}};
+  constexpr int rows = 600, batch_rows = 50;
+  const std::array<StringValue, 5> words{"", "\xC3\xA9", "z", {}, "zz"};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  std::map<std::string, std::array<std::vector<std::string>, 3>> groups;
+  std::map<std::string, int> counts;
+  std::vector<Batch> batches;
+  for (int begin = 0; begin < rows; begin += batch_rows) {
+    std::vector<std::string> k, rise, fall;
+    for (int i = begin; i < begin + batch_rows; ++i) {
+      k.push_back("key " + std::to_string(i / 4 + i % 3));
+      rise.push_back(std::to_string(1000 + i));
+      fall.push_back(std::to_string(9999 - i));
+      auto& group = groups[k.back()];
+      ++counts[k.back()];
+      group[0].push_back(rise.back());
+      if (i % 11) group[1].push_back(fall.back());
+      if (const auto word = words[i * 7 % 5]) group[2].emplace_back(*word);
+    }
+    const auto column = [&](auto value) { return MakeStrings(budget, batch_rows, 4, value); };
+    batches.push_back(MakeBatch(budget, schema, batch_rows, std::array{
+        column([&](size_t i) -> StringValue { return k[i]; }), column([&](size_t i) -> StringValue { return rise[i]; }),
+        column([&](size_t i) -> StringValue { return (begin + i) % 11 ? StringValue(fall[i]) : std::nullopt; }),
+        column([&](size_t i) { return words[(begin + i) * 7 % 5]; })}));
+  }
+  const auto table = Table::FromBatches(schema, std::move(batches));
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 48 << 20);
+  for (const bool first : {true, false}) {
+    std::vector<std::vector<std::string>> expected;
+    for (const auto& [key, group] : groups) {
+      const auto cell = [&](size_t column, bool largest) {
+        const auto& texts = group[column];
+        if (texts.empty()) return std::string("<NULL>");
+        return "S:" + (largest ? *std::ranges::max_element(texts) : *std::ranges::min_element(texts));
+      };
+      expected.push_back({"S:" + key, cell(0, !first), cell(1, first), cell(2, !first), "I:" + std::to_string(counts[key])});
+    }
+    std::sort(expected.begin(), expected.end());
+    const auto rise = Col("rise"), fall = Col("fall"), word = Col("word");
+    const auto result = session.FromSource(std::make_shared<BatchesSource>(table))
+        .GroupBy({Col("k")}, {(first ? rise.Min() : rise.Max()).Alias("a"), (first ? fall.Max() : fall.Min()).Alias("b"),
+                              (first ? word.Min() : word.Max()).Alias("c"), CountRows().Alias("n")})
+        .Collect({.max_contexts = 2, .profile = true});
+    CHECK(!kPartitionedGrouping || HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    CHECK(SortedTextRows(result) == expected);
+  }
 }
 
 // Drain one row at a time before handing over a worker's groups. A NULL
@@ -4293,6 +4366,7 @@ int main(int argc, char** argv) {
       StagedSumsAreExact();
       RepeatedTextKeysShareAStagedRow();
       RowsJoinIfTheStagedTextsStay();
+      RowsLookAgainAfterACallWithoutJoins();
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();
@@ -4322,6 +4396,7 @@ int main(int argc, char** argv) {
       PartitionedKeptNumbers();
       PartitionedDecimalsBeyond64Bits();
       PartitionedTextKeysAcrossHandover();
+      PartitionedTextExtremesOfRepeatedKeys();
       TextPartitionReleasesStorage();
       PartitionedSingleTextKeyHandoverAndSpill();
       return 0;
