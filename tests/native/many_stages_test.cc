@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <latch>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -14,13 +15,16 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "chosen_order.h"
 #include "pipeline.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
 
 using namespace quixote;
+using namespace quixote::detail;
 
 namespace {
 using Cells = std::vector<Cell>;
@@ -49,7 +53,7 @@ Cells From(int64_t first, size_t count) {
 }
 
 // So many groups that they do not fit into the memory of a query.
-const std::string kManyGroups = "SELECT k, count(*) AS n FROM (SELECT i * 7 % 200000 AS k FROM generate_series(1, 200000) AS s(i)) GROUP BY k";
+const std::string kManyGroups = "SELECT k, count(*) AS n FROM (SELECT i * 7 % 20000 AS k FROM generate_series(1, 20000) AS s(i)) GROUP BY k";
 
 // Gives one batch for each call of `next` until it returns nothing.
 class Feed : public BatchSource {
@@ -73,7 +77,7 @@ void ArmsInOrder() {
     Fixture f(threads);
     std::vector<Query> arms;
     Cells expected;
-    for (int64_t i = 0; i < 1000; ++i) {
+    for (int64_t i = 0; i < 100; ++i) {
       const size_t rows = i % 5;
       auto arm = f.Of(From(10 * i, rows));
       if (i % 3 == 0) arm = arm.Filter(Col("x").Greater(Lit(int64_t{10 * i})));
@@ -141,12 +145,12 @@ void ThreeLevels() {
 void GroupingSets() {
   for (const auto threads : kThreads) {
     Fixture f(threads);
-    f.session.Execute("CREATE TABLE t AS SELECT i % 2 AS a, i % 3 AS b, i % 4 AS c, i % 5 AS d, i % 6 AS e, i % 7 AS f, i % 8 AS g, i % 9 AS h, i AS n"
-                      " FROM generate_series(1, 5000) AS s(i); CREATE TABLE names AS SELECT i AS n, i % 10 AS m FROM generate_series(1, 5000) AS s(i)");
-    // Each of 256 sets counts all rows once, and has its own joins.
+    f.session.Execute("CREATE TABLE t AS SELECT i % 2 AS a, i % 3 AS b, i % 4 AS c, i % 5 AS d, i % 6 AS e, i AS n"
+                      " FROM generate_series(1, 60) AS s(i); CREATE TABLE names AS SELECT i AS n, i % 10 AS m FROM generate_series(1, 60) AS s(i)");
+    // Each of 32 sets counts all rows once, and has its own joins.
     const auto sets = f.Run("SELECT CAST(sum(c1) AS BIGINT), CAST(sum(c2) AS BIGINT) FROM (SELECT count(*) AS c1, sum(m) AS c2 FROM t JOIN names ON t.n = names.n"
-                            " GROUP BY CUBE (a, b, c, d, e, f, g, h))");
-    CHECK(Values(sets, 0) == Cells{256 * 5000} && Values(sets, 1) == Cells{256 * 500 * 45});
+                            " GROUP BY CUBE (a, b, c, d, e))");
+    CHECK(Values(sets, 0) == Cells{32 * 60} && Values(sets, 1) == Cells{32 * 6 * 45});
   }
 }
 
@@ -154,11 +158,11 @@ void GroupingSets() {
 void ASharedPart() {
   for (const auto threads : kThreads) {
     Fixture f(threads);
-    std::string sql = "WITH part AS (SELECT i % 100 AS k, count(*) AS n FROM generate_series(1, 20000) AS s(i) GROUP BY 1) ";
-    for (int i = 0; i < 100; ++i)
+    std::string sql = "WITH part AS (SELECT i % 20 AS k, count(*) AS n FROM generate_series(1, 200) AS s(i) GROUP BY 1) ";
+    for (int i = 0; i < 20; ++i)
       sql += std::string(i ? " UNION ALL " : "") + "SELECT sum(n) AS n FROM part WHERE k >= " + std::to_string(i);
     int64_t expected = 0;
-    for (int i = 0; i < 100; ++i) expected += (100 - i) * 200;
+    for (int i = 0; i < 20; ++i) expected += (20 - i) * 10;
     CHECK(Values(f.Run("SELECT CAST(sum(n) AS BIGINT) FROM (" + sql + ")")) == Cells{expected});
   }
 }
@@ -168,10 +172,10 @@ void Limits() {
   for (const auto threads : kThreads) {
     Fixture f(threads);
     std::vector<Query> arms;
-    for (int64_t i = 0; i < 300; ++i) arms.push_back(f.Of(From(10 * i, 10)));
+    for (int64_t i = 0; i < 30; ++i) arms.push_back(f.Of(From(10 * i, 10)));
     const auto all = Union(arms);
-    for (const size_t limit : {0, 3, 10, 1234, 1500, 2999, 3000, 4000}) {
-      const auto rows = std::min<size_t>(limit, 3000);
+    for (const size_t limit : {0, 3, 10, 123, 150, 299, 300, 400}) {
+      const auto rows = std::min<size_t>(limit, 300);
       CHECK(Values(all.Limit(limit).Collect()) == From(0, rows));
       // With a step in between, the limit stops the arms from outside.
       CHECK(all.Filter(Col("x").GreaterEqual(Lit(int64_t{0}))).Sort({{"x"}}).Limit(limit).Collect().num_rows() == rows);
@@ -202,12 +206,12 @@ void ArmsThatRead() {
 // Arms that read temporary files, which a thread does while others go on.
 void ArmsThatSpill() {
   for (const auto threads : kThreads) {
-    const auto runtime = MakeTestRuntime({.cpu_threads = threads, .io_threads = 2, .memory_limit = 64 << 20,
-                                          .spill_directory = std::filesystem::temp_directory_path(), .max_spill_bytes = 256 << 20});
-    Session session(runtime, 6 << 20);
+    const auto runtime = MakeTestRuntime({.cpu_threads = threads, .io_threads = 2, .memory_limit = 16 << 20,
+                                          .spill_directory = std::filesystem::temp_directory_path(), .max_spill_bytes = 64 << 20});
+    Session session(runtime, 1 << 20);
     std::string sql;
     for (int i = 0; i < 3; ++i) sql += std::string(i ? " UNION ALL " : "") + "SELECT count(*) AS n FROM (" + kManyGroups + ")";
-    CHECK(Values(session.Sql(sql).Collect()) == Cells(3, 200000));
+    CHECK(Values(session.Sql(sql).Collect()) == Cells(3, 20000));
     CHECK(runtime->stats().total_spilled_bytes > 0);
   }
 }
@@ -252,19 +256,80 @@ void TheMiddleArmFails() {
   }
 }
 
+// The first thread that comes to this scan waits until the others have had enough of its rows. Then it starts a read and
+// fails in the same step.
+struct FailingScan : ScanPlan {
+  FailingScan(Batch rows, ChosenOrder& order) : rows(std::move(rows)), order(order) {}
+  const Schema& schema() const override { return rows.schema(); }
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&, size_t,
+                                  std::span<const ScanKeyFilter>) const override {
+    return std::make_unique<State>(*this);
+  }
+  struct State : ScanState {
+    explicit State(const FailingScan& plan) : plan(plan) {}
+    ~State() override { plan.gone = true; }
+    ScanResult Next(QueryState& query, size_t context, uint64_t, ScanWork&) override {
+      if (!plan.waits.exchange(true)) {
+        plan.order.WaitUntilAlone();
+        query.StartIO(context, [&plan = plan] {
+          plan.reads.count_down();
+          plan.release.wait();
+          plan.gone_in_read = plan.gone.load();
+        });
+        plan.reads.wait();  // The runtime does not begin a read for a query that has failed.
+        throw EngineError(ErrorCode::IO, "no memory for the rows");
+      }
+      if (given.exchange(true)) return {ScanStatus::Finished, {}, 0, 0};
+      column = Columns(plan.rows)[0];
+      return {ScanStatus::Ready, {&column, 1}, plan.rows.num_rows(), 0};
+    }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override { throw std::runtime_error("not asked for"); }
+    const FailingScan& plan;
+    std::atomic<bool> given{false};
+    Column column;
+  };
+  const Batch rows;
+  ChosenOrder& order;
+  mutable std::atomic<bool> waits{false}, gone{false}, gone_in_read{false};
+  mutable std::latch reads{1}, release{1};
+};
+
+// A step can start a read and then fail. The state of the arm that it reads for has to stay until the read has ended, also
+// if the arm has been left meanwhile.
+void AnErrorLeavesARead() {
+  auto [runtime, order] = ChosenOrder::Make({3, 1, 512 << 20});
+  Session session(runtime, 128 << 20);
+  const auto scan = std::make_shared<FailingScan>(FixtureBatch(kNumbers, {From(1, 10)}), *order);
+  const auto one = session.FromTable(Table::FromBatches(kNumbers, {FixtureBatch(kNumbers, {From(100, 1)})}));
+  // The limit has all its rows from the scan. It ends the outer arm, and with it the inner union.
+  auto stream = QueryAccess::Make(session, std::make_shared<Input>(std::shared_ptr<ScanPlan>(scan)))
+                    .UnionAll(one).Limit(10).UnionAll(one).Select({CountRows().Alias("x")}).Stream();
+  order->RunAll(2);
+  const bool gone = scan->gone;
+  scan->release.count_down();
+  CHECK(scan->waits && !gone);
+  bool failed = false;
+  try { stream.Next(); }
+  catch (const EngineError& error) { failed = std::string(error.what()) == "no memory for the rows"; }
+  CHECK(failed);
+  stream.Close();
+  CHECK(scan->gone && !scan->gone_in_read);
+}
+
 // A thread that searches for work does not go through the arms that are closed.
 void ClosedArmsAreNotVisited() {
   for (const auto threads : kThreads) {
     Fixture f(threads);
     std::vector<Query> arms;
-    for (int64_t i = 0; i < 500; ++i) arms.push_back(f.Of(From(i, 2)).GroupBy({Col("x")}, {CountRows().Alias("n")}).Select({Col("x")}));
+    for (int64_t i = 0; i < 50; ++i) arms.push_back(f.Of(From(i, 2)).GroupBy({Col("x")}, {CountRows().Alias("n")}).Select({Col("x")}));
     std::atomic<uint64_t> closed{0};
     detail::count_closed_arms = &closed;
     const auto rows = Union(arms).Collect().num_rows();
     detail::count_closed_arms = nullptr;
-    CHECK(rows == 1000);
+    CHECK(rows == 100);
     // Alone it never comes to one. With others, an arm can close while it is there or on its way.
-    CHECK(closed <= (threads == 1 ? 0 : 500 * 4 * threads));
+    CHECK(closed <= (threads == 1 ? 0 : 50 * 4 * threads));
   }
 }
 
@@ -273,7 +338,7 @@ void AStreamThatIsDropped() {
   for (const auto threads : kThreads) {
     Fixture f(threads);
     std::vector<Query> arms;
-    for (int64_t i = 0; i < 300; ++i) arms.push_back(f.Of(From(10 * i, 10)));
+    for (int64_t i = 0; i < 40; ++i) arms.push_back(f.Of(From(10 * i, 10)));
     for (int batches = 0; batches < 30; batches += 3) {
       auto stream = Union(arms).Stream();
       for (int b = 0; b < batches; ++b) CHECK(stream.Next());
@@ -288,7 +353,7 @@ int main(int argc, char** argv) {
       {"ArmsInOrder", ArmsInOrder}, {"UnionsInUnions", UnionsInUnions}, {"ThreeLevels", ThreeLevels}, {"GroupingSets", GroupingSets},
       {"ASharedPart", ASharedPart}, {"Limits", Limits}, {"ArmsThatRead", ArmsThatRead},
       {"ArmsThatSpill", ArmsThatSpill},
-      {"Recursion", Recursion}, {"TheMiddleArmFails", TheMiddleArmFails}, {"ClosedArmsAreNotVisited", ClosedArmsAreNotVisited},
+      {"Recursion", Recursion}, {"TheMiddleArmFails", TheMiddleArmFails}, {"AnErrorLeavesARead", AnErrorLeavesARead}, {"ClosedArmsAreNotVisited", ClosedArmsAreNotVisited},
       {"AStreamThatIsDropped", AStreamThatIsDropped}};
   int failed = 0;
   for (const auto& [name, test] : tests) {

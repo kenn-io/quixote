@@ -5848,13 +5848,15 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     // Each execution context gets its own copy of this invocation. The
     // runtime re-enters it only after its previous CPU and I/O calls return.
     held.Drop();
-    // However this call ends, it keeps no arm. The exception is a read of an arm that goes on after the call. It uses
-    // the state of the arm, and its end wakes this very context, which then drops the arm.
-    struct Leave {
-      ~Leave() { if (!reads_on) held.Drop(); }
+    // However this call ends, also with an error, it keeps no arm. The exception is a read of an arm that goes on after
+    // the call. It uses the state of the arm, and its end wakes this very context, which then drops the arm. If the query
+    // has failed, the arm stays until its contexts go, which is after the last read.
+    const struct Leave {
+      ~Leave() { if (!query.HasOutstandingIO(index)) held.Drop(); }
+      const QueryState& query;
+      const std::size_t index;
       HeldArms& held;
-      bool reads_on = false;
-    } leave{held};
+    } leave{query, index, held};
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
     OutputState* deferred_wake = nullptr;
@@ -5900,7 +5902,6 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const bool published = !last && stage.output->sink_wake.exchange(false);
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (stage.arm && query.HasOutstandingIO(index)) {
-        leave.reads_on = true;
         if (stage_done || published) query.Wake();
         return InvokeResult::Waiting;
       }

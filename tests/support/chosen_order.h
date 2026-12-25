@@ -63,6 +63,12 @@ class ChosenOrder : public quixote::detail::Executor {
     return tasks_.size();
   }
 
+  // For a task, if the others run on another thread: waits until all of them have done what they can without it.
+  void WaitUntilAlone() {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] { return tasks_.empty() && running_ == 1; });
+  }
+
   // Runs a query to its end, for which it needs no more news from outside.
   void RunToEnd(quixote::detail::QueryState& query, std::size_t threads = 1) {
     RunAll(threads);
@@ -96,7 +102,7 @@ class ChosenOrder : public quixote::detail::Executor {
     std::lock_guard lock(mutex_);
     if (closed_) return false;
     tasks_.push_back(std::move(task));
-    changed_.notify_one();
+    changed_.notify_all();
     return true;
   }
   std::size_t capacity() const noexcept override { return contexts_; }
@@ -130,6 +136,7 @@ class ChosenOrder : public quixote::detail::Executor {
       works_ = worked;
       lock.lock();
       --running_;
+      changed_.notify_all();
     }
   }
 
