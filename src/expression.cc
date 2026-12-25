@@ -2015,6 +2015,21 @@ bool CanFail(const BoundExpr& e) {
   }
 }
 
+}  // namespace
+
+bool CanFailOnAnyRow(const BoundExpr& e) {
+  CheckStack();
+  // The operand of another operator, unlike a result, is not stored as text.
+  const bool fails = !e.type.has_byte_offsets() ? CanFail(e) : IsComputed(e) &&
+      (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
+       e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
+       (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
+  return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
+         (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+}
+
+namespace {
 // An expression over a computed column contains the column's own expression, once for each use.
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.
