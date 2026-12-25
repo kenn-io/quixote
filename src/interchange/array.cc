@@ -47,7 +47,7 @@ void ReleaseExport(ArrowArray* out) noexcept {
 }
 }  // namespace
 
-Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
+Batch ReadArray(const ArrowSchema* schema, ArrowArray* array, std::shared_ptr<const void>* kept) {
   if (NeedsNormalize(schema)) {
     // Convert columns the engine stores in another layout; the caller keeps its
     // array if import fails.
@@ -56,7 +56,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     ArrowArray normalized{};
     NormalizeArray(schema, &normalized_schema.value, array, &normalized);
     try {
-      auto batch = ReadArray(&normalized_schema.value, &normalized);
+      auto batch = ReadArray(&normalized_schema.value, &normalized, kept);
       return batch;
     } catch (...) {
       RestoreNormalized(&normalized, array);
@@ -163,6 +163,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   // All fallible validation/allocation precedes the ownership move.
   owner->array.value = *array;
   array->release = nullptr;
+  if (kept) *kept = std::move(owner);
   return batch;
 }
 

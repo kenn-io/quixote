@@ -44,6 +44,7 @@ class ImportedStream final : public BatchSource {
     // Declared first, so that they release after mutex_ is unlocked.
     Detached detached;
     Owned<ArrowArray> next, part;
+    std::shared_ptr<const void> owner;
     std::lock_guard lock(mutex_);
     // A cancel that arrives while this call holds the stream leaves the
     // release to it. Clearing reading_ before the last look at cancelled_
@@ -65,12 +66,12 @@ class ImportedStream final : public BatchSource {
       CheckStreamCall(&stream.value, stream.value.get_next(&stream.value, &next.value));
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "input stream cancelled");
       if (!next.value.release) { Detach(detached); return {}; }
-      if (!columns_) return ReadArray(&c_schema.value, &next.value);
+      if (!columns_) return ReadArray(&c_schema.value, &next.value, &owner);
       TakeColumns(next, part);
       auto part_schema = c_schema.value;  // Not an owner.
       part_schema.n_children = static_cast<int64_t>(schemas_.size());
       part_schema.children = schemas_.data();
-      return ReadArray(&part_schema, &part.value);
+      return ReadArray(&part_schema, &part.value, &owner);
     } catch (...) {
       error_ = std::current_exception();
       Detach(detached);

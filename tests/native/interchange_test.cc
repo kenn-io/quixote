@@ -424,8 +424,8 @@ void EachPartOfAStreamIsReleasedOnce() {
   runtime->Close();
 }
 
-// The release of a batch that cannot be imported may use the stream, so it runs when no read holds it any more.
-void ReleaseOfARejectedBatchReadsTheStream() {
+// The release of a batch may use the stream, so it runs when no read holds it any more.
+void ReleaseOfABatchReadsTheStream() {
   using namespace quixote::detail::interop;
   const auto counts = std::make_shared<CountedParts>();
   ArrowArrayStream stream{};
@@ -437,6 +437,14 @@ void ReleaseOfARejectedBatchReadsTheStream() {
   try { (void)source->Next(); } catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
   counts->reader = nullptr;
   CHECK(rejected && counts->refused == 1 && counts->made == 2 && counts->batches == 1 && first->num_rows() == 3);
+
+  // Without columns, as for count(*), nothing holds a batch of the producer. Each release reads the next one here.
+  const auto rows = std::make_shared<CountedParts>();
+  ProduceCounted(&stream, rows, false);
+  const auto none = SelectColumns(ImportStream(&stream), {});
+  rows->reader = none.get();
+  CHECK(none->Next()->num_rows() == 3 && rows->made == 4 && rows->batches == 3 && !rows->refused);
+  rows->reader = nullptr;
 }
 
 void PrimitiveAndEmpty() {
@@ -1520,7 +1528,7 @@ int main() {
   converted::ConvertedSourcesReleaseEarly();
   converted::NestedNormalizationAndRollback();
   converted::MapDictionaryKeyNullability();
-  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); EachPartOfAStreamIsReleasedOnce(); ReleaseOfARejectedBatchReadsTheStream(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); SelectedColumns(); EachPartOfAStreamIsReleasedOnce(); ReleaseOfABatchReadsTheStream(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); CancelAfterForeignCallReturns(); ReleaseCallbackCancels(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); LimitReleasesForeignInputOutsidePublication(); }
