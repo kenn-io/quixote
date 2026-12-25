@@ -309,6 +309,7 @@ class ColumnEncoder {
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
+    use_deltas_.reset();
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
     source_index_ = leaf.root;
@@ -752,18 +753,40 @@ class ColumnEncoder {
       dictionary_bytes = chunk_size = part.size();
       encodings |= Plain;
     }
+    if (encoding == Plain && !type.is_floating() && !type.has_byte_offsets() && TryDeltas(values.size(), options.compression))
+      encoding = Delta;
     return encoding;
+  }
+
+  // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
+  // and read them. A codec can do better with the plain values, above all if they repeat, so the sizes are compared
+  // after compression. The first page of a column chunk that is not very small decides for those that follow.
+  bool TryDeltas(size_t count, ParquetCompression compression) {
+    // The page is little-endian, and the encoder reads native words.
+    if (std::endian::native != std::endian::little || !count || !use_deltas_.value_or(true)) return false;
+    const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
+    Bytes deltas(raw_.get_allocator());
+    bool use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
+    if (use && !use_deltas_ && compression != ParquetCompression::Uncompressed) {
+      const auto size = [&](const Bytes& page) {
+        return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
+      };
+      use = worth(size(deltas), size(raw_));
+    }
+    if (!use_deltas_ && count >= 128) use_deltas_ = use;
+    if (use) raw_.swap(deltas);
+    return use;
   }
 
   bool FinishPage(uint64_t rows, size_t count, size_t valid_rows, ValueEncoding encoding,
                   std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch, size_t split_width = 0, size_t repetition_bytes = 0, uint32_t logical_rows = 0) {
-    if (!logical_rows && !levels_.empty()) {
-      const auto bytes = (count + 7) / 8;
+    std::span<const std::byte> levels = levels_;
+    if (!logical_rows && !levels.empty()) {  // A flat column, with one bit for each row.
       runs_.clear();
-      AppendBitRuns(runs_, std::span(levels_).last(bytes), count);
-      levels_.swap(runs_);
+      AppendBitRuns(runs_, levels.last((count + 7) / 8), count);
+      levels = runs_;
     }
-    if (levels_.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels_.size())
+    if (levels.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels.size())
       throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
     bool compressed = false;
@@ -793,13 +816,13 @@ class ColumnEncoder {
         }
       }
     }
-    auto& part = StartPage(levels_.size() + values.size());
+    auto& part = StartPage(levels.size() + values.size());
     const auto before = part.size();
-    AppendPageHeader(part, count, count - valid_rows, levels_.size(), raw_values, values.size(), compressed, encoding,
+    AppendPageHeader(part, count, count - valid_rows, levels.size(), raw_values, values.size(), compressed, encoding,
                      repetition_bytes, logical_rows ? logical_rows : count);
-    uncompressed += part.size() - before + levels_.size() + raw_values;
+    uncompressed += part.size() - before + levels.size() + raw_values;
     encodings |= encoding;
-    part.Append(levels_);
+    part.Append(levels);
     part.Append(values);
     auto& page = pages.back();
     if (part.size() - before > INT32_MAX)
@@ -827,6 +850,7 @@ class ColumnEncoder {
   std::shared_ptr<WriteDictionary> dictionary_;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;
+  std::optional<bool> use_deltas_;
 };
 
 uint64_t EncoderAllowance(const ParquetWriteOptions& options) {

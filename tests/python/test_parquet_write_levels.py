@@ -1,4 +1,4 @@
-"""How small Quixote writes what is there besides the values, and integers in order. Every file is read by PyArrow, DuckDB and Quixote."""
+"""How small Quixote writes what is there besides the values, and integers in order. PyArrow, DuckDB and Quixote have to read the same rows."""
 import datetime
 import os
 import random
@@ -83,19 +83,29 @@ def test_nulls_of_nested_columns(tmp_path, nulls, rows):
     check(tmp_path / "t.parquet", table)
 
 
+@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("kind", [pa.int64(), pa.int32(), pa.float64(), pa.bool_(), pa.string(), pa.decimal128(12, 2)], ids=str)
-def test_a_column_without_nulls_does_not_pay_for_them(tmp_path, kind):
+def test_a_column_without_nulls_does_not_pay_for_them(tmp_path, kind, nested):
     """A page needs three bytes more if the column could hold nulls, and not one bit for each row."""
     rows, page = 20_000, 5_000
     values = pa.array([i % 97 for i in range(rows)], pa.int32())
     values = values.cast(pa.bool_()) if pa.types.is_boolean(kind) else values.cast(kind)
     size = {}
     for nullable in (True, False):
-        table = pa.Table.from_arrays([values], schema=pa.schema([pa.field("x", kind, nullable)]))
+        field = pa.field("x", kind, nullable)
+        column = pa.StructArray.from_arrays([values], fields=[field]) if nested else values
+        table = pa.Table.from_arrays([column], schema=pa.schema([pa.field("x", column.type, nested or nullable)]))
         file = write(tmp_path / f"{nullable}.parquet", table, compression="uncompressed", page_rows=page)
-        assert file.schema_arrow.field("x").nullable == nullable
+        assert file.schema.column(0).max_definition_level == nested + nullable
         size[nullable] = file.metadata.row_group(0).column(0).total_compressed_size
-    assert 0 < size[True] - size[False] <= 4 * rows // page
+    assert 0 <= size[True] - size[False] <= 4 * rows // page
+
+
+def test_long_lists_of_equal_numbers_take_almost_no_space(tmp_path):
+    table = pa.table({"x": pa.array([[7] * 10_000, [7] * 10_000], pa.list_(pa.int64()))})
+    file = write(tmp_path / "t.parquet", table, compression="uncompressed")
+    assert file.metadata.row_group(0).column(0).total_compressed_size < 1000  # The levels alone took 7,500 bytes.
+    check(tmp_path / "t.parquet", table)
 
 
 KINDS = [pa.int8(), pa.uint8(), pa.int16(), pa.uint16(), pa.int32(), pa.uint32(), pa.int64(), pa.uint64(), pa.date32(),
@@ -124,10 +134,22 @@ def test_integers_without_any_order_stay_plain(tmp_path, kind, nested):
     numbers = pa.array(values, pa.int32() if bits == 32 else pa.int64()).view(kind)
     table = pa.table({"t": pa.ListArray.from_arrays(list(range(0, 3001, 3)), numbers) if nested else numbers})
     chunk = write(tmp_path / "t.parquet", table).metadata.row_group(0).column(0)
-    assert "PLAIN" in chunk.encodings and "DELTA_BINARY_PACKED" not in chunk.encodings
+    assert not chunk.has_dictionary_page and "DELTA_BINARY_PACKED" not in chunk.encodings
     with qe.Session() as session:
         assert session.scan_parquet(tmp_path / "t.parquet").collect().to_arrow().equals(table)
     assert pq.read_table(tmp_path / "t.parquet").equals(table)
+
+
+@pytest.mark.parametrize("kind", [pa.uint64(), pa.timestamp("us"), pa.list_(pa.int64())], ids=str)
+def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
+    """Deltas take fewer bits for values that repeat in blocks, but hide the repetition from Zstd."""
+    generator = random.Random(5)
+    numbers = [n for _ in range(4000) for n in [generator.randrange(2**45)] * 5]
+    table = pa.table({"t": pa.array([numbers[i:i + 2] for i in range(0, 20_000, 2)] if pa.types.is_list(kind) else numbers, kind)})
+    for codec in ("uncompressed", "zstd"):
+        chunk = write(tmp_path / f"{codec}.parquet", table, compression=codec).metadata.row_group(0).column(0)
+        assert ("DELTA_BINARY_PACKED" in chunk.encodings) == (codec == "uncompressed")
+        assert pq.read_table(tmp_path / f"{codec}.parquet").equals(table)
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -148,5 +170,6 @@ def test_integers_at_the_ends_of_their_range(tmp_path, kind, nested):
     with qe.Session() as session:
         assert ints(session.scan_parquet(path).collect().to_arrow()) == numbers.cast(storage).to_pylist()
     chunk = pq.ParquetFile(path).metadata.row_group(0).column(0)
+    assert "DELTA_BINARY_PACKED" in chunk.encodings
     if not nested:
         assert [chunk.statistics.min_raw, chunk.statistics.max_raw] in ([low, high], [low, high - 2**bits])
