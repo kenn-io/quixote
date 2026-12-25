@@ -320,10 +320,10 @@ void CheckMemoryOfLargeLimit(const std::filesystem::path& directory) {
 void CheckBoundWithoutOtherColumns() {
   SmallLimits limits;
   auto runtime = Runtime::Make({1, 1, 32 << 20});
-  Session session(runtime, 256 << 10);
-  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  Session session(runtime, 1 << 20);
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
   const Schema schema{{{"k", Type::Int64}, {"s", Type::Utf8}}};
-  const std::string large(512 << 10, 'x');
+  const std::string large(2 << 20, 'x');
   std::vector<Batch> batches;
   for (int64_t first = 0; first < 400; first += 8) {
     std::vector<Cell> keys;
@@ -332,24 +332,27 @@ void CheckBoundWithoutOtherColumns() {
         MakeStrings(storage, 8, 4, [&](size_t i) { return StringValue(first + i == 13 ? std::string_view(large) : "s"); })};
     batches.push_back(MakeBatch(storage, schema, 8, columns));
   }
-  const auto text = Col("k").Cast(Type::Utf8).LPad(Lit(int64_t{2048}), LitUtf8("x"));
+  const auto text = Col("k").Cast(Type::Utf8).LPad(Lit(int64_t{512}), LitUtf8("x"));
   const auto result = session.FromTable(Table::FromBatches(schema, batches)).Select({Col("k"), Col("s"), text.Alias("t")})
       .Sort({{"k"}}).Limit(6).Collect({.max_contexts = 1});
   CHECK(Values(result) == (std::vector<Cell>{0, 1, 2, 3, 4, 5}));
 }
 
-// With this memory limit a run takes at most 1,024 rows. The sort looks for a bound at 512 rows, and again when the run
-// is full. More than a tenth of the rows come before the bound, so the sort drops none and has to write the run.
-void CheckFullRunAfterSearch(const std::filesystem::path& directory) {
+// With this memory limit a run takes at most 1,024 rows. The sort has to go on with a heap before that, which needs no more
+// than an index of 128 rows, so it writes nothing to disk. Falling input is the worst for it, since every row wins when it
+// comes. A batch that is longer than a run comes in two parts, and the heap has to take the rest of it, too.
+void CheckLargeLimitNeedsNoDisk(const std::filesystem::path& directory) {
   SmallLimits limits;
-  auto runtime = Runtime::Make({1, 1, 32 << 20, directory, 16 << 20});
-  Session session(runtime, 128 << 10);
-  const auto result = NumberedRows(session, 1600, 64, [](int64_t i) { return -i; })
-      .Sort({{"k"}}).Limit(128).Collect({.max_contexts = 1});
-  const auto ids = Values(result, 1);
-  CHECK(ids.size() == 128);
-  for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(1599 - i));
-  CHECK(runtime->stats().total_spilled_bytes > 0);
+  for (const int64_t batch : {64, 1600}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20, directory, 16 << 20});
+    Session session(runtime, 128 << 10);
+    const auto result = NumberedRows(session, 1600, batch, [](int64_t i) { return -i; })
+        .Sort({{"k"}}).Limit(128).Collect({.max_contexts = 1});
+    const auto ids = Values(result, 1);
+    CHECK(ids.size() == 128);
+    for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(1599 - i));
+    CHECK(runtime->stats().total_spilled_bytes == 0);
+  }
 }
 
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
@@ -982,7 +985,7 @@ int main() {
     CheckPartitionTopK(name);
     CheckMemoryOfLargeLimit(name);
     CheckBoundWithoutOtherColumns();
-    CheckFullRunAfterSearch(name);
+    CheckLargeLimitNeedsNoDisk(name);
     CheckNumericPartitionDiskTransitions(name);
     CheckPrepareMergeHeadroomSpill(name);
     CheckLargeTable(name);

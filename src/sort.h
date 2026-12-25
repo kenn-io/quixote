@@ -17,11 +17,19 @@ struct SortRow { std::size_t batch; uint64_t row; };
 // shrink the steps for one submission without changing any worker's state.
 struct SortStepRows {
   std::size_t order = 65536, output = 32768;
-  // The largest limits for which one context keeps a heap, and each context one of its own. The two ways to sort with a
-  // larger limit meet between 4,000 and 8,000 rows at 4 to 64 threads, because each heap has to fill. The other way is
-  // to look for a bound in a sample of this size (see SortState::Cut).
-  std::size_t heap = 2048, heaps = 8192, sample = 4096;
+  // The largest limits for which one context keeps a heap, and each context one of its own. With a larger limit the sort
+  // looks for a bound in a sample of this size (see SortState::Cut). For numbers that is faster than heaps from about
+  // 8,000 rows on, but not for long texts or many small batches, because one context takes in all rows.
+  std::size_t heap = 2048, heaps = 16384, sample = 4096;
 };
+// The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
+// at the same distance could show the sample only one of its values.
+inline uint64_t SampledRow(uint64_t index, double stride) {
+  uint64_t mixed = (index + 1) * 0x9e3779b97f4a7c15ULL;
+  mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebULL;
+  return static_cast<uint64_t>((double(index) + double(mixed >> 32) * 0x1p-32) * stride);
+}
 inline thread_local SortStepRows sort_step_rows;
 
 Batch MaterializeRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource,
