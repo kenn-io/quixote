@@ -56,8 +56,9 @@ std::span<const Column> Columns(const Batch& batch);
 // application.
 bool IsForeign(const Batch&, const QueryBudget&);
 void ExportBatch(const Batch& batch);
+// The first `known` batches have this schema already, as those of another table with it do.
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
-                std::pmr::vector<Batch> batches);
+                std::pmr::vector<Batch> batches, std::size_t known = 0);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
 void ExportTableBuffers(const Table& table);
 // Takes a batch over into a query. Whatever made it has checked it, but host code that delivers batches can still

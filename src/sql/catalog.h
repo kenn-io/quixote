@@ -46,6 +46,9 @@ struct FileFormatSqlHooks {
       write;
 };
 
+// The most bytes of a batch that joins small ones when rows are appended to a table. Tests lower it on their thread.
+inline thread_local uint64_t joined_batch_bytes = 1 << 20;
+
 struct TableCatalogEntry {
   Table table;
 };
@@ -131,10 +134,17 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  // A table with new rows at its end, made from one version of it before any lock was taken.
+  struct Appended {
+    uint64_t version;
+    Table table;
+  };
   // `retired`, when given, receives the replaced version so the caller can release it
-  // (and any foreign data it holds) after its own locks.
+  // (and any foreign data it holds) after its own locks. An append takes `appended` if the
+  // table still has that version, and otherwise adds the batches of `data` as they are.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
-                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr);
+                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr,
+                           const Appended* appended = nullptr);
 
   // Replaces a table only while it is still `expected_version`, the version an UPDATE
   // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.
@@ -202,8 +212,9 @@ struct CatalogSnapshot {
 // shared with other sessions.
 class SessionCatalog {
  public:
-  // A null shared database gives the session its own, cleared on Close().
-  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {});
+  // A null shared database gives the session its own, cleared on Close(). The memory of what
+  // the catalog stores itself counts in the ledger. Without one, it only keeps what it gets.
+  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {}, std::shared_ptr<MemoryLedger> ledger = {});
   std::shared_ptr<DatabaseCatalog> database;
   std::shared_ptr<DatabaseCatalog> temp;
 
@@ -272,6 +283,7 @@ class SessionCatalog {
   template <class Map>
   bool Remove(std::shared_ptr<const Map>& entries, std::string_view name);
   bool owns_database_;
+  const std::shared_ptr<MemoryLedger> ledger_;
   mutable std::mutex admission_;
   bool closed_ = false;
   std::shared_ptr<const HostCatalogs> hosts_;

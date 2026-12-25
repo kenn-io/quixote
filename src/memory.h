@@ -22,9 +22,13 @@ namespace quixote::detail {
 
 uint64_t CurrentForkEpoch() noexcept;
 
+class QueryBudget;
 struct MemoryObserver {
   virtual ~MemoryObserver() = default;
   virtual void MemoryChanged() noexcept = 0;
+  // A budget of this size for work outside of a query, or null if so much is not free right now or a query waits for
+  // memory. Whoever has closed it calls MemoryLedger::NotifyRelease, because a query can be waiting by then.
+  virtual std::shared_ptr<QueryBudget> TryReserve(uint64_t) { return {}; }
 };
 
 // Output retains accounting, but only a weak reference to an admission observer.
