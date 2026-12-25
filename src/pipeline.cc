@@ -2207,22 +2207,23 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       double bytes = 0;                  // The guess for a batch.
       double input = 0, rows = 0;        // What it was for,
       double factor = 1, row_factor = 1; // and with which factors.
-      bool cut = false;                  // Whether the guess has made it smaller,
-      bool single = false;               // and whether even one row is too large, so that the others have to make room.
+      bool above_share = false;          // Whether the guess, before the batch was cut, was more than a share.
+      bool single = false;               // Whether even one row is too large, so that the others have to make room.
     };
     std::vector<Taken> taken;  // The last batch of each context.
     void Note(const Taken& batch, double made) {
       const auto each_row = row_bytes * batch.rows;
-      Follow(factor, batch.factor, made / (times * batch.input + each_row), batch.cut);
-      if (each_row > 0) Follow(row_factor, batch.row_factor, std::min(made / each_row, 1.0), batch.cut);
+      Follow(factor, batch.factor, made / (times * batch.input + each_row), batch.above_share);
+      if (each_row > 0) Follow(row_factor, batch.row_factor, std::min(made / each_row, 1.0), batch.above_share);
     }
     // A factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
-    // results do not make the next batches very large. But it falls after every batch that was cut and took less: after
-    // a very long text, or with a wrong guess, a few batches later they have their size back. Contexts that have taken
-    // their batches with the same factor finish together, and only the first of them lowers it.
-    static void Follow(double& factor, double used, double seen, bool cut) {
+    // results do not make the next batches very large. But it falls after every batch that took less than its guess, if
+    // that was more than a share. Such a guess makes batches smaller or lets others wait: after a very long text, or
+    // with a wrong guess, a few batches later they have their size back. Contexts that have taken their batches with the
+    // same factor finish together, and only the first of them lowers it.
+    static void Follow(double& factor, double used, double seen, bool above_share) {
       if (seen > factor) factor = seen;
-      else if (cut && used == factor) factor = std::max(seen, factor / 2);
+      else if (above_share && used == factor) factor = std::max(seen, factor / 2);
     }
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
   };
@@ -2323,7 +2324,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all || too_large, too_large};
+    taken[index] = {bytes, input, static_cast<double>(count), texts_->factor, texts_->row_factor, count < all || bytes > share, too_large};
     return count;
   }
 
