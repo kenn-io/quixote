@@ -75,9 +75,10 @@ DEFAULT_PREHEAT_RUNS = 3
 DEFAULT_CONFIRM_ROUNDS = 2
 # Two builds of one and the same source differ by up to 3% in time, only because their code lies at other addresses.
 # So one pair of builds cannot tell a loss of that size from chance. These many bytes, in front of the code of every
-# file linked after this one, make further builds of the same source.
-BUILD_SHIFTS = (21040, 9008, 36528)
-SHIFTED_SOURCE = "src/kernels_ext.cc"
+# file linked after this one, make further builds of the same source. They spread the code over a page of 4096 bytes,
+# because a loop can be slower where a page ends inside it. The file is the first one in which the linker keeps them.
+BUILD_SHIFTS = (1088, 2240, 3392)
+SHIFTED_SOURCE = "src/interchange/array.cc"
 EXPECTED_TPCH_QUERIES = 22
 DEFAULT_CLICKBENCH_ROUNDS = 3
 DEFAULT_CLICKBENCH_MEMORY_LIMIT = "64GiB"
@@ -462,6 +463,9 @@ def is_non_engine_only(filenames: list[str]) -> bool:
     for name in filenames:
         normalized = name.removeprefix("./")
         if normalized.startswith(_NON_ENGINE_PREFIXES):
+            continue
+        # Scripts and programs of their own. Not so below experiments/, from where the engine's build can include a file.
+        if normalized.rpartition("/")[0] == "benchmarks":
             continue
         if normalized.lower().endswith(".md"):
             continue

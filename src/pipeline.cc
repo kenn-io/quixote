@@ -1142,6 +1142,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan->Input(next.rows);
         if (output_->filter_op) scan->Output(next.rows);
       }
+      if (next.summary) {
+        AddSummary(local, *next.summary, next.rows);
+        // In a profile it makes no difference that nobody read them.
+        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (output_->op) output_->op->Input(next.rows);
+      }
       if (next.status == ScanStatus::Skipped) {
         if (output_->filter_op) output_->filter_op->Input(next.rows);
         if (held) {
@@ -3997,6 +4003,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
     if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
   }
+
+  // Adds rows that the scan has not read, because it knows all that the aggregates ask of them.
+  void AddSummary(Local& local, const ScanSummary& summary, uint64_t rows) {
+    SizeScalarState(local);
+    Accumulate(local.scratch, *plan_, summary.extremes, 0, 2, {}, local.accumulators, local.decimals);
+    // The two rows were counted as such. They stand for all.
+    for (size_t c = 0; c < plan_->values.size(); ++c) {
+      const auto& value = *plan_->values[c];
+      if (value.op == Op::CountRows) local.accumulators[c].count += rows - 2;
+      if (value.op != Op::Count) continue;
+      const auto column = value.left->column;
+      local.accumulators[c].count += summary.present[column] - (summary.extremes[column].validity.size() ? 0 : 2);
+    }
+  }
   std::pmr::vector<Local> locals_;
   // Null unless the scan combines small batches, the first in any order and the second in order.
   std::unique_ptr<std::pmr::vector<Gathered>> gathered_;
@@ -4145,6 +4165,20 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
   };
 }
 
+// What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
+static std::vector<SummaryNeed> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
+  if (!plan.aggregate || !plan.keys.empty() || !plan.predicates.empty() || projection.filtering ||
+      projection.outputs.empty() || !projection.byte_lengths.empty()) return {};
+  std::vector<SummaryNeed> needs(projection.outputs.size());
+  for (const auto& value : plan.values) {
+    if (value->op == Op::CountRows) continue;
+    if ((value->op != Op::Min && value->op != Op::Max && value->op != Op::Count) || value->left->op != Op::Column) return {};
+    auto& need = needs[value->left->column];
+    (value->op == Op::Count ? need.count : need.extremes) = true;
+  }
+  return needs;
+}
+
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
@@ -4175,6 +4209,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     lazy->projection.require_positions = bound->emit_row_position;
+    if (!filters) lazy->projection.summaries = SummariesFor(*bound, lazy->projection);
     plan = std::move(bound);
   }
   // Only this single-stage path owns the entire producer budget. A channel,
@@ -4282,6 +4317,14 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     std::optional<SharedReader> reader = {}) {
   if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
+  if (input->scan && !plan->predicates.empty()) {
+    // A condition that holds for every row needs no look at the rows.
+    auto rest = std::make_shared<BoundPlan>(*plan);
+    SplitScanConjunctions(*rest);
+    const auto count = rest->predicates.size();
+    input->scan->DropSettled(rest->predicates);
+    if (rest->predicates.size() < count) plan = std::move(rest);
+  }
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
