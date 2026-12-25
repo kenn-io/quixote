@@ -51,6 +51,17 @@ def test_known_values():
     close(run(table, qe.col("x").ewm_mean(alpha=0.5, adjust=False)), [4.0, 6.0, 3.5])
 
 
+def test_values_of_very_different_size():
+    """The new value replaces a mean without weight, whatever it was, and no step on the way is too large for a double."""
+    x = qe.col("x")
+    table = pa.table({"n": [0, 1, 2], "t": [0, 10**7, 10**7 + 1], "x": [1e16, 1.0, 3.0]})
+    assert run(table, x.ewm_mean(alpha=1)) == [1e16, 1.0, 3.0]
+    assert run(table, x.ewm_mean(half_life=(1, ""))) == [1e16, 1.0, (0.5 * 1 + 3) / 1.5]
+    table = pa.table({"n": [0, 1, 2], "t": [0, 1, 2], "x": [1.5e308, -1.5e308, 1.5e308]})
+    close(run(table, x.ewm_mean(alpha=0.5, adjust=False)), [1.5e308, 0.0, 0.75e308])
+    assert set(run(pa.table({"n": range(50), "t": range(50), "x": [0.1] * 50}), x.ewm_mean(alpha=0.3))) == {0.1}
+
+
 def test_unadjusted_mean_counts_the_rows_of_nulls():
     """After one null the weight of the mean is 1/4 beside 1/2 for the new value."""
     table = pa.table({"n": [0, 1, 2], "t": [0, 1, 2], "x": pa.array([4.0, None, 10.0])})
@@ -67,6 +78,16 @@ def test_weights_by_time(unit):
     expected = weighted(values[:6], lambda i, j: 0.5 ** ((seconds[i] - seconds[j]) / 20)) + [None]
     close(run(table, qe.col("x").ewm_mean(half_life=timedelta(seconds=20))), expected)
     close(run(table, qe.col("x").ewm_mean(half_life=(20, "second"))), expected)
+
+
+@pytest.mark.parametrize("time", [pa.timestamp("s"), pa.timestamp("ms"), pa.timestamp("ns"), pa.time32("s"), pa.date32()])
+def test_half_life_between_two_units_of_the_time(time):
+    """A row that lies two thirds of a half-life back."""
+    day = time == pa.date32()
+    seconds = pa.array([0, 1], pa.int32() if day or pa.types.is_time(time) else pa.timestamp("s"))
+    table = pa.table({"n": [0, 1], "t": seconds.cast(time), "x": [0.0, 1.0]})
+    half_life = timedelta(days=1.5) if day else timedelta(seconds=1.5)
+    close(run(table, qe.col("x").ewm_mean(half_life=half_life)), [0.0, 1 / (1 + 0.5 ** (2 / 3))])
 
 
 def test_nanoseconds_are_subtracted_exactly():

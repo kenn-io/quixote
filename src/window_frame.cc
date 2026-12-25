@@ -37,7 +37,14 @@ int64_t TicksPerDay(const Type& type) {
 // Far past any date a key can hold, and small enough for the calendar arithmetic.
 constexpr int64_t kMonthLimit = 10'000'000'000'000;
 
-FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, bool start) {
+// The nanoseconds between two neighbouring values of a date, timestamp or time.
+Int128 TickNanos(const Type& key) {
+  return key.is_date() ? Int128(86'400'000'000'000) / TicksPerDay(key) : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
+}
+
+// The months or the nanoseconds of an interval beside an order key of this type.
+struct Interval { Int128 months, nanos; };
+Interval ReadInterval(int64_t count, const std::string& unit, const Type& key) {
   struct Unit { std::string_view name; int64_t months, micros; };
   constexpr int64_t kDay = 86'400'000'000;
   constexpr Unit units[]{{"year", 12, 0}, {"quarter", 3, 0}, {"month", 1, 0}, {"week", 0, 7 * kDay},
@@ -49,13 +56,17 @@ FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, 
     throw EngineError(ErrorCode::Type, "an interval frame offset requires a date, timestamp or time order key");
   if (it->months) {
     if (key.is_time()) throw EngineError(ErrorCode::Type, "a time order key has no " + unit + " offset");
-    const auto months = SaturatingMultiply(count, it->months);
+    return {SaturatingMultiply(count, it->months), 0};
+  }
+  return {0, Int128(count) * it->micros * 1000};
+}
+
+FrameEdge BindInterval(int64_t count, const std::string& unit, const Type& key, bool start) {
+  const auto [months, nanos] = ReadInterval(count, unit, key);
+  if (months)
     return {.kind = FrameEdge::Offset,
             .months = static_cast<int64_t>(std::clamp<Int128>(months, -kMonthLimit, kMonthLimit))};
-  }
-  const Int128 tick_nanos = key.is_date() ? Int128(kDay) * 1000 / TicksPerDay(key)
-                                          : Int128(1'000'000'000 / TicksPerSecond(key.unit()));
-  return {FrameEdge::Offset, DivideRounding(Int128(count) * it->micros * 1000, tick_nanos, start)};
+  return {FrameEdge::Offset, DivideRounding(nanos, TickNanos(key), start)};
 }
 
 Int128 IntegerOffset(const ExprNode& literal) {
@@ -134,15 +145,20 @@ std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Typ
   if (mean.right) {
     if (order.size() != 1)
       throw EngineError(ErrorCode::Invalid, "a mean that is weighted by time requires one order key");
-    WindowFrame frame;
-    frame.end.offset = ExprAccess::Make(*mean.right);
-    frame.end.unit = mean.name;
-    const auto edge = BindFrame(frame, order)->end;
-    if (edge.months) throw EngineError(ErrorCode::Invalid, "a half-life must have a fixed length, not months");
-    decay.half_life = order[0].is_floating() ? edge.real : static_cast<double>(edge.distance);
-    if (order[0].id() == TypeId::Decimal128)
+    const auto& key = order.front();
+    if (key.id() == TypeId::Decimal128)
       throw EngineError(ErrorCode::Type, "a mean that is weighted by time requires an integer, floating-point, date or time order key");
-    if (!(*decay.half_life > 0)) throw EngineError(ErrorCode::Invalid, "the half-life is shorter than one unit of the order key");
+    if (mean.name.empty()) {
+      WindowFrame frame;
+      frame.end.offset = ExprAccess::Make(*mean.right);
+      const auto edge = BindFrame(frame, order)->end;
+      decay.half_life = key.is_floating() ? edge.real : static_cast<double>(edge.distance);
+    } else {
+      const auto [months, nanos] = ReadInterval(mean.right->value, mean.name, key);
+      if (months) throw EngineError(ErrorCode::Invalid, "a half-life must have a fixed length, not months");
+      // It can lie between two values of the key, such as 1.5 seconds.
+      decay.half_life = static_cast<double>(nanos) / static_cast<double>(TickNanos(key));
+    }
   }
   return std::make_shared<const Decay>(decay);
 }
@@ -1002,9 +1018,10 @@ class DecayedMean : public FrameFunction {
               weight_ = 1;
             } else {
               const auto total = weight_ + added;
-              // After an infinity the difference would have no meaning. The sum keeps it, or gives NaN.
-              if (std::isfinite(mean_)) mean_ += (value - mean_) * (added / total);
-              else mean_ += value;
+              // Not by the difference of the two, which can lose the smaller one or be too large. After an
+              // infinity the shares have no meaning. The sum keeps it, or gives NaN.
+              if (!std::isfinite(mean_)) mean_ += value;
+              else if (value != mean_) mean_ = mean_ * (weight_ / total) + value * (added / total);
               weight_ = decay.adjust ? total : 1;
             }
             seen_ = true;
