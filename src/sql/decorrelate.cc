@@ -1556,6 +1556,28 @@ std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, Boun
   return UnifyPair(st, std::move(a), std::move(b), pos);
 }
 
+// A value to look for among others of `type`: elements of a list or keys of a map. 2.5 is not equal to any
+// integer and must not become one, so it becomes NULL. The second says whether that cannot happen.
+std::pair<Expr, bool> LookupValue(PlannerState& st, BoundVal value, const Type& type, Position pos) {
+  const auto time = [](const Type& t) { return t.is_date() || t.id() == TypeId::Timestamp; };
+  const bool numbers = IsNumeric(value.type) && IsNumeric(type), integers = value.type.integer_bits() && type.integer_bits();
+  if (integers && value.type != type) {
+    NarrowComparisonLiterals({LitNull(type), type}, {&value, 1});
+    return {std::move(value.expr), true};  // Integers of any width can be compared.
+  }
+  // As in DuckDB, 0.1 is a FLOAT among those.
+  const bool as_float = type == Type::Float32 && !value.type.is_floating();
+  if (as_float || (!numbers && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
+    return {CoerceTo(st, std::move(value), type, pos).expr, true};
+  const auto own = numbers && type.id() == TypeId::Decimal128 ? IntegerOperandAsDecimal(value).value_or(value.type) : value.type;
+  if (own == type || (DecimalCommonFits(own, type) && CommonSqlType(own, type, pos) == type))
+    return {CoerceTo(st, std::move(value), type, pos).expr, true};
+  auto converted = CastTo(st, value, type, pos, true);
+  const auto [a, b] = UnifyForCompare(st, converted, std::move(value), pos);
+  converted.expr = IfElse(a.expr.Equal(b.expr), converted.expr, LitNull(type));
+  return {FoldConstantVal(st, std::move(converted)).expr, false};
+}
+
 namespace {
 
 // Binds an argument that has to be a constant. Its subqueries are columns by now.
@@ -2840,6 +2862,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       for (auto& op : ops) {
         if (!anchor) {
           op = DefaultUntypedNull(st, std::move(op), common);
+        } else if (const auto own = common.id() == TypeId::Decimal128 && !op.is_untyped_null ? IntegerOperandAsDecimal(op) : std::nullopt) {
+          // 10 in 1 BETWEEN 10 AND 2.5, which met only the 1 so far. It has more digits than that.
+          op = CoerceTo(st, std::move(op), *own, ast.pos);
         } else if (op.is_untyped_null || op.type.id() != TypeId::Decimal128 || common.id() != TypeId::Decimal128) {
           op = CoerceTo(st, std::move(op), common, ast.pos);
         }
@@ -3099,8 +3124,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (key.is_untyped_null) {
           return {container.expr.MapGet(std::nullopt), container.type.item_field().type, false, nullptr};
         }
-        key = CoerceTo(st, std::move(key), kt, ast.args[1].pos);
-        return {container.expr.MapGet(std::move(key.expr)), container.type.item_field().type, false, nullptr};
+        return {container.expr.MapGet(LookupValue(st, std::move(key), kt, ast.args[1].pos).first), container.type.item_field().type, false, nullptr};
       }
       if (container.type.id() == TypeId::kStruct) {
         const auto& name = ast.args[1];
@@ -3763,8 +3787,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const Type et = l.type.value_field().type;
         auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, et);
         if (needle.is_untyped_null) return {l.expr.ListContains(std::nullopt), Type::Boolean, false, nullptr};
-        needle = CoerceTo(st, std::move(needle), et, ast.args[1].pos);
-        return {l.expr.ListContains(std::move(needle.expr)), Type::Boolean, false, nullptr};
+        const auto wanted = needle.expr;
+        const auto [found, exact] = LookupValue(st, std::move(needle), et, ast.args[1].pos);
+        auto contains = l.expr.ListContains(found);
+        // NULL now also means that no element can be equal.
+        if (!exact) contains = Coalesce({std::move(contains), IfElse(l.expr.IsNull().Or(wanted.IsNull()), LitNull(Type::Boolean), Lit(false))});
+        return {std::move(contains), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
@@ -3785,8 +3813,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
         if (k.is_untyped_null) return {m.expr.MapGet(std::nullopt), m.type.item_field().type, false, nullptr};
-        k = CoerceTo(st, std::move(k), kt, ast.args[1].pos);
-        return {m.expr.MapGet(std::move(k.expr)), m.type.item_field().type, false, nullptr};
+        return {m.expr.MapGet(LookupValue(st, std::move(k), kt, ast.args[1].pos).first), m.type.item_field().type, false, nullptr};
       }();
 
       if (fn == "grouping") {
