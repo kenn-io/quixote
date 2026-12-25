@@ -1102,7 +1102,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // unfiltered batch, in however many small batches that takes.
         // With little memory there is room for one batch of each.
         slot = ordered_.FreeSlot(index, scan_ahead_ && !tight_ ? locals_.size() * uint64_t{32768} : 0);
-        const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
+        // A context with a rest waits for its next batch, and can have one in its slot. That one counts already.
+        const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ - rests_ : 0;
         if (slot == SIZE_MAX || (!locals_[index].rest.any && ordered_.full(output_->Count() + in_flight))) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
@@ -1111,6 +1112,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       // Batches still in flight finish before an early end of input counts.
       if (eof_ && Page() && (scan_ || (replay_ && !spillable))) return InvokeResult::Waiting;
+      // After the end, also an early one at a LIMIT, a context without rows gives back what it had reserved.
+      if (!spillable && eof_ && !locals_[index].rest.any && locals_[index].reserved) StopTaking(query, index);
       if (!spillable && !eof_ && !MayTakeRows(query, locals_[index])) return InvokeResult::Waiting;
       if (locals_[index].rest.any) {
         // It has taken its rows already and still counts as active.
@@ -1956,7 +1959,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   static uint64_t ScratchBytes(const Local& local) {
     uint64_t bytes = 0;
-    for (const auto& slot : local.scratch.slots) bytes += slot.Bytes();
+    for (const auto& slot : local.scratch.slots) {
+      bytes += slot.Bytes();
+      if (slot.nested) bytes += slot.nested->rows.capacity() * sizeof(NestedRow) + slot.nested->fields.capacity() * sizeof(Vector);
+    }
     return bytes;
   }
   // The scratch space of an earlier batch can be larger than what a context has reserved now. The selection stays.
@@ -1973,6 +1979,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (ahead_of_all_.load() != index) return;
     ahead_of_all_ = SIZE_MAX;
     Release(query, 0);
+  }
+
+  // Holds mutex_. Before a context waits for room: whoever hands on the batches before its own wakes it, and so does the
+  // consumer, if a batch did not fit into the output.
+  void WaitForTurn() {
+    ordered_waiting_ = true;
+    std::lock_guard output_lock(output_->mutex);
+    if (output_->batch) output_->producer_blocked = true;
   }
 
   // Cuts off the rows for the next batch of a context, and keeps the others as its `rest`. Returns false if there is no
@@ -1998,7 +2012,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const bool ordered = ordered_.ordered();
       fits = Reserve(query, local, bytes, ordered && ordered_.next() == first) ||
              (!ordered && GoAhead(index) && Reserve(query, local, bytes, true));
-      if (!fits) ordered_waiting_ = true;
+      if (!fits) WaitForTurn();
+      if (const bool keeps = !fits || part < rows; keeps != rest.any) rests_ += keeps ? 1 : -1;
     }
     if (tight_ && (!fits || ScratchBytes(local) > scratch)) DropScratch(local);
     if (fits && part == rows) {
@@ -2458,7 +2473,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const bool fits = Reserve(query, locals_[index], part.bytes + FilterBytes(), !active_ && ordered_.empty());
       if (tight_ && (!fits || ScratchBytes(locals_[index]) > part.scratch)) DropScratch(locals_[index]);
       if (!fits) {
-        ordered_waiting_ = true;
+        WaitForTurn();
         return {};
       }
       count = part.rows;
@@ -4425,6 +4440,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t next_ordinal_ = 0;
   uint64_t position_ = 0;
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
+  size_t rests_ = 0;  // how many contexts have a `rest`
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
@@ -4553,8 +4569,9 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
-  if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
-      !plan->aggregate && plan->keys.empty())
+  // Each context takes 32,768 rows at once here, so the scratch space of all has to fit. The usual way takes fewer.
+  if (collect && !output->internal_sink && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty() &&
+      (contexts == 1 || limit / 2 / contexts / 32768 >= FilterRowBytes(*plan) + GuessRow(*plan, kGuessLength).scratch))
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
   output->holds_rows = GuessRow(*plan, kGuessLength).bytes() || (!plan->aggregate && plan->keys.empty());
   auto lazy = std::make_shared<LazyPipeline>();

@@ -74,3 +74,11 @@ def test_the_batches_do_not_depend_on_the_threads(query):
                 stream = pa.RecordBatchReader.from_stream(session.sql(query).stream())
                 sizes.add(tuple(batch.num_rows for batch in stream))
     assert len(sizes) == 1 and len(sizes.pop()) > 6
+
+
+def test_collecting_a_few_rows_of_a_filtered_table():
+    """The result is small, and so must be what the threads need for it."""
+    with make_runtime(cpu_threads=16) as runtime, qe.Session(runtime, query_memory_limit=1 << 20) as session:
+        session.register("p", table())
+        rows = session.sql("SELECT u, upper(t) AS t FROM p WHERE u % 20000 = 7").collect()
+        assert pa.table(rows)["u"].to_pylist() == list(range(7, ROWS, 20_000))
