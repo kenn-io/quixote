@@ -1824,11 +1824,14 @@ quixote::detail::Column LimitKeys(const std::shared_ptr<quixote::detail::QueryBu
   auto valid = MutableBuffer::Allocate(storage, (values.size() + 7) / 8);
   std::memset(out.data(), 0, out.size());
   std::memset(valid.data(), 0, valid.size());
+  // Under a null can be anything. Here it is the least or the greatest value, which would win if somebody looked at it.
+  std::array<int64_t, 2> hidden{};
+  for (const auto value : values) if (value) hidden = {*value, *value};
+  for (const auto value : values) if (value) hidden = {std::min(hidden[0], *value), std::max(hidden[1], *value)};
   for (size_t i = 0; i < values.size(); ++i) {
-    if (!values[i]) continue;
-    valid.data()[i / 8] |= std::byte(1U << (i % 8));
-    const Int128 number = *values[i];
-    const double real = double(*values[i]) / 2;
+    if (values[i]) valid.data()[i / 8] |= std::byte(1U << (i % 8));
+    const Int128 number = values[i].value_or(hidden[i % 2]);
+    const double real = double(values[i].value_or(hidden[i % 2])) / 2;
     // Little-endian, so these are the lowest bytes of a number.
     if (type == Type::Float64) std::memcpy(out.data() + i * width, &real, width);
     else std::memcpy(out.data() + i * width, &number, width);
@@ -1897,10 +1900,13 @@ void LimitsAreStableSorts() {
 }
 
 // The search for a bound looks at ten of 400 rows. Here those come before all others, so fewer rows than the limit come
-// before the bound that they suggest. In the second case, that is hard to see: one batch stores its decimals in 4 bytes,
-// and none of them can be compared with the bound without losing its upper half.
-void MisleadingSampleGivesNoBound(bool decimals) {
+// before the bound that they suggest. In two cases, one batch makes that hard to see. Either it stores its decimals in 4
+// bytes, and none of them can be compared with the bound without losing its upper half. Or it only has nulls, which come
+// last, but hide a number that would come first.
+enum class Misleading { Integers, Decimals, Nulls };
+void MisleadingSampleGivesNoBound(Misleading kind) {
   using namespace quixote::detail;
+  const bool decimals = kind == Misleading::Decimals;
   auto sizes = kSmallLimits;
   sizes.cut = 40;
   ScopedSortSteps steps(sizes);
@@ -1915,10 +1921,12 @@ void MisleadingSampleGivesNoBound(bool decimals) {
   std::vector<int64_t> sample;
   for (uint64_t i = 0; i < sizes.sample; ++i) sample.push_back(int64_t(SampledRow(i, double(kSearched) / double(sizes.sample))));
   MaybeValues values;
-  for (int64_t row = 0; row < kSearched; ++row)
+  for (int64_t row = 0; row < kSearched; ++row) {
     values.push_back(key(2 * row + (std::ranges::find(sample, row) == sample.end() ? 2000 : 0), narrow(row)));
+    if (kind == Misleading::Nulls && row >= 200 && row < 220) values.back().reset();
+  }
   // The bound is the third row of the sample. One of the later rows, which come right after it, belongs to the result.
-  std::ranges::sort(sample, {}, [&](int64_t row) { return *values[size_t(row)]; });
+  std::ranges::sort(sample, {}, [&](int64_t row) { return values[size_t(row)].value_or(INT64_MAX); });
   CHECK(!narrow(sample[2]));
   for (int64_t row = kSearched; row < kBatches.back(); ++row) values.push_back(key(2 * sample[2] + 1, false));
   std::vector<std::pair<uint64_t, Batch>> batches;
@@ -1933,9 +1941,9 @@ void MisleadingSampleGivesNoBound(bool decimals) {
   CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k"}}, 9}, 1), 1) == StableOrder(values, false, false, 9));
 }
 
-// If the keys have no nulls, the sort picks the rows of a batch that pass the bound 1,024 at a time. The best rows are at the
-// end of the second batch.
-void WinnersFarIntoABatch() {
+// The sort picks the rows of a batch that pass the bound 1,024 at a time. The best rows are at the end of the second batch, and
+// the only nulls just before them.
+void WinnersFarIntoABatch(bool nulls) {
   using namespace quixote::detail;
   auto sizes = kSmallLimits;
   sizes.sample = 1000;
@@ -1948,6 +1956,7 @@ void WinnersFarIntoABatch() {
     MaybeValues keys, ids;
     for (int64_t row = first; row < first + kBatch; ++row) {
       keys.push_back(row < 2 * kBatch - 5 ? 10 + row * 7 % kBatch : 2 * kBatch - row);
+      if (nulls && row >= 2 * kBatch - 15 && row < 2 * kBatch - 5) keys.back().reset();
       ids.push_back(row);
     }
     const std::vector<Column> columns{LimitKeys(storage, Type::Int64, keys, 8), LimitKeys(storage, Type::Int64, ids, 8)};
@@ -1955,6 +1964,26 @@ void WinnersFarIntoABatch() {
   }
   CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k"}}, 5}, 1), 1) ==
         (std::vector<Cell>{2199, 2198, 2197, 2196, 2195}));
+}
+
+// All keys are equal, so a row of the second batch only belongs to the result if it is null. Its key hides the same number.
+void NullsBeforeEqualKeys() {
+  using namespace quixote::detail;
+  auto sizes = kSmallLimits;
+  sizes.sample = 1000;
+  ScopedSortSteps steps(sizes);
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+  std::vector<std::pair<uint64_t, Batch>> batches;
+  for (const int64_t first : {0, 200}) {
+    MaybeValues keys(200, 7), ids;
+    for (int64_t row = first; row < first + 200; ++row) ids.push_back(row);
+    if (first) keys[50] = keys[70] = std::nullopt;
+    const std::vector<Column> columns{LimitKeys(storage, Type::Int64, keys, 8), LimitKeys(storage, Type::Int64, ids, 8)};
+    batches.emplace_back(first, MakeSinkBatch(storage, schema, 200, columns));
+  }
+  CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k", false, true}}, 5}, 1), 1) ==
+        (std::vector<Cell>{250, 270, 0, 1, 2}));
 }
 
 // A key can repeat at any distance. The sample must see all its values, also if it looks at one row for each repetition.
@@ -4093,9 +4122,10 @@ int main() {
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
   LimitsAreStableSorts();
-  for (const bool decimals : {false, true}) MisleadingSampleGivesNoBound(decimals);
+  for (const auto kind : {Misleading::Integers, Misleading::Decimals, Misleading::Nulls}) MisleadingSampleGivesNoBound(kind);
+  NullsBeforeEqualKeys();
   RowsKeepTheirPlacesInACut();
-  WinnersFarIntoABatch();
+  for (const bool nulls : {false, true}) WinnersFarIntoABatch(nulls);
   LargeLimitWorksInSteps();
   SampleDoesNotFollowRepeatingKeys();
   UnorderedOrdinalSortPreservesTies();

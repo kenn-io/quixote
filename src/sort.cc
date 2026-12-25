@@ -263,8 +263,8 @@ struct ExternalSort {
 };
 
 bool BeforeRows(const BoundPlan& plan, std::span<const Column> a, uint64_t left,
-                std::span<const Column> b, uint64_t right, bool earlier_ordinal) {
-  for (const auto& key : plan.order) {
+                std::span<const Column> b, uint64_t right, bool earlier_ordinal, size_t equal_keys = 0) {
+  for (const auto& key : std::span(plan.order).subspan(equal_keys)) {  // The first ones are known to be equal.
     const auto& ca = a[key.column];
     const auto& cb = b[key.column];
     const auto va = Valid(ca, left), vb = Valid(cb, right);
@@ -388,6 +388,22 @@ Batch GatherRows(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_re
                  const Schema& schema, std::span<const Batch> batches,
                  const Rows& rows, bool preserve_narrow_decimals);
 
+// Whether all of these bits are set. A column can have a null mask although nothing in it is null.
+bool AllBitsSet(const uint8_t* bits, uint64_t begin, uint64_t count) {
+  const auto end = begin + count;
+  for (; begin < end && begin % 8; ++begin) if (!bits::GetBit(bits, begin)) return false;
+  for (; begin + 64 <= end; begin += 64) {
+    uint64_t word;
+    std::memcpy(&word, bits + begin / 8, sizeof(word));
+    if (~word) return false;
+  }
+  for (; begin < end; ++begin) if (!bits::GetBit(bits, begin)) return false;
+  return true;
+}
+
+// The rows that a loop without branches looks at before anything is decided.
+constexpr uint64_t kBlockRows = 1024;
+
 // A row that others are compared with. `earlier` says whether those come before it in the input.
 struct RowBound {
   std::span<const Column> columns;
@@ -408,6 +424,7 @@ void VisitWinners(const BoundPlan& plan, std::span<const Column> columns, uint64
   if (WithIntegers(type, incoming, [&]<class Lane>() {
         const auto* data = incoming.values.data() + incoming.offset * sizeof(Lane);
         const auto* valid = incoming.validity.size() ? reinterpret_cast<const uint8_t*>(incoming.validity.data()) : nullptr;
+        if (valid && AllBitsSet(valid, incoming.offset + row, end - row)) valid = nullptr;
         const auto value = [&](uint64_t at) {
           Lane loaded;
           std::memcpy(&loaded, data + at * sizeof(Lane), sizeof(loaded));
@@ -483,11 +500,18 @@ std::optional<uint64_t> CountByFirstKey(const BoundPlan& plan, const Batch& batc
     const auto* data = column.values.data() + column.offset * sizeof(Lane);
     const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
     const auto add = [&](auto before) {
-      for (uint64_t row = 0; row < rows; ++row) {
+      const auto load = [&](uint64_t row) {
         Lane value;
         std::memcpy(&value, data + row * sizeof(Lane), sizeof(value));
-        if (!valid) count += before(value);
-        else count += bits::GetBit(valid, column.offset + row) ? before(value) : key.nulls_first;
+        return value;
+      };
+      for (uint64_t start = 0; start < rows; start += kBlockRows) {
+        const auto end = std::min(rows, start + kBlockRows);
+        if (!valid || AllBitsSet(valid, column.offset + start, end - start))
+          for (auto row = start; row < end; ++row) count += before(load(row));
+        else
+          for (auto row = start; row < end; ++row)
+            count += bits::GetBit(valid, column.offset + row) ? before(load(row)) : key.nulls_first;
       }
     };
     const auto threshold = static_cast<Lane>(exact);
@@ -1674,8 +1698,8 @@ class SortState {
     look(earlier, rows, false);
   }
 
-  // The same for a first key of integers without nulls. A tenth of the rows can pass, too many for a branch on each of
-  // them. False if the key is another one.
+  // The same for a first key of integers. A tenth of the rows can pass, too many for a branch on each of them. False if the
+  // key has another type or the bound is null.
   template <class Visit>
   bool VisitIntegersBefore(std::span<const Column> columns, uint64_t rows, const Bound& bound, uint64_t earlier,
                            Visit& visit) const {
@@ -1683,7 +1707,7 @@ class SortState {
     const auto type = plan_->schema.fields[key.column].type;
     const auto& column = columns[key.column];
     const auto& limit = bound.keys[key.column];
-    if (column.validity.size() || !Valid(limit, 0)) return false;
+    if (!Valid(limit, 0)) return false;
     bool visited = false;
     WithIntegers(type, column, [&]<class Lane>() {
       const auto exact = Value(type, limit, 0);
@@ -1695,19 +1719,29 @@ class SortState {
         std::memcpy(&loaded, data + row * sizeof(Lane), sizeof(loaded));
         return loaded;
       };
+      const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
       const auto scan = [&](auto may_win) {
-        std::array<uint16_t, 1024> found;
-        for (uint64_t start = 0; start < rows; start += found.size()) {
-          const auto count = std::min<uint64_t>(found.size(), rows - start);
+        std::array<uint16_t, kBlockRows> found;
+        for (uint64_t start = 0; start < rows; start += kBlockRows) {
+          const auto count = std::min(kBlockRows, rows - start);
+          const bool dense = !valid || AllBitsSet(valid, column.offset + start, count);
+          const auto null = [&](uint64_t row) { return !dense && !bits::GetBit(valid, column.offset + row); };
           size_t winners = 0;
-          for (uint64_t i = 0; i < count; ++i) {
-            found[winners] = static_cast<uint16_t>(i);
-            winners += may_win(value(start + i));
+          if (dense) {
+            for (uint64_t i = 0; i < count; ++i) {
+              found[winners] = static_cast<uint16_t>(i);
+              winners += may_win(value(start + i));
+            }
+          } else {
+            for (uint64_t i = 0; i < count; ++i) {
+              found[winners] = static_cast<uint16_t>(i);
+              winners += null(start + i) ? key.nulls_first : may_win(value(start + i));
+            }
           }
           for (size_t i = 0; i < winners; ++i) {
             const auto row = start + found[i];
             // Equal ones are decided by the other keys, and then by their place.
-            if (value(row) != threshold || BeforeRows(*plan_, columns, row, bound.keys, 0, row < earlier)) visit(row);
+            if (null(row) || value(row) != threshold || BeforeRows(*plan_, columns, row, bound.keys, 0, row < earlier, 1)) visit(row);
           }
         }
       };
@@ -4334,7 +4368,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
       const bool spill_enabled = resource->ledger()->spill != nullptr;
       size_t workers = 0;
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
-          *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 32, lazy->steps.heap, lazy->steps.heaps) &&
+          *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 64, lazy->steps.heap, lazy->steps.heaps) &&
           (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
         const uint64_t k = *plan->row_limit;
         bool fixed_only = true;
