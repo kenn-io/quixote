@@ -65,7 +65,7 @@ std::string NineReaders() {
 // Of a single reader, and too many as well.
 std::string ManyConditions() {
   std::string sql;
-  for (int day = 100; day < 300; ++day) sql += " AND a.day <> " + std::to_string(day);
+  for (int day = 100; day < 300; ++day) sql += " AND a.day < " + std::to_string(day);
   return sql;
 }
 
@@ -96,6 +96,7 @@ const std::vector<Case> kCases = {
     // Of a grouping with several readers, the rows stay that one of them wants.
     {kTwoDays + " AND b.day = 6", {{8, 8}}, {16}},
     {kTwoDays + " AND b.day = 5", {{8, 8}}, {8}},
+    {kTwoDays + " AND cos(a.day) < 2 AND b.day = 6", {{8, 8}}, {16}},
     {kTwoDays + " AND a.total > 0 AND ((b.day = 6 AND b.n > 0) OR b.day = 7)", {{8, 8}, {8, 8}}, {24}},
     {"WITH daily AS " + kDaily + " SELECT a.day, b.n FROM (SELECT day, max(n) FROM daily WHERE day < 2 GROUP BY day) a, daily b WHERE b.day = 5",
      {{0, 8}, {1, 8}}, {2, 24}},
@@ -123,6 +124,7 @@ const std::vector<Case> kCases = {
     {"SELECT n FROM " + kDaily + " WHERE day = 5 OR day = 30 OR day = 31", {{8}}, {8}},
     {"SELECT n FROM " + kDaily + " WHERE day = 5 OR day = 30 OR day = 31 OR day = 32 OR day = 33", {{8}}, {kRows}},
     {"SELECT n FROM " + kDaily + " WHERE day IN (5, 30, 31, 32, 33, 34, 35, 36, 37)", {{8}}, {kRows}},
+    {"SELECT n FROM " + kDaily + " WHERE sin(day) = 0.0e0", {{8}}, {kRows}},
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text IN ('x', 'a', 'b', 'c', 'd')", {{8}}, {8}},
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text LIKE '%x%'", {{8}}, {kRows}},
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text = 'x'", {{8}}, {8}},

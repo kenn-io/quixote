@@ -60,32 +60,29 @@ std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column) {
   return RemapColumns(condition, [&](size_t c) { return *column(c); });
 }
 
-// Whether a condition takes little time for each row. A search in a text does not.
-bool IsQuick(const BoundExpr& expr) {
-  CheckStack();
-  const auto plain = [](const BoundExpr& e) {
-    return !e.type.has_byte_offsets() && !e.type.is_nested() && (e.op == Op::Column || e.op == Op::Literal);
-  };
-  switch (expr.op) {
-    case Op::Equal: case Op::IsIn: case Op::IsNull: return true;
-    case Op::Less: case Op::LessEqual: return plain(*expr.left) && plain(*expr.right);
-    case Op::Between: return plain(*expr.left) && plain(*expr.right) && plain(*expr.otherwise);
-    case Op::And: case Op::Or: return IsQuick(*expr.left) && IsQuick(*expr.right);
-    default: return false;
-  }
-}
-
-// How long a condition takes for each row, in comparisons of two numbers. These are measured.
-uint64_t CostOf(const BoundExpr& expr) {
+// How long a condition takes for each row, in comparisons of two numbers, or none if it can take any time. Only what
+// was measured is here: columns that are compared with constants or with each other.
+std::optional<uint64_t> CostOf(const BoundExpr& expr) {
   CheckStack();
   constexpr uint64_t kText = 5, kLongList = 45;
-  if (expr.op == Op::And || expr.op == Op::Or) return CostOf(*expr.left) + CostOf(*expr.right);
-  if (expr.op == Op::Between) return 2;
-  if (!expr.left) return 1;
-  const uint64_t one = expr.left->type.has_byte_offsets() ? kText : 1;
-  if (expr.op != Op::IsIn) return one;
-  const auto values = expr.membership->integers.size() + expr.membership->strings.size();
-  return values <= 8 ? one * std::max<uint64_t>(values, 1) : kLongList;
+  const auto plain = [](const std::shared_ptr<const BoundExpr>& e) { return !e || e->op == Op::Column || e->op == Op::Literal; };
+  if (expr.op == Op::And || expr.op == Op::Or) {
+    const auto left = CostOf(*expr.left), right = CostOf(*expr.right);
+    return left && right ? std::optional(*left + *right) : std::nullopt;
+  }
+  if (!expr.left || !plain(expr.left) || !plain(expr.right) || !plain(expr.otherwise) || expr.left->type.is_nested()) return {};
+  const bool text = expr.left->type.has_byte_offsets();
+  switch (expr.op) {
+    case Op::Equal: return text ? kText : 1;
+    case Op::IsNull: return 1;
+    case Op::Less: case Op::LessEqual: return text ? std::nullopt : std::optional<uint64_t>(1);
+    case Op::Between: return text ? std::nullopt : std::optional<uint64_t>(2);
+    case Op::IsIn: {
+      const auto values = expr.membership->integers.size() + expr.membership->strings.size();
+      return values <= 8 ? std::max<uint64_t>(values, 1) * (text ? kText : 1) : kLongList;
+    }
+    default: return {};
+  }
 }
 
 struct RowCount { uint64_t all, passed; };
@@ -114,41 +111,46 @@ RowCount CountInSample(const Table& table, const std::vector<ExprPtr>& condition
 }
 
 // The copies that save time where the rows come from. A condition itself is tested once for each group, and its copy
-// for each row. Some groupings take no longer than a few comparisons. So a copy has to drop many of the rows that the
-// others leave, and that has to be known before.
+// for each row. Some groupings take no longer than a few comparisons. So a copy has to drop many of the rows that `own`
+// conditions and other copies leave, and that has to be known before.
 std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>& own, const Conditions& conditions, bool below_join) {
   constexpr int kMostLooks = 4;  // Small queries notice each of them.
   constexpr uint64_t kMostCostInCalendar = 16;
-  std::vector<ExprPtr> copies;
-  std::optional<uint64_t> left;  // How many rows pass the copies so far.
+  auto tested = own;
+  const auto count = [&]() -> std::optional<RowCount> {
+    if (input.table) return CountInSample(*input.table, tested);
+    // Rows that the footers do not rule out may all pass.
+    const auto estimate = input.scan->EstimateScan(tested, std::vector<bool>(input.schema.fields.size()));
+    return estimate ? std::optional<RowCount>({estimate->total_rows, estimate->surviving_rows}) : std::nullopt;
+  };
+  std::optional<uint64_t> before;  // How many rows pass so far.
   int looks = 0;
   for (const auto& [expr, saves] : conditions) {
     const auto cost = CostOf(*expr);
-    if (!saves || (input.table && cost >= saves)) continue;
+    if (!saves || !cost || (input.table ? *cost >= saves : !input.scan)) continue;
     if (++looks > kMostLooks) break;
     // The query can say it of both sides of a join, and then it comes twice.
-    const auto known = [&](const auto& e) { return BoundExprEqual(e, expr); };
-    if (std::ranges::any_of(own, known) || std::ranges::any_of(copies, known)) continue;
-    copies.push_back(expr);
-    bool pays_off = false;
-    if (input.table && IsQuick(*expr)) {
-      const auto [all, passed] = CountInSample(*input.table, copies);
-      const auto before = left.value_or(all);
-      pays_off = passed <= before / 2 && cost * before < saves * (before - passed);
-      if (pays_off) left = passed;
-    } else if (input.scan) {
-      const auto estimate = input.scan->EstimateScan(copies, std::vector<bool>(input.schema.fields.size()));
-      if (!estimate) return {};
-      // If the footers rule out half of the rows, the others may all pass. Only these are tested.
-      const auto before = left.value_or(estimate->total_rows), after = std::min(estimate->surviving_rows, before);
-      pays_off = after <= before / 2 && cost * after < saves * (before - after);
-      if (pays_off) left = after;
-      // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
-      else pays_off = below_join && estimate->total_rows <= 4 * kRowsPerContext && IsQuick(*expr) && cost <= kMostCostInCalendar;
+    if (std::ranges::any_of(tested, [&](const auto& e) { return BoundExprEqual(e, expr); })) continue;
+    if (!before && !own.empty()) {
+      const auto rows = count();
+      if (!rows) break;
+      before = rows->passed;
     }
-    if (!pays_off) copies.pop_back();
+    tested.push_back(expr);
+    const auto rows = count();
+    if (!rows) {
+      tested.pop_back();
+      break;
+    }
+    if (!before) before = rows->all;
+    const auto left = std::min(rows->passed, *before);
+    // In a file, only the rows that are left are tested, and the others are not even read.
+    if (left <= *before / 2 && *cost * (input.table ? *before : left) < saves * (*before - left)) before = left;
+    // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
+    else if (!(input.scan && below_join && rows->all <= 4 * kRowsPerContext && *cost <= kMostCostInCalendar)) tested.pop_back();
   }
-  return copies;
+  tested.erase(tested.begin(), tested.begin() + own.size());
+  return tested;
 }
 
 void AddConjuncts(const ExprPtr& expr, Conditions& out) {
@@ -180,10 +182,14 @@ class Pusher {
     // All of them together are tested for each row, apart from what gets lost on the way down. More has no chance.
     constexpr uint64_t kMostCost = 64;
     uint64_t cost = 0;
-    for (const auto& condition : conditions) cost += CostOf(*condition.expr);
     ExprPtr mine;
-    if (cost <= kMostCost)
-      for (const auto& condition : conditions) mine = mine ? Both(Op::And, std::move(mine), condition.expr) : condition.expr;
+    for (const auto& condition : conditions) {
+      const auto one = CostOf(*condition.expr);
+      if (!one) continue;
+      cost += *one;
+      if (cost <= kMostCost) mine = mine ? Both(Op::And, std::move(mine), condition.expr) : condition.expr;
+    }
+    if (cost > kMostCost) mine = nullptr;
     const auto [at, first] = wanted_.try_emplace(result, Wanted{mine, cost});
     auto& all = at->second;
     if (first || !all.expr || (mine && BoundExprEqual(all.expr, mine))) return;
