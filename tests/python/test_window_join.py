@@ -1,8 +1,10 @@
 """A window join gives each row aggregates over the rows of its series around its time."""
+import os
 import random
 from datetime import datetime, timedelta, timezone
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import quixote as qe
@@ -100,6 +102,30 @@ def test_columns_may_have_any_name(session):
     query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").sum().alias("volume"), left_by="key0", right_by="k",
                                                  left_on="key1", right_on="t", start=0, end=0)
     assert query.collect().to_arrow().to_pylist() == [{**{name: 1 for name in left.column_names}, "volume": 5}]
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="Parquet component not selected")
+@pytest.mark.parametrize("threads", [1, 4])
+def test_computed_values_of_rows_from_files(tmp_path, threads):
+    """The rows come from many row groups at once, and what the functions read is computed with them. Whatever else
+    happens to the rows before, the join is the same as with a table in memory."""
+    rows = [{"k": n % 3, "t": n // 9, "v": n * 7 % 11, "w": float(n)} for n in range(72)]
+    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "r.parquet", row_group_size=4)
+    session = qe.Session(qe.Runtime(cpu_threads=threads))
+    session.register("left", pa.table({"k": [n % 3 for n in range(12)], "t": [n // 2 for n in range(12)]}))
+    scan, v, w = session.scan_parquet(tmp_path / "r.parquet"), qe.col("v"), qe.col("w")
+    rights = {"all": scan, "filtered": scan.filter(v > 4), "computed": scan.select("k", "t", (v + 1).alias("v"), "w"),
+              "limited": scan.limit(50), "sorted": scan.sort("w", descending=True).limit(40),
+              "grouped": scan.group_by(["k", "t"], [v.sum().alias("v"), w.max().alias("w")])}
+    for name, right in rights.items():
+        session.register("kept", right.sort("w").collect().to_arrow())
+        results = [session.sql("SELECT * FROM left").window_join(
+            source, (v * 2 - w).sum().alias("a"), (v + w).last_value().alias("b"), w.max().alias("c"), qe.count_rows().alias("n"),
+            on="t", by="k", start=-2, end=1).collect().to_arrow().to_pylist() for source in (right, session.sql("SELECT * FROM kept"))]
+        if name == "sorted":  # The last of several rows at one time is another one there.
+            for row in (*results[0], *results[1]): del row["b"]
+        assert results[0] == results[1], name
+        assert any(row["n"] for row in results[0])
 
 
 def test_open_sides_and_explain(session):
