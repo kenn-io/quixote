@@ -297,14 +297,20 @@ bool Tests(const BoundPlan* stage) {
   return false;
 }
 
-// Whether there is a grouping below a condition. `tested` says that one is above this part. Most plans have none, and
-// small queries notice what it takes to look for a place for each condition.
+bool ReadsManyRows(const Input& input) {
+  CheckStack();
+  if (input.join) return ReadsManyRows(*input.join->left.input) || ReadsManyRows(*input.join->right.input);
+  if (input.set_op) return ReadsManyRows(*input.set_op->left.input) || ReadsManyRows(*input.set_op->right.input);
+  const auto rows = input.table ? input.table->num_rows() : input.scan ? input.scan->EstimatedRows().value_or(0) : 0;
+  return rows && rows >= RowsWorthFiltering();
+}
+
+// Whether there is a grouping of many rows below a condition. `tested` says that one is above this part. Most plans
+// have none, and small queries notice what it takes to look for a place for each condition.
 bool GroupsBelowCondition(const JoinChild& part, bool tested) {
   CheckStack();
-  // To group a few rows takes no longer than to look at them.
-  if (part.input->table && part.input->table->num_rows() < 64) return false;
   for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
-    if (tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return true;
+    if (tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return ReadsManyRows(*part.input);
     tested = tested || !stage->predicates.empty();
   }
   if (const auto* join = part.input->join.get())
@@ -315,6 +321,11 @@ bool GroupsBelowCondition(const JoinChild& part, bool tested) {
   return false;
 }
 }  // namespace
+
+std::atomic<uint64_t>& RowsWorthFiltering() {
+  static std::atomic<uint64_t> rows{kRowsPerContext};
+  return rows;
+}
 
 void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& producers) {
   if (!GroupsBelowCondition(root, false) &&
