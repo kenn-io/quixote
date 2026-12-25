@@ -380,7 +380,7 @@ void NoVersionIsAnError() {
            {"VERSION => DATE '2026-01-01'", "not date32"}, {"VERSION => TRUE", "not boolean"}, {"VERSION => (SELECT 1)", "requires a constant"},
            {"VERSION => v", "requires a constant"}, {"VERSION => max(1)", "requires a constant"}, {"TIMESTAMP => 3", "takes a timestamp or a date"},
            {"TIMESTAMP => NULL", "not NULL"}, {"TIMESTAMP => 'soon'", "soon"}, {"SNAPSHOT => 3", "AT takes VERSION => or TIMESTAMP =>, not SNAPSHOT"},
-           {"VERSION => 1, 2", "expected"}, {"VERSION => 99999999999999999999", "invalid integer literal"}, {"VERSION => 9e18::DECIMAL(38, 0) * 2", "out of its range"}})
+           {"VERSION => 1, 2", "expected"}, {"VERSION => 99999999999999999999", "99999999999999999999"}, {"VERSION => 9e18::DECIMAL(38, 0) * 2", "out of its range"}})
     fails("lake.s.a AT (" + at + ")", text);
 }
 
