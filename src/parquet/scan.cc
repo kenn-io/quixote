@@ -3065,6 +3065,26 @@ std::shared_ptr<ScanPlan> MakeScan(std::shared_ptr<File> file, std::shared_ptr<M
   plan->range_rows = range_rows;
   return plan;
 }
+std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>& files, std::shared_ptr<MemoryLedger> ledger,
+    std::optional<std::vector<std::string>> columns, uint32_t range_rows, const Share& share) {
+  const auto& [path, file, _] = files.front();
+  const auto plan = files.size() > 1 ? std::make_shared<Plan>(files, ledger, std::move(columns), share) :
+      std::make_shared<Plan>(file ? file : OpenFile(path), ledger, columns, share);
+  plan->range_rows = range_rows;
+  size_t ranges = 0;
+  for (const auto& f : files) ranges += f.hidden.size();
+  if (ranges) {
+    std::vector<uint64_t> rows(files.size());
+    for (const auto& group : plan->metadata.groups) rows[group.file_index] += group.rows;
+    auto hidden = std::make_shared<HiddenRows>(ranges);
+    uint64_t first = 0;
+    for (size_t f = 0; f < files.size(); first += rows[f++])
+      hidden->Add(files[f].hidden, first, rows[f], files[f].file ? files[f].file->path() : std::string_view(files[f].path));
+    hidden->Charge(std::move(ledger));
+    plan->hidden = std::move(hidden);
+  }
+  return plan;
+}
 }  // namespace quixote::detail::parquet_scan
 
 namespace quixote {
@@ -3119,7 +3139,6 @@ std::shared_ptr<detail::parquet_scan::Plan> UseFooters(const OpenedParquet& kept
 
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<detail::parquet_scan::ScanFile>& files,
                                               std::optional<std::vector<std::string>> columns) {
-  using detail::parquet_scan::Plan;
   if (files.empty()) throw EngineError(ErrorCode::Invalid, "ScanParquet requires at least one file");
   const auto binding = detail::RuntimeAccess::Bind(session);
   auto ledger = detail::RuntimeAccess::Ledger(binding);
@@ -3128,22 +3147,7 @@ std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std:
     share.run = [&](size_t helpers, const std::function<void()>& work) {
       detail::RuntimeAccess::Share(binding, helpers, work);
     };
-  const auto& [path, file, _] = files.front();
-  const auto plan = files.size() > 1 ? std::make_shared<Plan>(files, ledger, std::move(columns), share) :
-      std::make_shared<Plan>(file ? file : detail::parquet_scan::OpenFile(path), ledger, columns, share);
-  size_t ranges = 0;
-  for (const auto& f : files) ranges += f.hidden.size();
-  if (ranges) {
-    std::vector<uint64_t> rows(files.size());
-    for (const auto& group : plan->metadata.groups) rows[group.file_index] += group.rows;
-    auto hidden = std::make_shared<detail::parquet_scan::HiddenRows>(ranges);
-    uint64_t first = 0;
-    for (size_t f = 0; f < files.size(); first += rows[f++])
-      hidden->Add(files[f].hidden, first, rows[f], files[f].file ? files[f].file->path() : std::string_view(files[f].path));
-    hidden->Charge(std::move(ledger));
-    plan->hidden = std::move(hidden);
-  }
-  return plan;
+  return detail::parquet_scan::MakeScan(files, std::move(ledger), std::move(columns), detail::parquet_scan::kRangeRows, share);
 }
 
 std::shared_ptr<detail::ScanPlan> OpenParquet(const Session& session, const std::vector<std::string>& paths,

@@ -12,11 +12,15 @@
 #include <vector>
 
 #include "check.h"
+#include "parquet/file.h"
 #include "parquet_files.h"
+#include "pipeline.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
+#include "runtime.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
 
@@ -42,8 +46,8 @@ const Pattern kPatterns[] = {
     QUIXOTE_PATTERN(id >= 0),
 };
 
-// For one large group, whose parts begin at multiples of 50,000. The first rows of each part are hidden.
-const Pattern kBorders = QUIXOTE_PATTERN(((id + 700) % 12500 - 1400) * ((id * 7919 + 50) % 100 - 1) < 0);
+// For one row group whose parts begin at multiples of 500. The rows around each of these are hidden.
+const Pattern kBorders = QUIXOTE_PATTERN(((id + 30) % 500 - 60) * ((id * 7919 + 50) % 100 - 1) < 0);
 
 // The hidden rows among those from `first` to `last`, counted from `first`. Some ranges touch.
 std::vector<RowRange> Hidden(const Pattern& pattern, int64_t first, int64_t last) {
@@ -205,6 +209,13 @@ class Folder {
   int files_ = 0;
 };
 
+// As ScanParquet of one file, but a row group is divided from fewer rows on.
+Query ScanInParts(const Session& session, const std::string& path, std::vector<RowRange> hidden, uint32_t range_rows) {
+  using namespace detail;
+  return QueryAccess::Make(session, std::make_shared<Input>(parquet_scan::MakeScan(
+      {{.path = path, .hidden = std::move(hidden)}}, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), std::nullopt, range_rows)));
+}
+
 const std::string kOther = "SELECT range AS id, range % 17 AS v FROM range(0, 12000)";
 
 void EveryQueryLeavesThemOut() {
@@ -233,55 +244,55 @@ void EveryQueryLeavesThemOut() {
   // Some of the queries look up the other columns of the best rows at the end.
   CHECK(operators.contains("Fetch") && operators.contains("RankGather"));
 }
-// The rows of one large group are divided among the threads. Ranges of hidden rows cross each border.
+// The rows of one group are divided among the threads. Ranges of hidden rows cross each border.
 void SplitRowGroups() {
-  for (const int64_t border : {50000, 100000, 150000}) CHECK(kBorders.hidden(border - 1) && kBorders.hidden(border));
+  for (int64_t border = 500; border < 8000; border += 500) CHECK(kBorders.hidden(border - 1) && kBorders.hidden(border));
   Folder folder;
   Session session(MakeTestRuntime({16, 2, 1 << 30}));
   const auto data = [](bool without) {
-    return "SELECT * FROM (SELECT range AS id, CASE WHEN " + kBorders.sql + " THEN -1 ELSE range * 7919 % 1000 END AS k,"
-        " CASE WHEN " + kBorders.sql + " THEN 'abc' ELSE CAST(range % 300 AS VARCHAR) END AS x"
-        " FROM (SELECT range, range AS id FROM range(0, 200000))) WHERE " +
-        (without ? "k >= 0" : "id >= 0") + " ORDER BY id";
+    return "SELECT id, CASE WHEN gone THEN -1 WHEN id % 11 = 0 THEN NULL ELSE id * 7919 % 1000 END AS k,"
+        " CASE WHEN gone THEN 'abc' ELSE CAST(id % 300 AS VARCHAR) END AS x"
+        " FROM (SELECT id, " + kBorders.sql + " AS gone FROM (SELECT range AS id FROM range(0, 8000)))" +
+        (without ? " WHERE NOT gone" : "") + " ORDER BY id";
   };
-  const ParquetWriteOptions options{.row_group_rows = 200000, .page_rows = 4096};
+  const ParquetWriteOptions options{.row_group_rows = 8000, .page_rows = 150};
   const auto whole = folder.Write(session, data(false), options), without = folder.Write(session, data(true), options);
-  const auto given = ScanParquet(session, {{.path = whole, .hidden = Hidden(kBorders, 0, 200000)}});
+  const auto given = ScanInParts(session, whole, Hidden(kBorders, 0, 8000), 500);
   const auto expected = ScanParquet(session, without);
-  for (const auto* sql : {"SELECT count(*), sum(id), sum(k), min(k) FROM t", "SELECT id, k, x FROM t WHERE k < 50",
-                          "SELECT count(*), sum(id) FROM t WHERE CAST(x AS INTEGER) % 7 = 3",
-                          "SELECT count(*), sum(id), max(k) FROM t WHERE id BETWEEN 65000 AND 66500",
-                          "SELECT x, count(*), sum(id) FROM t GROUP BY x", "SELECT id, x FROM t ORDER BY k, id LIMIT 9"}) {
+  for (const std::string sql : {"SELECT count(*), sum(id), sum(k), min(k) FROM t", "SELECT id, k, x FROM t WHERE k < 50",
+                                "SELECT count(*), sum(id) FROM t WHERE CAST(x AS INTEGER) % 7 = 3",
+                                "SELECT count(*), sum(id), max(k) FROM t WHERE id BETWEEN 2600 AND 3400",
+                                "SELECT x, count(*), sum(id) FROM t GROUP BY x", "SELECT id, x FROM t ORDER BY k, id LIMIT 9"}) {
     session.RegisterQuery("t", expected);
     const auto want = Ask(session, sql);
     session.RegisterQuery("t", given);
     for (const size_t contexts : {1, 4, 16}) {
       const auto profile = *session.Sql(sql).Collect({.max_contexts = contexts, .profile = true}).profile();
-      // The best rows are fetched by a second scan, which can divide the group again.
-      const auto parts = std::ranges::count_if(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; });
-      CHECK(contexts == 1 ? parts == 0 : parts >= 4);
+      const size_t parts = std::ranges::count_if(profile.spans, [](const auto& s) { return s.name == "ParquetScan.RowRange"; });
+      // A search for the best rows can leave out parts, and a second scan fetches their other columns.
+      CHECK(contexts == 1 ? parts == 0 : Has(sql, "LIMIT") ? parts > 0 : parts == contexts);
       Expect(Ask(session, sql, {.max_contexts = contexts}), want, sql, std::to_string(contexts) + " contexts");
     }
   }
 }
 
-// The best rows of a large group are found first and their other columns fetched at the end, by several
+// The best rows of a group are found first and their other columns fetched at the end, by several
 // threads. The rows to fetch lie at the borders of the parts, and between them there is little else to see.
 void FetchBetweenHiddenRows() {
   Folder folder;
   Session session(MakeTestRuntime({16, 2, 1 << 30}));
-  const std::string best = "id IN (0, 49999, 50000, 120000, 199999)";
-  const auto path = folder.Write(session, "SELECT id, CASE WHEN " + best + " THEN 1 WHEN id >= 199000 THEN 1000 ELSE -1 END AS k,"
+  const std::string best = "id IN (0, 1999, 2000, 4800, 7999)";
+  const auto path = folder.Write(session, "SELECT id, CASE WHEN " + best + " THEN 1 WHEN id >= 7000 THEN 1000 ELSE -1 END AS k,"
       " 'text' || CAST(id * 31 AS VARCHAR) AS w, CASE WHEN id % 2 = 1 THEN NULL ELSE 'even' || CAST(id AS VARCHAR) END AS e,"
-      " CASE WHEN id % 4 = 3 THEN NULL ELSE id + 5 END AS v FROM (SELECT range AS id FROM range(0, 200000)) ORDER BY id",
-      {.row_group_rows = 200000, .page_rows = 4096});
+      " CASE WHEN id % 4 = 3 THEN NULL ELSE id + 5 END AS v FROM (SELECT range AS id FROM range(0, 8000)) ORDER BY id",
+      {.row_group_rows = 8000, .page_rows = 150});
   const std::string sql = "SELECT id, w, e, v FROM t ORDER BY k, id LIMIT 5";
   const auto row = [](int64_t id) {
     const auto text = std::to_string(id);
     return text + "|text" + std::to_string(id * 31) + "|" + (id % 2 ? "null" : "even" + text) + "|" + (id % 4 == 3 ? "null" : std::to_string(id + 5));
   };
   const auto ask = [&](std::vector<RowRange> hidden, uint64_t visible, int parts, const std::vector<std::string>& want) {
-    session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = std::move(hidden)}}));
+    session.RegisterQuery("t", ScanInParts(session, path, std::move(hidden), 2000));
     for (const size_t contexts : {1, 4, 16}) {
       const auto table = session.Sql(sql).Collect({.max_contexts = contexts, .profile = true});
       CHECK(Rows(table) == want);
@@ -301,9 +312,9 @@ void FetchBetweenHiddenRows() {
     }
   };
   // Each part has a row to fetch, and hidden rows only between them.
-  ask({{1, 49999}, {50001, 120000}, {120001, 199000}}, 1004, 4, {row(0), row(49999), row(50000), row(120000), row(199999)});
+  ask({{1, 1999}, {2001, 4800}, {4801, 7000}}, 1004, 4, {row(0), row(1999), row(2000), row(4800), row(7999)});
   // One part has no row at all, so nobody reads it.
-  ask({{1, 50000}, {50001, 199000}}, 1002, 3, {row(0), row(50000), row(199999), row(199000), row(199001)});
+  ask({{1, 2000}, {2001, 7000}}, 1002, 3, {row(0), row(2000), row(7999), row(7000), row(7001)});
 }
 
 std::string fixtures;

@@ -115,6 +115,7 @@ Parquet also allows bounds outside the data:
 - Signed integers, dates, timestamps and decimals stored as integers also count without the
   marks if the old fields `min` and `max` name the same values, or are the only ones. Those
   are the extremes by definition. Older writers fill in both.
+- A row group with hidden rows never counts, because its statistics include these rows.
 - `FLOAT` and `DOUBLE` never count: statistics leave out NaN, which is the greatest value in
   Quixote, and may name either zero. `BOOLEAN` is read, too.
 
