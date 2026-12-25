@@ -20,9 +20,12 @@
 #include <pthread.h>
 #endif
 
+#include "large_pages.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
+constinit LargePageAccount large_page_account;
+
 namespace {
 
 #ifndef _WIN32
@@ -433,13 +436,12 @@ bool SystemGivesLargePagesOnRequest() noexcept {
 // most two pages and keeps the hint inside the charged capacity. If there are too few
 // free blocks of 2 MiB, only the first part of the array gets the hint. If the system does
 // not say how many there are, all of it does.
-void PreferLargePages([[maybe_unused]] MemoryLedger& ledger, [[maybe_unused]] void* ptr,
-                      [[maybe_unused]] std::size_t bytes) noexcept {
+void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t bytes) noexcept {
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
   if (bytes < kLargePagesFrom || !SystemGivesLargePagesOnRequest()) return;
   const auto first = NextLargePage(ptr), last = (reinterpret_cast<uintptr_t>(ptr) + bytes) & ~(kLargePage - 1);
   const int saved_errno = errno;
-  if (const auto length = ledger.large_pages.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX)))
+  if (const auto length = large_page_account.Take(ptr, last - first, FreeLargeBlocks().value_or(UINT64_MAX)))
     (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
   errno = saved_errno;
 #endif
@@ -450,9 +452,9 @@ void PreferLargePages([[maybe_unused]] MemoryLedger& ledger, [[maybe_unused]] vo
 // one can get its addresses. The large pages that it has stay. There is one call for each block that
 // asked: the system has a limit for the number of address ranges that differ in this, and every small
 // piece that goes back between blocks in use would be one more.
-void ForgetLargePages([[maybe_unused]] MemoryLedger& ledger, [[maybe_unused]] void* ptr) noexcept {
+void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
-  const auto length = ledger.large_pages.GiveBack(ptr);
+  const auto length = large_page_account.GiveBack(ptr);
   if (!length) return;
   const int saved_errno = errno;
   // No call only takes the hint back. This one forbids large pages, which is the same where the system
@@ -473,13 +475,13 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
     const auto block = pages->Allocate(bytes);
     if (block.data) {
       ledger.MakeRoom(working);
-      if (block.fresh && array) PreferLargePages(ledger, block.data, bytes);
+      if (block.fresh && array) PreferLargePages(block.data, bytes);
       return block.data;
     }
   }
   ledger.MakeRoom(working);
   auto* ptr = upstream.allocate(bytes, alignment);
-  if (array && plain) PreferLargePages(ledger, ptr, bytes);
+  if (array && plain) PreferLargePages(ptr, bytes);
   return ptr;
 }
 
@@ -487,7 +489,7 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
 // the caller then calls MakeRoom.
 bool FreeClaimed(MemoryLedger& ledger, std::pmr::memory_resource& upstream, void* ptr,
                  std::size_t bytes, std::size_t alignment) noexcept {
-  if (bytes >= kLargePagesFrom) ForgetLargePages(ledger, ptr);
+  if (bytes >= kLargePagesFrom) ForgetLargePages(ptr);
   auto* const pages = ledger.pages.get();
   const bool kept = pages && pages->Owns(ptr);
   if (kept) pages->Free(ptr, bytes);

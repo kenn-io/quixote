@@ -55,8 +55,8 @@ inline std::optional<uint64_t> FreeInLargeBlocks(std::string_view buddyinfo, uns
 // makes only those wait who ask.
 inline bool LargePagesOnRequest(std::string_view enabled) { return enabled.find("[madvise]") != enabled.npos; }
 
-// The large pages that a runtime has asked for and not given back. Memory leaves the free blocks only when
-// somebody touches it, which can be long after it was allocated. So all that a runtime has asked for has to fit
+// The large pages that a process has asked for and not given back. Memory leaves the free blocks only when
+// somebody touches it, which can be long after it was allocated. So all that a process has asked for has to fit
 // into the free blocks once more, whether it is touched by now or not. Another process does not see what this
 // one has asked for and not touched yet. So each takes at most half of the free blocks: two that start at the
 // same moment then have enough, and more than two can still have to wait.
@@ -107,4 +107,7 @@ class LargePageAccount {
   std::atomic<uint64_t> asked_{0};
 };
 static_assert(std::is_trivially_destructible_v<LargePageAccount>);
+
+// The one of this process. Runtimes share it, as they share the free blocks of the machine.
+extern constinit LargePageAccount large_page_account;
 }  // namespace quixote::detail

@@ -27,6 +27,7 @@
 #include "batches_source.h"
 #include "check.h"
 #include "keeps_memory.h"
+#include "large_pages.h"
 #include "memory.h"
 #include "page_heap.h"
 #include "quixote/error.h"
@@ -102,8 +103,8 @@ void AddressesForgetThatTheyAskedForLargePages() {
   CHECK(ledger->pages->Owns(block));
   if (!HasFlag(block + kArray / 2, "hg")) {  // Perhaps none are free now.
     if (::madvise(block, kArray, MADV_HUGEPAGE) != 0) return;  // This system has none at all.
-    (void)ledger->large_pages.GiveBack(block);
-    CHECK(ledger->large_pages.Take(block, kArray - 2 * MiB, UINT64_MAX) == kArray - 2 * MiB);
+    (void)large_page_account.GiveBack(block);
+    CHECK(large_page_account.Take(block, kArray - 2 * MiB, UINT64_MAX) == kArray - 2 * MiB);
   }
   std::array<void*, 16> pieces;  // Behind the array, where nobody has asked.
   for (auto& piece : pieces) piece = resource.allocate(kPiece, 64);

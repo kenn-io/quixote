@@ -16,7 +16,6 @@
 
 #include "quixote/memory.h"
 #include "quixote/error.h"
-#include "large_pages.h"
 #include "page_heap.h"
 
 namespace quixote::detail {
@@ -66,7 +65,6 @@ struct MemoryLedger {
   void NotifyRelease() noexcept;
   alignas(64) mutable std::mutex mutex;
   MemoryStats counters;
-  LargePageAccount large_pages;
   alignas(64) std::atomic<uint64_t> working_live{0};
   alignas(64) std::atomic<uint64_t> peak_working{0};
   alignas(64) std::atomic<uint64_t> metadata_logical{0};
