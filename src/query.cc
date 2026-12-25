@@ -437,10 +437,14 @@ Query Query::WindowJoin(Query right, std::vector<std::string> left_keys, std::ve
   const auto read = detail::QueryData::Derive(right.data_, [=](const detail::BoundPlan& plan) {
     return detail::BindRangeInputs(plan, right_keys, right_time, aggregates, range).plan;
   });
+  // The results come after the columns of the left rows. The join finds the least or greatest of nested values by keys.
+  detail::NestedKeys nested(data_->plan->schema.fields.size());
+  nested.insert(nested.end(), inputs.nested.begin(), inputs.nested.end());
   auto join = detail::BindWindowJoin({data_->input, data_->plan}, {read->input, read->plan}, std::move(left_keys),
                                      left_time, std::move(inputs));
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
+  if (std::ranges::any_of(nested, [](const auto& type) { return type.has_value(); })) *plan = detail::BindNestedValues(*plan, nested);
   return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, read));
 }
 Query Query::UnionAll(Query other) const {
