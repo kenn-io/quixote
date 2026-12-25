@@ -658,7 +658,10 @@ bool EvaluateChoice(const BoundExpr& expr, const Vector& left, const Vector& rig
     if constexpr (std::is_same_v<Lane, std::string_view>) result.strings = values.data();
     else result.values = reinterpret_cast<const std::byte*>(values.data());
   };
-  const auto narrow = [](const Vector& side) { return side.kind != Vector::Decimal128; };
+  // The second side of NULLIF can be a constant of more digits than the result has.
+  const auto narrow = [](const Vector& side) {
+    return side.kind == Vector::DecimalScalar ? static_cast<int64_t>(side.decimal) == side.decimal : side.kind != Vector::Decimal128;
+  };
   if (text) {
     run(out.strings);
   } else if (!decimal) {
