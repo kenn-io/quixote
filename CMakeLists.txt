@@ -81,7 +81,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src/memory.cc src/batch.cc src/nested.cc src/nested_key.cc src/nested_copy.cc src/decimal.cc src/host_defaults.cc src/runtime.cc
-  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/profile.cc src/profile_export.cc src/query.cc src/column_pruning.cc src/filter_pushdown.cc src/table_source.cc src/series.cc src/sql/series.cc src/shared_subplan.cc src/set_ops.cc src/pipeline.cc src/sort.cc src/spill.cc src/window.cc src/window_frame.cc src/quantile.cc src/collected.cc src/join.cc src/join_lookup.cc src/timeseries/series_index.cc src/timeseries/series_probe.cc src/timeseries/asof_join.cc src/timeseries/window_join.cc src/runtime_filter.cc src/swiss_table.cc
   src/time_format.cc src/sql/interval.cc src/sql/date_functions.cc
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc

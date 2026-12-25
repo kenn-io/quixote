@@ -163,16 +163,6 @@ std::vector<const BoundPlan*> FlattenStages(const BoundPlan& top) {
   return stages;
 }
 
-// SQL projects a temporary join key beside the original column. Both names
-// refer to the same input slot, even when only the original is selected.
-bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
-  if (column == key) return true;
-  if (Classify(plan) != StageKind::Project) return false;
-  const auto& value = *plan.values[column];
-  const auto& match = *plan.values[key];
-  return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
-}
-
 // An inner join emits only matched pairs. Gather a key once from the probe
 // and let the next stage read that slot under either name. This also lets a
 // later join's runtime filter reach the probe scan through a build key.
@@ -724,6 +714,14 @@ PrunedChild PruneChild(const JoinChild& child, const ColMask& out_needed, const 
   return {{std::move(pruned_input), std::move(prev_plan)}, std::move(prev_kept)};
 }
 }  // namespace
+
+bool IsKeyAlias(const BoundPlan& plan, size_t column, size_t key) {
+  if (column == key) return true;
+  if (Classify(plan) != StageKind::Project) return false;
+  const auto& value = *plan.values[column];
+  const auto& match = *plan.values[key];
+  return value.op == Op::Column && match.op == Op::Column && value.column == match.column;
+}
 
 void PruneColumns(JoinChild& root, std::vector<SharedProducer>& producers) {
   const bool host_tables = ReadsHostTable(*root.input) ||
