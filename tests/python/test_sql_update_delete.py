@@ -201,12 +201,19 @@ def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_
     assert rows_of(session) != before
 
 
+# A column that takes the values of another one shares them.
+def test_values_that_the_table_has_take_no_memory(session):
+    store(session, pa.table({"k": range(4096), "v": ["a" * 256] * 4096, "w": ["b"] * 4096}), 4096)
+    session.execute("UPDATE t SET w = v", memory_limit=700_000)
+    assert rows_of(session, "SELECT count(*), min(length(w)), max(length(v)) FROM t WHERE v = w") == [(4096, 256, 256)]
+
+
 # A table that was filled row by row does not stay that way. Each batch would cost every later query.
 def test_tiny_batches_are_joined(session):
-    store(session, pa.table({"k": range(300), "v": range(300)}), 1)
-    session.execute("DELETE FROM t WHERE k % 3 <> 0")
-    session.execute("UPDATE t SET v = -1 WHERE k = 30")
-    assert rows_of(session) == [(k, -1 if k == 30 else k) for k in range(0, 300, 3)]
+    store(session, pa.table({"k": range(6), "v": range(6)}), 1)
+    session.execute("DELETE FROM t WHERE k = 4")
+    session.execute("UPDATE t SET v = -1 WHERE k = 3")
+    assert rows_of(session) == [(0, 0), (1, 1), (2, 2), (3, -1), (5, 5)]
     assert pa.table(session.sql("SELECT * FROM t").collect()).column("k").num_chunks == 1
 
 

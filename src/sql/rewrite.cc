@@ -8,6 +8,7 @@
 #include <numeric>
 #include <ranges>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 
@@ -345,8 +346,18 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
   // The changes are still there while the new batches are made. New rows alone need no copy.
   uint64_t taken = 0;
   if (copies) {
-    for (const auto& batch : added)
-      taken += bytes(changes.rows.schema(), batch, 0, batch.num_rows()) + changes.rows.schema().fields.size() * sizeof(Column);
+    // Values that the table has already, as after SET a = b, take no memory of their own.
+    std::unordered_set<const std::byte*> stored{nullptr};
+    for (const auto& batch : old)
+      for (const auto& column : detail::Columns(batch)) stored.insert(column.values.data());
+    const auto& fields = changes.rows.schema().fields;
+    for (const auto& batch : added) {
+      const auto columns = detail::Columns(batch);
+      for (size_t c = 0; c < fields.size(); ++c) {
+        const bool shared = !fields[c].type.is_nested() && stored.contains(columns[c].values.data());
+        taken += sizeof(Column) + (shared ? 0 : detail::ColumnRangeBytes(fields[c].type, columns[c], 0, batch.num_rows()));
+      }
+    }
   }
   const NewVersion version(table, changes);
   auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
