@@ -235,8 +235,8 @@ void SetArgs(ExprAst& expr, auto&&... operands) {
 
 class Parser {
  public:
-  Parser(std::string_view source, std::vector<Token> tokens)
-      : source_(source), tokens_(std::move(tokens)) {}
+  Parser(std::string_view source, std::vector<Token> tokens, HostAggregateNames host_aggregates)
+      : source_(source), tokens_(std::move(tokens)), host_aggregates_(std::move(host_aggregates)) {}
 
   std::vector<StatementAst> ParseAll() {
     std::vector<StatementAst> stmts;
@@ -2535,6 +2535,7 @@ class Parser {
     call.kind = ExprKind::Call;
     call.pos = p;
     call.text = std::move(fn);
+    call.host_aggregate = host_aggregates_ && host_aggregates_(detail::FoldAscii(call.text));
     std::optional<Position> nulls_pos;  // of IGNORE NULLS or RESPECT NULLS
     if (call.text == "substring" || call.text == "substr") {
       auto s = ParseExpr();
@@ -2634,7 +2635,7 @@ class Parser {
     }
     if (!call.order_flags.empty()) {
       if (call.window) Fail(p, "ORDER BY among the arguments of a window function is not supported", ErrorCode::NotImplemented);
-      if (!IsAggregateName(call.text)) Fail(p, "ORDER BY among the arguments of " + call.text + ", which is not an aggregate");
+      if (!call.host_aggregate && !IsAggregateName(call.text)) Fail(p, "ORDER BY among the arguments of " + call.text + ", which is not an aggregate");
     }
     if (nulls_pos && !call.window) Fail(*nulls_pos, "IGNORE NULLS and RESPECT NULLS require an OVER clause");
     if (call.text == "date_add" && call.args.size() == 2 && !call.flag && !call.filter && !call.window)
@@ -2748,6 +2749,7 @@ class Parser {
 
   std::string_view source_;
   std::vector<Token> tokens_;
+  HostAggregateNames host_aggregates_;
   size_t pos_ = 0;
   size_t depth_ = 0;
   size_t param_count_ = 0;
@@ -2865,13 +2867,13 @@ ExprAst CombineTerms(std::string_view op, std::vector<ExprAst> terms) {
   return combine(combine, 0, terms.size());
 }
 
-StatementAst ParseStatement(std::string_view sql) {
-  Parser parser(sql, Tokenize(sql));
+StatementAst ParseStatement(std::string_view sql, HostAggregateNames host_aggregates) {
+  Parser parser(sql, Tokenize(sql), std::move(host_aggregates));
   return parser.ParseSingle();
 }
 
-std::vector<StatementAst> ParseScript(std::string_view script) {
-  Parser parser(script, Tokenize(script));
+std::vector<StatementAst> ParseScript(std::string_view script, HostAggregateNames host_aggregates) {
+  Parser parser(script, Tokenize(script), std::move(host_aggregates));
   return parser.ParseAll();
 }
 

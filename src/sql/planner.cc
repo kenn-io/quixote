@@ -557,7 +557,7 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
 
   auto& parsed = st.parsed_views[{is_temp, detail::FoldAscii(obj.catalog), detail::FoldAscii(obj.schema),
                                   detail::FoldAscii(obj.name)}];
-  if (!parsed) parsed = std::make_shared<const ParsedView>(v.sql);
+  if (!parsed) parsed = std::make_shared<const ParsedView>(v.sql, NamesOf(st.catalog.aggregates));
   if (!std::holds_alternative<QueryAst>(parsed->statement.body)) {
     Fail(pos, "view '" + obj.name + "' does not contain a query");
   }
@@ -3105,8 +3105,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         return;
       }
       if (ast.kind == ExprKind::Call && !ast.window) {
-        const auto fn = detail::FoldAscii(ast.text);
-        if (IsAggregateName(fn)) {
+        if (IsAggregateCall(ast)) {
           (void)BindExpr(st, ast, rel.columns, &genv);
           return;
         }
@@ -3133,7 +3132,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         }
         if (ast.kind == ExprKind::Call && !ast.window) {
           const auto fn = detail::FoldAscii(ast.text);
-          if (IsAggregateName(fn)) {
+          if (IsAggregateCall(ast)) {
             return;
           }
           if (fn == "grouping") {
@@ -3202,6 +3201,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count,
                            true, a.untyped_null, a.untyped_params});
     }
+    const bool calls_host = std::ranges::any_of(genv.aggs, &AggBinding::host);
+    if (rows && resolved_group_by.empty()) RefuseCorrelated(genv);
     const bool has_distinct_agg = std::any_of(gb_aggs.begin(), gb_aggs.end(), [](const Expr& e) {
       const auto is_distinct = [](detail::Op op) {
         return op == detail::Op::CountDistinct || op == detail::Op::SumDistinct || op == detail::Op::AvgDistinct;
@@ -3251,9 +3252,9 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         branches.push_back(branch.Select(std::move(proj)));
       }
       rel.query = detail::UnionAllInOrder(branches);
-    } else if (auto below = rows ? std::nullopt : GroupBelowOuterJoin(rel, genv)) {
+    } else if (auto below = rows || calls_host ? std::nullopt : GroupBelowOuterJoin(rel, genv)) {
       rel.query = std::move(*below);
-    } else if (auto below = rows ? std::nullopt : GroupBelowKeyJoins(st, rel, resolved_group_by, genv,
+    } else if (auto below = rows || calls_host ? std::nullopt : GroupBelowKeyJoins(st, rel, resolved_group_by, genv,
                                                order_by.empty() ? 0 : limit.value_or(0), late_lookup)) {
       rel.query = std::move(*below);
     } else if (gb_keys.empty() && !has_distinct_agg) {
@@ -3369,7 +3370,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
             return typed_zero;
           }
         }
-        if (IsAggregateName(fn)) {
+        if (IsAggregateCall(ast)) {
           auto bv = BindExpr(st, ast, pre_cols, &genv);
           const std::string phys = detail::ExprAccess::Get(bv.expr).name;
           ExprAst col;
@@ -4425,10 +4426,14 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
   });
 }
 
+static HostAggregateNames HostAggregatesOf(const Session& session) {
+  return NamesOf(detail::CatalogAccess::Get(session)->Aggregates());
+}
+
 Query PlanText(const Session& session, std::string_view text, const std::map<std::string, Query>& tables,
                const TableResolver& resolver) {
   return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
-    return PlanAs(statement, session, ParseStatement(text), tables, {}, resolver, std::nullopt);
+    return PlanAs(statement, session, ParseStatement(text, HostAggregatesOf(session)), tables, {}, resolver, std::nullopt);
   });
 }
 
@@ -5305,7 +5310,7 @@ SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const 
   // Each statement is one of its own. This one stands for all from the start, so that a cancel before the first
   // one or between two of them counts.
   const detail::ActiveStatement script(session);
-  const auto statements = ParseScript(text);
+  const auto statements = ParseScript(text, HostAggregatesOf(session));
   if (statements.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
   SqlExecutionResult last;
   for (const auto& statement : statements)

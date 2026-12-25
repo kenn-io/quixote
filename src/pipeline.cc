@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "set_ops.h"
 #include "window.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "sort.h"
 #include "timeseries/asof_join.h"
@@ -1176,7 +1177,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (next.summary) {
         AddSummary(local, *next.summary, next.rows);
         // In a profile it makes no difference that nobody read them.
-        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
         if (output_->op) output_->op->Input(next.rows);
       }
       if (next.status == ScanStatus::Skipped) {
@@ -4291,9 +4292,9 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 }
 
 // What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
-static std::vector<SummaryNeed> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
-  if (!plan.aggregate || !plan.keys.empty() || !plan.predicates.empty() || projection.filtering ||
-      projection.outputs.empty() || !projection.byte_lengths.empty()) return {};
+static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
+  if (!plan.aggregate || !plan.keys.empty() || (projection.outputs.empty() && plan.predicates.empty()) ||
+      !projection.byte_lengths.empty()) return {};
   std::vector<SummaryNeed> needs(projection.outputs.size());
   for (const auto& value : plan.values) {
     if (value->op == Op::CountRows) continue;
@@ -4312,6 +4313,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
+  if (plan->host_groups) return MakeHostGroupPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
@@ -4467,7 +4469,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     }
     const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
         !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
-        plan->aggregate ? "GroupBy" : "Project";
+        plan->aggregate || plan->host_groups ? "GroupBy" : "Project";
     std::string detail;
     if (plan->call) detail = plan->call->function->name;
     else for (const auto& field : plan->schema.fields) {
@@ -5540,10 +5542,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
     stage_stops.push_back(stops);
-    if (stage->aggregate || stage->single_row || !stage->order.empty()) stops = false;
+    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty()) stops = false;
     else if (stage->row_limit) stops = true;
-    if (stage->row_limit || stage->single_row || stage->ExtendsRows() || !stage->order.empty()) ordered = true;
-    else if (stage->aggregate) ordered = false;
+    if (stage->aggregate || stage->host_groups) ordered = false;
+    if (stage->row_limit || stage->single_row || stage->window || stage->call || !stage->order.empty()) ordered = true;
   }
   const auto begin = stages.size();
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
@@ -5751,7 +5753,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
-      destination->accepts_gathered = next != plans.rend() && (*next)->aggregate;
+      destination->accepts_gathered = next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
@@ -5766,12 +5768,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (stage->ExtendsRows() && contexts > 1 && limit / contexts >= (64U << 20)) {
+      if ((stage->window || stage->call) && contexts > 1 && limit / contexts >= (64U << 20)) {
         // Overlap sorted input with window evaluation while Sort retains its index,
         // and have the next rows ready when a call returns.
         input->channel->max_buffered = 2;
         input->channel->max_buffered_rows = 2 * 32768;
-      } else if (!stage->ExtendsRows() && !stage->single_row &&
+      } else if (!stage->window && !stage->call && !stage->single_row &&
                  contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
