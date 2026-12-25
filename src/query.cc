@@ -438,6 +438,12 @@ void PlanText::Write(const Part& part) {
       text_ += " -> call " + stage.call->function->name;
       continue;
     }
+    if (stage.host_groups) {
+      text_ += " -> group by host [";
+      for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) text_ += (i ? ", " : "") + stage.schema.fields[i].name;
+      text_ += "]";
+      continue;
+    }
     if (stage.single_row) {
       text_ += " -> single row";
       continue;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "set_ops.h"
 #include "window.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "sort.h"
 #include "timeseries/asof_join.h"
@@ -4187,6 +4188,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
+  if (plan->host_groups) return MakeHostGroupPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
@@ -4342,7 +4344,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     }
     const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
         !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
-        plan->aggregate ? "GroupBy" : "Project";
+        plan->aggregate || plan->host_groups ? "GroupBy" : "Project";
     std::string detail;
     if (plan->call) detail = plan->call->function->name;
     else for (const auto& field : plan->schema.fields) {
@@ -5275,8 +5277,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<bool> stage_order;
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
-    if (stage->row_limit || stage->single_row || stage->ExtendsRows() || !stage->order.empty()) ordered = true;
-    else if (stage->aggregate) ordered = false;
+    if (stage->aggregate || stage->host_groups) ordered = false;
+    if (stage->row_limit || stage->single_row || stage->window || stage->call || !stage->order.empty()) ordered = true;
   }
   const auto begin = stages.size();
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
@@ -5469,7 +5471,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
-      destination->accepts_gathered = next != plans.rend() && (*next)->aggregate;
+      destination->accepts_gathered = next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
       // A multi-context scan feeding a sort or top-K directly can deliver
@@ -5483,12 +5485,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (stage->ExtendsRows() && contexts > 1 && limit / contexts >= (64U << 20)) {
+      if ((stage->window || stage->call) && contexts > 1 && limit / contexts >= (64U << 20)) {
         // Overlap sorted input with window evaluation while Sort retains its index,
         // and have the next rows ready when a call returns.
         input->channel->max_buffered = 2;
         input->channel->max_buffered_rows = 2 * 32768;
-      } else if (!stage->ExtendsRows() && !stage->single_row &&
+      } else if (!stage->window && !stage->call && !stage->single_row &&
                  contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;

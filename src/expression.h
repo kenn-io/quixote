@@ -170,6 +170,7 @@ enum class Op {
   QuantileDisc,
   StringAgg,
   ListAgg,
+  CallAggregate,  // of a function of the host. Only as a whole value of a grouping.
   RowNumber,
   Rank,
   DenseRank,
@@ -289,6 +290,7 @@ struct InList {
   bool has_null = false;
   bool operator==(const InList&) const = default;
 };
+struct HostAggregate;
 struct ExprNode {
   Op op;
   std::string name;
@@ -300,6 +302,7 @@ struct ExprNode {
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
+  std::shared_ptr<const HostAggregate> host;
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
@@ -336,6 +339,9 @@ struct ExprAccess {
                          std::vector<OrderKey> ties = {});
   // A statistic of the rows where `y`, `x` and any condition are present and true.
   static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
+  // A call of an aggregate function of the host, over the rows where `condition`, if any, is true.
+  static Expr CallAggregate(std::shared_ptr<const HostAggregate> aggregate, std::vector<Expr> arguments,
+                            std::optional<Expr> condition = {});
 };
 struct RegexProgram;
 class TimeFormat;
@@ -399,6 +405,7 @@ inline Int128 LiteralNumber(const BoundExpr& literal) {
 }
 struct WindowPlan;
 struct CallPlan;
+struct HostGroupPlan;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -414,9 +421,10 @@ struct BoundPlan {
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
   std::shared_ptr<const CallPlan> call;
-  // Whether the stage adds columns that depend on more than an expression: on the other rows,
+  std::shared_ptr<const HostGroupPlan> host_groups;  // The stage groups its rows, but `aggregate` is not set.
+  // Whether the stage computes columns that depend on more than an expression: on the other rows,
   // or on the host. Nothing may move across it, and running it twice is not the same as once.
-  bool ExtendsRows() const { return window || call; }
+  bool ExtendsRows() const { return window || call || host_groups; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
   // How many of the last columns no expression finds by their name.

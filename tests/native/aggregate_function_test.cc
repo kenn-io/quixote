@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: MIT
+// Session::RegisterAggregate: SQL calls an aggregate function whose states the host defines.
+//
+// The host function here does what the built-in sum() does. So a statement with `@(` for the function name
+// runs both ways and has to give the same rows.
+#include <algorithm>
+#include <atomic>
+#include <functional>
+#include <iostream>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "array_fixture.h"
+#include "host_aggregate.h"
+#include "query.h"
+#include "quixote/aggregate_function.h"
+#include "quixote/error.h"
+#include "quixote/interchange.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "runtime.h"
+#include "runtime_factory.h"
+
+using namespace quixote;
+
+namespace {
+using Cells = std::vector<Cell>;
+using Rows = std::vector<Cells>;
+const Schema kInput{{{"id", Type::Int64, false, {}}, {"x", Type::Int64, true, {}}, {"g", Type::Int64, true, {}}}, {}};
+const Schema kResult{{{"result", Type::Int64, true, {}}}, {}};
+
+// What the host has been asked, over all queries.
+struct Host {
+  std::atomic<int64_t> living{0}, updates{0}, merges{0}, finishes{0}, largest_merge{0};
+  // Called at the start of a function, with its name. A test can throw or cancel there.
+  std::function<void(const std::string&)> on_call;
+  void Call(const std::string& name) const { if (on_call) on_call(name); }
+};
+
+// Keeps every value, in memory that counts, and adds them up at the end.
+struct Values64 {
+  Values64(Host& host, std::pmr::memory_resource* memory) : host(host), values(memory) { ++host.living; }
+  Values64(const Values64&) = delete;  // Quixote never moves a state.
+  ~Values64() { --host.living; }
+  // Marks the state as used for the length of a call.
+  struct Use {
+    explicit Use(const Values64& state) : state(state) {
+      if (state.busy.exchange(true)) throw std::logic_error("two threads use one state");
+    }
+    ~Use() { state.busy = false; }
+    const Values64& state;
+  };
+  Host& host;
+  std::pmr::vector<int64_t> values;
+  mutable std::atomic<bool> busy{false};
+};
+
+Aggregate<Values64> Summing(Host& host) {
+  return {
+      .arguments = {Type::Int64},
+      .result = Type::Int64,
+      .create = [&host](const AggregateRequest& request) {
+        host.Call("create");
+        return Values64(host, request.memory);
+      },
+      .update = [&host](const Batch& arguments, AggregateStates<Values64> states) {
+        host.Call("update");
+        ++host.updates;
+        const auto cells = Values(Table::FromBatches(arguments.schema(), {arguments}));
+        if (cells.empty() || cells.size() != states.size()) throw std::logic_error("not one state for each row");
+        for (size_t i = 0; i < cells.size(); ++i) {
+          const Values64::Use use(states[i]);
+          if (cells[i]) states[i].values.push_back(*cells[i]);
+        }
+      },
+      .merge = [&host](AggregateStates<Values64> from, AggregateStates<Values64> into) {
+        host.Call("merge");
+        ++host.merges;
+        host.largest_merge = std::max<int64_t>(host.largest_merge, from.size());
+        if (from.size() != into.size()) throw std::logic_error("not a target for each source");
+        // Holds all of them at once, so none may be here twice.
+        std::list<Values64::Use> uses;
+        for (size_t i = 0; i < from.size(); ++i) {
+          uses.emplace_back(from[i]);
+          uses.emplace_back(into[i]);
+          into[i].values.insert(into[i].values.end(), from[i].values.begin(), from[i].values.end());
+          from[i].values.clear();
+        }
+      },
+      .finish = [&host](AggregateStates<const Values64> states) {
+        host.Call("finish");
+        ++host.finishes;
+        Cells sums;
+        for (size_t i = 0; i < states.size(); ++i) {
+          const Values64::Use use(states[i]);
+          const auto& values = states[i].values;
+          sums.push_back(values.empty() ? Cell{} : std::accumulate(values.begin(), values.end(), int64_t{0}));
+        }
+        return FixtureBatch(kResult, {sums});
+      },
+  };
+}
+
+std::string With(std::string sql, const std::string& function) {
+  for (size_t at; (at = sql.find("@(")) != std::string::npos;) sql.replace(at, 1, function);
+  return sql;
+}
+
+// Rows in the order of the result, or sorted. Text and nested columns are compared through SQL casts.
+Rows Read(const Table& table, bool ordered) {
+  Rows rows(table.num_rows());
+  for (size_t c = 0; c < table.schema().fields.size(); ++c) {
+    const auto values = Values(table, c);
+    for (size_t r = 0; r < rows.size(); ++r) rows[r].push_back(values[r]);
+  }
+  if (!ordered) std::ranges::sort(rows);
+  return rows;
+}
+
+// Six thousand rows in uneven batches. `g` has 97 values and some nulls, `x` is null in every fifth row, and
+// all rows of the groups 5 and 6 have no value.
+Table Input(int64_t rows = 6000) {
+  std::vector<Batch> batches;
+  for (int64_t begin = 0, size = 1; begin < rows; begin += size, size = size * 3 % 1000 + 1) {
+    std::vector<Cells> columns(3);
+    for (int64_t id = begin; id < std::min(rows, begin + size); ++id) {
+      const Cell g = id % 31 == 0 ? Cell{} : Cell{id * 7 % 97};
+      columns[0].push_back(id);
+      columns[1].push_back(id % 5 == 0 || (g && (*g == 5 || *g == 6)) ? Cell{} : Cell{id % 1000 - 300});
+      columns[2].push_back(g);
+    }
+    batches.push_back(FixtureBatch(kInput, columns));
+  }
+  return Table::FromBatches(kInput, std::move(batches));
+}
+
+struct Fixture {
+  explicit Fixture(uint64_t memory = 64 << 20, size_t threads = 4)
+      : runtime(MakeTestRuntime({threads, 2, 4 * memory})), session(runtime, memory) {
+    session.RegisterTable("t", Input());
+    session.RegisterTable("none", Table::FromBatches(kInput, {}));
+    session.RegisterAggregate("acme_sum", Summing(host));
+  }
+  ~Fixture() { detail::host_group_settings = {}; }
+  Table Run(const std::string& sql, size_t contexts = 4) { return session.Sql(sql).Collect({.max_contexts = contexts}); }
+  // No state is left, and no memory of a query.
+  void CheckEmpty() {
+    CHECK(host.living == 0);
+    CHECK(runtime->stats().working_live_bytes == 0);
+  }
+  Host host;
+  std::shared_ptr<Runtime> runtime;
+  Session session;
+};
+
+template <class Fn>
+std::string ErrorOf(Fn&& fn, ErrorCode code) {
+  try {
+    fn();
+  } catch (const EngineError& error) {
+    if (error.code() != code) throw std::runtime_error(std::string("another kind of error: ") + error.what());
+    return error.what();
+  }
+  throw std::runtime_error("expected an error");
+}
+bool Has(const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; }
+
+void SameAsSum() {
+  Fixture f;
+  struct Statement { const char* sql; bool ordered = false; };
+  const std::vector<Statement> statements{
+      {"SELECT g, @(x) FROM t GROUP BY g"},
+      {"SELECT @(x), g, count(*), count(x), min(x), @(id) FROM t GROUP BY g"},
+      {"SELECT g % 3, id % 2, @(x), avg(x) FROM t GROUP BY 1, 2"},
+      {"SELECT @(x) FROM t GROUP BY 'k' || g, g % 2"},
+      {"SELECT @(id) FROM t GROUP BY id"},
+      {"SELECT @(x + 1) + 1, @(x + 1) * 2 FROM t GROUP BY struct_pack(a := g, b := id % 2)"},
+      {"SELECT g, @(x) FILTER (WHERE x > 0), @(x) FILTER (WHERE g = 5), @(x) FROM t GROUP BY g"},
+      {"SELECT g, @(CAST('1' || CASE WHEN x > 0 THEN '' ELSE 'z' END AS BIGINT)) FILTER (WHERE x > 0) FROM t GROUP BY g"},
+      {"SELECT g, @(x) FROM t GROUP BY g HAVING @(x) > 100 ORDER BY @(x) DESC, g LIMIT 7", true},
+      {"SELECT g, @(x), length(list(x)), median(x) FROM t GROUP BY g"},
+      {"SELECT g % 3, id % 2, @(x) FROM t GROUP BY ROLLUP (g % 3, id % 2)"},
+      {"SELECT g % 3, id % 2, @(x), grouping(g % 3) FROM t GROUP BY GROUPING SETS ((1), (2), ())"},
+      {"SELECT @(x) FROM t"},
+      {"SELECT @(x), count(*) FROM t WHERE x > 10000"},
+      {"SELECT @(x), count(*), max(g) FROM none"},
+      {"SELECT g, @(x) FROM none GROUP BY g"},
+      {"SELECT @(x) FILTER (WHERE false) FROM t"},
+      {"SELECT count(*), sum(s) FROM (SELECT g, @(x) AS s FROM t GROUP BY g)"},
+      {"WITH s AS (SELECT g, @(x) AS v FROM t GROUP BY g) SELECT a.g, a.v, b.v FROM s a JOIN s b ON a.g = b.g + 1"},
+      {"SELECT @(x) FROM t UNION ALL SELECT @(id) FROM t"},
+      {"SELECT g, @(x) - (SELECT @(x) FROM t) FROM t GROUP BY g"},
+      {"SELECT t.g, @(u.x) FROM t JOIN t u ON t.id = u.g GROUP BY t.g"},
+      {"SELECT DISTINCT @(x) > 0 FROM t GROUP BY g"},
+      {"SELECT g, rank() OVER (ORDER BY @(x)) FROM t GROUP BY g"},
+      {"SELECT @(DISTINCT_X.x) FROM (SELECT DISTINCT x FROM t) DISTINCT_X"},
+  };
+  for (const auto& [sql, ordered] : statements) {
+    const auto expected = Read(f.Run(With(sql, "sum")), ordered);
+    for (const size_t contexts : {1, 4}) {
+      for (const int pairs : {0, 1, -1}) {
+        for (const uint64_t rows : {0, 100}) {
+          detail::host_group_settings = {.batch_rows = rows, .result_bytes = rows, .merge_in_pairs = pairs};
+          const auto found = Read(f.Run(With(sql, "acme_sum"), contexts), ordered);
+          if (found != expected)
+            throw std::runtime_error(std::string("other rows: ") + sql + ", contexts " + std::to_string(contexts) +
+                                     ", pairs " + std::to_string(pairs));
+        }
+      }
+    }
+  }
+  f.CheckEmpty();
+}
+
+// Whether several threads group rows depends on the machine. So here no thread goes on with its second batch
+// before another one has had its first. (Not with the first: a thread wakes the others only after that.) A
+// scan combines small batches, so this needs more rows than one batch can have.
+void StatesAreMerged() {
+  for (const int pairs : {1, -1}) {
+    Fixture f;
+    f.session.RegisterTable("many", Input(100000));
+    detail::host_group_settings = {.merge_in_pairs = pairs};
+    std::mutex mutex;
+    std::map<std::thread::id, int> updates;
+    f.host.on_call = [&](const std::string& name) {
+      if (name != "update") return;
+      std::unique_lock lock(mutex);
+      const bool second = ++updates[std::this_thread::get_id()] == 2;
+      while (second && updates.size() < 2) {
+        lock.unlock();
+        std::this_thread::yield();
+        lock.lock();
+      }
+    };
+    const auto expected = Read(f.Run("SELECT g, sum(x) FROM many GROUP BY g"), false);
+    CHECK(Read(f.Run("SELECT g, acme_sum(x) FROM many GROUP BY g"), false) == expected);
+    CHECK(f.host.merges > 0);
+    CHECK((f.host.largest_merge > 1) == (pairs < 0));
+    f.host.on_call = {};
+    f.CheckEmpty();
+  }
+}
+
+struct HostError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+// An exception in any call reaches the caller as it is, and nothing is left behind.
+void ErrorsOfTheHost() {
+  for (const std::string where : {"create", "update", "merge", "finish"}) {
+    for (const int after : {0, 1, 5}) {
+      for (const int pairs : {1, -1}) {
+        Fixture f;
+        detail::host_group_settings = {.batch_rows = 50, .result_bytes = 1, .merge_in_pairs = pairs};
+        std::atomic<int> calls{0};
+        f.host.on_call = [&](const std::string& name) {
+          if (name == where && calls++ == after) throw HostError(name + " broke");
+        };
+        std::string found;
+        try {
+          (void)f.Run("SELECT g, acme_sum(x), acme_sum(id), count(*) FROM t GROUP BY g");
+        } catch (const HostError& error) {
+          found = error.what();
+        }
+        // One thread can have had all the rows, and then there is nothing to merge.
+        if (where != "merge" || calls > after) CHECK(found == where + " broke");
+        f.host.on_call = {};
+        f.CheckEmpty();
+        CHECK(f.Run("SELECT acme_sum(x) FROM t").num_rows() == 1);
+      }
+    }
+  }
+}
+
+// A stream that has delivered some groups must not end like a complete one.
+void LateErrorInAStream() {
+  Fixture f;
+  detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = 1};
+  std::atomic<int> finishes{0};
+  f.host.on_call = [&](const std::string& name) {
+    if (name == "finish" && ++finishes == 20) throw HostError("late");
+  };
+  auto stream = f.session.Sql("SELECT id, acme_sum(x) FROM t GROUP BY id").Stream();
+  uint64_t rows = 0;
+  bool failed = false;
+  try {
+    while (auto batch = stream.Next()) rows += batch->num_rows();
+  } catch (const HostError&) {
+    failed = true;
+  }
+  CHECK(failed && rows < 6000);
+}
+
+void CancelInEachCall() {
+  for (const std::string where : {"create", "update", "merge", "finish"}) {
+    Fixture f;
+    detail::host_group_settings = {.batch_rows = 50, .result_bytes = 1, .merge_in_pairs = -1};
+    std::atomic<bool> reached{false};
+    f.host.on_call = [&](const std::string& name) {
+      if (name == where && !reached.exchange(true)) f.session.Cancel();
+    };
+    try {
+      (void)f.Run("SELECT g, acme_sum(x) FROM t GROUP BY g");
+      CHECK(!reached);  // Only a merge can be left out.
+    } catch (const EngineError& error) {
+      CHECK(error.code() == ErrorCode::Cancelled);
+    }
+    f.host.on_call = {};
+    f.CheckEmpty();
+  }
+}
+
+// A LIMIT ends the query while there are groups that nobody has asked for.
+void StopsEarly() {
+  Fixture f;
+  detail::host_group_settings = {.result_bytes = 1};
+  CHECK(f.Run("SELECT id, acme_sum(x) FROM t GROUP BY id LIMIT 3").num_rows() == 3);
+  f.CheckEmpty();
+  CHECK(f.host.finishes < 6000);
+}
+
+void MemoryLimit() {
+  Fixture f(1 << 20);
+  f.session.RegisterAggregate("acme_big", Aggregate<std::pmr::vector<char>>{
+      .arguments = {Type::Int64},
+      .result = Type::Int64,
+      .create = [](const AggregateRequest& request) { return std::pmr::vector<char>(4000, request.memory); },
+      .update = [](const Batch&, AggregateStates<std::pmr::vector<char>>) {},
+      .merge = [](auto, auto) {},
+      .finish = [](AggregateStates<const std::pmr::vector<char>> states) {
+        return FixtureBatch(kResult, {Cells(states.size(), 1)});
+      },
+  });
+  // Ten groups fit, and six thousand do not.
+  CHECK(f.Run("SELECT id % 10, acme_big(x) FROM t GROUP BY 1").num_rows() == 10);
+  const auto error = ErrorOf([&] { (void)f.Run("SELECT id, acme_big(x) FROM t GROUP BY id"); }, ErrorCode::ResourceLimit);
+  CHECK(Has(error, "the states of aggregate function 'acme_big' stay in memory"));
+  CHECK(f.runtime->stats().working_live_bytes == 0);
+}
+
+// One text column in Arrow's C layout, which owns its memory until Quixote releases it.
+struct Texts {
+  explicit Texts(size_t rows, size_t length) : ends(rows + 1), bytes(rows * length, 'x') {
+    for (size_t r = 0; r <= rows; ++r) ends[r] = static_cast<int32_t>(r * length);
+  }
+  std::vector<int32_t> ends;
+  std::string bytes;
+  const void* buffers[3]{};
+  const void* no_nulls = nullptr;
+  ArrowArray column{};
+  ArrowArray* columns[1]{&column};
+};
+Batch TextResult(size_t rows, size_t length) {
+  auto* texts = new Texts(rows, length);
+  texts->buffers[1] = texts->ends.data();
+  texts->buffers[2] = texts->bytes.data();
+  texts->column.length = static_cast<int64_t>(rows);
+  texts->column.n_buffers = 3;
+  texts->column.buffers = texts->buffers;
+  texts->column.release = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowArray array{};
+  array.length = static_cast<int64_t>(rows);
+  array.n_buffers = 1;
+  array.buffers = &texts->no_nulls;
+  array.n_children = 1;
+  array.children = texts->columns;
+  array.private_data = texts;
+  array.release = [](ArrowArray* a) {
+    delete static_cast<Texts*>(a->private_data);
+    a->release = nullptr;
+  };
+  ArrowSchema column{}, schema{};
+  ArrowSchema* fields[1]{&column};
+  column.format = "u";
+  column.name = "r";
+  column.release = [](ArrowSchema* s) { s->release = nullptr; };
+  schema.format = "+s";
+  schema.name = "";
+  schema.n_children = 1;
+  schema.children = fields;
+  schema.release = [](ArrowSchema* s) { s->release = nullptr; };
+  return ImportArray(&schema, &array);
+}
+
+// When the copy of a result does not fit, Quixote asks for fewer groups at a time, and for some of them again.
+// An error of the host is final, also one about memory.
+void ResultsAreAskedForAgain() {
+  Fixture f(3 << 20);
+  std::atomic<size_t> asked{0}, most{0};
+  auto text = Aggregate<int>{
+      .arguments = {Type::Int64},
+      .result = Type::Utf8,
+      .create = [](const AggregateRequest&) { return 0; },
+      .update = [](const Batch&, AggregateStates<int>) {},
+      .merge = [](auto, auto) {},
+      .finish = [&](AggregateStates<const int> states) {
+        asked += states.size();
+        most = std::max(most.load(), states.size());
+        return TextResult(states.size(), 10000);
+      },
+  };
+  f.session.RegisterAggregate("acme_text", text);
+  detail::host_group_settings = {.result_bytes = 1 << 30, .merge_in_pairs = 1};
+  const auto rows = f.Run("SELECT count(*), sum(length(r)) FROM (SELECT id % 1000, acme_text(x) AS r FROM t GROUP BY 1)", 1);
+  CHECK(Read(rows, true) == (Rows{{1000, 10000000}}));
+  CHECK(asked > 1000 && most > 100);
+
+  std::atomic<int> refused{0};
+  text.finish = [&](AggregateStates<const int>) -> Batch {
+    ++refused;
+    throw EngineError(ErrorCode::ResourceLimit, "the host has no room");
+  };
+  f.session.RegisterAggregate("acme_text", text);
+  CHECK(ErrorOf([&] { (void)f.Run("SELECT acme_text(x) FROM t GROUP BY g", 1); }, ErrorCode::ResourceLimit) ==
+        "the host has no room");
+  CHECK(refused == 1);
+}
+
+void WrongResults() {
+  Fixture f;
+  const auto returns = [&](Batch batch) {
+    auto aggregate = Summing(f.host);
+    aggregate.finish = [batch](auto) { return batch; };
+    f.session.RegisterAggregate("acme_wrong", std::move(aggregate));
+    return [&f] { (void)f.Run("SELECT acme_wrong(x) FROM t"); };
+  };
+  CHECK(Has(ErrorOf(returns(FixtureBatch(kResult, {{1, 2}})), ErrorCode::Invalid), "2 rows for 1 groups"));
+  CHECK(Has(ErrorOf(returns(FixtureBatch(kInput, {{1}, {1}, {1}})), ErrorCode::Type), "3 columns instead of one"));
+  const Schema text{{{"r", Type::Float64, true, {}}}, {}};
+  CHECK(Has(ErrorOf(returns(FixtureBatch(text, {{1}})), ErrorCode::Type), "instead of"));
+}
+
+void Names() {
+  Fixture f;
+  const auto add = [&](const std::string& name) { f.session.RegisterAggregate(name, Summing(f.host)); };
+  const auto scalar = [&](const std::string& name) {
+    f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] { return std::shared_ptr<FunctionEvaluator>(); });
+  };
+  CHECK(Has(ErrorOf([&] { add("sum"); }, ErrorCode::Invalid), "built-in function with that name"));
+  CHECK(Has(ErrorOf([&] { add("abs"); }, ErrorCode::Invalid), "built-in function with that name"));
+  CHECK(Has(ErrorOf([&] { add("a b"); }, ErrorCode::Invalid), "letters, digits and underscores"));
+  scalar("acme_f");
+  CHECK(Has(ErrorOf([&] { add("ACME_F"); }, ErrorCode::Invalid), "a scalar function with that name"));
+  CHECK(Has(ErrorOf([&] { scalar("Acme_Sum"); }, ErrorCode::Invalid), "an aggregate function with that name"));
+  auto incomplete = Summing(f.host);
+  incomplete.merge = nullptr;
+  CHECK(Has(ErrorOf([&] { f.session.RegisterAggregate("acme_g", incomplete); }, ErrorCode::Invalid), "merge"));
+
+  // A plan keeps the function it was made with.
+  const auto planned = f.session.Sql("SELECT ACME_sum(x) FROM t");
+  CHECK(f.session.UnregisterAggregate("Acme_Sum"));
+  CHECK(!f.session.UnregisterAggregate("acme_sum"));
+  CHECK(planned.Collect().num_rows() == 1);
+  (void)ErrorOf([&] { (void)f.Run("SELECT acme_sum(x) FROM t"); }, ErrorCode::NotImplemented);
+}
+
+// What is refused is valid with the built-in function, so it is the host's function that is in the way.
+void Refusals() {
+  Fixture f;
+  struct Refusal { const char *sql, *message; };
+  const std::vector<Refusal> refusals{
+      {"SELECT @(DISTINCT x) FROM t", "DISTINCT is not supported"},
+      {"SELECT @(x ORDER BY id) FROM t", "ORDER BY is not supported"},
+      {"SELECT @(x) OVER (PARTITION BY g) FROM t", "not supported with OVER"},
+      {"SELECT g, @(x), count(DISTINCT id) FROM t GROUP BY g", "DISTINCT is not supported beside"},
+      {"SELECT g, (SELECT @(u.x) FROM t u WHERE u.id = t.id) FROM t", "columns of the outer query"},
+  };
+  for (const auto& [sql, message] : refusals) {
+    (void)f.Run(With(sql, "sum"));
+    CHECK(Has(ErrorOf([&] { (void)f.Run(With(sql, "acme_sum")); }, ErrorCode::NotImplemented), message));
+  }
+  CHECK(Has(ErrorOf([&] { (void)f.Run("SELECT acme_sum('a') FROM t"); }, ErrorCode::Type), "argument 1"));
+  CHECK(Has(ErrorOf([&] { (void)f.Run("SELECT acme_sum(x, x) FROM t"); }, ErrorCode::Invalid), "requires 1 argument"));
+  CHECK(Has(ErrorOf([&] { (void)f.Run("SELECT acme_sum(sum(x)) FROM t"); }, ErrorCode::Invalid), "nested aggregate"));
+  CHECK(Has(ErrorOf([&] { (void)f.Run("SELECT id FROM t WHERE acme_sum(x) > 1"); }, ErrorCode::Invalid), "not allowed here"));
+  (void)f.session.Execute("CREATE TABLE stored AS SELECT * FROM t");
+  CHECK(Has(ErrorOf([&] { (void)f.session.Execute("CREATE VIEW v AS SELECT acme_sum(x) FROM stored"); },
+                    ErrorCode::Invalid), "CREATE TEMP VIEW"));
+  (void)f.session.Execute("CREATE TEMP VIEW v AS SELECT acme_sum(x) AS s FROM stored");
+  CHECK(Read(f.Run("SELECT s FROM v"), false) == Read(f.Run("SELECT sum(x) FROM t"), false));
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::pair<const char*, void (*)()> tests[]{
+      {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged}, {"ErrorsOfTheHost", ErrorsOfTheHost},
+      {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall}, {"StopsEarly", StopsEarly},
+      {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
+      {"WrongResults", WrongResults}, {"Names", Names}, {"Refusals", Refusals}};
+  int failed = 0;
+  for (const auto& [name, test] : tests) {
+    if (argc > 1 && std::string(argv[1]) != name) continue;
+    try {
+      test();
+    } catch (const std::exception& error) {
+      ++failed;
+      std::cerr << name << ": " << error.what() << "\n";
+    }
+  }
+  if (!failed) std::cout << "aggregate function tests passed\n";
+  return failed != 0;
+}
