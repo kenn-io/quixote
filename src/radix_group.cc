@@ -1476,6 +1476,7 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
       partials.swap(part.partial_batches);
       chunks.swap(part.queue);
       part.queued_rows.store(0, std::memory_order_relaxed);
+      part.waiting_bytes = 0;
       rows = queued;
     } else {
       // More is queued than this caller may group. Take whole batches and
@@ -1488,11 +1489,13 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
         }
       };
       take(part.partial_batches, partials, [](const Batch& batch) { return size_t(batch.num_rows()); });
-      if (!rows_wait) take(part.queue, chunks, [](const StagedChunk& chunk) { return size_t(chunk.count); });
+      if (!rows_wait) take(part.queue, chunks, [&](const StagedChunk& chunk) {
+        part.waiting_bytes -= DataBytes(chunk);
+        return size_t(chunk.count);
+      });
       part.queued_rows.store(queued - std::min(queued, rows), std::memory_order_relaxed);
+      assert(!part.queue.empty() || !part.waiting_bytes);
     }
-    part.waiting_bytes = 0;
-    for (const auto& chunk : part.queue) part.waiting_bytes += DataBytes(chunk);
   }
   size_t popped_bytes = 0;
   for (const auto& batch : partials) partial_bytes_.fetch_sub(EncodedBytes(batch), std::memory_order_relaxed);
