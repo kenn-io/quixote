@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "check.h"
 #include "vendor/parquet/parquet_types.h"
@@ -359,6 +360,78 @@ void BlockCodecs() {
       parquet_block::Encode(codec, input, table, output);
     } catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
     CHECK(exhausted && ledger->stats().working_live_bytes == 0);
+  }
+}
+
+// Encodes the text in both formats, decodes it again and returns the sizes. All buffers end where their memory ends, so
+// ASan sees each step too far.
+std::array<size_t, 2> EncodeAndCheck(std::string_view text) {
+  using namespace quixote::detail;
+  const auto input = std::make_unique<std::byte[]>(text.size());
+  if (!text.empty()) std::memcpy(input.get(), text.data(), text.size());
+  std::array<size_t, 2> sizes{};
+  for (int i = 0; i < 2; ++i) {
+    const auto codec = i ? ParquetCompression::Lz4Raw : ParquetCompression::Snappy;
+    std::pmr::vector<uint32_t> table;
+    std::pmr::vector<std::byte> encoded;
+    parquet_block::Encode(codec, {input.get(), text.size()}, table, encoded);
+    sizes[i] = encoded.size();
+    const auto wire = std::make_unique<std::byte[]>(encoded.size());
+    std::memcpy(wire.get(), encoded.data(), encoded.size());
+    std::string output(text.size(), '?');
+    parquet_block::Decoder decoder;
+    decoder.Begin(codec, {wire.get(), encoded.size()}, std::as_writable_bytes(std::span(output)));
+    size_t quantum = SIZE_MAX / 2;
+    CHECK(decoder.Advance(quantum) && output == text);
+  }
+  return sizes;
+}
+
+void EncodedBlocks() {
+  uint32_t state = 1;
+  const auto random = [&] {
+    state ^= state << 13;
+    state ^= state >> 17;
+    return state ^= state << 5;
+  };
+  const auto noise = [&](size_t size) {
+    std::string bytes(size, 0);
+    for (auto& byte : bytes) byte = static_cast<char>(random());
+    return bytes;
+  };
+  // All small sizes, and those from which on the length of a run needs one more byte.
+  std::vector<size_t> sizes{65535, 65536, 65537, 65538, 65551, (1 << 24) - 1, 1 << 24, (1 << 24) + 1};
+  for (size_t size = 0; size <= 600; ++size) sizes.push_back(size);
+  for (const auto size : sizes) {
+    for (const auto encoded : EncodeAndCheck(noise(size))) CHECK(encoded <= size + size / 60 + 16);
+    for (const auto encoded : EncodeAndCheck(std::string(size, 'x'))) CHECK(encoded <= 32 + size / 20);
+  }
+  // Matches of all lengths, from all kinds of distances, with few and with many bytes around them.
+  for (const size_t distance : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 100, 2046, 2047, 2048, 2049}) {
+    const auto before = noise(distance);
+    for (size_t length = 1; length <= 300; length += length < 80 || length > 260 ? 1 : 13) {
+      auto text = before;
+      while (text.size() < distance + length) text.push_back(text[text.size() - distance]);
+      EncodeAndCheck(text);
+      EncodeAndCheck(text + noise(length % 40));
+    }
+  }
+  // Two bytes reach 65535 back. What stands before that has to be written once more.
+  const auto far = noise(100);
+  const auto encoded = [&](size_t distance) { return EncodeAndCheck(far + std::string(distance - far.size(), 'a') + far + noise(30)); };
+  for (int i = 0; i < 2; ++i) {
+    CHECK(encoded(65534)[i] + 80 < encoded(65536)[i] && encoded(65535)[i] + 80 < encoded(65536)[i]);
+    CHECK(encoded(65536)[i] <= encoded(65537)[i] + 2);
+  }
+  // Bytes that repeat now and then, as in real pages.
+  for (int round = 0; round < 2000; ++round) {
+    std::string text;
+    while (text.size() < 1 + random() % 4000) {
+      const auto length = 1 + random() % (round % 7 ? 30 : 400);
+      if (text.empty() || random() % 3 == 0) text += noise(length);
+      else for (size_t from = random() % text.size(), i = 0; i < length; ++i) text.push_back(text[from + i]);
+    }
+    EncodeAndCheck(text);
   }
 }
 
@@ -744,6 +817,7 @@ int main() {
   SharedTypesCannotGrowASchemaWithoutLimit();
   BooleanPages();
   BlockCodecs();
+  EncodedBlocks();
   SnappyTagsAtOnceAndOneByOne();
   NamesInAnArrowSchemaAreLimited();
   GzipPages();
