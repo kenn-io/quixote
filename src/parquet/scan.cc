@@ -1838,31 +1838,7 @@ std::span<const uint32_t> State::SelectVisible(Context& context, uint64_t first,
 // than a column can hold, and a hidden row must not be what makes a query fail.
 Column State::ReadVisibleText(Context& context, size_t slot, uint64_t first, uint32_t count) {
   auto& reader = context.columns[slot].reader;
-  const auto rows = SelectVisible(context, first, count);
-  Column text;
-  if (rows.empty()) reader.Skip(count, context.levels, context.indices);
-  else text = reader.ReadSelected(count, rows, context.levels, context.indices);
-  const auto spread = [&]<class Offset>() {
-    auto offsets = MutableBuffer::Allocate(budget_, (size_t{count} + 1) * sizeof(Offset));
-    auto* out = reinterpret_cast<Offset*>(offsets.data());
-    size_t next = 0;
-    for (uint32_t row = 0; row <= count; ++row) {
-      out[row] = rows.empty() ? 0 : static_cast<Offset>(StringOffset(text, text.offset + next));
-      next += next < rows.size() && rows[next] == row;
-    }
-    return std::move(offsets).Freeze();
-  };
-  const auto width = plan_.schema().fields[selected_[slot]].type.offset_width();
-  MutableBuffer validity;
-  if (text.validity.size()) {
-    validity = MutableBuffer::Allocate(budget_, (size_t{count} + 7) / 8);
-    std::memset(validity.data(), 0, validity.size());
-    for (size_t i = 0; i < rows.size(); ++i)
-      if (bits::GetBit(reinterpret_cast<const uint8_t*>(text.validity.data()), text.offset + i))
-        validity.data()[rows[i] / 8] |= std::byte(1U << (rows[i] % 8));
-  }
-  return {text.values, std::move(validity).Freeze(), 0, 0,
-          width == 8 ? spread.template operator()<int64_t>() : spread.template operator()<int32_t>(), static_cast<uint8_t>(width)};
+  return reader.ReadSpread(count, SelectVisible(context, first, count), context.levels, context.indices);
 }
 
 // Mark the rows of a new key batch that can still win.
@@ -2048,7 +2024,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
             budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start,
-            plan_.schema().fields[c].name, path));
+            plan_.schema().fields[c].name, path, plan_.hidden.get(), group.ordinal));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
