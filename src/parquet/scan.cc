@@ -1934,13 +1934,13 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
         continue;
       }
       column.Validate(group.rows, layout.footer_start);
+      auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
       if (const auto* values = SettledValues(layout, group, context.columns.size())) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, column.codec, layout.encodings[c]);
         reader.SetConstant(*values);  // The same for each row, so it does not matter where a range begins.
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
-      auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
       // Only the first columns to be read are sure to be needed whole.
       const bool early = cutoff_ && context.cutoff.active() && !context.key_pause ? context.columns.size() == KeySlot()
                                                                       : context.columns.size() < EarlyColumns();
