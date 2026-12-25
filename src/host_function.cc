@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "host_function.h"
+#include "cancel_token.h"
 #include "kernels.h"
 #include "profile.h"
 #include "quixote/error.h"
@@ -11,7 +12,7 @@
 namespace quixote::detail {
 namespace {
 // The calls of one step in one execution. Contexts share it. One of them at a time takes rows
-// and calls the host on an I/O worker, which it holds for the length of the call and no longer.
+// and calls the host on a waiting thread, which it holds for the length of the call and no longer.
 class CallStep {
  public:
   CallStep(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
@@ -39,7 +40,7 @@ class CallStep {
     KernelScratch scratch(&resource);
     auto arguments = Project(budget, &resource, scratch, plan_->call->arguments, Columns(*rows_), position, count, {});
     // This context can hold finished rows of another stage. They must not wait for the host.
-    query.StartStreamRead([self, &query, position, count, arguments = std::move(arguments)]() mutable {
+    query.StartHostCall([self, &query, position, count, arguments = std::move(arguments)]() mutable {
       auto result = self->Call(query, std::move(arguments), count);
       std::optional<Batch> ready;
       if (result) ready = self->Extend(query, *result, position, count);
@@ -48,24 +49,29 @@ class CallStep {
       {
         std::lock_guard lock(self->mutex_);
         self->ready_ = std::move(ready);
+        ready.reset();  // Moving copies the reference. The last one must not go on this thread.
         self->position_ += count;
         if (self->position_ == self->rows_->num_rows()) used.swap(self->rows_);
         self->calling_ = false;
       }
-      used.reset();
       self->DropIfStopped();
+      // Before the rows go. Their release function can wait for what the query does next.
       query.Wake();
+      used.reset();
     });
     return while_calling_;
   }
 
   void RequestCancel() noexcept {
+    CancelledTokens to_tell;
     std::shared_ptr<FunctionEvaluator> evaluator;
     {
       std::lock_guard lock(cancel_mutex_);
       if (std::exchange(cancelled_, true)) return;
+      cancel_.Cancel(to_tell);
       evaluator = evaluator_;
     }
+    to_tell.Tell();
     if (evaluator) evaluator->RequestCancel();
     evaluator.reset();
     DropIfStopped();
@@ -107,6 +113,7 @@ class CallStep {
     if (!ended_) return InvokeResult::Waiting;
     const std::scoped_lock both(cancel_mutex_, output_->mutex);
     dropped.evaluator = std::move(evaluator_);
+    cancel_.End();
     output_->finished = true;
     output_->Notify();
     wake = true;
@@ -116,13 +123,19 @@ class CallStep {
   // A step whose rows nobody needs is not run again, but its query can go on for long. The host
   // gets its evaluator back when the last call is over.
   void DropIfStopped() noexcept {
+    CancelledTokens to_tell;
     Dropped dropped;
     std::optional<Batch> ready;
-    const std::scoped_lock lock(mutex_, cancel_mutex_);
-    if (calling_ || !output_->stopped) return;
-    dropped.rows.swap(rows_);
-    ready.swap(ready_);
-    dropped.evaluator.swap(evaluator_);
+    {
+      const std::scoped_lock lock(mutex_, cancel_mutex_);
+      if (calling_ || !output_->stopped) return;
+      dropped.rows.swap(rows_);
+      ready.swap(ready_);
+      dropped.evaluator.swap(evaluator_);
+      // RequestCancel() can still be on its way here, and finds nobody then.
+      cancel_.Cancel(to_tell);
+    }
+    to_tell.Tell();
   }
 
   // With mutex_ held. Returns whether there are rows now. If not, `empty` can be a batch without
@@ -158,7 +171,7 @@ class CallStep {
       CheckCancelled(query);
       if (evaluator_) return *evaluator_;
     }
-    auto evaluator = plan_->call->function->open();
+    auto evaluator = plan_->call->function->open({cancel_.token()});
     if (!evaluator) Reject(ErrorCode::Invalid, "no evaluator");
     if (!CallPlan::Claim(*evaluator)) Reject(ErrorCode::Invalid, "an evaluator that is already in use");
     // A cancel that came during the open found nobody to tell. Either this check sees it, or
@@ -207,8 +220,8 @@ class CallStep {
   const std::shared_ptr<OutputState> output_;
   const uint64_t max_rows_;
   // What a context does while a call runs. A single one skips the stages in front, as with a full
-  // output. A read of a source that waits for new rows could take the only I/O thread otherwise,
-  // and the next call needs it. One of several reads ahead, as it does without calls.
+  // output. It can turn out that nobody needs what it would read there, and an Arrow stream that
+  // waits for new rows cannot be interrupted. One of several reads ahead, as it does without calls.
   const InvokeResult while_calling_;
   std::mutex mutex_;
   bool calling_ = false, ended_ = false;
@@ -217,6 +230,7 @@ class CallStep {
   // Apart from mutex_, because a cancel must not wait for the contexts.
   std::mutex cancel_mutex_;
   bool cancelled_ = false;
+  CancelSource cancel_;  // For the host. It ends with the evaluator.
   std::shared_ptr<FunctionEvaluator> evaluator_;
 };
 }  // namespace

@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T12:37:52Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL
@@ -146,7 +146,8 @@ from a `NOT NULL` column.
 
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
 scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new version of the
-table and fail if another statement modified it meanwhile.
+table, which shares what does not change with the old one. They fail if another
+statement modified the table meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
