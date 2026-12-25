@@ -50,8 +50,8 @@ void GiveBack([[maybe_unused]] uintptr_t at, [[maybe_unused]] std::size_t bytes,
   const int saved = errno;
   (void)::madvise(reinterpret_cast<void*>(at), bytes, MADV_DONTNEED);
 #if defined(MADV_NOHUGEPAGE)
-  // There is no call that only takes the request back. Only a system that gives large pages on
-  // request gets one, and there this is the same.
+  // No call only takes the request back. This one forbids large pages, which is the same where the
+  // system gives them on request only. The engine asks nowhere else.
   if (large_pages) (void)::madvise(reinterpret_cast<void*>(at), bytes, MADV_NOHUGEPAGE);
 #endif
   errno = saved;

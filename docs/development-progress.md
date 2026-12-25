@@ -172,6 +172,36 @@ What did not work:
 
 Nothing is kept on macOS and Windows, where it has not been measured.
 
+### Large pages while none are free
+
+For arrays from 32 MiB on the engine asks Linux for pages of 2 MiB. If no free
+block of that size is left, Linux stops the thread and moves other pages until
+there is one. The engine now asks for at most half of what `/proc/buddyinfo`
+shows as free on the node, less what the runtime has asked for already.
+
+Three as-of joins against one billion rows (61 GB at the peak) on a workstation
+with 64 cores and 512 GB that had been up for 16 days, 32 threads, a new process
+each time, the variants in turn. Other work kept 70 to 180 threads busy, so read
+the system CPU time before the wall time:
+
+| State | Never asks | Always asks (before) | Asks for free ones |
+| --- | ---: | ---: | ---: |
+| One query, 31 to 45 GB in large blocks: wall | 11–14 s | 9–15 s | 10–13 s |
+| the same: system CPU | 117–133 s | 85–118 s | 99–119 s |
+| Two processes at once, memory short: wall | 19, 19, 32 s | 53, 52, 58 s | 20, 20, 56 s |
+| the same: system CPU of each | 175–230 s | 1,086–1,306 s | 155–483 s |
+
+The two processes need more memory together than was free. Linux then splits the
+large blocks for ordinary pages before the engine gets to use them, so waits
+remain in such a state. TPC-H SF 100 asks for 0.5 GB and ClickBench for 1.5 GB in
+all, and there the variants do not differ by more than the noise.
+
+Filling memory alone shows both sides. With enough free blocks large pages take
+less than half the CPU time, from blocks of 4 MiB on. Once they ran out, filling
+48 GB took 26 to 53 s instead of 1.9 s. Timing the first page of every 64 MiB
+instead of reading the free blocks failed for blocks of 8 GB (7 and 16 s instead
+of 2.4 s): the first pages say nothing about those that follow.
+
 ## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept
