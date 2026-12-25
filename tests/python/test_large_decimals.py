@@ -217,3 +217,5 @@ def test_statistics_with_a_value_that_does_not_fit(runtimes, tmp_path):
         assert count("d < 8") == {"n": [0]}
         with pytest.raises(ValueError, match="more digits than its type"):
             count("d > 8")
+        with pytest.raises(ValueError, match="more digits than its type"):
+            session.sql("SELECT max(d) FROM t", tables={"t": session.scan_parquet(path)}).collect()

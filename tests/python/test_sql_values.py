@@ -79,6 +79,11 @@ def test_only_a_row_that_is_read_can_fail(session):
     assert rows(collect(session, bad + " LIMIT 1")) == [(1, 4)]
     with pytest.raises(ValueError, match="a string cannot be converted to int32"):
         collect(session, bad)
+    # The same for what the query computes from the rows.
+    computed = "SELECT n, CAST(s AS INTEGER) AS i FROM (VALUES (1, '4'), (2, 'x'), (3, '5')) v(n, s)"
+    assert rows(collect(session, computed + " LIMIT 1")) == [(1, 4)]
+    with pytest.raises(ValueError, match="a string cannot be converted to int32"):
+        collect(session, computed)
 
 
 def test_an_error_names_the_place_of_the_value(session):

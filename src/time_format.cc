@@ -65,7 +65,12 @@ TimeFormat::TimeFormat(std::string_view format) {
     if (pieces_.empty() || pieces_.back().specifier) pieces_.push_back({});
     pieces_.back().literal.push_back(c);
   };
+  // %c, %x, %X and %T each expand to several pieces, and a format may be tens of
+  // kilobytes, so a format of those specifiers could build hundreds of thousands
+  // of pieces that nothing charges. No real format needs this many.
+  constexpr size_t kMaxPieces = 4096;
   for (size_t i = 0; i < format.size(); ++i) {
+    if (pieces_.size() > kMaxPieces) throw EngineError(ErrorCode::Invalid, "time format is too long");
     if (format[i] != '%') { literal(format[i]); continue; }
     if (++i == format.size()) throw EngineError(ErrorCode::Invalid, "time format ends with %");
     const bool padded = format[i] != '-';

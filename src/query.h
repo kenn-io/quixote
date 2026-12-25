@@ -69,6 +69,8 @@ struct QueryAccess {
                     std::vector<Expr> arguments, std::string name);
   // The same rows, with a schema that lets every column hold nulls.
   static Query Nullable(const Query& query);
+  // The same rows with these names, metadata and nullability. The types have to be the same.
+  static Query WithSchema(const Query& query, Schema schema);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
   // Thread-safe cancellation of a running stream; safe to call after the stream is gone.
