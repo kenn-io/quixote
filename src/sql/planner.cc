@@ -575,7 +575,7 @@ namespace {
 struct ActiveLookup {
   const Session* session;
   const detail::HostName* name;
-  const std::vector<Value>* arguments;
+  const detail::TableFunctionArguments* arguments;
   const TableFunction* function;
   const ActiveLookup* outer;
 };
@@ -587,7 +587,7 @@ thread_local const ActiveLookup* active_lookup = nullptr;
 // cycle.
 template <class Ask>
 const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::HostName& name,
-                                              const std::vector<Value>& arguments, const TableFunction* function,
+                                              const detail::TableFunctionArguments& arguments, const TableFunction* function,
                                               const std::string& shown, Position pos, const Ask& ask) {
   if (const auto known = st.statement.host_tables.find(name); known != st.statement.host_tables.end())
     for (const auto& answer : known->second)
@@ -623,7 +623,7 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
 Relation CallTableFunction(PlannerState& st, const std::string& name, const TableFunction& function, const TableRefAst& ref) {
   if (!st.allow_temp_in_view)
     Fail(ref.pos, "persistent view cannot use table function '" + name + "'; use CREATE TEMP VIEW");
-  const auto arguments = TableFunctionArguments(st, name, function, ref);
+  const auto arguments = ArgumentsOfCall(st, name, function, ref);
   if (!arguments) {
     if (st.ends_at_unknown) throw UnboundTableParam{};
     Fail(ref.pos, "table function '" + name + "' needs a value for each parameter of the statement in its arguments");
@@ -1678,7 +1678,7 @@ std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, s
   name += written(ref.name);
   std::string message = "unknown table function: " + name;
   // Up to 0.5.1, main.t(x, y) was the table main.t with other names for its columns.
-  if (!ref.func_args.empty() && std::ranges::all_of(ref.func_args, [](const ExprAst& arg) {
+  if (!ref.func_args.empty() && ref.arg_names.empty() && std::ranges::all_of(ref.func_args, [](const ExprAst& arg) {
         return arg.kind == ExprKind::Column && arg.qualifier.empty();
       })) {
     message += "; to name the columns of a table, write " + name + " AS " + written(ref.name) + "(";
@@ -1695,6 +1695,15 @@ void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref) {
   };
   const auto& own = *st.catalog.main_catalog;
   if (!is(ref.schema, own.default_schema()) || !is(ref.catalog, own.default_catalog())) FailUnknownTableFunction(st, ref);
+}
+
+// Only functions of the host have names for their arguments. No other call may ignore one.
+void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
+  if (ref.arg_names.empty()) return;
+  const auto fn = detail::FoldAscii(ref.name);
+  if (fn != "range" && fn != "generate_series" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
+    FailUnknownTableFunction(st, ref);
+  Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes its arguments by position only", ErrorCode::NotImplemented);
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
@@ -1733,13 +1742,12 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
     }
     case TableRefKind::TableFunc: {
       CheckTableFunctionSchema(st, ref);
-      if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto fn = detail::FoldAscii(ref.name);
+      if (const auto host = FindTableFunction(st, fn)) return CallTableFunction(st, host->name, host->function, ref);
+      RefuseArgumentNames(st, ref);
+      if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
-      if (!KnownFileFormat(format)) {
-        if (const auto host = FindTableFunction(st, fn)) return CallTableFunction(st, host->name, host->function, ref);
-        FailUnknownTableFunction(st, ref);
-      }
+      if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
       Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
       std::vector<ColumnRef> cols;
@@ -5391,10 +5399,13 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
     case TableRefKind::TableFunc: {
       CheckTableFunctionSchema(st, ref);
       const auto fn = detail::FoldAscii(ref.name);
+      if (const auto host = FindTableFunction(st, fn)) {
+        (void)ArgumentsOfCall(st, host->name, host->function, ref);
+        break;
+      }
+      RefuseArgumentNames(st, ref);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
-      } else if (const auto host = FindTableFunction(st, fn)) {
-        (void)TableFunctionArguments(st, host->name, host->function, ref);
       } else {
         (void)PlanSeries(st, ref);  // Needs no other table, and gives its parameters their types.
       }
