@@ -76,6 +76,23 @@ def test_the_batches_do_not_depend_on_the_threads(query):
     assert len(sizes) == 1 and len(sizes.pop()) > 6
 
 
+@pytest.mark.parametrize("how", ["JOIN", "LEFT JOIN"])
+def test_the_order_after_a_join_on_disk(tmp_path, how):
+    """Each row finds two others, and the texts of both sides get longer in the middle."""
+    orders = set()
+    for threads in (1, 4, 16):
+        with make_runtime(cpu_threads=threads, spill_directory=tmp_path.resolve()) as runtime:
+            with qe.Session(runtime, query_memory_limit=6 << 20) as session:
+                session.register("p", table())
+                rows = pa.table(session.sql(
+                    f"SELECT x.u AS a, y.u AS b, length(x.v) + length(y.v) AS n FROM (SELECT u, k % 50000 AS j, upper(v) AS v FROM p) AS x "
+                    f"{how} (SELECT u, u % 50000 AS j, upper(v) AS v FROM p WHERE u >= 60000 AND u < 160000) AS y ON x.j = y.j").stream())
+                assert rows.num_rows == 2 * ROWS
+                orders.add((tuple(rows["a"].to_pylist()), tuple(rows["b"].to_pylist())))
+            assert runtime.stats()["total_spilled_bytes"] > 0
+    assert len(orders) == 1
+
+
 def test_collecting_a_few_rows_of_a_filtered_table():
     """The result is small, and so must be what the threads need for it."""
     with make_runtime(cpu_threads=16) as runtime, qe.Session(runtime, query_memory_limit=1 << 20) as session:
