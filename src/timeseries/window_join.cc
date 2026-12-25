@@ -118,6 +118,10 @@ class WindowJoin final : public SeriesProbe {
       }
       if (!work.hints.empty()) work.hints[series] = last;
     });
+    // Left rows are often in the order of time, and then nearly each one has another series than the one
+    // before it. The functions begin anew for each stretch with other right rows.
+    const auto place = [](const RangeFunctions::Stretch& s) { return std::pair{s.rows.begin, s.first}; };
+    if (!std::ranges::is_sorted(stretches, {}, place)) std::ranges::sort(stretches, {}, place);
   }
   // The first position after `time`, or the first one at it if `at` is set.
   static uint32_t Edge(const int64_t* all, SeriesIndex::Range rows, Int128 time, bool at, size_t hint) {

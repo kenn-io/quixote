@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <numeric>
 #include <random>
+#include <set>
 #include "array_fixture.h"
 #include "batches_source.h"
+#include "expression.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "runtime_factory.h"
+#include "sort.h"
 #include "timeseries/series_probe.h"
 #include "window_frame.h"
 
@@ -42,15 +46,21 @@ std::vector<Expr> Everything() {
   return {CountRows().Alias("n"), Col("v").Sum().Alias("sum"), Col("v").Min().Alias("min"), Col("v").Max().Alias("max"),
           Col("v").FirstValue().Alias("first"), Col("v").LastValue().Alias("last"), Col("v").Count().Alias("count")};
 }
+// These look at the rows of a series before the first range, and only at those that the ranges need.
+std::vector<Expr> Prepared() {
+  return {Col("v").CountDistinct().Alias("kinds"), detail::ExprAccess::SumDistinct(Col("v")).Alias("sum of kinds"),
+          Col("v").FirstValue(true).Alias("first value"), Col("v").LastValue(true).Alias("last value")};
+}
 // The aggregates of every left row, one column after the other.
-Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4) {
+Rows Aggregates(const Rows& left, const Rows& right, TimeRange range, size_t batch_rows = 2, size_t contexts = 4,
+                const std::vector<Expr>& aggregates = Everything()) {
   Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
   const auto result = Source(session, left, batch_rows)
-      .WindowJoin(Source(session, right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", Everything(), std::move(range))
+      .WindowJoin(Source(session, right, batch_rows), {"sym"}, {"sym"}, "ts", "ts", aggregates, std::move(range))
       .Collect({.max_contexts = contexts});
   for (size_t c = 0; c < left.size(); ++c) CHECK(Values(result, c) == left[c]);
   Rows columns;
-  for (size_t c = left.size(); c < left.size() + Everything().size(); ++c) columns.push_back(Values(result, c));
+  for (size_t c = left.size(); c < left.size() + aggregates.size(); ++c) columns.push_back(Values(result, c));
   return columns;
 }
 
@@ -100,7 +110,7 @@ void AgreesWithAllPairs() {
     if (from) range.start = *from;
     if (to) range.end = *to;
     range.include_start = pick(0, 1), range.include_end = pick(0, 1);
-    Rows expected(7);
+    Rows expected(7), prepared(4);
     for (size_t i = 0; i < left[0].size(); ++i) {
       std::vector<std::pair<int64_t, size_t>> rows;
       for (size_t j = 0; j < right[0].size(); ++j) {
@@ -113,10 +123,12 @@ void AgreesWithAllPairs() {
       std::ranges::sort(rows);  // By time, and then in the order of the input.
       Cell sum, low, high;
       int64_t count = 0;
+      std::vector<int64_t> values;
       for (const auto& [time, j] : rows) {
         const auto value = right[2][j];
         if (!value) continue;
         ++count;
+        values.push_back(*value);
         sum = sum.value_or(0) + *value;
         low = std::min(low.value_or(*value), *value);
         high = std::max(high.value_or(*value), *value);
@@ -124,9 +136,15 @@ void AgreesWithAllPairs() {
       const V row{int64_t(rows.size()), sum, low, high, rows.empty() ? Cell{} : right[2][rows.front().second],
                   rows.empty() ? Cell{} : right[2][rows.back().second], count};
       for (size_t c = 0; c < row.size(); ++c) expected[c].push_back(row[c]);
+      const std::set<int64_t> kinds(values.begin(), values.end());
+      prepared[0].push_back(int64_t(kinds.size()));
+      prepared[1].push_back(kinds.empty() ? Cell{} : Cell{std::accumulate(kinds.begin(), kinds.end(), int64_t{0})});
+      prepared[2].push_back(values.empty() ? Cell{} : Cell{values.front()});
+      prepared[3].push_back(values.empty() ? Cell{} : Cell{values.back()});
     }
     const SmallSteps steps(size_t(pick(1, 9)), size_t(pick(1, 9)), unsigned(pick(0, 3)));
     CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4))) == expected);
+    CHECK(Aggregates(left, right, range, size_t(pick(1, 7)), size_t(pick(1, 4)), Prepared()) == prepared);
   }
 }
 
@@ -158,6 +176,30 @@ void SharedInput() {
   CHECK(Values(result, 1) == (V{5, 6, 7}) && Values(result, 2) == (V{2, 1, 0}) && Values(result, 3) == (V{7, 8, {}}));
 }
 
+// The right rows are not in order, so the join makes a copy that is. The sort can only begin to give rows when
+// the join has ended, and it has many more to give when the first one is here.
+void FinishedJoinHoldsNoRows() {
+  struct OneRowEach {
+    OneRowEach() { detail::sort_step_rows.output = 1; }
+    ~OneRowEach() { detail::sort_step_rows = {}; }
+  } one_row_each;
+  const auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  constexpr int64_t kLeft = 500, kRight = 20'000;
+  Rows left(3), right(3);
+  for (int64_t i = 0; i < kLeft; ++i) left[0].push_back(i % 5), left[1].push_back(-i), left[2].push_back(i);
+  for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % 5), right[1].push_back(-i), right[2].push_back(i);
+  auto stream = Source(session, left, kLeft)
+      .WindowJoin(Source(session, right, kRight), {"sym"}, {"sym"}, "ts", "ts", {Col("v").Min().Alias("low")}, {-10, 0})
+      .Select({Col("v"), Col("low")}).Sort({{"v"}}).Stream();
+  const auto first = stream.Next();
+  CHECK(first && Values(Table::FromBatches(first->schema(), {*first}), 1) == V{0});
+  CHECK(runtime->stats().working_live_bytes < kRight * sizeof(int64_t));
+  size_t rows = first->num_rows();
+  while (const auto next = stream.Next()) rows += next->num_rows();
+  CHECK(rows == kLeft);
+}
+
 void Rejects() {
   Session session(MakeTestRuntime({1, 1, 64 << 20}), 32 << 20);
   const Rows rows{{1}, {1}, {1}};
@@ -182,5 +224,6 @@ int main() {
   AgreesWithAllPairs();
   PrunedFunctions();
   SharedInput();
+  FinishedJoinHoldsNoRows();
   Rejects();
 }

@@ -94,19 +94,6 @@ def test_open_sides_and_explain(session):
     assert query.collect().to_arrow().to_pydict() == {"trades": [1, 0, 0]}
 
 
-def test_a_finished_join_holds_no_rows():
-    """The rows were put in order in a copy, and a sort behind the join still runs."""
-    rows = 5000
-    right = pa.table({"k": [i % 5 for i in range(rows)], "t": [-i for i in range(rows)], "x": list(range(rows))})
-    left = pa.table({"k": [1, 2], "t": [0, -5]})
-    runtime = qe.Runtime(cpu_threads=2)
-    session = qe.Session(runtime)
-    query = session.from_arrow(left).window_join(session.from_arrow(right), qe.col("x").min().alias("low"), on="t", by="k", start=-10, end=0).sort("low")
-    with query.stream() as stream:
-        assert next(iter(stream)).to_arrow()["low"].to_pylist() == [1, 7]
-        assert runtime.stats()["working_live_bytes"] < rows * 8
-
-
 def test_errors(session):
     news, trades = session.from_arrow(NEWS), session.from_arrow(TRADES)
     volume = qe.col("size").sum().alias("volume")

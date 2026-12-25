@@ -256,6 +256,9 @@ struct FrameRows {
   std::pmr::vector<Partition> partitions;
   std::array<std::pmr::vector<RowRange>, 3> ranges;
   size_t parts = 1;
+  // Whether frames can lie anywhere in a large partition, a few at a time. The frames of a window go
+  // through all of it.
+  bool scattered = false;
   size_t first = kNoRow;  // The input row of the first output row.
 };
 
@@ -627,13 +630,43 @@ class FrameFunction {
       for (size_t i = partition.first; i < partition.first + partition.count; ++i) row(i);
     }
   }
+  // The same for a function that looks at all rows that frames can have before it computes the first one.
+  // prepare(rows) gets the partition. If frames are scattered it gets the rows that they need, and is
+  // called again when others need more. Then it gets three times as many rows as before, so that frames
+  // that go through a whole partition cost little more than if it had been prepared at once.
+  template <class Prepare, class Row>
+  void ForEachPreparedRow(const FunctionInput& input, Prepare prepare, Row row) {
+    for (const auto& partition : input.frames.partitions) {
+      const auto& all = partition.rows;
+      const bool begins = std::exchange(partition_, all.begin) != all.begin;
+      if (begins) prepared_ = {all.begin, all.begin};
+      const auto needed = input.frames.scattered ? Hull(input.frames, partition) : all;
+      if (begins || needed.begin < prepared_.begin || needed.end > prepared_.end) {
+        const auto more = prepared_.end - prepared_.begin;
+        prepared_ = {needed.begin - std::min(more, needed.begin - all.begin), needed.end + std::min(more, all.end - needed.end)};
+        prepare(prepared_);
+      }
+      for (size_t i = partition.first; i < partition.first + partition.count; ++i) row(i);
+    }
+  }
   ColumnCursor Cursor(const FunctionInput& input) const {
     return {input.rows, context_.input, context_.function.column};
   }
   FunctionContext context_;
 
  private:
+  // The rows from the first to the last one of the partition's frames, or none that are not prepared.
+  RowRange Hull(const FrameRows& frames, const FrameRows::Partition& partition) const {
+    RowRange hull{kNoRow, 0};
+    for (size_t part = 0; part < frames.parts; ++part)
+      for (size_t i = partition.first; i < partition.first + partition.count; ++i)
+        if (const auto& range = frames.ranges[part][i]; range.begin < range.end)
+          hull = {std::min(hull.begin, range.begin), std::max(hull.end, range.end)};
+    return hull.begin < hull.end ? hull : RowRange{prepared_.begin, prepared_.begin};
+  }
+
   size_t partition_ = kNoRow;
+  RowRange prepared_{};
 };
 
 class CountRowsInFrame : public FrameFunction {
@@ -866,7 +899,7 @@ class ValueInFrame : public FrameFunction {
     const auto& function = context_.function;
     picked_.resize(input.count);
     auto column = Cursor(input);
-    ForEachRow(input,
+    ForEachPreparedRow(input,
         [&](RowRange rows) {
           if (!function.ignore_nulls) return;
           present_.clear();
@@ -947,7 +980,7 @@ class ValueInFrame : public FrameFunction {
   }
 
   std::pmr::vector<size_t> picked_;
-  std::pmr::vector<size_t> present_;  // The rows of the partition with a value, to pass over nulls.
+  std::pmr::vector<size_t> present_;  // The prepared rows with a value, to pass over nulls.
   std::array<size_t, 6> ranks_{};
 };
 
@@ -982,7 +1015,7 @@ class DistinctInFrame : public FrameFunction {
         sum_.Add(enter ? value : -value);
       }
     };
-    ForEachRow(input,
+    ForEachPreparedRow(input,
         [&](RowRange rows) { Number(rows, column, input.interrupt); },
         [&](size_t i) {
           for (size_t part = 0; part < input.frames.parts; ++part) {
@@ -1064,8 +1097,8 @@ class DistinctInFrame : public FrameFunction {
   }
 
   size_t base_ = 0;
-  std::pmr::vector<Entry> entries_;     // To sort the values of a partition.
-  std::pmr::vector<uint32_t> ids_;      // For each row of the partition.
+  std::pmr::vector<Entry> entries_;     // To sort the values of the prepared rows.
+  std::pmr::vector<uint32_t> ids_;      // For each of these rows.
   std::pmr::vector<uint32_t> rows_of_;  // How many rows of the frame hold each value.
   std::pmr::vector<double> tree_;
   std::array<MovingFrame, 3> frames_;
@@ -1147,7 +1180,7 @@ class FramedFunctions {
 };
 
 struct RangeFunctions::State {
-  explicit State(std::pmr::memory_resource* resource) : frames(resource) {}
+  explicit State(std::pmr::memory_resource* resource) : frames(resource) { frames.scattered = true; }
   std::vector<std::unique_ptr<FrameFunction>> functions;
   FrameRows frames;
 };
