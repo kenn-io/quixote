@@ -142,10 +142,7 @@ class ColumnReader {
                      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare if the output can have the numbers of dictionary entries: see Dictionary in utf8.h. The
   // reader is asked for the rows of a part of the row group, `part_rows` in all.
-  void AllowCoded(int64_t part_rows, bool single_bytes_as_text) {
-    coded_rows_ = part_rows;
-    single_bytes_as_text_ = single_bytes_as_text;
-  }
+  void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
   // As Read, ReadSelected or GatherStrings for the numbers. Returns nothing, and has read nothing, if the page has
   // no dictionary or too few of the rows share an entry: then the text of each row is the shorter way.
   std::optional<Column> ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
@@ -212,7 +209,6 @@ class ColumnReader {
   bool PaysCoded(uint32_t count, size_t rows) const;
   Column Coded(MutableBuffer numbers, MutableBuffer validity);
   int64_t coded_rows_ = 0;
-  bool single_bytes_as_text_ = false;
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
