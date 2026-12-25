@@ -945,7 +945,7 @@ struct RuntimeState : MemoryObserver {
     Pump();
     {
       std::unique_lock lock(mutex);
-      changed.wait(lock, [&] { return queries.empty(); });
+      changed.wait(lock, [&] { return queries.empty() && !asking_helpers; });
     }
     cpu->Close();
     io->Close();
@@ -963,6 +963,7 @@ struct RuntimeState : MemoryObserver {
   std::shared_ptr<MemoryLedger> ledger;
   // `io` is for work that ends: files and spilling. `waiting` is for code of the host.
   std::unique_ptr<Executor> cpu, io, waiting;
+  std::size_t asking_helpers = 0;  // Calls of ShareWaiting() that can still submit to `waiting`.
   // An arena that the host shares gets its thread back after each step, so no context goes on there.
   const bool has_slices = cpu->CanContinueInPlace();
   MetadataCharge metadata;
@@ -1327,22 +1328,42 @@ void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, co
   work();
 }
 
-static void ShareOn(Executor* waiting, std::size_t helpers, const std::function<void()>& work) {
+// `submitted` runs when no more helpers are asked for.
+template <class Submitted>
+static void ShareOn(Executor* waiting, std::size_t helpers, const std::function<void()>& work,
+                    const std::shared_ptr<QueryProfiler>& profiler, const Submitted& submitted) {
   const auto gate = std::make_shared<HelperGate>(work);
   struct Leave {
     HelperGate& gate;
     ~Leave() { gate.Close(); }
   } leave{*gate};
   try {
-    for (; waiting && helpers && waiting->Submit([gate] { gate->Help(); }); --helpers) {}
+    for (; waiting && helpers; --helpers) {
+      if (!waiting->Submit([gate, profiler] {
+            const auto start = profiler ? QueryProfiler::ThreadCpu() : 0;
+            gate->Help();
+            if (profiler) profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - start, std::memory_order_relaxed);
+          })) break;
+    }
   } catch (...) {}  // The system has no more threads. Those that there are do the work.
+  submitted();
   work();
 }
 void RuntimeAccess::ShareWaiting(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work) {
-  ShareOn(binding.runtime->state_->waiting.get(), helpers, work);
+  // No query keeps the runtime open here. So Close() waits until all helpers have been asked for.
+  auto& state = *binding.runtime->state_;
+  {
+    std::lock_guard lock(state.mutex);
+    if (state.closed) helpers = 0;
+    ++state.asking_helpers;
+  }
+  ShareOn(state.waiting.get(), helpers, work, {}, [&] {
+    std::lock_guard lock(state.mutex);
+    if (!--state.asking_helpers) state.changed.notify_all();
+  });
 }
 void QueryState::ShareHostCall(std::size_t helpers, const std::function<void()>& work) {
-  ShareOn(runtime_->waiting.get(), helpers, work);
+  ShareOn(runtime_->waiting.get(), helpers, work, profiler, [] {});
 }
 }  // namespace quixote::detail
 

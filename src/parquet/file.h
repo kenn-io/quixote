@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -56,48 +57,76 @@ struct FileRange {
   int64_t begin, end;
   int64_t size() const { return end - begin; }
 };
-// The requests for `wanted`. Two ranges with at most `gap` bytes between them share one, if it does not get longer than
-// `most`. A longer range needs several.
-std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t gap, int64_t most);
+// The requests for `wanted`. Two ranges can share one that is not longer than `most`, and then it also brings what lies
+// between them. That is at most `gap` bytes, and in one request never more than what is wanted of it, unless it is at most
+// `small` bytes. A range that is longer than `most` needs several requests.
+std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t small, int64_t gap, int64_t most);
 
-// How many bytes a context reads ahead of such a file at most, 16 MiB. A test sets less. With 0 it reads page by page.
-std::atomic<int64_t>& MostReadAhead();
+// How a scan reads ahead of such a file, in bytes. A test sets less.
+struct ReadAhead {
+  // The most that a context keeps. With 0 it reads page by page.
+  std::atomic<int64_t> window{16 << 20};
+  // The longest request. Longer ones gain hardly anything, but hold rows back.
+  std::atomic<int64_t> request{8 << 20};
+  // A store takes about as long to begin with an answer as it then needs for several megabytes. So it costs less to read
+  // this much for nothing than to ask once more.
+  std::atomic<int64_t> cheap{1 << 20};
+};
+ReadAhead& HostReadAhead();
 
-// A file that the application reads. A read can take any time.
-class HostFile final : public File {
+// What a context has read ahead and not yet used.
+class Windows final : public SpareMemory {
  public:
-  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
-  // The same file for one execution. Asks the application nothing.
-  HostFile(const HostFile& planned, CancelToken cancel)
-      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)) {}
-  int64_t size() const override { return size_; }
-  std::string_view path() const override { return *name_; }
-  bool IsSlow() const override { return true; }
-  const CancelToken& cancel() const { return cancel_; }
-  // Reads ranges ahead and keeps them, so that a few long requests stand for many short ones. `needed` has the ranges
-  // of everything that can still be asked for: a window goes when all of that has been read from it.
-  void Fetch(std::vector<FileRange> requests, std::span<const FileRange> needed, const std::shared_ptr<QueryBudget>& budget,
-             size_t at_once, const std::function<void(size_t helpers, const std::function<void()>& work)>& run_waiting);
-  size_t window_bytes() const;
-  void DropWindows() { windows_.clear(); }
-  bool CanReadAvailable() const noexcept override { return !windows_.empty(); }
-  std::size_t ReadAvailable(int64_t offset, std::span<std::byte> to) const override;
-  void Read(int64_t offset, std::span<std::byte> to) const override;
-  // Whether the last read has thrown what the application threw.
-  bool failed() const { return failed_; }
+  explicit Windows(std::shared_ptr<BudgetState> budget) : budget_(std::move(budget)) { budget_->AddSpare(*this); }
+  ~Windows() { budget_->RemoveSpare(*this); }
+  Windows(const Windows&) = delete;
+  Windows& operator=(const Windows&) = delete;
+  // `left` says how much of it somebody can still need. It goes when so much has been taken from it.
+  void Add(int64_t begin, MutableBuffer bytes, uint64_t left);
+  void GiveBack() noexcept override;
+  bool empty() const;
+  size_t bytes() const;
+  // Copies what comes first of `to`, and returns how much.
+  size_t Take(int64_t offset, std::span<std::byte> to);
 
  private:
   struct Window {
     int64_t begin;
     MutableBuffer bytes;
-    uint64_t left;  // Of what somebody needs.
+    uint64_t left;
   };
+  const std::shared_ptr<BudgetState> budget_;
+  mutable std::mutex mutex_;  // Another thread can take the memory back.
+  std::vector<Window> windows_;
+};
+
+// A file that the application reads. A read can take any time.
+class HostFile final : public File {
+ public:
+  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
+  // The same file for one context of an execution. Asks the application nothing.
+  HostFile(const HostFile& planned, CancelToken cancel, Windows* windows = nullptr)
+      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)), windows_(windows) {}
+  int64_t size() const override { return size_; }
+  std::string_view path() const override { return *name_; }
+  bool IsSlow() const override { return true; }
+  const CancelToken& cancel() const { return cancel_; }
+  // Reads ranges ahead into the windows. `needed` has all that can still be asked for.
+  void Fetch(const std::vector<FileRange>& requests, std::span<const FileRange> needed, const std::shared_ptr<QueryBudget>& budget,
+             size_t at_once, const std::function<void(size_t helpers, const std::function<void()>& work)>& run_waiting);
+  bool CanReadAvailable() const noexcept override { return windows_ && !windows_->empty(); }
+  std::size_t ReadAvailable(int64_t offset, std::span<std::byte> to) const override { return windows_ ? windows_->Take(offset, to) : 0; }
+  void Read(int64_t offset, std::span<std::byte> to) const override;
+  // Whether the last read has thrown what the application threw.
+  bool failed() const { return failed_; }
+
+ private:
   void Request(int64_t offset, std::span<std::byte> to, const CancelToken& cancel, ProfileSlot* profile) const;
   std::shared_ptr<RandomAccessFile> file_;
   std::shared_ptr<const std::string> name_;
   int64_t size_;
   CancelToken cancel_;
-  mutable std::vector<Window> windows_;
+  Windows* windows_ = nullptr;
   mutable bool failed_ = false;
 };
 std::shared_ptr<File> OpenFile(const std::string& path);

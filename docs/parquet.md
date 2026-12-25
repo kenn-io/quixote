@@ -41,11 +41,16 @@ in one request, which has the footer of most files. Its first four bytes are not
 For pages, a context collects what its waiting columns still need in the row group
 (`ReadHostPages`): the rest of their chunks, or the pages that the page index has left. Late
 columns wait for the filter as in a local file, but come along if they are small and near.
-`PlanRequests` joins ranges with up to 1 MiB between them, and a context can have several
-requests open. `HostFile` keeps the answers in windows, and the CPU workers take pages from
+`PlanRequests` joins ranges with up to 1 MiB between them, but never reads more for nothing
+than what is wanted (64 KiB are always allowed). A context can have several requests open. `HostFile` keeps the answers in windows, and the CPU workers take pages from
 there as they take those of a local file from the page cache (`ReadAvailable`). A window goes
 when all that the scan can still need has been taken from it, or at the end of the row group.
-Without memory for windows, a scan reads page by page.
+Windows are `SpareMemory`: before an allocation of the query fails, the query takes them all
+back and tries again. The scan then asks the application once more for what it lost. So
+reading ahead makes no query fail that would run page by page. A context only waits for
+requests that have some bytes of the pages it waits for. What comes later in the row group
+would hold back its rows. The page index is skipped if all columns of the row group together
+cost less than its request.
 
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
 starts its filter from a mask without them, and does not expand their text from a

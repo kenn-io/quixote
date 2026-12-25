@@ -25,6 +25,7 @@ struct ValueEncoding {
 };
 // Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
 void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
+constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
   int32_t length = 0;

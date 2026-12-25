@@ -563,7 +563,7 @@ class IndexProtocol : public TCompactProtocolT<Transport> {
 // An unusable optional block leaves the ordinary column reader in charge.
 template<class Parse>
 bool ReadIndex(const File& file, IndexBlock block, int64_t end, WireBytes& bytes, Parse parse) {
-  if (!block.valid(end) || block.length > (16 << 20)) return false;
+  if (!block.valid(end) || block.length > kLargestIndex) return false;
   bytes.resize(block.length);
   file.Read(block.offset, std::as_writable_bytes(std::span(bytes)));
   try {
@@ -2026,11 +2026,11 @@ Footer FooterReader::Read(const File& file) {
   std::array<std::byte, 8> trailer;
   std::vector<std::byte> end;
   if (file.IsSlow()) {
-    // Has the whole footer of most files. The start of a longer file would need a request of its own, and other
-    // readers do not look at it either.
+    // Has the whole footer of most files.
     end.resize(std::min<int64_t>(size, 64 << 10));
     file.Read(size - end.size(), end);
-    std::memcpy(header.data(), std::ssize(end) == size ? end.data() : end.data() + end.size() - 4, 4);
+    // The start of a longer file would need a request of its own. Other readers do not look at it either.
+    std::memcpy(header.data(), std::ssize(end) == size ? static_cast<const void*>(end.data()) : "PAR1", 4);
     std::memcpy(trailer.data(), end.data() + end.size() - 8, 8);
     end.resize(end.size() - 8);
   } else {

@@ -96,21 +96,26 @@ class StoredObject final : public quixote::RandomAccessFile {
 - **One version.** The bytes must never change. If the store can replace the object, ask for the
   version that you opened, and throw if the store has another one.
 - **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
-  each CPU thread of the runtime if that is more. `ReadAt` can take as long as it needs, and other
-  queries go on meanwhile. `size()` and `name()` must not wait.
+  each context of the query if that is more. By default a query has one context for each CPU thread.
+  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
+  must not wait.
 - **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
   error too.
 - **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
   enough rows. Return or throw soon, because the query waits for that. See
   [Cancel a lookup that waits](cpp.md#cancel-a-lookup-that-waits) for the callback.
 - **Footers.** `ScanParquet` reads the footers of all files before it returns, up to 16 at the same
-  time. Mostly the last 64 KiB of a file are enough for that. `Session::Cancel()` and
-  `Session::Close()` end these reads as well.
+  time. Mostly the last 64 KiB of a file are enough for that. Quixote does not look at the start of a
+  longer file, so damage there can stay unnoticed. `Session::Cancel()` and `Session::Close()` end
+  these reads as well.
 - **Large requests.** Quixote asks for all that a query needs of a row group in few requests of up to
-  8 MiB. Columns with less than 1 MiB between them share a request. A column that is only needed for
-  rows that pass a filter comes later, unless it is small and lies close by. What was read ahead
-  counts toward the memory limit of the query, up to 16 MiB for each CPU thread. If there is little
-  memory, Quixote asks for one page at a time.
+  8 MiB. Columns that lie close to each other share a request, which then also brings what is between
+  them: at most 1 MiB, and in requests of more than 128 KiB never more than what is needed. A column
+  that is only needed for rows that pass a filter comes later, unless it is small and lies close by.
+- **Memory.** What was read ahead counts toward the memory limit of the query. It takes at most
+  16 MiB for each context, and at most a quarter of the memory that the query has left. The query
+  gives it up when it needs the memory for something else. With too little memory, Quixote asks for
+  one page at a time.
 
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:
