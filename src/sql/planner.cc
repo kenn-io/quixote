@@ -3957,14 +3957,33 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
                         lc.untyped_null && rc.untyped_null, std::move(out_untyped_params), lc.written_name});
   }
-  Query lq = left.query.Select(std::move(lproj));
-  Query rq = right.query.Select(std::move(rproj));
-  Query combined = [&]() {
+  // A UNION that reads another one removes its duplicates too. So a chain of them does that once, at its end, and
+  // not again after each part. The casts of each part stay, as they can make values equal. But a side that is converted
+  // here comes without its duplicates: there can be millions of them, and each would be converted.
+  const auto repeats = [&](const Relation& side) {
+    if (!side.union_rows || !SameQuery(side.query, side.union_rows->result)) return false;
+    for (size_t i = 0; i < out_cols.size(); ++i)
+      if (!side.columns[i].untyped_null && side.columns[i].type != out_cols[i].type) return false;
+    return true;
+  };
+  const bool lrepeats = repeats(left), rrepeats = repeats(right);
+  std::optional<Query> all_rows;
+  Query combined = [&]() -> Query {
+    if (op.kind == SetOpKind::Union) {
+      all_rows = (lrepeats ? left.union_rows->repeated : left.query).Select(std::move(lproj))
+                     .UnionAll((rrepeats ? right.union_rows->repeated : right.query).Select(std::move(rproj)));
+      return all_rows->Distinct();
+    }
+    Query lq = left.query.Select(lproj);
+    Query rq = right.query.Select(rproj);
+    if (op.kind == SetOpKind::UnionAll && (lrepeats || rrepeats))
+      all_rows = (lrepeats ? left.union_rows->repeated.Select(std::move(lproj)) : lq)
+                     .UnionAll(rrepeats ? right.union_rows->repeated.Select(std::move(rproj)) : rq);
     if (op.kind == SetOpKind::Intersect || op.kind == SetOpKind::Except)
       if (auto joined = SetOperationAsJoin(st, lq, rq, op.kind == SetOpKind::Intersect)) return std::move(*joined);
     switch (op.kind) {
+      case SetOpKind::Union: break;
       case SetOpKind::UnionAll: return lq.UnionAll(std::move(rq));
-      case SetOpKind::Union: return lq.UnionAll(std::move(rq)).Distinct();
       case SetOpKind::Intersect: return lq.Intersect(std::move(rq), false);
       case SetOpKind::IntersectAll: return lq.Intersect(std::move(rq), true);
       case SetOpKind::Except: return lq.Except(std::move(rq), false);
@@ -3972,6 +3991,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     }
     return lq;
   }();
+  std::shared_ptr<const UnionRows> union_rows;
+  if (all_rows) union_rows = std::make_shared<UnionRows>(UnionRows{combined, std::move(*all_rows)});
 
   if (!order_by.empty()) {
     std::vector<SortKey> keys;
@@ -3997,7 +4018,9 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
     const uint64_t lim = limit ? *limit : (std::numeric_limits<uint64_t>::max() - offset);
     combined = combined.Limit(lim, offset);
   }
-  return {std::move(combined), std::move(out_cols)};
+  Relation out{std::move(combined), std::move(out_cols)};
+  out.union_rows = std::move(union_rows);
+  return out;
 }
 
 std::vector<std::string> CteColumnNames(const CteAst& cte, const Relation& rel) {

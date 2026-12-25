@@ -8,7 +8,8 @@ Two subcommands:
   compare  Build and run paired interleaved TPC-H measurements for base vs head.
   poll     Poll GitHub for settled trusted PRs (same-repo PRs from users with
            live write, maintain, or admin permission by default), run compare,
-           and post a fresh PR comment for each benchmarked commit.
+           and post a fresh PR comment for each benchmarked commit. PRs with
+           the label `smoke-first` go before the others.
 
 Run via `uv run benchmarks/tpch/pr_smoke.py ...`. Inline script metadata keeps
 the poller isolated from the project environment while child worktrees use `uv`
@@ -49,6 +50,7 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.tpch import cpus as tpch_cpus
 
 COMMENT_MARKER = "<!-- quixote-tpch-smoke -->"
+FIRST_LABEL = "smoke-first"
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 DEFAULT_THREADS = 16
@@ -180,6 +182,7 @@ class PullRequest:
     base_repo: str | None = None
     head_repo_owner: str | None = None
     head_repo_owner_type: str | None = None
+    goes_first: bool = False
 
 
 class GitHubAPI(Protocol):
@@ -351,6 +354,7 @@ class GitHubClient:
                     base_repo=str(base_repo) if base_repo else None,
                     head_repo_owner=str(head_repo_owner) if head_repo_owner else None,
                     head_repo_owner_type=str(head_repo_owner_type) if head_repo_owner_type else None,
+                    goes_first=any(label.get("name") == FIRST_LABEL for label in raw.get("labels") or []),
                 )
             )
         return result
@@ -3037,7 +3041,7 @@ def poll_once(
 
     state.save(state_path)
 
-    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, int, float, int]:
+    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, int, int, float, int]:
         pr, rec = pair
         has_pending = bool(
             rec.pending_comment_file
@@ -3045,11 +3049,13 @@ def poll_once(
             and rec.pending_comment_base_ref == pr.base_ref
             and Path(rec.pending_comment_file).is_file()
         )
-        # Flush pending comments first. A head that never ran goes before one that a noisy host sent back, which
-        # would else take its place again and again. Then PRs targeting main go ahead of stacked feature-branch PRs.
-        # Among these, the PR goes first that has waited longest for a result, whatever was pushed to it meanwhile.
+        # Flush pending comments first, and then take the PRs that someone put first with a label. A head that never ran
+        # goes before one that a noisy host sent back, which would else take its place again and again. Then PRs
+        # targeting main go ahead of stacked feature-branch PRs. Among these, the PR goes first that has waited longest
+        # for a result, whatever was pushed to it meanwhile.
         return (
             0 if has_pending else 1,
+            0 if pr.goes_first else 1,
             0 if rec.last_attempt_at is None else 1,
             0 if pr.base_ref == "main" else 1,
             (rec.waiting_since or rec.sha_first_seen_at) if rec.last_attempt_at is None else rec.last_attempt_at,
