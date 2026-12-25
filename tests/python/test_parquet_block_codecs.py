@@ -38,7 +38,7 @@ def test_pages_of_all_sizes(tmp_path, codec):
     with qe.Session() as session:
         session.from_arrow(table).sink_parquet(path, compression=codec, page_rows=1, row_group_rows=500)
         assert session.scan_parquet(path).collect().to_arrow().equals(table)
-    assert pq.read_metadata(path).row_group(0).column(1).compression == {"snappy": "SNAPPY", "lz4": "LZ4_RAW"}[codec]
+    assert pq.read_metadata(path).row_group(0).column(1).compression == codec.upper()
     assert pq.read_table(path).equals(table)
     with duckdb.connect() as db:
         assert db.execute(f"SELECT b FROM '{path}' ORDER BY i").to_arrow_table()["b"].combine_chunks().equals(table["b"].combine_chunks())
