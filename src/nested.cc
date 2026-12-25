@@ -181,7 +181,10 @@ int CompareCells(const Type& type, const CellValue& a, const CellValue& b, StopC
       if (const int order = CompareCells(type.fields()[list ? 0 : i].type, ChildAt(type, a.nested, i), ChildAt(type, b.nested, i), stop)) return order;
     return (n > m) - (n < m);
   }
-  if (type.has_byte_offsets()) return a.text.compare(b.text);
+  if (type.has_byte_offsets()) {
+    if (stop) stop->Add(std::min(a.text.size(), b.text.size()));
+    return a.text.compare(b.text);
+  }
   if (type.is_floating()) return FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
   return (a.number > b.number) - (a.number < b.number);
 }

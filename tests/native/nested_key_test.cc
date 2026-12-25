@@ -225,6 +225,21 @@ void StopWithTheirQuery() {
   list.offsets = std::move(offsets).Freeze();
   const auto long_vector = ColumnVector(type, list);
   const auto long_keys = EncodeKeys(f.budget, type, long_vector, 1, same);
+  // Two long texts that are equal.
+  const auto texts_type = Type::List(Type::Utf8);
+  constexpr int32_t kText = 5 << 20;
+  std::vector<Column> texts(1);
+  const auto bytes_of = [&](const auto& values) {
+    auto buffer = MutableBuffer::Allocate(f.budget, std::span(values).size_bytes());
+    std::memcpy(buffer.data(), std::data(values), buffer.size());
+    return std::move(buffer).Freeze();
+  };
+  texts[0].values = bytes_of(std::string(2 * kText, 'a'));
+  texts[0].offsets = bytes_of(std::array<int32_t, 3>{0, kText, 2 * kText});
+  Column text_list;
+  text_list.children = NestedColumns::Make(f.budget, texts_type, 2, [&](size_t) { return texts[0]; });
+  text_list.offsets = bytes_of(std::array<int32_t, 2>{0, 2});
+  const auto text_vector = ColumnVector(texts_type, text_list);
   const auto text_key = "\1" + std::string(6 << 20, 'a') + std::string(2, '\0');
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
@@ -234,9 +249,12 @@ void StopWithTheirQuery() {
       CHECK(EncodeKeys(query.budget(), type, vector, 20, same, &query).values.size() == keys.values.size());
       // Both have looked for a cancel before there is one. So they can notice it only within the list.
       const NestedOrder order(type, list, list, std::pmr::get_default_resource(), &query);
-      StopCheck stop(&query, "comparison cancelled");
+      StopCheck stop(&query, "comparison cancelled"), text_stop(&query, "comparison cancelled");
       const auto long_cell = CellAt(type, long_vector, 0);
+      const NestedOrder text_order(texts_type, text_list, text_list, std::pmr::get_default_resource(), &query);
+      const auto text_cell = CellAt(texts_type, text_vector, 0);
       CHECK(order.Compare(0, 0) == 0 && CompareCells(type, long_cell, long_cell, &stop) == 0);
+      CHECK(text_order.Compare(0, 0) == 0 && CompareCells(texts_type, text_cell, text_cell, &text_stop) == 0);
       const std::function<void()> calls[]{
           // The cancel comes when the key is read.
           [&] {
@@ -250,6 +268,8 @@ void StopWithTheirQuery() {
           [&] { EncodeKeys(query.budget(), type, long_vector, 1, same, &query); },
           [&] { order.Compare(0, 0); },
           [&] { CompareCells(type, long_cell, long_cell, &stop); },
+          [&] { text_order.Compare(0, 0); },
+          [&] { CompareCells(texts_type, text_cell, text_cell, &text_stop); },
       };
       for (const auto& call : calls) {
         try {
@@ -265,7 +285,7 @@ void StopWithTheirQuery() {
     } catch (const EngineError& error) {
       stopped += error.code() == ErrorCode::Cancelled;
     }
-    CHECK(stopped == 7);
+    CHECK(stopped == 9);
   }
 }
 
