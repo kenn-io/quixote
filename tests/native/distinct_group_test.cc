@@ -128,10 +128,59 @@ void PartitionLeftHalfFilledIsNotUsedAgain() {
   }
   CHECK(failures > 0);
 }
+
+// Without groups, there are as many partitions as the rows that are likely to come can fill. The estimate counts only
+// the share that passed the filter so far.
+void PartitionsFollowTheRows() {
+  const Schema schema{{{"k", Type::Int64, false}, {"v", Type::Int64, false}}, {}};
+  constexpr int64_t rows = 10'000;
+  std::vector<Cell> keys, values;
+  std::vector<uint32_t> tenth;
+  for (int64_t i = 0; i < rows; ++i) {
+    keys.push_back(i % 3);
+    values.push_back(i * 7);
+  }
+  for (uint32_t i = 0; i < rows; i += 10) tenth.push_back(i);
+  const auto batch = FixtureBatch(schema, {keys, values});
+  std::vector<Batch> filtered_batches;
+  for (int64_t b = 1; b < 10; ++b) {
+    for (int64_t i = 0; i < rows; ++i) values[i] = b * 100'000 + i;
+    filtered_batches.push_back(FixtureBatch(schema, {keys, values}));
+  }
+  const auto partitions = [&](bool groups, uint64_t input_rows, bool filtered, size_t contexts = 2) {
+    std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(
+        BindGroupBy(BindInput(schema), groups ? std::vector<Expr>{Col("k")} : std::vector<Expr>{}, {Col("v").CountDistinct(), CountRows()}));
+    while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
+    CHECK(plan);
+    const auto storage = DistinctStoragePlan(plan);
+    const auto operands = DistinctOperands(*plan, *storage);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+    BudgetResource resource(budget);
+    DistinctState state(&resource, budget, *plan, operands, contexts, input_rows);
+    KernelScratch scratch(&resource);
+    // One context gets all rows. If a tenth of each batch passes, it has enough values for partitions after nine.
+    if (filtered) {
+      for (const auto& part : filtered_batches) state.IngestBatch(0, scratch, Columns(part), 0, rows, tenth);
+    } else {
+      state.IngestBatch(0, scratch, Columns(batch), 0, rows, {});
+    }
+    for (size_t worker = 0; worker < contexts; ++worker)
+      while (!state.FinishWorkerFlush(worker)) {}
+    state.PrepareFinalTasks();
+    return state.TotalFinalTasks();
+  };
+  CHECK(partitions(false, 100'000'000, false) == 256);
+  CHECK(partitions(false, 64 * 16384, false) == 64);
+  CHECK(partitions(false, 0, false) == 16);  // As many as the contexts need.
+  CHECK(partitions(false, 0, false, 20) == 128);
+  CHECK(partitions(false, 320 * 16384, true) == 32);
+  CHECK(partitions(true, 100'000'000, false) == 16);
+}
 }
 
 int main() {
   LateNullKeys();
+  PartitionsFollowTheRows();
   PartitionLeftHalfFilledIsNotUsedAgain();
   for (auto type : {Type::Binary(), Type::LargeBinary()}) {
     SpillAcrossContexts(type, 3, 1024, {3, 2});

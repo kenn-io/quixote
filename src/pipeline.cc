@@ -719,7 +719,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       if (spill_) table_memory = &spill_->memory;
       distinct_ = std::allocate_shared<DistinctState>(
           ResourceAllocator<DistinctState>(resource_), table_memory, budget_, InputPlan(),
-          distinct_plan_->operands, contexts);
+          distinct_plan_->operands, contexts, input_rows_);
     }
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     // A state that appended groups can only be merged into new states. The

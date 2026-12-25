@@ -176,7 +176,10 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
-  static constexpr size_t kDrainThresholdRows = 4096;
+  // A context adds the rows of a partition to its table once so many wait there.
+  static constexpr size_t kGroupedPassRows = 4096, kPassRows = 16384;
+  // So many rows are worth a partition of their own, up to so many partitions.
+  static constexpr size_t kPartitionRows = 16384, kMostPartitions = 256;
   static constexpr size_t kSeenFilterSlots = 2048;
   static constexpr size_t kChunkTextBytes = 64 << 10;
   static constexpr size_t kMaxRecycledChunks = 32;
@@ -192,12 +195,13 @@ class DistinctState {
     explicit StagedChunk(std::pmr::memory_resource* r) : rows(r), text(r) {}
   };
 
-  // `operands` are the plan's, from DistinctOperands, and outlive this state.
+  // `operands` are the plan's, from DistinctOperands, and outlive this state. `input_rows` is an estimate of all rows
+  // that IngestBatch gets, before its selections.
   DistinctState(std::pmr::memory_resource* table_resource,
                 std::shared_ptr<QueryBudget> budget,
                 const BoundPlan& plan,
                 std::span<const DistinctOperand> operands,
-                size_t contexts);
+                size_t contexts, uint64_t input_rows = 0);
   ~DistinctState() = default;
 
   DistinctState(const DistinctState&) = delete;
@@ -316,6 +320,7 @@ class DistinctState {
     size_t num_partitions = 0;
     unsigned part_shift = 0;
     size_t chunk_rows = 0;
+    size_t pass_rows = 0;
     size_t max_queued_bytes = 0;
     size_t max_recycled_chunks = 0;
     std::atomic<size_t> queued_bytes{0};
@@ -332,6 +337,7 @@ class DistinctState {
     std::optional<DistinctTable> local;
     std::pmr::vector<StagedChunk> staging;
     std::pmr::vector<SeenSlot> seen_filter;
+    uint64_t local_rows = 0;  // That went into `local`.
     size_t batches_seen = 0;
     size_t next_filter_probe = 0;
     size_t filter_probe_interval = 16;
@@ -351,6 +357,7 @@ class DistinctState {
 
   struct alignas(64) WorkerState {
     std::pmr::deque<WorkerOperandState> ops;
+    uint64_t rows_read = 0;  // Before any selection.
     // Shared per-tile key evaluation buffers (evaluated once across all D operands).
     std::pmr::vector<int64_t> tile_keys;       // n * K
     std::pmr::vector<uint8_t> tile_key_valid;  // n * K
@@ -388,7 +395,7 @@ class DistinctState {
   };
 
   DistinctTable* NextSpillTable(size_t d, size_t& drain_rows);
-  void TryActivatePartitioned(size_t d);
+  void TryActivatePartitioned(size_t d, uint64_t expected_rows);
   template <bool Filter>
   bool StageFixed(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
   std::optional<size_t> StageIntegerRuns(WorkerOperandState& wo, std::span<const Column> input,
@@ -408,6 +415,7 @@ class DistinctState {
   std::shared_ptr<QueryBudget> budget_;
   const BoundPlan& plan_;
   size_t contexts_;
+  uint64_t input_rows_;
   size_t key_count_;
   std::vector<LaneKind> key_kinds_;
   size_t key_text_count_ = 0;

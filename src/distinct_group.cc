@@ -711,11 +711,12 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
                              std::shared_ptr<QueryBudget> budget,
                              const BoundPlan& plan,
                              std::span<const DistinctOperand> operands,
-                             size_t contexts)
+                             size_t contexts, uint64_t input_rows)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
       contexts_(contexts),
+      input_rows_(input_rows),
       key_count_(plan.keys.size()),
       operands_(table_resource),
       workers_(table_resource),
@@ -777,7 +778,7 @@ DistinctState::DistinctState(std::pmr::memory_resource* table_resource,
   }
 }
 
-void DistinctState::TryActivatePartitioned(size_t d) {
+void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   auto& op = operands_[d];
   if (op.partitioned.load(std::memory_order_acquire) || contexts_ < 2) return;
   std::lock_guard guard(op.init_mu);
@@ -789,7 +790,10 @@ void DistinctState::TryActivatePartitioned(size_t d) {
     std::lock_guard bguard(bstate.ledger->mutex);
     headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
   }
-  const size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  // The more partitions, the more likely the table of each fits into a cache. Groups gain nothing by that. Each
+  // partition has a part of most groups, and these have to be added up in the end.
+  if (!key_count_) max_p = std::max<size_t>(max_p, std::bit_floor(std::min<uint64_t>(expected_rows / kPartitionRows, kMostPartitions)));
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
@@ -809,6 +813,7 @@ void DistinctState::TryActivatePartitioned(size_t d) {
   op.num_partitions = chosen_p;
   op.part_shift = 64 - static_cast<unsigned>(std::countr_zero(chosen_p));
   op.chunk_rows = chosen_chunk;
+  op.pass_rows = key_count_ ? kGroupedPassRows : kPassRows;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
@@ -845,7 +850,7 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
       part.free_chunks.pop_back();
     }
   }
-  if (allow_drain && (p_rows >= kDrainThresholdRows || total_q >= op.max_queued_bytes)) {
+  if (allow_drain && (p_rows >= op.pass_rows || total_q >= op.max_queued_bytes)) {
     DrainPartitionTry(d, p);
     if (op.queued_bytes.load(std::memory_order_relaxed) >= op.max_queued_bytes) {
       for (size_t off = 1; off < op.num_partitions; ++off) {
@@ -1040,10 +1045,11 @@ bool DistinctState::SameTextTuple(const WorkerState& w, LaneKind value_kind, siz
 void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
                                 std::span<const Column> input, uint64_t begin,
                                 uint64_t count, Selection selection) {
+  auto& w = workers_[worker];
+  const uint64_t read_before = std::exchange(w.rows_read, w.rows_read + count);
   const size_t total_rows = selection ? selection->size() : static_cast<size_t>(count);
   if (!total_rows) return;
 
-  auto& w = workers_[worker];
   const size_t K = key_count_;
   const size_t D = operands_.size();
 
@@ -1426,7 +1432,11 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
           ++out;
         }
         tbl.InsertBatch(w.local_kbuf, w.local_vbuf, w.local_hbuf);
-        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) TryActivatePartitioned(d);
+        wo.local_rows += valid_count;
+        if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
+          const double read = double(read_before) + double(count) * double(tile_start + n) / double(total_rows);
+          TryActivatePartitioned(d, uint64_t(double(input_rows_) * double(wo.local_rows) / read));
+        }
         continue;
       }
 
@@ -1921,6 +1931,7 @@ void DistinctState::ResetAfterSpill() {
     op.num_partitions = 0;
     op.part_shift = 0;
     op.chunk_rows = 0;
+    op.pass_rows = 0;
     op.max_queued_bytes = 0;
     op.max_recycled_chunks = 0;
     op.queued_bytes.store(0, std::memory_order_relaxed);
@@ -1930,8 +1941,10 @@ void DistinctState::ResetAfterSpill() {
   }
   for (size_t w = 0; w < contexts_; ++w) {
     auto& ws = workers_[w];
+    ws.rows_read = 0;
     for (auto& wo : ws.ops) {
       wo.local.reset();
+      wo.local_rows = 0;
       wo.staging.clear();
       wo.seen_filter.clear();
       wo.filter_enabled = false;
