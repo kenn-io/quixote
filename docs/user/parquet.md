@@ -112,6 +112,12 @@ files are unsupported.
   group whose latest date is too early. Quixote writes these statistics for
   every column. Unsigned pruning uses type-ordered bounds. Floating-point bounds
   exclude NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- Bounds of a text also decide conditions on its beginning, such as
+  `left(code, 2) = '17'`. For `substr(name, start, length)`, the smallest and
+  the largest text have to agree on all characters before `start`.
+- If the statistics show that a filter is true for every row that the other
+  filters leave, the scan drops it. It then reads the column only if the query
+  needs it elsewhere, and a damaged page in it stays unnoticed.
 - Quixote cuts text and binary bounds after 256 bytes and marks them as inexact.
   A cut minimum is a prefix of the value. A cut maximum is a prefix whose end is
   raised, so it still sorts after the value. If one row group has no such prefix,
