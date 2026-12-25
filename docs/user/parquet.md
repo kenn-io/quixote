@@ -78,10 +78,11 @@ query memory limit. Reduce the row group size when writing very large values.
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | TIMESTAMP(MICROS), preserving the UTC flag. Cast other units first: `CAST(t AS TIMESTAMP)` drops the digits after microseconds. |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and the UTC flag. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds. |
+| Time | Not supported yet | INT32 with TIME(MILLIS), INT64 with TIME(MICROS or NANOS), without the UTC flag. `TIME(0)` is written in milliseconds. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
-| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64, Time and Timestamp when smaller |
 | BYTE_STREAM_SPLIT | FLOAT, DOUBLE, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |

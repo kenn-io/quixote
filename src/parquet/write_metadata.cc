@@ -67,12 +67,21 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
       return format::Encoding::PLAIN;
   }
 }
+// Parquet has no unit for seconds, so they are written as milliseconds.
+format::TimeUnit WireUnit(TimeUnit unit) {
+  format::TimeUnit out;
+  if (unit == TimeUnit::Micro) out.__set_MICROS(format::MicroSeconds{});
+  else if (unit == TimeUnit::Nano) out.__set_NANOS(format::NanoSeconds{});
+  else out.__set_MILLIS(format::MilliSeconds{});
+  return out;
+}
 format::Type::type PhysicalType(Type type) {
   if (type == Type::Boolean) return format::Type::BOOLEAN;
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
   if (type == Type::Float32) return format::Type::FLOAT;
   if (type == Type::Float64) return format::Type::DOUBLE;
-  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date()) return format::Type::INT32;
+  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date() || type.id() == TypeId::kTime32)
+    return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
     if (type.precision() <= 9) return format::Type::INT32;
     if (type.precision() > 18) return format::Type::FIXED_LEN_BYTE_ARRAY;
@@ -292,15 +301,25 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       logical.write(&p);
     }
     if (field.type.id() == TypeId::Timestamp) {
-      const bool utc = field.type == Type::TimestampUtc();
-      if (utc) I32(p, 6, format::ConvertedType::TIMESTAMP_MICROS);
-      format::TimeUnit unit;
-      unit.__set_MICROS(format::MicroSeconds{});
+      const bool utc = !field.type.timezone().empty();
+      const auto unit = WireUnit(field.type.unit());
+      // The old annotation means UTC and has no nanoseconds.
+      if (utc && !unit.__isset.NANOS)
+        I32(p, 6, unit.__isset.MILLIS ? format::ConvertedType::TIMESTAMP_MILLIS : format::ConvertedType::TIMESTAMP_MICROS);
       format::TimestampType stamp;
       stamp.__set_isAdjustedToUTC(utc);
       stamp.__set_unit(unit);
       format::LogicalType logical;
       logical.__set_TIMESTAMP(stamp);
+      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      logical.write(&p);
+    }
+    if (field.type.is_time()) {
+      format::TimeType time;
+      time.__set_isAdjustedToUTC(false);
+      time.__set_unit(WireUnit(field.type.unit()));
+      format::LogicalType logical;
+      logical.__set_TIME(time);
       p.writeFieldBegin("logicalType", T_STRUCT, 10);
       logical.write(&p);
     }

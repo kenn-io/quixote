@@ -14,7 +14,7 @@ T LoadInteger(std::string_view value) {
 }
 }
 std::pair<Int128, Int128> PackIntegers(Type type, std::span<const std::string_view> values, Bytes& output) {
-  auto pack = [&]<class T, bool Date = false>() -> std::pair<Int128, Int128> {
+  auto pack = [&]<class T, bool Date = false, bool Seconds = false>() -> std::pair<Int128, Int128> {
     using Word = std::conditional_t<Date || sizeof(T) < 4, int32_t, T>;
     if (values.size() > INT32_MAX / sizeof(Word))
       throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
@@ -28,6 +28,10 @@ std::pair<Int128, Int128> PackIntegers(Type type, std::span<const std::string_vi
         const auto day = value / 86400000;
         if (day < INT32_MIN || day > INT32_MAX) throw EngineError(ErrorCode::Invalid, "Parquet DATE overflow");
         word = static_cast<Word>(day);
+      } else if constexpr (Seconds) {
+        if (value > std::numeric_limits<T>::max() / 1000 || value < std::numeric_limits<T>::min() / 1000)
+          throw EngineError(ErrorCode::Invalid, "Parquet has no seconds, and this " + type.ToString() + " value is too large in milliseconds");
+        word = value * 1000;
       } else word = value;
       low = std::min(low, word);
       high = std::max(high, word);
@@ -39,6 +43,10 @@ std::pair<Int128, Int128> PackIntegers(Type type, std::span<const std::string_vi
   };
   switch (type.id()) {
     case TypeId::kDate64: return pack.template operator()<int64_t, true>();
+    case TypeId::kTime32:
+      return type.unit() == TimeUnit::Second ? pack.template operator()<int32_t, false, true>() : pack.template operator()<int32_t>();
+    case TypeId::Timestamp:
+      return type.unit() == TimeUnit::Second ? pack.template operator()<int64_t, false, true>() : pack.template operator()<int64_t>();
     case TypeId::Int8: return pack.template operator()<int8_t>();
     case TypeId::UInt8: return pack.template operator()<uint8_t>();
     case TypeId::Int16: return pack.template operator()<int16_t>();
@@ -130,7 +138,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   if (!type.has_byte_offsets()) {
     Bytes delta(resource), ids(resource);
     if constexpr (std::endian::native == std::endian::little) {
-      if ((type == Type::Int32 || type == Type::Date64()) && TryEncodeDelta(output, 32, delta))
+      if ((type == Type::Int32 || type == Type::Date64() || type.id() == TypeId::kTime32) && TryEncodeDelta(output, 32, delta))
         best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();

@@ -71,8 +71,13 @@ std::pair<ipc::Type, fb::Offset<void>> ArrowType(fb::FlatBufferBuilder& b, Type 
   if (t == Type::LargeBinary()) return {ipc::Type_LargeBinary, ipc::CreateLargeBinary(b).Union()};
   if (t == Type::Utf8) return {ipc::Type_Utf8, ipc::CreateUtf8(b).Union()};
   if (t == Type::Binary()) return {ipc::Type_Binary, ipc::CreateBinary(b).Union()};
-  if (t.id() == TypeId::Timestamp) return {ipc::Type_Timestamp, ipc::CreateTimestamp(
-      b, ipc::TimeUnit_MICROSECOND, t == Type::TimestampUtc() ? b.CreateString("UTC") : 0).Union()};
+  if (t.id() == TypeId::Timestamp || t.is_time()) {
+    // The unit in the file, which has no seconds.
+    const auto unit = t.unit() == TimeUnit::Micro ? ipc::TimeUnit_MICROSECOND
+                      : t.unit() == TimeUnit::Nano ? ipc::TimeUnit_NANOSECOND : ipc::TimeUnit_MILLISECOND;
+    if (t.is_time()) return {ipc::Type_Time, ipc::CreateTime(b, unit, t.id() == TypeId::kTime32 ? 32 : 64).Union()};
+    return {ipc::Type_Timestamp, ipc::CreateTimestamp(b, unit, t.timezone().empty() ? 0 : b.CreateString("UTC")).Union()};
+  }
   if (t.id() == TypeId::Decimal128) return {ipc::Type_Decimal, ipc::CreateDecimal(b, t.precision(), t.scale()).Union()};
   throw EngineError(ErrorCode::Type, "unsupported Arrow IPC field");
 }

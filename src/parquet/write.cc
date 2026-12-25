@@ -272,7 +272,8 @@ class ColumnEncoder {
     const auto type = schema.fields[source_index_].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[source_index_].nullable, options);
-    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type == Type::Date64() || type.id() == TypeId::Timestamp)
+    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type == Type::Date64() ||
+        type.id() == TypeId::Timestamp || type.is_time())
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[source_index_], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
