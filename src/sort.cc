@@ -262,9 +262,12 @@ struct ExternalSort {
   bool flush = false, final_merge = false;
 };
 
+// The first `equal_keys` are known to be equal.
+template <size_t equal_keys = 0>
 bool BeforeRows(const BoundPlan& plan, std::span<const Column> a, uint64_t left,
-                std::span<const Column> b, uint64_t right, bool earlier_ordinal, size_t equal_keys = 0) {
-  for (const auto& key : std::span(plan.order).subspan(equal_keys)) {  // The first ones are known to be equal.
+                std::span<const Column> b, uint64_t right, bool earlier_ordinal) {
+  for (auto next = plan.order.begin() + equal_keys; next != plan.order.end(); ++next) {
+    const auto& key = *next;
     const auto& ca = a[key.column];
     const auto& cb = b[key.column];
     const auto va = Valid(ca, left), vb = Valid(cb, right);
@@ -1720,10 +1723,11 @@ class SortState {
         return loaded;
       };
       const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-      const auto scan = [&](auto may_win) {
+      const bool single_key = plan_->order.size() == 1;
+      const auto scan = [&](uint64_t begin, uint64_t end, auto may_win) {
         std::array<uint16_t, kBlockRows> found;
-        for (uint64_t start = 0; start < rows; start += kBlockRows) {
-          const auto count = std::min(kBlockRows, rows - start);
+        for (auto start = begin; start < end; start += kBlockRows) {
+          const auto count = std::min(kBlockRows, end - start);
           const bool dense = !valid || AllBitsSet(valid, column.offset + start, count);
           const auto null = [&](uint64_t row) { return !dense && !bits::GetBit(valid, column.offset + row); };
           size_t winners = 0;
@@ -1741,12 +1745,22 @@ class SortState {
           for (size_t i = 0; i < winners; ++i) {
             const auto row = start + found[i];
             // Equal ones are decided by the other keys, and then by their place.
-            if (null(row) || value(row) != threshold || BeforeRows(*plan_, columns, row, bound.keys, 0, row < earlier, 1)) visit(row);
+            if (single_key || null(row) || value(row) != threshold ||
+                BeforeRows<1>(*plan_, columns, row, bound.keys, 0, row < earlier)) visit(row);
           }
         }
       };
-      if (key.descending) scan([=](Lane v) { return v >= threshold; });
-      else scan([=](Lane v) { return v <= threshold; });
+      const auto with_ties = [&](uint64_t end) {
+        if (key.descending) scan(0, end, [=](Lane v) { return v >= threshold; });
+        else scan(0, end, [=](Lane v) { return v <= threshold; });
+      };
+      const auto without_ties = [&](uint64_t begin) {
+        if (key.descending) scan(begin, rows, [=](Lane v) { return v > threshold; });
+        else scan(begin, rows, [=](Lane v) { return v < threshold; });
+      };
+      // With one key all ties before some row win, and none from there on.
+      with_ties(single_key ? earlier : rows);
+      if (single_key) without_ties(earlier);
       visited = true;
     });
     return visited;
@@ -4368,7 +4382,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
       const bool spill_enabled = resource->ledger()->spill != nullptr;
       size_t workers = 0;
       if (contexts > 1 && plan->row_limit && *plan->row_limit > 0 &&
-          *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 64, lazy->steps.heap, lazy->steps.heaps) &&
+          *plan->row_limit <= std::clamp<uint64_t>(contexts * lazy->steps.heaps / 20, lazy->steps.heap, lazy->steps.heaps) &&
           (!plan->row_offset || *plan->row_limit <= RowOrder::run_rows) && input->channel) {
         const uint64_t k = *plan->row_limit;
         bool fixed_only = true;

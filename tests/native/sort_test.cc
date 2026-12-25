@@ -1966,24 +1966,49 @@ void WinnersFarIntoABatch(bool nulls) {
         (std::vector<Cell>{2199, 2198, 2197, 2196, 2195}));
 }
 
-// All keys are equal, so a row of the second batch only belongs to the result if it is null. Its key hides the same number.
-void NullsBeforeEqualKeys() {
+// The rows `keys` with their place, and a second key that is always the same.
+quixote::Batch EqualSecondKeys(const std::shared_ptr<quixote::detail::QueryBudget>& storage, const quixote::Schema& schema,
+                               int64_t first, const MaybeValues& keys) {
+  using namespace quixote::detail;
+  MaybeValues ids(keys.size()), equal(keys.size(), 3);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = first + int64_t(i);
+  const std::vector<Column> columns{LimitKeys(storage, Type::Int64, keys, 8), LimitKeys(storage, Type::Int64, ids, 8),
+                                    LimitKeys(storage, Type::Int64, equal, 8)};
+  return MakeSinkBatch(storage, schema, keys.size(), columns);
+}
+
+// Of the rows whose keys are equal to those of the bound, the ones before it in the input belong to the result.
+void TiesOfTheBound(bool two_keys) {
   using namespace quixote::detail;
   auto sizes = kSmallLimits;
-  sizes.sample = 1000;
-  ScopedSortSteps steps(sizes);
+  sizes.cut = 40;
   auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
-  const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
-  std::vector<std::pair<uint64_t, Batch>> batches;
-  for (const int64_t first : {0, 200}) {
-    MaybeValues keys(200, 7), ids;
-    for (int64_t row = first; row < first + 200; ++row) ids.push_back(row);
-    if (first) keys[50] = keys[70] = std::nullopt;
-    const std::vector<Column> columns{LimitKeys(storage, Type::Int64, keys, 8), LimitKeys(storage, Type::Int64, ids, 8)};
-    batches.emplace_back(first, MakeSinkBatch(storage, schema, 200, columns));
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}, {"equal", Type::Int64, false, {}}}, {}};
+  std::vector<SortKey> keys{{"k", false, true}};
+  if (two_keys) keys.push_back({"equal"});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  {
+    // The bound among 400 rows is the sixth row of the sample. Two rows are less. Twenty are equal and come before it, and
+    // twenty more after it.
+    ScopedSortSteps steps(sizes);
+    const auto sampled = [&](uint64_t i) { return SampledRow(i, 400.0 / double(sizes.sample)); };
+    MaybeValues values(400, 9);
+    for (size_t row = 0; row < 20; ++row) values[100 + row] = values[300 + row] = 2;
+    for (uint64_t i = 0; i < sizes.sample; ++i) values[sampled(i)] = i < 2 ? 1 : i == 5 ? 2 : 9;
+    const auto expected = StableOrder(values, false, true, 9);
+    CHECK(Values(SortWithLimit(runtime, {schema, {{0, EqualSecondKeys(storage, schema, 0, values)}}, keys, 9}, 1), 1) == expected);
   }
-  CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k", false, true}}, 5}, 1), 1) ==
-        (std::vector<Cell>{250, 270, 0, 1, 2}));
+  {
+    // Here all are equal, so a row of the second batch only belongs to the result if it is null. It hides the same number.
+    sizes.sample = 1000;
+    sizes.cut = 4;
+    ScopedSortSteps steps(sizes);
+    MaybeValues first(200, 7), second = first;
+    second[50] = second[70] = std::nullopt;
+    CHECK(Values(SortWithLimit(runtime, {schema, {{0, EqualSecondKeys(storage, schema, 0, first)},
+                                                  {200, EqualSecondKeys(storage, schema, 200, second)}}, keys, 5}, 1), 1) ==
+          (std::vector<Cell>{250, 270, 0, 1, 2}));
+  }
 }
 
 // A key can repeat at any distance. The sample must see all its values, also if it looks at one row for each repetition.
@@ -4123,7 +4148,7 @@ int main() {
   ParallelSortMaterializeSkewedTightBudgetFallback();
   LimitsAreStableSorts();
   for (const auto kind : {Misleading::Integers, Misleading::Decimals, Misleading::Nulls}) MisleadingSampleGivesNoBound(kind);
-  NullsBeforeEqualKeys();
+  for (const bool two_keys : {false, true}) TiesOfTheBound(two_keys);
   RowsKeepTheirPlacesInACut();
   for (const bool nulls : {false, true}) WinnersFarIntoABatch(nulls);
   LargeLimitWorksInSteps();
