@@ -89,16 +89,24 @@ def test_the_scan_leaves_out_row_groups(session, sales, tmp_path):
     assert scan["row_groups_pruned"] >= scan["row_groups_total"] - 2 > 0
 
 
+def test_a_condition_that_may_keep_most_rows_is_not_tested_for_each_of_them(session):
+    # Text is slow to compare, and nobody knows beforehand that the first two keep nearly all rows.
+    texts = "SELECT * FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text"
+    assert run(session.sql(f"{texts} <> 'none'")) == ([("5", 192), ("x", 8)], [ROWS])
+    assert run(session.sql(f"{texts} LIKE '%5%'")) == ([("5", 192)], [ROWS])
+    assert run(session.sql(f"{texts} = 'x'")) == ([("x", 8)], [8])
+
+
 ABOVE = {
     # Without the other groups, these would give other rows.
     "a_limit_between": (f"SELECT day FROM (SELECT * FROM ({DAILY}) ORDER BY day LIMIT 3) WHERE day >= 2", [(2,)]),
     "a_window_between": (f"SELECT place FROM (SELECT day, row_number() OVER (ORDER BY day) AS place FROM ({DAILY})) WHERE day = 5", [(6,)]),
     # A row without a partner is one because of rows that the condition drops.
     "a_full_join": (
-        "SELECT a.day, b.day FROM (SELECT DISTINCT day FROM days) a FULL JOIN (SELECT DISTINCT day + 23 AS day FROM days WHERE day < 3) b"
-        " ON a.day = b.day WHERE a.day IS NULL OR a.day < 2", [(0, None), (1, None), (None, 25)]),
+        "SELECT a.day, b.day FROM (SELECT DISTINCT day FROM sales WHERE day < 24) a FULL JOIN (SELECT day + 23 AS day FROM days WHERE day < 3) b"
+        " ON a.day = b.day WHERE a.day IS NULL OR a.day < 2", [(0, None), (1, None), (None, 24), (None, 25)]),
     "the_side_that_gets_nulls": (
-        "SELECT count(*) FROM sales a LEFT JOIN (SELECT DISTINCT day FROM days) b ON a.day = b.day WHERE b.day IS NULL OR b.day = 5", [(16,)]),
+        "SELECT count(*) FROM sales a LEFT JOIN (SELECT DISTINCT day FROM sales) b ON a.day = b.day WHERE b.day IS NULL OR b.day = 5", [(16,)]),
     "that_side_if_it_is_the_larger_one": (
         f"SELECT a.day, b.day FROM days a LEFT JOIN ({DAILY}) b ON a.day = b.day WHERE b.day IS NULL OR b.day = 5", [(24, None), (5, 5)]),
     # No sale has day 24, but some have no day at all, and then nobody knows.

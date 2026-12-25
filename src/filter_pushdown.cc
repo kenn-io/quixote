@@ -45,11 +45,31 @@ std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column) {
   return RemapColumns(condition, [&](size_t c) { return *column(c); });
 }
 
+// Whether a copy of the condition is worth its time. It is tested for every row instead of every group, and nobody
+// knows how many rows it drops. So it has to be one that mostly drops nearly all, or that takes next to no time.
+// With a copy of s <> 'x' or s LIKE '%x%', a grouping by text took up to half as long again.
+bool PaysOff(const BoundExpr& expr) {
+  CheckStack();
+  const auto plain = [](const BoundExpr& e) {
+    return !e.type.has_byte_offsets() && !e.type.is_nested() && (e.op == Op::Column || e.op == Op::Literal);
+  };
+  switch (expr.op) {
+    case Op::Equal: case Op::IsIn: case Op::IsNull: return true;
+    case Op::Less: case Op::LessEqual: return plain(*expr.left) && plain(*expr.right);
+    case Op::Between: return plain(*expr.left) && plain(*expr.right) && plain(*expr.otherwise);
+    case Op::And: case Op::Or: return PaysOff(*expr.left) && PaysOff(*expr.right);
+    default: return false;
+  }
+}
+
 void AddConjuncts(const ExprPtr& expr, Conditions& out) {
   CheckStack();
-  if (expr->op != Op::And) return out.push_back({expr, false});
-  AddConjuncts(expr->left, out);
-  AddConjuncts(expr->right, out);
+  if (expr->op == Op::And) {
+    AddConjuncts(expr->left, out);
+    AddConjuncts(expr->right, out);
+  } else if (PaysOff(*expr)) {
+    out.push_back({expr, false});
+  }
 }
 
 class Pusher {
@@ -278,6 +298,8 @@ bool Tests(const BoundPlan* stage) {
 // small queries notice what it takes to look for a place for each condition.
 bool GroupsBelowCondition(const JoinChild& part, bool tested) {
   CheckStack();
+  // To group a few rows takes no longer than to look at them.
+  if (part.input->table && part.input->table->num_rows() < 64) return false;
   for (const auto* stage = part.plan.get(); stage; stage = stage->upstream.get()) {
     if (tested && (stage->aggregate || stage->distinct != BoundPlan::Distinct::None)) return true;
     tested = tested || !stage->predicates.empty();
