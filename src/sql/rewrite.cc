@@ -137,6 +137,7 @@ class NewVersion {
       rows += p.rows - p.removed;
     }
     std::vector<Column> columns = SliceColumns(table_.batches()[piece.batch], piece.begin);
+    if (!rows) return detail::MakeBatch(budget, table_.schema(), 0, columns);
     detail::BudgetResource scratch(budget);
     // Batches of old rows, one for each piece, and behind them those of the changes, with only some of the columns.
     std::vector<Batch> sources;
