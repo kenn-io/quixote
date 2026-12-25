@@ -820,7 +820,7 @@ class Writer final : public QuerySink {
          std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
       : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
         file_(std::move(file)), options_(options),
-        groups_{Group(resource_.get()), Group(resource_.get())},
+        groups_{Group(resource_.get()), Group(resource_.get())}, spent_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         encoders_(EncoderCount(preparations), resource_.get()) {}
 
@@ -915,9 +915,6 @@ class Writer final : public QuerySink {
     if (written_) return InvokeResult::Finished;
     std::shared_ptr<Chunk> chunk;
     {
-      // The last reference to a batch can call a release function of the application, which can do anything. So it
-      // goes without the lock.
-      std::pmr::vector<Slice> used(resource_.get());
       std::lock_guard lock(mutex_);
       if (footer_ready_) {
         chunk = TakeChunk(encoders_[0], true);
@@ -953,13 +950,16 @@ class Writer final : public QuerySink {
             ProfileSlot::Add(op->op.row_groups_total, 1);
           }
           group_rows_.push_back(group.rows);
-          used.swap(group.slices);
+          spent_.swap(group.slices);
           group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
         }
       } else return InvokeResult::Waiting;
     }
+    // The last reference to a batch can call a release function of the application, which can do anything. So it goes
+    // without the lock.
+    spent_.clear();
     query.StartIO(index, [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
       if (chunk->final) spool_.CopyTo(*file_);
@@ -1060,6 +1060,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<WriteFile> file_;
   ParquetWriteOptions options_;
   std::array<Group, 2> groups_;
+  std::pmr::vector<Slice> spent_;  // Of the last group, for the context that writes. The next one gets its room back.
   std::pmr::vector<int64_t> group_rows_;
   std::pmr::vector<ColumnSummary> summaries_;
   std::pmr::string bounds_;
