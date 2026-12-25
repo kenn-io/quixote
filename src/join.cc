@@ -3393,7 +3393,9 @@ class JoinState {
       if (phase_state == BuildPhase::Ingest) {
         // A blocking producer can spend most of the query computing one batch.
         // Leave that empty channel to context zero until it starts streaming.
-        if (index && !received_build_batch_.load(std::memory_order_relaxed)) return InvokeResult::Waiting;
+        if (index && !received_build_batch_.load(std::memory_order_relaxed) &&
+            !right.has_batch.load(std::memory_order_acquire) && !right.finished.load(std::memory_order_acquire))
+          return InvokeResult::Waiting;
         std::optional<Batch> batch;
         // Serialize channel removal and append so the index retains build order.
         // A context decoding the next scan batch need not drain this one first.
