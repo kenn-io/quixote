@@ -24,18 +24,20 @@ files. Because the file never changes, the scan does not compare versions of it.
 
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
 starts its filter from a mask without them, and does not expand their text from a
-dictionary. A test of a whole dictionary can include values that only they use. It
-leaves a value that fails to the rows, as it does without hidden rows.
+dictionary, neither in a flat column nor inside a struct, list or map. A test of a whole
+dictionary can include values that only they use. It leaves a value that fails to the
+rows, as it does without hidden rows.
 A row group or a long run of hidden rows is skipped without decoding. In a profile,
 `rows_in`, `rows_out`, the rows of join filters and the rows of a span leave
 hidden rows out. The number of row groups and pages describes the file as it is.
 
 `ParquetScanOptions::columns` gives a scan the columns of a table. `TableColumns` finds
-them in each footer by field ID or by name (`FindColumns`). Everything that a file has
-stays with its partition: its names, encodings and whether a column can hold nulls. Only
-the schema of the scan is that of the table. A column that a file does not have is a
-`ConstantColumn`: a small chunk in memory with one dictionary entry and one run for each
-page, and with the statistics of its value. The rest of the scan does not know the
+them in each footer by field ID or by name (`FindColumns`). `ParquetFile::field_ids`
+gives the fields of a file their IDs by name first (`IdsByName`). Everything that a file
+has stays with its partition: its names, encodings and whether a column can hold nulls.
+Only the schema of the scan is that of the table. A column that a file does not have is
+a `ConstantColumn`: a small chunk in memory with one dictionary entry and one run for
+each page, and with the statistics of its value. The rest of the scan does not know the
 difference, except that a profile does not count these pages. If a file has narrower
 numbers than the table, `ValueEncoding::stored` is their width. The reader then widens
 each page or dictionary after it is decoded, and `FooterColumns` and the page index

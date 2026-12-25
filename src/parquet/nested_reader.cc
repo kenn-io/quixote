@@ -2,6 +2,7 @@
 #include "nested_reader.h"
 #include "nested.h"
 #include "nested_copy.h"
+#include "hidden_rows.h"
 #include "utf8.h"
 #include <algorithm>
 #include <array>
@@ -183,11 +184,38 @@ struct LevelStep {
 struct NestedReader::Assembly {
   // Turns the levels of each page into rows of the fields above the leaf.
   struct Levels final : PageLevels {
-    Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf) : PageLevels(r, leaf), steps(r) {}
+    Levels(std::pmr::memory_resource* r, const ParquetLeaf& leaf, const HiddenRows* hidden, uint64_t first_row)
+        : PageLevels(r, leaf), steps(r), hidden(hidden), next_row(first_row),
+          hidden_at(hidden ? hidden->From(first_row) : 0) {}
     std::pmr::vector<LevelStep> steps;
     int16_t element = 0;    // The definition that an event with a leaf value has at least.
     int16_t previous = -1;  // The definition of the last event, on any page.
     bool started = false;
+    // Only for text of which some rows are hidden. Then `repetitions` says after Take() which of the events with a
+    // leaf value on this page are of a row to see.
+    const HiddenRows* hidden;
+    uint64_t next_row;
+    size_t hidden_at;
+    bool row_hidden = false;
+    size_t events_read = 0;
+
+    void MarkVisible() {
+      events_read = 0;
+      for (auto& repetition : repetitions) {
+        if (!repetition) {
+          row_hidden = hidden->NextVisible(hidden_at, next_row) != next_row;
+          ++next_row;
+        }
+        repetition = !row_hidden;
+      }
+    }
+    // Those among the next `count` events with a leaf value.
+    void NextVisible(uint32_t count, std::pmr::vector<uint32_t>& out) {
+      out.clear();
+      for (uint32_t event = 0; event < count; ++event)
+        if (repetitions[events_read + event]) out.push_back(event);
+      events_read += count;
+    }
 
     void Take() override {
       if (definitions.empty()) return;
@@ -198,8 +226,14 @@ struct NestedReader::Assembly {
         else AddRows<false>(step);
       }
       previous = definitions.back();
+      if (hidden) MarkVisible();
       if (!element) return;
       size_t kept = 0;
+      if (hidden)
+        for (size_t i = 0, to = 0; i < definitions.size(); ++i) {
+          repetitions[to] = repetitions[i];
+          to += definitions[i] >= element;
+        }
       for (const auto definition : definitions) {
         definitions[kept] = definition;
         kept += definition >= element;
@@ -243,18 +277,22 @@ struct NestedReader::Assembly {
 
   Assembly(BudgetResource& resource, std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field, int64_t rows,
            std::span<const NestedLeaf> leaves, std::vector<ColumnRange> ranges, int64_t footer,
-           std::string_view column, std::string_view file)
+           std::string_view column, std::string_view file, const HiddenRows* hidden, uint64_t first_row)
       : budget(std::move(budget)), resource(resource), decoder(decoder), rows(rows), footer(footer), column(column), file(file),
-        leaves(leaves), ranges(std::move(ranges)), root(field, &resource), scratch(&resource), parts(&resource) {}
+        hidden(hidden && hidden->Count(first_row, first_row + rows) ? hidden : nullptr), first_row(first_row),
+        leaves(leaves), ranges(std::move(ranges)), root(field, &resource), scratch(&resource), indices(&resource), visible(&resource), parts(&resource) {}
   std::shared_ptr<QueryBudget> budget;
   BudgetResource& resource;
   ZstdDecoder& decoder;
   int64_t rows, footer;
   std::string_view column, file;
+  const HiddenRows* hidden;
+  uint64_t first_row;
   std::span<const NestedLeaf> leaves;
   std::vector<ColumnRange> ranges;
   Node root;
   std::pmr::vector<int16_t> scratch;
+  std::pmr::vector<uint32_t> indices, visible;
   std::pmr::vector<Part> parts;
   std::optional<ColumnReader> reader;
   std::optional<Levels> levels;
@@ -269,7 +307,7 @@ struct NestedReader::Assembly {
       Invalid("Parquet leaf count disagrees with row group");
     range.Validate(range.values, footer);
     input = PageInput(budget, range.offset, range.length);
-    levels.emplace(&resource, path);
+    levels.emplace(&resource, path, path.type.has_byte_offsets() ? hidden : nullptr, first_row);
     reader.emplace(budget, decoder, path.type, path.definition != 0, range.values,
                    range.codec, leaves[leaf].encoding);
     reader->SetPageLevels(*levels);
@@ -310,11 +348,11 @@ struct NestedReader::Assembly {
 
 NestedReader::NestedReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder, const Field& field,
                            int64_t rows, std::span<const NestedLeaf> leaves,
-                           std::vector<ColumnRange> ranges, int64_t footer,
-                           std::string_view column, std::string_view file)
+                           std::vector<ColumnRange> ranges, int64_t footer, std::string_view column, std::string_view file,
+                           const HiddenRows* hidden, uint64_t first_row)
     : resource_(budget),
       assembly_(std::allocate_shared<Assembly>(std::pmr::polymorphic_allocator<Assembly>(&resource_),
-          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer, column, file)) {}
+          resource_, std::move(budget), decoder, field, rows, leaves, std::move(ranges), footer, column, file, hidden, first_row)) {}
 NestedReader::~NestedReader() = default;
 bool NestedReader::owns_decoder() const {
   return assembly_ && assembly_->reader && assembly_->reader->owns_decoder();
@@ -331,7 +369,14 @@ bool NestedReader::Prepare(PageInput& input, size_t& quantum) {
       a.computing = a.reader->decoding();
       return false;
     }
-    if (const auto n = a.reader->BatchSize()) a.parts.push_back({a.reader->Read(n, a.scratch), n});
+    if (const auto n = a.reader->BatchSize()) {
+      if (a.levels->hidden) {
+        a.levels->NextVisible(n, a.visible);
+        a.parts.push_back({a.reader->ReadSpread(n, a.visible, a.scratch, a.indices), n});
+      } else {
+        a.parts.push_back({a.reader->Read(n, a.scratch), n});
+      }
+    }
   }
   if (!a.reader->RowsLeft()) {
     if (!input.FinishChunk()) {
