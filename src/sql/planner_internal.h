@@ -17,6 +17,7 @@
 #include "active_statement.h"
 #include "sql/ast.h"
 #include "sql/catalog.h"
+#include "sql/host_write.h"
 #include "sql/types.h"
 #include "stack_guard.h"
 #include "quixote/table_function.h"
@@ -234,7 +235,12 @@ struct StatementState {
   const int64_t time_us;
   detail::HostTables function_tables;  // calls of table functions
   // Shared with a statement around this one. See ActiveStatement::Reads.
-  detail::StatementReads& reads;
+  detail::StatementReads* reads;
+  // The table of a host that the statement writes to. It is asked for once, however often the statement is planned.
+  std::unique_ptr<HostWrite> write;
+  // For a statement that writes to a catalog of the host. It ends the transaction, so it cannot share the one of a
+  // statement around it. Comes before it reads anything.
+  void ReadAlone() noexcept;
   // What registering files has left for the first statement that reads any.
   std::unique_ptr<detail::OpenedFilesMap> left_open;
 

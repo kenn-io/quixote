@@ -493,6 +493,7 @@ class Parser {
     // A parenthesized column list, not a parenthesized query.
     if (AtSym("(") && !LookaheadIsQuery()) ins.columns = ParseColumnAliasList();
     ins.query = std::make_shared<QueryAst>(ParseQuery());
+    if (AtKw("returning")) Fail(Peek().pos, "INSERT does not support RETURNING", ErrorCode::NotImplemented);
     return ins;
   }
 

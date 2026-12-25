@@ -78,7 +78,10 @@ struct QueryAccess {
   static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
   static Collection StartCollect(const Query&, ExecutionOptions = {});
-  static ResultStream StartStream(const Query&, ExecutionOptions = {});
+  // `on_stop` runs once if the query fails or is cancelled, on any thread and before it has ended. It must not throw.
+  static ResultStream StartStream(const Query&, ExecutionOptions = {}, std::function<void()> on_stop = {});
+  // Ends a stream whose rows nobody wants any more. Throws the error of its query, if that has failed before.
+  static void End(ResultStream&);
   static const Schema& OutputSchema(const Query&);
   static const struct QueryData& Data(const Query&);
   static SinkExecution StartSink(const Query&, SinkFactory, std::size_t preparations, ExecutionOptions = {},

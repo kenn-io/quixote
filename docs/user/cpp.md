@@ -240,7 +240,8 @@ The program prints `lookup: eu.orders` and `total=55`.
 - **Views.** A temporary view looks its tables up again each time it is read. A
   persistent view cannot use the catalog.
 - **Writes.** The catalog is read-only. `CREATE TABLE ... AS SELECT` and `INSERT` can
-  copy from it into tables of the session.
+  copy from it into tables of the session. A class of your own can also
+  [take rows](#let-insert-write-to-your-catalog).
 - **Lifetime.** `UnregisterCatalog(name)` and a new registration of the name make the
   session drop the function. Queries that are already planned keep working.
   `Session::Close()` drops it too. It also cancels the statements and queries of the
@@ -276,13 +277,65 @@ The program prints `now=140` and `change=20`.
   tables. So do not hold a lock that your lookup takes.
 - **How long it lives.** Until the statement is planned, or fails. No row has been read then.
   So the queries that you return must keep what they need, for example a pin of the snapshot.
-  A plan can run several times or never.
+  A plan can run several times or never. Only an `INSERT` into the catalog keeps the object
+  until its end.
 - **`AT (VERSION => ...)`** takes a whole number, or a text such as the name of a tag.
   **`AT (TIMESTAMP => ...)`** takes a timestamp or a date. Both can be any constant expression,
   and they stand before the alias.
 - **No such version.** Throw an exception that says why. Quixote never reads the current table
   instead. If your class does not override `ResolveTableAt`, `AT` is an error, and so it is
   for a table that is not in your catalog.
+
+### Let `INSERT` write to your catalog
+
+This feature is experimental and can still change.
+
+Override `ResolveTarget` and `Commit` in the class that `Begin` returns. `ResolveTarget`
+gives the columns of the table and a function that opens a `TableWriter`. The writer takes
+the rows and keeps them where nobody sees them. `Commit` makes them visible.
+
+```cpp
+--8<-- "examples/cpp/catalog_insert.cc"
+```
+
+The program prints `copied=2` and `refused, orders=4`.
+
+- **The order of the calls.** `Begin`, `ResolveTarget`, `open`, one `Insert` for each batch,
+  `Finish`, `Commit`. They come one after another on the thread that called `Execute`, and
+  each may wait. Without rows, only `Insert` is left out. The number of rows that `Execute`
+  returns is what `Insert` got.
+- **Failures.** If the query, a call or a cancel ends the statement before `Commit`, Quixote
+  calls `Abandon`, unless there is no writer or it called `Finish` before, and then
+  `Rollback`. The caller of `Execute` gets the error that came first. An exception of yours
+  arrives unchanged.
+- **The commit.** What `Commit` does is the result, also if somebody cancels meanwhile. If it
+  throws, Quixote calls nothing more, and the caller gets your exception. The rows may be there
+  even so, for example if the answer of a server was lost. So say in your exception whether it
+  is safe to run the statement again.
+- **Only planned.** Finding the types of parameters or a mistake in the query also calls
+  `ResolveTarget`. So open files in `open` or later. `Rollback` follows each target that is
+  not committed.
+- **Columns.** The rows have the columns that the statement names, in the order of the table,
+  whatever their order in the statement. `WriteRequest::columns` says which ones. Quixote
+  casts them to the types in `schema` and refuses a null in a column that is not nullable. To
+  leave out such a column is an error, unless you list it in `columns_with_default` and fill
+  it yourself.
+- **Memory.** The input can be larger than memory, because the query waits while you are in
+  `Insert`. If you keep a batch, its memory counts toward the limit of the runtime.
+- **Small batches.** Batches come as the query makes them. `INSERT ... VALUES` gives each row
+  in a batch of its own. If each of your calls to a server or each file has a cost, collect
+  rows first.
+- **What `Insert` must not do.** The query is still running. Do not start another one on the
+  same runtime, which can wait forever for its memory, and do not wait for something that a
+  source of the query holds, such as the last connection of a pool. In `open`, `Finish` and
+  `Commit` you can run queries. A statement in there has a `Begin` of its own, so do not hold a
+  lock that it needs.
+- **Reading the same table.** `INSERT INTO t SELECT * FROM t` reads while it writes. Answer
+  `ResolveTable` with the table as it was at `Begin`, without the new rows.
+- **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
+  waits should then return or throw.
+- **What is missing.** `RETURNING`, `UPDATE`, `DELETE` and `CREATE TABLE` do not work with your
+  tables yet.
 
 ### Cancel a lookup that waits
 
