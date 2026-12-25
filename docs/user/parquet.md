@@ -104,8 +104,8 @@ If you leave out all IDs, the names find the columns. With `columns`, the list o
 empty: the table has no rows then.
 
 A column can be younger than a file. Say with `missing` which value the rows of such a file
-have. If the value is another one for each file, as with the partitions of Delta Lake and Hive,
-give it with the file:
+have. If the value is another one for each file, as with the partitions of Hive and of most
+Delta tables, give it with the file:
 
 ```cpp
 session.RegisterQuery("sales", quixote::ScanParquet(session, {
@@ -118,8 +118,8 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, {
 
 `quixote::Value::Null(type)` stands for NULL. A file that has the column always gives its own
 values. A file without a column that has no value either is an error. A condition on such a
-column, such as `country = 'PT'`, skips the other files without reading their rows. A struct,
-list or map cannot be missing yet.
+column, such as `country = 'PT'`, skips the other files without reading their rows. A text
+can have up to 1 MiB. A struct, list or map cannot be missing yet.
 
 A column can also have got a wider type. An older file may have a narrower one if every value
 fits without a decision:

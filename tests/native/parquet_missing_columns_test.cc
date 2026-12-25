@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Files that lack columns of their table. A scan gives what the same table gives when it is written in one piece.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "check.h"
+#include "parquet/constant_column.h"
 #include "parquet_compare.h"
 #include "parquet_field_ids.h"
 #include "parquet_files.h"
@@ -98,12 +101,17 @@ const char* const kQueries[] = {
     "SELECT count(*), sum(x.id) FROM t x JOIN t y ON x.id = y.id AND x.i = y.i WHERE y.a < 50",
 };
 
+std::vector<ParquetColumn> TableOf(const std::vector<Late>& late) {
+  std::vector<ParquetColumn> columns{{.name = "id", .type = Type::Int64}, {.name = "a", .type = Type::Int64}};
+  for (const auto& [name, now, old, value] : late) columns.push_back({.name = name, .type = value.type(), .missing = value});
+  return columns;
+}
+
 void EveryQuerySeesTheValues() {
   Folder folder;
   const auto late = LateColumns();
   Session one(MakeTestRuntime({1, 1, 512 << 20})), four(MakeTestRuntime({4, 2, 512 << 20}));
-  std::vector<ParquetColumn> columns{{.name = "id", .type = Type::Int64}, {.name = "a", .type = Type::Int64}};
-  for (const auto& [name, now, old, value] : late) columns.push_back({.name = name, .type = value.type(), .missing = value});
+  const auto columns = TableOf(late);
   // The first file has none of the columns, the second some, and the last all. Their order is another one each time.
   const auto oldest = folder.Write(four, Select(late, 0, kOld, 0, false)), newest = folder.Write(four, Select(late, kMiddle, kRows, late.size(), false));
   const auto middle = folder.Write(four, "SELECT s, n, i, a, id, i4, i2 FROM (" + Select(late, kOld, kMiddle, 5, false) + ") ORDER BY id");
@@ -123,6 +131,24 @@ void EveryQuerySeesTheValues() {
     }
   }
   CHECK(!differences);
+}
+
+// Four threads read parts of one row group, and the hidden rows lie at the border of two of them.
+void ThreadsShareARowGroup() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 512 << 20}));
+  const auto late = LateColumns();
+  const auto path = folder.Write(session, Select(late, 0, 997, 0, false));
+  session.RegisterQuery("t", ScanParquet(session, folder.Write(session, "SELECT * FROM (" + Select(late, 0, 997, 0, true) + ") WHERE id < 160 OR id >= 180")));
+  std::vector<std::vector<std::string>> want;
+  for (const auto* sql : kQueries) want.push_back(Ask(session, sql));
+  session.RegisterQuery("t", InParts(session, {{.path = path, .hidden = {{160, 180}}}}, TableOf(late)));
+  for (size_t q = 0; q < std::size(kQueries); ++q)
+    if (Ask(session, kQueries[q]) != want[q]) throw std::runtime_error(kQueries[q]);
+  for (const std::string sql : {"SELECT * FROM t", "SELECT sum(id), sum(i), max(s) FROM t WHERE a < 900", "SELECT s, count(*), sum(i4) FROM t GROUP BY s"}) {
+    const auto profile = *session.Sql(sql).Collect({.profile = true}).profile();
+    CHECK(std::ranges::count_if(profile.spans, [](const auto& span) { return span.name == "ParquetScan.RowRange"; }) == 4);
+  }
 }
 
 // One file under two names, as partitions with other values. The footers are equal, the statistics are not.
@@ -272,6 +298,21 @@ void AColumnThatCameBackIsNew() {
       {.name = "price", .type = Type::Int64, .field_ids = {9}, .missing = Value::Null(Type::Int64)}};
   session.RegisterQuery("t", ScanParquet(session, {file({{"id", 1}, {"price", 2}}), file({{"id", 1}, {"price", 9}})}, {.columns = columns}));
   CHECK(Ask(session, "SELECT id, price FROM t") == (std::vector<std::string>{"0|null", "1|null", "2|null", "0|0", "1|10", "2|20"}));
+  // Under another name, a file has the column, and a NULL there is a NULL. Neither default counts for it. The old
+  // files have the dropped column with the same type and name. They are not compressed, and their columns lie side
+  // by side, as a reader on macOS likes them to read them at once.
+  const ParquetWriteOptions plain{.compression = ParquetCompression::Uncompressed};
+  const auto dropped = InMemory(WithIds(*Load(folder.Write(session, "SELECT CAST(99 AS BIGINT) AS cost, range AS x FROM range(0, 5000)", plain)), {{"cost", 2}, {"x", 3}}));
+  auto valued = dropped, renamed = InMemory(WithIds(*Load(folder.Write(session, "SELECT CAST(NULL AS BIGINT) AS price, CAST(1 AS BIGINT) AS x"
+      " UNION ALL SELECT 5, 2", plain)), {{"price", 9}, {"x", 3}}));
+  valued.values = renamed.values = {{"cost", Value::Int64(7)}};
+  session.RegisterQuery("t", ScanParquet(session, {valued, renamed, dropped}, {.columns = {
+      {.name = "cost", .type = Type::Int64, .field_ids = {9}, .missing = Value::Int64(-1)}, {.name = "x", .type = Type::Int64, .field_ids = {3}}}}));
+  using Lines = std::vector<std::string>;
+  CHECK(Ask(session, "SELECT cost, count(*), sum(x) FROM t GROUP BY cost ORDER BY cost") == (Lines{"-1|5000|12497500", "5|1|2", "7|5000|12497500", "null|1|1"}));
+  CHECK(Ask(session, "SELECT sum(cost), sum(x), count(cost), min(cost), max(cost) FROM t") == Lines{"30005|24995003|10001|-1|7"});
+  CHECK(Ask(session, "SELECT count(*) FROM t WHERE cost IS NULL") == Lines{"1"});
+  CHECK(Ask(session, "SELECT count(*) FROM t WHERE cost = 7") == Lines{"5000"});
   // Here nobody can say whether the file lacks the column. A value for missing ones does not change that.
   for (const auto& ids : {Ids{}, Ids{{"id", 1}}, Ids{{"price", 2}}})
     Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {file(ids)}, {.columns = columns}); });
@@ -297,6 +338,10 @@ void AMistakeIsAnError() {
   CHECK(Has(fails(good, {{"v", Value::Utf8("1")}}), "utf8"));
   CHECK(Has(fails(good, {{"id", Value::Utf8("1")}}), "'id'"));  // Also where the file has the column.
   CHECK(Has(fails({.type = Type::Utf8, .missing = Value::Utf8("\xff")}), "UTF-8"));
+  fails({.type = Type::Utf8, .missing = Value::Utf8(std::string((1 << 20) + 1, 'x'))}, {}, ErrorCode::ResourceLimit);
+  // A damaged footer can name any number of rows. The size is not known then.
+  const detail::parquet_scan::ConstantColumn longest(Value::Utf8(std::string(1 << 20, 'x')));
+  CHECK(longest.Range(1000).uncompressed_bytes > 1 << 20 && longest.Range(int64_t{1} << 62).uncompressed_bytes == -1);
   const auto list = Type::List(Type::Int64);
   fails({.type = list, .missing = Value::Null(list)}, {}, ErrorCode::NotImplemented);
   CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.path = path, .values = {{"id", Value::Int64(1)}}}}); }), "ParquetScanOptions"));
@@ -306,6 +351,7 @@ void AMistakeIsAnError() {
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"every query", EveryQuerySeesTheValues},
+      {"shared row group", ThreadsShareARowGroup},
       {"values of files", EachFileHasItsOwnValue},
       {"types", EveryTypeCanHaveAValue},
       {"long text", ALongTextStaysOnce},

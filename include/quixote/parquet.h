@@ -42,7 +42,7 @@ struct ParquetFile {
   // row count of a profile includes it.
   std::vector<RowRange> hidden = {};
   // By the name of a column of ParquetScanOptions: its value in all rows of this file, if the file does not have
-  // the column. For example the value of a partition, which Delta Lake and Hive keep outside of the file.
+  // the column. For example the value of a partition, which Hive and most Delta tables keep outside of the file.
   std::map<std::string, Value> values = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
@@ -58,7 +58,8 @@ struct ParquetColumn {
   // has two. Without IDs, the name finds it.
   std::vector<int32_t> field_ids = {};
   // The value for the rows of a file that does not have the column, with its type. Value::Null(type) says NULL.
-  // Without it, such a file is an error, unless ParquetFile::values has one. Not for a struct, list or map yet.
+  // Without it, such a file is an error, unless ParquetFile::values has one. A text can have up to 1 MiB. Not for
+  // a struct, list or map yet.
   std::optional<Value> missing = {};
 };
 struct ParquetScanOptions {

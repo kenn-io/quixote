@@ -55,7 +55,8 @@ TableColumns::TableColumns(std::vector<ParquetColumn> columns, std::shared_ptr<M
     : ledger_(std::move(ledger)), columns_(std::move(columns)), by_id_(!columns_.empty() && !columns_.front().field_ids.empty()) {
   std::unordered_set<std::string_view> names;
   std::unordered_set<int32_t> ids;
-  for (const auto& [name, type, nullable, field_ids, missing] : columns_) {
+  for (const auto& column_of_table : columns_) {
+    const auto& [name, type, nullable, field_ids, missing] = column_of_table;
     if (name.empty() || name.find('\0') != std::string::npos) Fail("a ParquetColumn needs a name, without a zero byte");
     const auto column = "the ParquetColumn '" + name + "' ";
     if (!names.insert(name).second) Fail(column + "is there twice");
@@ -70,7 +71,7 @@ TableColumns::TableColumns(std::vector<ParquetColumn> columns, std::shared_ptr<M
       if (!ids.insert(id).second) Fail(column + "has the field ID " + std::to_string(id) + ", which is there twice");
     }
     hints_.push_back(HintFor({name, type, nullable}));
-    missing_.push_back(missing ? MakeConstant(columns_[missing_.size()], *missing, ledger_) : nullptr);
+    missing_.push_back(missing ? MakeConstant(column_of_table, *missing, ledger_) : nullptr);
   }
 }
 

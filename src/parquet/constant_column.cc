@@ -41,7 +41,9 @@ ConstantColumn::ConstantColumn(const Value& value, const std::shared_ptr<MemoryL
     if (!null_) value_ = value.as_string();
     if (type_.is_text() && !ValidUtf8(reinterpret_cast<const uint8_t*>(value_.data()), value_.size()))
       throw EngineError(ErrorCode::Invalid, "the value of a Parquet column is not UTF-8");
-    if (value_.size() > INT32_MAX / 2) throw EngineError(ErrorCode::ResourceLimit, "the value of a Parquet column is too long");
+    // With a much longer one, a page would have a single row, and the headers alone would take much memory.
+    if (value_.size() > 1 << 20)
+      throw EngineError(ErrorCode::ResourceLimit, "the value of a column that a Parquet file does not have is longer than 1 MiB");
   } else if (id == TypeId::Decimal128) {
     const auto number = null_ ? Int128{0} : ValueAccess::Decimal(value);
     if (type_.precision() > 18) {
@@ -75,7 +77,8 @@ ColumnRange ConstantColumn::Range(int64_t rows) const {
   range.null_count = null_ ? rows : 0;
   // Headers and runs take less than this. For the estimates of what a reader holds.
   constexpr int64_t page = 64;
-  range.uncompressed_bytes = static_cast<int64_t>(value_.size()) + page * (2 + rows / PageRows());
+  if (const auto pages = 2 + rows / PageRows(); pages < INT64_MAX / (2 * page))
+    range.uncompressed_bytes = static_cast<int64_t>(value_.size()) + page * pages;
   if (type_.has_byte_offsets()) {
     const auto length = static_cast<int64_t>(value_.size());
     range.logical_string_bytes = length && rows > INT64_MAX / length ? -1 : null_ ? 0 : rows * length;
