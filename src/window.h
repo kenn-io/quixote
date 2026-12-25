@@ -37,9 +37,6 @@ struct WindowPlan {
   // leaves partition/order/function-only columns interleaved before them.
   std::vector<size_t> pass_through;
 };
-// A frame keeps partial results for this many rows at a time, as a power of two.
-// Tests lower it on the thread that starts a query.
-inline thread_local unsigned window_frame_block_bits = 12;
 // What all rows of a window add up to, for its functions that ask about all rows or about those that
 // follow. The sort before the window has seen every row when it gives the first one. So it adds
 // them up, and contexts can evaluate ranges of rows with these functions too.
@@ -52,6 +49,9 @@ class WindowTotals {
   // Set when the pipelines are made: a stage before the window adds up its rows.
   bool expected = false;
 };
+// A frame keeps partial results for this many rows at a time, as a power of two.
+// Tests lower it on the thread that starts a query.
+inline thread_local unsigned window_frame_block_bits = 12;
 // Whether contexts can evaluate ranges of such a window without partitions at the same time, if none
 // of the columns that pass through it is nested.
 // It takes for granted that the window has the totals of all rows if there are keys to sort by.
