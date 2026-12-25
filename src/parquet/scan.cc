@@ -483,6 +483,9 @@ class State final : public ScanState {
   // What the query needs to know of each output, if that is all it needs.
   struct Summary { size_t column; SummaryNeed need; };
   std::pmr::vector<Summary> summaries_{&resource_};
+  // A condition for each predicate. If no row of a row group meets one of them, all rows pass.
+  std::vector<std::shared_ptr<const BoundExpr>> negations_;
+  bool BindNegations();
   bool preserve_storage_;
   bool search_page_bounds_ = false;
   std::pmr::vector<RangeBoundary> boundaries_{&resource_};
@@ -1179,9 +1182,12 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     return true;
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
-  if (!plan.positions && !plan.coverage && !plan.reuse && !projection.filtering && keys.empty())
-    for (size_t i = 0; i < projection.summaries.size(); ++i)
-      summaries_.push_back({projection.outputs[i], projection.summaries[i]});
+  if (!plan.positions && !plan.coverage && !plan.reuse && projection.summaries && keys.empty() && BindNegations()) {
+    for (size_t i = 0; i < projection.outputs.size(); ++i)
+      summaries_.push_back({projection.outputs[i], (*projection.summaries)[i]});
+    // The number of rows alone asks nothing of any column, so the first filter column can stand for that.
+    if (summaries_.empty()) summaries_.push_back({selected_.front(), {}});
+  }
   const bool no_rows = (plan.positions && plan.positions->empty()) || ContradictoryRanges(projection);
   // The footers settle some queries without a look at the data: which row groups can
   // match, how many rows there are. So every file has to be the one that was planned.
@@ -1540,11 +1546,18 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   return true;
 }
 
+bool State::BindNegations() {
+  for (const auto& predicate : predicates_)
+    if (!negations_.emplace_back(Negation(predicate))) return false;
+  return true;
+}
+
 // Whether the statistics of a row group say all that the query needs to know of its rows. A bound counts only
 // if it is a value of the column. Nobody looks at the pages then, so damage to them stays unnoticed.
 bool State::HasSummary(const RowGroup& group) const {
   if (summaries_.empty() || !group.rows) return false;
   const auto& layout = plan_.Layout(group);
+  if (!std::ranges::all_of(negations_, [&](const auto& e) { return NoneMatches(layout, group, selected_, *e); })) return false;
   return std::ranges::all_of(summaries_, [&](const auto& summary) {
     const auto type = layout.schema.fields[summary.column].type;
     if (type.is_nested()) return false;

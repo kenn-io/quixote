@@ -486,8 +486,9 @@ struct ScanProjection {
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
-  // One for each output if nothing else is needed of any. The scan may then skip rows and say this about them instead.
-  std::vector<SummaryNeed> summaries;
+  // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
+  // this about them instead.
+  std::optional<std::vector<SummaryNeed>> summaries;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.
