@@ -397,6 +397,8 @@ class RadixGroupState {
   std::atomic<size_t> partial_bytes_{0};
   std::atomic<bool> deferring_{false};
   size_t block_bytes_ = 0;
+  // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
+  // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};
   // The rows of the current sample, and the groups before it. Only the context
   // that drains the sampled partition uses them.

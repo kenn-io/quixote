@@ -557,6 +557,49 @@ void CastsOfNestedValues() {
   CHECK(fails(Col("l").Cast(Type::List({"item", Type::Utf8, false})), "'item' can be null"));
 }
 
+// The lengths of a foreign list column whose first row is not at the start of a
+// byte of the bitmap. No buffer has a byte more than its rows need, so a memory
+// checker sees a read behind it, and the offsets are not aligned.
+void LengthsOfAForeignListColumn() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4 << 20);
+  const auto type = Type::List(Type::Int64);
+  const Schema schema{{{"l", type, true}}};
+  const auto import = [&](std::shared_ptr<std::vector<std::byte>> bytes, size_t skip) {
+    return Buffer::Import(ledger, bytes, std::span(*bytes).subspan(skip));
+  };
+  for (const uint64_t first : {0, 3, 7}) {
+    for (const uint64_t rows : {1, 5, 8, 61}) {
+      const auto end = first + rows;
+      auto bitmap = std::make_shared<std::vector<std::byte>>((end + 7) / 8);
+      auto offsets = std::make_shared<std::vector<std::byte>>(1 + (end + 1) * sizeof(int32_t));
+      std::vector<Cell> expected;
+      int32_t elements = 0;
+      for (uint64_t row = 0; row <= end; ++row) {
+        std::memcpy(offsets->data() + 1 + row * sizeof(int32_t), &elements, sizeof(int32_t));
+        if (row == end) break;
+        const bool valid = row % 3 != 1;
+        const int32_t length = row * 5 % 7;
+        if (valid) (*bitmap)[row / 8] |= std::byte(1 << row % 8);
+        if (row >= first) expected.push_back(valid ? Cell{length} : Cell{});
+        elements += length;
+      }
+      Column lists;
+      lists.offset = first;
+      lists.validity = import(bitmap, 0);
+      lists.offsets = import(offsets, 1);
+      lists.children = NestedColumns::Make(budget, type, elements, [&](size_t) {
+        return Column{MutableBuffer::Allocate(budget, elements * sizeof(int64_t)).Freeze()};
+      });
+      const auto query = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, rows, std::vector{lists})}));
+      CHECK(Values(query.Select({Col("l").ListLength()}).Collect()) == expected);
+    }
+  }
+}
+
 void DecimalQueries() {
   using namespace std::chrono;
   const auto decimal = Type::Decimal128(15, 2);
@@ -3549,6 +3592,7 @@ int main() {
     TryCastTests();
     CastsBetweenTextAndBytes();
     CastsOfNestedValues();
+    LengthsOfAForeignListColumn();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
