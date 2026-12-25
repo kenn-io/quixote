@@ -80,8 +80,9 @@ bool TryDictionary(std::span<const std::string_view> values, bool first_page,
   std::pmr::vector<uint32_t> numbers(values.size(), resource);
   std::array<int64_t, kBatch> words;
   size_t bytes = 0;
-  for (size_t begin = 0; begin < values.size(); begin += kBatch) {
-    const auto count = std::min(kBatch, values.size() - begin);
+  // Many dictionaries lose with their first few values, so the first batches are small.
+  for (size_t begin = 0, count, step = 16; begin < values.size(); begin += count, step = std::min(4 * step, kBatch)) {
+    count = std::min(step, values.size() - begin);
     const auto known = dict->size();
     if (texts) {
       if (!dict->Number(values.subspan(begin, count), first_page, numbers.data() + begin)) return false;
