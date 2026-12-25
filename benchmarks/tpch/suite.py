@@ -42,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks import bench_client, file_reads, prepare_vortex
+from benchmarks import bench_client, file_reads, kept_queries, prepare_vortex
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, result_name
 from benchmarks.engines import CONFIGURATIONS, ran_as_configured
 from benchmarks.first_run import disk_bytes_read
@@ -52,6 +52,7 @@ from benchmarks.tpch.cpus import (
     allowed_cpus,
     background_cpus,
     busiest_stretch,
+    disturbed_queries,
     busy_cpu_seconds,
     children_cpu_seconds,
     socket_cpus,
@@ -489,11 +490,15 @@ def is_recorded_report(path: Path, engine: str, threads: int, manifest: dict) ->
 
 
 def disturbance(report: dict, limit: float | None) -> str:
-    """What other programs did during this run, if it was more than `limit` CPUs over any 20 seconds."""
+    """What other programs did during this run, if it was more than `limit` CPUs over any 20 seconds, or twice that beside one query."""
     most = busiest_stretch(report)
-    if limit is None or most is None or most <= limit:
+    if limit is None or most is None:
         return ""
-    return f"other programs kept {most:.2f} of the socket's CPUs busy over 20 seconds (limit {limit:g}); measure this again"
+    if most > limit:
+        return f"other programs kept {most:.2f} of the socket's CPUs busy over 20 seconds (limit {limit:g}); measure this again"
+    if queries := disturbed_queries(report, limit):
+        return f"other programs kept more than {2 * limit:g} of the socket's CPUs busy beside {', '.join(queries)}; measure this again"
+    return ""
 
 
 def exit_with(failed: list[str], slowed: list[str]) -> None:
@@ -617,6 +622,9 @@ def main() -> None:
             if pinned:
                 cpus = ",".join(str(c) for c in pinned)
                 cmd = ["numactl", f"--physcpubind={cpus}", f"--membind={args.numa_node}", *cmd]
+            kept = kept_queries.of_run(out, engine, args.lock, {**expected, "environment": host_environment(), "command": cmd}) if args.condition == WARM_SESSION else None
+            resumed = bool(kept_queries.KeptQueries(kept).records)
+            keep = {kept_queries.VARIABLE: str(kept)} if kept else {}  # Not in the record: it is a path of this machine.
             watched = socket_cpus(pinned)
             try:
                 # With a lock, the runner waits for a quiet machine at the start of each turn.
@@ -648,8 +656,10 @@ def main() -> None:
                 with shared_machine(args.lock, args.max_background_cpus, args.settle_timeout) as (turn_env, lock_fd):
                     if engine in QUIXOTE_ENGINES and args.condition == FIRST_RUN:
                         audit = check_quixote(args, engine)
-                    completed = run_engine(cmd, {**runner_environment(), **extra_env, **turn_env}, args.run_timeout,
+                    completed = run_engine(cmd, {**runner_environment(), **extra_env, **turn_env, **keep}, args.run_timeout,
                                            lock_fd)
+                if kept:
+                    kept.unlink(missing_ok=True)  # Only a suite that was stopped leaves it.
                 if not completed:
                     tmp_out.unlink(missing_ok=True)
                     print(f"{engine} {threads}t timed out after {args.run_timeout:g} s", flush=True)
@@ -670,6 +680,8 @@ def main() -> None:
                     save_manifest()
                     continue
             except subprocess.CalledProcessError as exc:
+                if kept:
+                    kept.unlink(missing_ok=True)
                 # One engine that cannot run a query says nothing about the others.
                 if tmp_out.exists():
                     tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
@@ -687,7 +699,9 @@ def main() -> None:
                 result=out.name,
                 sha256=hashlib.sha256(out.read_bytes()).hexdigest(),
                 wall_s=round(wall, 1),
-                disk_read_bytes=disk_bytes_read(read_before),
+                # Nobody knows what a run read that was stopped before.
+                disk_read_bytes=None if resumed else disk_bytes_read(read_before),
+                **({"resumed": True} if resumed else {}),
                 loadavg_before=[round(x, 2) for x in load_before],
                 loadavg_after=[round(x, 2) for x in os.getloadavg()],
             )
