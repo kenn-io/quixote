@@ -64,6 +64,10 @@ library/package builds keep the consumer's toolchain. Research configurations
 must select mold explicitly and record the link flags; preserve qualified
 control images before relinking. A linker change does not establish query speed.
 
+On Linux the `dev` preset links programs without debug sections, or the test
+programs together take 13 GB. For a debugger configure with
+`-DQUIXOTE_LINK_DEBUG_INFO=ON`; only the programs link again.
+
 ```sh
 uv python install --install-dir prefix/python --no-bin 3.14.4
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
