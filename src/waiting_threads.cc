@@ -44,26 +44,31 @@ class WaitingThreads final : public Executor {
     }
     auto thread = std::make_unique<Thread>();
     thread->task.swap(task);
-    bool allowed;
-    {
-      std::lock_guard lock(mutex_);
-      working_.Add(*thread);
-      ++making_;
-      allowed = ++count_ <= most_;
-    }
-    // Without the lock, because this can take long on a busy machine.
-    try {
-      if (!allowed) throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
-      thread->worker.emplace([this, &thread = *thread] { Run(thread); });
-    } catch (const std::system_error&) {
-      std::unique_lock lock(mutex_);
-      Forget(*thread);
-      if (!StandInLine(thread, lock)) throw;
-      return true;
-    } catch (...) {
-      std::lock_guard lock(mutex_);
-      Forget(*thread);
-      throw;
+    while (!thread->worker) {
+      bool allowed;
+      std::size_t ends;
+      {
+        std::lock_guard lock(mutex_);
+        working_.Add(*thread);
+        ++making_;
+        ends = ends_;
+        allowed = ++count_ <= most_;
+      }
+      // Without the lock, because this can take long on a busy machine.
+      try {
+        if (!allowed) throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        thread->worker.emplace([this, &thread = *thread] { Run(thread); });
+      } catch (const std::system_error&) {
+        std::unique_lock lock(mutex_);
+        Forget(*thread);
+        if (StandInLine(thread, lock)) return true;
+        // If the last one has ended since the system refused, it can give one now.
+        if (closed_ || ends == ends_) throw;
+      } catch (...) {
+        std::lock_guard lock(mutex_);
+        Forget(*thread);
+        throw;
+      }
     }
     std::lock_guard lock(mutex_);
     thread.release()->has_worker = true;
@@ -245,7 +250,7 @@ class WaitingThreads final : public Executor {
   // thread that ends, or to Close(). If it were joined here, all later threads would pile up behind it.
   void End(Thread& self, std::unique_lock<std::mutex>& lock) noexcept {
     idle_.Remove(self);
-    --count_;
+    --count_, ++ends_;
     List gone;
     for (auto* thread = ended_.first; thread;) {
       auto* const next = thread->after;
@@ -269,6 +274,7 @@ class WaitingThreads final : public Executor {
   List working_, looking_, idle_, ended_;
   std::size_t count_ = 0;   // Of all but the last of these.
   std::size_t making_ = 0;  // Those of `working_` that the system has not given yet.
+  std::size_t ends_ = 0;    // How many have ended so far.
   Tasks given_;  // Never more than there are threads that were called and have not looked yet.
   Tasks line_;   // While there is any, no thread looks or sleeps. These have no worker, and whoever takes the task frees them.
   bool closed_ = false;

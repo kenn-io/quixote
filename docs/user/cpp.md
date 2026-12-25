@@ -153,7 +153,8 @@ you already have an Arrow C Stream of the requested columns, return
   call runs on a thread that has nothing else to do, so other queries, files and
   [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread
   when it needs one, and it ends after about two seconds without work. If the system
-  gives no more threads, calls take turns on those that are there. Only if there is none
+  gives no more threads, calls take turns on those that are there. One that waits for long
+  then holds up the others, even in the same query. Only if there is no such thread at all
   does the query fail with `ErrorCode::ResourceLimit`. A query keeps its
   [memory budget](semantics.md#memory-budgets) while its source waits. Give sessions small
   budgets if many of them wait, or the next query has to wait for memory.

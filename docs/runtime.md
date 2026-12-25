@@ -130,8 +130,10 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
   The engine sets no limit on the number, because a call could then wait behind another
   that may never end.
 - **If the system gives no more threads,** for example in a container with a limit, calls
-  do stand in line for the threads that are there. A cancelled query then also waits until
-  its call has had its turn. Only without any thread does a query fail, with `ResourceLimit`.
+  do stand in line for the threads that are there. A query that needs two calls at the same
+  time can then wait until it is cancelled, if there is only one thread, as on a single I/O
+  thread. A cancelled query waits until its call has had its turn. Only without any thread
+  does a query fail, with `ResourceLimit`.
 - **Which thread.** One that has finished its last call less than 20 µs ago need not go
   to sleep in between, so it comes first. Then comes the one that went to sleep last. If
   all took turns, a burst of 100 calls and then one now and then would keep 100 threads.
