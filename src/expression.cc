@@ -489,7 +489,21 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
   }
   std::ranges::sort(list->integers);
   std::ranges::sort(list->strings);
+  list->SetBits();
   return detail::ExprAccess::In(*this, std::move(list));
+}
+void detail::InList::SetBits() {
+  // Up to 128 bytes for each number. The search among so few would not take longer than to miss a cache.
+  constexpr uint64_t kSpanOfNumber = 1024, kMostBits = uint64_t{1} << 19;
+  bits.clear();
+  if (integers.empty()) return;
+  const auto last = static_cast<UInt128>(integers.back()) - static_cast<UInt128>(integers.front());
+  if (last >= std::min(kSpanOfNumber * integers.size(), kMostBits)) return;
+  bits.resize(static_cast<uint64_t>(last) / 64 + 1);
+  for (const auto n : integers) {
+    const auto at = static_cast<uint64_t>(n - integers.front());
+    bits[at / 64] |= uint64_t{1} << (at % 64);
+  }
 }
 Expr detail::ExprAccess::In(Expr probe, std::shared_ptr<const InList> list) {
   ExprNode node{Op::IsIn, {}, 0, Type::Boolean, probe.node_};
@@ -1489,6 +1503,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
           auto days = std::make_shared<InList>(list);
           std::erase_if(days->integers, [](Int128 ms) { return ms % 86400000 != 0; });
           for (auto& ms : days->integers) ms /= 86400000;
+          days->SetBits();
           result->membership = std::move(days);
         } else result->membership = node.membership;
         result->nullable |= list.has_null;
