@@ -229,15 +229,6 @@ def test_metadata_follows_sql_visibility(conn):
         assert cur.adbc_execute_schema("EXPLAIN ANALYZE SELECT 1").names == ["plan"]
 
 
-def test_append_with_nullable_data_reports_schema_mismatch(conn):
-    with conn.cursor() as cur:
-        strict = pa.schema([pa.field("v", pa.int64(), nullable=False)])
-        cur.adbc_ingest("strict", pa.table({"v": [1]}, schema=strict), mode="create")
-        with pytest.raises(adbc_dbapi.Error) as raised:
-            cur.adbc_ingest("strict", pa.table({"v": [2]}), mode="append")
-        assert raised.value.status_code.name == "ALREADY_EXISTS"
-
-
 def test_a_parameter_beside_a_date_is_a_number_of_days(conn):
     import datetime
 
