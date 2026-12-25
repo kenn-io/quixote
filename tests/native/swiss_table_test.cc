@@ -103,43 +103,48 @@ void MixedRetriesAcrossGrowth() {
 void LargerStepsKeepTheGroups() {
   auto* resource = std::pmr::new_delete_resource();
   swiss_util::TempVectorStack scratch(resource, 64 * 1024);
-  std::vector<uint32_t> known;  // The group of each key.
-  const auto map = [&](SwissTable& table, Keys& keys, uint32_t begin, uint32_t end) {
-    for (uint32_t first = begin; first < end; first += 1000) {
-      std::vector<Key> values;
-      std::vector<uint32_t> hashes;
-      for (uint32_t k = first; k < std::min(end, first + 1000); ++k) {
-        values.push_back(k);
-        // Every hundredth key starts in the last block and overflows into the first.
-        hashes.push_back(k % 100 ? k * 2654435769u : UINT32_MAX);
-      }
-      std::vector<uint32_t> groups(values.size());
-      keys.Map(table, scratch, values, hashes, groups);
-      for (uint32_t i = 0; i < groups.size(); ++i) {
-        CHECK(keys.stored.at(groups[i]) == values[i]);
-        if (first + i == known.size()) known.push_back(groups[i]);
-        CHECK(known.at(first + i) == groups[i]);
-      }
-    }
-  };
   SwissTable table(resource);
   Keys keys(resource);
-  map(table, keys, 0, 3000);
-  int size = table.log_blocks();
-  table.reserve(20'000);  // Without spare memory it stays as it is.
-  CHECK(table.log_blocks() == size);
+  std::vector<uint32_t> known;  // The group of each key.
+  // Maps the keys from zero on.
+  const auto map = [&](uint32_t count) {
+    std::vector<Key> values;
+    std::vector<uint32_t> hashes, groups(count);
+    for (uint32_t k = 0; k < count; ++k) {
+      values.push_back(k);
+      // Every fifth key starts in the last block, and overflows into the first.
+      hashes.push_back(k % 5 ? k * 2654435769u : UINT32_MAX);
+    }
+    keys.Map(table, scratch, values, hashes, groups);
+    for (uint32_t k = 0; k < count; ++k) {
+      CHECK(keys.stored.at(groups[k]) == values[k]);
+      if (k == known.size()) known.push_back(groups[k]);
+      CHECK(known[k] == groups[k]);
+    }
+    CHECK(keys.stored.size() == known.size());
+  };
+  // A table of 2^n blocks is full with 4 * 2^n groups while it is small.
+  map(40);
+  CHECK(table.log_blocks() == 4);
+  table.reserve(200);  // Without spare memory it stays as it is.
+  CHECK(table.log_blocks() == 4);
   table.share(uint64_t{1} << 40, 16);
-  table.reserve(20'000);
-  size = table.log_blocks();
-  map(table, keys, 0, 20'000);
-  CHECK(table.log_blocks() == size && keys.stored.size() == 20'000);
-  table.reserve(100);  // Never smaller.
+  table.reserve(200);
+  CHECK(table.log_blocks() == 6);
+  map(200);
+  CHECK(table.log_blocks() == 6);
+  table.reserve(10);  // Never smaller.
   // Full, it grows by two doublings, and by one when the memory has become scarce.
-  map(table, keys, 0, 60'000);
-  CHECK(table.log_blocks() == size + 2);
-  table.share(1 << 20, 16);
-  map(table, keys, 0, 120'000);
-  CHECK(table.log_blocks() == size + 3 && keys.stored.size() == 120'000);
+  map(300);
+  CHECK(table.log_blocks() == 8);
+  table.share(0, 16);
+  map(1024);
+  CHECK(table.log_blocks() == 9);
+  // The numbers of the groups take three bytes from 2^14 blocks on.
+  table.share(uint64_t{1} << 40, 16);
+  table.reserve(200'000);
+  CHECK(table.log_blocks() == 15);
+  map(1024);
 }
 
 // The larger step is for tables that take at most an eighth of the free memory together, at their new size.

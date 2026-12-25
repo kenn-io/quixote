@@ -3916,7 +3916,7 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling(bool skewed) {
       // The rows begin to repeat groups after the first samples.
       {120, [](int64_t row) { return row < 15 * kPerBatch ? row : row % kPerBatch; }, 16 << 20},
       // Thousands of groups have more than one row.
-      {20, [](int64_t row) { return row < 15 * kPerBatch ? row : row % kPerBatch; }, {}},
+      {6, [](int64_t row) { return row % (4 * kPerBatch); }, {}},
   };
   const std::vector<Case> few_keys{
       // One group, or three, take all or most of the later rows. The partition that is the sample has none of them.
