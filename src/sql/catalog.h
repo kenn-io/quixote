@@ -15,6 +15,7 @@
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
+#include "table_function.h"
 
 namespace quixote::detail {
 class ActiveStatement;
@@ -173,7 +174,7 @@ using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTable
 // reads one snapshot, in which a name stands for one registration.
 using HostName = std::array<std::string, 3>;
 struct HostAnswer {
-  std::vector<Value> arguments;
+  TableFunctionArguments arguments;
   StoredCatalogObject table;
 };
 using HostTables = std::map<HostName, std::deque<HostAnswer>>;

@@ -87,7 +87,7 @@ and Quixote's SQL frontend take unmodified SQL and plan every query themselves
 from scratch. Closing the remaining 1.21x gap between Quixote's SQL planner and
 its hand-written plans is tracked in
 [#119](https://github.com/kenn-io/quixote/issues/119)
-([help close it](contribute.md)).
+(see [open problems](contribute.md#open-problems)).
 
 These numbers are an informal engineering benchmark, not an audited TPC-H
 result.

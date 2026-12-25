@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <unordered_map>
 
 #include "batch.h"
 #include "decimal.h"
@@ -870,16 +871,30 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
   return rows;
 }
 
-// Bytes referenced by an array's buffers, children and dictionary, computed with unaligned-safe reads.
-uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
-  auto add_capped = [](uint64_t a, uint64_t b) {
-    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
-  };
-  uint64_t bytes = 0;
-  for (int i = 0; i < 2; ++i) {
-    if (view.buffer_views[i].size_bytes > 0)
-      bytes = add_capped(bytes, static_cast<uint64_t>(view.buffer_views[i].size_bytes));
+// The bytes that arrays reference in their buffers, children and dictionaries, computed with unaligned-safe reads. All
+// arrays must stay alive meanwhile. A buffer counts once, up to the furthest byte: the slices of a table share theirs,
+// and each gives the start of a buffer and its own end.
+class ReferencedBytes {
+ public:
+  uint64_t total() const noexcept { return total_; }
+  void Add(const ArrowArrayView& view, const ArrowArray& array);
+
+ private:
+  void Add(const void* buffer, int64_t size) {
+    if (!buffer || size <= 0) return;
+    auto& counted = counted_[buffer];
+    if (static_cast<uint64_t>(size) <= counted) return;
+    const auto more = static_cast<uint64_t>(size) - counted;
+    counted = static_cast<uint64_t>(size);
+    total_ = more > std::numeric_limits<uint64_t>::max() - total_ ? std::numeric_limits<uint64_t>::max() : total_ + more;
   }
+  std::unordered_map<const void*, uint64_t> counted_;
+  uint64_t total_ = 0;
+};
+
+void ReferencedBytes::Add(const ArrowArrayView& view, const ArrowArray& array) {
+  for (int i = 0; i < 2; ++i)
+    if (view.buffer_views[i].size_bytes > 0) Add(view.buffer_views[i].data.data, view.buffer_views[i].size_bytes);
   if (array.offset < 0 || array.length < 0 || array.length > INT64_MAX - array.offset)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid bound array range");
   if (array.length > 0 && array.buffers && array.n_buffers >= 2 && array.buffers[1]) {
@@ -887,11 +902,11 @@ uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
     if (view.storage_type == NANOARROW_TYPE_STRING || view.storage_type == NANOARROW_TYPE_BINARY) {
       const int64_t last = LoadUnaligned<int32_t>(array.buffers[1], end);
       if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+      if (array.n_buffers > 2) Add(array.buffers[2], last);
     } else if (view.storage_type == NANOARROW_TYPE_LARGE_STRING || view.storage_type == NANOARROW_TYPE_LARGE_BINARY) {
       const int64_t last = LoadUnaligned<int64_t>(array.buffers[1], end);
       if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+      if (array.n_buffers > 2) Add(array.buffers[2], last);
     }
   }
   if ((view.storage_type == NANOARROW_TYPE_STRING_VIEW || view.storage_type == NANOARROW_TYPE_BINARY_VIEW) &&
@@ -902,17 +917,15 @@ uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
     for (int32_t i = 0; i < view.n_variadic_buffers; ++i) {
       const int64_t sz = LoadUnaligned<int64_t>(sizes, i);
       if (sz < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative variadic buffer size in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(sz));
+      Add(array.buffers[NANOARROW_BINARY_VIEW_FIXED_BUFFERS + i], sz);
     }
   }
   for (int64_t i = 0; i < view.n_children; ++i) {
     if (!array.children || !array.children[i])
       Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing child in bound array");
-    bytes = add_capped(bytes, BufferBytes(*view.children[i], *array.children[i]));
+    Add(*view.children[i], *array.children[i]);
   }
-  if (view.dictionary && array.dictionary)
-    bytes = add_capped(bytes, BufferBytes(*view.dictionary, *array.dictionary));
-  return bytes;
+  if (view.dictionary && array.dictionary) Add(*view.dictionary, *array.dictionary);
 }
 
 bool ProducesRows(const sql::StatementAst& stmt) {
@@ -1644,7 +1657,7 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
     auto data = std::make_unique<BoundData>();
     ArrowError view_error;
     ArrayViewOwner view;
-    uint64_t bytes = 0;
+    ReferencedBytes referenced;
     auto check = [&](int code) {
       if (code == 0) return;
       const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
@@ -1672,13 +1685,12 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
       // Buffered input counts against the query memory limit, as a query's would.
       if (ArrowArrayViewSetArrayMinimal(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
         Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound array: ") + view_error.message);
-      const uint64_t batch_bytes = BufferBytes(view.value, data->batches.back());
-      if (batch_bytes > st->connection->query_memory_limit ||
-          bytes > st->connection->query_memory_limit - batch_bytes)
+      referenced.Add(view.value, data->batches.back());
+      if (referenced.total() > st->connection->query_memory_limit)
         Fail(ADBC_STATUS_INTERNAL, "bound stream exceeds the query memory limit of " +
                                        std::to_string(st->connection->query_memory_limit) + " bytes");
-      bytes += batch_bytes;
     }
+    uint64_t bytes = referenced.total();
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     if (detail::interop::NeedsNormalize(&data->schema)) {
       // Converted storage counts against the same limit as the buffered input it expands.
