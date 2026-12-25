@@ -162,6 +162,7 @@ class FooterReader {
   explicit FooterReader(size_t files) : files_(files) {}
   Footer Read(const File&);
  private:
+  uint8_t* Place(size_t bytes);
   size_t files_;  // Left to read.
   std::shared_ptr<uint8_t[]> block_;
   size_t used_ = 0, size_ = 0;

@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "memory.h"
 #include "quixote/cancel_token.h"
 #include "quixote/parquet.h"
 #include "scan.h"
@@ -24,6 +25,8 @@ struct Share {
   // many bytes the pieces may have looked at.
   struct Counts { std::atomic<size_t> read_again{0}, looked_at{0}; };
   Counts* counts = nullptr;
+  // As `run`, with threads that may wait as long as the application takes.
+  std::function<void(size_t helpers, const std::function<void()>& work)> run_waiting = {};
 };
 
 // Private storage boundary; implementations perform exact positional reads.
@@ -40,27 +43,61 @@ class File {
   // Whether nothing was written since the file was opened. Renaming or deleting an
   // open file does not change what a reader finds in it.
   virtual bool SameContent() const { return true; }
+  // Whether each read is a request that can take long, so that a few large ones are better than many small ones.
+  virtual bool IsSlow() const { return false; }
 };
+// Runs `read(i, cancel)` for every i below `count`, up to `at_once` of them at the same time, and waits for all. The first
+// one that throws ends the others, as `cancel` does, and is thrown here.
+void ReadTogether(size_t count, size_t at_once, const CancelToken& cancel,
+                  const std::function<void(size_t helpers, const std::function<void()>& work)>& run_waiting,
+                  const std::function<void(size_t i, const CancelToken& cancel)>& read);
+
+struct FileRange {
+  int64_t begin, end;
+  int64_t size() const { return end - begin; }
+};
+// The requests for `wanted`. Two ranges with at most `gap` bytes between them share one, if it does not get longer than
+// `most`. A longer range needs several.
+std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t gap, int64_t most);
+
+// How many bytes a context reads ahead of such a file at most, 16 MiB. A test sets less. With 0 it reads page by page.
+std::atomic<int64_t>& MostReadAhead();
+
 // A file that the application reads. A read can take any time.
 class HostFile final : public File {
  public:
   HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
   // The same file for one execution. Asks the application nothing.
   HostFile(const HostFile& planned, CancelToken cancel)
-      : file_(planned.file_), cancel_(std::move(cancel)), name_(planned.name_), size_(planned.size_) {}
+      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)) {}
   int64_t size() const override { return size_; }
-  std::string_view path() const override { return name_; }
-  bool CanReadAvailable() const noexcept override { return false; }
-  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  std::string_view path() const override { return *name_; }
+  bool IsSlow() const override { return true; }
+  const CancelToken& cancel() const { return cancel_; }
+  // Reads ranges ahead and keeps them, so that a few long requests stand for many short ones. `needed` has the ranges
+  // of everything that can still be asked for: a window goes when all of that has been read from it.
+  void Fetch(std::vector<FileRange> requests, std::span<const FileRange> needed, const std::shared_ptr<QueryBudget>& budget,
+             size_t at_once, const std::function<void(size_t helpers, const std::function<void()>& work)>& run_waiting);
+  size_t window_bytes() const;
+  void DropWindows() { windows_.clear(); }
+  bool CanReadAvailable() const noexcept override { return !windows_.empty(); }
+  std::size_t ReadAvailable(int64_t offset, std::span<std::byte> to) const override;
   void Read(int64_t offset, std::span<std::byte> to) const override;
   // Whether the last read has thrown what the application threw.
   bool failed() const { return failed_; }
 
  private:
+  struct Window {
+    int64_t begin;
+    MutableBuffer bytes;
+    uint64_t left;  // Of what somebody needs.
+  };
+  void Request(int64_t offset, std::span<std::byte> to, const CancelToken& cancel, ProfileSlot* profile) const;
   std::shared_ptr<RandomAccessFile> file_;
-  CancelToken cancel_;
-  std::string name_;
+  std::shared_ptr<const std::string> name_;
   int64_t size_;
+  CancelToken cancel_;
+  mutable std::vector<Window> windows_;
   mutable bool failed_ = false;
 };
 std::shared_ptr<File> OpenFile(const std::string& path);

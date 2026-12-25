@@ -1326,6 +1326,24 @@ void RuntimeAccess::Share(const SessionBinding& binding, std::size_t helpers, co
   } catch (...) {}  // A closed session, for example. The caller works alone.
   work();
 }
+
+static void ShareOn(Executor* waiting, std::size_t helpers, const std::function<void()>& work) {
+  const auto gate = std::make_shared<HelperGate>(work);
+  struct Leave {
+    HelperGate& gate;
+    ~Leave() { gate.Close(); }
+  } leave{*gate};
+  try {
+    for (; waiting && helpers && waiting->Submit([gate] { gate->Help(); }); --helpers) {}
+  } catch (...) {}  // The system has no more threads. Those that there are do the work.
+  work();
+}
+void RuntimeAccess::ShareWaiting(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work) {
+  ShareOn(binding.runtime->state_->waiting.get(), helpers, work);
+}
+void QueryState::ShareHostCall(std::size_t helpers, const std::function<void()>& work) {
+  ShareOn(runtime_->waiting.get(), helpers, work);
+}
 }  // namespace quixote::detail
 
 namespace quixote {

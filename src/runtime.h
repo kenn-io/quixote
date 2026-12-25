@@ -70,6 +70,9 @@ class QueryState {
   // `body` runs. If it has ended before, `body` is destroyed without a call. An exception of `body` fails the query.
   // Throws ResourceLimit if the system gives no thread.
   void StartHostCall(std::function<void()> body);
+  // Runs `work` on this thread and on up to `helpers` others that may wait too. Only for the body of a host call, and
+  // as RuntimeAccess::ShareWaiting.
+  void ShareHostCall(std::size_t helpers, const std::function<void()>& work);
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
@@ -166,6 +169,8 @@ struct RuntimeAccess {
   // returns when none is left. It must not throw on a helper. The caller waits only for
   // helpers that have begun, and never for a thread to come free.
   static void Share(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
+  // The same with threads for code of the application, which can wait as long as it likes.
+  static void ShareWaiting(const SessionBinding& binding, std::size_t helpers, const std::function<void()>& work);
 };
 }  // namespace detail
 }  // namespace quixote
