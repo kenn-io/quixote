@@ -203,7 +203,8 @@ def test_more_memory_never_makes_a_write_fail(tmp_path, codec, different):
     while enough - too_small > 1 << 14:
         middle = (too_small + enough) // 2
         too_small, enough = (too_small, middle) if dictionaries(middle) is not None else (middle, enough)
-    found = [dictionaries(enough + (step << 16)) for step in range(32)]
+    # In small steps first: memory can run out at any point, also while the writer writes the dictionary.
+    found = [dictionaries(enough + step) for step in [*range(0, 1 << 18, 1 << 12), *range(1 << 18, 1 << 21, 1 << 16)]]
     assert None not in found and most in found
 
 

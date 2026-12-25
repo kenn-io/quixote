@@ -334,6 +334,7 @@ class ColumnEncoder {
     other_share_.reset();
     other_cost_.reset();
     first_compared_ = 0;
+    clear_ = false;
     prepared_ = false;
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
@@ -770,6 +771,10 @@ class ColumnEncoder {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       dictionary_.reset();
       more = false;
+      // The page of the dictionary can be there in part. It is the first one of the column.
+      chunk.clear();
+      chunk_size = dictionary_bytes = uncompressed = 0;
+      encodings = 0;
     }
     if (more) return false;
     // Not only cleared: with a small limit, the pages need this memory now. And how large a buffer gets when it grows
@@ -832,7 +837,11 @@ class ColumnEncoder {
     if (entries > 1.3 * fresh * now) at_the_end = std::min(at_the_end, entries / (1 - fresh));
     // This is an estimate, so it has to be clearly too much.
     if (at_the_end * bytes / entries > 1.5 * most_bytes || loses(at_the_end, at_the_end * bytes / entries)) return false;
-    if (scale <= 1 || other_cost_) return true;
+    // Fixed-width values: no codec makes up for five times the size, because it finds the same repetition in the numbers.
+    // Of texts nobody knows yet what their prefixes save.
+    const auto numbers_size = now * scale * std::bit_width(static_cast<uint64_t>(at_the_end) - 1) / 8;
+    clear_ = lane && 5 * (at_the_end * bytes / entries + numbers_size) < plain_bytes_ * scale * other_share_.value_or(1);
+    if (scale <= 1 || other_cost_ || clear_) return true;
     // Compare this page after compression as well. That saves the work for the others if the dictionary will lose.
     first_compared_ = before;
     compared_ = values.size();
@@ -892,7 +901,7 @@ class ColumnEncoder {
     // With the dictionary in memory, there must still be room to write the pages: for the values of one and all numbers.
     Bytes room(raw_.get_allocator());
     room.reserve(2 * sizeof(std::string_view) * count + MostNumbersSize(numbers_.size(), dictionary_->size()));
-    if (!other_cost_) {
+    if (!clear_ && !other_cost_) {
       compared_ = count;
       std::pmr::vector<std::string_view> texts(raw_.get_allocator().resource());
       raw_.clear();
@@ -905,7 +914,7 @@ class ColumnEncoder {
       raw_.resize(compared_ * lane);
       other_cost_ = OtherCost(type, PageValues{texts, raw_, lane}.Part(0, compared_), compression);
     }
-    const auto saved = *other_cost_ - NumbersCost(compression);
+    const auto saved = clear_ ? std::numeric_limits<double>::infinity() : *other_cost_ - NumbersCost(compression);
     if (saved <= 0) return false;
 
     Bytes page(raw_.get_allocator()), compressed(raw_.get_allocator());
@@ -913,7 +922,7 @@ class ColumnEncoder {
     AppendEntries(*dictionary_, lane, page);
     std::span<const std::byte> payload = page;
     if (compression != ParquetCompression::Uncompressed) payload = compressor_.Encode(compression, page, compressed);
-    if (PageCost(payload.size(), page.size()) >= saved * numbers_.size() / compared_) return false;
+    if (!clear_ && PageCost(payload.size(), page.size()) >= saved * numbers_.size() / compared_) return false;
     WriteDictionaryPage(dictionary_->size(), page.size(), payload);
     return true;
   }
@@ -1143,6 +1152,7 @@ class ColumnEncoder {
   std::optional<double> other_share_;
   std::optional<double> other_cost_;  // Of the page that is compared.
   size_t first_compared_ = 0, compared_ = 0;  // Its first number, and how many it has.
+  bool clear_ = false;  // Whether the dictionary wins by so much that nothing has to be compared.
   bool prepared_ = false;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;
