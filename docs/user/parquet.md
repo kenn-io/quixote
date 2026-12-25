@@ -98,10 +98,10 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, files, {.columns = 
 ```
 
 Quixote looks for the IDs in each file and does not care about the names there. A file that has
-no IDs is an error and never a guess. So is another type. A struct, list or map also needs the
-IDs of the fields inside it: a list has one for its items, and a map has one for its keys and
-one for its values. If you leave out all IDs, the names find the columns. With `columns`, the
-list of files can be empty: the table has no rows then.
+no IDs is an error and never a guess. A struct, list or map also needs the IDs of the fields
+inside it: a list has one for its items, and a map has one for its keys and one for its values.
+If you leave out all IDs, the names find the columns. With `columns`, the list of files can be
+empty: the table has no rows then.
 
 A column can be younger than a file. Say with `missing` which value the rows of such a file
 have. If the value is another one for each file, as with the partitions of Delta Lake and Hive,
@@ -120,6 +120,19 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, {
 values. A file without a column that has no value either is an error. A condition on such a
 column, such as `country = 'PT'`, skips the other files without reading their rows. A struct,
 list or map cannot be missing yet.
+
+A column can also have got a wider type. An older file may have a narrower one if every value
+fits without a decision:
+
+| In the table | In a file |
+| --- | --- |
+| `Int64`, `Int32`, `Int16` | a signed integer with fewer bits |
+| `UInt64`, `UInt32`, `UInt16` | an unsigned integer with fewer bits |
+| `Float64` | `Float32` |
+| `Decimal128(p, s)` | a decimal with fewer digits and the same scale `s` |
+
+This holds for the fields of a struct, list or map too. Any other type is an error, such as a
+date where the table has a timestamp. Scan such files on their own and cast the column.
 
 This part of the interface is experimental.
 

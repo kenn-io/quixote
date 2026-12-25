@@ -16,11 +16,14 @@ Arrow fixture has a plain predicate column without statistics and two
 dictionary-encoded aggregate inputs. All three columns are required Int64.
 These versions identify the tools used to generate the fixtures.
 
-Two files are not in `cases.txt`, because only the test of hidden rows reads them.
+Three files are not in `cases.txt`. Only the test of hidden rows reads the first two.
 `arrow-uneven-pages` has 9,000 rows in one row group, in which the pages of the
 three columns end at different rows. Quixote's own writer ends them at the same
 rows. `arrow-long-dictionary-text` has 32,768 rows. Their text is one letter in the
 first row and the same 70,000 letters in all others, so it does not fit in a column.
+A third one, `arrow-narrow-numbers`, is for the test of tables with wider types than
+their files. Its 3,000 rows have INT32 and FLOAT columns in each encoding, with V1 pages
+and a page index.
 
 The Apache corpus is pinned to
 [`56653c437c8092f704a092d0d1d4e600124cd49f`](https://github.com/apache/parquet-testing/tree/56653c437c8092f704a092d0d1d4e600124cd49f).

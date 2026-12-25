@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <array>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -15,7 +16,15 @@ class ConstantColumn;
 class HiddenRows;
 class TableColumns;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
-struct ValueEncoding { uint8_t bytes; bool big_endian; };
+struct ValueEncoding {
+  uint8_t bytes;
+  bool big_endian;
+  // Not 0 if the file has narrower numbers than the column: their width. The reader widens each page and the
+  // footer each bound, so that whatever comes after them only sees numbers of `bytes`.
+  uint8_t stored = 0;
+};
+// Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
+void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
 struct IndexBlock {
   int64_t offset = 0;
   int32_t length = 0;
@@ -61,6 +70,7 @@ class FooterColumns {
     struct Leaf { size_t slot; bool type_order; };
     Type type;
     std::vector<Leaf> leaves;
+    uint8_t stored = 0;  // As in ValueEncoding, for a column that is not nested.
   };
   using Sources = std::vector<Source>;
 
@@ -95,6 +105,8 @@ class FooterColumns {
     std::optional<MetadataCharge> charge;
   };
   ColumnRange ReadRange(size_t column, size_t group) const;
+  // With the bounds as they are in the file.
+  ColumnRange ReadStoredRange(const Source& source, size_t group) const;
   const uint8_t* Position(size_t group, const Source::Leaf& leaf) const {
     return footer_.get() + positions_[group * slots_ + leaf.slot];
   }
@@ -104,6 +116,8 @@ class FooterColumns {
   std::vector<int64_t> rows_;
   std::vector<uint32_t> positions_;
   Constants constants_;
+  // For each column with wider numbers than the file has: the bounds of each row group.
+  std::vector<std::vector<std::array<int64_t, 2>>> wide_bounds_;
   size_t slots_;
   std::shared_ptr<MemoryLedger> ledger_;  // May be null.
   std::optional<MetadataCharge> charge_;

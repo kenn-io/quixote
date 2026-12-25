@@ -62,13 +62,16 @@ struct ParquetColumn {
   std::optional<Value> missing = {};
 };
 struct ParquetScanOptions {
-  // The columns of the table, in its order. Either all have field IDs or none. With IDs, the name of a column
-  // in a file does not matter, and a file that has no IDs is an error: a name could belong to a column that
-  // was dropped. Without IDs, no name may have belonged to another column before. A column must have this type
-  // in each file that has it. A struct, list or map must be the same inside, but what a file calls the items of
-  // a list and the keys and values of a map does not matter. No map can be one with sorted keys, which a scan
-  // does not check. A column that is not nullable here is nullable in the query if a file could hold a null.
-  // Empty: the columns of the first file, by name, as above.
+  // The columns of the table, in its order. Empty: the columns of the first file, by name, as above.
+  // - Either all have field IDs or none. With IDs, the name of a column in a file does not matter, and a file that
+  //   has no IDs is an error: a name could belong to a column that was dropped. Without IDs, no name may have
+  //   belonged to another column before.
+  // - A file that has a column must have it with this type or a narrower one: an integer with fewer bits and as
+  //   signed or unsigned, Float32 for Float64, or a decimal with fewer digits and the same scale.
+  // - A struct, list or map must have the same fields inside, whose types can be narrower too. What a file calls
+  //   the items of a list and the keys and values of a map does not matter. No map can be one with sorted keys,
+  //   which a scan does not check.
+  // - A column that is not nullable here is nullable in the query if a file could hold a null.
   std::vector<ParquetColumn> columns = {};
 };
 // Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.

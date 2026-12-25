@@ -36,8 +36,12 @@ stays with its partition: its names, encodings and whether a column can hold nul
 the schema of the scan is that of the table. A column that a file does not have is a
 `ConstantColumn`: a small chunk in memory with one dictionary entry and one run for each
 page, and with the statistics of its value. The rest of the scan does not know the
-difference, except that a profile does not count these pages. Such a scan does not use
-the Arrow schema in a footer, because the table says how wide the offsets of a text are.
+difference, except that a profile does not count these pages. If a file has narrower
+numbers than the table, `ValueEncoding::stored` is their width. The reader then widens
+each page or dictionary after it is decoded, and `FooterColumns` and the page index
+widen the bounds. What comes after them only sees numbers of the table's type. Such a
+scan does not use the Arrow schema in a footer, because the table says how wide the
+offsets of a text are.
 
 Select a subset at scan construction when the file has other flat types:
 

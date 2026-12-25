@@ -1,55 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Files that lack columns of their table. A scan gives what the same table gives when it is written in one piece.
-#include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cmath>
 #include <exception>
-#include <filesystem>
 #include <iostream>
-#include <map>
 #include <limits>
-#include <memory>
-#include <optional>
+#include <map>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "check.h"
-#include "parquet/file.h"
-#include "parquet/table_columns.h"
+#include "parquet_compare.h"
 #include "parquet_field_ids.h"
 #include "parquet_files.h"
-#include "pipeline.h"
-#include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/profile.h"
 #include "quixote/sql.h"
-#include "runtime.h"
 #include "runtime_factory.h"
-#include "test_platform.h"
 
 using namespace quixote;
 using namespace quixote::test;
 
 namespace {
-struct Folder {
-  const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-missing");
-  int files = 0;
-  ~Folder() {
-    std::error_code ignored;
-    std::filesystem::remove_all(dir, ignored);
-  }
-  std::string Write(Session& session, const std::string& sql, ParquetWriteOptions options = {.row_group_rows = 1000, .page_rows = 150}) {
-    const auto path = (dir / ("f" + std::to_string(files++) + ".parquet")).string();
-    WriteParquet(session.Sql(sql), path, options);
-    return path;
-  }
-};
-bool Has(std::string_view text, std::string_view part) { return text.find(part) != std::string_view::npos; }
-
 // A column that came later: its value in SQL for new rows and for old ones, and the same for C++.
 struct Late { std::string name, now, old; Value value; };
 std::vector<Late> LateColumns() {
@@ -124,11 +98,6 @@ const char* const kQueries[] = {
     "SELECT count(*), sum(x.id) FROM t x JOIN t y ON x.id = y.id AND x.i = y.i WHERE y.a < 50",
 };
 
-std::vector<std::string> Ask(Session& session, const std::string& sql, std::optional<size_t> contexts = {}) {
-  try { return Rows(session.Sql(sql).Collect({.max_contexts = contexts})); }
-  catch (const std::exception& error) { throw std::runtime_error(sql + ": " + error.what()); }
-}
-
 void EveryQuerySeesTheValues() {
   Folder folder;
   const auto late = LateColumns();
@@ -141,38 +110,16 @@ void EveryQuerySeesTheValues() {
   const auto old_part = Select(late, 0, kOld, 0, true), middle_part = Select(late, kOld, kMiddle, 5, true), new_part = Select(late, kMiddle, kRows, late.size(), true);
   const auto all = "SELECT * FROM (SELECT * FROM (" + old_part + ") UNION ALL SELECT * FROM (" + middle_part + ") UNION ALL SELECT * FROM (" + new_part + "))";
   const auto whole = folder.Write(four, all + " ORDER BY id"), fewer = folder.Write(four, all + " WHERE id >= 300 AND (id < 2500 OR id > 2700) AND id <> 5000 ORDER BY id");
-  const auto table = std::make_shared<const detail::parquet_scan::TableColumns>(columns);
   int differences = 0;
   for (auto* session : {&one, &four}) {
     for (const bool hides : {false, true}) {
-      session->RegisterQuery("t", ScanParquet(*session, hides ? fewer : whole));
-      std::vector<std::vector<std::string>> want;
-      for (const auto* sql : kQueries) want.push_back(Ask(*session, sql));
       std::vector<ParquetFile> files{{.path = oldest}, {.path = middle}, {.path = newest}};
       if (hides) {
         files[0].hidden = {{0, 300}, {2500, 2600}};
         files[1].hidden = {{0, 101}};
         files[2].hidden = {{1100, 1101}};
       }
-      // Once as an application calls it, and once with row groups in small parts.
-      std::vector<detail::parquet_scan::ScanFile> inputs;
-      for (const auto& file : files) inputs.push_back({.path = file.path, .hidden = file.hidden});
-      using namespace detail;
-      const auto parts = QueryAccess::Make(*session, std::make_shared<Input>(parquet_scan::MakeScan(
-          inputs, RuntimeAccess::Ledger(RuntimeAccess::Bind(*session)), {}, 170, {}, table.get())));
-      for (const auto& scan : {ScanParquet(*session, files, {.columns = columns}), parts}) {
-        CHECK(scan.schema().fields.size() == columns.size());
-        session->RegisterQuery("t", scan);
-        for (size_t q = 0; q < std::size(kQueries); ++q) {
-          const auto got = Ask(*session, kQueries[q]);
-          if (got == want[q]) continue;
-          ++differences;
-          const auto at = std::ranges::mismatch(got, want[q]);
-          std::cerr << kQueries[q] << (hides ? " (hidden)" : "") << ": " << got.size() << " rows, "
-                    << (at.in1 == got.end() ? "end" : *at.in1) << " instead of " << want[q].size() << " rows, "
-                    << (at.in2 == want[q].end() ? "end" : *at.in2) << '\n';
-        }
-      }
+      differences += CountDifferences(*session, kQueries, ScanParquet(*session, hides ? fewer : whole), files, columns);
     }
   }
   CHECK(!differences);

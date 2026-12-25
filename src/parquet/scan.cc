@@ -731,6 +731,8 @@ class Plan final : public ScanPlan {
     if (column.external || column.encrypted || !column.supported_encoding ||
         column.values != group.rows || column.length < 0 || column.uncompressed_bytes < 0 ||
         column.codec == Codec::Unsupported) return false;
+    // A page takes more room once its numbers are widened, and how much depends on its encoding.
+    if (Layout(group).encodings[c].stored) return false;
     // A dictionary, current page, read-ahead window and pending replacement
     // can coexist. A published batch can also lease its entire input page.
     pages.Add(column.length, 4);
@@ -1441,7 +1443,7 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     for (auto c : selected) {
       const auto& column = group.Column(c);
       if (!group.Constant(c)) column.Validate(group.rows, plan.Layout(group).footer_start);
-      if (column.codec != Codec::Uncompressed) return cap;
+      if (column.codec != Codec::Uncompressed || plan.Layout(group).encodings[c].stored) return cap;
       // Dictionary, current page, unread window and replacement can overlap.
       pages.Add(static_cast<uint64_t>(column.length), 4);
       if (group.indexed) {

@@ -478,6 +478,22 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
 }
 }
 
+void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to) {
+  const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
+    const auto* in = from.data();
+    const auto count = from.size() / sizeof(Narrow);
+    for (size_t i = 0; i < count; ++i) {
+      Narrow value;
+      std::memcpy(&value, in + i * sizeof(Narrow), sizeof(Narrow));
+      const Wide number = value;
+      std::memcpy(to + i * sizeof(Wide), &number, sizeof(Wide));
+    }
+  };
+  if (wide.is_floating()) widen(float{}, double{});
+  else if (wide.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
+  else widen(int32_t{}, int64_t{});
+}
+
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding) {
   if (!stats.lower || !stats.upper || stats.lower->size() != encoding.bytes ||
       stats.upper->size() != encoding.bytes) return {};
@@ -620,12 +636,18 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
 
 namespace {
 struct FilterIndex {
-  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), stats(resource) {}
+  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), wide(resource), stats(resource) {}
   WireBytes bytes; // owns the strings referenced by stats
+  std::pmr::vector<int64_t> wide; // or these numbers, if the file has narrower ones
   std::pmr::vector<PageStats> stats;
   size_t page = 0;
   PageStats segment; // Bounds and null counts for the current row interval.
 };
+
+std::string_view WideBound(Type type, std::string_view bound, int64_t& to) {
+  WidenNumbers(type, std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
+  return {reinterpret_cast<const char*>(&to), sizeof(to)};
+}
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
                 ValueEncoding encoding, std::span<const PageLocation> pages, FilterIndex& dest) {
@@ -665,6 +687,8 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
     return true;
   });
   if (!valid || (fields & 30) != 30) return false;
+  const size_t width = encoding.stored ? encoding.stored : encoding.bytes;
+  if (encoding.stored) dest.wide.resize(2 * pages.size());
   for (size_t i = 0; i < pages.size(); ++i) {
     auto& s = dest.stats[i];
     if (s.null_count > pages[i].rows ||
@@ -676,7 +700,11 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
     } else if (type.has_byte_offsets()) {
       if (*s.lower > *s.upper) return false;
     } else {
-      if (s.lower->size() != encoding.bytes || s.upper->size() != encoding.bytes) return false;
+      if (s.lower->size() != width || s.upper->size() != width) return false;
+      if (encoding.stored) {
+        s.lower = WideBound(type, *s.lower, dest.wide[2 * i]);
+        s.upper = WideBound(type, *s.upper, dest.wide[2 * i + 1]);
+      }
       if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
                                     *s.lower > *s.upper)) return false;
     }
@@ -1571,11 +1599,25 @@ struct FooterSchema {
   }
 };
 
-// Fails unless a file holds a column as the table has it. A file can give the items of a list and the keys and
-// values of a map any name, and it has no metadata for the fields inside a column.
+// Whether each value of a file is one of the wider type of the table, without a decision about it. A date has no time
+// of day, and an integer has no scale, so these are no timestamps and decimals. For numbers that take four bytes in
+// the file and eight in the table, `encoding` says so then.
+bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
+  if (type.id() == TypeId::Decimal128) return want.id() == type.id() && want.scale() == type.scale() && want.precision() > type.precision();
+  const bool integers = type.integer_bits() && want.integer_bits() > type.integer_bits() &&
+                        type.is_unsigned_integer() == want.is_unsigned_integer();
+  if (!integers && !(type == Type::Float32 && want == Type::Float64)) return false;
+  if (!integers || want.integer_bits() == 64) encoding = {8, false, 4};
+  return true;
+}
+
+// Fails unless a file holds a column as the table has it, or with a narrower type. A file can give the items of a
+// list and the keys and values of a map any name, and it has no metadata for the fields inside a column.
 class ColumnCheck {
  public:
-  ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids) : want_ids_(column.field_ids), ids_(ids) {}
+  // `encodings` are those of the leaves.
+  ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids, std::vector<ValueEncoding>& encodings)
+      : want_ids_(column.field_ids), ids_(ids), encodings_(encodings) {}
   // The paths lead to the two fields. `next_` counts the fields depth first, as the lists of IDs do.
   void Compare(const Field& want, const Field& field, const std::string& path, const std::string& path_in_file) {
     CheckStack();
@@ -1590,7 +1632,13 @@ class ColumnCheck {
     if (at && want.nullable != field.nullable) fail(want.nullable ? "is nullable" : "is not nullable", want.nullable ? "is not" : "is");
     const auto wants = FieldsInside(want.type), has = FieldsInside(field.type);
     const auto name = [](const Field* child) { return std::string_view(child->name); };
-    if (want.type.id() != field.type.id() || (wants.empty() && want.type != field.type) ||
+    if (wants.empty() && has.empty()) {
+      if (want.type != field.type && !IsWider(want.type, field.type, encodings_[leaf_]))
+        fail("is " + want.type.ToString(), "is " + field.type.ToString());
+      ++leaf_;
+      return;
+    }
+    if (want.type.id() != field.type.id() ||
         (want.type.id() == TypeId::kStruct && !std::ranges::equal(wants, has, {}, name, name)))
       fail("is " + want.type.ToString(), "is " + field.type.ToString());
     for (size_t i = 0; i < wants.size(); ++i)
@@ -1600,7 +1648,8 @@ class ColumnCheck {
  private:
   const std::vector<int32_t>& want_ids_;
   const std::vector<int32_t>& ids_;
-  size_t next_ = 0;
+  std::vector<ValueEncoding>& encodings_;
+  size_t next_ = 0, leaf_ = 0;
 };
 
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
@@ -1722,10 +1771,11 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
                               encodings, ids);
     if (table) {
       const auto& wanted = table->columns()[column];
-      ColumnCheck(wanted, ids).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
+      ColumnCheck(wanted, ids, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
       field.type = wanted.type;
     }
     auto& source = sources->emplace_back(field.type);
+    if (!field.type.is_nested()) source.stored = encodings.front().stored;
     result.schema.fields.push_back(field);
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
@@ -1948,9 +1998,23 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
       rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)),
       slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
+  size_t wide_bytes = 0;
+  for (size_t c = 0; c < sources_->size(); ++c) {
+    const auto& source = (*sources_)[c];
+    if (!source.stored) continue;
+    wide_bounds_.resize(sources_->size());
+    auto& wide = wide_bounds_[c];
+    wide.resize(rows_.size());
+    wide_bytes += wide.capacity() * sizeof(wide[0]);
+    for (size_t group = 0; group < rows_.size(); ++group) {
+      const auto range = ReadStoredRange(source, group);
+      if (range.lower && range.lower->size() == source.stored) WideBound(source.type, *range.lower, wide[group][0]);
+      if (range.upper && range.upper->size() == source.stored) WideBound(source.type, *range.upper, wide[group][1]);
+    }
+  }
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
                                             positions_.capacity() * sizeof(uint32_t) +
-                                            constants_.capacity() * sizeof(constants_[0]));
+                                            constants_.capacity() * sizeof(constants_[0]) + wide_bytes);
 }
 
 FooterColumns::~FooterColumns() {
@@ -1961,6 +2025,20 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
   if (const auto* constant = Constant(c)) return constant->Range(rows_[group]);
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
+  auto range = ReadStoredRange(source, group);
+  if (source.stored) {
+    const auto& wide = wide_bounds_[c][group];
+    // A bound of another size says nothing, as in a column of the type of the file.
+    const auto bound = [&](auto& stored, const int64_t& number) {
+      if (stored && stored->size() == source.stored) stored = {reinterpret_cast<const char*>(&number), sizeof(number)};
+    };
+    bound(range.lower, wide[0]);
+    bound(range.upper, wide[1]);
+  }
+  return range;
+}
+
+ColumnRange FooterColumns::ReadStoredRange(const Source& source, size_t group) const {
   const auto& leaf = source.leaves.front();
   const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
   auto range = MakeRange(chunk);
