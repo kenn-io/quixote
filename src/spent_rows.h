@@ -2,55 +2,39 @@
 #pragma once
 #include "batch.h"
 #include "runtime.h"
-#include <atomic>
-#include <mutex>
-#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace quixote::detail {
-// Rows of the application that an operator is done with. When the last reference to them goes, a release function can
-// run, which can wait for what other contexts do, or cancel the query. So whoever lets go of such rows with a lock, or
-// while others wait for its step, puts them here. They go at the end of the step: then it holds no lock, its results
-// are out, and the others have been woken. Rows of the query go at once, because others can need their memory.
+// When the last reference to rows of the application goes, their release function runs. It can wait for what other
+// contexts do, or cancel the query. So a step of an operator must not let go of such rows while it holds a lock, or
+// while others wait for it. It has one of these around it, and Keep() holds on to the rows until the step is over: then
+// it has no lock, its results are out, and the others have been woken.
+//
+// Every context that lets go of a reference keeps the rows in its own step, since nobody knows whose is the last one.
+// Rows of the query go at once, because others can need their memory.
 class SpentRows {
  public:
-  void Take(std::optional<Batch>& batch, const QueryBudget& budget) {
-    if (batch) Take(std::span(&*batch, 1), budget);
-    batch.reset();
+  explicit SpentRows(QueryState& query) : query_(query), outer_(std::exchange(current_, this)) {}
+  SpentRows(const SpentRows&) = delete;
+  SpentRows& operator=(const SpentRows&) = delete;
+  ~SpentRows() {
+    current_ = outer_;
+    if (!batches_.empty() || !columns_.empty()) query_.Wake();
   }
-  // Keeps those that are of the application, and leaves the batches as they are.
-  void Take(std::span<const Batch> batches, const QueryBudget& budget) {
-    for (const auto& batch : batches) {
-      if (!IsForeign(batch, budget)) continue;
-      std::lock_guard lock(mutex_);
-      batches_.push_back(batch);
-      any_.store(true, std::memory_order_relaxed);
-    }
+
+  static void Keep(const Batch& batch, const QueryBudget& budget) {
+    if (current_ && IsForeign(batch, budget)) current_->batches_.push_back(batch);
   }
-  void Take(Column column, const QueryBudget& budget) {
-    if (column.ChargedTo(budget)) return;
-    std::lock_guard lock(mutex_);
-    columns_.push_back(std::move(column));
-    any_.store(true, std::memory_order_relaxed);
-  }
-  // At the end of a step, without a lock.
-  void Free(QueryState& query) {
-    if (!any_.load(std::memory_order_relaxed)) return;
-    std::vector<Batch> batches;
-    std::vector<Column> columns;
-    {
-      std::lock_guard lock(mutex_);
-      batches.swap(batches_);
-      columns.swap(columns_);
-      any_.store(false, std::memory_order_relaxed);
-    }
-    query.Wake();
+  static void Keep(const Column& column, const QueryBudget& budget) {
+    if (current_ && !column.ChargedTo(budget)) current_->columns_.push_back(column);
   }
 
  private:
-  std::atomic<bool> any_{false};
-  std::mutex mutex_;  // Only taken for rows of the application.
+  static inline thread_local SpentRows* current_ = nullptr;
+  QueryState& query_;
+  SpentRows* const outer_;
   std::vector<Batch> batches_;
   std::vector<Column> columns_;
 };
