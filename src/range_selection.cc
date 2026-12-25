@@ -193,6 +193,10 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
     case Op::InExprs:
       return IsNonThrowingScanExpr(*e.left) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
+    // Decimals of other scales can become too large.
+    case Op::IfElse:
+      return (e.type.id() != TypeId::Decimal128 || (e.right->type == e.type && e.otherwise->type == e.type)) &&
+             IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
     case Op::SimpleCase:
       return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.otherwise) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
