@@ -7,6 +7,8 @@ namespace quixote::detail {
 // Null when `frame` selects the rows of the default frame. `order` holds the
 // types of the order keys.
 std::shared_ptr<const BoundFrame> BindFrame(const WindowFrame& frame, std::span<const Type> order);
+// The weights of an exponentially weighted mean. `order` holds the types of the order keys.
+std::shared_ptr<const Decay> BindDecay(const ExprNode& mean, std::span<const Type> order);
 // Whether a frame is all rows up to the current one, and the function an aggregate that can add
 // up a row at a time without a change in the last bits of its results.
 bool RunsByRow(const BoundFrame& frame, Op function, Type input);
@@ -59,5 +61,27 @@ class WindowFrames {
 
  private:
   std::unique_ptr<FramedFunctions> functions_;
+};
+// Evaluates aggregates and value functions over ranges of rows that the caller finds, one for each output
+// row. They cost least if both ends mostly move forward, but may also step back or jump. Stretches of the
+// same rows cost less side by side.
+class RangeFunctions {
+ public:
+  // Output rows whose ranges all lie within `rows`. Two of them with other rows must not start at the same row.
+  struct Stretch {
+    size_t first, count;
+    RowRange rows;
+  };
+  RangeFunctions(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget, const Schema& input,
+                 std::span<const WindowFunction> functions, unsigned block_bits);
+  RangeFunctions(RangeFunctions&&) noexcept;
+  ~RangeFunctions();
+  // `starts` has the first row of each batch. Every output row belongs to one stretch. These can be in any order.
+  Column Evaluate(size_t function, Type output, std::span<const Batch> batches, std::span<const size_t> starts,
+                  std::span<const Stretch> stretches, std::span<const RowRange> ranges, const QueryState& query);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
 };
 }  // namespace quixote::detail

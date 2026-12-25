@@ -18,6 +18,7 @@
 #include "vortex/write.h"
 #endif
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <charconv>
 #include <cstdlib>
@@ -194,6 +195,24 @@ FrameBound FrameEdge(nb::handle offset) {
     return {nb::cast<int64_t>(micros), "microsecond"};
   }
   return Literal(offset);
+}
+// The time columns and the keys of a join that matches rows by time.
+struct SeriesColumnNames {
+  std::string left_time, right_time;
+  std::vector<std::string> left_keys, right_keys;
+};
+SeriesColumnNames SeriesNames(nb::handle on, nb::handle by, nb::handle left_on, nb::handle right_on, nb::handle left_by,
+                              nb::handle right_by) {
+  const auto pair = [](nb::handle both, nb::handle left, nb::handle right, const char* message) {
+    if (both.is_none()) return std::pair{ColumnNames(left), ColumnNames(right)};
+    if (!left.is_none() || !right.is_none()) throw nb::value_error(message);
+    return std::pair{ColumnNames(both), ColumnNames(both)};
+  };
+  auto times = pair(on, left_on, right_on, "use on or left_on and right_on");
+  if (times.first.size() != 1 || times.second.size() != 1)
+    throw nb::value_error("the join needs one time column on each side: use on or left_on and right_on");
+  auto keys = pair(by, left_by, right_by, "use by or left_by and right_by");
+  return {std::move(times.first.front()), std::move(times.second.front()), std::move(keys.first), std::move(keys.second)};
 }
 WindowFrame::Exclude FrameExclusion(nb::handle exclude) {
   if (exclude.is_none()) return WindowFrame::Exclude::None;
@@ -1093,6 +1112,30 @@ void Bind(nb::module_& module) {
          "Read the last row of the window frame.")
     .def("nth_value", &Expr::NthValue, "n"_a, nb::kw_only(), "ignore_nulls"_a = false,
          "Read the nth row of the window frame, counted from one. A shorter frame returns null.")
+    .def("ewm_mean", [](const Expr& e, nb::handle span, nb::handle half_life, nb::handle alpha, bool adjust) {
+      if ((!span.is_none()) + (!half_life.is_none()) + (!alpha.is_none()) != 1)
+        throw nb::value_error("give one of span, half_life and alpha");
+      if (!alpha.is_none()) return e.EwmMean(nb::cast<double>(alpha), adjust);
+      if (!span.is_none()) {
+        const auto rows = nb::cast<double>(span);
+        if (!(rows >= 1)) throw nb::value_error("span must be at least 1");
+        return e.EwmMean(2 / (rows + 1), adjust);
+      }
+      if (PyLong_Check(half_life.ptr()) || PyFloat_Check(half_life.ptr())) {
+        const auto rows = nb::cast<double>(half_life);
+        if (!(rows > 0)) throw nb::value_error("half_life must be positive");
+        return e.EwmMean(-std::expm1(-std::log(2.) / rows), adjust);
+      }
+      if (!adjust) throw nb::value_error("a half_life in time works only with adjust=True");
+      if (PyTuple_Check(half_life.ptr()) && nb::len(half_life) == 2)
+        return e.EwmMeanByTime(nb::cast<int64_t>(half_life[0]), nb::cast<std::string>(half_life[1]));
+      const auto timedelta = nb::module_::import_("datetime").attr("timedelta");
+      if (!nb::isinstance(half_life, timedelta))
+        throw nb::type_error("half_life must be a number of rows, a timedelta or a (count, unit) pair");
+      return e.EwmMeanByTime(nb::cast<int64_t>(half_life.attr("__floordiv__")(timedelta(0, 0, 1))), "microsecond");
+    }, nb::kw_only(), "span"_a = nb::none(), "half_life"_a = nb::none(), "alpha"_a = nb::none(), "adjust"_a = true,
+       "Average the rows of the partition up to this one with weights that fall with their age, for use in\n"
+       "window(). Give the age in rows as a span, half-life or alpha, or as a half-life in time.")
     .def("lag", [](const Expr& e, int64_t offset, nb::handle value, bool ignore_nulls) {
       return e.Lag(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)), ignore_nulls);
     }, "offset"_a = 1, "default"_a = nb::none(), nb::kw_only(), "ignore_nulls"_a = false)
@@ -1239,26 +1282,35 @@ void Bind(nb::module_& module) {
     .def("asof_join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object by, nb::object left_on,
                          nb::object right_on, nb::object left_by, nb::object right_by, std::string direction,
                          nb::object within, bool strict, std::string suffix) {
-      const auto pair = [](nb::handle both, nb::handle left, nb::handle right, const char* names) {
-        if (both.is_none()) return std::pair{ColumnNames(left), ColumnNames(right)};
-        if (!left.is_none() || !right.is_none()) throw nb::value_error(names);
-        return std::pair{ColumnNames(both), ColumnNames(both)};
-      };
-      auto [left_time, right_time] = pair(on, left_on, right_on, "use on or left_on and right_on");
-      if (left_time.size() != 1 || right_time.size() != 1)
-        throw nb::value_error("an as-of join needs one time column on each side: use on or left_on and right_on");
-      auto [left_keys, right_keys] = pair(by, left_by, right_by, "use by or left_by and right_by");
+      auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
       if (direction != "backward" && direction != "forward")
         throw nb::value_error("direction must be 'backward' or 'forward'");
       AsofOptions options{direction == "forward", strict, FrameEdge(within), std::move(suffix)};
       return std::make_unique<PyQuery>(self.value->AsofJoin(*other.value, std::move(left_keys), std::move(right_keys),
-          std::move(left_time.front()), std::move(right_time.front()), std::move(options)), self.session);
+          std::move(left_time), std::move(right_time), std::move(options)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "by"_a = nb::none(), "left_on"_a = nb::none(),
        "right_on"_a = nb::none(), "left_by"_a = nb::none(), "right_by"_a = nb::none(), "direction"_a = "backward",
        "within"_a = nb::none(), "strict"_a = false, "suffix"_a = "_right",
        "Add to each row the columns of the last row of the other query at or before its time, among those with\n"
        "equal keys, or nulls. Neither input needs an order. All rows stay, in their order. within limits the\n"
        "distance in time, strict leaves out equal times, and direction='forward' takes the next row instead.")
+    .def("window_join", [](const PyQuery& self, const PyQuery& other, nb::args aggregates, nb::object start, nb::object end,
+                           nb::object on, nb::object by, std::string closed, nb::object left_on, nb::object right_on,
+                           nb::object left_by, nb::object right_by) {
+      auto [left_time, right_time, left_keys, right_keys] = SeriesNames(on, by, left_on, right_on, left_by, right_by);
+      if (closed != "both" && closed != "left" && closed != "right" && closed != "none")
+        throw nb::value_error("closed must be 'both', 'left', 'right' or 'none'");
+      std::vector<Expr> functions;
+      for (auto expr : aggregates) functions.push_back(nb::cast<Expr>(expr));
+      TimeRange range{FrameEdge(start), FrameEdge(end), closed == "both" || closed == "left", closed == "both" || closed == "right"};
+      return std::make_unique<PyQuery>(self.value->WindowJoin(*other.value, std::move(left_keys), std::move(right_keys),
+          std::move(left_time), std::move(right_time), std::move(functions), std::move(range)), self.session);
+    }, "other"_a, "aggregates"_a, nb::kw_only(), "start"_a.none(), "end"_a.none(), "on"_a = nb::none(), "by"_a = nb::none(),
+       "closed"_a = "both", "left_on"_a = nb::none(), "right_on"_a = nb::none(), "left_by"_a = nb::none(),
+       "right_by"_a = nb::none(),
+       "Add to each row named aggregates over the rows of the other query with equal keys whose time lies between\n"
+       "start and end, counted from the row's own time. None leaves a side open. closed says which end points count.\n"
+       "Neither input needs an order. All rows stay, in their order.")
     .def("limit", &Limit, "rows"_a, "offset"_a = 0,
          "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
     .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)

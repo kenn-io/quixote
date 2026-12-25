@@ -67,7 +67,7 @@ fit the query budget together with its result, or the query raises
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
-| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output supports microseconds, naive or UTC. |
+| Timestamp | Signed seconds, milliseconds, microseconds or nanoseconds since 1970-01-01 UTC, naive or in a named zone. Date parts use UTC. Comparisons and join keys require matching types; SQL compares mixed units exactly, and a constant can lie outside the range of the column: every nanosecond timestamp is before `DATE '9999-12-31'`. Parquet output is naive or in UTC, not in another zone. |
 | Time32, Time64 | Time of day as seconds or milliseconds (Time32), microseconds or nanoseconds (Time64). Comparisons, sorting, grouping and casts between units. |
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
@@ -100,13 +100,20 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
+Sorts, the keys of a window, `min` and `max` order them element by element, and
+structs field by field. A shorter list goes before a longer one that starts the
+same, and a map is a list of its entries. A null inside a value is greater than
+anything else, whatever `NULLS FIRST` says about values that are null as a whole.
+`min` and `max` return 0.0 for -0.0 inside such a value.
+
 Nested types support up to 32 levels, including the entries struct in a map.
-Sort and join by a scalar key to carry nested data through a query.
+Join by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
-limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+limit. Values that exceed it only together mostly go into several batches. If they
+get into one array, both casts fail.
 Casts between text and binary types keep the bytes, as in Arrow. A cast to text
 raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
 A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
@@ -221,9 +228,9 @@ Monday to 7 for Sunday), `d.day_of_year()` (1 to 366), `d.week()` (ISO 8601 week
 1 to 53), and `d.quarter()` (1 to 4) return Int64. `d.epoch()` returns seconds
 since 1970-01-01 00:00:00 UTC as Float64 and also accepts Time32 and Time64
 (seconds since midnight).
-Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
-Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"` on
-either type (`"week"` truncates to Monday). Timestamps
+`hour()`, `minute()` and `second()` take a Timestamp, Time32 or Time64 column and
+return Int32. Use `date_trunc("year")`, `"quarter"`, `"month"`, `"week"`, or `"day"`
+on a date or Timestamp column (`"week"` truncates to Monday). Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Calendar parts and truncation
 are computed in UTC; truncation keeps the input's type and timezone. An
 unrepresentable start raises an overflow error.
@@ -412,6 +419,22 @@ default frame ends at the current row's last peer, so `last_value()` needs
 `ignore_nulls=True` they, `lag()` and `lead()` pass over nulls. Row numbers,
 ranks, `lag()` and `lead()` take no notice of the frame.
 
+`ewm_mean()` averages all rows of the partition up to the current one, with weights
+that fall with their age. Give one of these:
+
+- `alpha`: a row that lies k rows back has the weight `(1 - alpha) ** k`.
+- `span`: the same with `alpha = 2 / (span + 1)`.
+- `half_life`: weights halve every so many rows. A `timedelta`, or a pair such as
+  `(5, "minute")`, makes them halve with the time in the only order key instead,
+  for rows that are not evenly spaced.
+
+The result is Float64: the weighted sum divided by the sum of the weights. With
+`adjust=False` it is `alpha * x + (1 - alpha) * previous` instead, starting from the first
+value, as is common for charts. Nulls take no part, but their rows count as age, and a row
+with a null shows the mean so far. Rows with equal order keys count one after the
+other. An infinity or NaN stays in all later results of its partition. The function takes
+no notice of the frame.
+
 Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
 moving frame are exact. A floating-point sum, average or variance adds up only
 the values in its frame, so a NaN, an infinity or a much larger number leaves
@@ -423,7 +446,10 @@ Partitions run on several threads. Without partitions these do as well:
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
-because one long string could go into every row. A running total of
+because one long string could go into every row. `percent_rank()`,
+`cume_dist()`, `ntile()` and integer or decimal totals of all rows, or of those
+from the current one on, run on several threads if a function in the same
+window has an `ORDER BY`. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one
@@ -522,6 +548,28 @@ floating-point numbers or decimals.
 The right input is held in memory and cannot spill to disk. It is fastest if the
 rows of each series lie together in the order of time, because it is then not sorted.
 
+### Aggregates around a time
+
+`news.window_join(trades, ...)` gives each news item aggregates over the trades of
+its symbol around its time. It keeps every left row once, in its order:
+
+```python
+news.window_join(
+    trades, qe.col("size").sum().alias("volume"), qe.count_rows().alias("trades"),
+    on="ts", by="sym", start=-timedelta(minutes=5), end=0, closed="left")
+```
+
+`start` and `end` count from the time of the left row, negative before it. Pass
+`None` for a side without an end. `closed` says whether rows exactly at the end
+points count: `"both"` (the default), `"left"`, `"right"` or `"none"`. The call above
+takes the five minutes before the news and leaves out trades at its own time.
+
+It takes the aggregates of [window functions](#window-functions), and also
+`first_value()`, `last_value()` and `nth_value()` in the order of time. They have the same
+types: a sum of integers is a decimal, and null without rows. A count is then zero.
+Keys, times, nulls and memory follow the rules of `asof_join`. The last digits of a
+floating-point sum can depend on how the left rows are divided into batches.
+
 ## Execution and lifetimes
 
 Queries are immutable. In-memory array inputs and unchanged local Parquet scans
@@ -570,6 +618,12 @@ defaults on request.
 - `collect()` keeps the whole result inside this budget until completion.
 - `stream()` hands over one batch at a time. Once delivered, a batch belongs to
   the caller. Keeping earlier batches does not block the next pull.
+- A stream keeps the rows of a file in order, and its threads read ahead for
+  that. If you take batches faster than one thread reads them, this uses up to
+  16 MiB for each thread. If you take them slowly, little is read ahead. Nothing
+  is read ahead if the budget has less than 64 MiB for each thread. Then a
+  stream or `collect()` of a file with large row groups hardly gets faster with
+  more threads.
 - `to_arrow()` and `to_polars()` transfer buffers without copying, so Arrow
   tables and Polars DataFrames backed by Quixote results still count toward
   `held_bytes` until you release them.
@@ -616,7 +670,7 @@ release all exported objects.
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
-| "Parquet file changed since planning" | A file was written, replaced or given other permissions after you built the query. Build the query again. |
+| "Parquet file changed since planning" | A file was written or replaced after you built the query. Build the query again. |
 | A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
 

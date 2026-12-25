@@ -15,9 +15,11 @@
 #include "quixote/sql.h"
 #include "quixote/value.h"
 #include "sink.h"
+#include "table_function.h"
 
 namespace quixote::detail {
 class ActiveStatement;
+struct HostAggregate;
 struct HostFunction;
 struct HostTableFunction;
 
@@ -43,6 +45,9 @@ struct FileFormatSqlHooks {
                               std::optional<int> compression_level, bool overwrite, ExecutionOptions, const std::function<bool()>& cancelled)>
       write;
 };
+
+// The most bytes of a batch that joins small ones when rows are appended to a table. Tests lower it on their thread.
+inline thread_local uint64_t joined_batch_bytes = 1 << 20;
 
 struct TableCatalogEntry {
   Table table;
@@ -129,10 +134,17 @@ class DatabaseCatalog {
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  // A table with new rows at its end, made from one version of it before any lock was taken.
+  struct Appended {
+    uint64_t version;
+    Table table;
+  };
   // `retired`, when given, receives the replaced version so the caller can release it
-  // (and any foreign data it holds) after its own locks.
+  // (and any foreign data it holds) after its own locks. An append takes `appended` if the
+  // table still has that version, and otherwise adds the batches of `data` as they are.
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
-                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr);
+                           const std::function<bool()>& cancelled = {}, Version* retired = nullptr,
+                           const Appended* appended = nullptr);
 
   // Replaces a table only while it is still `expected_version`, the version an UPDATE
   // or DELETE read; a concurrent change makes the rewrite fail instead of being lost.
@@ -166,6 +178,7 @@ using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
 // By case-folded name. Null stands for none.
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
+using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
 
 // What the host has answered to one statement: a table of a host catalog, by case-folded catalog, schema
 // and table, or a call of a table function, by "", "" and its case-folded name and by its arguments.
@@ -173,7 +186,7 @@ using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTable
 // reads one snapshot, in which a name stands for one registration.
 using HostName = std::array<std::string, 3>;
 struct HostAnswer {
-  std::vector<Value> arguments;
+  TableFunctionArguments arguments;
   StoredCatalogObject table;
 };
 using HostTables = std::map<HostName, std::deque<HostAnswer>>;
@@ -187,6 +200,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostCatalogs> hosts;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
+  std::shared_ptr<const HostAggregates> aggregates;
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
@@ -198,8 +212,9 @@ struct CatalogSnapshot {
 // shared with other sessions.
 class SessionCatalog {
  public:
-  // A null shared database gives the session its own, cleared on Close().
-  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {});
+  // A null shared database gives the session its own, cleared on Close(). The memory of what
+  // the catalog stores itself counts in the ledger. Without one, it only keeps what it gets.
+  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {}, std::shared_ptr<MemoryLedger> ledger = {});
   std::shared_ptr<DatabaseCatalog> database;
   std::shared_ptr<DatabaseCatalog> temp;
 
@@ -238,6 +253,10 @@ class SessionCatalog {
   bool UnregisterHost(std::string_view name);
   void RegisterFunction(HostFunction function);
   bool UnregisterFunction(std::string_view name);
+  // A name cannot stand for a scalar and an aggregate function at once.
+  void RegisterAggregate(HostAggregate aggregate);
+  bool UnregisterAggregate(std::string_view name);
+  std::shared_ptr<const HostAggregates> Aggregates() const;
   void RegisterTableFunction(HostTableFunction function);
   bool UnregisterTableFunction(std::string_view name);
   CatalogSnapshot Snapshot() const;
@@ -259,15 +278,18 @@ class SessionCatalog {
  private:
   // Set or remove one name of what the host has registered.
   template <class Map>
-  void Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value);
+  void Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value,
+           const std::function<void(const std::string& key)>& check = {});
   template <class Map>
   bool Remove(std::shared_ptr<const Map>& entries, std::string_view name);
   bool owns_database_;
+  const std::shared_ptr<MemoryLedger> ledger_;
   mutable std::mutex admission_;
   bool closed_ = false;
   std::shared_ptr<const HostCatalogs> hosts_;
   std::shared_ptr<const HostFunctions> functions_;
   std::shared_ptr<const HostTableFunctions> table_functions_;
+  std::shared_ptr<const HostAggregates> aggregates_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   std::mutex opened_mutex_;
