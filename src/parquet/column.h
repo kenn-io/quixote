@@ -109,9 +109,10 @@ class ColumnReader {
   // How long the next `rows` texts of the loaded page are together. The first is a limit that costs nothing. The second
   // looks at each of them. Zero for other types, and for nested values: their reader decodes a row group before it
   // gives the first row.
-  uint64_t MostTextBytes(uint32_t rows) const;
-  uint64_t NextTextBytes(uint32_t rows) const;
+  uint64_t MostTextBytes(uint32_t rows);
+  uint64_t NextTextBytes(uint32_t rows);
   uint32_t DictionarySize() const { return dictionary_size_; }
+  uint32_t EntryBytes(uint32_t entry) const;
   // Testing entries costs more than testing rows when few entries repeat. The
   // number of rows is that of the whole chunk, some of which may be PLAIN.
   bool MostlyDistinct() const { return entry_filters_ && dictionary_size_ > filter_rows_ / 4 * 3; }
@@ -214,8 +215,7 @@ class ColumnReader {
   int64_t coded_rows_ = 0;
   bool single_bytes_as_text_ = false;
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
-  uint64_t longest_entry_ = 0;  // Of string_dictionary_.
-  void FindLongestEntry();
+  std::optional<uint32_t> longest_entry_;  // Of string_dictionary_, once somebody has asked.
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;

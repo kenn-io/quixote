@@ -477,11 +477,11 @@ void ColumnReader::FinishPage(Page page) {
     if (type_.has_byte_offsets()) {
       std::span entries(data, page_.size());
       dictionary_size_ = page.num_values;
+      longest_entry_.reset();
       seen_dictionary_ = true;
       if (type_.is_text()) CheckDictionaryText(entries);
       if (!string_filters_.empty() && !MostlyDistinct()) {
         FilterDictionary(entries);
-        FindLongestEntry();
         return;
       }
       if (project_lengths_) {
@@ -495,7 +495,6 @@ void ColumnReader::FinishPage(Page page) {
       }
       shared_dictionary_.reset();
       string_dictionary_ = DecodeDenseStrings(budget_, entries, page.num_values, true);
-      FindLongestEntry();
       dictionary_string_width_ = dictionary_size_ && StringOffset(string_dictionary_, 0) == 0
           ? StringOffset(string_dictionary_, 1) : 0;
       for (uint32_t i = 1; dictionary_string_width_ && i < dictionary_size_; ++i) {
@@ -1748,23 +1747,28 @@ Column ColumnReader::ReadLengths(uint32_t count, std::optional<std::span<const u
   return {std::move(lengths).Freeze(), std::move(validity).Freeze()};
 }
 
-void ColumnReader::FindLongestEntry() {
-  longest_entry_ = 0;
-  if (!string_dictionary_.offsets.size()) return;  // Only the filter needs the entries.
-  for (uint32_t i = 0; i < dictionary_size_; ++i)
-    longest_entry_ = std::max<uint64_t>(longest_entry_, StringOffset(string_dictionary_, i + 1) - StringOffset(string_dictionary_, i));
+uint32_t ColumnReader::EntryBytes(uint32_t entry) const {
+  return static_cast<uint32_t>(StringOffset(string_dictionary_, entry + 1) - StringOffset(string_dictionary_, entry));
 }
 
-uint64_t ColumnReader::MostTextBytes(uint32_t rows) const {
+uint64_t ColumnReader::MostTextBytes(uint32_t rows) {
   // Without a needed row, a page is not loaded. What is here is then from the one before.
   if (!type_.has_byte_offsets() || project_lengths_ || !page_left_ || skipped_page_) return 0;
-  if (dictionary_indices_) return uint64_t{rows} * longest_entry_;
+  if (dictionary_indices_) {
+    if (!longest_entry_) {
+      longest_entry_ = 0;
+      // Without offsets, only the filter needs the entries.
+      for (uint32_t i = 0; string_dictionary_.offsets.size() && i < dictionary_size_; ++i)
+        longest_entry_ = std::max(*longest_entry_, EntryBytes(i));
+    }
+    return uint64_t{rows} * *longest_entry_;
+  }
   if (plain_strings_) return plain_strings_->size();
   if (delta_strings_) return delta_strings_->size();
   return string_index_ < string_count_ ? StringOffset(strings_, string_count_) - StringOffset(strings_, string_index_) : 0;
 }
 
-uint64_t ColumnReader::NextTextBytes(uint32_t rows) const {
+uint64_t ColumnReader::NextTextBytes(uint32_t rows) {
   if (!MostTextBytes(rows)) return 0;
   auto left = CountPresent(rows);
   uint64_t bytes = 0;
@@ -1775,7 +1779,7 @@ uint64_t ColumnReader::NextTextBytes(uint32_t rows) const {
       const auto ids = std::span(block).first(std::min<size_t>(left, block.size()));
       indices.Read(ids);
       for (const auto id : ids)
-        if (id < dictionary_size_) bytes += StringOffset(string_dictionary_, id + 1) - StringOffset(string_dictionary_, id);
+        if (id < dictionary_size_) bytes += EntryBytes(id);
       left -= ids.size();
     }
   } else if (plain_strings_) {

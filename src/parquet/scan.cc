@@ -2010,7 +2010,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     if (std::isinf(work.room)) return count;
     const auto texts = [&](auto bytes_of) {
       uint64_t bytes = 0;
-      for (const auto& c : columns) {
+      for (auto& c : columns) {
         const size_t slot = &c - context.columns.data();
         if (!deferred || !c.reader.CanFilterStrings() || std::ranges::find(output_columns_, slot) != output_columns_.end())
           bytes += (c.reader.*bytes_of)(count);
@@ -2214,9 +2214,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       }
       rows = page_rows(eager, rows);
     }
-    const auto count = rows_with_room(eager, rows);
+    // If the keys exclude all of these rows, the pages of the other columns can be from before them.
+    const auto count = candidate < rows ? rows_with_room(eager, rows) : static_cast<uint32_t>(rows);
     context.filter_text = work.text_bytes;
-    if (deferred) work.tested_rows = count;
     if (key_first) {
       const auto begin = context.key_begin;
       context.key_values = context.key;
@@ -2242,6 +2242,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       if (candidate >= count) return skip_to(context.row + count);
       if (key_filter_) context.key_row = context.row + count;
     }
+    if (deferred) work.tested_rows = count;
     context.key_ready = key_first;
     if (cutoff_) context.filter_row = context.row + count;
     context.filters.reserve(eager_columns_);
@@ -2496,16 +2497,27 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
       fresh.push_back(id);
     }
   }
-  if (!fresh.empty()) {
-    const auto passed = passing(reader.DictionaryEntries(fresh), fresh.size());
-    for (const auto i : passed) answers.passes[fresh[i] / 32] |= 1u << (fresh[i] % 32);
-    answers.entries_known += fresh.size();
-    if (fresh.size() == active) {
-      // Every row brought a new entry, so the answers are in row order.
-      for (size_t i = 0; i < passed.size(); ++i) rows[i] = rows[passed[i]];
-      return passed.size();
+  // If every row brings a new entry, the answers are in row order.
+  const bool in_order = fresh.size() == active;
+  size_t kept = 0;
+  for (size_t begin = 0; begin < fresh.size();) {
+    // The condition can make long texts of the entries, so it gets as many at a time as fit.
+    auto end = begin;
+    double bytes = 0;
+    for (; end < fresh.size(); ++end) {
+      const auto size = work.row_bytes + reader.EntryBytes(fresh[end]);
+      if (end > begin && bytes + size > work.room) break;
+      bytes += size;
     }
+    const auto part = std::span(fresh).subspan(begin, end - begin);
+    for (const auto i : passing(reader.DictionaryEntries(part), part.size())) {
+      answers.passes[part[i] / 32] |= 1u << (part[i] % 32);
+      if (in_order) rows[kept++] = rows[begin + i];
+    }
+    answers.entries_known += part.size();
+    begin = end;
   }
+  if (in_order && active) return kept;
   if (null_row && !answers.null) test_null();
   if (answers.entries_known == entries && !answers.null && !answers.null_fails) {
     // With an answer for null as well, later batches need no row loop. A
@@ -2518,7 +2530,6 @@ size_t State::SelectEntries(Context& context, size_t filter, size_t active, Scan
       answers.null_fails = true;
     }
   }
-  size_t kept = 0;
   for (const auto row : rows) {
     const auto id = ids[row];
     rows[kept] = row;

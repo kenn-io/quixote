@@ -204,6 +204,38 @@ def test_a_filter_on_a_second_text(runtime, tmp_path):
     assert rows(got) == [(i, text(i)) for i in range(ROWS)]
 
 
+@pytest.mark.parametrize("limit", ["16 MiB", "24 MiB", "1 GiB"])
+@pytest.mark.parametrize("condition", ["s LIKE '%a%'", "length(s) > 5"])
+def test_pages_of_texts_that_no_key_needs(one_thread, tmp_path, limit, condition):
+    """A top-k reads the keys first. Here only the first key of a row group can win, and a page of keys spans four pages of texts."""
+    data = pa.schema([("k", pa.int64()), ("s", pa.string())])
+    with pq.ParquetWriter(tmp_path / "t.parquet", data, compression="none", use_dictionary=False, data_page_size=32 << 10) as writer:
+        for group in range(5):
+            keys = [group if i == 0 and group else 100 + i for i in range(GROUP)]
+            writer.write_table(pa.table({"k": keys, "s": ["ab" * (LETTERS // 2)] * GROUP}, schema=data))
+    got = run(one_thread, f"SELECT k, s FROM t WHERE {condition} ORDER BY k LIMIT 5", tmp_path / "t.parquet", limit)
+    assert rows(got) == [(k, "ab" * (LETTERS // 2)) for k in (1, 2, 3, 4, 100)]
+
+
+def test_a_filter_needs_the_text_and_the_result_its_length(runtime, dictionary):
+    check(runtime, dictionary, "octet_length(s)", "WHERE length(s) < i", lambda i: LETTERS if i > LETTERS else None)
+
+
+def test_a_condition_that_makes_long_texts_of_the_entries(runtime, tmp_path):
+    """Each entry of a dictionary is tested once. All 512 together would make 16 MiB."""
+    path = write(tmp_path / "t.parquet", lambda i: f"{i % 512:04}" * 256)
+    got = run(runtime, "SELECT i FROM t WHERE repeat(s, 32) LIKE '%0511%'", path)
+    assert [i for i, in rows(got)] == list(range(511, ROWS, 512))
+
+
+def test_few_long_rows_that_wait_for_their_turn(runtime, tmp_path):
+    """Contexts that read ahead go by the size of the rows that are left, not of all that they read."""
+    make = lambda i: "x" * 960 if i % 16 == 0 else ""
+    path = write(tmp_path / "t.parquet", make, 20 * 8192, row_group_size=8192, use_dictionary=False)
+    got = run(runtime, "SELECT i, s FROM t WHERE i % 16 = 0", path, "16 MiB")
+    assert rows(got) == [(i, make(i)) for i in range(0, 20 * 8192, 16)]
+
+
 def test_a_padding_counts_after_many_results(one_thread, tmp_path):
     """The rows of the first groups are as long as the padding, so their results do not show it."""
     first = 8 * GROUP

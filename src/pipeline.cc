@@ -2216,7 +2216,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         factor.compare_exchange_strong(now, std::max(seen, now / 2), std::memory_order_relaxed);
     }
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
-    std::atomic<double> scanned_row{0};  // What a row of a scan took in the last batch.
+    std::atomic<double> scanned_row{0};  // The size of a row in the last result over a scan.
   };
 
   void FindLongTexts(const ScanProjection& projection) {
@@ -2244,12 +2244,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     for (const auto& value : plan_->values)
       if (value->op != Op::Column || !plan_->predicates.empty() || scan) read(*value, true);
     if (scan) {
-      // It decodes texts also for a number, as in length(s).
-      const auto decodes = [&](size_t c) {
-        return input_->scan->schema().fields[c].type.has_byte_offsets() &&
-               std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end();
-      };
-      found |= std::ranges::any_of(projection.outputs, decodes) || std::ranges::any_of(projection.filters, decodes);
+      // It decodes texts also for a number, as in length(s). If an output needs only the length, a filter can still
+      // need the text.
+      const auto is_text = [&](size_t c) { return input_->scan->schema().fields[c].type.has_byte_offsets(); };
+      found |= std::ranges::any_of(projection.filters, is_text) || std::ranges::any_of(projection.outputs, [&](size_t c) {
+        return is_text(c) && std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end();
+      });
     }
     if (!found) return;
     // Until the first batch is done, this is a guess. A text can be built, built into another one and copied. An
@@ -2267,8 +2267,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto rows = static_cast<double>(count);
     // The decoded texts take memory too, even if the results are short.
     const auto input = (sizeof(int32_t) + work.text_bytes) * rows;
-    const auto made = std::max(input, local.filter_bytes * rows + static_cast<double>(TakeMade(local.scratch, result, true)));
-    if (result) texts_->scanned_row.store(made / rows, std::memory_order_relaxed);
+    const auto copied = result ? static_cast<double>(ResultBytes(*result, true)) : 0;
+    const auto made = std::max(input, local.filter_bytes * rows + static_cast<double>(TakeMade(local.scratch, nullptr, true)) + copied);
+    if (result && result->num_rows())
+      texts_->scanned_row.store(copied / static_cast<double>(result->num_rows()), std::memory_order_relaxed);
     auto& taken = texts_->taken[index];
     taken.bytes = taken.factor * texts_->Guess(input, rows);
     taken.cut = work.cut;
@@ -2343,11 +2345,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       made += slot.built.TakeForgotten() + slot.strings.size() * sizeof(std::string_view);
       slot.strings.clear();
     }
-    // The rows and not the buffers: a column that is passed on shares its buffer with other batches.
-    for (size_t c = 0; result && c < plan_->values.size(); ++c)
+    return result ? made + ResultBytes(*result, copied) : made;
+  }
+
+  // The rows and not the buffers: a column that is passed on shares its buffer with other batches.
+  uint64_t ResultBytes(const Batch& result, bool copied) const {
+    uint64_t bytes = 0;
+    for (size_t c = 0; c < plan_->values.size(); ++c)
       if (copied || plan_->values[c]->op != Op::Column)
-        made += ColumnRangeBytes(plan_->schema.fields[c].type, Columns(*result)[c], 0, result->num_rows());
-    return made;
+        bytes += ColumnRangeBytes(plan_->schema.fields[c].type, Columns(result)[c], 0, result.num_rows());
+    return bytes;
   }
 
   bool DrainOrdered() {
