@@ -33,7 +33,7 @@ struct SessionState {
   SessionState(uint64_t id, const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit,
                std::shared_ptr<DatabaseCatalog> shared_db = {})
       : id(id), limit(limit), metadata(ledger, sizeof(SessionState)),
-        catalog(std::make_shared<SessionCatalog>(std::move(shared_db))) {}
+        catalog(std::make_shared<SessionCatalog>(std::move(shared_db), ledger)) {}
   uint64_t id;
   uint64_t limit;
   bool closed = false;

@@ -5,9 +5,11 @@
 #include "cancel_token.h"
 #include "host_function.h"
 #include "table_function.h"
+#include "nested.h"
 #include "quixote/error.h"
 #include "path_text.h"
 #include "runtime.h"
+#include "sort.h"
 #include <algorithm>
 #include <filesystem>
 #include <iterator>
@@ -146,7 +148,7 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode,
                                                            const std::function<bool()>& cancelled,
-                                                           Version* retired) {
+                                                           Version* retired, const Appended* appended) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto key = MakeKey(schema, name);
@@ -178,6 +180,7 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
+  if (appended && appended->version == it->second.version) return publish(appended->table);
   const auto& lhs = existing->table.schema();
   const auto& rhs = data.schema();
   if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
@@ -194,6 +197,56 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   for (const auto& b : data.batches()) combined.push_back(b);
   return publish(Table::FromBatches(std::move(merged), std::move(combined)));
 }
+
+namespace {
+// Whether rows of the second table can stand in the first one. Its batches keep their schema, so nullable data cannot
+// join a column that has no nulls.
+bool CanAppend(const Schema& table, const Schema& rows) {
+  return std::ranges::equal(table.fields, rows.fields, [](const Field& a, const Field& b) {
+    return a.name == b.name && a.type == b.type && (a.nullable || !b.nullable);
+  });
+}
+
+// The batches of `table` and the rows of `added` behind them. A few rows join the batches before them that are not
+// larger, as one new batch. So with one row at a time, sizes grow as in 1, 2, 4 and so on: each row is copied once for
+// each doubling, and the table has few batches, which queries read faster. A batch that has enough rows or bytes for
+// one step of a query stays as it is. Nothing if there is nothing to join.
+std::optional<Table> AppendRows(const std::shared_ptr<MemoryLedger>& ledger, const Table& table, const Table& added) {
+  constexpr uint64_t kMostRows = 32768, kMostBytes = 1 << 20;
+  const auto& schema = table.schema();
+  uint64_t rows = 0, bytes = 0;
+  const auto fits = [&](const Batch& batch) {
+    if (batch.num_rows() > kMostRows - rows) return false;
+    auto size = bytes;
+    for (size_t c = 0; c < schema.fields.size() && size <= kMostBytes; ++c)
+      size += ColumnRangeBytes(schema.fields[c].type, Columns(batch)[c], 0, batch.num_rows());
+    if (size > kMostBytes) return false;
+    rows += batch.num_rows();
+    bytes = size;
+    return true;
+  };
+  if (!std::ranges::all_of(added.batches(), fits)) return {};
+  const auto stored = table.batches();
+  auto kept = stored.size();
+  while (kept && stored[kept - 1].num_rows() <= rows && fits(stored[kept - 1])) --kept;
+  if (rows && kept == stored.size() && added.batches().size() == 1) return {};
+
+  std::vector<Batch> batches(stored.begin(), stored.begin() + static_cast<std::ptrdiff_t>(kept));
+  if (rows) {
+    std::vector<Batch> small(stored.begin() + static_cast<std::ptrdiff_t>(kept), stored.end());
+    small.insert(small.end(), added.batches().begin(), added.batches().end());
+    const auto budget = std::make_shared<QueryBudget>(ledger, 4 * kMostBytes);
+    BudgetResource scratch(budget);
+    std::pmr::vector<SortRow> order(&scratch);
+    order.reserve(rows);
+    for (size_t b = 0; b < small.size(); ++b)
+      for (uint64_t row = 0; row < small[b].num_rows(); ++row) order.push_back({b, row});
+    batches.push_back(MaterializeRows(budget, &scratch, schema, small, order));
+    ExportBatch(batches.back());
+  }
+  return Table::FromBatches(schema, std::move(batches));
+}
+}  // namespace
 
 uint64_t NextCatalogVersion() noexcept {
   static std::atomic<uint64_t> next{0};
@@ -255,10 +308,10 @@ std::vector<CatalogEntry> CatalogSnapshot::List() const {
   return out;
 }
 
-SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
+SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database, std::shared_ptr<MemoryLedger> ledger)
     : database(std::move(shared_database)),
       temp(std::make_shared<DatabaseCatalog>("quixote", "temp")),
-      owns_database_(!database) {
+      owns_database_(!database), ledger_(std::move(ledger)) {
   if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
 }
 
@@ -304,9 +357,24 @@ DatabaseCatalog::IngestStatus SessionCatalog::Ingest(DatabaseCatalog& target, st
                                                     Table data, DatabaseCatalog::IngestMode mode,
                                                     const std::function<bool()>& cancelled) {
   DatabaseCatalog::Version retired;  // released after the session lock: its foreign data may re-enter
+  std::optional<StoredCatalogObject> stored;
+  std::optional<DatabaseCatalog::Appended> appended;
+  if (ledger_ && (mode == DatabaseCatalog::IngestMode::Append || mode == DatabaseCatalog::IngestMode::CreateAppend)) {
+    stored = target.Lookup(schema, name);
+    const auto* existing = stored ? std::get_if<TableCatalogEntry>(&stored->payload) : nullptr;
+    if (existing && CanAppend(existing->table.schema(), data.schema())) {
+      try {
+        if (auto table = AppendRows(ledger_, existing->table, data))
+          appended = DatabaseCatalog::Appended{stored->version, std::move(*table)};
+      } catch (const EngineError& error) {
+        if (error.code() != ErrorCode::ResourceLimit) throw;  // The rows also fit without the copy.
+      }
+    }
+  }
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired);
+  return target.IngestTable(std::move(schema), std::move(name), std::move(data), mode, cancelled, &retired,
+                            appended ? &*appended : nullptr);
 }
 
 DatabaseCatalog::RewriteStatus SessionCatalog::Rewrite(DatabaseCatalog& target, std::string_view schema,

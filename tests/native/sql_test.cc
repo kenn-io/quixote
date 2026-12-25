@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -948,6 +949,71 @@ void ReviewRegressionTests() {
     const auto current = db->Lookup("main", "t")->version;
     CHECK(db->RewriteTable("main", "t", current, IntTable("x", {7})) == detail::DatabaseCatalog::RewriteStatus::Ok);
     CHECK(db->Lookup("main", "t")->version != current);
+  }
+
+  // Rows that arrive one by one end in few batches. Large batches stay where they are, and whoever has read an older
+  // version of the table keeps it.
+  {
+    using Mode = detail::DatabaseCatalog::IngestMode;
+    auto append_rt = MakeTestRuntime({1, 1, 64 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    auto session = detail::CatalogAccess::MakeSession(append_rt, 16 << 20, shared);
+    auto catalog = detail::CatalogAccess::Get(session);
+    const auto stored = [&] { return std::get<detail::TableCatalogEntry>(shared->Lookup("main", "t")->payload).table; };
+    const auto numbers = [](const Table& table) {
+      std::vector<std::optional<int64_t>> all;
+      for (const auto& batch : table.batches())
+        for (const auto x : IntValues(Table::FromBatches(table.schema(), {batch}), 0)) all.push_back(x);
+      return all;
+    };
+    std::vector<std::optional<int64_t>> expected(20000);
+    std::iota(expected.begin(), expected.end(), 0);
+    CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", expected), Mode::Create) == detail::DatabaseCatalog::IngestStatus::Ok);
+    const auto* first = detail::Columns(stored().batches()[0])[0].values.data();
+    std::optional<Table> older;
+    for (int64_t x = 20000; x < 20300; ++x) {
+      if (x == 20100) older = stored();
+      session.Execute("INSERT INTO t VALUES (" + std::to_string(x) + ")");
+      expected.emplace_back(x);
+    }
+    CHECK(numbers(stored()) == expected);
+    CHECK(stored().batches().size() <= 10);  // One for the first rows, and one for each bit of 300.
+    CHECK(detail::Columns(stored().batches()[0])[0].values.data() == first);
+    CHECK(numbers(*older) == std::vector(expected.begin(), expected.begin() + 20100));
+    CHECK(append_rt->stats().working_live_bytes == 0 && append_rt->stats().active_reserved_bytes == 0);
+    // An INSERT without rows adds no batch.
+    session.Execute("INSERT INTO t SELECT x FROM t WHERE x < 0");
+    CHECK(numbers(stored()) == expected && stored().batches().size() <= 10);
+    // What was made from an older version of the table does not replace a newer one.
+    const detail::DatabaseCatalog::Appended stale{shared->Lookup("main", "t")->version, IntTable("x", {1})};
+    session.Execute("INSERT INTO t VALUES (-1)");
+    expected.emplace_back(-1);
+    CHECK(shared->IngestTable("main", "t", IntTable("x", {-2}), Mode::Append, {}, nullptr, &stale) ==
+          detail::DatabaseCatalog::IngestStatus::Ok);
+    expected.emplace_back(-2);
+    CHECK(numbers(stored()) == expected);
+  }
+
+  // Sessions that append to one table at the same time lose no row, and each keeps its order.
+  {
+    auto append_rt = MakeTestRuntime({2, 1, 64 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared).Execute("CREATE TABLE t (x BIGINT)");
+    constexpr int64_t kThreads = 4, kRows = 100;
+    std::vector<std::thread> threads;
+    for (int64_t thread = 0; thread < kThreads; ++thread) threads.emplace_back([&, thread] {
+      auto session = detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared);
+      for (int64_t row = 0; row < kRows; ++row)
+        session.Execute("INSERT INTO t VALUES (" + std::to_string(thread * kRows + row) + ")");
+    });
+    for (auto& thread : threads) thread.join();
+    auto session = detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared);
+    std::vector<int64_t> next(kThreads);
+    const auto all = session.Sql("SELECT x FROM t").Collect();
+    for (const auto& batch : all.batches())
+      for (const auto x : IntValues(Table::FromBatches(all.schema(), {batch}), 0))
+        CHECK(*x % kRows == next[*x / kRows]++);
+    CHECK(std::ranges::all_of(next, [&](int64_t rows) { return rows == kRows; }));
   }
 
   // A closed session cannot append to or rewrite a shared catalog.
