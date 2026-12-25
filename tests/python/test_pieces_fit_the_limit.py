@@ -16,6 +16,8 @@ def table():
                      "u": pa.array(range(ROWS), pa.int64()),
                      "m": pa.array([i % 1000 for i in range(ROWS)], pa.int64()).cast(pa.decimal128(38, 2)),
                      "t": [f"a text of a usual length {i * 31 % 100003}" for i in range(ROWS)],
+                     "l": pa.array([[i, i + 1, None] for i in range(ROWS)], pa.list_(pa.int64())),
+                     "s": pa.StructArray.from_arrays([pa.array(range(ROWS), pa.int64())] * 4, names=list("abcd")),
                      # In the middle of the table the texts get longer.
                      "v": [("long " * 8 if 80_000 <= i < 90_000 else "s") + str(i % 100) for i in range(ROWS)]})
 
@@ -28,6 +30,12 @@ def table():
     ("SELECT m * 2 AS a, m + u AS b FROM p", 3),
     ("SELECT sum(u), sum(k * 2), sum(m * 3), sum(length(upper(t))) FROM p", 1),
     ("SELECT count(*) FROM p WHERE k % 7 > 0 AND t > 'a text of a usual length 5'", 1),
+    # Lists and structs have no values of their own, only in their children.
+    ("SELECT l, s FROM p WHERE u % 3 > 0", 3),
+    ("SELECT sum(length(l)), max(s.c) FROM p WHERE u % 3 > 0", 1),
+    # The rows of `c` are there before the first reader starts, in batches of 32,768 rows.
+    ("WITH c AS (SELECT u FROM p LIMIT 150000) SELECT u + 1 AS a, u * 2 AS b, u - 1 AS c, -u AS d FROM c "
+     "UNION ALL SELECT u + 2, u * 3, u - 2, u FROM c WHERE u % 4 > 0", 6),
     # The filter drops all of the first rows, so these say nothing about the memory for the others.
     ("SELECT u, upper(t) AS t FROM p WHERE u >= 80000", 3),
     ("SELECT u, t, v FROM p WHERE u >= 80000", 3),
@@ -49,3 +57,20 @@ def test_many_threads_fit(query, limit):
                 return pa.Table.from_batches(list(pa.RecordBatchReader.from_stream(session.sql(query).stream())))
         assert run(limit).combine_chunks().equals(run(1024).combine_chunks())
         assert runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT u, upper(v) AS a FROM p",
+    "SELECT u, t, v FROM p WHERE u % 3 > 0",
+    "SELECT upper(v) AS a FROM p WHERE u % 7 = 0 LIMIT 20000",
+])
+def test_the_batches_do_not_depend_on_the_threads(query):
+    """The order of the rows after a join on disk depends on the batches before it."""
+    sizes = set()
+    for threads in (1, 3, 16):
+        with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime, query_memory_limit=2 << 20) as session:
+            session.register("p", table())
+            for _ in range(3):
+                stream = pa.RecordBatchReader.from_stream(session.sql(query).stream())
+                sizes.add(tuple(batch.num_rows for batch in stream))
+    assert len(sizes) == 1 and len(sizes.pop()) > 6

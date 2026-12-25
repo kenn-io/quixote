@@ -81,7 +81,7 @@ def test_default_quarter_ratio_allows_nested_collect_during_open_stream():
         stream = session.from_arrow(reader).select((qe.col("x") + 1).alias("y")).stream()
         try:
             first = next(stream)
-            assert first.num_rows == 32_768
+            assert first.num_rows
             stats = rt.stats()
             assert stats["held_bytes"] > 0
             assert stats["active_reserved_bytes"] >= session.query_memory_limit
