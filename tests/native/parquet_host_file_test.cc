@@ -1066,6 +1066,24 @@ struct LetsGo {
   ~LetsGo() { stops.LetPass(INT_MAX); }
 };
 
+// On a busy machine a request can stand in line for a core for long, although it needs nothing but memory.
+void OneLongRequestDoesNotCount() {
+  constexpr int64_t kShort = 5'000, kLong = 50'000'000;
+  detail::parquet_scan::RequestTimes times;
+  CHECK(!times.AreLong());
+  // The footer of the first file already tells how fast the others are.
+  times.Note(kLong);
+  CHECK(times.AreLong());
+  const auto until = [&](int64_t waited, bool are) {
+    int notes = 0;
+    while (times.AreLong() != are) times.Note(waited), ++notes;
+    return notes;
+  };
+  CHECK(until(kShort, false) <= 50);
+  for (int i = 0; i < 50; ++i) times.Note(kShort);
+  CHECK(until(kLong, true) > 1);
+}
+
 // Two threads. With requests that take long, more contexts than that are worth it, and with others not.
 void RequestsDecideHowManyWait() {
   constexpr int kFiles = 80;
@@ -1228,6 +1246,7 @@ int main(int count, char** names) {
       {"row groups", OneRequestForARowGroup},
       {"footers", FootersComeTogether},
       {"more reads than threads", MoreReadsThanThreads},
+      {"one long request", OneLongRequestDoesNotCount},
       {"requests decide", RequestsDecideHowManyWait},
       {"few requests for a stream", AStreamBeginsWithFewRequests},
       {"rows of a context that rests", RowsOfAContextThatRestsGoOn},

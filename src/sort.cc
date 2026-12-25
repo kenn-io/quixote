@@ -4082,8 +4082,9 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
             const uint64_t usable = limit_bytes / (spill_enabled ? 8 : 4);
             const uint64_t output_reserve = fixed_only ? fixed_row_bound.bytes() : 0;
             if (usable > output_reserve) {
-              workers = std::min<size_t>(contexts,
-                  static_cast<size_t>((usable - output_reserve) / per_worker_bound.bytes()));
+              // Each finds best rows of its own first. So those that are only there to wait for requests take none.
+              workers = std::min<size_t>({contexts, query.UsualContexts(),
+                  static_cast<size_t>((usable - output_reserve) / per_worker_bound.bytes())});
             }
           }
         }

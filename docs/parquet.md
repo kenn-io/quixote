@@ -40,13 +40,15 @@ can stop any part of it early. With more than 8 queries in a runtime, each gets 
 every read that waits keeps a thread waiting.
 
 Those beyond the usual number are only there to wait, and they rest (`HasToRest`) while
-waiting gains nothing. All files of a table share a `RequestTimes`, an average of how long the
-last requests waited, without what their threads computed. The footers already count. From
-1 ms on, the others take part. If the requests get fast, each finishes its row group and rests
-again. The rows of a stream may not all be wanted, so it begins with the usual number, and the
-number doubles with each batch that the caller takes after the first (`WantMore`). A context
-that rests looks again after each wake of the query. It has to be woken when the last row group
-is taken, because a scan ends when all its contexts have.
+waiting gains nothing. All files of a table share a `RequestTimes`, the mean of how long
+about 16 requests waited, without what their threads computed. The footers already count.
+From 1 ms on, the others take part. If the requests get fast, each finishes its row group
+and rests again. They only read and decode for a top 10: each context finds best rows of its
+own first, so `ParallelTopKState` has no more than the usual number. The rows of a stream
+may not all be wanted, so it begins with the usual number, and the number doubles with each
+batch that the caller takes after the first (`WantMore`). A context that rests looks again
+after each wake of the query. It has to be woken when the last row group is taken, because a
+scan ends when all its contexts have.
 
 A footer is read while a query is planned, on the thread that plans it and on waiting
 threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or

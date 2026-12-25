@@ -76,19 +76,23 @@ struct ReadAhead {
 };
 ReadAhead& HostReadAhead();
 
-// How long the application lets a request wait lately. All files of a table share it, and all queries over them, so the
-// footers already tell the first query. Many threads note their requests here. If two do at once, one of the notes can
-// get lost, which does not matter.
+// How long the application lets a request wait lately, as the mean of about 16. All files of a table share it, and all
+// queries over them, so the footers already tell the first query. On a busy machine, a request that reads from memory can
+// stand in line for a core for many milliseconds. So a single one never counts for much. Many threads note their requests
+// here. If two do at once, one of the notes can get lost, which does not matter.
 class RequestTimes {
  public:
   void Note(int64_t waited) noexcept {
+    constexpr int64_t kNotes = 16, kMost = 8'000'000;
+    const auto notes = std::min(notes_.load(std::memory_order_relaxed) + 1, kNotes);
     const auto before = average_.load(std::memory_order_relaxed);
-    average_.store(before < 0 ? waited : before + (waited - before) / 4, std::memory_order_relaxed);
+    average_.store(before + (std::min(waited, kMost) - before) / notes, std::memory_order_relaxed);
+    notes_.store(notes, std::memory_order_relaxed);
   }
   bool AreLong() const noexcept { return average_.load(std::memory_order_relaxed) >= HostReadAhead().long_wait.load(std::memory_order_relaxed); }
 
  private:
-  std::atomic<int64_t> average_{-1};
+  std::atomic<int64_t> average_{0}, notes_{0};
 };
 
 // What a context has read ahead and not yet used.
