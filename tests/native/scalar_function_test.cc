@@ -823,7 +823,11 @@ void AStoppedStepTellsItsToken() {
   // then the evaluator is gone.
   auto runtime = MakeTestRuntime({1, 1, 64 << 20});
   Session session(runtime, 8 << 20);
+  // The host watches the token while it computes.
+  int told = 0;
+  CancelCallback watch;
   LoneStep lone([&](const Batch& arguments) {
+    watch = lone.token.OnCancel([&] { ++told; });
     lone.output->stopped = true;
     return arguments;
   });
@@ -834,9 +838,7 @@ void AStoppedStepTellsItsToken() {
     return lone.step.invoke(state, context);
   });
   query->Wait();
-  CHECK(lone.token.cancelled());
-  int told = 0;
-  const auto late = lone.token.OnCancel([&] { ++told; });
+  CHECK(lone.token.cancelled() && told == 1);
   lone.step.cancel_sources();
   CHECK(told == 1);
 }
