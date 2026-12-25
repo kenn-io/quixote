@@ -21,6 +21,7 @@ struct IteratePlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
+class WindowTotals;
 size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
   // The rows that a round of a recursion reads, before there are any, and how many a planner expects.
@@ -150,6 +151,8 @@ struct OutputState {
   std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
+  // Set during planning on a channel from a sort to a window that wants the totals of all rows.
+  std::shared_ptr<WindowTotals> totals;
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};

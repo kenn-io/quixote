@@ -529,16 +529,45 @@ bool TakesFirstRow(const WindowFunction& function) {
   return function.op == Op::FirstValue && !function.frame && !function.ignore_nulls;
 }
 
+// Which rows a function reads whose frame ends with the last row of the partition, if the result
+// follows from what all rows and those before the frame add up to. Each of them has to be exact.
+enum class Rest : uint8_t {
+  None,
+  FromHere,  // From the current row on, or from its first peer on.
+  All,
+};
+Rest ReadsRest(const Schema& input, const WindowFunction& function) {
+  const auto* frame = function.frame.get();
+  if (!frame || frame->end.kind != FrameEdge::Unbounded || frame->start.kind == FrameEdge::Offset ||
+      frame->exclude != WindowFrame::Exclude::None)
+    return Rest::None;
+  const auto rest = frame->start.kind == FrameEdge::Unbounded ? Rest::All : Rest::FromHere;
+  switch (function.op) {
+    case Op::CountRows: case Op::Count: return rest;
+    case Op::Sum: case Op::Avg: return TypeOf(input, function).is_floating() ? Rest::None : rest;
+    // Nothing leaves an extremum again. Of two equal zeros the first one in order counts.
+    case Op::Min: case Op::Max:
+      return rest == Rest::All && !TypeOf(input, function).is_floating() && !TypeOf(input, function).is_nested() &&
+                     !RepeatsText(input, function) ? rest : Rest::None;
+    default: return Rest::None;
+  }
+}
+
+// Whether a range needs what the function has added up in all rows before it.
+bool NeedsBefore(const Schema& input, const WindowFunction& function) {
+  return Accumulates(function) || (function.op != Op::CountRows && ReadsRest(input, function) == Rest::FromHere);
+}
+
 // What a number of rows add up to, for each function that accumulates, and their peer groups.
 struct RowTotals {
-  RowTotals(BudgetResource* resource, size_t functions) : states(functions, resource) {}
+  RowTotals(std::pmr::memory_resource* resource, size_t functions) : states(functions, resource) {}
 
   // Adds rows that follow these. All of it is exact, so any split of the rows gives the same.
   void Add(const RowTotals& next, const Schema& input, const WindowPlan& window) {
     groups += next.groups;
     for (size_t f = 0; f < states.size(); ++f) {
       const auto& function = window.functions[f];
-      if (!Accumulates(function)) continue;
+      if (!NeedsBefore(input, function)) continue;
       auto& state = states[f];
       const auto& other = next.states[f];
       if (function.op == Op::FirstValue || function.op == Op::LastValue) {
@@ -555,6 +584,35 @@ struct RowTotals {
 
   std::pmr::vector<AggregateState> states;
   size_t groups = 0;
+};
+
+// What the sort before a window adds up.
+class SortedTotals : public WindowTotals {
+ public:
+  SortedTotals(const Schema& input, std::shared_ptr<const BoundPlan> plan)
+      : all(std::pmr::get_default_resource(), plan->window->functions.size()), input_(input), plan_(std::move(plan)) {}
+
+  void Add(const Batch& batch) override {
+    const auto columns = Columns(batch);
+    const size_t count = batch.num_rows();
+    rows += count;
+    for (size_t f = 0; f < all.states.size(); ++f) {
+      const auto& function = plan_->window->functions[f];
+      if (function.op == Op::CountRows || ReadsRest(input_, function) == Rest::None) continue;
+      const auto type = TypeOf(input_, function);
+      const auto view = ColumnVector(type, columns[function.column]);
+      for (size_t row = 0; row < count; row += kSlice)
+        AccumulateSlice(function, type, columns[function.column], view, row, std::min(kSlice, count - row), all.states[f]);
+    }
+  }
+
+  RowTotals all;
+  uint64_t rows = 0;
+
+ private:
+  static constexpr size_t kSlice = 4096;
+  const Schema input_;
+  const std::shared_ptr<const BoundPlan> plan_;
 };
 
 uint64_t LongestText(const Column& column, size_t rows) {
@@ -676,7 +734,9 @@ class WindowState {
   // Takes the rows from `first` to `stop` of a window without partitions, with the batches that
   // hold them and what their functions reach around them. Rows are numbered through the input,
   // whose end is `end`, or beyond the reach of this range.
-  void Assign(std::span<const Batch> batches, std::span<const size_t> starts, size_t first, size_t stop, size_t end) {
+  void Assign(std::span<const Batch> batches, std::span<const size_t> starts, size_t first, size_t stop, size_t end,
+              const SortedTotals* totals) {
+    totals_ = totals;
     batches_.assign(batches.begin(), batches.end());
     starts_.assign(starts.begin(), starts.end());
     peers_.assign({0, end});
@@ -726,7 +786,7 @@ class WindowState {
     }
     for (size_t f = 0; totals && f < spec_.functions.size(); ++f) {
       const auto& function = spec_.functions[f];
-      if (!Accumulates(function)) continue;
+      if (!NeedsBefore(input_.schema, function)) continue;
       const auto type = TypeOf(input_.schema, function);
       const auto& column = columns[function.column];
       AccumulateSlice(function, type, column, ColumnVector(type, column), local, count, totals->states[f]);
@@ -901,7 +961,8 @@ class WindowState {
     return true;
   }
 
-  Cell FrameValue(const WindowFunction& fn, Type output, const AggregateState& state) const {
+  // Always inline, as AccumulateFrame: it runs for every peer group.
+  [[gnu::always_inline]] Cell FrameValue(const WindowFunction& fn, Type output, const AggregateState& state) const {
     if (fn.op == Op::Count) return {state.acc.count};
     if (fn.op == Op::Min || fn.op == Op::Max || fn.op == Op::FirstValue || fn.op == Op::LastValue)
       return state.extremum;
@@ -910,6 +971,23 @@ class WindowState {
       return {FinishExtended(*fn.aggregate, state.acc, &state.wide, {})};
     Int128 sum;
     if (!state.wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
+    return {sum};
+  }
+
+  // The sum or the average of all rows without those `before` a frame that goes on to the end.
+  [[gnu::always_inline]] Cell RestValue(const WindowFunction& fn, Type output, const AggregateState& all,
+                                        const AggregateState& before) const {
+    const auto count = all.acc.count - before.acc.count;
+    if (!count) return {.valid = false};
+    auto wide = all.wide;
+    wide.Subtract(before.wide);
+    if (fn.op == Op::Avg || output == Type::Float64) {
+      auto acc = all.acc;
+      acc.count = count;
+      return {FinishExtended(*fn.aggregate, acc, &wide, {})};
+    }
+    Int128 sum;
+    if (!wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
     return {sum};
   }
 
@@ -1216,6 +1294,82 @@ class WindowState {
     return result;
   }
 
+  // Writes how many values there are from each row or peer group on. This is EmitTotals() without its general steps for
+  // each group, because most groups are one row and a count is little work.
+  bool EmitCountsToEnd(const WindowFunction& fn, size_t f, size_t count, size_t b, size_t peer) {
+    size_t remaining = quantum;
+    auto& state = aggregates_[f];
+    const auto& column = Columns(batches_[b])[fn.column];
+    const auto type = input_.schema.fields[fn.column].type;
+    const auto view = ColumnVector(type, column);
+    const size_t begin = starts_[b], end = begin + batches_[b].num_rows();
+    const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+    const auto has_value = [&](size_t row) { return !valid || bits::GetBit(valid, column.offset + row - begin); };
+    const bool by_row = fn.frame->unit == WindowFrame::Unit::Rows;
+    auto* out = pending_.values.data();
+    while (next_cell_ < count) {
+      // The group of the first row can start in an earlier batch.
+      if (!AccumulateFrame(fn, type, state, 0, by_row ? position_ + next_cell_ : peers_[peer], remaining, b, begin, end, column, view))
+        return false;
+      auto left = static_cast<int64_t>(totals_->all.states[f].acc.count - state.acc.count);
+      const auto before = left;
+      while (next_cell_ < count) {
+        const auto stop = by_row ? next_cell_ + 1 : std::min(count, peers_[peer + 1] - position_);
+        for (; next_cell_ < stop; ++next_cell_) std::memcpy(out + next_cell_ * sizeof(left), &left, sizeof(left));
+        const auto next = position_ + next_cell_;
+        if (!by_row) {
+          if (next < peers_[peer + 1]) break;  // The rest of the group is in the next batch.
+          ++peer;
+          if (state.consumed < begin) break;
+        }
+        for (; state.consumed < next; ++state.consumed) left -= has_value(state.consumed);
+      }
+      state.acc.count += static_cast<uint64_t>(before - left);
+    }
+    return true;
+  }
+
+  // Writes what the rows of a partition add up to until here, or with `from_here` what is left of
+  // all rows from here on. False if there is more to do for the same column.
+  template <bool from_here>
+  bool EmitTotals(const WindowFunction& fn, size_t f, Type type, size_t count, size_t b, size_t peer, size_t partition) {
+    size_t remaining = quantum;
+    auto& state = aggregates_[f];
+    const auto& batch = batches_[b];
+    const Type in_type = input_.schema.fields[fn.column].type;
+    const auto& cur_col = Columns(batch)[fn.column];
+    const auto cur_view = ColumnVector(in_type, cur_col);
+    const size_t cur_batch_start = starts_[b];
+    const size_t cur_batch_end = cur_batch_start + batch.num_rows();
+    const bool first_row = TakesFirstRow(fn);
+    const bool by_row = from_here ? fn.frame->unit == WindowFrame::Unit::Rows : fn.by_row;
+    while (next_cell_ < count) {
+      const size_t row = position_ + next_cell_;
+      if (row == peers_[peer + 1]) ++peer;
+      if (peer_base_ + peer == partitions_[partition + 1]) ++partition;
+      const size_t start = peers_[partitions_[partition] - peer_base_];
+      // One value for all rows of the partition.
+      if (first_row) peer = partitions_[partition + 1] - peer_base_ - 1;
+      const size_t next = by_row ? row + 1 : peers_[peer + 1];
+      const size_t end = from_here ? (by_row ? row : peers_[peer]) : first_row ? start + 1 : next;
+      const auto same_frame = std::min(count - next_cell_, next - row);
+      if (from_here && fn.op == Op::CountRows) {
+        FillPending(type, next_cell_, same_frame, Cell{totals_->rows - end});
+        next_cell_ += same_frame;
+        continue;
+      }
+      if (!AccumulateFrame(fn, in_type, state, start, end, remaining,
+                           b, cur_batch_start, cur_batch_end, cur_col, cur_view))
+        return false;
+      if constexpr (from_here)
+        FillPending(type, next_cell_, same_frame, RestValue(fn, type, totals_->all.states[f], state));
+      else
+        FillPending(type, next_cell_, same_frame, FrameValue(fn, type, state));
+      next_cell_ += same_frame;
+    }
+    return true;
+  }
+
   std::optional<Batch> Emit(const QueryState& query) {
     in_frame_ = false;
     const size_t b = RangeIndex(starts_, position_);
@@ -1240,7 +1394,14 @@ class WindowState {
     const size_t f = columns_.size() - original;
     const auto& fn = spec_.functions[f];
     const auto type = plan_.schema.fields[original + f].type;
-    if (WindowFrames::Handles(fn)) {
+    const auto rest = totals_ ? ReadsRest(input_.schema, fn) : Rest::None;
+    if (rest == Rest::All) {
+      InitPending(type, count);
+      FillPending(type, 0, count, fn.op == Op::CountRows ? Cell{totals_->rows} : FrameValue(fn, type, totals_->all.states[f]));
+      columns_.push_back(FinishPending(type, query));
+      return Finish(count);
+    }
+    if (rest == Rest::None && WindowFrames::Handles(fn)) {
       const SortedInput rows{batches_, starts_, peers_, partitions_, peer_base_};
       if (!warm_.empty() && warm_[f] < position_) {
         const auto before = std::min(quantum, position_ - warm_[f]);
@@ -1253,38 +1414,18 @@ class WindowState {
     }
     size_t peer = RangeIndex(peers_, position_ + next_cell_);
     size_t partition = RangeIndex(partitions_, peer_base_ + peer);
-    if (CountsRows(fn.op)) {
+    if (CountsRows(fn.op) && rest == Rest::None) {
       columns_.push_back(EmitInt64Rank(fn.op, count, peer, partition));
     } else if (fn.op == Op::Lag || fn.op == Op::Lead) {
       columns_.push_back(EmitNavigation(fn, type, count, partition));
     } else {
       if (next_cell_ == 0) InitPending(type, count);
-      size_t remaining = quantum;
-      auto& state = aggregates_[f];
-      const Type in_type = input_.schema.fields[fn.column].type;
-      const auto& cur_col = Columns(batch)[fn.column];
-      const auto cur_view = ColumnVector(in_type, cur_col);
-      const size_t cur_batch_start = starts_[b];
-      const size_t cur_batch_end = cur_batch_start + batch.num_rows();
-      const bool first_row = TakesFirstRow(fn);
-      while (next_cell_ < count) {
-        const size_t row = position_ + next_cell_;
-        if (row == peers_[peer + 1]) ++peer;
-        if (peer_base_ + peer == partitions_[partition + 1]) ++partition;
-        const size_t start = peers_[partitions_[partition] - peer_base_];
-        size_t end = fn.by_row ? row + 1 : peers_[peer + 1];
-        if (first_row) {  // One value for all rows of the partition.
-          peer = partitions_[partition + 1] - peer_base_ - 1;
-          end = peers_[peer + 1];
-        }
-        if (!AccumulateFrame(fn, in_type, state, start, first_row ? start + 1 : end, remaining,
-                             b, cur_batch_start, cur_batch_end, cur_col, cur_view)) {
-          in_frame_ = true;
-          return {};
-        }
-        const auto same_frame = std::min(count - next_cell_, end - row);
-        FillPending(type, next_cell_, same_frame, FrameValue(fn, type, state));
-        next_cell_ += same_frame;
+      const bool complete = rest == Rest::None    ? EmitTotals<false>(fn, f, type, count, b, peer, partition)
+                            : fn.op == Op::Count ? EmitCountsToEnd(fn, f, count, b, peer)
+                                                 : EmitTotals<true>(fn, f, type, count, b, peer, partition);
+      if (!complete) {
+        in_frame_ = true;
+        return {};
       }
       columns_.push_back(FinishPending(type, query));
       next_cell_ = 0;
@@ -1318,6 +1459,7 @@ class WindowState {
   size_t peer_base_ = 0;
   // For a range of rows, how far Measure() is, and the peer groups before it that it does not know.
   size_t measured_ = 0, groups_before_ = 0;
+  const SortedTotals* totals_ = nullptr;  // Of all rows, for a range of a window without partitions.
   std::pmr::vector<uint8_t> changed_;
   std::pmr::vector<AggregateState> aggregates_;
   std::optional<WindowFrames> frames_;
@@ -1552,7 +1694,6 @@ class WindowRanges {
     waiting_.store(true);
     return published_.load() >= ranges;
   }
-
 
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
@@ -1837,12 +1978,14 @@ class RowWindows : public WindowRanges {
 
   // Null if a function needs all rows, or more than `limit` rows on one side of a range. Those
   // would have to be evaluated or read again for every range.
-  static std::optional<Needs> Find(const Schema& input, const WindowPlan& window, size_t limit) {
+  static std::optional<Needs> Find(const Schema& input, const WindowPlan& window, size_t limit, bool totals_known) {
     if (window.partition_keys) return {};
     Needs all;
     for (const auto& function : window.functions) {
       const auto type = TypeOf(input, function);
       // This class cannot hand over to one thread when a range turns out to repeat a long string.
+      // Nested values never get here: MakeWindowPipeline() lets only flat columns run on ranges, so
+      // totals hold no value that points into a batch.
       if (RepeatsText(input, function)) return {};
       if (function.op == Op::Rank || function.op == Op::DenseRank || (function.op == Op::CountRows && !function.frame)) {
         all.peers = true;
@@ -1852,6 +1995,9 @@ class RowWindows : public WindowRanges {
         if (type.is_floating() && (function.op == Op::Sum || function.op == Op::Avg)) return {};
         all.totals = true;
         all.peers |= !function.by_row && !TakesFirstRow(function);
+      } else if (const auto rest = totals_known ? ReadsRest(input, function) : Rest::None; rest != Rest::None) {
+        all.totals |= NeedsBefore(input, function);
+        all.peers |= rest == Rest::FromHere && function.frame->unit != WindowFrame::Unit::Rows;
       } else if (function.op == Op::LastValue && !function.frame) {
         all.peers = true;
       } else {
@@ -1917,7 +2063,8 @@ class RowWindows : public WindowRanges {
           Release(first - std::min(first, reach_.before));
           const auto held = size_t(std::ranges::lower_bound(starts_, next_ + reach_.after) - starts_.begin());
           job.state.emplace(resource_, budget_, input_, plan_, frame_block_bits_);
-          job.state->Assign(std::span(held_).first(held), std::span(starts_).first(held), first, next_, received_);
+          job.state->Assign(std::span(held_).first(held), std::span(starts_).first(held), first, next_, received_,
+                            static_cast<const SortedTotals*>(input_.channel->totals.get()));
           uint64_t bytes = range_bytes_ * (rows_ / chunk_);
           for (const auto& one : std::span(held_).first(held)) bytes += TextBytes(one, one.num_rows());
           need_ = std::max(need_, bytes);
@@ -2055,6 +2202,12 @@ class RowWindows : public WindowRanges {
   size_t chained_ = 0;
   std::atomic<size_t> ready_{0};  // Parked ranges that have their totals.
 };
+
+// Nested values cannot pass through ranges of a window.
+bool HasFlatColumns(const Schema& input, const BoundPlan& plan) {
+  const auto flat = [](const Field& f) { return !f.type.is_nested(); };
+  return std::ranges::all_of(input.fields, flat) && std::ranges::all_of(plan.schema.fields, flat);
+}
 }  // namespace
 
 bool IgnoresOrder(const Schema& input, const WindowFunction& function) {
@@ -2067,18 +2220,30 @@ bool IgnoresOrder(const Schema& input, const WindowFunction& function) {
   }
 }
 
-bool RunsOnRanges(const Schema& input, const WindowPlan& window) {
+bool IsTotalOfSort(const Schema& input, WindowFunction function) {
+  function.frame = std::make_shared<BoundFrame>(BoundFrame{.end = {FrameEdge::Unbounded}});
+  return ReadsRest(input, function) == Rest::All && !TypeOf(input, function).is_nested();
+}
+
+std::shared_ptr<WindowTotals> WindowTotals::For(const Schema& input, std::shared_ptr<const BoundPlan> plan) {
+  const auto reads = [&](const auto& function) { return ReadsRest(input, function) != Rest::None; };
+  if (plan->window->partition_keys || std::ranges::none_of(plan->window->functions, reads)) return {};
+  if (!HasFlatColumns(input, *plan) || !RunsOnRanges(input, *plan->window, true)) return {};
+  return std::make_shared<SortedTotals>(input, std::move(plan));
+}
+
+bool RunsOnRanges(const Schema& input, const WindowPlan& window, bool totals) {
   const auto nested = [&](const WindowFunction& f) { return TypeOf(input, f).is_nested(); };
-  return std::ranges::none_of(window.functions, nested) && RowWindows::Find(input, window, sort_step_rows.output);
+  return std::ranges::none_of(window.functions, nested) &&
+         RowWindows::Find(input, window, sort_step_rows.output, totals && !window.keys.empty());
 }
 
 Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
                               std::shared_ptr<OutputState> output, size_t contexts) {
-  const auto flat = [](const Field& f) { return !f.type.is_nested(); };
   const auto chunk = sort_step_rows.output;
-  const auto needs = RowWindows::Find(input->schema, *plan->window, chunk);
-  const bool eligible = (plan->window->partition_keys ? contexts > 1 : bool(needs)) &&
-      std::ranges::all_of(input->schema.fields, flat) && std::ranges::all_of(plan->schema.fields, flat);
+  const auto& totals = input->channel->totals;
+  const auto needs = RowWindows::Find(input->schema, *plan->window, chunk, totals && totals->expected);
+  const bool eligible = (plan->window->partition_keys ? contexts > 1 : bool(needs)) && HasFlatColumns(input->schema, *plan);
   struct Lazy {
     std::once_flag init;
     std::shared_ptr<WindowRanges> parallel;

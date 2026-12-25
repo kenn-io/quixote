@@ -423,7 +423,10 @@ Partitions run on several threads. Without partitions these do as well:
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
-because one long string could go into every row. A running total of
+because one long string could go into every row. `percent_rank()`,
+`cume_dist()`, `ntile()` and integer or decimal totals of all rows, or of those
+from the current one on, run on several threads if a function in the same
+window has an `ORDER BY`. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one
