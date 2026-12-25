@@ -3971,7 +3971,15 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling(bool skewed) {
     };
     if (limit) for (const auto& shape : few_groups) check(shape, all_rows_wait, limit);
     // These keep all groups, in whatever order the rows come. The short inputs are enough for them.
-    if (batches < 120) for (const auto& shape : others) check(shape, 64 << 20);
+    if (batches >= 120) continue;
+    for (const auto& shape : others) {
+      const auto expected = shape(parallel.FromTable(table)).Collect({.max_contexts = 1});
+      // A small table gets one context, a source the four that partitions need.
+      const auto result = shape(parallel.FromSource(std::make_shared<BatchesSource>(table)))
+          .Collect({.memory_limit = 64 << 20, .max_contexts = 4, .profile = true});
+      CHECK(SortedRows(result) == SortedRows(expected));
+      CHECK(HasSpan(result.profile(), "GroupBy.RadixBuild"));
+    }
   }
 }
 
