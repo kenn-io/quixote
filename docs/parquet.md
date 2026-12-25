@@ -32,9 +32,20 @@ all the same, so that it can hand on finished rows. `State::Next` therefore look
 branch of a `UNION ALL` that a `LIMIT` ends. So it holds the stage (`ScanOwner`).
 A stage cancels the token of its reads when its own `LIMIT` has enough rows, when a later
 stage stops it and when the query ends. What the application throws after that counts
-for nothing. A footer is read while a query is planned, on the thread that plans it.
-A scan that is planned without SQL is an `ActiveStatement` for this, or `Session::Cancel()`
-would not find it.
+for nothing. A footer is read while a query is planned, on the thread that plans it and on waiting
+threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or
+`Session::Cancel()` would not find it.
+
+An object store takes about 50 ms to begin with an answer. So the last 64 KiB of a file come
+in one request, which has the footer of most files. Its first four bytes are not looked at.
+For pages, a context collects what its waiting columns still need in the row group
+(`ReadHostPages`): the rest of their chunks, or the pages that the page index has left. Late
+columns wait for the filter as in a local file, but come along if they are small and near.
+`PlanRequests` joins ranges with up to 1 MiB between them, and a context can have several
+requests open. `HostFile` keeps the answers in windows, and the CPU workers take pages from
+there as they take those of a local file from the page cache (`ReadAvailable`). A window goes
+when all that the scan can still need has been taken from it, or at the end of the row group.
+Without memory for windows, a scan reads page by page.
 
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
 starts its filter from a mask without them, and does not expand their text from a

@@ -3048,16 +3048,18 @@ int64_t State::WindowBytes(const Context& context) const {
   return bytes < kLeast ? 0 : bytes;
 }
 
+// A store takes about as long to begin with an answer as it then needs for several megabytes. So it costs less to read
+// this much for nothing than to ask once more.
+constexpr int64_t kCheaperThanARequest = 1 << 20;
+
 // Gets `wanted` in few requests, several at once. Without memory for them, the reads that follow ask for each range alone.
 void State::FetchRanges(QueryState& query, Context& context, std::vector<FileRange> wanted, std::span<const FileRange> needed) {
-  // A store takes about as long to begin with an answer as it then needs for several megabytes. So a gap of this
-  // size costs less than another request. Longer requests than this gain hardly anything, but hold rows back.
-  constexpr int64_t kGap = 1 << 20, kMost = 8 << 20;
+  constexpr int64_t kMost = 8 << 20;  // Longer ones gain hardly anything, but hold rows back.
   // Of the whole scan at the same time, unless it has more contexts.
   constexpr size_t kAtOnce = 32;
   if (wanted.empty()) return;
   try {
-    context.host->Fetch(PlanRequests(std::move(wanted), kGap, kMost), needed, budget_, std::clamp<size_t>(kAtOnce / contexts_.size(), 1, 8),
+    context.host->Fetch(PlanRequests(std::move(wanted), kCheaperThanARequest, kMost), needed, budget_, std::clamp<size_t>(kAtOnce / contexts_.size(), 1, 8),
                         [&](size_t helpers, const std::function<void()>& work) { query.ShareHostCall(helpers, work); });
   } catch (const EngineError& error) {
     if (!context.CanIgnore(error)) throw;
@@ -3080,10 +3082,11 @@ void State::FetchIndexes(QueryState& query, Context& context, const RowGroup& gr
 }
 
 // The pages that the waiting columns need now, and those that they need later in this row group, as far as there is
-// memory. A column that nobody waits for is read later, because perhaps no row of it is needed.
+// memory. A column that nobody waits for is read later, because perhaps no row of it is needed. It comes along if it is
+// small and lies beside the others.
 void State::ReadHostPages(Context& context) {
   auto& query = *context.io_query;
-  constexpr int64_t kSparse = 1 << 20;
+  const auto& group = plan_.metadata.groups[context.group];
   std::vector<FileRange> wanted, needed;
   const auto pending = std::ranges::count_if(context.columns, [](const auto& column) { return column.input.pending(); });
   auto room = WindowBytes(context);
@@ -3095,6 +3098,7 @@ void State::ReadHostPages(Context& context) {
   for (size_t i = 0; i < context.columns.size(); ++i) {
     const auto& input = context.columns[i].input;
     const auto& chunk = context.chunks[i];
+    if (group.Constant(selected_[i])) continue;  // In memory.
     if (!input.pending()) {
       needed.push_back({chunk.offset, chunk.offset + chunk.length});
       continue;
@@ -3102,7 +3106,7 @@ void State::ReadHostPages(Context& context) {
     const auto begin = input.read_offset();
     auto last = begin + static_cast<int64_t>(input.read_size());
     // What comes next in the chunk. With locations, that is only the rest of this page or of a dictionary.
-    const auto most = context.allow_chunk_read ? each : std::min(each, kSparse);
+    const auto most = context.allow_chunk_read ? each : std::min(each, kCheaperThanARequest);
     last = std::max(last, std::min(input.part_end(), begin + most));
     wanted.push_back({begin, last});
     auto left = most - (last - begin);
@@ -3117,6 +3121,19 @@ void State::ReadHostPages(Context& context) {
       left -= page.size;
     }
     needed.push_back({begin, chunk.offset + chunk.length});
+  }
+  if (context.allow_chunk_read && !context.selection && context.row == context.begin && !context.split) {
+    auto spare = kCheaperThanARequest;
+    for (size_t i = eager_columns_; i < context.chunks.size(); ++i) {
+      const auto& chunk = context.chunks[i];
+      const FileRange late{chunk.offset, chunk.offset + chunk.length};
+      const auto near = [&](const FileRange& range) {
+        return late.begin <= range.end + kCheaperThanARequest && range.begin <= late.end + kCheaperThanARequest;
+      };
+      if (context.columns[i].input.pending() || group.Constant(selected_[i]) || late.size() > spare || std::ranges::none_of(wanted, near)) continue;
+      wanted.push_back(late);
+      spare -= late.size();
+    }
   }
   if (room) FetchRanges(query, context, std::move(wanted), needed);
   for (auto& column : context.columns) {

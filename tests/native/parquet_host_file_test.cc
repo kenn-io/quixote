@@ -12,6 +12,7 @@
 #include <iostream>
 #include <latch>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,6 +23,7 @@
 #include "check.h"
 #include "controlled_source.h"
 #include "iterate.h"
+#include "parquet/file.h"
 #include "parquet_files.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
@@ -102,6 +104,18 @@ void UntilCancelled(const CancelToken& cancel) {
   told.wait();
 }
 
+// A scan reads ahead of a file, all that it needs of a row group if there is memory. Without that, it reads page by page.
+class PageByPage {
+ public:
+  explicit PageByPage(bool set = true) { if (set) detail::parquet_scan::MostReadAhead() = 0; }
+  ~PageByPage() { detail::parquet_scan::MostReadAhead() = before_; }
+  PageByPage(const PageByPage&) = delete;
+  PageByPage& operator=(const PageByPage&) = delete;
+
+ private:
+  const int64_t before_ = detail::parquet_scan::MostReadAhead();
+};
+
 void CheckIdle(Runtime& runtime) {
   const auto stats = runtime.stats();
   CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0 && stats.held_bytes == 0);
@@ -115,7 +129,8 @@ int CountReads(const Session& session, AtRead& at, const char* sql) {
 
 // What the application throws reaches the caller as it is, from any read. For the index of a page or a dictionary
 // too, which a scan could do without if it did not fit into memory.
-void EachReadCanFail() {
+void EachReadCanFail(bool pages) {
+  const PageByPage limit(pages);
   for (const size_t threads : {1, 4}) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     Session session(runtime, 64 * MiB);
@@ -123,7 +138,7 @@ void EachReadCanFail() {
     session.RegisterQuery("t", ScanParquet(session, Remotes(AtRead::Of(at))));
     for (const auto* sql : kQueries) {
       const int reads = CountReads(session, *at, sql);
-      CHECK(reads >= 4);
+      CHECK(reads >= (pages ? 4 : 2));
       for (int i = 0; i < reads; ++i) {
         bool failed = false;
         at->then = [i](const CancelToken&) { throw StoreError(i); };
@@ -170,13 +185,14 @@ void AShortReadIsAnError() {
       const auto error = Fails(ErrorCode::IO, [&] { (void)session.Sql(kQueries[1]).Collect(); });
       CHECK(error.starts_with(expected) && error.find(" bytes instead of ") != std::string::npos);
     }
-    at->left = 1;  // Of the footer.
+    at->left = 0;  // Of the footer.
     CHECK(Fails(ErrorCode::IO, [&] { (void)scan(); }).starts_with(expected));
   }
 }
 
 // Every way to end a query interrupts a read that waits. What the application does then counts for nothing.
-void EachReadCanBeInterrupted() {
+void EachReadCanBeInterrupted(bool pages) {
+  const PageByPage limit(pages);
   enum class End { Cancel, Close, Drop };
   for (const size_t threads : {1, 4}) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
@@ -339,6 +355,7 @@ class HoldsEnd final : public Remote {
 
 // The last page can come much later than the others of its row group. The rows before it come out.
 void RowsDoNotWaitForTheNextRead() {
+  const PageByPage limit;
   const auto dir = MakeTestDirectory("quixote-parquet-host-pages");
   const auto path = (dir / "pages.parquet").string();
   for (const size_t threads : {1, 4}) {
@@ -374,6 +391,7 @@ void RowsDoNotWaitForTheNextRead() {
 // The rows before the last page are all that the query needs, but only a later part of it knows that. Several parts can
 // hold back small batches to combine them. If one did it here, the last read would never end.
 void RowsEndTheReadThatWaits() {
+  const PageByPage limit;
   const auto dir = MakeTestDirectory("quixote-parquet-host-pages");
   const auto path = (dir / "pages.parquet").string();
   Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
@@ -465,7 +483,7 @@ void PlanningCanFailOrBeInterrupted() {
   session.RegisterCatalog("lake", std::make_shared<Lake>(AtRead::Of(at)));
   (void)ScanParquet(session, Remotes(AtRead::Of(at)));
   const int reads = INT_MAX - at->left;
-  CHECK(reads >= 4);
+  CHECK(reads == 2);  // One for the end of each file.
   for (const bool sql : {false, true}) {
     const auto plan = [&](Session& from) {
       if (sql) (void)from.Sql("SELECT id FROM lake.main.t");
@@ -513,6 +531,100 @@ struct Gone final : Remote {
   uint64_t size() const override { throw StoreError(0); }
 };
 
+using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;  // From the first byte to the one behind the last.
+
+// Writes down what a scan asks for.
+class Recorded final : public Remote {
+ public:
+  using Remote::Remote;
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) override {
+    {
+      std::lock_guard lock(mutex_);
+      ranges_.push_back({offset, offset + to.size()});
+    }
+    return Remote::ReadAt(offset, to, cancel);
+  }
+  Ranges Take() {
+    std::lock_guard lock(mutex_);
+    std::ranges::sort(ranges_);
+    return std::exchange(ranges_, {});
+  }
+
+ private:
+  std::mutex mutex_;
+  Ranges ranges_;
+};
+
+void RangesShareRequests() {
+  using detail::parquet_scan::FileRange;
+  const auto plan = [](std::vector<FileRange> wanted) {
+    Ranges requests;
+    for (const auto& request : detail::parquet_scan::PlanRequests(std::move(wanted), 10, 100)) requests.push_back({request.begin, request.end});
+    return requests;
+  };
+  CHECK(plan({}).empty() && plan({{5, 5}}).empty());
+  CHECK((plan({{50, 60}, {0, 40}}) == Ranges{{0, 60}}));                       // In any order, with a gap of 10.
+  CHECK((plan({{0, 40}, {51, 60}}) == Ranges{{0, 40}, {51, 60}}));             // 11 is too much.
+  CHECK((plan({{0, 40}, {20, 30}, {30, 50}, {0, 5}}) == Ranges{{0, 50}}));     // Nothing twice.
+  CHECK((plan({{0, 60}, {60, 101}}) == Ranges{{0, 60}, {60, 101}}));           // Not longer than 100,
+  CHECK((plan({{7, 230}, {225, 240}}) == Ranges{{7, 107}, {107, 207}, {207, 240}}));  // unless a range is.
+}
+
+// A row group takes one request, and a small one takes no second one for the columns that wait for a filter.
+void OneRequestForARowGroup() {
+  const auto file = std::make_shared<Recorded>(FilesOfOneGroup()[0]);
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const auto size = file->size();
+  CHECK((file->Take() == Ranges{{0, size}}));  // Shorter than 64 KiB, so all of it is the end.
+  CHECK(session.Sql("SELECT * FROM t").Collect().num_rows() == 3000 && file->Take().size() == 1);
+  CHECK(session.Sql("SELECT * FROM t WHERE k + 0 < 500").Collect().num_rows() == 1500 && file->Take().size() == 1);
+  // The page index can rule out pages here, and is another request.
+  CHECK(session.Sql("SELECT * FROM t WHERE id >= 2990").Collect().num_rows() == 10 && file->Take().size() <= 3);
+  const PageByPage limit;
+  CHECK(session.Sql("SELECT * FROM t").Collect().num_rows() == 3000);
+  const auto pages = file->Take();
+  CHECK(pages.size() >= 4);  // At least one for each column.
+  for (size_t i = 1; i < pages.size(); ++i) CHECK(pages[i - 1].second <= pages[i].first);
+}
+
+// Footers of many files come side by side. The first of them that fails ends the others.
+void FootersComeTogether() {
+  Session session(MakeTestRuntime({1, 1, 256 * MiB}), 64 * MiB);
+  std::atomic<int> running{0}, most{0};
+  std::latch sixteen(16);
+  std::vector<ParquetFile> files;
+  for (int i = 0; i < 40; ++i)
+    files.push_back({.file = std::make_shared<Remote>(Files()[0], [&, i](const CancelToken&) {
+      const auto now = ++running;
+      for (auto seen = most.load(); seen < now && !most.compare_exchange_weak(seen, now);) {}
+      if (i < 16) sixteen.arrive_and_wait();
+      --running;
+    })});
+  CHECK(ScanParquet(session, files).Select({CountRows()}).Collect().num_rows() == 1 && most == 16);
+
+  // The first file only ends when it is told, and that is because of the second one.
+  bool failed = false;
+  try {
+    (void)ScanParquet(session, {{.file = std::make_shared<Remote>(Files()[0], UntilCancelled)},
+                                {.file = std::make_shared<Remote>(Files()[1], [](const CancelToken&) { throw StoreError(9); })}});
+  } catch (const StoreError& error) { failed = error.request == 9; }
+  CHECK(failed);
+
+  // A footer that is longer than one request brings takes a second one.
+  std::string wide = "SELECT range AS c0";
+  for (int c = 1; c < 1500; ++c) wide += ", range + " + std::to_string(c) + " AS c" + std::to_string(c);
+  const auto dir = MakeTestDirectory("quixote-parquet-host-wide");
+  WriteParquet(session.Sql(wide + " FROM range(2)"), (dir / "wide.parquet").string());
+  const auto file = std::make_shared<Recorded>(Load(dir / "wide.parquet"));
+  std::filesystem::remove_all(dir);
+  const auto scan = ScanParquet(session, {{.file = file}});
+  const auto size = file->size();
+  const auto reads = file->Take();
+  CHECK(reads.size() == 2 && reads[0].second == reads[1].first && reads[1] == (std::pair{size - (64 << 10), size}));
+  CHECK(Rows(scan.Select({Col("c0"), Col("c1499")}).Collect()) == (Strings{"0|1499", "1|1500"}));
+}
+
 void SizesAreChecked() {
   Session session(MakeTestRuntime());
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.file = std::make_shared<Huge>()}}); });
@@ -548,9 +660,11 @@ void ASmallLimitIsAnErrorOrEnough() {
 // Runs all tests, or those that are named.
 int main(int count, char** names) {
   const std::pair<const char*, void (*)()> tests[]{
-      {"failures", EachReadCanFail},
+      {"failures", [] { EachReadCanFail(false); }},
+      {"failures of pages", [] { EachReadCanFail(true); }},
       {"short reads", AShortReadIsAnError},
-      {"interrupted reads", EachReadCanBeInterrupted},
+      {"interrupted reads", [] { EachReadCanBeInterrupted(false); }},
+      {"interrupted reads of pages", [] { EachReadCanBeInterrupted(true); }},
       {"a read that hangs", AReadThatHangsStopsNoOtherQuery},
       {"limits", ALimitEndsTheReads},
       {"a long read", AReadOutlastsItsStage},
@@ -560,6 +674,9 @@ int main(int count, char** names) {
       {"two executions", OnePlanRunsTwiceAtOnce},
       {"planning", PlanningCanFailOrBeInterrupted},
       {"sizes", SizesAreChecked},
+      {"requests", RangesShareRequests},
+      {"row groups", OneRequestForARowGroup},
+      {"footers", FootersComeTogether},
       {"small limits", ASmallLimitIsAnErrorOrEnough},
   };
   int failed = 0;
