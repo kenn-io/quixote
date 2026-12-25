@@ -445,16 +445,16 @@ void SnappyTagsAtOnceAndOneByOne() {
     CHECK(DecodeBlock(ParquetCompression::Snappy, wire, block.text.size(), whole) == block.text);
     CHECK(DecodeBlock(ParquetCompression::Snappy, wire, block.text.size(), 1 + blocks++ % 200) == block.text);
   };
-  // Every length and tag of a copy, from 1 to 17 bytes back and from the very beginning. What follows decides
+  // Every length and tag of a copy, from 1 to 62 bytes back and from the very beginning. What follows decides
   // how near the end the copy is.
   for (size_t length = 1; length <= 64; ++length)
     for (const int bytes : {1, 2, 4}) {
       if (bytes == 1 && (length < 4 || length > 11)) continue;
-      for (size_t distance = 1; distance <= 18; ++distance)
-        for (const size_t rest : {0, 1, 40, 63, 64, 65, 130}) {
+      for (size_t distance = 1; distance <= 66; distance += distance < 34 ? 1 : 4)
+        for (const size_t rest : {0, 1, 40, 63, 64, 65, 95, 96, 97, 130}) {
           SnappyBlock block;
-          block.Literal(distance < 18 ? 17 + length % 5 : 33);
-          block.Copy(length, distance < 18 ? distance : 33, bytes);
+          block.Literal(62 + length % 5);
+          block.Copy(length, distance < 66 ? distance : 62 + length % 5, bytes);
           if (rest) block.Literal(rest);
           check(block);
         }
@@ -466,7 +466,17 @@ void SnappyTagsAtOnceAndOneByOne() {
       if (after) block.Literal(after);
       check(block);
     }
-  // The output ends soon, but the input does not: many tags that make a single byte each.
+  // The output ends soon, but the input does not: many tags that make a single byte each. A pattern is written in whole
+  // steps, which must not go past the end.
+  for (const size_t distance : {1, 3, 7, 9, 15, 16, 17, 24, 30, 31})
+    for (size_t length = 33; length <= 64; ++length)
+      for (const size_t after : {21, 22, 25, 28, 32, 40}) {
+        SnappyBlock block;
+        block.Literal(33);
+        block.Copy(length, distance, 2);
+        for (size_t i = 0; i < after; ++i) block.Copy(1, 5, 2);
+        check(block);
+      }
   for (size_t length = 33; length <= 50; ++length)
     for (size_t room = 60; room <= 70; ++room) {
       SnappyBlock block;
@@ -523,11 +533,11 @@ void Lz4SequencesAtOnceAndOneByOne() {
   // Lengths of a match with and without bytes behind the token, from near and far. The last literals decide how
   // near the end it is. At least 5 must follow a match, and it begins at least 12 bytes before the end.
   for (const size_t length : {4, 5, 7, 8, 9, 16, 17, 18, 19, 20, 32, 33, 34, 48, 49, 63, 64, 65, 272, 273, 274, 275, 600})
-    for (size_t distance = 1; distance <= 18; ++distance)
-      for (const size_t rest : {12, 40, 60, 61, 62, 63, 64, 65, 66, 80, 130}) {
+    for (size_t distance = 1; distance <= 66; distance += distance < 34 ? 1 : 4)
+      for (const size_t rest : {12, 40, 62, 63, 64, 65, 66, 80, 94, 95, 96, 97, 98, 130}) {
         Lz4Block block;
-        block.Sequence(17 + length % 5, 4, 9);
-        block.Sequence(length % 3, length, distance < 18 ? distance : block.text.size() + length % 3);
+        block.Sequence(62 + length % 5, 4, 9);
+        block.Sequence(length % 3, length, distance < 66 ? distance : block.text.size() + length % 3);
         block.Sequence(rest, 0, 0);
         check(block);
       }
