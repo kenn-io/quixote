@@ -1679,18 +1679,20 @@ std::vector<ColumnRange> FooterColumns::Nested(size_t c, size_t group) const {
   return leaves;
 }
 
-double FooterColumns::Pages(size_t c, size_t group) const {
+FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
   // An entry of the offset index has two positions, a size and their field headers.
   constexpr double kIndexEntryBytes = 14, kUsualPageBytes = 1 << 20;
-  double pages = 1;
+  Extent extent;
   for (const auto& leaf : (*sources_)[c].leaves) {
     const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
-    const double told = chunk.data_pages ? static_cast<double>(chunk.data_pages) :
-        chunk.offset_index_length ? *chunk.offset_index_length / kIndexEntryBytes :
-        static_cast<double>(chunk.uncompressed_bytes) / kUsualPageBytes;
-    pages = std::max(pages, std::min(told, static_cast<double>(rows_[group])));
+    const auto plain = static_cast<double>(std::max<int64_t>(chunk.uncompressed_bytes, 0));
+    const double pages = chunk.data_pages ? static_cast<double>(chunk.data_pages) :
+        chunk.offset_index_length ? *chunk.offset_index_length / kIndexEntryBytes : plain / kUsualPageBytes;
+    extent.compressed += static_cast<double>(std::max<int64_t>(chunk.compressed_bytes, 0));
+    extent.plain += plain;
+    extent.pages = std::max(extent.pages, std::min(pages, static_cast<double>(rows_[group])));
   }
-  return pages;
+  return extent;
 }
 
 void FooterColumns::Keep(size_t c) const {
