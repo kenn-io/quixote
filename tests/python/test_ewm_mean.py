@@ -90,6 +90,13 @@ def test_half_life_between_two_units_of_the_time(time):
     close(run(table, qe.col("x").ewm_mean(half_life=half_life)), [0.0, 1 / (1 + 0.5 ** (2 / 3))])
 
 
+def test_times_without_a_distance():
+    """Equal times lie together, also infinite ones and NaNs, which come last. Every other time is endlessly far from these."""
+    times = [-math.inf, -math.inf, 0.0, 1.0, math.inf, math.inf, math.nan, math.nan]
+    table = pa.table({"n": range(8), "t": times, "x": [1.0, 3.0, 5.0, 8.0, 20.0, 30.0, 6.0, 7.0]})
+    close(run(table, qe.col("x").ewm_mean(half_life=(1, ""))), [1.0, 2.0, 5.0, (2.5 + 8) / 1.5, 20.0, 25.0, 6.0, 6.5])
+
+
 def test_nanoseconds_are_subtracted_exactly():
     base = 1_800_000_000_000_000_000
     table = pa.table({"n": [0, 1], "t": [base, base + 100], "x": [0.0, 1.0]})

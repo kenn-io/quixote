@@ -1037,8 +1037,10 @@ class DecayedMean : public FrameFunction {
   // too large for a double, but their distance is not.
   double Distance(ColumnCursor& times, size_t row) {
     if (context_.order.is_floating()) {
-      const auto time = times.Get<double>(row);
-      return time - std::exchange(real_time_, time);
+      const auto time = times.Get<double>(row), last = std::exchange(real_time_, time);
+      // Infinities and NaNs have no difference. Two of them are peers in the order.
+      if (time == last || (std::isnan(time) && std::isnan(last))) return 0;
+      return std::isnan(time) || std::isnan(last) ? std::numeric_limits<double>::infinity() : time - last;
     }
     const auto time = times.Get<Int128>(row);
     return static_cast<double>(time - std::exchange(time_, time));
