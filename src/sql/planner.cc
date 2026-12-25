@@ -5721,16 +5721,8 @@ void ValidateStatement(const Session& session, const StatementAst& stmt, const s
   });
 }
 
-Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
-                           const detail::StoredCatalogObject& obj, bool is_temp) {
-  snapshot.hosts = nullptr;
-  snapshot.table_functions = nullptr;
-  return ResolveCatalogObjectSchema(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
-}
-
-Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& active,
-                                  const detail::CatalogSnapshot& snapshot, const detail::StoredCatalogObject& obj,
-                                  bool is_temp) {
+static Schema SchemaOfObject(const Session& session, const detail::ActiveStatement& active, const detail::CatalogSnapshot& snapshot,
+                             const detail::StoredCatalogObject& obj, bool is_temp) {
   if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
   const std::map<std::string, Query> empty_tables;
   const std::vector<BoundParam> empty_params;
@@ -5749,6 +5741,19 @@ Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveSt
     out.fields.push_back({c.name, c.type, nullable, {}});
   }
   return out;
+}
+
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::ActiveStatement& active, detail::CatalogSnapshot snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp) {
+  if (const auto* outer = active.Reads()) snapshot.hosts = outer->hosts;  // As in SnapshotFor().
+  return SchemaOfObject(session, active, snapshot, obj, is_temp);
+}
+
+Schema ResolveListedSchema(const Session& session, detail::CatalogSnapshot snapshot,
+                           const detail::StoredCatalogObject& obj, bool is_temp) {
+  snapshot.hosts = nullptr;
+  snapshot.table_functions = nullptr;
+  return SchemaOfObject(session, detail::ActiveStatement(session), snapshot, obj, is_temp);
 }
 
 }  // namespace quixote::sql

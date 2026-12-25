@@ -191,10 +191,15 @@ void AViewOfTheHostReadsTheSameMoment() {
   const auto now = f.lake->version.load();
   CHECK(f.Ask("SELECT s.v, s.w, c.v FROM lake.s.script AS s, lake.s.c AS c") == (Cells{now, now, now}));
   CHECK(f.lake->TakeCalls() == (Calls{"begin", "s.script", "s.a", "s.b", "s.c"}));
-  // Somebody registers another catalog by this name in the middle. The next statement reads that one.
+  // Somebody registers another catalog by this name in the middle. The next statement reads that one, and what the
+  // lookup asks before that still the first one.
   auto later = std::make_shared<Lake>();
   later->version = 1000;
-  f.lake->replace = [&] { f.session.RegisterCatalog("lake", later); };
+  f.session.Execute("CREATE TEMP VIEW seen AS SELECT v FROM lake.s.a");
+  f.lake->replace = [&] {
+    f.session.RegisterCatalog("lake", later);
+    CHECK(f.session.GetTableSchema("seen").fields.size() == 1);
+  };
   f.lake->before_answer = [](const std::string&) {};
   const auto then = f.lake->version.load();
   CHECK(f.Ask("SELECT t.v, x.v, z.v FROM lake.s.a t, lake.s.replace x, lake.s.b z") == (Cells{then, then, then}));
