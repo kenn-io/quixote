@@ -4954,6 +4954,17 @@ bool FetchPays(const ScanCosts& costs, size_t known, uint64_t limit, size_t filt
   return 1.2 * fetch < one_pass;
 }
 
+// Whether a top-K may need more than a quarter of its limit, in one pass or with a fetch.
+bool ShortOfMemory(const ScanCosts& costs, uint64_t limit_rows, size_t contexts, uint64_t limit) {
+  const auto wanted = static_cast<double>(limit_rows), threads = static_cast<double>(contexts);
+  // Most of the fetched rows come alone, from a page of their own. Then each value has buffers of its own, which take
+  // about 160 bytes.
+  const auto fetch = wanted * (costs.most_row_bytes + 160. * static_cast<double>(costs.columns.size()));
+  // Each context holds up to four batches of 32,768 rows, and about twice the best rows.
+  const auto one_pass = (std::min(costs.rows, threads * 4 * 32768) + threads * 2 * wanted) * costs.row_bytes;
+  return std::max(fetch, one_pass) > static_cast<double>(limit) / 4;
+}
+
 bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
     const std::shared_ptr<Input>& input, const std::shared_ptr<const BoundPlan>& scan_stage,
     const std::shared_ptr<const BoundPlan>& sort_stage,
@@ -5022,20 +5033,9 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   const auto known = static_cast<size_t>(std::ranges::count_if(columns, [&](size_t p) { return phase1_physical[p]; }));
   if (known == columns.size()) return false;
   auto cutoff = BindCutoff(*input, *scan_stage, *sort_stage);
-  if (const auto costs = input->scan->CostsOf(columns)) {
-    // The fetched rows stay in memory until all are there. Most of them come alone, from a page of their own. Then
-    // each value has buffers of its own, which take about 160 bytes.
-    const auto rows = static_cast<double>(k);
-    const auto fetched = rows * (costs->row_bytes + 160. * static_cast<double>(columns.size()));
-    // One pass can write rows to disk. If it may not, each context holds a batch and about twice the best rows.
-    const auto one_pass = spill_enabled || !costs->text_sizes_known ? 0.
-        : static_cast<double>(contexts) * costs->row_bytes * (4096 + 2 * rows);
-    if (std::max(fetched, one_pass) > static_cast<double>(limit) / 4) {
-      // Memory is short, so the smaller one is the better one.
-      if (fetched > one_pass) return false;
-    } else if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) {
-      return false;
-    }
+  const auto costs = input->scan->CostsOf(columns);
+  if (costs && !ShortOfMemory(*costs, total_k, contexts, limit)) {
+    if (!FetchPays(*costs, known, total_k, scan_stage->predicates.size(), cutoff.get())) return false;
   } else if (const auto rows = input->scan->EstimatedRows(); rows && total_k > *rows / kLateTopKMaxRatio) {
     return false;
   }

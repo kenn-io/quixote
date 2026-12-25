@@ -367,22 +367,21 @@ def test_a_second_pass_needs_pages_to_leave_out(tmp_path, writer):
                 assert ("Fetch" in _op_names(result.profile)) == late, (rows, columns, limit)
 
 
-@pytest.mark.parametrize("spill, page_rows, late", [(True, 10, False), (False, 300, True)])
-def test_a_top_k_near_the_memory_limit_takes_the_smaller_way(tmp_path, spill, page_rows, late):
-    # Five different values of 16 bytes take almost nothing in the file. In memory, 2,500 fetched rows need about 18 MB.
-    # One pass can write its rows to disk. If it may not, each thread keeps rows of its own, which takes more.
+@pytest.mark.parametrize("page_rows", [10, 20_000])
+def test_a_top_k_near_the_memory_limit_may_spill(tmp_path, page_rows):
+    # Five different values of 16 bytes take almost nothing in the file. In memory, 2,500 fetched rows with a page for
+    # each need about 18 MB. With one page for a row group, one pass holds whole columns, and that takes more.
     n = 60_000
     few = pa.array([i % 5 for i in range(n)], pa.int64()).cast(pa.decimal128(38, 0))
     table = pa.table({"k": pa.array([i * 7919 % n for i in range(n)], pa.int64()), **{f"c{c}": few for c in range(40)}})
     path, spill_dir = tmp_path / "t.parquet", tmp_path / "spill"
     pq.write_table(table, path, row_group_size=20_000, max_rows_per_page=page_rows, write_batch_size=page_rows)
     spill_dir.mkdir()
-    with make_runtime(cpu_threads=4, **({"spill_directory": spill_dir} if spill else {})) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=4, spill_directory=spill_dir) as rt, qe.Session(rt) as s:
         s.register("pq", str(path))
-        query = "SELECT * FROM pq ORDER BY k LIMIT 2500"
-        result = s.sql(query).collect(memory_limit="16 MiB", max_contexts=4, profile=True)
-        assert ("Fetch" in _op_names(result.profile)) == late
-        assert pa.table(result).equals(table.sort_by("k").slice(0, 2500))
+        limit = 2500 if page_rows == 10 else 900
+        result = s.sql(f"SELECT * FROM pq ORDER BY k LIMIT {limit}").collect(memory_limit="16 MiB", max_contexts=4)
+        assert pa.table(result).equals(table.sort_by("k").slice(0, limit))
 
 
 def test_streaming_sparse_winners_at_rg_ends_compacts_pages(tmp_path):

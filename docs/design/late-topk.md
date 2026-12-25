@@ -352,18 +352,18 @@ but it reads the sort key again. `FetchPays` compares the two:
 Four row groups stand for all, because a table can have 100 columns and
 hundreds of files.
 
-Memory comes before speed. If one of the two ways may take more than a quarter of
-the query's limit, the one that needs less is chosen:
+If memory may get short, the older rule decides: up to 1/64 of the rows. That is
+the case if one of the two ways may need more than a quarter of the query's limit
+(`ShortOfMemory`):
 
 - **The second pass** holds all K rows. Most of them come alone from their page,
   and then each value has buffers of its own: about 160 bytes on top of its size.
-- **One pass** can write rows to disk and then counts as nothing. Without a
-  directory for that, each context holds a batch of 4,096 rows and about 2 K rows.
+- **One pass** holds up to four batches of 32,768 rows in each context, and about
+  2 K rows. That is also so if it can write rows to disk.
 
 The size of a fixed-width value is known. For texts, PyArrow and Quixote state it
-in the footer. DuckDB does not for texts in a dictionary. A text is then taken to be
-as long as all that is encoded in its chunk, which can only be too much. The
-estimate for one pass would be of no use then, so only the second pass is looked at.
+in the footer. DuckDB does not for texts in a dictionary. For the second pass a text
+is then taken to be as long as all that is encoded in its chunk.
 
 The constants come from 240 cases on a 64-core Threadripper PRO 5995WX: TPC-H
 SF10 `lineitem` as written by Quixote, PyArrow and DuckDB, and 16 files of

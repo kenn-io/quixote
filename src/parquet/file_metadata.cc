@@ -1884,21 +1884,24 @@ FooterColumns::Extent FooterColumns::ExtentOf(size_t c, size_t group) const {
         chunk.offset_index_length ? *chunk.offset_index_length / kIndexEntryBytes : plain / kUsualPageBytes;
     extent.compressed += static_cast<double>(std::max<int64_t>(chunk.compressed_bytes, 0));
     extent.plain += plain;
-    // The encoded size says little about this: a dictionary has each value once. Without a stated size, a text is at
-    // most as long as all that is encoded.
+    // The encoded size says little about the decoded one: a dictionary has each value once.
     const auto values = static_cast<double>(std::max<int64_t>(chunk.num_values, 0));
     const bool text = type.is_nested() ? chunk.type == format::Type::BYTE_ARRAY : type.has_byte_offsets();
-    extent.decoded += values * (text ? 9 : 1);  // A bit for NULL, and an offset.
+    double decoded = values * (text ? 9 : 1);  // A bit for NULL, and an offset.
+    double most = 0;
     if (!text) {
-      extent.decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
+      decoded += values * (type.is_nested() ? sizeof(Int128) : (ValueBitWidth(type) + 7) / 8);
     } else if (chunk.string_bytes) {
-      extent.decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
+      decoded += static_cast<double>(std::max<int64_t>(*chunk.string_bytes, 0));
     } else if (chunk.literal_strings) {
-      extent.decoded += plain;
+      decoded += plain;
     } else {
-      extent.decoded += values * plain;
-      extent.text_sizes_known = false;
+      // A guess, and what is certain: a text is at most as long as all that is encoded.
+      decoded += std::max(plain, values * 32);
+      most = values * plain;
     }
+    extent.decoded += decoded;
+    extent.most_decoded += std::max(decoded, most);
     extent.pages = std::max(extent.pages, std::min(pages, static_cast<double>(rows_[group])));
   }
   return extent;
