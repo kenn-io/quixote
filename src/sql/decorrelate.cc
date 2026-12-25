@@ -1560,6 +1560,9 @@ bool IsPureUntypedNullNode(const detail::ExprNode& node) {
     case detail::Op::Least:
     case detail::Op::NullIf:
       return node.left && node.right && IsPureUntypedNullNode(*node.left) && IsPureUntypedNullNode(*node.right);
+    case detail::Op::ListElement:
+      return node.left && node.left->op == detail::Op::ListPack &&
+             std::ranges::all_of(node.left->fields, [](const auto& value) { return IsPureUntypedNullNode(*value.second); });
     default:
       return false;
   }
@@ -1617,6 +1620,9 @@ Expr RewriteUntypedNullExpr(Expr expr, Type target) {
                       RewriteUntypedNullExpr(detail::ExprAccess::Make(*node.right), target));
       }
       return LitNull(target);
+    case detail::Op::ListElement:
+      return CastUntyped(detail::ExprAccess::Make(*node.left), Type::List(Type::Int32), UntypedPart("", std::make_shared<Untyped>()),
+                         Type::List(target), false).ListElement(node.value);
     default:
       return LitNull(target);
   }
@@ -1703,13 +1709,14 @@ bool QuotedStringCoercesTo(const Type& t) {
          t == Type::Boolean || t.is_binary();
 }
 
-// An element of a list, from zero on, or from the end.
-static BoundVal ListItem(const BoundVal& list, int64_t index) {
+// list[position], which counts from one, or from the end if it is negative. There is no element at 0.
+static BoundVal ListItem(const BoundVal& list, int64_t position) {
+  const auto index = position > 0 ? position - 1 : position < 0 ? position : std::numeric_limits<int64_t>::max();
   const auto type = list.type.value_field().type;
   auto open = PartOf(list.untyped_parts, "");
-  // All elements are NULL without a type, so this one is too.
-  if (HasNoType(open) && open->params.empty()) return {LitNull(Type::Int32), Type::Int32, true, nullptr};
-  return {list.expr.ListElement(index), type, false, nullptr, {}, false, type.is_nested() ? std::move(open) : nullptr};
+  // All elements are NULL without a type, so this one is too. The list can still fail, so it stays.
+  if (HasNoType(open)) return {list.expr.ListElement(index), type, true, nullptr, open->params, list.has_param};
+  return {list.expr.ListElement(index), type, false, nullptr, {}, list.has_param, type.is_nested() ? std::move(open) : nullptr};
 }
 
 // The type that the values compared with this one can expect. None if it, or a part of it, takes its type from them.
@@ -3335,12 +3342,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       auto container = BindExpr(st, ast.args[0], cols, group_env, windows);
       if (container.is_untyped_null && ast.args[1].kind == ExprKind::String) return container;
       if (container.is_untyped_null) container = CoerceTo(st, std::move(container), Type::Utf8, ast.args[0].pos);
-      if (container.type.is_list()) {
-        const int64_t idx = RequireConstInt(ast.args[1], "list subscript");
-        if (idx == 0) return {LitNull(container.type.value_field().type), container.type.value_field().type, false, nullptr};
-        const int64_t zero_based = idx > 0 ? idx - 1 : idx;
-        return ListItem(container, zero_based);
-      }
+      if (container.type.is_list())
+        return ListItem(container, RequireConstInt(ast.args[1], "list subscript"));
       if (container.type.is_text()) {
         const Expr at = BindStringPosition(st, ast.args[1], cols, group_env, windows);
         return {container.expr.Slice(at, at), container.type, false, nullptr};
@@ -3975,10 +3978,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 
       // Nested functions
       if (fn == "__list_literal" || fn == "list_value" || fn == "list_pack") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-        const auto wanted = expected_type && expected_type->is_list() ? std::optional(expected_type->value_field().type) : std::nullopt;
         std::vector<BoundVal> values;
         values.reserve(ast.args.size());
-        for (const auto& a : ast.args) values.push_back(BindExpr(st, a, cols, group_env, windows, wanted));
+        for (const auto& a : ast.args) values.push_back(BindExpr(st, a, cols, group_env, windows));
         std::vector<std::pair<const BoundVal*, Position>> refs;
         for (size_t i = 0; i < values.size(); ++i) refs.emplace_back(&values[i], ast.args[i].pos);
         std::shared_ptr<const Untyped> item_parts;
@@ -4009,11 +4011,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           std::string fname = i < ast.arg_names.size() ? ast.arg_names[i] : "f" + std::to_string(i);
           if (fname.empty()) Fail(ast.args[i].pos, "a field of a struct needs a name");
           if (!names.insert(detail::FoldAscii(fname)).second) Fail(ast.args[i].pos, "two fields of the struct have the name '" + fname + "'");
-          std::optional<Type> wanted;
-          if (expected_type && expected_type->id() == TypeId::kStruct)
-            for (const auto& field : expected_type->fields())
-              if (detail::FoldAscii(field.name) == detail::FoldAscii(fname)) wanted = field.type;
-          auto v = BindExpr(st, ast.args[i], cols, group_env, windows, wanted);
+          auto v = BindExpr(st, ast.args[i], cols, group_env, windows);
           has_param |= v.has_param;
           if (auto shape = ShapeOf(v); shape.untyped) untyped->parts.emplace_back(fname, std::move(shape.untyped));
           if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), Type::Int32);
@@ -4044,9 +4042,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           return {l.expr.Slice(at, at), l.type, false, nullptr};
         }
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
-        const int64_t idx = RequireConstInt(ast.args[1], fn + " index");
-        if (idx == 0) return {LitNull(l.type.value_field().type), l.type.value_field().type, false, nullptr};
-        return ListItem(l, idx > 0 ? idx - 1 : idx);
+        return ListItem(l, RequireConstInt(ast.args[1], fn + " index"));
       }();
       if (fn == "list_contains" || fn == "array_contains") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");

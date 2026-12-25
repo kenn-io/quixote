@@ -56,6 +56,8 @@ def expect_duckdb(session, duck, sql):
     "[1, 2]::VARCHAR[]", "['2024-01-01']::DATE[]", "[]::DATE[]", "[NULL]::STRUCT(a DATE)[]", "[[], [NULL]]::DATE[][]", "{'a': []}::STRUCT(a BLOB[])", "{'a': NULL, 'b': [NULL]}::STRUCT(b DATE[], a INTEGER[])",
     "[{'a': NULL}, {'b': 1}]::STRUCT(a DATE, b VARCHAR)[]", "TRY_CAST(['1', 'x'] AS INTEGER[])", "TRY_CAST([{'a': NULL, 'b': 'x'}] AS STRUCT(a DATE, b INTEGER)[])", "coalesce([NULL], [])::DATE[]",
     "(CASE WHEN true THEN [NULL] ELSE [] END)::DATE[]",
+    "[1, NULL]::VARCHAR[]", "[NULL, 1.5, 2]::VARCHAR[]", "list_value(true, NULL)::VARCHAR[]", "[[1, NULL], []]::VARCHAR[][]", "{'a': [1, NULL]}::STRUCT(a VARCHAR[])", "TRY_CAST(['x', NULL, '1'] AS INTEGER[])",
+    "[NULL][1]::DATE", "coalesce([NULL][1], 'x')", "coalesce([[], [NULL]][2][1], 'x')", "[[NULL][1], 'x']", "[NULL][1] = DATE '2024-01-01'", "coalesce([NULL][0], 'x')", "[1, 2][0]", "list_element([1, 2], 0)",
     # What has no type yet gets one from outside, also through these. They compare 10 and 9 as numbers before that.
     "greatest([], [])::DATE[]", "least([NULL], [])::DATE[]", "coalesce(greatest([], []), ['x'])",
     "greatest({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)", "nullif({'a': 10, 'b': NULL}, {'a': 9, 'b': NULL})::STRUCT(a VARCHAR, b DATE)",
@@ -115,6 +117,7 @@ def test_sql_insert_list_and_struct_values(session, duck):
     ("SELECT {'a': 1, 'A': 2}", ValueError, "two fields of the struct have the name 'A'"), ("SELECT {'': 1}", ValueError, "needs a name"), ("SELECT {}", ValueError, "at least one field"),
     ("SELECT {1: 2}", ValueError, "expected the name of a field"), ("SELECT {'a' 1}", ValueError, "expected ':'"), ("SELECT {'a': }", ValueError, "unexpected token"), ("SELECT [1", ValueError, "expected"), ("SELECT [1,,2]", ValueError, "unexpected token"),
     ("SELECT [i / 0, 10 // (i - 1)] FROM t", ValueError, "division"), ("SELECT CASE WHEN false THEN [1 // 0] ELSE [CAST(s AS INTEGER)] END FROM t", ValueError, "cannot be converted to int32"),
+    ("SELECT [CASE WHEN 10 // (i - 1) > 0 THEN NULL END][1] FROM t", ValueError, "division"), ("SELECT [10 // (i - 1)][0] FROM t", ValueError, "division"), ("SELECT (CASE WHEN 1 % (i - 1) = 0 THEN [NULL] ELSE [] END)[1] FROM t", ValueError, "division"),
     # A comparison asks for the same fields on both sides. DuckDB gives NULL to the others.
     ("SELECT {'a': 1} = {'b': 1}", TypeError, "only one of the compared structs has a field"), ("SELECT st = {'a': 1} FROM t", TypeError, "has a field 'b'"), ("SELECT [{'a': 1}] IN ([{'a': 1, 'c': 2}])", TypeError, "has a field 'c'"),
     ("SELECT nullif({'a': NULL}, {'b': NULL})", TypeError, "has a field 'b'"), ("SELECT {'a': 1} BETWEEN {'b': 0} AND {'a': 5}", TypeError, "has a field 'b'"),
@@ -150,6 +153,7 @@ def test_sql_parameters_in_lists_and_structs(session):
         assert cur.adbc_prepare("SELECT [?, 1.5::DOUBLE]").types == [pa.float64()]
         assert cur.adbc_prepare("SELECT coalesce([?], ['a'])").types == [pa.string()]
         assert cur.adbc_prepare("SELECT [[?], ['a']]").types == [pa.string()]
+        assert cur.adbc_prepare("SELECT ([?])[1]::DATE, coalesce([?][1], 'x'), [?, NULL]::DATE[]").types == [pa.date32(), pa.string(), pa.date32()]
         cur.execute("INSERT INTO p VALUES ([?, 'x'], {'a': ?, 'b': ?})", ("y", datetime.date(2024, 1, 1), 2.5))
         cur.execute("SELECT tags, s, [?, 2] AS l FROM p", (7,))
         assert cur.fetch_arrow_table().to_pylist() == [{"tags": ["y", "x"], "s": {"a": datetime.date(2024, 1, 1), "b": 2.5}, "l": [7, 2]}]
@@ -164,5 +168,11 @@ def test_python_list_values(session):
     got.validate(full=True)
     assert got.to_pydict() == {"a": [[1, 5], [2, 5], [3, 5]], "b": [[1.0, 1.5], [2.0, None], [3.0, 2.0]], "c": [[], [], []], "d": [["x"], [None], ["z"]], "e": [1, 1, 1]}
     assert got.schema.field("c").type.value_type == pa.date32()
+    # A cast gives the same with and without a projection before it.
+    for value, to in ((qe.list_(9007199254740993, 0.0), t.int64), (qe.list_(1, 2.5), t.utf8)):
+        both = [query.select(value.cast(t.list_(to)).alias("v")), query.select(value.alias("v")).select(qe.col("v").cast(t.list_(to)).alias("v"))]
+        assert pa.table(both[0].collect()).to_pydict() == pa.table(both[1].collect()).to_pydict()
+    lists = qe.list_(qe.list_(1), qe.list_(2.5), qe.list_()).cast(t.list_(t.list_(t.utf8)))
+    assert pa.table(query.limit(1).select(lists.alias("v")).collect())["v"].to_pylist() == [[["1"], ["2.5"], []]]
     with pytest.raises(TypeError, match="a list requires compatible argument types"):
         query.select(qe.list_(qe.col("i"), qe.col("s")))

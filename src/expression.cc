@@ -802,7 +802,21 @@ std::optional<Binding> BindPackedAs(const ExprNode& pack, const Type& type, int6
   };
   ExprNode cast{pack.op};
   if (pack.op == Op::ListPack) {
-    for (const auto& [_, value] : pack.fields) ExprAccess::AddField(cast, {}, cast_to(&value, type.value_field().type));
+    // Numbers of different types take their common one first, as in a list that is not cast at once: 1 beside 2.5 is
+    // '1.0'. Nested elements of different types have no common one.
+    std::vector<Binding> values;
+    if (pack.fields.size() > 1)
+      for (const auto& [_, value] : pack.fields)
+        if (value->op != Op::TypedNull) values.push_back(Bind(*value, input, false, extract));
+    std::optional<Type> common;
+    const auto differs = [&](const Binding& value) { return value.field.type != values.front().field.type; };
+    if (!values.empty() && !values.front().field.type.is_nested() && std::ranges::any_of(values, differs))
+      common = UnifyTerms(values, pack.op);
+    for (const auto& [_, value] : pack.fields) {
+      const bool first = common && value->op != Op::TypedNull;
+      const auto unified = first ? ExprAccess::Node(CastAs(ExprAccess::Share(value), *common, mode)) : value;
+      ExprAccess::AddField(cast, {}, cast_to(&unified, type.value_field().type));
+    }
   } else {
     std::vector<Field> given;
     for (const auto& [name, value] : pack.fields) given.push_back({name, Type::Int64});
