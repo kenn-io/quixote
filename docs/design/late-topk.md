@@ -349,6 +349,10 @@ Implemented decisions for the items originally left to the builder:
   row groups execute in parallel; `RankGather` sorts received batches by
   `batch_ordinal` before resolving ranks and materializes output in 4,096-row
   chunks using the shared `MaterializeRows` helper.
+- **Threads share large row groups:** `Fetch` splits the groups that hold winners
+  into row ranges, as a normal scan does, if there are fewer of them than
+  threads. A PyArrow file with three groups would otherwise be fetched by three
+  threads. At most 32 threads share the work, because more get in each other's way.
 - **Parquet dense-row-group coalescing:** When a row group has at least 16
   selected positions spaced denser than 1 per 4,096 rows across both ends of
   the group, Phase 2 skips offset-index loading and enables chunk-read
