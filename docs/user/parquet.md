@@ -99,9 +99,10 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, files, {.columns = 
 
 Quixote looks for the IDs in each file and does not care about the names there. A file that
 lacks one of these columns, or has no IDs at all, is an error and never a guess. So is another
-type. A struct, list or map also needs the IDs of the fields inside it. If you leave out all
-IDs, the names find the columns. With `columns`, the list of files can be empty: the table has
-no rows then.
+type. A struct, list or map also needs the IDs of the fields inside it: a list has one for its
+items, and a map has one for its keys and one for its values. If you leave out all IDs, the
+names find the columns. With `columns`, the list of files can be empty: the table has no rows
+then.
 
 This part of the interface is experimental.
 

@@ -1971,7 +1971,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
-            budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start, path));
+            budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start,
+            plan_.schema().fields[c].name, path));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
