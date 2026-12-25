@@ -135,10 +135,11 @@ char* BuiltText::Allocate(size_t size) {
   return block.data() + at;
 }
 
-void BuiltText::Clear() {
+void BuiltText::Clear(size_t keep) {
   if (blocks_.empty()) return;
+  for (const auto& block : blocks_) forgotten_ += block.size();
   // The last block is the largest of the doubling ones. One made for a single long string is not kept.
-  if (blocks_.back().capacity() > kLastBlock) {
+  if (blocks_.back().capacity() > keep) {
     blocks_.clear();
     return;
   }
@@ -536,6 +537,7 @@ Vector Compute(KernelScratch& scratch, const BoundExpr& expr, std::span<const Co
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
+  if (Vector chosen; EvaluateArms(scratch, slot, expr, batch, begin, count, selection, narrow_decimals, chosen)) return chosen;
   const bool connects = expr.op == Op::And || expr.op == Op::Or;
   const bool reversed = connects && SecondGoesFirst(scratch, expr, begin, count, selection, narrow_decimals);
   Vector left;

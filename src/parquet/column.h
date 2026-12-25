@@ -71,6 +71,13 @@ class ColumnReader {
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // For errors. The names must outlive the reader.
   void SetSource(std::string_view column, std::string_view file) { name_ = column; file_ = file; }
+  // Delivers these values, which are all alike, in place of those in the file, and never needs a page. They
+  // have the width of StorageWidth and are enough for one batch.
+  void SetConstant(Buffer values) {
+    constant_ = std::move(values);
+    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+  }
+  bool constant() const { return constant_.size() != 0; }
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   void StartAt(int64_t row, int64_t page_start = 0) {
@@ -131,7 +138,7 @@ class ColumnReader {
   }
   // Whether Skip needs nothing from the page: it was skipped, or ends there.
   bool CanSkipUnread(uint32_t count) const {
-    return skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
+    return constant() || skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_));
   }
   // Rows left in a page that was skipped because every one of them is rejected.
   uint32_t RejectedRows() const { return rejected_page_ ? page_left_ : 0; }
@@ -142,10 +149,7 @@ class ColumnReader {
                      std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare if the output can have the numbers of dictionary entries: see Dictionary in utf8.h. The
   // reader is asked for the rows of a part of the row group, `part_rows` in all.
-  void AllowCoded(int64_t part_rows, bool single_bytes_as_text) {
-    coded_rows_ = part_rows;
-    single_bytes_as_text_ = single_bytes_as_text;
-  }
+  void AllowCoded(int64_t part_rows) { coded_rows_ = part_rows; }
   // As Read, ReadSelected or GatherStrings for the numbers. Returns nothing, and has read nothing, if the page has
   // no dictionary or too few of the rows share an entry: then the text of each row is the shorter way.
   std::optional<Column> ReadCoded(uint32_t count, std::optional<std::span<const uint32_t>> selection,
@@ -180,6 +184,7 @@ class ColumnReader {
   Column PackNarrow(Column physical, size_t rows) const;
   Column ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
                       std::optional<std::span<const uint32_t>> selection = {});
+  Buffer constant_;
   bool boolean_rle_ = false;
   uint32_t boolean_offset_ = 0;
   std::shared_ptr<NestedReader> assembled_;
@@ -212,7 +217,6 @@ class ColumnReader {
   bool PaysCoded(uint32_t count, size_t rows) const;
   Column Coded(MutableBuffer numbers, MutableBuffer validity);
   int64_t coded_rows_ = 0;
-  bool single_bytes_as_text_ = false;
   std::shared_ptr<const NestedColumns> shared_dictionary_;  // Of string_dictionary_, once a batch refers to it.
   Column strings_, string_dictionary_;
   Buffer dictionary_matches_;

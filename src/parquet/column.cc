@@ -277,6 +277,10 @@ bool ColumnReader::owns_decoder() const {
 bool ColumnReader::decoding() const { return assembled_ ? assembled_->computing() : decoding_; }
 
 bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t skip_rows) {
+  if (constant()) {
+    page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
+    return true;
+  }
   if (assembled_) {
     if (!assembled_->Prepare(input, decode_bytes)) return false;
     page_left_ = std::min<int64_t>(INT32_MAX, rows_left_);
@@ -876,6 +880,12 @@ ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
 }
 
 Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
+  if (constant()) {
+    if (count > BatchSize() || count * size_t{StorageWidth()} > constant_.size()) Invalid("invalid Parquet read count");
+    rows_left_ -= count;
+    page_left_ -= count;
+    return {constant_, {}, 0, PrivateWidth()};
+  }
   if (assembled_) {
     if (count > page_left_) Invalid("invalid nested Parquet read count");
     auto col = assembled_->column();
@@ -1653,8 +1663,7 @@ Column ColumnReader::GatherStrings(const Column& column, std::span<const uint32_
 // that will be follows from this batch.
 bool ColumnReader::PaysCoded(uint32_t count, size_t rows) const {
   constexpr uint64_t kRowsPerEntry = 2;
-  return coded_rows_ && dictionary_indices_ && !(single_bytes_as_text_ && dictionary_string_width_ == 1) &&
-         kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
+  return coded_rows_ && dictionary_indices_ && kRowsPerEntry * dictionary_size_ * count <= uint64_t(coded_rows_) * rows;
 }
 
 Column ColumnReader::Coded(MutableBuffer numbers, MutableBuffer validity) {

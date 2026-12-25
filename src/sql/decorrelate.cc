@@ -13,6 +13,7 @@
 #include "temporal.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -397,11 +398,7 @@ std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
   if (node.op == detail::Op::TypedNull) return InValue{std::monostate{}};
   if (node.op != detail::Op::Literal) return std::nullopt;
   if (target.integer_bits()) {
-    if (target == Type::UInt64) {
-      const uint64_t u = static_cast<uint64_t>(node.value);
-      if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;
-      return InValue{static_cast<int64_t>(u)};
-    }
+    if (target == Type::UInt64) return InValue{static_cast<uint64_t>(node.value)};
     return InValue{node.value};
   }
   if (target.is_text()) return InValue{node.name};
@@ -1169,25 +1166,44 @@ bool IsSqlIntegerLiteral(const ExprAst* ast) {
 
 namespace {
 
+// A whole number as somebody wrote it. One that needs more than 64 bits is an exact decimal.
+BoundVal WholeNumber(const std::string& text, const ExprAst& ast) {
+  int64_t value = 0;
+  if (std::from_chars(text.data(), text.data() + text.size(), value).ec != std::errc::result_out_of_range)
+    return {Lit(ParseSqlInt64(text, ast.pos)), Type::Int64, false, &ast};
+  if (text.size() - text.find_first_not_of("-0") > 38) Fail(ast.pos, "a whole number cannot have more than 38 digits: " + text);
+  auto expr = LitDecimal(text);
+  const auto type = detail::ExprAccess::Get(expr).type;
+  return {std::move(expr), type, false, &ast};
+}
+
 // Compare at the probe's width only if every integer literal fits. A mixed
 // list or an out-of-range bound still goes through normal type resolution.
 void NarrowComparisonLiterals(const BoundVal& probe, std::span<BoundVal> items) {
   const auto type = probe.type;
   if (!type.integer_bits() || type == Type::Int64 || probe.is_untyped_null || probe.has_param) return;
+  // One that needs more than 64 bits is a decimal.
+  const auto number = [](const BoundVal& item) {
+    const auto& node = detail::ExprAccess::Get(item.expr);
+    return node.type.id() == TypeId::Decimal128 ? node.decimal : detail::Int128{node.value};
+  };
   for (const auto& item : items) {
     // An unbound parameter must still infer its type from all the operands.
     if (item.has_param) return;
     if (item.type == type || item.is_untyped_null) continue;
-    const auto& node = detail::ExprAccess::Get(item.expr);
-    if (!IsSqlIntegerLiteral(item.literal_ast) || node.op != detail::Op::Literal ||
-        !detail::FitsInteger(node.value, type)) return;
+    if (!IsSqlIntegerLiteral(item.literal_ast) || detail::ExprAccess::Get(item.expr).op != detail::Op::Literal ||
+        !detail::FitsInteger(number(item), type)) return;
   }
   for (auto& item : items) {
     if (item.type == type || item.is_untyped_null) continue;
-    const auto value = detail::ExprAccess::Get(item.expr).value;
-    item.expr = detail::ExprAccess::Make({detail::Op::Literal, {}, value, type});
+    item.expr = detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(number(item)), type});
     item.type = type;
   }
+}
+
+void NarrowComparisonLiterals(BoundVal& a, BoundVal& b) {
+  if (IsSqlIntegerLiteral(a.literal_ast)) NarrowComparisonLiterals(b, {&a, 1});
+  else NarrowComparisonLiterals(a, {&b, 1});
 }
 
 // Whether a timestamp is one of `ticks` of its unit, or of those and NULL.
@@ -1554,6 +1570,41 @@ std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, Boun
     if (a.type.id() == TypeId::Decimal128 && b.type.id() == TypeId::Decimal128) return {std::move(a), std::move(b)};
   }
   return UnifyPair(st, std::move(a), std::move(b), pos);
+}
+
+// Whether a list contains a value, or the item that a map has for a key. 2.5 is not equal to any integer and must not
+// become one.
+Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, const Type& type, Position pos) {
+  const bool list = op == detail::Op::ListContains;
+  const auto find = [&](const Expr& wanted) { return list ? in.ListContains(wanted) : in.MapGet(wanted); };
+  const auto unknown = [&] { return list ? in.ListContains(std::nullopt) : in.MapGet(std::nullopt); };
+  if (value.is_untyped_null) return unknown();
+  const auto time = [](const Type& t) { return t.is_date() || t.id() == TypeId::Timestamp; };
+  const bool numbers = IsNumeric(value.type) && IsNumeric(type), integers = value.type.integer_bits() && type.integer_bits();
+  if (integers && value.type != type) {
+    NarrowComparisonLiterals({LitNull(type), type}, {&value, 1});
+    return find(value.expr);  // Integers of any width can be compared.
+  }
+  // As in DuckDB, 0.1 is a FLOAT among those.
+  const bool as_float = type == Type::Float32 && !value.type.is_floating();
+  if (as_float || (!numbers && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
+    return find(CoerceTo(st, std::move(value), type, pos).expr);
+  const auto own = numbers && type.id() == TypeId::Decimal128 ? IntegerOperandAsDecimal(value).value_or(value.type) : value.type;
+  // Not for points in time: finer units reach less far, so that not every date is a timestamp in nanoseconds.
+  const auto common = own != type && DecimalCommonFits(own, type) ? CommonSqlType(own, type, pos) : own;
+  if (own == type || (numbers && common == type)) return find(CoerceTo(st, std::move(value), type, pos).expr);
+  value = FoldConstantVal(st, std::move(value));
+  const auto kind = [](const Expr& e) { return detail::ExprAccess::Get(e).op; };
+  auto same = CastTo(st, value, type, pos, true);  // Also an error if there is no such cast.
+  if (kind(value.expr) == detail::Op::TypedNull) return unknown();
+  // Each row decides whether the value has an equal of the other type. For a constant that is known now.
+  if (kind(value.expr) != detail::Op::Literal) return detail::ExprAccess::FindValue(op, in, value.expr);
+  same.expr = IfElse(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr), same.expr, LitNull(type));
+  same = FoldConstantVal(st, std::move(same));
+  if (kind(same.expr) == detail::Op::Literal) return find(same.expr);
+  // A decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
+  if (type.id() == TypeId::Decimal128) return detail::ExprAccess::FindValue(op, in, value.expr);
+  return list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
 }
 
 namespace {
@@ -2423,9 +2474,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       return {Lit(ast.flag), Type::Boolean, false, &ast};
 
     case ExprKind::Number: return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
-      if (!ast.flag) {
-        return {Lit(ParseSqlInt64(ast.text, ast.pos)), Type::Int64, false, &ast};
-      }
+      if (!ast.flag) return WholeNumber(ast.text, ast);
       if (ast.flag2) {
         // Fixed-point decimal literal (e.g. 0.06, 100.00, 0.0001000000).
         auto expr = LitDecimal(ast.text);
@@ -2490,9 +2539,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (ast.text == "-") {
         // Handle -9223372036854775808 (INT64_MIN) and negative decimal literals directly.
-        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) {
-          return {Lit(ParseSqlInt64("-" + ast.args[0].text, ast.pos)), Type::Int64, false, &ast};
-        }
+        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) return WholeNumber("-" + ast.args[0].text, ast);
         if (ast.args[0].kind == ExprKind::Number && ast.args[0].flag && ast.args[0].flag2) {
           auto expr = LitDecimal("-" + ast.args[0].text);
           const Type t = detail::ExprAccess::Get(expr).type;
@@ -2645,6 +2692,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
+        NarrowComparisonLiterals(l, r);
         auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
         return {detail::ExprAccess::IsDistinctFrom(std::move(lu.expr), std::move(ru.expr),
                                                    op == "is_not_distinct_from"),
@@ -2771,8 +2819,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }();
       // Comparisons
       if (auto compared = CompareTicks(st, op, l, r, ast.pos)) return {std::move(*compared), Type::Boolean, false, nullptr};
-      if (IsSqlIntegerLiteral(l.literal_ast)) NarrowComparisonLiterals(r, {&l, 1});
-      else NarrowComparisonLiterals(l, {&r, 1});
+      NarrowComparisonLiterals(l, r);
       auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
       if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
       if (op == "!=") return {lu.expr.NotEqual(ru.expr), Type::Boolean, false, nullptr};
@@ -2847,6 +2894,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       for (auto& op : ops) {
         if (!anchor) {
           op = DefaultUntypedNull(st, std::move(op), common);
+        } else if (const auto own = common.id() == TypeId::Decimal128 && !op.is_untyped_null ? IntegerOperandAsDecimal(op) : std::nullopt) {
+          // 10 in 1 BETWEEN 10 AND 2.5, which met only the 1 so far. It has more digits than that.
+          op = CoerceTo(st, std::move(op), *own, ast.pos);
         } else if (op.is_untyped_null || op.type.id() != TypeId::Decimal128 || common.id() != TypeId::Decimal128) {
           op = CoerceTo(st, std::move(op), common, ast.pos);
         }
@@ -3103,11 +3153,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        if (key.is_untyped_null) {
-          return {container.expr.MapGet(std::nullopt), container.type.item_field().type, false, nullptr};
-        }
-        key = CoerceTo(st, std::move(key), kt, ast.args[1].pos);
-        return {container.expr.MapGet(std::move(key.expr)), container.type.item_field().type, false, nullptr};
+        return {FindIn(st, detail::Op::MapGet, container.expr, std::move(key), kt, ast.args[1].pos), container.type.item_field().type, false, nullptr};
       }
       if (container.type.id() == TypeId::kStruct) {
         const auto& name = ast.args[1];
@@ -3268,8 +3314,37 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
           b = CoerceTo(st, std::move(b), *expected_type, ast.args[1].pos);
         }
-        auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
-        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
+        if (a.is_untyped_null || b.is_untyped_null) {
+          auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
+          return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
+        }
+        // The result is the first argument as it was, also if the comparison needs another type. It stands only once in
+        // the expression, because one inside of the other would make that grow by powers.
+        const auto keep = [&](Expr value) -> BoundVal { return {std::move(value), a.type, false, nullptr}; };
+        NarrowComparisonLiterals(a, {&b, 1});
+        if (a.type == b.type) return keep(NullIf(a.expr, b.expr));
+        if (IsQuotedStringLiteral(a)) {
+          const auto [au, bu] = UnifyPair(st, a, std::move(b), ast.pos);
+          return keep(IfElse(au.expr.Equal(bu.expr), LitNull(a.type), a.expr));
+        }
+        const bool fits = DecimalCommonFits(a.type, b.type);
+        const auto common = IsQuotedStringLiteral(b) ? a.type : fits ? CommonSqlType(a.type, b.type, ast.pos) : b.type;
+        // A constant takes the first type if a value of that type equals it. 2.5 is not equal to any INTEGER, so the first
+        // argument stays. Numbers beside a DOUBLE are compared as DOUBLE, which can round them.
+        const bool exact = !a.type.is_floating() && !b.type.is_floating();
+        if (exact && !IsQuotedStringLiteral(b) && detail::ExprAccess::Get(b.expr).op == detail::Op::Literal) {
+          const auto constant = FoldConstantVal(st, CastTo(st, b, a.type, ast.pos, true));
+          const auto back = CastTo(st, constant, b.type, ast.pos, true);
+          // But a decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
+          const bool too_large = a.type.id() == TypeId::Decimal128 && detail::ExprAccess::Get(constant.expr).op == detail::Op::TypedNull;
+          const auto same = too_large ? std::nullopt : TryFoldConstant(st.session, back.expr.Equal(b.expr), Type::Boolean);
+          if (same) {
+            const auto& equal = detail::ExprAccess::Get(*same);
+            return keep(equal.op == detail::Op::Literal && equal.value ? NullIf(a.expr, constant.expr) : a.expr);
+          }
+        }
+        if (common == a.type) return keep(NullIf(a.expr, CoerceTo(st, std::move(b), a.type, ast.pos).expr));
+        return keep(detail::ExprAccess::NullIfEqual(a.expr, std::move(b.expr)));
       }();
       if (fn == "if" || fn == "iff") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3) Fail(ast.pos, (fn == "if" ? "IF" : "IFF") + std::string(" requires 3 arguments"));
@@ -3771,9 +3846,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
         const Type et = l.type.value_field().type;
         auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, et);
-        if (needle.is_untyped_null) return {l.expr.ListContains(std::nullopt), Type::Boolean, false, nullptr};
-        needle = CoerceTo(st, std::move(needle), et, ast.args[1].pos);
-        return {l.expr.ListContains(std::move(needle.expr)), Type::Boolean, false, nullptr};
+        return {FindIn(st, detail::Op::ListContains, l.expr, std::move(needle), et, ast.args[1].pos), Type::Boolean, false, nullptr};
       }();
       if (fn == "map_keys") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
@@ -3793,9 +3866,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        if (k.is_untyped_null) return {m.expr.MapGet(std::nullopt), m.type.item_field().type, false, nullptr};
-        k = CoerceTo(st, std::move(k), kt, ast.args[1].pos);
-        return {m.expr.MapGet(std::move(k.expr)), m.type.item_field().type, false, nullptr};
+        return {FindIn(st, detail::Op::MapGet, m.expr, std::move(k), kt, ast.args[1].pos), m.type.item_field().type, false, nullptr};
       }();
 
       if (fn == "grouping") {

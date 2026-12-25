@@ -63,6 +63,13 @@ if(QUIXOTE_DEVELOPER_MODE)
     cmake_path(GET QUIXOTE_MOLD PARENT_PATH quixote_mold_directory)
     add_link_options("-B${quixote_mold_directory}" "-fuse-ld=mold")
   endif()
+  # Every test program would hold a copy of the debug sections of all libraries, 130 to 200 MB each. The object files
+  # keep them. The sanitizer preset is a Debug build and needs line numbers in its reports.
+  option(QUIXOTE_LINK_DEBUG_INFO "Keep debug sections in the programs of development builds on Linux" OFF)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT QUIXOTE_LINK_DEBUG_INFO)
+    set(quixote_is_program "$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>")
+    add_link_options("$<$<AND:$<CONFIG:RelWithDebInfo>,${quixote_is_program}>:-Wl,--strip-debug>")
+  endif()
   find_program(QUIXOTE_UV NAMES uv REQUIRED)
   set(QUIXOTE_WORKSPACE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
     "Checkout containing the shared build directory")

@@ -194,6 +194,9 @@ void SameAsSum() {
       {"SELECT g, @(CAST('1' || CASE WHEN x > 0 THEN '' ELSE 'z' END AS BIGINT)) FILTER (WHERE x > 0) FROM t GROUP BY g"},
       {"SELECT g, @(x) FROM t GROUP BY g HAVING @(x) > 100 ORDER BY @(x) DESC, g LIMIT 7", true},
       {"SELECT g, @(x), length(list(x)), median(x) FROM t GROUP BY g"},
+      {"SELECT g, @(x), struct_extract(min(struct_pack(a := x, b := id)), 'b'), struct_extract(max(struct_pack(a := id, b := x)), 'b') FROM t GROUP BY g"},
+      {"SELECT @(x), struct_extract(max(struct_pack(a := g, b := id)), 'b') + 1, count(x) FROM t"},
+      {"SELECT @(x + 1), struct_extract(min(struct_pack(a := id)), 'a') FROM t GROUP BY struct_pack(a := g), id % 2"},
       {"SELECT g % 3, id % 2, @(x) FROM t GROUP BY ROLLUP (g % 3, id % 2)"},
       {"SELECT g % 3, id % 2, @(x), grouping(g % 3) FROM t GROUP BY GROUPING SETS ((1), (2), ())"},
       {"SELECT @(x) FROM t"},
@@ -759,7 +762,7 @@ void Names() {
   Fixture f;
   const auto add = [&](const std::string& name) { f.session.RegisterAggregate(name, Summing(f.host)); };
   const auto scalar = [&](const std::string& name) {
-    f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] { return std::shared_ptr<FunctionEvaluator>(); });
+    f.session.RegisterFunction(name, {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::shared_ptr<FunctionEvaluator>(); }});
   };
   CHECK(Has(ErrorOf([&] { add("sum"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("abs"); }, ErrorCode::Invalid), "built-in function with that name"));
