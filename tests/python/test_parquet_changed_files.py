@@ -57,9 +57,19 @@ def rewrite_and_reset_the_time(path):
     assert path.stat().st_mtime_ns == before.st_mtime_ns
 
 
+def damage_the_end(path):
+    before = path.stat()
+    let_time_pass(path)
+    with open(path, "r+b") as file:
+        file.seek(-4, os.SEEK_END)
+        file.write(b"none")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
 CHANGES = {
     "in_place": (rewrite_in_place, CHANGED),
     "in_place_with_its_old_time": (rewrite_and_reset_the_time, CHANGED),
+    "damaged_end": (damage_the_end, CHANGED),
     "renamed_over": (replace, CHANGED),
     "shorter": (shorten, CHANGED),
     "deleted": (os.unlink, "No such file|cannot find"),
@@ -242,6 +252,15 @@ def test_files_that_get_another_name_or_mode_while_a_query_reads_them(tmp_path, 
 
 
 if sys.platform != "win32":
+    def test_a_named_pipe_in_place_of_the_file_is_not_opened(tmp_path, session):
+        """Opening it would wait for somebody who writes to it."""
+        (path,) = make_files(tmp_path, 1)
+        scan = session.scan_parquet(path)
+        path.unlink()
+        os.mkfifo(path)
+        with pytest.raises(OSError, match=CHANGED):
+            scan.collect()
+
     def test_a_file_replaced_while_it_is_read_keeps_its_old_rows(tmp_path, session):
         path, other = tmp_path / "a", tmp_path / "b"
         many_groups(path, 1)

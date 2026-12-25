@@ -272,18 +272,23 @@ class LocalFile final : public VectoredFile {
 };
 #endif
 
+// Whether nothing at all is different. Fails if it is more than the time of change.
+bool Untouched(LocalFile::Version now, const LocalFile::Version& planned) {
+  if (now == planned) return true;
+  now.changed = planned.changed;
+  if (now != planned) FileChanged();
+  return false;
+}
+
 // Fails unless this is the file that was planned. Its time of change also moves with a new hard link, other permissions
 // or another owner. If nothing else is different, the footer decides: with the same one, a new plan would be the same.
 void CheckFile(const LocalFile& file, const LocalFile::Version& planned, const FooterColumns& footer) {
-  if (file.version() == planned) return;
-  auto version = file.version();
-  version.changed = planned.changed;
-  if (version != planned || !footer.IsFooterOf(file)) FileChanged();
+  if (!Untouched(file.version(), planned) && !footer.IsFooterOf(file)) FileChanged();
 }
 
-// Whether the path still leads to that file.
+// Whether the path still leads to that file. Anything else there is not opened: a named pipe would wait for its writer.
 void CheckPath(const std::string& path, const LocalFile::Version& planned, const FooterColumns& footer) {
-  if (LocalFile::VersionAt(path) != planned) CheckFile(LocalFile(path), planned, footer);
+  if (!Untouched(LocalFile::VersionAt(path), planned)) CheckFile(LocalFile(path), planned, footer);
 }
 
 class Plan;

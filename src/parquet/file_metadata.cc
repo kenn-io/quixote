@@ -1824,8 +1824,15 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
 }
 
 bool FooterColumns::IsFooterOf(const File& file) const {
-  const auto now = FooterReader(1).Read(file);
-  return now.length == footer_bytes_ && !std::memcmp(now.bytes.get(), footer_.get(), footer_bytes_);
+  // Behind it come its length and the magic number.
+  std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
+  for (int i = 0; i < 4; ++i) trailer[i] = static_cast<uint8_t>(footer_bytes_ >> (8 * i));
+  const auto size = footer_bytes_ + trailer.size();
+  if (static_cast<uint64_t>(file.size()) < size) return false;
+  const auto end = std::make_unique_for_overwrite<uint8_t[]>(size);
+  file.Read(file.size() - static_cast<int64_t>(size), std::as_writable_bytes(std::span(end.get(), size)));
+  return !std::memcmp(end.get(), footer_.get(), footer_bytes_) &&
+         !std::memcmp(end.get() + footer_bytes_, trailer.data(), trailer.size());
 }
 
 FooterColumns::~FooterColumns() {

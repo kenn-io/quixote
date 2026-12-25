@@ -69,7 +69,7 @@ class FooterColumns {
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
-  // Reads the footer of the file again and compares every byte.
+  // Whether the file ends with this footer, byte for byte.
   bool IsFooterOf(const File&) const;
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
