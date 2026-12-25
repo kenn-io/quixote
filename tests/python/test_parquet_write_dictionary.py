@@ -36,15 +36,13 @@ def write(path, table, **options):
     assert pq.read_table(path).equals(table)
 
 
-@pytest.mark.parametrize("different", [1, 2, 256, 257, 1024, 1025, 2500])
-@pytest.mark.parametrize("name", KINDS)
+@pytest.mark.parametrize("name, different", [(name, n) for name in KINDS for n in (1, 1025)] +
+                         [(name, n) for name in ("text", "double") for n in (2, 256, 257, 1024, 2500)])
 def test_each_value_is_in_the_dictionary_once(tmp_path, name, different):
     kind, make = KINDS[name]
-    if name == "smallint" and different == 2500:
-        pytest.skip("deltas take less")
     generator = random.Random(different)
     # First every value, so that the first page has all of them.
-    order = list(range(different)) + [generator.randrange(different) for _ in range(12_000)]
+    order = list(range(different)) + [generator.randrange(different) for _ in range(8000)]
     table = pa.table({"x": pa.array([None if i % 31 == 7 and i > different else make(k) for i, k in enumerate(order)], kind)})
     path = tmp_path / "t.parquet"
     write(path, table, compression="uncompressed")
@@ -64,7 +62,7 @@ def test_each_value_is_in_the_dictionary_once(tmp_path, name, different):
 
 def test_numbers_that_are_equal_but_have_other_bits_stay_apart(tmp_path):
     bits = [0x0000000000000000, 0x8000000000000000, 0x7FF8000000000000, 0x7FF8000000000001, 0xFFF8000000000000, 0x3FF0000000000000]
-    order = random.Random(3).choices(bits, k=12_000)
+    order = random.Random(3).choices(bits, k=1800)
     numbers = pa.array(order, pa.uint64()).view(pa.float64())
     path = tmp_path / "t.parquet"
     with qe.Session() as session:

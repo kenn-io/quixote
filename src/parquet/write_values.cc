@@ -133,8 +133,9 @@ bool TryDictionary(std::span<const std::string_view> values, bool first_page,
   const size_t lane = plain.empty() ? 0 : plain.size() / values.size();
   if (!first_page && MostNumbersSize(values.size(), dict->size()) >= limit) return false;
   std::pmr::vector<uint32_t> numbers(values.size(), resource);
-  for (size_t begin = 0; begin < values.size(); begin += kBatch) {
-    const auto count = std::min(kBatch, values.size() - begin);
+  // Many dictionaries lose with their first few values, so the first batches are small.
+  for (size_t begin = 0, count, step = 16; begin < values.size(); begin += count, step = std::min(4 * step, kBatch)) {
+    count = std::min(step, values.size() - begin);
     if (!NumberValues(values.subspan(begin, count), plain.subspan(begin * lane, count * lane), first_page, *dict,
                       std::span(numbers).subspan(begin, count)))
       return false;
