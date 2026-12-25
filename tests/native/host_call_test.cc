@@ -366,6 +366,38 @@ void ACleanupComesBeforeThoseOfOthers() {
   CHECK(caller == destroyer);
 }
 
+// After a call that fails, its thread runs the cancel hook and then the cleanup. In between, the only CPU worker ends one
+// task after the other, and each time it looks for a cleanup.
+void ACallThatFailsCleansUpItself() {
+  auto runtime = MakeTestRuntime({1, 1, 64 * MiB});
+  Session other(runtime, 16 * MiB);
+  const auto small = [&] {
+    detail::RuntimeAccess::Start(other, [](detail::QueryState&, std::size_t) { return detail::InvokeResult::Finished; })->Wait();
+  };
+  std::atomic<bool> stop{false};
+  std::thread busy([&] { while (!stop) small(); });
+  int elsewhere = 0;
+  for (int i = 0; i < 500; ++i) {
+    ControlledCall call;
+    std::thread::id caller, destroyer;
+    std::optional<Session> session(std::in_place, runtime, 16 * MiB);
+    auto stream = session->FromSource(std::make_shared<Ending>([&] {
+      caller = std::this_thread::get_id();
+      call();
+      throw EngineError(ErrorCode::Type, "the read failed");
+    }, [&] { destroyer = std::this_thread::get_id(); })).Stream();
+    call.entered.wait();
+    small();  // The step that made the call is over then.
+    call.release.count_down();
+    CHECK(Fails([&] { (void)stream.Next(); }).code() == ErrorCode::Type);
+    session.reset();  // The query is over after that.
+    elsewhere += caller != destroyer;
+  }
+  stop = true;
+  busy.join();
+  CHECK(elsewhere == 0);
+}
+
 // Runs `body` when the thread that called Set() ends, in the destructor of a thread-local object of the host.
 struct AtThreadEnd {
   ~AtThreadEnd() { if (body) body(); }
@@ -564,6 +596,7 @@ int main(int count, char** names) {
       {"union", ALongUnionOfSources},
       {"cleanup", ACleanupThatWaitsKeepsOnlyItsThread},
       {"order", ACleanupComesBeforeThoseOfOthers},
+      {"fails", ACallThatFailsCleansUpItself},
       {"thread_local", ThreadLocalObjectsOfTheHost},
 #ifndef _WIN32
       {"fork", AForkedChildEnds},
