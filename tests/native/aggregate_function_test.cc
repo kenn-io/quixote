@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "array_fixture.h"
+#include "batches_source.h"
 #include "host_aggregate.h"
 #include "query.h"
 #include "quixote/aggregate_function.h"
@@ -130,11 +131,11 @@ Rows Read(const Table& table, bool ordered) {
   return rows;
 }
 
-// Rows in uneven batches. `g` has 97 values and some nulls, `x` is null in every fifth row, and all rows of the
-// groups 5 and 6 have no value.
-Table Input(int64_t rows) {
+// Six thousand rows, or `rows` in batches of `batch`. `g` has 97 values and some nulls, `x` is null in every fifth row,
+// and all rows of the groups 5 and 6 have no value.
+Table Input(int64_t rows = 6000, int64_t batch = 0) {
   std::vector<Batch> batches;
-  for (int64_t begin = 0, size = 1; begin < rows; begin += size, size = size * 3 % 1000 + 1) {
+  for (int64_t begin = 0, size = batch ? batch : 1; begin < rows; begin += size, size = batch ? batch : size * 3 % 1000 + 1) {
     std::vector<Cells> columns(3);
     for (int64_t id = begin; id < std::min(rows, begin + size); ++id) {
       const Cell g = id % 31 == 0 ? Cell{} : Cell{id * 7 % 97};
@@ -150,10 +151,8 @@ Table Input(int64_t rows) {
 struct Fixture {
   explicit Fixture(uint64_t memory = 64 << 20, size_t threads = 4)
       : runtime(MakeTestRuntime({threads, 2, 4 * memory})), session(runtime, memory) {
-    // A scan uses one thread for each 32,768 rows, so it takes `many` until four of them work.
-    static const Table few = Input(6000), many = Input(100000);
-    session.RegisterTable("t", few);
-    session.RegisterTable("many", many);
+    static const Table input = Input();
+    session.RegisterTable("t", input);
     session.RegisterTable("none", Table::FromBatches(kInput, {}));
     session.RegisterAggregate("acme_sum", Summing(host));
   }
@@ -213,9 +212,13 @@ void SameAsSum() {
       // Without GROUP BY and rows, every other aggregate but count() is null, also for a column that never is.
       {"SELECT @(x), min(id), any_value(id), any_value(7) IS NULL, first(id ORDER BY g) FROM none"},
       {"SELECT @(x) FROM t WHERE false HAVING any_value(id) IS NULL"},
+      // count() does not compute these products, which do not fit.
+      {"SELECT @(id), count(d * d), count(x) FROM (SELECT id, x, CAST('100000000000000000000' AS DECIMAL(38,0)) + x AS d FROM t)"},
+      {"SELECT g, count(d * d), @(id), count(d * d) + count(x) FROM (SELECT id, g, x, CASE WHEN x > 0 THEN CAST('100000000000000000000' AS DECIMAL(38,0)) END AS d FROM t) GROUP BY g"},
       // The modulo fails for one row, which nothing here looks at.
       {"SELECT @(r) FILTER (WHERE id > 17), max(CASE WHEN id > 17 THEN r END) FROM (SELECT id, 100 % (id - 17) AS r FROM t)"},
       {"SELECT CASE WHEN id > 17 THEN r END, @(id) FROM (SELECT id, 100 % (id - 17) AS r FROM t) GROUP BY 1"},
+      {"SELECT @(id), count(CASE WHEN id > 17 THEN r END), count(r) FILTER (WHERE id > 17) FROM (SELECT id, 100 % (id - 17) AS r FROM t)"},
       {"SELECT @(id), length(list(r) FILTER (WHERE id > 17)) FROM (SELECT id, 100 % (id - 17) AS r FROM t)"},
   };
   // Each subquery doubles a column. From some depth on, the planner computes it in a step of its own, because an
@@ -244,39 +247,44 @@ void SameAsSum() {
   f.CheckEmpty();
 }
 
-// Whether several threads group rows depends on the machine. So here no thread goes on with its second batch
-// before another one has had its first. (Not with the first: a thread wakes the others only after that.) The
-// table `many` has several batches, and an update gets a whole one.
+// Whether several threads group rows depends on the machine. So here an update waits until another thread is in one
+// at the same time. Then two contexts have rows, since each runs on one thread at a time. The rows come from a source,
+// because a small table is read by one context. Fewer than 2,048 rows in a batch would be joined with the next ones.
 struct TwoThreads {
-  explicit TwoThreads(int calls_per_batch) : calls(calls_per_batch) {}
+  explicit TwoThreads(Fixture& f) { Register(f); }
+  // The table `many`, for one query.
+  static void Register(Fixture& f) {
+    static const Table rows = Input(6 * 2048, 2048);
+    f.session.RegisterQuery("many", f.session.FromSource(std::make_shared<BatchesSource>(rows)));
+  }
   void Updating() {
     std::unique_lock lock(mutex);
-    const bool second = ++updates[std::this_thread::get_id()] == calls + 1;
-    while (second && updates.size() < 2 && !ended) {
-      lock.unlock();
-      std::this_thread::yield();
-      lock.lock();
-    }
+    met |= ++inside == 2;
+    changed.notify_all();
+    changed.wait(lock, [&] { return met || ended; });
+    --inside;
   }
   // The query fails, so nobody else may come.
   void End() {
     std::lock_guard lock(mutex);
     ended = true;
+    changed.notify_all();
   }
-  const int calls;
   std::mutex mutex;
-  std::map<std::thread::id, int> updates;
-  bool ended = false;
+  std::condition_variable changed;
+  int inside = 0;
+  bool met = false, ended = false;
 };
 
 void StatesAreMerged() {
   for (const int pairs : {1, -1}) {
     Fixture f;
-    TwoThreads threads(1);
+    TwoThreads threads(f);
     detail::host_group_settings = {.merge_in_pairs = pairs};
     f.host.on_call = [&](const std::string& name) { if (name == "update") threads.Updating(); };
     const std::string rest = ", count(x), length(min('text ' || x)), length(list(id)) FROM many GROUP BY g";
     const auto expected = Read(f.Run("SELECT g, sum(x)" + rest), false);
+    TwoThreads::Register(f);
     CHECK(Read(f.Run("SELECT g, acme_sum(x)" + rest), false) == expected);
     CHECK(f.host.merges > 0);
     CHECK((f.host.largest_merge > 1) == (pairs < 0));
@@ -326,7 +334,7 @@ void ErrorsOfTheHost() {
     for (const int after : {0, 1, 5}) {
       for (const int pairs : {1, -1}) {
         Fixture f;
-        TwoThreads threads(2);
+        TwoThreads threads(f);
         detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = pairs};
         std::atomic<int> calls{0};
         f.host.on_call = [&](const std::string& name) {
@@ -374,7 +382,7 @@ void CancelInEachCall() {
   for (const std::string where : {"create", "update", "merge", "finish"}) {
     for (const int pairs : {1, -1}) {
       Fixture f;
-      TwoThreads threads(1);
+      TwoThreads threads(f);
       detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = pairs};
       std::atomic<bool> reached{false};
       f.host.on_call = [&](const std::string& name) {
@@ -401,12 +409,12 @@ void StopsEarly() {
   CHECK(f.host.finishes < 6000);
 }
 
-// Three large batches, and then an end that waits for `before_end`.
+// Three batches, and then an end that waits for `before_end`.
 struct LateEnd : BatchSource {
   explicit LateEnd(std::function<void()> before_end) : before_end(std::move(before_end)) {}
   const Schema& schema() const override { return kResult; }
   std::optional<Batch> Next() override {
-    if (batches++ < 3) return FixtureBatch(kResult, {Cells(32768, 1)});
+    if (batches++ < 3) return FixtureBatch(kResult, {Cells(2048, 1)});
     before_end();
     return {};
   }
@@ -418,38 +426,38 @@ struct LateEnd : BatchSource {
 // A cancel stops a thread that makes the states of a group, so the second call has none. Another thread has seen
 // before that the query goes on. When it finds that all rows are read, it must not merge what is missing.
 void CancelBeforeTheMerge() {
-  // One thread can also get all batches, and which of the two comes first in the merge differs from run to run.
-  int reached = 0;
-  for (int attempt = 0; attempt < 200 && reached < 10; ++attempt) {
+  // Which of the two contexts comes first in the merge differs from run to run.
+  for (int run = 0; run < 10; ++run) {
     Fixture f;
-    detail::host_group_settings = {.merge_in_pairs = attempt % 5 ? 1 : -1};
+    detail::host_group_settings = {.merge_in_pairs = run % 5 ? 1 : -1};
     std::mutex mutex;
     std::condition_variable changed;
     std::thread::id first, second;
-    int updates = 0;  // Two for each batch.
     bool held = false, cancelled = false;
+    const auto second_is_there = [&] { return second != std::thread::id{}; };
     f.session.RegisterQuery("source", f.session.FromSource(std::make_shared<LateEnd>([&] {
       std::unique_lock lock(mutex);
-      changed.wait(lock, [&] { return second != std::thread::id{} || updates == 6; });
+      changed.wait(lock, second_is_there);
     })));
     const std::function<void(std::string_view)> on_visit = [&](std::string_view what) {
       std::unique_lock lock(mutex);
-      const auto self = std::this_thread::get_id();
-      if (what == "last" && !held && second != std::thread::id{}) {
+      if (what == "last" && !held && second_is_there()) {
         held = true;
         changed.notify_all();
         changed.wait(lock, [&] { return cancelled; });
       }
-      if (what == "out" && self == second && held) cancelled = true;
+      if (what == "out" && std::this_thread::get_id() == second && held) cancelled = true;
       changed.notify_all();
     };
     detail::host_group_settings.on_visit = &on_visit;
     f.host.on_call = [&](const std::string& name) {
+      if (name != "create") return;
       std::unique_lock lock(mutex);
       const auto self = std::this_thread::get_id();
-      if (name == "update" && ++updates == 6) changed.notify_all();
-      if (name == "create" && first == std::thread::id{}) first = self;
-      if (name == "create" && self != first && second == std::thread::id{}) {
+      if (first == std::thread::id{}) {
+        first = self;
+        changed.wait(lock, second_is_there);
+      } else if (self != first && !second_is_there()) {
         second = self;
         changed.notify_all();
         changed.wait(lock, [&] { return held; });
@@ -457,18 +465,11 @@ void CancelBeforeTheMerge() {
         f.session.Cancel();
       }
     };
-    const auto run = [&] { (void)f.Run("SELECT acme_sum(result), acme_sum(result + 1) FROM source", 2); };
-    try {
-      run();
-      CHECK(second == std::thread::id{});
-    } catch (const EngineError& error) {
-      CHECK(error.code() == ErrorCode::Cancelled && cancelled);
-      ++reached;
-    }
+    (void)ErrorOf([&] { (void)f.Run("SELECT acme_sum(result), acme_sum(result + 1) FROM source", 2); }, ErrorCode::Cancelled);
+    CHECK(cancelled);
     f.host.on_call = {};
     f.CheckEmpty();
   }
-  CHECK(reached > 0);
 }
 
 // After a cancel, the host is not asked for the results of the next aggregate, nor for thousands of states.

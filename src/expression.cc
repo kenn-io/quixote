@@ -2770,7 +2770,12 @@ BoundPlan BindHostGroups(const BoundPlan& input, const std::vector<Expr>& keys, 
   for (auto& key : step->groups.keys) key = column(key);
   for (auto& value : step->groups.values) {
     auto reduction = std::make_shared<BoundExpr>(*value);
-    reduction->left = operand(reduction->left);
+    // count() only asks whether there is a value. The grouping can tell that for some expressions without computing
+    // them, and then a value that does not fit is no error. So it gets the expression here too, and its columns.
+    if (value->op == Op::Count)
+      reduction->left = RemapColumns(value->left, [&](const std::shared_ptr<const BoundExpr>& expr) { return column(expr)->column; });
+    else
+      reduction->left = operand(reduction->left);
     reduction->right = operand(reduction->right);
     reduction->otherwise = operand(reduction->otherwise);
     for (auto& field : reduction->fields) field = operand(field);

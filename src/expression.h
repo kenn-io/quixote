@@ -377,6 +377,7 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
 // What a column of a subquery is computed from can occur many times in an expression that uses the
 // column. These are one node, and stay one in the copy: `copies` has those that anybody else holds.
 using ExprCopies = std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>>;
+// `map` gets the number of a column, or the whole node if it takes that, and returns the new number.
 template <typename Map>
 std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map,
                                               ExprCopies& copies) {
@@ -385,7 +386,10 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   const bool shared = expr.use_count() > 1;
   if (shared) if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
   auto copy = std::make_shared<BoundExpr>(*expr);
-  if (expr->op == Op::Column) copy->column = map(expr->column);
+  if (expr->op == Op::Column) {
+    if constexpr (std::is_invocable_v<const Map&, decltype(expr)>) copy->column = map(expr);
+    else copy->column = map(expr->column);
+  }
   copy->left = RemapColumns(expr->left, map, copies);
   copy->right = RemapColumns(expr->right, map, copies);
   copy->otherwise = RemapColumns(expr->otherwise, map, copies);
