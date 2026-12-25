@@ -182,6 +182,8 @@ class ScanPlan {
   virtual void ProjectCodedText(const BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
+  // How many row groups of files that the application reads can have a row for `predicates`, but at most `most`.
+  virtual size_t HostGroups(std::span<const std::shared_ptr<const BoundExpr>> /*predicates*/, size_t /*most*/) const { return 0; }
   // Total row count from metadata when known without reading data.
   virtual std::optional<uint64_t> EstimatedRows() const { return {}; }
   // The most that one context holds of its input while it reads these columns,

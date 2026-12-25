@@ -32,7 +32,13 @@ all the same, so that it can hand on finished rows. `State::Next` therefore look
 branch of a `UNION ALL` that a `LIMIT` ends. So it holds the stage (`ScanOwner`).
 A stage cancels the token of its reads when its own `LIMIT` has enough rows, when a later
 stage stops it and when the query ends. What the application throws after that counts
-for nothing. A footer is read while a query is planned, on the thread that plans it and on waiting
+for nothing. A context that waits for the application holds no thread. With one context for each CPU
+thread, a slow store would mostly have nothing to do. So a query that reads such files gets
+up to 32 contexts (`InputContexts`), but no more than there are row groups to read
+(`HostReads`), and 32 MiB of its limit for each. A query keeps its usual number if a `LIMIT`
+can stop any part of it early.
+
+A footer is read while a query is planned, on the thread that plans it and on waiting
 threads beside it. A scan that is planned without SQL is an `ActiveStatement` for this, or
 `Session::Cancel()` would not find it.
 

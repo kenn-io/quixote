@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <initializer_list>
 #include <iostream>
 #include <latch>
 #include <memory>
@@ -27,11 +28,13 @@
 #include "iterate.h"
 #include "parquet/file.h"
 #include "parquet_files.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 #include "test_platform.h"
 
 using namespace quixote;
@@ -465,9 +468,9 @@ void OnePlanRunsTwiceAtOnce() {
   const auto expected = Rows(scan->Collect());
   CHECK(expected.size() == 6000);
   next = 0;
-  std::optional<ResultStream> first = scan->Stream(), second;
+  std::optional<ResultStream> first = scan->Stream({.max_contexts = 1}), second;
   executions[0].reads.wait();
-  second = scan->Stream();
+  second = scan->Stream({.max_contexts = 1});
   executions[1].reads.wait();
   scan.reset();
   first.reset();
@@ -826,6 +829,57 @@ void ClosingFollowsAFailedPlan() {
   }
 }
 
+// A query can wait for more row groups than it has threads.
+void MoreReadsThanThreads() {
+  constexpr int kFiles = 40;
+  const auto runtime = MakeTestRuntime({1, 1, 4096 * MiB});
+  Session session(runtime, 2048 * MiB);
+  struct Requests {
+    std::atomic<bool> planned{false};
+    std::atomic<int> running{0}, most{0}, all{0};
+    std::latch* together = nullptr;  // As many as it says wait for each other.
+    void operator()() {
+      if (!planned) return;
+      const auto now = ++running;
+      for (auto seen = most.load(); seen < now && !most.compare_exchange_weak(seen, now);) {}
+      if (++all <= 32 && together) together->arrive_and_wait();
+      --running;
+    }
+  } requests;
+  std::vector<ParquetFile> files;
+  for (int i = 0; i < kFiles; ++i)
+    files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[i % 2], [&](const CancelToken&) { requests(); })});
+  session.RegisterQuery("t", ScanParquet(session, files));
+  requests.planned = true;
+  const auto most = [&](const char* sql, const ExecutionOptions& options = {}) {
+    requests.most = requests.all = 0;
+    (void)session.Sql(sql).Collect(options);
+    return requests.most.load();
+  };
+  std::latch together(32);
+  requests.together = &together;
+  CHECK(most("SELECT sum(id), count(*) FROM t") == 32);
+  requests.together = nullptr;
+  // What the caller says counts, and so does the memory limit: 32 MiB for each.
+  CHECK(most("SELECT sum(id) FROM t", {.max_contexts = 1}) == 1);
+  CHECK(most("SELECT sum(id) FROM t", {.memory_limit = 100 * MiB}) <= 3);
+  // A LIMIT needs few rows, wherever it is.
+  for (const auto* sql : {"SELECT id FROM t LIMIT 3", "SELECT sum(id) FROM (SELECT id FROM t LIMIT 3)",
+                          "SELECT id FROM t WHERE k < 5 LIMIT 3", "(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1"})
+    CHECK(most(sql) == 1);
+
+  // Only row groups of such files count, and only those that the statistics leave.
+  const auto reads = [&](const Query& query) { return detail::HostReads(detail::QueryAccess::Data(query), 32); };
+  session.RegisterQuery("two", ScanParquet(session, {{.file = files[0].file}, {.file = files[1].file}, InMemory(FilesOfOneGroup()[0])}));
+  session.RegisterQuery("memory", ScanParquet(session, std::vector<ParquetFile>(50, InMemory(FilesOfOneGroup()[0]))));
+  for (const auto& [sql, count] : std::initializer_list<std::pair<const char*, size_t>>{
+           {"SELECT id FROM t", 32}, {"SELECT id FROM t ORDER BY k LIMIT 3", 32}, {"SELECT id FROM t WHERE id < 0", 0},
+           {"SELECT id FROM two", 2}, {"SELECT id FROM two WHERE id < 3000", 1}, {"SELECT sum(id) FROM two WHERE id >= 3000 AND k > 5", 1},
+           {"SELECT id FROM memory", 0}, {"SELECT count(*) FROM memory JOIN two ON memory.id = two.id", 2},
+           {"SELECT id FROM two UNION ALL SELECT id FROM t WHERE id < 3000", 22}, {"SELECT id FROM two UNION ALL (SELECT id FROM memory LIMIT 1)", 0}})
+    if (reads(session.Sql(sql)) != count) throw std::runtime_error(std::string(sql) + ": " + std::to_string(reads(session.Sql(sql))));
+}
+
 void SizesAreChecked() {
   Session session(MakeTestRuntime());
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.file = std::make_shared<Huge>()}}); });
@@ -884,6 +938,7 @@ int main(int count, char** names) {
       {"requests", RangesShareRequests},
       {"row groups", OneRequestForARowGroup},
       {"footers", FootersComeTogether},
+      {"more reads than threads", MoreReadsThanThreads},
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
       {"no rows", NoRowsNeedNoOtherIndex},

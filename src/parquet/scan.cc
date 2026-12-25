@@ -950,6 +950,18 @@ class Plan final : public ScanPlan {
   const Schema& schema() const override { return metadata.schema; }
   const char* ProfileName() const override { return "ParquetScan"; }
   bool ReadsHostFiles() const override { return reads_host_files; }
+  size_t HostGroups(std::span<const std::shared_ptr<const BoundExpr>> predicates, size_t most) const override {
+    if (!reads_host_files) return 0;
+    std::vector<size_t> columns(metadata.schema.fields.size());
+    std::iota(columns.begin(), columns.end(), size_t{0});
+    size_t found = 0;
+    for (size_t g = 0; g < metadata.groups.size() && found < most; ++g) {
+      const auto& group = metadata.groups[g];
+      found += group.rows && IsHostFile(file ? file.get() : bound->parts[group.file_index]->file.get()) &&
+               (predicates.empty() || MayMatch(Layout(group), group, columns, predicates));
+    }
+    return found;
+  }
   // Adds the most that a reader holds for one column of a row group, other than
   // the text it decodes. False if the file does not tell.
   bool AddReader(WorkingBound& bytes, WorkingBound& pages, uint64_t& brotli, const RowGroup& group, size_t c) const {
