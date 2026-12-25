@@ -18,9 +18,8 @@ wasted.
 Late materialization splits the work in two. Phase 1 reads only the columns
 the sort and filters need, plus each row's position in the source, and finds
 the K winners. Phase 2 reads the payload columns for just those positions.
-The research experiment E3 (`docs/development-progress.md`, on the Vortex
-experiments branch) wrote both phases by hand over SF1 `lineitem` (6 M rows, 17
-columns):
+The research experiment E3, on the Vortex experiments branch, wrote both phases
+by hand over SF1 `lineitem` (6 M rows, 17 columns):
 
 - At K=10 it was 8–10× faster than eager top-K on both Parquet and Vortex, on
   Linux and Apple M4. On one thread, the Parquet late plan used about 7.7× less
