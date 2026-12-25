@@ -180,9 +180,7 @@ Caller-owned inputs and expression plans remain outside the execution budget;
 see `memory.md` and `runtime.md` for the accounting scope.
 
 Execution uses portable [batch kernels](kernels.md). The optional
-[Parquet component](parquet.md) feeds the same query pipeline. Performance
-measurements and their scope are recorded in the development ledger separately
-from these API correctness checks.
+[Parquet component](parquet.md) feeds the same query pipeline.
 
 `Query::Limit(uint64_t rows)` keeps the first rows at that point in the plan.
 Filter/Select/GroupBy after it start a new stage, preserving operator order.
