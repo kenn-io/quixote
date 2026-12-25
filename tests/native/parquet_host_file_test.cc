@@ -664,17 +664,25 @@ std::shared_ptr<const Bytes> Pages(const std::string& sql, uint32_t rows, uint32
 
 // What a scan has read ahead is memory that the query can take back. So it needs no more than a scan page by page.
 void ReadingAheadNeedsNoMoreMemory() {
-  const std::pair<std::shared_ptr<const Bytes>, const char*> cases[] = {
+  struct Case {
+    std::shared_ptr<const Bytes> bytes;
+    const char* sql;
+    std::vector<ParquetColumn> columns = {};
+  };
+  const Case cases[] = {
       {Pages("SELECT CAST(range AS DOUBLE) AS d FROM range(150000)", 150'000, 150'000), "SELECT d FROM t"},
       {Pages("SELECT range * 7919 % 1000003 AS a, CAST(range AS DOUBLE) AS b, range * 533 % 1000003 AS c FROM range(100000)", 100'000, 4096),
        "SELECT a, c FROM t"},
       {Pages("SELECT struct_pack(x := range, y := CAST(range AS DOUBLE)) AS s, range AS n FROM range(60000)", 60'000, 4096), "SELECT n, s.y FROM t WHERE n % 3 = 0"},
       // The index keeps the first page away, which is short in the file and long in memory.
       {Pages("SELECT CAST(range AS DOUBLE) AS d FROM range(250001)", 250'001, 250'000, ParquetCompression::Zstd), "SELECT d FROM t WHERE d = 250000.0"},
+      // The same with numbers of four bytes that take hardly any in the file, and eight in the table.
+      {Pages("SELECT CAST(range AS INTEGER) AS n FROM range(250001)", 250'001, 250'000), "SELECT n FROM t WHERE n = 250000",
+       {{.name = "n", .type = Type::Int64}}},
   };
-  for (const auto& [bytes, sql] : cases) {
+  for (const auto& [bytes, sql, columns] : cases) {
     Session session(MakeTestRuntime({1, 1, 256 * MiB}), 64 * MiB);
-    session.RegisterQuery("t", ScanParquet(session, {{.file = std::make_shared<Remote>(bytes)}}));
+    session.RegisterQuery("t", ScanParquet(session, {{.file = std::make_shared<Remote>(bytes)}}, ParquetScanOptions{.columns = columns}));
     const auto fits = [&](Way way, uint64_t limit) {
       const Reads reads_by(way);
       try { return session.Sql(sql).Collect({.memory_limit = limit}).num_rows() > 0; }

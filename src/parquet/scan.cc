@@ -3084,20 +3084,26 @@ void State::RequestCancel() noexcept {
   to_tell.Tell();
 }
 
-// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. They must
-// also fit into a window once they are decoded, because the index can keep a large page away from a query with little
-// memory. A context that has only a part of the group needs the index to find that.
+// Whether all columns of the row group cost less than a look at its index, which would be a request of its own. Their
+// values must also fit into a window, because the index can keep a large page away from a query with little memory. If
+// the file does not say how long its texts are, that takes a full window. A context that has only a part of the group
+// needs the index to find that.
 bool State::SkipsIndex(const Context& context) const {
   if (!context.host || context.split) return false;
   const auto& group = plan_.metadata.groups[context.group];
-  int64_t bytes = 0;
-  const auto most = std::min(HostReadAhead().cheap.load(), WindowBytes(context));
+  const auto& limits = HostReadAhead();
+  const auto room = WindowBytes(context);
+  int64_t bytes = limits.cheap, values = room;  // What is left of both.
   for (const auto c : selected_) {
     if (group.Constant(c)) continue;
     const auto& column = group.Column(c);
-    const auto size = std::max(column.length, column.uncompressed_bytes);
-    if (column.uncompressed_bytes < 0 || size > most - bytes) return false;
-    bytes += size;
+    bytes -= column.length;
+    const bool text = context.layout->schema.fields[c].type.has_byte_offsets();
+    if (text && column.logical_string_bytes < 0 && room < limits.window) return false;
+    const int64_t width = std::max<int64_t>(context.layout->encodings[c].bytes, 1);
+    if (!text && group.rows > room / width) return false;
+    values -= std::max(column.uncompressed_bytes, text ? column.logical_string_bytes : group.rows * width);
+    if (bytes < 0 || values < 0) return false;
   }
   return true;
 }
@@ -3151,8 +3157,8 @@ void State::FetchIndexes(QueryState& query, Context& context, const RowGroup& gr
   std::vector<FileRange> blocks;
   size_t urgent = 0;
   const auto add = [&](IndexBlock block) {
-    const FileRange range{block.offset, block.offset + block.length};
-    if (block.valid(context.layout->footer_start) && block.length <= kLargestIndex && !context.windows->Has(range)) blocks.push_back(range);
+    if (!block.valid(context.layout->footer_start) || block.length > kLargestIndex) return;
+    if (const FileRange range{block.offset, block.offset + block.length}; !context.windows->Has(range)) blocks.push_back(range);
   };
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& indexes = group.Indexes(columns[i]);
