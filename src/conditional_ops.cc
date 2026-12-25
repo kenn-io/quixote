@@ -282,7 +282,8 @@ void Differ(SameBy by, const Type& a_type, const Vector& left, const Lane* a, co
       const auto day = 86'400 * TicksPerSecond((day_first ? b_type : a_type).unit());
       return unless([&](uint64_t i) {
         int64_t start;
-        return !__builtin_mul_overflow(days[i], day, &start) & (start == ticks[i]);
+        const bool reached = !__builtin_mul_overflow(days[i], day, &start);
+        return reached & (start == ticks[i]);
       });
     }
   }
