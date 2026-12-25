@@ -305,8 +305,6 @@ void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
 // that needs a single row has to read it first, and that should not take much longer than reading one page. A limit in
 // bytes would not do: long texts gain most from a dictionary, and their pages are large as well.
 constexpr size_t kMostDictionaryPages = 2;
-// With so few rows, the first page decides without a trial of the codec, which would take longer than the rest.
-constexpr size_t kFewRows = 1000;
 // So many values get a number. Later pages of a larger row group can use the dictionary, but add nothing to it.
 constexpr size_t kMostNumbers = 1 << 20;
 
@@ -341,7 +339,7 @@ class ColumnEncoder {
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
     source_index_ = leaf.root;
     if (!prepared_) {
-      prepared_ = !leaf.children.empty() || !HasDictionary(leaf.type) || rows <= kFewRows ||
+      prepared_ = !leaf.children.empty() || !HasDictionary(leaf.type) || rows <= options.page_rows ||
                   NumberPage(slices, rows, schema.fields[source_index_], options);
       if (!prepared_) return false;
     }
@@ -788,6 +786,10 @@ class ColumnEncoder {
     if (values.empty()) return true;
     const auto lane = values.lane;
     const auto before = numbers_.size();
+    if (!before && lane && !type.is_floating()) {
+      const auto [low, high] = WordBounds(type, values.words);
+      dictionary_->Expect(low, high, lane);
+    }
     numbers_.resize(before + values.size());
     const auto numbers = std::span(numbers_).subspan(before);
     if (lane) plain_bytes_ += values.words.size();
@@ -922,7 +924,7 @@ class ColumnEncoder {
     const auto type = field.type;
     const PageValues values{texts, raw_, WordSize(type)};
     auto encoding = Dictionary;
-    if (rows <= kFewRows) encoding = EncodeDictionaryPage(type, texts, options);
+    if (rows <= options.page_rows) encoding = EncodeDictionaryPage(type, texts, options);  // The only page.
     else {
       BoundPage(type, values);
       if (!UseNumbers(values)) {
@@ -974,7 +976,7 @@ class ColumnEncoder {
     lower_.resize(cut.lower_size);
   }
 
-  // A page of a nested or a very small column. Its dictionary has the values of the first page.
+  // A page of a nested column, or the only one. The dictionary has the values of the first page.
   ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> texts,
                                      const ParquetWriteOptions& options) {
     const PageValues values{texts, raw_, WordSize(type)};

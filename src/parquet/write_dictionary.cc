@@ -12,7 +12,7 @@ constexpr auto kPresent = [] {
 }();
 
 // The table of so many values is in the cache.
-constexpr size_t kCached = 4096;
+constexpr size_t kCached = 1 << 15;
 
 // The table takes the block from the highest bits and seven more after them.
 uint32_t HashWord(int64_t word) {
@@ -45,7 +45,38 @@ template <class Key> const SwissTable::EqualImpl kCompare = Input<Key>::Compare;
 template <class Key> const SwissTable::AppendImpl kAppend = Input<Key>::Append;
 }  // namespace
 
+void WriteDictionary::Expect(Int128 low, Int128 high, size_t lane) {
+  constexpr size_t kMost = 1 << 15;
+  if (high - low >= Int128{kMost}) return;
+  near_.resize(static_cast<size_t>(high - low) + 1);
+  low_ = static_cast<uint64_t>(low);
+  bits_ = lane == 4 ? UINT32_MAX : UINT64_MAX;
+}
+
 bool WriteDictionary::Number(std::span<const int64_t> words, bool add, uint32_t* numbers) {
+  if (near_.empty()) return Look(words, add, numbers);
+  std::array<uint16_t, kBatch> rows;
+  std::array<int64_t, kBatch> others;
+  std::array<uint32_t, kBatch> found;
+  size_t count = 0;
+  for (size_t i = 0; i < words.size(); ++i) {
+    const auto place = Place(words[i]);
+    numbers[i] = place < near_.size() ? near_[place] - 1 : UINT32_MAX;
+    rows[count] = i;
+    count += numbers[i] == UINT32_MAX;
+  }
+  if (!count) return true;
+  for (size_t i = 0; i < count; ++i) others[i] = words[rows[i]];
+  if (!Look(std::span(others).first(count), add, found.data())) return false;
+  for (size_t i = 0; i < count; ++i) {
+    numbers[rows[i]] = found[i];
+    const auto place = Place(others[i]);
+    if (place < near_.size()) near_[place] = found[i] + 1;
+  }
+  return true;
+}
+
+bool WriteDictionary::Look(std::span<const int64_t> words, bool add, uint32_t* numbers) {
   std::array<uint32_t, kBatch> hashes;
   std::array<uint16_t, kBatch> missing;
   for (size_t i = 0; i < words.size(); ++i) hashes[i] = HashWord(words[i]);

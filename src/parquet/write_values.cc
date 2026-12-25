@@ -86,18 +86,26 @@ void AppendWords(Type type, const std::byte* values, const uint8_t* valid, size_
 
 std::pair<Int128, Int128> WordBounds(Type type, std::span<const std::byte> words) {
   return WithWord(type, [&]<class Word>(Word) -> std::pair<Int128, Int128> {
-    Word low = std::numeric_limits<Word>::max(), high = std::numeric_limits<Word>::lowest();
-    for (size_t i = 0; i < words.size(); i += sizeof(Word)) {
-      Word word;
-      std::memcpy(&word, words.data() + i, sizeof(Word));
-      if constexpr (std::endian::native == std::endian::big) {
-        auto* bytes = reinterpret_cast<std::byte*>(&word);
-        std::reverse(bytes, bytes + sizeof(Word));
-      }
-      low = std::min(low, word);
-      high = std::max(high, word);
+    // Eight at a time, so that the compiler can use vectors.
+    std::array<Word, 8> low, high, next;
+    low.fill(std::numeric_limits<Word>::max());
+    high.fill(std::numeric_limits<Word>::lowest());
+    const auto count = words.size() / sizeof(Word);
+    const auto look = [&](size_t i, size_t some) {
+      std::memcpy(next.data(), words.data() + i * sizeof(Word), some * sizeof(Word));
+      if constexpr (std::endian::native == std::endian::big)
+        for (auto& word : next) std::reverse(reinterpret_cast<std::byte*>(&word), reinterpret_cast<std::byte*>(&word + 1));
+      for (size_t j = 0; j < 8; ++j) low[j] = next[j] < low[j] ? next[j] : low[j];
+      for (size_t j = 0; j < 8; ++j) high[j] = next[j] > high[j] ? next[j] : high[j];
+    };
+    for (size_t i = 0; i + 8 <= count; i += 8) look(i, 8);
+    if (count >= 8 && count % 8) look(count - 8, 8);
+    else if (count < 8 && count) {
+      std::memcpy(next.data(), words.data(), sizeof(Word));  // The first one also takes the empty places.
+      next.fill(next[0]);
+      look(0, count);
     }
-    return {low, high};
+    return {*std::ranges::min_element(low), *std::ranges::max_element(high)};
   });
 }
 
@@ -136,13 +144,16 @@ bool NumberValues(const PageValues& values, bool add, WriteDictionary& dictionar
 
 void AppendEntries(const WriteDictionary& dictionary, size_t lane, Bytes& out) {
   for (const auto value : dictionary.texts()) AppendBytes(value, out);
-  for (const auto word : dictionary.words()) {
-    std::array<std::byte, 8> stored;
-    if (lane == 4) {
-      const auto half = static_cast<uint32_t>(word);
-      std::memcpy(stored.data(), &half, 4);
-    } else std::memcpy(stored.data(), &word, 8);
-    out.insert(out.end(), stored.begin(), stored.begin() + lane);
+  const auto words = dictionary.words();
+  if (words.empty()) return;
+  const auto before = out.size();
+  out.resize(before + words.size() * lane);
+  auto* to = out.data() + before;
+  if (lane == 8) std::memcpy(to, words.data(), words.size() * 8);
+  else for (const auto word : words) {
+    const auto half = static_cast<uint32_t>(word);
+    std::memcpy(to, &half, 4);
+    to += 4;
   }
 }
 

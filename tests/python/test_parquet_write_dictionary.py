@@ -80,6 +80,19 @@ def test_values_between_nulls(tmp_path, name):
             assert pq.read_table(path).cast(table.schema).to_pydict() == table.to_pydict()
 
 
+@pytest.mark.parametrize("kind, low", [(pa.int16(), -20), (pa.int32(), -100), (pa.int32(), -2**31), (pa.uint32(), 2**32 - 30_000),
+                                       (pa.uint64(), 2**64 - 30_000), (pa.timestamp("us"), -100)])
+def test_numbers_close_together_and_far_away(tmp_path, kind, low):
+    """The writer remembers the numbers of values close to each other by their distance. Later pages can have others."""
+    generator = random.Random(low)
+    near = [low + 100 * generator.randrange(300) for _ in range(9000)]
+    far = [-30_000 + i % 7 if kind == pa.int16() else 50_000 + i % 7 for i in range(100)]
+    table = pa.table({"x": pa.array(near[:4500] + far + near[4500:], kind)})
+    path = tmp_path / "t.parquet"
+    write(path, table, page_rows=1000, compression="uncompressed")
+    assert pq.read_metadata(path).row_group(0).column(0).has_dictionary_page
+
+
 def test_numbers_that_are_equal_but_have_other_bits_stay_apart(tmp_path):
     bits = [0x0000000000000000, 0x8000000000000000, 0x7FF8000000000000, 0x7FF8000000000001, 0xFFF8000000000000, 0x3FF0000000000000]
     order = random.Random(3).choices(bits, k=1800)
