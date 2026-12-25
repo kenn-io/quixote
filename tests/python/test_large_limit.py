@@ -1,6 +1,7 @@
 """ORDER BY ... LIMIT with a limit that is too large for a heap. The sort finds a bound in a sample of the rows and drops
 those after it. The rows, and which of several equal ones they are, must be those of a stable sort."""
 
+import decimal
 import os
 import random
 
@@ -95,6 +96,31 @@ def test_file_whose_scan_drops_rows_too(tmp_path, kind, workers):
             for descending in (False, True):
                 query = f"SELECT id FROM t ORDER BY k {'DESC' if descending else 'ASC'} NULLS LAST LIMIT {limit}"
                 assert ids(session.sql(query).collect()) == stable(values, descending, False)[:limit], (shape, query)
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+@pytest.mark.parametrize("as_integer", [False, True])
+@pytest.mark.parametrize("workers", [1, 4])
+def test_file_whose_decimals_have_two_widths(tmp_path, workers, as_integer):
+    """The reader keeps decimals in 4 bytes if a row group has only small ones, and in 8 bytes otherwise. The large ones
+    here are 2^31 or more in their lowest 4 bytes, which alone would be a negative number."""
+    group = 5000
+    values = [2**33 + 2**31 + i % 700 for i in range(group)] + [i % 900 for i in range(group)]
+    table = pa.table({"d": pa.array([decimal.Decimal(v) for v in values], pa.decimal128(18, 0)), "id": range(2 * group)})
+    for part in (table, pa.concat_tables([table.slice(group), table.slice(0, group)])):
+        pq.write_table(part, tmp_path / "t.parquet", row_group_size=group, store_decimal_as_integer=as_integer)
+        with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+            session.register("t", session.scan_parquet(tmp_path / "t.parquet"))
+            for descending in (False, True):
+                order = "DESC" if descending else "ASC"
+                for limit in (3, HEAP + 1, 6000):
+                    # The id decides among equal values, because the two orders of the file tell them apart differently.
+                    expected = sorted(range(2 * group), key=lambda i: (-values[i] if descending else values[i], i))[:limit]
+                    query = f"SELECT id FROM t ORDER BY d {order}, id LIMIT {limit}"
+                    assert ids(session.sql(query).collect()) == expected, query
+                    query = f"SELECT d FROM t ORDER BY d {order} LIMIT {limit}"
+                    got = pa.table(session.sql(query).collect()).column("d").to_pylist()
+                    assert got == [values[i] for i in expected], query
 
 
 @pytest.mark.parametrize("spill", [False, True])
