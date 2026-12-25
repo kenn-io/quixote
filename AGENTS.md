@@ -3,9 +3,10 @@
 Independent Arrow-compatible C++20 query engine with a lean Python API.
 The approved contracts are in [docs/design/engine.md](docs/design/engine.md).
 The active goal is [docs/development-goal.md](docs/development-goal.md).
-[Current status](docs/development-progress.md) summarizes integrated changes
-and remaining acceptance gates.
-Read the relevant experiment's notes before repeating it.
+Read the relevant experiment's notes before repeating it. Measurements and
+rejected attempts up to December 25, 2026 are in
+[an old log](https://github.com/kenn-io/quixote/blob/9a5c7db2a1eafee3c9163cd1e1d5934cab4c6dd5/docs/development-progress.md),
+each for the commit it names. Later ones are in the text of their pull requests.
 
 `0.5.1` ships wheels for Linux, macOS and Windows, standalone C++20 SDKs for
 Linux and macOS, a SQL frontend and an ADBC 1.1 driver. Open priorities are
@@ -55,9 +56,8 @@ hook.
 
 - Work inline. No delegation or stacked PRs unless requested.
 - Put measured results and limitations in the text of the pull request, and work
-  that is left in a GitHub issue. Do not add entries to
-  `docs/development-progress.md`: a running log goes out of date there, and open
-  PRs that add to it conflict with one another.
+  that is left in a GitHub issue. Do not keep a running log in the repository: it
+  goes out of date, and open PRs that add to it conflict with one another.
 - Keep `docs/user` short, task-oriented and written in plain language. Include
   runnable files from `examples/` rather than maintaining duplicate code blocks.
   Zensical generates the agent index and expanded Markdown from those same pages;
