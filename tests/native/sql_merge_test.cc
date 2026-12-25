@@ -44,17 +44,17 @@ const std::byte* Storage(const Batch& batch, size_t column) {
   return c.values.data() + c.offset * 8;
 }
 
-// Makes the batches on this thread.
-Table Apply(const Table& table, const sql::TableChanges& changes, uint64_t left = 1 << 20) {
+// Makes the batches on this thread, with a limit for the memory of all of them together. `held` is what the statement has
+// already.
+Table Apply(const Table& table, const sql::TableChanges& changes, uint64_t left = 1 << 20, uint64_t held = 0) {
   sql::StatementRunner run;
+  run.held = held;
   run.left = [&] { return left; };
-  run.build = [](size_t count, const sql::StatementRunner::MakeBatch& make) {
-    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  run.build = [&](size_t count, const sql::StatementRunner::MakeBatch& make) {
+    const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), left);
     std::vector<Batch> out;
-    for (size_t i = 0; i < count; ++i) {
-      out.push_back(make(budget, i));
-      detail::ExportBatch(out.back());
-    }
+    for (size_t i = 0; i < count; ++i) out.push_back(make(budget, i));
+    for (const auto& batch : out) detail::ExportBatch(batch);
     return out;
   };
   return sql::ApplyChanges(table, changes, run);
@@ -505,6 +505,97 @@ void AnImportIsReleasedAsAWhole() {
   sql::rewrite_piece_rows = 65536;
 }
 
+// Imports of two batches can share a buffer, and still each has long texts of its own. When all texts are replaced, both
+// imports go away, also in a MERGE, although it replaces only one of three columns.
+void ImportsThatShareABuffer() {
+  sql::rewrite_piece_rows = 4;
+  const std::vector<int64_t> numbers(8, 5);
+  const Schema schema{{{"a", Type::Int64, true, {}}, {"b", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  struct Texts {
+    std::vector<char> bytes;
+    std::vector<int32_t> offsets;
+  };
+  std::vector<std::shared_ptr<Texts>> owners;
+  std::vector<Batch> batches;
+  const auto ledger = std::make_shared<detail::MemoryLedger>();
+  const auto budget = std::make_shared<detail::QueryBudget>(ledger, uint64_t{1} << 20);
+  for (const int32_t length : {1, 500}) {
+    const auto texts = std::make_shared<Texts>(Texts{std::vector<char>(static_cast<size_t>(8 * length), 'x'), {}});
+    for (int32_t row = 0; row <= 8; ++row) texts->offsets.push_back(row * length);
+    const auto import = [&](const auto& values) { return detail::Buffer::Import(ledger, texts, std::as_bytes(std::span(values))); };
+    detail::Column text(import(texts->bytes));
+    text.offsets = import(texts->offsets);
+    const detail::Column number(import(numbers));
+    batches.push_back(detail::MakeBatch(budget, schema, 8, std::array{number, number, text}));
+    owners.push_back(texts);
+  }
+  const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  std::vector<Row> all;
+  for (int64_t place = 0; place < 16; ++place) all.push_back({place, 0});
+  const auto rows = BatchOf(places, all);
+  detail::Column empty;
+  const std::vector<int32_t> zeros(17);
+  empty.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(zeros)));
+  auto fields = places.fields;
+  fields.push_back(schema.fields[2]);
+  const Schema with_text{fields, {}};
+  const auto new_texts = detail::MakeBatch(budget, with_text, 16, std::array{detail::Columns(rows)[0], detail::Columns(rows)[1], empty});
+  const auto table = Table::FromBatches(schema, std::exchange(batches, {}));
+  for (const bool tidy : {true, false}) {
+    const auto next = Apply(table, {Table::FromBatches(with_text, {new_texts}), {2}, {false, false, true}, tidy});
+    CHECK(Values(next, 1) == std::vector<Cell>(16, 5));
+    for (const auto& batch : next.batches())
+      for (const auto& column : detail::Columns(batch))
+        for (const auto& owner : owners) CHECK(column.values.storage().origin != owner.get() && column.offsets.storage().origin != owner.get());
+  }
+  sql::rewrite_piece_rows = 65536;
+}
+
+// A MERGE copies rows only if it needs no larger memory limit for that, also if its new values are much longer than the
+// old ones.
+void ACopyNeedsNoLargerLimit() {
+  sql::rewrite_piece_rows = 4;
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
+  const auto texts = [&](size_t count, size_t length) {
+    const std::vector<char> bytes(count * length, 'x');
+    std::vector<int32_t> offsets;
+    for (size_t row = 0; row <= count; ++row) offsets.push_back(static_cast<int32_t>(row * length));
+    detail::Column text(detail::Buffer::Copy(budget, std::as_bytes(std::span(bytes))));
+    text.offsets = detail::Buffer::Copy(budget, std::as_bytes(std::span(offsets)));
+    return text;
+  };
+  // 200 numbers in storage for 4000, and in every piece one of four texts of 20 bytes becomes one of 1000.
+  const std::vector<int64_t> numbers(4000, 5);
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  const std::array columns{detail::Column(detail::Buffer::Copy(budget, std::as_bytes(std::span(numbers)))), texts(200, 20)};
+  const auto* origin = columns[0].values.storage().origin;
+  const auto batch = detail::MakeBatch(budget, schema, 200, columns);
+  std::vector<Row> rows;
+  for (int64_t place = 0; place < 200; place += 4) rows.push_back({place, 0});
+  Schema with_text{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  const auto places = BatchOf(with_text, rows);
+  with_text.fields.push_back(schema.fields[1]);
+  const auto longer = detail::MakeBatch(budget, with_text, 50, std::array{detail::Columns(places)[0], detail::Columns(places)[1], texts(50, 1000)});
+  const sql::TableChanges changes{Table::FromBatches(with_text, {longer}), {1}, {false, true}};
+  const auto smallest = [&](bool adds_up) {
+    auto table = Table::FromBatches(schema, {batch});
+    if (!adds_up) detail::SetSpareBytes(table, 1 << 30);
+    for (uint64_t left = 1024;; left += 256) {
+      try {
+        CHECK(Apply(table, changes, left, 50 * 1000).num_rows() == 200);
+        return left;
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::ResourceLimit);
+      }
+    }
+  };
+  CHECK(smallest(true) == smallest(false));
+  // With enough memory it does copy.
+  const auto next = Apply(Table::FromBatches(schema, {batch}), changes, 1 << 20, 50 * 1000);
+  for (const auto& b : next.batches()) CHECK(detail::Columns(b)[0].values.storage().origin != origin);
+  sql::rewrite_piece_rows = 65536;
+}
+
 void ChangesThatDoNotFit() {
   sql::TableChanges changes{Table::FromBatches(kSchema, {BatchOf(kSchema, {{1, 1, 1}, {2, 2, 2}})}), {0, 1, 2}, {true, true, true}};
   const auto table = changes.rows;
@@ -815,6 +906,8 @@ int main() {
   StorageIsBounded();
   EmptyListsLetGoOfTheElements();
   AnImportIsReleasedAsAWhole();
+  ImportsThatShareABuffer();
+  ACopyNeedsNoLargerLimit();
   ChangesThatDoNotFit();
   StatementsShareStorage();
   FewStatementsCopyTheTable();

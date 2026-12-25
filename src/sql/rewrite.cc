@@ -329,15 +329,15 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
   const auto for_each_buffer = [&](const Piece& piece, size_t c, const auto& f) {
     ForEachBuffer(fields[c].type, detail::Columns(old[piece.batch])[c], piece.begin, piece.rows, f);
   };
-  uint64_t gone = 0, made_anew = 0;  // bytes, and values
+  uint64_t gone = 0, made_anew = 0;  // bytes, and values, of which those of a long text count more than others
   if (!ChangeCursor(changes.rows).IsNewRow())
     for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
       if (!piece.changes) return;
+      uint64_t all = 0, anew = 0;
       for (size_t c = 0; c < fields.size(); ++c)
-        if (!shares(piece, c)) {
-          for_each_buffer(piece, c, [&](const auto&, uint64_t size) { gone += size; });
-          made_anew += piece.rows;
-        }
+        for_each_buffer(piece, c, [&](const auto&, uint64_t size) { all += size, anew += shares(piece, c) ? 0 : size; });
+      gone += anew;
+      made_anew += static_cast<uint64_t>(static_cast<double>(piece.rows * fields.size()) * static_cast<double>(anew) / static_cast<double>(std::max<uint64_t>(all, 1)));
     });
   // Adding up all columns of all batches can take longer than the rest of the statement. What is written anew needs
   // all that it keeps, so until enough old rows are gone, the last result says that there is nothing to copy. A MERGE,
@@ -353,9 +353,10 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
     std::vector<Piece> pieces;
     for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) { pieces.push_back(piece); });
     // The storage that the pieces share, or let go of, and how many bytes of it they use. Neighboring batches can be
-    // parts of the same storage, with other lengths if it is an import. Other double entries can stay.
+    // parts of the same storage, with other lengths if it is an import. Other double entries can stay, and with
+    // `origins` also those that came with another import.
     using Storage = detail::Buffer::Storage;
-    const auto add_up = [&](bool shared, std::vector<Storage>& parts) {
+    const auto add_up = [&](bool shared, bool origins, std::vector<Storage>& parts) {
       uint64_t used = 0;
       for (size_t c = 0; c < fields.size(); ++c)
         for (const auto& piece : pieces)
@@ -364,7 +365,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
               used += size;
               const auto part = buffer.storage();
               for (size_t i = parts.size(); i > 0 && i + 2 > parts.size(); --i)
-                if (parts[i - 1].data == part.data) {
+                if (parts[i - 1].data == part.data && (!origins || parts[i - 1].origin == part.origin)) {
                   parts[i - 1].bytes = std::max(parts[i - 1].bytes, part.bytes);
                   return;
                 }
@@ -376,12 +377,16 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
       return std::accumulate(parts.begin(), parts.end(), uint64_t{0}, [](uint64_t bytes, const Storage& part) { return bytes + part.bytes; });
     };
     std::vector<Storage> parts, others;
-    const auto needed = add_up(true, parts);
-    add_up(false, others);
+    const auto needed = add_up(true, false, parts);
+    add_up(false, false, others);
     auto kept = sum(parts) + sum(others);
     if (needed < kept / 4) {
       // That can be too much. Exactly: each storage once, and of those that go away only what comes from the same import
       // as one that stays.
+      parts.clear();
+      others.clear();
+      add_up(true, true, parts);
+      add_up(false, true, others);
       std::ranges::sort(parts, {}, &Storage::origin);
       std::erase_if(others, [&](const Storage& part) { return !std::ranges::binary_search(parts, part.origin, {}, &Storage::origin); });
       parts.insert(parts.end(), others.begin(), others.end());
@@ -391,8 +396,9 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
       kept = sum(parts);
     }
     // A MERGE could do without memory for rows that stay. So that it does not fail for that, it copies them only if
-    // they fit easily beside what it writes itself, with 32 bytes for each row while that goes on.
-    copy = needed < kept / 4 && (changes.tidy || needed + gone + 32 * table.num_rows() < run.left() / 2);
+    // they fit easily beside what it writes itself: old values again, new ones, of which `held` has a copy, and 32
+    // bytes for each row while that goes on.
+    copy = needed < kept / 4 && (changes.tidy || needed + gone + run.held + 32 * table.num_rows() < run.left() / 2);
     spare = std::max<int64_t>(0, static_cast<int64_t>(needed) - static_cast<int64_t>(kept / 4));
   }
 
