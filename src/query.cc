@@ -94,7 +94,7 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,
-                                           bool collect) {
+                                           bool collect, std::function<void()> on_stop = {}) {
   const auto& data = *source;
   RuntimeAccess::CheckProcess(data.binding);
   const auto contexts = InputContexts(data, options);
@@ -106,8 +106,9 @@ std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
                                RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
-  auto cancel = [output, sources = std::move(pipeline.cancel_sources)] {
+  auto cancel = [output, sources = std::move(pipeline.cancel_sources), on_stop = std::move(on_stop)] {
     output->Fail();
+    if (on_stop) on_stop();
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
@@ -552,8 +553,18 @@ Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions option
   RuntimeAccess::CheckExternal(query.data_->binding);
   return Collection(StartExecution(query.data_, options, true));
 }
-ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options) {
-  return ResultStream(StartExecution(query.data_, options, false));
+ResultStream QueryAccess::StartStream(const Query& query, ExecutionOptions options, std::function<void()> on_stop) {
+  return ResultStream(StartExecution(query.data_, options, false, std::move(on_stop)));
+}
+void QueryAccess::End(ResultStream& stream) {
+  struct NoMoreRows {};
+  auto& data = *stream.data_;
+  if (data.closed || data.eof) return;
+  data.query->Fail(std::make_exception_ptr(NoMoreRows{}));
+  try { data.query->Wait(); }
+  catch (const NoMoreRows&) {}
+  data.closed = true;
+  data.FinishProfile();
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 const QueryData& QueryAccess::Data(const Query& query) { return *query.data_; }

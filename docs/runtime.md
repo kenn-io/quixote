@@ -12,7 +12,8 @@ the admission limit. `Session::Cancel` stops that session's current queries.
 `Session::Close` also rejects new work for that session. `Runtime::Close` stops
 all sessions and drains both executors. Close is idempotent. Blocking waits and
 close calls belong on external threads. Calling them on this runtime's workers
-raises `Invalid`.
+raises `Invalid`, and so does a call inside `TableWriter::Insert`, whose query
+keeps its memory until the call returns.
 
 ## Admission
 

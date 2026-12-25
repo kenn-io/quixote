@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <mutex>
+#include <utility>
 
 #include "cancel_token.h"
 #include "quixote/bind_context.h"
@@ -9,6 +10,7 @@
 namespace quixote::detail {
 class ActiveStatement;
 struct SessionState;
+struct StatementReads;
 
 // The SQL statements of a runtime that are planned or executed now.
 class ActiveStatements {
@@ -43,6 +45,12 @@ class ActiveStatement {
   void Check() const;
   // Ends the statement, or throws if it was cancelled before.
   void Finish();
+
+  // What this statement reads while it is planned, or the statement around it: one that the host plans to find an
+  // answer, on the same thread and session, shares that. Null if neither is being planned.
+  StatementReads* Reads() const noexcept;
+  // Sets the first of these, and returns what it was.
+  StatementReads* SetReads(StatementReads* reads) const noexcept { return std::exchange(reads_, reads); }
 
   // Runs `ask(context)`, a call to the host, and returns its answer. If the statement is cancelled before or
   // meanwhile, it throws that, whatever the host returned or threw.
@@ -91,5 +99,7 @@ class ActiveStatement {
   CancelSource cancel_;
   const BindContext context_;
   CancelCallback with_outer_;
+  const ActiveStatement* const asked_by_;  // The statement whose question to the host this one helps to answer.
+  mutable StatementReads* reads_ = nullptr;
 };
 }  // namespace quixote::detail

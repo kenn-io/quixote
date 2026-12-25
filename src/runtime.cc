@@ -111,13 +111,13 @@ struct RuntimeState : MemoryObserver {
 
   bool OnWorker() const noexcept { return (cpu && cpu->IsWorker()) || (io && io->IsWorker()); }
 
-  // This thread runs the body of a task, a cancel hook or the cleanup of a query. The runtime pumps when
-  // that is over. Code of the host can run in there, on a worker or on a thread that called the runtime.
+  // This thread runs the body of a task, a cancel hook or the cleanup of a query, or code of the host that takes
+  // the rows of a query (`takes_rows`). The runtime pumps when that is over. Code of the host can run in there, on a worker or on a thread that called the runtime.
   // A TBB worker can run one task inside another.
   class Frame {
    public:
-    explicit Frame(const RuntimeState& runtime, bool cpu_task = false) noexcept
-        : runtime_(&runtime), outer_(std::exchange(current_, this)), cpu_task_(cpu_task) {}
+    explicit Frame(const RuntimeState& runtime, bool cpu_task = false, bool takes_rows = false) noexcept
+        : runtime_(&runtime), outer_(std::exchange(current_, this)), cpu_task_(cpu_task), takes_rows_(takes_rows) {}
     ~Frame() { current_ = outer_; }
     Frame(const Frame&) = delete;
     Frame& operator=(const Frame&) = delete;
@@ -131,12 +131,17 @@ struct RuntimeState : MemoryObserver {
         if (frame->runtime_ == &runtime && frame->cpu_task_) return true;
       return false;
     }
+    static bool TakesRows(const RuntimeState& runtime) noexcept {
+      for (auto* frame = current_; frame; frame = frame->outer_)
+        if (frame->runtime_ == &runtime) return frame->takes_rows_;
+      return false;
+    }
 
    private:
     static thread_local const Frame* current_;
     const RuntimeState* runtime_;
     const Frame* outer_;
-    bool cpu_task_;
+    bool cpu_task_, takes_rows_;
   };
 
   // Whether this thread may wait for queries. In a frame, or on a worker, they can wait for this very thread.
@@ -175,6 +180,10 @@ struct RuntimeState : MemoryObserver {
   void CheckExternal() const {
     if (IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
+    }
+    if (Frame::TakesRows(*this)) {
+      throw EngineError(ErrorCode::Invalid, "code that takes the rows of a query, such as TableWriter::Insert(), cannot wait for "
+                                            "another query of the same runtime or close it");
     }
     if (!MayWait()) {
       throw EngineError(ErrorCode::Invalid, "blocking waits and close require an external thread");
@@ -1220,6 +1229,11 @@ void RuntimeAccess::CheckExternal(const SessionBinding& binding) {
   binding.runtime->state_->CheckExternal();
 }
 
+void RuntimeAccess::GiveRows(const Session& session, const std::function<void()>& call) {
+  const RuntimeState::Frame frame(*Bind(session).runtime->state_, false, true);
+  call();
+}
+
 std::shared_ptr<MemoryLedger> RuntimeAccess::Ledger(const SessionBinding& binding) {
   return binding.runtime->state_->ledger;
 }
@@ -1428,6 +1442,13 @@ void Session::RegisterCatalog(std::string name, std::shared_ptr<Catalog> catalog
 }
 
 std::optional<Query> Catalog::ResolveTable(const BindContext&, std::string_view, std::string_view) { return {}; }
+
+std::shared_ptr<CatalogTransaction> Catalog::Begin(const BindContext&) { return {}; }
+
+std::optional<Query> CatalogTransaction::ResolveTableAt(const BindContext&, const TableName& name, const TableVersion&) {
+  throw EngineError(ErrorCode::NotImplemented, "the catalog of table " + std::string(name.schema) + "." + std::string(name.table) +
+                                                   " has no versions of its tables");
+}
 
 void Session::RegisterCatalog(std::string name,
                               std::function<std::optional<Query>(const BindContext& context, std::string_view schema,

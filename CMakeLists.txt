@@ -88,6 +88,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/sql/host_write.cc
   src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
@@ -849,6 +850,16 @@ if(BUILD_TESTING)
   target_link_libraries(shared_subplan_test PRIVATE Quixote::core)
   add_test(NAME shared_subplan COMMAND shared_subplan_test)
   set_tests_properties(shared_subplan PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(catalog_snapshot_test tests/native/catalog_snapshot_test.cc)
+  target_include_directories(catalog_snapshot_test PRIVATE src tests/support)
+  target_link_libraries(catalog_snapshot_test PRIVATE Quixote::core)
+  add_test(NAME catalog_snapshot COMMAND catalog_snapshot_test)
+  set_tests_properties(catalog_snapshot PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(catalog_insert_test tests/native/catalog_insert_test.cc tests/support/failing_new.cc)
+  target_include_directories(catalog_insert_test PRIVATE src tests/support)
+  target_link_libraries(catalog_insert_test PRIVATE Quixote::core)
+  add_test(NAME catalog_insert COMMAND catalog_insert_test)
+  set_tests_properties(catalog_insert PROPERTIES LABELS core TIMEOUT 20)
   add_executable(catalog_function_test tests/native/catalog_function_test.cc tests/support/failing_new.cc)
   target_include_directories(catalog_function_test PRIVATE src tests/support)
   target_link_libraries(catalog_function_test PRIVATE Quixote::core)

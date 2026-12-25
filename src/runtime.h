@@ -155,6 +155,9 @@ struct RuntimeAccess {
   static SessionBinding Bind(const Session& session);
   static void CheckProcess(const SessionBinding& binding);
   static void CheckExternal(const SessionBinding& binding);
+  // Runs `call`, code of the host that takes rows of a query which has not ended. Until the call returns, the query
+  // keeps its memory. Another query that waits for that would never begin, so CheckExternal() fails inside.
+  static void GiveRows(const Session& session, const std::function<void()>& call);
   static std::size_t IoCapacity(const SessionBinding&);
   static std::size_t CpuCapacity(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);

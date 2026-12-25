@@ -133,14 +133,31 @@ std::vector<std::string> NamesOfReference(std::vector<std::string> names, const 
 }
 }  // namespace
 
+namespace {
+// The catalogs of the host are those that were registered when the statement around this one started, if any.
+detail::CatalogSnapshot SnapshotFor(const detail::ActiveStatement& active) {
+  auto snapshot = detail::CatalogAccess::Get(active.session())->Snapshot();
+  if (const auto* outer = active.Reads()) snapshot.hosts = outer->hosts;
+  return snapshot;
+}
+int64_t TimeFor(const detail::ActiveStatement& active) {
+  if (const auto* outer = active.Reads()) return outer->time_us;
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
 StatementState::StatementState(const detail::ActiveStatement& active, std::optional<int64_t> time_us)
-    : StatementState(active, detail::CatalogAccess::Get(active.session())->Snapshot(), time_us) {}
+    : StatementState(active, SnapshotFor(active), time_us) {}
 
 StatementState::StatementState(const detail::ActiveStatement& active, detail::CatalogSnapshot catalog,
                                std::optional<int64_t> time_us)
-    : active(active), catalog(std::move(catalog)),
-      time_us(time_us.value_or(std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count())) {}
+    : active(active), catalog(std::move(catalog)), time_us(time_us ? *time_us : TimeFor(active)),
+      reads(active.Reads() ? active.Reads() : &own_reads_), own_reads_{this->catalog.hosts, this->time_us},
+      previous_reads_(active.SetReads(reads)) {}
+
+StatementState::~StatementState() { active.SetReads(previous_reads_); }
+
+void StatementState::ReadAlone() noexcept { active.SetReads(reads = &own_reads_); }
 
 Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
                     std::vector<ColumnRef>& out_cols,
@@ -519,24 +536,25 @@ struct ActiveLookup {
   const Session* session;
   const detail::HostName* name;
   const std::vector<Value>* arguments;
-  const TableFunction* function;
+  const void* host;  // the function or the catalog
   const ActiveLookup* outer;
 };
 thread_local const ActiveLookup* active_lookup = nullptr;
 
-// Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`.
+// Asks the host for a table by its case-folded name, once per statement and for each list of `arguments`. For a
+// table of a catalog, that is its version. `answers` are those of the function or the catalog, which is `host`.
 // `shown` is the name for errors. An error of the host reaches the caller as it is, unless the statement was
 // cancelled. To answer, the host may register another `function` by the same name and call that: this is no
 // cycle.
 template <class Ask>
-const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::HostName& name,
-                                              const std::vector<Value>& arguments, const TableFunction* function,
+const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, detail::HostTables& answers, const detail::HostName& name,
+                                              const std::vector<Value>& arguments, const void* host, bool function,
                                               const std::string& shown, Position pos, const Ask& ask) {
-  if (const auto known = st.statement.host_tables.find(name); known != st.statement.host_tables.end())
+  if (const auto known = answers.find(name); known != answers.end())
     for (const auto& answer : known->second)
       if (answer.arguments == arguments) return answer.table;
   for (auto* lookup = active_lookup; lookup; lookup = lookup->outer)
-    if (lookup->session == &st.session && *lookup->name == name && lookup->function == function &&
+    if (lookup->session == &st.session && *lookup->name == name && lookup->host == host &&
         *lookup->arguments == arguments)
       Fail(pos, (function ? "cyclic call of table function: " : "cyclic catalog lookup: ") + shown);
   struct Scope {
@@ -544,22 +562,52 @@ const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::
     ~Scope() { active_lookup = active_lookup->outer; }
   };
   const auto query = st.statement.active.AskHost([&](const BindContext& context) {
-    const ActiveLookup lookup{&st.session, &name, &arguments, function, active_lookup};
+    const ActiveLookup lookup{&st.session, &name, &arguments, host, active_lookup};
     const Scope scope(lookup);
     return ask(context);
   });
   if (!query) Fail(pos, "unknown table or view: " + shown);
   if (!detail::QueryAccess::BelongsTo(st.session, *query))
     Fail(pos, (function ? "the query from table function '" : "table '") + shown + "' does not belong to this session");
-  auto& answers = st.statement.host_tables[name];
-  answers.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
-  return answers.back().table;
+  auto& of_name = answers[name];
+  of_name.push_back({arguments, {name[0], name[1], shown, detail::QueryCatalogEntry{*query}}});
+  return of_name.back().table;
 }
 
-const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, Catalog& catalog) {
-  return AnswerOfHost(st, {detail::FoldAscii(ref.catalog), detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, {}, nullptr,
-                      ref.catalog + "." + ref.schema + "." + ref.name, ref.pos,
-                      [&](const BindContext& context) { return catalog.ResolveTable(context, ref.schema, ref.name); });
+// The catalog among those that the statement reads. Its Begin() is called when it comes there.
+detail::CatalogRead& ReadOf(PlannerState& st, const std::shared_ptr<Catalog>& catalog, const std::string& shown, Position pos) {
+  auto& catalogs = st.statement.reads->catalogs;
+  if (const auto known = std::ranges::find(catalogs, catalog, &detail::CatalogRead::catalog); known != catalogs.end()) {
+    // The host reads the catalog to begin with it.
+    if (known->beginning) Fail(pos, "cyclic catalog lookup: " + shown);
+    return *known;
+  }
+  const auto read = catalogs.insert(catalogs.end(), {catalog});
+  detail::WithCleanup([&] {
+    read->transaction = st.statement.active.AskHost([&](const BindContext& context) { return catalog->Begin(context); });
+  }, [&] { catalogs.erase(read); });
+  read->beginning = false;
+  return *read;
+}
+
+const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const TableRefAst& ref, const std::shared_ptr<Catalog>& catalog) {
+  const auto version = VersionOf(st, ref);
+  auto shown = ref.catalog + "." + ref.schema + "." + ref.name;
+  auto& read = ReadOf(st, catalog, shown, ref.pos);
+  auto* const transaction = read.transaction.get();
+  if (version && !transaction)
+    Fail(ref.at.front().pos, "catalog '" + ref.catalog + "' has no versions of its tables", ErrorCode::NotImplemented);
+  std::vector<Value> key;
+  if (version) {
+    key = {version->value};  // Its type tells a number, a name and a time apart.
+    shown += " at " + version->value.ToString();
+  }
+  return AnswerOfHost(st, read.tables, {"", detail::FoldAscii(ref.schema), detail::FoldAscii(ref.name)}, key, catalog.get(), false,
+                      shown, ref.pos, [&](const BindContext& context) {
+    const TableName name{ref.schema, ref.name};
+    if (version) return transaction->ResolveTableAt(context, name, *version);
+    return transaction ? transaction->ResolveTable(context, name) : catalog->ResolveTable(context, ref.schema, ref.name);
+  });
 }
 
 // The table that a call of a host's function in FROM stands for.
@@ -571,8 +619,8 @@ Relation CallTableFunction(PlannerState& st, const std::string& name, const Tabl
     if (st.ends_at_unknown) throw UnboundTableParam{};
     Fail(ref.pos, "table function '" + name + "' needs a value for each parameter of the statement in its arguments");
   }
-  const auto& table = AnswerOfHost(st, {"", "", detail::FoldAscii(name)}, *arguments, &function, name, ref.pos,
-                                 [&](const BindContext& context) {
+  const auto& table = AnswerOfHost(st, st.statement.function_tables, {"", "", detail::FoldAscii(name)}, *arguments, &function, true,
+                                 name, ref.pos, [&](const BindContext& context) {
     return std::optional(detail::TableFunctionAccess::Bind(context, function, *arguments));
   });
   return ExpandStoredObject(st, table, true, ref.alias.empty() ? name : ref.alias,
@@ -586,6 +634,8 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   const std::string folded_schema = detail::FoldAscii(ref.schema);
   const std::string folded_catalog = detail::FoldAscii(ref.catalog);
   const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+  if (!ref.at.empty() && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(st.catalog.main_catalog->default_catalog())))
+    Fail(ref.at.front().pos, "only a table of a registered catalog has versions, and not '" + ref.name + "'");
 
   // 1. Unqualified name: check CTEs -> per-call tables -> session_queries -> temp -> database
   if (ref.schema.empty() && ref.catalog.empty()) {
@@ -668,7 +718,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     if (!host) Fail(ref.pos, "unknown catalog: " + ref.catalog);
     if (!st.allow_temp_in_view)
       Fail(ref.pos, "persistent view cannot reference catalog: " + ref.catalog + "; use CREATE TEMP VIEW");
-    return ExpandStoredObject(st, LookUpHostTable(st, ref, *host), true, disp_qual, aliases, ref.pos);
+    return ExpandStoredObject(st, LookUpHostTable(st, ref, host), true, disp_qual, aliases, ref.pos);
   }
   if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
@@ -4734,18 +4784,39 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const detail::
 }
 
 struct PreparedInsert {
-  DdlTarget target;
-  Schema schema;  // the table's, which inserted rows take
-  Query query;    // the table's columns, cast from the INSERT's source
+  DdlTarget target;             // unless StatementState::write is set
+  Schema schema;                // of the rows. For a table of the session, that of the table
+  std::vector<size_t> columns;  // which ones of the table these are
+  Query query;                  // the rows, cast from the INSERT's source
 };
+
+// The table of a host's catalog that an INSERT writes to. Null if it names none of these.
+const HostWrite* HostTarget(PlannerState& st, const InsertAst& ins) {
+  const auto catalog = ins.catalog.empty() ? nullptr : st.statement.catalog.FindHost(ins.catalog);
+  if (!catalog) return nullptr;
+  auto& write = st.statement.write;
+  if (write) return write.get();
+  detail::CheckStack();  // The host can run another INSERT to find its answer.
+  st.statement.ReadAlone();
+  const auto shown = ins.catalog + "." + ins.schema + "." + ins.name;
+  write = HostWrite::To(st.statement.active, catalog, ReadOf(st, catalog, shown, ins.pos).transaction, ins, shown);
+  return write.get();
+}
 
 // Resolves an INSERT's table and plans its rows in `st`. Unqualified names resolve
 // as queries do: a temporary table shadows a main one.
 PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st, const InsertAst& ins) {
-  auto [target, table, version] =
-      ResolveStoredTable(cat, st.statement.catalog, ins.catalog, ins.schema, ins.name, "INSERT into", ins.pos);
-  (void)version;  // INSERT appends; the catalog checks the schema when it publishes
-  Schema schema = table.schema();
+  DdlTarget target;
+  Schema schema;
+  const auto* const host = HostTarget(st, ins);
+  if (host) {
+    schema = host->schema();
+  } else {
+    // INSERT appends, so the version does not matter. The catalog checks the schema when it publishes.
+    auto stored = ResolveStoredTable(cat, st.statement.catalog, ins.catalog, ins.schema, ins.name, "INSERT into", ins.pos);
+    target = std::move(stored.target);
+    schema = stored.table.schema();
+  }
 
   std::vector<std::optional<size_t>> source_of(schema.fields.size());
   size_t source_count = schema.fields.size();
@@ -4761,6 +4832,23 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
       if (source_of[i]) Fail(ins.pos, "column listed twice in INSERT: " + ins.columns[j]);
       source_of[i] = j;
     }
+  }
+  std::vector<size_t> columns;
+  if (host) {
+    // Only the host knows what it puts into the other columns.
+    Schema named = schema;
+    named.fields.clear();
+    for (size_t i = 0; i < source_of.size(); ++i) {
+      if (source_of[i]) {
+        columns.push_back(i);
+        named.fields.push_back(schema.fields[i]);
+      } else if (!schema.fields[i].nullable && !host->HasDefault(i)) {
+        Fail(ins.pos, "INSERT into " + host->name() + " has to name the column " + schema.fields[i].name +
+                          ": it is NOT NULL and has no default");
+      }
+    }
+    schema = std::move(named);
+    std::erase(source_of, std::nullopt);
   }
   // Checked first so a count mismatch is reported as such, not as an alias error. VALUES
   // rows and star-free select lists give their width without planning, so their values
@@ -4851,11 +4939,11 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
         for (size_t idx : col.untyped_params) record_insert_type(idx, schema.fields[i].type);
       }
     }
-    return {std::move(target), std::move(schema), std::move(src.query)};
+    return {std::move(target), std::move(schema), std::move(columns), std::move(src.query)};
   }
   Query query = PlanQuery(st, rows).query;
   st.insert_values = nullptr;
-  return {std::move(target), std::move(schema), std::move(query)};
+  return {std::move(target), std::move(schema), std::move(columns), std::move(query)};
 }
 
 detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
@@ -4917,14 +5005,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
                                     const std::map<std::string, Query>& tables, ExecutionOptions options,
                                     const std::vector<BoundParam>& params, const std::function<bool()>& cancelled,
                                     const TableResolver& resolver, std::optional<int64_t> statement_time_us,
-                                    bool& query_runs) {
+                                    bool& error_stands) {
   auto check_cancelled = [&] {
     if (cancelled()) detail::ThrowCancelled();
   };
   auto collect = [&](const Query& q, ExecutionOptions opts) -> Table {
     check_cancelled();
     auto running = detail::QueryAccess::StartCollect(q, opts);
-    query_runs = true;
+    error_stands = true;
     // A cancel of this session finds the query itself. One of the session that asked for this statement does not.
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) {
@@ -4933,7 +5021,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       detail::ThrowCancelled();
     }
     Table table = running.Finish();
-    query_runs = false;
+    error_stands = false;
     return table;
   };
   check_cancelled();
@@ -5082,7 +5170,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   }
 
   if (const auto* ins = std::get_if<InsertAst>(&stmt.body)) {
-    const auto prepared = plan([&](PlannerState& st) { return PrepareInsert(*cat, st, *ins); });
+    std::unique_ptr<HostWrite> write;  // rolls back if anything fails
+    const auto prepared = plan([&](PlannerState& st) {
+      auto result = PrepareInsert(*cat, st, *ins);
+      write = std::move(st.statement.write);
+      return result;
+    });
+    if (write)
+      return {std::nullopt, write->Insert(active, prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
       rows = WithSchema(collect(prepared.query, options), prepared.schema);
@@ -5129,7 +5224,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     const Query planned = plan([&](PlannerState& st) { return PlanQuery(st, *cp->query).query; });
     check_cancelled();
     auto running = hooks.write(planned, cp->path, cp->compression, cp->overwrite, options, cancelled);
-    query_runs = true;
+    error_stands = true;
     const auto on_cancel = active.token().OnCancel(running.Canceller());
     if (cancelled()) running.Cancel();
     (void)running.Finish();
@@ -5147,16 +5242,16 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   const auto stopped = [&] { return (cancelled && cancelled()) || statement.cancelled(); };
   const bool reads = std::holds_alternative<QueryAst>(stmt.body) || std::holds_alternative<ExplainAst>(stmt.body) ||
                      std::holds_alternative<ShowTablesAst>(stmt.body) || std::holds_alternative<DescribeAst>(stmt.body);
-  bool query_runs = false;
+  bool error_stands = false;
   return detail::WithCleanup([&] {
-    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, query_runs);
+    auto result = ExecuteAs(statement, session, stmt, tables, options, params, stopped, resolver, statement_time_us, error_stands);
     // One that writes has decided when it published.
     if (reads) statement.Finish();
     return result;
   }, [&] {
-    // A query says itself whether it was cancelled before it failed. Any other error can have come from the
-    // cancel, for example because Close() has dropped a catalog.
-    if (!query_runs) statement.Finish();
+    // A query says itself whether it was cancelled before it failed, and so does the commit of a host. Any other
+    // error can have come from the cancel, for example because Close() has dropped a catalog.
+    if (!error_stands) statement.Finish();
   });
 }
 

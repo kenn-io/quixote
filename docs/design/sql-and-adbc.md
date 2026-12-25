@@ -139,10 +139,33 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   `catalog.schema.table` whose catalog is not the session's own goes to `ResolveTable`,
   which returns a `Query` of the session or nothing. The planner keeps the answer for
   the statement as a registered query with its own version, so all references read one
-  `Query`. `StatementState::host_tables` is shared by every planner state of a statement.
-  Looking up a name that the thread is already looking up is an error, as a cyclic
-  view is. A list of tables (`ListTables`, ADBC `GetObjects`) plans views without host
-  catalogs, so it never asks one.
+  `Query`. Every planner state of a statement shares the answers. Looking up a name that
+  the thread is already looking up is an error, as a cyclic view is. `Catalog::Begin`
+  can return an object for the statement that answers instead, so that all tables come
+  from one snapshot. `StatementReads` has these objects and their answers until the last
+  planning ends, and with them the registered catalogs and the time of the statement. A
+  statement that the host plans to find an answer uses those of the statement around it,
+  which it finds through `ActiveStatement::Reads`. A version in `AT (...)` is part of
+  the key of an answer, like the arguments of a table function. A list of tables
+  (`ListTables`, ADBC `GetObjects`) plans views without host catalogs, so it never asks
+  one.
+- **Writes to a host's table** (`HostWrite`): `INSERT` into a name of a host catalog asks
+  `CatalogTransaction::ResolveTarget` once, however often the statement is planned. From
+  that answer on, one `Commit` or `Rollback` follows; the destructor rolls back, so a
+  statement that is only planned does too. The object keeps the transaction, while those
+  of the other catalogs end with the planning. Such a statement never shares the
+  transaction of a statement around it, because it ends its own
+  (`StatementState::ReadAlone`). The thread of the caller reads the query as a stream and
+  gives each batch to the one writer. A stream says that it has ended only when all tasks
+  of the query have, so an error behind a `LIMIT` still prevents the commit. While the
+  thread is in the host, nobody looks at the query. So the cancel hook of the query, which
+  also runs when it fails, cancels the token of the writer. An exception of the host ends
+  the query through `QueryAccess::End`, which throws the query's own error if that came
+  first. The query may be over when the host refuses its last batch, so the exception is
+  kept apart and thrown after that. The host cannot collect another query of the runtime
+  while it takes rows (`RuntimeAccess::GiveRows`), since the first one keeps its memory
+  until then. From `Commit` on, an error stays as it is, even if the
+  statement was cancelled.
 - **Active statements** (`ActiveStatement`): the runtime lists each statement from
   before it is parsed until it ends, so that a cancel finds it while it is planned and
   has no query yet. `Session::Cancel()`, both `Close()` and the shutdown at the end of a
@@ -171,14 +194,15 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   the call is never folded, pushed down, copied or pruned as an expression. Every other
   place refuses calls, and so does a position that `IfElse`, `Coalesce` or `SimpleCase`
   can skip. `CheckFunctionName` plans `name()` to find out whether a name is built in.
-- **Host table functions** (`Session::RegisterTableFunction`): kept in the same snapshot, in
-  a map of their own. `table_functions.cc` evaluates the arguments of a call in `FROM` to
-  literals of the declared types, and `CallTableFunction` asks the host for a `Query`. It
-  shares `StatementState::host_tables` with host catalogs, by the function's name and the
-  exact values of the arguments (`Value::operator==`). So equal calls read one `Query`, also
-  when the planner plans a part of the statement twice, and a call that is already running
-  on the thread is an error. If a parameter has no value yet, the planner records the declared type and stops
-  at the call as it does at `read_parquet(?)`: the host never sees an invented value.
+- **Host table functions** (`Session::RegisterTableFunction`): kept in the same
+  snapshot, in a map of their own. `table_functions.cc` evaluates the arguments of a
+  call in `FROM` to literals of the declared types, and `CallTableFunction` asks the
+  host for a `Query`. It is kept in `StatementState::function_tables`, by the function's
+  name and the exact values of the arguments (`Value::operator==`). So equal calls read
+  one `Query`, also when the planner plans a part of the statement twice, and a call
+  that is already running on the thread is an error. If a parameter has no value yet,
+  the planner records the declared type and stops at the call as it does at
+  `read_parquet(?)`: the host never sees an invented value.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only

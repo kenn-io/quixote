@@ -3,6 +3,7 @@
 #include <array>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -167,16 +168,30 @@ using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
 
-// What the host has answered to one statement: a table of a host catalog, by case-folded catalog, schema
-// and table, or a call of a table function, by "", "" and its case-folded name and by its arguments.
-// References to one table must read one query, and so must calls with the same values. All of a statement
-// reads one snapshot, in which a name stands for one registration.
+// What the host has answered to one statement: a table of one of its catalogs, by "", the case-folded schema and
+// table, and by its version if there is one, or a call of a table function, by "", "", its case-folded name and its
+// arguments. References to one table must read one query, and so must calls with the same values.
 using HostName = std::array<std::string, 3>;
 struct HostAnswer {
   std::vector<Value> arguments;
   StoredCatalogObject table;
 };
 using HostTables = std::map<HostName, std::deque<HostAnswer>>;
+
+// A catalog of the host that a statement reads.
+struct CatalogRead {
+  std::shared_ptr<Catalog> catalog;
+  std::shared_ptr<CatalogTransaction> transaction = {};  // What Catalog::Begin() has returned. Can be nothing.
+  bool beginning = true;
+  HostTables tables = {};
+};
+// What a statement shares with those that the host plans on its thread and session to find an answer, such as the
+// SQL of a view. All of them together read one moment.
+struct StatementReads {
+  std::shared_ptr<const HostCatalogs> hosts;  // Those that are registered when the statement starts.
+  int64_t time_us;
+  std::list<CatalogRead> catalogs = {};
+};
 
 // One consistent view of a session's temporary and main schemas, its host functions and
 // its host catalogs, taken once per statement so every table reference in it reads the same
