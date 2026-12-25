@@ -188,6 +188,13 @@ struct TableRefAst {
   bool parenthesized = false;  // (SELECT ...) LIMIT ...: the subquery is the query itself, not a table
   std::vector<std::vector<ExprAst>> values_rows;
   std::vector<ExprAst> func_args;
+  // f(value, name => value): one entry for each of func_args up to the last named one, without text for a
+  // value by position. Empty if no argument has a name.
+  struct ArgNameAst {
+    std::string text;
+    Position pos{};
+  };
+  std::vector<ArgNameAst> arg_names;
   // For Join:
   detail::TreePtr<TableRefAst> left;
   detail::TreePtr<TableRefAst> right;
