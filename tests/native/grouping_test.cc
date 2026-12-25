@@ -3008,6 +3008,59 @@ void RepeatedTextKeysShareAStagedRow() {
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
+// With MIN and MAX of texts a row joins a staged row whose texts are the answer for both. Bytes compare unsigned.
+void RowsJoinIfTheStagedTextsStay() {
+  using namespace quixote::detail;
+  using TextRows = std::vector<std::vector<std::string>>;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, true, {}}, {"a", Type::Utf8, true, {}},
+                       {"b", Type::Utf8, true, {}}}, {}};
+  const Schema numbers{{schema.fields[0], schema.fields[1]}, {}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  struct Row { int64_t k; Cell v; StringValue a, b; };
+  const auto run = [&](const std::vector<Row>& rows, const std::vector<Expr>& values, size_t staged_rows) {
+    std::vector<Cell> k, v;
+    for (const auto& row : rows) { k.push_back(row.k); v.push_back(row.v); }
+    const auto fixed = FixtureBatch(numbers, {k, v});
+    const std::array columns{Columns(fixed)[0], Columns(fixed)[1],
+                             MakeStrings(budget, rows.size(), 4, [&](size_t i) { return rows[i].a; }),
+                             MakeStrings(budget, rows.size(), 4, [&](size_t i) { return rows[i].b; })};
+    return StageAndDrain(schema, MakeSinkBatch(budget, schema, rows.size(), columns), {Col("k")}, values, staged_rows);
+  };
+  const auto a = Col("a"), b = Col("b");
+  // Equal texts and larger ones join for MIN. The beginning of a text is smaller than the text.
+  const std::vector<Row> beginnings{{1, 1, "ab", {}}, {1, 2, "ab", {}}, {1, 3, "abc", {}}, {1, 4, "a", {}}, {1, 5, "ab", {}},
+                                    {1, 6, "", {}},   {1, 7, "a", {}},  {2, 8, "z", {}}};
+  CHECK((run(beginnings, {a.Min()}, 4) == TextRows{{"I:1", "S:"}, {"I:2", "S:z"}}));
+  CHECK((run(beginnings, {a.Max()}, 3) == TextRows{{"I:1", "S:abc"}, {"I:2", "S:z"}}));
+  // As signed bytes, 0xC3 would be smaller than an ASCII letter.
+  const std::vector<Row> high{{1, 1, "z", {}}, {1, 1, "\xC3\xA9", {}}, {1, 1, "z", {}}, {1, 1, "\xC3\xA9", {}}};
+  CHECK((run(high, {a.Min()}, 1) == TextRows{{"I:1", "S:z"}}));
+  CHECK((run(high, {a.Max()}, 2) == TextRows{{"I:1", "S:\xC3\xA9"}}));
+  // Two texts have to stay both. One row can be right for `a` and wrong for `b`.
+  const std::vector<Row> both{{1, 1, "m", "m"}, {1, 2, "n", "l"}, {1, 3, "l", "n"}, {1, 4, "n", "n"}, {1, 5, "z", "a"}, {1, 6, "m", "m"}};
+  CHECK((run(both, {a.Min(), b.Max(), Col("v").Sum(), CountRows()}, 2) == TextRows{{"I:1", "S:l", "S:n", "I:21", "I:6"}}));
+  CHECK((run(both, {a.Min(), b.Min(), Col("v").Count(), Col("v").Cast(Type::Int16).Avg()}, 5) ==
+         TextRows{{"I:1", "S:l", "S:a", "I:6", FloatCell(3.5)}}));
+  // A null joins only another one, and an empty text is no null.
+  const std::vector<Row> nulls{{1, 1, {}, "x"}, {1, {}, "b", "x"}, {1, 3, {}, "x"}, {1, 4, "", "x"}, {1, 5, {}, "x"}, {1, {}, "c", "x"},
+                               {2, 7, {}, {}},  {2, 8, {}, {}}};
+  CHECK((run(nulls, {a.Min(), a.Max(), b.Max(), CountRows()}, 5) ==
+         TextRows{{"I:1", "S:", "S:c", "S:x", "I:6"}, {"I:2", "<NULL>", "<NULL>", "<NULL>", "I:2"}}));
+  // Texts that fall for MIN never let a row join. A text too long for a shared chunk is staged each time.
+  std::vector<std::string> names;
+  for (int i = 0; i < 300; ++i) names.push_back(std::to_string(999 - i));
+  std::vector<Row> falling;
+  for (const auto& name : names) falling.push_back({1, 1, name, {}});
+  CHECK((run(falling, {a.Min(), CountRows()}, 300) == TextRows{{"I:1", "S:700", "I:300"}}));
+  CHECK((run(falling, {a.Max(), CountRows()}, 2) == TextRows{{"I:1", "S:999", "I:300"}}));
+  const std::string large(70'000, 'x');
+  CHECK((run({{1, 1, large, {}}, {1, 1, large, {}}, {1, 1, "y", {}}, {1, 1, "z", {}}}, {a.Min(), CountRows()}, 3) ==
+         TextRows{{"I:1", "S:" + large, "I:4"}}));
+  // A sum that does not fit leaves both rows as they were.
+  CHECK((run({{1, INT64_MAX, "a", {}}, {1, INT64_MAX, "b", {}}, {1, -1, "c", {}}}, {a.Min(), Col("v").Avg()}, 2) ==
+         TextRows{{"I:1", "S:a", FloatCell(6148914691236517205.0)}}));
+}
+
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 class PeakResource final : public std::pmr::memory_resource {
  public:
@@ -4233,6 +4286,7 @@ int main(int argc, char** argv) {
       StagedRowsSplitBeforeTheyOverflow();
       StagedSumsAreExact();
       RepeatedTextKeysShareAStagedRow();
+      RowsJoinIfTheStagedTextsStay();
       MixedNumericPartials();
       WorkerHalfHandedOverSpillsTheRest();
       HandoverStepsAreBoundedByBytes();

@@ -143,8 +143,11 @@ RadixGroupLayout RadixGroupLayout::Build(const BoundPlan& plan) {
         layout.checked_sums = true;
       }
     } else {
-      layout.mergeable = false;
       const Type in_type = agg->left->type;
+      if (in_type.has_byte_offsets() && (agg->op == Op::Min || agg->op == Op::Max))
+        layout.extreme_texts.push_back({layout.text_offsets.size(), K + layout.aggs.size(), agg->op == Op::Max});
+      else
+        layout.mergeable = false;
       if (agg->op == Op::KeepNumber) {
         layout.aggs.push_back({AggKind::KeptNumber, off, agg->type.id() == TypeId::Decimal128});
         off += sizeof(UInt128) + (layout.aggs.back().input_wide128 ? sizeof(Int128) : sizeof(int64_t));
@@ -464,6 +467,14 @@ inline bool RadixGroupState::MergeStagedRow(StagedChunk& chunk, size_t place, co
       if (LoadWord(row + 8 * word) != LoadWord(src + 8 * word)) return false;
   } else if (!SameTextKey(chunk, place, src, tile_text, texts)) {
     return false;
+  }
+  // A staged text cannot change. If the new row has a smaller one for MIN, it gets a place of its own, and the next rows join there.
+  for (const auto& extreme : layout_.extreme_texts) {
+    if (!GetValidBit(row, extreme.bit)) continue;
+    RadixGroupLayout::StrRef ref;
+    std::memcpy(&ref, row + layout_.text_offsets[extreme.text], sizeof(ref));
+    const std::string_view staged(chunk.text.data() + ref.offset, ref.length), next = texts[extreme.text].Resolve(tile_text);
+    if (extreme.largest ? staged < next : next < staged) return false;
   }
   if (layout_.has_sums && !AddStagedSums(row, src)) return false;
   reinterpret_cast<uint8_t&>(row[kRepeatOffset]) += 1;

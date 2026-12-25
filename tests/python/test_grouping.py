@@ -470,6 +470,34 @@ def test_partitioned_text_keys_across_handover(mixed):
         assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
 
 
+def test_partitioned_text_extremes_of_repeated_keys():
+    # Rows of a key come close together, so most of them join one that waits for its partition. For `rise` the
+    # first row of a key has the smallest text, for `fall` the last one. The third column changes the winner at times.
+    n, groups = 160_000, 40_000  # One of the two contexts gets at least 20,000 groups, enough for partitions.
+    keys = [i * groups // n + i % 3 for i in range(n)]
+    texts = {"rise": [f"{i:07d}" for i in range(n)], "fall": [None if i % 11 == 0 else f"{n - i:07d}" for i in range(n)],
+             "word": [("", "é", "z", None, "zz")[i * 7 % 5] for i in range(n)]}
+    table = pa.table({"k": [f"key {k}" for k in keys], "v": pa.array(range(n), pa.int64()), **texts})
+    want = {}
+    for k, v, *row in zip(*(table[name].to_pylist() for name in ("k", "v", "rise", "fall", "word"))):
+        want.setdefault(k, []).append((v, *row))
+    expected = Counter()
+    for k, members in want.items():
+        v, rise, fall, word = ([x for x in column if x is not None] for column in zip(*members))
+        low, high = (lambda x: min(x, key=str.encode, default=None)), (lambda x: max(x, key=str.encode, default=None))
+        expected[(k, low(rise), high(rise), low(fall), low(word), high(word), sum(v), len(members))] += 1
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=4096))
+    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        rise, fall, word = (qe.col(name) for name in texts)
+        query = session.from_arrow(table).group_by("k").agg(
+            rise.min().alias("a"), rise.max().alias("b"), fall.min().alias("c"), word.min().alias("d"), word.max().alias("e"),
+            qe.col("v").sum().alias("f"), qe.count_rows().alias("g"))
+        result = query.collect(memory_limit="96 MiB", max_contexts=2, profile=True)
+        assert any(span["name"] == "GroupBy.RadixBuild" for span in result.profile.spans)
+        assert rows(pa.table(result)) == expected
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
 def test_partitioned_string_counts_spill(spill_path):
     keys = [f"prefix-{i:06d}" for i in range(80000)] + [None, "", "prefix-000000"]
     table = pa.table({"s": keys + keys})

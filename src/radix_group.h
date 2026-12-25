@@ -60,6 +60,9 @@ struct RadixGroupLayout {
   // Whether a staged row can stand for several input rows with its key: see
   // RadixGroupState::ScatterBatch. `checked_sums`: a sum can overflow.
   bool mergeable = false, has_sums = false, checked_sums = false;
+  // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
+  struct ExtremeText { size_t text, bit; bool largest; };
+  std::vector<ExtremeText> extreme_texts;
   size_t key_words = 0;
 
   static bool Supports(const BoundPlan& plan);
