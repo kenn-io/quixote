@@ -625,6 +625,11 @@ class SortState {
         cut_.rows += batch->num_rows();
         batches_.push_back(*batch);
         batch_numbers_.push_back(batch_ordinal);
+        // Before the sort makes anything else for these rows.
+        if (plan_->row_limit && UseHeap()) {
+          query.Wake();
+          return InvokeResult::Ready;
+        }
         if (ranks_ && !ranks_->Append(*plan_, *batch)) ranks_.reset();
         // KeyOrder builds its index in source order from the batches.
         // Only spill thresholds and the dictionary sort need an index
@@ -633,7 +638,7 @@ class SortState {
           for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
           indexed_batches_ = batches_.size();
         }
-        if (plan_->row_limit && (UseHeap() || StartCut())) {
+        if (plan_->row_limit && StartCut()) {
           query.Wake();
           return InvokeResult::Ready;
         }

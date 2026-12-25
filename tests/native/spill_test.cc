@@ -355,6 +355,19 @@ void CheckLargeLimitNeedsNoDisk(const std::filesystem::path& directory) {
   }
 }
 
+// Keys with few values get a code for each row and an index of the rows as they arrive. For one batch of 4,096 rows that is
+// more than the memory limit, while a heap of 100 rows is not. So the sort has to choose the heap before it makes them.
+void CheckLargeLimitChoosesHeapFirst() {
+  SmallLimits limits;
+  auto runtime = Runtime::Make({1, 1, 32 << 20});
+  Session session(runtime, 64 << 10);
+  const auto result = NumberedRows(session, 4096, 4096, [](int64_t) { return 1; })
+      .Select({Col("k"), Col("k").Alias("k2"), Col("id")}).Sort({{"k"}, {"k2"}}).Limit(100).Collect({.max_contexts = 1});
+  const auto ids = Values(result, 2);
+  CHECK(ids.size() == 100);
+  for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(i));
+}
+
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
   const Schema schema{{{"a", Type::Int64}, {"b", Type::Int64}, {"v", Type::Int64}}};
   struct VectorSource : BatchSource {
@@ -986,6 +999,7 @@ int main() {
     CheckMemoryOfLargeLimit(name);
     CheckBoundWithoutOtherColumns();
     CheckLargeLimitNeedsNoDisk(name);
+    CheckLargeLimitChoosesHeapFirst();
     CheckNumericPartitionDiskTransitions(name);
     CheckPrepareMergeHeadroomSpill(name);
     CheckLargeTable(name);
