@@ -28,6 +28,10 @@ def table():
     ("SELECT m * 2 AS a, m + u AS b FROM p", 3),
     ("SELECT sum(u), sum(k * 2), sum(m * 3), sum(length(upper(t))) FROM p", 1),
     ("SELECT count(*) FROM p WHERE k % 7 > 0 AND t > 'a text of a usual length 5'", 1),
+    # The filter drops all of the first rows, so these say nothing about the memory for the others.
+    ("SELECT u, upper(t) AS t FROM p WHERE u >= 80000", 3),
+    ("SELECT u, t, v FROM p WHERE u >= 80000", 3),
+    ("SELECT sum(length(upper(t))), max(k + u) FROM p WHERE u >= 80000", 1),
     # Each step has its own places. With one in each, none may wait for another one.
     ("SELECT a.u, upper(a.t) AS t, b.v FROM p AS a JOIN (SELECT u, upper(v) AS v FROM p WHERE u % 50 = 0) AS b "
      "ON a.u = b.u WHERE a.k % 3 > 0", 3),

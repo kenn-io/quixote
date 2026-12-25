@@ -605,29 +605,45 @@ struct GroupOutput {
   GroupPruning pruning;
 };
 
-bool MakesLongValues(const BoundExpr& expr) {
+bool IsLong(const Type& type) { return type.has_byte_offsets() || type.is_nested(); }
+
+// Adds up `length` of all columns with long values that an expression reads.
+template <class Length>
+uint64_t LongBytes(const BoundExpr& expr, const Length& length) {
   CheckStack();
-  if (expr.op != Op::Column && expr.op != Op::Literal && (expr.type.has_byte_offsets() || expr.type.is_nested())) return true;
+  uint64_t bytes = expr.op == Op::Column && IsLong(expr.type) ? length(expr) : 0;
   for (const auto* part : {expr.left.get(), expr.right.get(), expr.otherwise.get()})
-    if (part && MakesLongValues(*part)) return true;
-  return std::ranges::any_of(expr.fields, [](const auto& field) { return MakesLongValues(*field); });
+    if (part) bytes += LongBytes(*part, length);
+  for (const auto& field : expr.fields) bytes += LongBytes(*field, length);
+  return bytes;
 }
-// About what a row takes, until one has been measured. Nothing if the stage only hands on columns, which belong to
-// its input, or if it groups, since then the groups take the memory.
-uint64_t GuessRowBytes(const BoundPlan& plan) {
-  if (!plan.keys.empty()) return 0;
-  const auto width = [](const Type& type) -> uint64_t {
-    return type.has_byte_offsets() || type.is_nested() ? 256 : (ValueBitWidth(type) + 7) / 8;
-  };
-  uint64_t made = plan.predicates.empty() ? 0 : 12, scratch = 0;
+
+// About what a row takes in a stage, given the length of the values in each long column: the batch that the stage
+// makes, and its scratch space. Nothing if it only hands on columns, which belong to its input, or if it groups, since
+// then the groups take the memory.
+struct RowGuess {
+  uint64_t made = 0, scratch = 0;
+  uint64_t bytes() const { return made + scratch; }
+};
+template <class Length>
+RowGuess GuessRow(const BoundPlan& plan, const Length& length) {
+  RowGuess guess;
+  if (!plan.keys.empty()) return guess;
   for (const auto& value : plan.values) {
     const bool computed = value->op != Op::Column;
-    // The scratch space is there once for all values.
-    if (computed) scratch = std::max(scratch, MakesLongValues(*value) ? 256 : width(value->type));
-    // A filter gathers the columns that it hands on.
-    if (!plan.aggregate && (computed || !plan.predicates.empty())) made += 2 * width(value->type);
+    const auto width = (ValueBitWidth(IsLong(value->type) ? Type(Type::Int64) : value->type) + 7) / 8;
+    const auto text = LongBytes(*value, length);
+    // The scratch space is there once for all values. It has a view of each text.
+    if (computed) guess.scratch = std::max(guess.scratch, text ? 2 * width + text : uint64_t{width});
+    // A filter gathers the columns that it hands on. While a context makes a batch, the last one is still on its way.
+    if (!plan.aggregate && (computed || !plan.predicates.empty())) guess.made += 2 * (width + (IsLong(value->type) ? text : 0));
   }
-  return made + scratch;
+  if (!plan.predicates.empty()) guess.scratch += 12;  // the selection and a value to test
+  return guess;
+}
+// Before the first rows. Few texts are longer.
+RowGuess GuessRow(const BoundPlan& plan) {
+  return GuessRow(plan, [](const BoundExpr&) { return uint64_t{256}; });
 }
 
 class Pipeline : public std::enable_shared_from_this<Pipeline> {
@@ -663,7 +679,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                     !plan_->aggregate && !plan_->row_limit && output_->ordered_output),
         direct_unordered_((contexts > 1 || projection.cutoff) && input_->scan && !plan_->aggregate && !collect_ &&
                           !plan_->row_limit && !output_->ordered_output && output_->internal_sink),
-        context_count_(contexts), guess_row_bytes_(GuessRowBytes(*plan_)),
+        context_count_(contexts), guess_row_bytes_(GuessRow(*plan_).bytes()),
         // With long texts a row can take more than the guess.
         tight_(guess_row_bytes_ && RowsShare() / output_->making->steps / contexts /
                (guess_row_bytes_ >= 256 ? 4 * guess_row_bytes_ : guess_row_bytes_) < kPieceRows),
@@ -1440,7 +1456,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
     }
-    if (!spillable) MeasurePiece(query, local, before - remaining, result ? &*result : nullptr, columns);
+    if (!spillable)
+      MeasureRows(query, local, before - remaining, selection ? selection->size() : count, result ? &*result : nullptr, columns, begin, count);
     if (held_) {
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
@@ -1734,7 +1751,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
     auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
                           0, count, selection, output_->internal_sink, std::move(row_positions));
-    MeasurePiece(query, local, taken, &result, columns);
+    MeasureRows(query, local, taken, survivors, &result, columns, 0, count);
     if (gathered && result.num_rows() < Gathered::small_batch) {
       uint64_t bytes = 0;
       // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
@@ -1769,7 +1786,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::vector<uint32_t> selection, payload_rows;
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
-    uint64_t most_rows = 0;   // that it took at once, see MeasurePiece
+    uint64_t most_rows = 0;   // that it took at once, see MeasureRows
     bool takes_rows = false;  // see MayTakeRows
     bool finished = false, pruning = false;
   };
@@ -1794,7 +1811,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (plan_->aggregate) return rows(part / context_count_, std::clamp<uint64_t>(part, 64, 1024));
     // If later rows are longer, more contexts can be at work than fit now. They take fewer rows.
     const auto taken = std::max<uint64_t>(places_taken_.load(std::memory_order_relaxed), 1);
-    return rows(std::min(part, fit / taken), 64);
+    // Batches of 8,192 rows cost little more than larger ones. So take that few if it lets four contexts in.
+    return rows(std::min(std::max(part / 4, std::min<uint64_t>(part, 8192)), fit / taken), 64);
   }
   // Whether this context may take rows. All contexts that may, in all steps of the query, have to fit into a part of
   // the limit, but each step has at least one. Once a context may, it always can: rows that wait for its own may be
@@ -1820,19 +1838,27 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (tight_) output_->making->bytes.fetch_add(bytes - reserved_bytes_.exchange(bytes, std::memory_order_relaxed), std::memory_order_relaxed);
   }
 
-  // After a context took `rows` rows, while it still counts as active. What it keeps for the next ones counts, and
-  // the batch that it made of these columns.
-  void MeasurePiece(QueryState& query, Local& local, uint64_t rows, const Batch* result, std::span<const Column> input) {
-    // The scratch space can still be that of a larger piece.
-    if (!tight_ || !rows || rows < local.most_rows / 2) return;
-    local.most_rows = std::max(local.most_rows, rows);
-    uint64_t scratch = (local.selection.capacity() + local.payload_rows.capacity()) * sizeof(uint32_t);
-    for (const auto& slot : local.scratch.slots) scratch += slot.Bytes();
-    // While it makes the next batch, the last one is still on its way.
-    const auto made = result ? 2 * ResultBytes(*result, input) : 0;
-    const auto bytes = 1 + scratch / local.most_rows + made / rows;
-    // Of a few rows, many are bytes that any piece takes.
-    if (rows < 1024 && bytes > RowBytes() && scratch + made <= RowsShare() / context_count_) return;
+  // After a context took `rows` rows, while it still counts as active. The filter let `kept` of them pass, but it can
+  // let all of the next ones pass. So this counts bytes for each row that passed: of the batch that the context made,
+  // and of its scratch space, which stays for the next rows. If only a few passed, the columns that it read tell about
+  // how long the values are, from `begin` on for `count` rows.
+  void MeasureRows(QueryState& query, Local& local, uint64_t rows, uint64_t kept, const Batch* result,
+                   std::span<const Column> input, uint64_t begin, uint64_t count) {
+    if (!tight_ || !kept) return;  // A scan need not have read all columns if no row passed.
+    const auto guess = GuessRow(*plan_, [&](const BoundExpr& expr) -> uint64_t {
+      const auto& column = input[expr.column];
+      if (!expr.type.has_byte_offsets() || !column.children) return ColumnRangeBytes(expr.type, column, begin, count) / count;
+      const auto& entries = *column.children;  // the texts of a dictionary, see Dictionary
+      return ColumnRangeBytes(expr.type, entries.columns[0], 0, entries.length) / std::max<uint64_t>(entries.length, 1);
+    });
+    auto bytes = 1 + guess.bytes();
+    if (result && kept >= 64) bytes += 2 * ResultBytes(*result, input) / kept - guess.made;
+    if (kept >= rows / 2 && rows >= 1024 && rows >= local.most_rows) {
+      local.most_rows = rows;
+      uint64_t scratch = (local.selection.capacity() + local.payload_rows.capacity()) * sizeof(uint32_t);
+      for (const auto& slot : local.scratch.slots) scratch += slot.Bytes();
+      bytes += scratch / rows - guess.scratch;
+    }
     auto most = row_bytes_.load(std::memory_order_relaxed);
     while (most < bytes)
       if (row_bytes_.compare_exchange_weak(most, bytes, std::memory_order_relaxed)) {
@@ -4328,7 +4354,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
       !plan->aggregate && plan->keys.empty())
     return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
-  output->holds_rows = GuessRowBytes(*plan) || (!plan->aggregate && plan->keys.empty());
+  output->holds_rows = GuessRow(*plan).bytes() || (!plan->aggregate && plan->keys.empty());
   auto lazy = std::make_shared<LazyPipeline>();
   if (reader) lazy->reader.emplace(std::move(*reader));
   if (input->scan) {
