@@ -118,12 +118,10 @@ def test_computed_values_of_rows_from_files(tmp_path, threads):
               "limited": scan.limit(50), "sorted": scan.sort("w", descending=True).limit(40),
               "grouped": scan.group_by(["k", "t"], [v.sum().alias("v"), w.max().alias("w")])}
     for name, right in rights.items():
-        session.register("kept", right.sort("w").collect().to_arrow())
+        session.register("kept", right.collect().to_arrow())
         results = [session.sql("SELECT * FROM left").window_join(
             source, (v * 2 - w).sum().alias("a"), (v + w).last_value().alias("b"), w.max().alias("c"), qe.count_rows().alias("n"),
             on="t", by="k", start=-2, end=1).collect().to_arrow().to_pylist() for source in (right, session.sql("SELECT * FROM kept"))]
-        if name == "sorted":  # The last of several rows at one time is another one there.
-            for row in (*results[0], *results[1]): del row["b"]
         assert results[0] == results[1], name
         assert any(row["n"] for row in results[0])
 

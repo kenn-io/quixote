@@ -55,8 +55,11 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       else arrived_.emplace_back(place, std::move(*batch));
     }
     if (finished && !arrived_.empty()) {
-      std::ranges::sort(arrived_, {}, &std::pair<uint64_t, Batch>::first);
-      for (auto& [place, batch] : arrived_) index_->Append(budget_, std::move(batch));
+      std::ranges::sort(arrived_, {}, [](const auto& batch) { return batch.first; });
+      for (auto& [place, batch] : arrived_) {
+        index_->Append(budget_, *batch);
+        batch.reset();  // The index may have made a wider copy.
+      }
       arrived_.clear();
     }
   }
