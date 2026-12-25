@@ -41,10 +41,11 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 from benchmarks.conditions import FIRST_RUN, TITLES, WARM_SESSION, condition_of, older_results, read_report  # noqa: E402
 from benchmarks.engines import CONFIGURATIONS, WITH_CLIENT, configurations_of, describe, ran_as_configured  # noqa: E402
-from benchmarks.tpch.cpus import busiest_stretch, disturbed_queries  # noqa: E402
+from benchmarks.tpch.cpus import busiest_stretch  # noqa: E402
 from benchmarks.whole_set import MACHINES, QUIXOTE, RELEASE, ROUND_MARGIN, SHOWN, TIMED_RUNS, TPCH_ONLY, cells, rounds_needed  # noqa: E402
 import draw_benchmarks as draw  # noqa: E402
 import render_benchmark_charts as charts  # noqa: E402
+from benchmarks.tpch.cpus import disturbed_queries  # noqa: E402
 
 ASSETS = ROOT / "docs" / "user" / "assets"
 SUMMARY = ASSETS / "benchmarks.json"
