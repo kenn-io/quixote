@@ -215,28 +215,6 @@ class LocalWriteFile final : public WriteFile {
 void WriteFile::WriteMany(std::span<const ByteBuffer> parts) {
   for (const auto& part : parts) Write(part.view());
 }
-void HostWriteFile::Write(std::span<const std::byte> bytes) {
-  if (bytes.empty()) return;
-  if (cancel_.token().cancelled()) ThrowCancelled();
-  ProfileScope io(ProfileScope::Current(), "ParquetWrite.IO", ProfilePhase::Write);
-  file_.Write(bytes, cancel_.token());
-  io.bytes += bytes.size();
-}
-void HostWriteFile::Finish() {
-  finish_called_ = true;
-  try {
-    file_.Finish(cancel_.token());
-  } catch (...) {
-    finish_error_ = std::current_exception();
-    throw;
-  }
-  cancel_.End();
-}
-void HostWriteFile::RequestCancel() noexcept {
-  CancelledTokens cancelled;
-  cancel_.Cancel(cancelled);
-  cancelled.Tell();
-}
 void IndexSpool::Append(std::span<const std::byte> bytes) {
   if (!file_) {
     file_.reset(std::tmpfile());

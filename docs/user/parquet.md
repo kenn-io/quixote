@@ -73,8 +73,9 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
   memory does not grow. But other queries need I/O threads too: give the runtime one more than you have uploads at the
   same time (`RuntimeOptions::io_threads`). Neither call may wait for another query of the same runtime.
 - **Errors.** Every write ends with one call of `Finish` or one of `Abandon`, also if it fails before the first byte.
-  Your own exception reaches the caller of `WriteParquet` unchanged. If `Finish` throws, `Abandon` is not called: only
-  you can find out whether the file is there.
+  The caller of `WriteParquet` gets the first error. If that is an exception of yours, it arrives unchanged. If `Finish`
+  throws, the caller always gets that exception, and `Abandon` is not called: only you can find out whether the file is
+  there.
 - **Cancel.** The token tells when nobody needs the file any more. Stop waiting then. Once `Finish` has returned, the
   file counts as written, even if a cancel came at the same time.
 - **Skip files.** No value lies outside `min` and `max`, so a query for larger values can skip the file. There is one
@@ -82,7 +83,8 @@ The program prints `rows=3 parts=1 visible=1`, `id: id=1 nulls=0 from 1 to 3` an
   know nothing. `min_exact` and `max_exact` say whether the column has this very value: texts of more than 256 bytes
   have a shorter limit, and limits of floating-point numbers are never exact.
 - **Field IDs.** `field_ids` numbers the columns, so that a lake finds them after a rename. Give one list for each
-  column: its own ID, then those of the fields inside it. A list has two IDs, and a map three.
+  column: its own ID, then those of the fields inside it. A list of numbers has two IDs: its own and that of its element.
+  A map has its own and those of its key and its value.
 - **Disk.** The writer keeps page indexes in a temporary file on the local disk until the end.
 
 ## Supported files

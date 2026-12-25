@@ -27,7 +27,7 @@
 #include "runtime_factory.h"
 #include "test_platform.h"
 #include "nested_copy.h"
-#include "parquet/write_file.h"
+#include "parquet/output_file.h"
 #include "utf8.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -103,15 +103,30 @@ Written Write(const Query& query, ParquetWriteOptions options = {}) {
   const auto footer = Footer(result.bytes, result.info.footer_bytes);
   CHECK(uint64_t(footer.num_rows) == result.info.rows);
   for (size_t c = 0; c < result.info.columns.size(); ++c) {
-    uint64_t stored = 0, values = 0, nulls = 0;
+    uint64_t stored = 0, values = 0, nulls = 0, nans = 0;
+    bool any = false, all_low = true, all_high = true, exact_low = false, exact_high = false;
     for (const auto& group : footer.row_groups) {
       CHECK(group.columns.size() == result.info.columns.size());
       const auto& chunk = group.columns[c].meta_data;
       CHECK(chunk.path_in_schema == result.info.columns[c].path);
       stored += chunk.total_compressed_size, values += chunk.num_values, nulls += chunk.statistics.null_count;
+      const auto& statistics = chunk.statistics;
+      nans += statistics.nan_count;
+      if (statistics.null_count + statistics.nan_count == chunk.num_values) continue;
+      any = true;
+      all_low &= statistics.__isset.min_value, all_high &= statistics.__isset.max_value;
+      exact_low |= statistics.is_min_value_exact, exact_high |= statistics.is_max_value_exact;
     }
     const auto& info = result.info.columns[c];
-    CHECK(info.bytes == stored && info.values == values && info.nulls == nulls);
+    CHECK(info.bytes == stored && info.values == values && info.nulls == nulls && info.nans.value_or(0) == nans);
+    CHECK(info.min.has_value() == (any && all_low) && info.max.has_value() == (any && all_high));
+    CHECK((exact_low || !info.min_exact) && (exact_high || !info.max_exact));
+    // With one row group, its limits are those of the file. Texts are stored as they are.
+    if (footer.row_groups.size() == 1 && info.type.has_byte_offsets()) {
+      const auto& statistics = footer.row_groups[0].columns[c].meta_data.statistics;
+      if (info.min) CHECK(info.min->as_string() == statistics.min_value && info.min_exact == statistics.is_min_value_exact);
+      if (info.max) CHECK(info.max->as_string() == statistics.max_value && info.max_exact == statistics.is_max_value_exact);
+    }
   }
   return result;
 }
@@ -372,6 +387,15 @@ void WrongOptions(Session& session) {
   rejects({.field_ids = {{1, 2}, {3, 4}}}, "column a needs 1 IDs and has 2");
   rejects({.field_ids = {{-1}, {2, 3}}}, "column a has a negative ID");
   rejects({.field_ids = {{1}, {2, 1}}}, "field ID 1 occurs twice");
+  // Each level has the one below it 16 times, so this has 16 to the power of 12 fields.
+  auto wide = Type::Int64;
+  for (int level = 0; level < 12; ++level) {
+    std::vector<Field> parts;
+    for (int i = 0; i < 16; ++i) parts.push_back({"f" + std::to_string(i), wide, true, {}});
+    wide = Type::Struct(std::move(parts));
+  }
+  auto file = std::make_shared<MemoryOutput>();
+  Fails<EngineError>(session.FromTable(Table::FromBatches({{{"x", wide, true, {}}}, {}}, {})), file, {.field_ids = {{1}}}, "too large");
   bool failed = false;
   try { (void)WriteParquet(query, std::shared_ptr<OutputFile>()); }
   catch (const EngineError& error) { failed = error.code() == ErrorCode::Invalid; }
@@ -455,8 +479,10 @@ void Cancels(const std::shared_ptr<Runtime>& runtime) {
   for (const bool throws : {false, true}) {
     auto file = std::make_shared<MemoryOutput>();
     file->on_finish = [&, throws](const CancelToken& cancel) {
+      std::latch told(1);
+      const auto connection = cancel.OnCancel([&] { told.count_down(); });
       std::thread([&] { session.Cancel(); }).join();
-      CHECK(cancel.cancelled());
+      told.wait();  // Another thread can tell it, also after Cancel() has returned.
       if (throws) throw HostError("nobody knows");
     };
     if (throws) Fails<HostError>(query, file, {}, "nobody knows", false);

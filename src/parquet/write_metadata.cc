@@ -257,18 +257,14 @@ class FieldIds {
   size_t column_ = 0, next_ = 0;
 };
 
-// How many IDs a field has with those inside it.
-size_t CountIds(const Field& field) {
+// Adds how many IDs a field has with those inside it. Types share their parts, so a short one can describe more fields
+// than anybody can count. No file has as many as this allows.
+void CountIds(const Field& field, size_t& count) {
   CheckStack();
+  if (++count > ParquetSchemaLimits{}.nodes) throw EngineError(ErrorCode::ResourceLimit, "Parquet schema is too large");
   const auto& type = field.type;
-  if (type.id() == TypeId::kMap) {
-    size_t count = 1;
-    for (const auto& part : type.fields().front().type.fields()) count += CountIds(part);
-    return count;
-  }
-  size_t count = 1;
-  for (const auto& part : type.fields()) count += CountIds(part);
-  return count;
+  const auto parts = type.id() == TypeId::kMap ? type.fields().front().type.fields() : type.fields();
+  for (const auto& part : parts) CountIds(part, count);
 }
 
 // A bound as the file stores it, in the type of the column.
@@ -302,7 +298,9 @@ void CheckFieldIds(const Schema& schema, std::span<const std::vector<int32_t>> f
   std::unordered_set<int32_t> seen;
   for (size_t c = 0; c < field_ids.size(); ++c) {
     const auto& field = schema.fields[c];
-    if (const auto count = CountIds(field); field_ids[c].size() != count)
+    size_t count = 0;
+    CountIds(field, count);
+    if (field_ids[c].size() != count)
       throw EngineError(ErrorCode::Invalid, "field_ids of column " + field.name + " needs " + std::to_string(count) +
                                                 " IDs and has " + std::to_string(field_ids[c].size()));
     for (const auto id : field_ids[c]) {

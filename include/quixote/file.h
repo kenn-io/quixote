@@ -11,7 +11,7 @@ namespace quixote {
 // A file that the application writes itself, for example an upload. It gets the bytes in order, one call at a
 // time, and never calls of two threads at once. Write() and Finish() run on an I/O thread of the runtime. They can
 // wait, but not for a query of the same runtime. An exception from them ends the write, and the caller of the write
-// gets it as it is.
+// gets it as it is, unless the query was cancelled or failed before that.
 //
 // Every write ends with one call of Finish() or one of Abandon(), also if it failed before the first byte.
 class QUIXOTE_EXPORT OutputFile {
