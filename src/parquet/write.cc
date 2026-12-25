@@ -836,7 +836,8 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
-      // What the codec keeps from a small sample is in the way of what it needs for the whole page now.
+      // What the codec keeps from a small sample is in the way of what it needs for the whole page now. But encoded_ stays,
+      // also if it is from a larger column: a new one grows in steps, with the old one beside it, and can need more.
       compressor_.Release();
     }
     if (!use_deltas_) use_deltas_ = use;
