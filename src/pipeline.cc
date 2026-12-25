@@ -17,6 +17,7 @@
 #include "radix_group.h"
 #include "spill.h"
 #include "utf8.h"
+#include "string_ops_view.h"
 #include "filtered_collect.h"
 #include "masked_reduce.h"
 #include "decimal_reduce.h"
@@ -228,7 +229,22 @@ struct GroupSpill {
     }
   }
 
+  // The bytes of the strings from row `begin` to `end` of a column with a dictionary, and those of the longest.
+  // Stops at the row that brings them to `most`.
+  static std::pair<uint64_t, uint64_t> CodedBytes(const Column& column, uint64_t begin, uint64_t end,
+                                                  uint64_t most = UINT64_MAX) {
+    const StringColumnView texts(column);
+    uint64_t total = 0, longest = 0;
+    for (uint64_t row = begin; row < end && total < most; ++row) {
+      const uint64_t bytes = texts.Get(row).value_or(std::string_view{}).size();
+      total += bytes;
+      longest = std::max(longest, bytes);
+    }
+    return {total, longest};
+  }
+
   static uint64_t LongestString(const Column& column, uint64_t begin, uint64_t end) {
+    if (Dictionary(column)) return CodedBytes(column, begin, end).second;
     const auto longest = [&]<class Offset>(Offset) {
       const auto* offsets = column.offsets.data();
       Offset previous = LoadOffset<Offset>(offsets, column.offset + begin), most = 0;
@@ -248,11 +264,22 @@ struct GroupSpill {
   // before a flush, which needs room for copies of its longest key.
   size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
+    // A group table takes the text of an entry once, so small dictionaries need no look at the rows. Larger ones
+    // together could exceed the bound for any number of rows.
+    WorkingBound dictionaries(input_bytes);
+    for (const auto& column : columns) if (const auto* texts = Dictionary(column)) dictionaries.Add(texts->values.size());
     while (count) {
       const auto first = begin + (selection ? selection->front() : 0);
       const auto end = begin + (selection ? uint64_t((*selection)[count - 1]) + 1 : count);
       WorkingBound growth(input_bytes + 1);
       for (const auto& column : columns) {
+        if (const auto* texts = Dictionary(column)) {
+          uint64_t bytes = texts->values.size();
+          if (count == 1 || dictionaries.bytes() > input_bytes / 2)
+            bytes = std::min(bytes, CodedBytes(column, first, end, std::min(bytes, input_bytes + 1)).first);
+          growth.Add(bytes);
+          continue;
+        }
         if (column.children || !column.offsets.size()) continue;
         growth.Add(StringOffset(column, column.offset + end) - StringOffset(column, column.offset + first));
       }
@@ -273,7 +300,8 @@ struct GroupSpill {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
           } else if (growth.bytes() > long_key_bytes && std::ranges::any_of(columns, [&](const auto& column) {
-                return !column.children && column.offsets.size() && LongestString(column, first, end) > long_key_bytes;
+                return (Dictionary(column) || (!column.children && column.offsets.size())) &&
+                    LongestString(column, first, end) > long_key_bytes;
               })) {
             oversized_keys.store(true, std::memory_order_relaxed);
           }
@@ -1113,6 +1141,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
         scan->Input(next.rows);
         if (output_->filter_op) scan->Output(next.rows);
+      }
+      if (next.summary) {
+        AddSummary(local, *next.summary, next.rows);
+        // In a profile it makes no difference that nobody read them.
+        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (output_->op) output_->op->Input(next.rows);
       }
       if (next.status == ScanStatus::Skipped) {
         if (output_->filter_op) output_->filter_op->Input(next.rows);
@@ -3969,6 +4003,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
     if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
   }
+
+  // Adds rows that the scan has not read, because it knows all that the aggregates ask of them.
+  void AddSummary(Local& local, const ScanSummary& summary, uint64_t rows) {
+    SizeScalarState(local);
+    Accumulate(local.scratch, *plan_, summary.extremes, 0, 2, {}, local.accumulators, local.decimals);
+    // The two rows were counted as such. They stand for all.
+    for (size_t c = 0; c < plan_->values.size(); ++c) {
+      const auto& value = *plan_->values[c];
+      if (value.op == Op::CountRows) local.accumulators[c].count += rows - 2;
+      if (value.op != Op::Count) continue;
+      const auto column = value.left->column;
+      local.accumulators[c].count += summary.present[column] - (summary.extremes[column].validity.size() ? 0 : 2);
+    }
+  }
   std::pmr::vector<Local> locals_;
   // Null unless the scan combines small batches, the first in any order and the second in order.
   std::unique_ptr<std::pmr::vector<Gathered>> gathered_;
@@ -4117,6 +4165,20 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
   };
 }
 
+// What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
+static std::vector<SummaryNeed> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
+  if (!plan.aggregate || !plan.keys.empty() || !plan.predicates.empty() || projection.filtering ||
+      projection.outputs.empty() || !projection.byte_lengths.empty()) return {};
+  std::vector<SummaryNeed> needs(projection.outputs.size());
+  for (const auto& value : plan.values) {
+    if (value->op == Op::CountRows) continue;
+    if ((value->op != Op::Min && value->op != Op::Max && value->op != Op::Count) || value->left->op != Op::Column) return {};
+    auto& need = needs[value->left->column];
+    (value->op == Op::Count ? need.count : need.extremes) = true;
+  }
+  return needs;
+}
+
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
@@ -4143,9 +4205,11 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection.cutoff = cutoff;
     lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
+    input->scan->ProjectCodedText(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     lazy->projection.require_positions = bound->emit_row_position;
+    if (!filters) lazy->projection.summaries = SummariesFor(*bound, lazy->projection);
     plan = std::move(bound);
   }
   // Only this single-stage path owns the entire producer budget. A channel,
@@ -4253,6 +4317,14 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     std::optional<SharedReader> reader = {}) {
   if (!input->table && !input->scan && !input->source && !input->channel && !input->shared)
     throw EngineError(ErrorCode::Internal, "the rows of a recursion are read outside its step");
+  if (input->scan && !plan->predicates.empty()) {
+    // A condition that holds for every row needs no look at the rows.
+    auto rest = std::make_shared<BoundPlan>(*plan);
+    SplitScanConjunctions(*rest);
+    const auto count = rest->predicates.size();
+    input->scan->DropSettled(rest->predicates);
+    if (rest->predicates.size() < count) plan = std::move(rest);
+  }
   if (auto* profiler = output->profiler) {
     ProfileSlot* previous = nullptr;
     if (input->channel) previous = input->channel->op;
@@ -5112,6 +5184,82 @@ std::optional<GroupPage> BindGroupPage(const BoundPlan& input, auto next, auto e
   return GroupPage{rows + offset, static_cast<uint32_t>(keys), complete};
 }
 
+// Computes a select list after a limit right above it, and so for the rows that are left. An error in another
+// row is not reported, as with any limit that stops its input. `plans` go from the consumer to the source.
+void LimitBeforeSelect(std::vector<std::shared_ptr<const BoundPlan>>& plans, const Schema& source) {
+  const auto is_column = [](const auto& value) { return value->op == Op::Column; };
+  // A file can give the length of a text without the text.
+  const auto is_length = [&](const auto& value) { return value->op == Op::ByteLength && is_column(value->left); };
+  const auto computed = [&](const auto& value) {
+    return !is_column(value) && !is_length(value) && value->op != Op::Literal && value->op != Op::TypedNull;
+  };
+  const auto plain = [](const BoundPlan& plan) {
+    return !plan.aggregate && !plan.ExtendsRows() && !plan.single_row && plan.order.empty() && !plan.emit_row_position &&
+           plan.distinct == BoundPlan::Distinct::None;
+  };
+  for (size_t i = 0; i + 1 < plans.size();) {
+    const auto limit = plans[i], select = plans[i + 1];
+    if (!limit->row_limit || !plain(*limit) || !limit->predicates.empty() || !std::ranges::all_of(limit->values, is_column) ||
+        !plain(*select) || select->row_limit || std::ranges::none_of(select->values, computed) ||
+        // A filter computes the rows that pass without a copy of their columns. That is worth a batch of rows
+        // too many, if none of them can fail.
+        (!select->predicates.empty() && !limit->row_offset && *limit->row_limit >= 32768 &&
+         std::ranges::all_of(select->values, [](const auto& value) { return SafeGroupProjection(*value); }))) {
+      ++i;
+      continue;
+    }
+    // What the limit takes is the output of the stage before, or with a filter or at the source, which reads no
+    // more than it must, the columns and lengths that the select list needs.
+    const bool first = i + 2 == plans.size();
+    const auto& input = first ? source : plans[i + 2]->schema;
+    const bool direct = !first && select->predicates.empty() && !input.fields.empty();
+    BoundPlan rows{{{}, input.metadata}, {}, select->predicates};
+    rows.upstream = select->upstream;
+    const auto add = [&](const Field& field, std::shared_ptr<const BoundExpr> value) {
+      rows.schema.fields.push_back(field);
+      rows.values.push_back(std::move(value));
+      return rows.values.size() - 1;
+    };
+    std::vector<size_t> slots(input.fields.size(), SIZE_MAX), lengths(select->values.size(), SIZE_MAX);
+    for (size_t v = 0; v < select->values.size(); ++v) {
+      const auto& value = select->values[v];
+      if (!direct && is_length(value)) lengths[v] = add(select->schema.fields[v], value);
+      else VisitColumnRefs(*value, [&](size_t c) { slots[c] = 0; });
+    }
+    for (size_t c = 0; c < slots.size(); ++c) {
+      if (!direct && slots[c] == SIZE_MAX) continue;
+      const auto& field = input.fields[c];
+      slots[c] = add(field, std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c}));
+    }
+    // Constants need no column, but the limit has to count rows.
+    if (rows.values.empty())
+      add({"", Type::Boolean, false, {}}, std::make_shared<BoundExpr>(BoundExpr{Op::Literal, Type::Boolean, false}));
+    auto page = rows;
+    page.predicates.clear();
+    if (!direct) {
+      page.upstream = std::make_shared<BoundPlan>(std::move(rows));
+      for (size_t c = 0; c < page.values.size(); ++c) {
+        const auto& field = page.schema.fields[c];
+        page.values[c] = std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, c});
+      }
+    }
+    page.row_limit = limit->row_limit;
+    page.row_offset = limit->row_offset;
+    BoundPlan top{limit->schema};
+    for (const auto& value : limit->values) {
+      const auto v = value->column;
+      const auto& field = select->schema.fields[v];
+      top.values.push_back(lengths[v] == SIZE_MAX ? RemapColumns(select->values[v], [&](size_t c) { return slots[c]; }) :
+                           std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, lengths[v]}));
+    }
+    top.upstream = std::make_shared<BoundPlan>(std::move(page));
+    plans[i] = std::make_shared<BoundPlan>(std::move(top));
+    plans[i + 1] = plans[i]->upstream;
+    if (!direct) plans.insert(plans.begin() + i + 2, plans[i + 1]->upstream);
+    if (i) --i;  // Another limit can follow.
+  }
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {},
@@ -5119,6 +5267,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   CheckStack();
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
+  LimitBeforeSelect(plans, input->schema);
+  plan = plans.front();
   // Work from the consumer toward its source. Sort is stable for tied keys,
   // and limit and window operations can observe input order. A call keeps it.
   bool ordered = output->ordered_output;
