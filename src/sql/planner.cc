@@ -163,6 +163,21 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
   return q.Select(std::move(proj));
 }
 
+ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
+  ExprAst value, name, access;
+  value.kind = ExprKind::Column;
+  value.text = column.name;
+  value.physical = column.physical;
+  name.kind = ExprKind::String;
+  name.text = field;
+  access.kind = ExprKind::Call;
+  access.text = "struct_field";
+  value.pos = name.pos = access.pos = pos;
+  access.args = {std::move(value), std::move(name)};
+  SetNesting(access);
+  return access;
+}
+
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing) {
   const std::string fq = detail::FoldAscii(qualifier);
@@ -1765,12 +1780,35 @@ Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
 // SELECT / GROUP BY / WINDOW / ORDER BY / SET OPS
 // ============================================================================
 
+// name.* where no table has this name: the struct column and its fields, as columns of a table.
+static std::pair<const ColumnRef*, std::vector<ColumnRef>> FieldsOfStar(const ExprAst& star,
+                                                                       const std::vector<ColumnRef>& cols) {
+  const auto folded = detail::FoldAscii(star.qualifier);
+  if (folded.empty() || std::ranges::find(cols, folded, &ColumnRef::folded_qualifier) != cols.end()) return {};
+  if (std::ranges::none_of(cols, [&](const auto& c) { return !c.hidden && c.folded_name == folded; })) return {};
+  const auto* column = ResolveColumn(cols, "", star.qualifier, star.pos);
+  if (column->type.id() != TypeId::kStruct)
+    Fail(star.pos, star.qualifier + ".* needs a table or a struct, but the column '" + column->name + "' is " +
+                       column->type.ToString(), ErrorCode::Type);
+  std::vector<ColumnRef> fields;
+  for (const auto& f : column->type.fields()) {
+    auto name = detail::FoldAscii(f.name);
+    // s.a and s."A" read the same field, so there is no way to name the other one.
+    if (const auto same = std::ranges::find(fields, name, &ColumnRef::folded_name); same != fields.end())
+      Fail(star.pos, star.qualifier + ".* is not supported for a struct with the fields '" + same->name + "' and '" + f.name +
+                         "', which differ only in case", ErrorCode::NotImplemented);
+    fields.push_back({column->name, folded, f.name, std::move(name), column->physical, f.type});
+  }
+  return {column, std::move(fields)};
+}
+
 std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
                                              const std::vector<ColumnRef>& cols) {
   std::vector<SelectItemAst> out;
   for (const auto& it : items) {
     if (it.expr.kind == ExprKind::Star) {
       const std::string fq = detail::FoldAscii(it.expr.qualifier);
+      const auto [value, fields] = FieldsOfStar(it.expr, cols);
       size_t matched = 0;
       std::vector<bool> excluded(it.exclude.size()), replaced(it.replace.size());
       auto exclude = [&](const ColumnRef& c) {
@@ -1793,7 +1831,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           return source != cols.end() && exclude(*source);
         });
       };
-      for (const auto& c : cols) {
+      for (const auto& c : value ? fields : cols) {
         if (c.second_name || (!fq.empty() && c.folded_qualifier != fq)) continue;
         if (!c.hidden || !fq.empty()) ++matched;
         if (exclude(c) || merged_from_excluded(c)) continue;
@@ -1806,7 +1844,9 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
         expanded.expr.qualifier = c.qualifier;
         expanded.expr.text = c.name;
         expanded.expr.physical = c.physical;
-        expanded.alias = c.name;
+        // A field has its name without an alias. An alias would stand for the field in the rest of the query.
+        if (value) expanded.expr = FieldOf(*value, c.name, it.expr.pos);
+        else expanded.alias = c.name;
         for (size_t i = 0; i < it.replace.size(); ++i) {
           if (detail::FoldAscii(it.replace[i]) != c.folded_name) continue;
           if (replaced[i])
