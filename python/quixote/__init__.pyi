@@ -448,6 +448,11 @@ class Query:
                   direction: Literal["backward", "forward"] = "backward",
                   within: int | _timedelta | tuple[int, str] | None = None, strict: bool = False,
                   suffix: str = "_right") -> Query: ...
+    def window_join(self, other: Query, *aggregates: Expr, start: int | _timedelta | tuple[int, str] | None,
+                    end: int | _timedelta | tuple[int, str] | None, on: str | None = None,
+                    by: str | Sequence[str] | None = None, closed: Literal["both", "left", "right", "none"] = "both",
+                    left_on: str | None = None, right_on: str | None = None,
+                    left_by: str | Sequence[str] | None = None, right_by: str | Sequence[str] | None = None) -> Query: ...
     @overload
     def limit(self, rows: int, offset: int = 0) -> Query: ...
     @overload

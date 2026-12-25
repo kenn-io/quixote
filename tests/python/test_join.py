@@ -19,8 +19,10 @@ def test_composite_join(workers, how, expected):
     with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
         left = session.from_arrow(pa.record_batch({"k": [1, 1, None, 1], "b": [True, False, True, True],
                                                   "v": [10, 20, 30, 40]}))
-        right = session.from_arrow(pa.record_batch({"id": [1, None, 1], "b": [True] * 3,
-                                                   "v": [11, 13, 12]}))
+        # Rows with NULL match nothing. There are so many that the join runs on several threads.
+        more = 100_000
+        right = session.from_arrow(pa.record_batch({"id": [1, None, 1] + [None] * more, "b": [True] * (3 + more),
+                                                   "v": [11, 13, 12] + [0] * more}))
         result = pa.table(left.join(right, left_on=["k", "b"], right_on=["id", "b"], how=how).collect())
         names = ["v", "v_right"] if how in ("inner", "left") else ["v"]
         assert sorted(zip(*(result[name].to_pylist() for name in names))) == expected
@@ -214,18 +216,19 @@ def test_grouped_join_skips_unreferenced_string_payload():
 
 @pytest.mark.parametrize("how", ["inner", "left", "semi", "anti"])
 def test_residual_spans_duplicate_chain(how):
-    count = 10001
+    count = 44_001  # Three rows can each meet all of them, which is work for four threads.
+    last = count - 1
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
-        left = session.from_arrow(pa.record_batch({"k": [1, 2, 1], "v": [9999, 0, 10000]}))
+        left = session.from_arrow(pa.record_batch({"k": [1, 2, 1], "v": [last - 1, 0, last]}))
         right = session.from_arrow(pa.record_batch({"k": [1] * count, "v": range(count)}))
         query = left.join(right, "k", how=how, filter=qe.col("v") < qe.col("v_right"))
         result = pa.table(query.collect())
         assert result["v"].to_pylist() == {
-            "inner": [9999], "left": [9999, 0, 10000],
-            "semi": [9999], "anti": [0, 10000],
+            "inner": [last - 1], "left": [last - 1, 0, last],
+            "semi": [last - 1], "anti": [0, last],
         }[how]
         if how == "left":
-            assert result["v_right"].to_pylist() == [10000, None, None]
+            assert result["v_right"].to_pylist() == [last, None, None]
 
 
 def test_nested_right_build_and_parallel_probe_order():
@@ -644,10 +647,12 @@ def test_outer_join_against_duckdb(workers, how, dtype):
     values = {pa.string(): ["", "雪"], pa.bool_(): [False, True],
               pa.float64(): [float("nan"), -0.0]}.get(dtype, [1, 2])
     a, b = values
-    left = pa.record_batch({"lk": pa.array([a, a, b, None, a], dtype),
-                     "tag": [1, 1, 2, 1, None], "i": [1, 3, 4, 5, 0]})
-    right = pa.record_batch({"rk": pa.array([a, a, a, b, None, a], dtype),
-                      "tag": [1, 1, 1, 2, 1, None], "j": [2, 4, None, 0, 6, 7]})
+    # So many rows without a partner that several threads run the join.
+    more = 600
+    left = pa.record_batch({"lk": pa.array([a, a, b, None, a] + [None] * more, dtype),
+                     "tag": [1, 1, 2, 1, None] + [1] * more, "i": [1, 3, 4, 5, 0, *range(10, 10 + more)]})
+    right = pa.record_batch({"rk": pa.array([a, a, a, b, None, a] + [None] * more, dtype),
+                      "tag": [1, 1, 1, 2, 1, None] + [1] * more, "j": [2, 4, None, 0, 6, 7, *range(10, 10 + more)]})
     with duckdb.connect(config={"threads": workers}) as db:
         db.register("l", left)
         db.register("r", right)
@@ -703,7 +708,7 @@ def test_outer_join_unmatched_tail(how):
 
 @pytest.mark.parametrize("how", ["right", "full"])
 def test_outer_residual_across_output_batches(how):
-    size = 10001
+    size = 140_001  # Two rows can each meet all of them, which is work for eight threads.
     with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
         l = session.from_arrow(pa.record_batch({"k": [1, 1], "v": [size - 2, size]}))
         r = session.from_arrow(pa.record_batch({"k": [1] * size, "v": range(size)}))

@@ -75,6 +75,7 @@ the query uses them.
   `JoinType::Cross`. `Query::AsofJoin` finds the latest row of a series
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
+  `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
@@ -311,6 +312,8 @@ The program prints `total=47055`, `pairs=3`, and an error, because there is no
 series with the name `roots`:
 
 - The name of the series is a text. It decides which columns the call has.
+- A call can leave out `start`, because it is registered as optional. SQL gives it by
+  name, `start => 95`.
 - An `EngineError` with `ErrorCode::Invalid` tells the user what is wrong with an
   argument. The example checks the name and the size of `stop`.
 - `context.cancel()` ends the wait for a server if the statement is cancelled.
@@ -329,16 +332,26 @@ The details:
   `open` and the source holds here too.
 - **Equal calls.** Calls with equal arguments in one statement are one call: `bind`
   runs once, and all of them read the same rows. The values must be exactly the same,
-  however SQL writes them: `2` and `1 + 1` are. As with a catalog table that a query
+  however SQL writes them: `2` and `1 + 1` are, and it does not matter whether a value has
+  a name. As with a catalog table that a query
   reads twice, Quixote can then keep all rows of the call in memory, and they count toward
   the memory limit.
-- **Arguments.** `call["stop"]` and `call.arguments()[0]` give a `Value` of the type that
-  you registered. Read whole numbers with `as_int64()` or `as_uint64()`, a `REAL` or
-  `DOUBLE` with `as_double()`, a `DECIMAL` with `as_decimal()`, text and binary with
-  `as_string()`, and a `BOOLEAN` with `as_bool()`. These fail for NULL, so ask `is_null()`
-  first. `as_int64()` also reads dates, times and timestamps, in the unit of the type: a
-  `Date32` counts days and a `Date64` milliseconds. `ToString()` works for every type. A
-  copy of `call` can outlive the statement.
+- **Arguments by name.** The first arguments can go by position. The others are written as
+  `name => value` or `name := value`, in any order, also for parameters that are not
+  optional. `f(size = 3)` is an error, because `=` compares.
+- **Optional parameters.** Set `optional` for a parameter that a call can leave out. Such
+  parameters come after all others. An argument that was left out is NULL in `call`, so a
+  function that treats both alike needs only `is_null()`. `call.given("start")` tells them
+  apart: it is false for an argument that was left out, and true for a NULL that somebody
+  wrote. If you hand the arguments on to a service, ask `given` and do not skip every NULL.
+- **Arguments.** `call["stop"]` gives a `Value` of the type that you registered, and so
+  does `call.arguments()[1]`, since `stop` is the second parameter. Read whole numbers
+  with `as_int64()` or `as_uint64()`, a `REAL` or `DOUBLE` with `as_double()`, a `DECIMAL`
+  with `as_decimal()`, text and binary with `as_string()`, and a `BOOLEAN` with
+  `as_bool()`. These fail for NULL, so ask `is_null()` first. `as_int64()` also reads
+  dates, times and timestamps, in the unit of the type: a `Date32` counts days and a
+  `Date64` milliseconds. `ToString()` works for every type. A copy of `call` can outlive
+  the statement.
 - **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or
   `current_date - 7`. Computing one argument can take up to 16 MiB of memory.
 - **Numbers of another type.** A value of a type for whole numbers becomes any type for
@@ -354,8 +367,8 @@ The details:
   or binary for its large type and back. A quoted date, time, timestamp, `DECIMAL`,
   `BOOLEAN` or `BLOB` works too, if nothing of it is lost. `'2024-02-29 12:34:56'` for a
   `DATE` is an error. Everything else needs a `CAST`.
-- **What it cannot pass yet.** Columns of another table, subqueries, and arguments by
-  name. A parameter cannot be a list, a struct or a map. A persistent view cannot call the
+- **What it cannot pass yet.** Columns of another table and subqueries. A parameter cannot
+  be a list, a struct or a map. A persistent view cannot call the
   function, but a temporary view can.
 - **Threads.** `bind` runs on the thread that called `Sql` or `Execute`, and several
   threads can call it at once. It may wait and may use the session. If it plans SQL that

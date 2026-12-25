@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
+
 #include "pipeline.h"
 
 namespace quixote::detail {
@@ -48,6 +50,8 @@ struct WindowPlan {
 // A frame keeps partial results for this many rows at a time, as a power of two.
 // Tests lower it on the thread that starts a query.
 inline thread_local unsigned window_frame_block_bits = 12;
+// Tests count here how many rows a function has looked at before it computed a frame.
+inline std::atomic<uint64_t>* window_rows_prepared = nullptr;
 // Whether contexts can evaluate ranges of such a window without partitions at the same time, if none
 // of the columns that pass through it is nested.
 bool RunsOnRanges(const Schema& input, const WindowPlan& window);
