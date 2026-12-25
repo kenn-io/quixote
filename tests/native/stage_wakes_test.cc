@@ -122,13 +122,42 @@ void OthersTakeTheRestOfABatch() {
   f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
 }
+
+// The rows of a shared part are copied into larger batches before its readers get them, by all threads.
+void AllCopyASharedPart() {
+  Fixture f;
+  constexpr int kSteps = 3, kBatches = 32 * kSteps;  // At most 32 for each step.
+  SharedResult shared;
+  shared.coalesce = true;
+  shared.readers.push_back(nullptr);
+  size_t asleep = 0;
+  std::vector<int> steps(kContexts);
+  const auto query = RuntimeAccess::Start(f.session, [&](QueryState& state, size_t index) {
+    if (shared.output->finished) return InvokeResult::Finished;
+    if (!shared.output->table) {
+      if (index != 0) { ++asleep; return InvokeResult::Waiting; }
+      if (asleep + 1 < kContexts) return InvokeResult::Ready;
+      std::vector<Batch> batches;
+      for (int64_t i = 0; i < kBatches; ++i) batches.push_back(FixtureBatch(kPairs, {{i}, {i}}));
+      shared.output->table = Table::FromBatches(kPairs, std::move(batches));
+    }
+    ++steps[index];
+    const auto result = shared.Publish(state, InvokeResult::Finished);
+    if (shared.output->finished) state.Wake();
+    return result;
+  }, {}, {}, kContexts);
+  f.order->RunToEnd(*query);
+  CHECK(shared.output->finished && shared.output->table->num_rows() == kBatches);
+  CHECK(shared.output->table->batches().size() == kSteps);
+  CHECK(steps[0] < kSteps);
+}
 }  // namespace
 
 int main() {
   const std::pair<const char*, void (*)()> tests[]{{"NothingStandsStill", [] {
         for (const auto contexts : {size_t{1}, size_t{2}, size_t{5}, size_t{32}}) NothingStandsStill(contexts);
       }},
-      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}};
+      {"OthersTakeTheRestOfABatch", OthersTakeTheRestOfABatch}, {"AllCopyASharedPart", AllCopyASharedPart}};
   int failed = 0;
   for (const auto& [name, test] : tests) {
     try { test(); }

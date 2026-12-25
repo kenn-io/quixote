@@ -120,7 +120,9 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     const auto run = batches.subspan(begin, next - begin);
     if (run.size() > 1 && count) {
       ++active;
+      const bool others_can_copy = next < batches.size() && !std::exchange(announced, true);
       lock.unlock();
+      if (others_can_copy) query.Wake();
       std::optional<Batch> batch;
       try {
         ProfileScope phase(output->op);

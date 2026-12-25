@@ -1563,7 +1563,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       --active_;
       // The last active reader wakes context zero if it is waiting to start a flush.
       if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
-      if (!scan_ || (eof_ && !active_)) wake_all = true;
+      // Whoever makes input available tells the others, except of a batch that it takes itself. If a part of that is
+      // left, they hear of it here.
+      const bool rest = current_ && position_ < current_->num_rows();
+      if ((eof_ && !active_) || (!scan_ && (!plan_->aggregate || rest))) wake_all = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() && !distinct_ && !spillable &&
           active_ == 0 && current_ && table_index_ == input_->table->batches().size() &&
@@ -3804,6 +3807,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (!ordered_.empty()) {
           std::lock_guard lock(output_->mutex);
           if (output_->Full()) return output_->BlockProducer();
+          // The consumer has made room since. The next rows are there, since no other context publishes in this phase. If
+          // one could, this context would have to wait here, or it would come back again and again until that one is done.
           return InvokeResult::Ready;
         }
         {
@@ -3918,7 +3923,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!ordered_.empty()) {
         std::lock_guard lock(output_->mutex);
         if (output_->Full()) return output_->BlockProducer();
-        return InvokeResult::Ready;
+        return InvokeResult::Ready;  // As at the end of all runs: only because no other context publishes now.
       }
       group.Reset();
       position = 0;
@@ -5801,8 +5806,13 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         StopUnreadParts(*stages);
         query.Wake();
       }
-      const bool published = !last && stage.output->sink_wake.exchange(false);
-      const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
+      // Only news wakes the others: rows that nobody has taken yet, and once that the stage has finished, since they all
+      // skip it from then on. A wake too many costs more than itself. It starts the threads that all the other places
+      // have left asleep.
+      const bool published = !last && stage.output->sink_wake.exchange(false) &&
+          stage.output->has_batch.load(std::memory_order_acquire);
+      const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire) &&
+          !stage.output->end_announced.exchange(true);
       if (!active.empty() && query.HasOutstandingIO(index)) {
         if (stage_done || published) query.Wake();
         return InvokeResult::Waiting;
