@@ -442,7 +442,7 @@ size_t Windows::Take(int64_t offset, std::span<std::byte> to) {
       ++i;
       continue;
     }
-    const auto count = std::min(to.size() - done, window.bytes.size() - at);
+    const auto count = std::min<size_t>(to.size() - done, window.bytes.size() - at);
     std::memcpy(to.data() + done, window.bytes.data() + at, count);
     done += count;
     window.left -= std::min<uint64_t>(window.left, count);
