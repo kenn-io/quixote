@@ -51,15 +51,22 @@ Found Run(Session& session, const std::string& sql) {
   return found;
 }
 
-// More than it is worth to test each row for.
+// Eighteen comparisons, more than it is worth to make for each row.
 std::string NineReaders() {
   std::string from, where;
   for (int day = 0; day < 9; ++day) {
     const auto name = "d" + std::to_string(day);
     from += (day ? ", daily " : " FROM daily ") + name;
-    where += (day ? " AND " : " WHERE ") + name + ".day = " + std::to_string(day);
+    where += (day ? " AND " : " WHERE ") + name + ".day = " + std::to_string(day) + " AND " + name + ".day < 24";
   }
   return " SELECT d0.n" + from + where;
+}
+
+// Of a single reader, and too many as well.
+std::string ManyConditions() {
+  std::string sql;
+  for (int day = 100; day < 300; ++day) sql += " AND a.day <> " + std::to_string(day);
+  return sql;
 }
 
 struct Case {
@@ -108,10 +115,15 @@ const std::vector<Case> kCases = {
      " UNION ALL SELECT d.day, d.n FROM steps s JOIN daily d ON d.day = s.day + 7)"
      " SELECT s.day FROM steps s JOIN daily d ON d.day = s.day WHERE d.day IN (5, 10)", {{10}}, {kRows}},
     {"WITH daily AS " + kDaily + NineReaders(), {{8}}, {kRows}},
+    {kTwoDays + " AND b.day = 6" + ManyConditions(), {{8, 8}}, {kRows}},
 
     // To test each row would take time and drop few of them, or a search in a text would take longer than to group it.
     {"SELECT n FROM (SELECT tenant, count(*) AS n FROM sales GROUP BY tenant) WHERE tenant = 'only one'", {{200}}, {kRows}},
     {"SELECT count(*) FROM " + kDaily + " WHERE day >= 1", {{23}}, {kRows, 23}},
+    {"SELECT n FROM " + kDaily + " WHERE day = 5 OR day = 30 OR day = 31", {{8}}, {8}},
+    {"SELECT n FROM " + kDaily + " WHERE day = 5 OR day = 30 OR day = 31 OR day = 32 OR day = 33", {{8}}, {kRows}},
+    {"SELECT n FROM " + kDaily + " WHERE day IN (5, 30, 31, 32, 33, 34, 35, 36, 37)", {{8}}, {kRows}},
+    {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text IN ('x', 'a', 'b', 'c', 'd')", {{8}}, {8}},
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text LIKE '%x%'", {{8}}, {kRows}},
     {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text = 'x'", {{8}}, {8}},
 

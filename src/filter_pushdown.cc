@@ -7,6 +7,7 @@
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
+#include <iterator>
 #include <memory_resource>
 #include <optional>
 #include <ranges>
@@ -20,7 +21,9 @@ using ExprPtr = std::shared_ptr<const BoundExpr>;
 // A condition that rows of some part of the plan have to pass later on.
 struct Condition {
   ExprPtr expr;
-  bool below_grouping;  // Only these are copied. Others are where the planner wanted them.
+  // What it saves to drop a row before the grouping that the condition has passed, in comparisons of two numbers.
+  // Zero above all groupings. There it is where the planner wanted it, and gets no copy.
+  uint64_t saves;
 };
 using Conditions = std::vector<Condition>;
 
@@ -72,40 +75,80 @@ bool IsQuick(const BoundExpr& expr) {
   }
 }
 
-// A look at a few rows from all over the table.
-bool DropsHalf(const Table& table, const ExprPtr& condition) {
+// How long a condition takes for each row, in comparisons of two numbers. These are measured.
+uint64_t CostOf(const BoundExpr& expr) {
+  CheckStack();
+  constexpr uint64_t kText = 5, kLongList = 45;
+  if (expr.op == Op::And || expr.op == Op::Or) return CostOf(*expr.left) + CostOf(*expr.right);
+  if (expr.op == Op::Between) return 2;
+  if (!expr.left) return 1;
+  const uint64_t one = expr.left->type.has_byte_offsets() ? kText : 1;
+  if (expr.op != Op::IsIn) return one;
+  const auto values = expr.membership->integers.size() + expr.membership->strings.size();
+  return values <= 8 ? one * std::max<uint64_t>(values, 1) : kLongList;
+}
+
+struct RowCount { uint64_t all, passed; };
+
+// Among a few rows from all over the table.
+RowCount CountInSample(const Table& table, const std::vector<ExprPtr>& conditions) {
   constexpr uint64_t kSlices = 8, kSliceRows = 128;
   BoundPlan test;
-  test.predicates = {condition};
+  test.predicates = conditions;
   std::pmr::monotonic_buffer_resource memory;
   KernelScratch scratch(&memory);
   std::pmr::vector<uint32_t> selection(&memory);
-  uint64_t seen = 0, passed = 0, first = 0, slice = 0;
+  RowCount rows{0, 0};
+  uint64_t first = 0, slice = 0;
   for (const auto& batch : table.batches()) {
     for (; slice < kSlices; ++slice) {
       const auto begin = table.num_rows() * slice / kSlices;
       if (begin >= first + batch.num_rows()) break;
       const auto count = std::min(kSliceRows, first + batch.num_rows() - begin);
-      seen += count;
-      passed += SelectRows(scratch, test, Columns(batch), begin - first, count, selection, nullptr).size();
+      rows.all += count;
+      rows.passed += SelectRows(scratch, test, Columns(batch), begin - first, count, selection, nullptr).size();
     }
     first += batch.num_rows();
   }
-  return passed <= seen / 2;
+  return rows;
 }
 
-// Whether a copy of the condition saves time where the rows come from. The condition itself is tested once for each
-// group, and its copy for each row. A grouping with few groups takes no longer than such a test, so the copy has to
-// drop many rows, and that has to be known before.
-bool PaysOff(const Input& input, const ExprPtr& condition, bool below_join) {
-  if (input.table) return IsQuick(*condition) && DropsHalf(*input.table, condition);
-  if (!input.scan) return false;
-  // If the footers rule out half of the rows, the others may all pass.
-  const auto estimate = input.scan->EstimateScan({&condition, 1}, std::vector<bool>(input.schema.fields.size()));
-  if (!estimate) return false;
-  if (estimate->surviving_rows <= estimate->total_rows / 2) return true;
-  // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
-  return below_join && estimate->total_rows <= 4 * kRowsPerContext && IsQuick(*condition);
+// The copies that save time where the rows come from. A condition itself is tested once for each group, and its copy
+// for each row. Some groupings take no longer than a few comparisons. So a copy has to drop many of the rows that the
+// others leave, and that has to be known before.
+std::vector<ExprPtr> ChooseCopies(const Input& input, const std::vector<ExprPtr>& own, const Conditions& conditions, bool below_join) {
+  constexpr int kMostLooks = 4;  // Small queries notice each of them.
+  constexpr uint64_t kMostCostInCalendar = 16;
+  std::vector<ExprPtr> copies;
+  std::optional<uint64_t> left;  // How many rows pass the copies so far.
+  int looks = 0;
+  for (const auto& [expr, saves] : conditions) {
+    const auto cost = CostOf(*expr);
+    if (!saves || (input.table && cost >= saves)) continue;
+    if (++looks > kMostLooks) break;
+    // The query can say it of both sides of a join, and then it comes twice.
+    const auto known = [&](const auto& e) { return BoundExprEqual(e, expr); };
+    if (std::ranges::any_of(own, known) || std::ranges::any_of(copies, known)) continue;
+    copies.push_back(expr);
+    bool pays_off = false;
+    if (input.table && IsQuick(*expr)) {
+      const auto [all, passed] = CountInSample(*input.table, copies);
+      const auto before = left.value_or(all);
+      pays_off = passed <= before / 2 && cost * before < saves * (before - passed);
+      if (pays_off) left = passed;
+    } else if (input.scan) {
+      const auto estimate = input.scan->EstimateScan(copies, std::vector<bool>(input.schema.fields.size()));
+      if (!estimate) return {};
+      // If the footers rule out half of the rows, the others may all pass. Only these are tested.
+      const auto before = left.value_or(estimate->total_rows), after = std::min(estimate->surviving_rows, before);
+      pays_off = after <= before / 2 && cost * after < saves * (before - after);
+      if (pays_off) left = after;
+      // A calendar is read in no time, and a join with a few of its days leaves few rows of a large table.
+      else pays_off = below_join && estimate->total_rows <= 4 * kRowsPerContext && IsQuick(*expr) && cost <= kMostCostInCalendar;
+    }
+    if (!pays_off) copies.pop_back();
+  }
+  return copies;
 }
 
 void AddConjuncts(const ExprPtr& expr, Conditions& out) {
@@ -114,7 +157,7 @@ void AddConjuncts(const ExprPtr& expr, Conditions& out) {
     AddConjuncts(expr->left, out);
     AddConjuncts(expr->right, out);
   } else {
-    out.push_back({expr, false});
+    out.push_back({expr, 0});
   }
 }
 
@@ -126,24 +169,26 @@ class Pusher {
   JoinChild RunShared(const JoinChild& part, const SharedResult* result) {
     const auto found = wanted_.find(result);
     if (recursion_ || found == wanted_.end() || !found->second.expr) return Run(part);
-    return Place(part, {{found->second.expr, false}}, false);
+    return Place(part, {{found->second.expr, 0}}, false);
   }
 
  private:
   // The rows of a shared part that its readers want so far, or null if one of them wants all.
-  struct Wanted { ExprPtr expr; int parts; };
+  struct Wanted { ExprPtr expr; uint64_t cost; };
 
   void AddReader(const SharedResult* result, const Conditions& conditions) {
-    // With more of them, each row takes longer to test, and hardly any row is of no use to all.
-    constexpr int kMostParts = 8;
+    // All of them together are tested for each row, apart from what gets lost on the way down. More has no chance.
+    constexpr uint64_t kMostCost = 64;
+    uint64_t cost = 0;
+    for (const auto& condition : conditions) cost += CostOf(*condition.expr);
     ExprPtr mine;
-    for (const auto& condition : conditions) mine = mine ? Both(Op::And, std::move(mine), condition.expr) : condition.expr;
-    const auto [at, first] = wanted_.try_emplace(result, Wanted{mine, 1});
-    auto& [all, parts] = at->second;
-    if (first || !all) return;
-    if (!mine) all = nullptr;
-    else if (BoundExprEqual(all, mine)) return;
-    else all = ++parts > kMostParts ? nullptr : Both(Op::Or, std::move(all), std::move(mine));
+    if (cost <= kMostCost)
+      for (const auto& condition : conditions) mine = mine ? Both(Op::And, std::move(mine), condition.expr) : condition.expr;
+    const auto [at, first] = wanted_.try_emplace(result, Wanted{mine, cost});
+    auto& all = at->second;
+    if (first || !all.expr || (mine && BoundExprEqual(all.expr, mine))) return;
+    all.cost += cost;
+    all.expr = mine && all.cost <= kMostCost ? Both(Op::Or, std::move(all.expr), std::move(mine)) : nullptr;
   }
 
   // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
@@ -159,19 +204,16 @@ class Pusher {
           for (const auto& condition : conditions) if (auto moved = Below(*stage, condition)) below.push_back(std::move(*moved));
         if (Computes(*stage)) for (const auto& predicate : stage->predicates) AddConjuncts(predicate, below);
       }
+      // Those that do not come along are only tested later. It takes time to adapt each one to the stages below.
+      constexpr size_t kMostConditions = 16;
+      if (below.size() > kMostConditions) below.erase(below.begin() + kMostConditions, below.end());
       conditions = std::move(below);
       stages.push_back(stage);
     }
     JoinChild out{PlaceInInput(part.input, conditions), nullptr};
     auto predicates = stages.back()->predicates;
-    if (Computes(*stages.back())) {
-      for (const auto& [expr, below_grouping] : conditions) {
-        // The query can say it of both sides of a join, and then it comes twice.
-        const auto known = [&](const auto& p) { return BoundExprEqual(p, expr); };
-        if (below_grouping && std::ranges::none_of(predicates, known) && PaysOff(*part.input, expr, below_join))
-          predicates.push_back(expr);
-      }
-    }
+    if (Computes(*stages.back()))
+      std::ranges::copy(ChooseCopies(*part.input, predicates, conditions, below_join), std::back_inserter(predicates));
     out.plan = part.plan;
     if (predicates.size() == stages.back()->predicates.size()) return out;
     out.plan = nullptr;
@@ -205,6 +247,11 @@ class Pusher {
            (value->left->type.id() != TypeId::Decimal128 || value->left->type.precision() + 12 > value->type.precision());
   }
 
+  // What it takes at least to group a row by these keys, in comparisons of two numbers.
+  static uint64_t WorkForRow(const std::vector<std::shared_ptr<const BoundExpr>>& keys) {
+    return std::ranges::any_of(keys, [](const auto& key) { return key->type.has_byte_offsets(); }) ? 48 : 4;
+  }
+
   // The condition on the rows that the stage reads. None if it says something else there.
   static std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) {
     if (!stage.order.empty()) return condition;
@@ -218,7 +265,7 @@ class Pusher {
       return columns[c]->column;
     });
     if (!expr) return {};
-    return Condition{std::move(*expr), condition.below_grouping || groups};
+    return Condition{std::move(*expr), groups ? WorkForRow(columns) : condition.saves};
   }
 
   TreePtr<Input> PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
@@ -261,9 +308,9 @@ class Pusher {
             return is_right ? c - left_columns : c;
           });
         };
-        if (auto expr = left_free ? in(false) : std::nullopt) left.push_back({std::move(*expr), condition.below_grouping});
+        if (auto expr = left_free ? in(false) : std::nullopt) left.push_back({std::move(*expr), condition.saves});
         else if (auto expr = right_free && !join.asof ? in(true) : std::nullopt)
-          right.push_back({std::move(*expr), condition.below_grouping});
+          right.push_back({std::move(*expr), condition.saves});
       }
       // Rows whose keys no row of the other side can have never meet one, and they can come from a grouping as well.
       // This also holds for NOT IN, since the query counts the nulls among the keys beside the join.
@@ -322,7 +369,7 @@ class Pusher {
         if (!plan.schema.fields[c].nullable && other_plan.schema.fields[other_key].nullable) return {};
         return other_key;
       });
-      if (other) out.push_back({std::move(*other), false});
+      if (other) out.push_back({std::move(*other), 0});
     }
   }
 
