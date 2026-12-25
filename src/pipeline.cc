@@ -5766,6 +5766,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
       destination->accepts_gathered = next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
+      if (next != plans.rend() && (*next)->window && !stage->order.empty() && !stage->row_limit)
+        destination->totals = WindowTotals::For(stage->schema, *next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
       // A multi-context scan feeding a sort or top-K directly can deliver
