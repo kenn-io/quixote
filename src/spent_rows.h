@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "batch.h"
+#include "pipeline.h"
 #include "runtime.h"
 #include <exception>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -13,7 +15,8 @@ namespace quixote::detail {
 // lock, its results are out, and the others have been woken.
 //
 // Every context that lets go of a reference keeps the rows in its own step, since nobody knows whose is the last one.
-// Memory of the query goes at once, because others can need it.
+// It does so before it works with them: they go with an exception as well. Memory of the query goes at once, because
+// others can need it.
 class SpentRows {
  public:
   template <class Step>
@@ -27,6 +30,12 @@ class SpentRows {
     }
   }
 
+  // Takes the next batch from a channel, whose lock the caller has, for this step to work with.
+  static std::optional<Batch> Take(OutputState& channel, const QueryBudget& budget, bool* wake_producer = nullptr) {
+    auto batch = channel.TakeBatch(wake_producer);
+    if (batch) Keep(*batch, budget);
+    return batch;
+  }
   static void Keep(const Batch& batch, const QueryBudget& budget) {
     if (current_) for (const auto& column : Columns(batch)) Keep(column, budget);
   }

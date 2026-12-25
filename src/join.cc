@@ -2438,7 +2438,7 @@ class GraceJoin {
     std::optional<Batch> batch;
     {
       std::lock_guard lock(right.mutex);
-      batch = right.TakeBatch();
+      batch = SpentRows::Take(right, *budget_);
       if (auto* op = ProfileScope::Current(); op && batch) op->BuildInput(batch->num_rows());
       if (!batch && !right.finished) return InvokeResult::Waiting;
     }
@@ -2469,7 +2469,6 @@ class GraceJoin {
       build_eof_ = true;
       if (!spilled_ && !may_settle_) store.ReserveStaged(staged_, q);
     }
-    if (batch) SpentRows::Keep(*batch, *budget_);
     q.Wake();
     return InvokeResult::Ready;
   }
@@ -2517,13 +2516,12 @@ class GraceJoin {
       std::optional<Batch> batch;
       {
         std::lock_guard lock(left.mutex);
-        batch = left.TakeBatch();
+        batch = SpentRows::Take(left, *budget_);
         if (auto* op = ProfileScope::Current(); op && batch) op->ProbeInput(batch->num_rows());
         if (!batch && !left.finished) return InvokeResult::Waiting;
       }
       if (!batch) probe_eof_ = true;
       else if (batch->num_rows()) staged_.push_back(*batch);
-      if (batch) SpentRows::Keep(*batch, *budget_);
       q.Wake();
       return InvokeResult::Ready;
     }
@@ -3429,7 +3427,7 @@ class JoinState {
         for (;;) {
           {
             std::lock_guard lock(right.mutex);
-            batch = right.TakeBatch(&wake_producer);
+            batch = SpentRows::Take(right, *budget_, &wake_producer);
             if (!batch && !right.finished) {
               if (appended_rows) break;
               return InvokeResult::Waiting;
@@ -3470,10 +3468,9 @@ class JoinState {
               if (!base) sequence_.reset();
               else sequence_->matches = false;
             }
-            // Rows of the application go after the lock, because their release function can do anything.
+            // This step ends after rows of the application, so that they go soon.
             const bool foreign = IsForeign(*batch, *budget_);
-            store_->Append(foreign ? *batch : std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
-            wake |= foreign;
+            store_->Append(std::move(*batch), Local(0).lookup, query, defer_keys || sequence_.has_value());
             if (defer_keys && rows) deferred_keys_ = true;
             appended_rows += rows;
             if (foreign || appended_rows >= burst || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
@@ -3615,7 +3612,7 @@ class JoinState {
       if (!left.has_batch.load(std::memory_order_acquire) && !left.finished.load(std::memory_order_acquire))
         return InvokeResult::Waiting;
       bool wake_producer = false;
-      // Freed after both locks, because that can run host code or the cancel hook of a query.
+      // Freed after both locks, because that can take long.
       std::array<std::optional<Batch>, 8> taken;
       {
         std::unique_lock left_lock(left.mutex, std::try_to_lock);
@@ -3626,15 +3623,14 @@ class JoinState {
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           std::optional<Batch> forwarded;
           if (plan_.output_columns.empty() && plan_.schema.fields.size() == left.batch->schema().fields.size()) {
-            forwarded = left.TakeBatch(&wake_producer);
+            forwarded = SpentRows::Take(left, *budget_, &wake_producer);
           } else {
             const auto probe = Columns(*left.batch);
             std::pmr::vector<Column> projected(resource_.get());
             projected.reserve(plan_.schema.fields.size());
             for (auto col : plan_.output_columns) projected.push_back(probe[col]);
             forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
-            taken[forwarded_count] = left.TakeBatch(&wake_producer);
-            wake_producer |= IsForeign(*taken[forwarded_count], *budget_);
+            taken[forwarded_count] = SpentRows::Take(left, *budget_, &wake_producer);
           }
           const auto rows = forwarded->num_rows();
           output.PushBatch(std::move(*forwarded));
@@ -3691,8 +3687,8 @@ class JoinState {
           if (!publisher_.Add(local.ordinal, local.pending, output, ordered)) return leave(InvokeResult::OutputBlocked);
         }
         if (local.lane == local.count) {
+          if (local.left) SpentRows::Keep(*local.left, *budget_);
           probed.swap(local.left);
-          wake |= probed && IsForeign(*probed, *budget_);
           local.tail = false;
           publisher_.Finish(local.ordinal, ordered);
           if (ordered) wake |= publisher_.Publish(output);
@@ -3705,7 +3701,7 @@ class JoinState {
         bool more;
         {
           std::lock_guard in(left.mutex);
-          current_ = left.TakeBatch(&consumed);
+          current_ = SpentRows::Take(left, *budget_, &consumed);
           if (output.op && current_) output.op->ProbeInput(current_->num_rows());
           more = !left.finished || !publisher_.Idle();
         }

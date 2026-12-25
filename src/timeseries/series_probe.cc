@@ -45,13 +45,12 @@ InvokeResult SeriesProbe::Collect(QueryState& query, OutputState& right, OutputS
       std::optional<Batch> batch;
       {
         std::lock_guard in(right.mutex);
-        batch = right.TakeBatch(&wake);
+        batch = SpentRows::Take(right, *budget_, &wake);
         finished = !batch && right.finished;
       }
       if (!batch) break;
       any = true;
       if (output.op) output.op->BuildInput(batch->num_rows());
-      SpentRows::Keep(*batch, *budget_);
       index_->Append(budget_, std::move(*batch));
     }
   }
@@ -101,18 +100,16 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     bool finished;
     {
       std::lock_guard in(left.mutex);
-      current_ = left.TakeBatch(&consumed);
+      current_ = SpentRows::Take(left, *budget_, &consumed);
       finished = left.finished;
     }
     if (!current_) return leave(finished && assigned_ == published_ ? Finish(output) : InvokeResult::Waiting);
     if (output.op) output.op->ProbeInput(current_->num_rows());
     position_ = 0;
-    if (!current_->num_rows()) {
-      SpentRows::Keep(*current_, *budget_);
-      current_.reset();
-    }
+    if (!current_->num_rows()) current_.reset();
   }
   std::optional<Batch> batch = current_;
+  SpentRows::Keep(*batch, *budget_);  // Until the result is out: later ones wait for it.
   const Range range{*batch, position_, size_t(std::min<uint64_t>(probe_rows_, current_->num_rows() - position_))};
   const auto ordinal = assigned_++;
   position_ += range.count;
@@ -126,7 +123,6 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     if (output.op) phase.rows = range.count;
     result = Compute(range, *local, query);
   }
-  SpentRows::Keep(*batch, *budget_);  // Until the result is out: later ones wait for it.
   batch.reset();
 
   lock.lock();
