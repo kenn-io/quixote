@@ -150,8 +150,6 @@ double Apply(MathFunction function, double x) {
   return x;
 }
 
-using Doubles = std::array<double, kLaneBlock>;
-
 template <class Fn>
 void ForAll(uint64_t count, const Fn& fn) { for (uint64_t i = 0; i < count; ++i) fn(i); }
 
@@ -175,6 +173,8 @@ bool LoadDecimals(const Vector& from, const LaneRows& rows, LaneBlock& to) {
   return !wide;
 }
 
+}  // namespace
+
 void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Doubles& to) {
   LaneBlock lanes;
   if (type.id() == TypeId::Decimal128) {
@@ -197,6 +197,7 @@ void LoadDoubles(const Vector& from, const Type& type, const LaneRows& rows, Dou
   else ForAll(rows.count, [&](uint64_t i) { to[i] = static_cast<double>(lanes[i]); });
 }
 
+namespace {
 // The quotient of a number below 2^63 by a power of ten, by the product with its rounded reciprocal.
 struct TenthsOf {
   explicit TenthsOf(int digits) : divisor(static_cast<uint64_t>(DecimalPower(digits))), shift(std::bit_width(divisor - 1) - 1) {

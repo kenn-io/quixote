@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "kernels_ext.h"
+#include "simd_filter.h"
 
 namespace quixote::detail {
 namespace {
@@ -227,6 +228,19 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
     return (!left.validity || bits::GetBit(left.validity, left.offset + row)) &&
            (!right.validity || bits::GetBit(right.validity, right.offset + row));
   };
+  const auto write_validity = [&](const LaneRows& rows) {
+    if (rows.selected) {
+      for (uint64_t i = 0; i < rows.count; ++i) bits::SetBitTo(validity, rows[i], valid(rows[i]));
+      return;
+    }
+    for (uint64_t row = rows.begin, end = row + rows.count; row < end; row += 64) {
+      const auto n = static_cast<unsigned>(std::min<uint64_t>(64, end - row));
+      auto word = UINT64_MAX >> (64 - n);
+      for (const auto* side : {&left, &right})
+        if (side->validity) word &= ValidityMask(side->validity, side->offset + row, n);
+      std::memcpy(validity + row / 8, &word, (n + 7) / 8);
+    }
+  };
   // Out here, so that a compiler does not make room for them once for each operator.
   LaneBlock a, b, result;
   // Calls block(rows, a, b, result) for each block, and puts the results in their places. An operator with one
@@ -237,7 +251,7 @@ bool EvaluateNumbers(const BoundExpr& expr, const Vector& left, const Vector& ri
       const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
       LoadLanes(left, rows, a);
       if (expr.right) LoadLanes(right, rows, b);
-      if (validity) for (uint64_t i = 0; i < rows.count; ++i) bits::SetBitTo(validity, rows[i], valid(rows[i]));
+      if (validity) write_validity(rows);
       auto* to = selection ? result.data() : values + at;
       block(rows, a, expr.right ? b : a, to);
       if (selection) for (uint64_t i = 0; i < rows.count; ++i) values[rows.selected[i]] = to[i];
