@@ -85,6 +85,21 @@ def test_queries_give_the_same_rows_as_over_a_registered_table(query):
             assert pa.table(session.sql(query, tables={"t": source}).collect()).equals(want)
 
 
+def test_one_table_twice_with_one_column_and_with_all():
+    table = _wide()
+    want = {row["id"]: row for row in table.to_pylist()}
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
+        # Under one name the statement reads one stream for both, and under two names it reads two.
+        for tables in ({"a": table, "b": table}, {"t": table}):
+            a, b = ("a", "b") if "a" in tables else ("t a", "t b")
+            for left, right in ((a, b), (b, a)):
+                query = f"SELECT a.id2 AS half, b.* FROM {left} JOIN {right} ON a.id = b.id ORDER BY b.id"
+                rows = pa.table(session.sql(query, tables=tables).collect()).to_pylist()
+                assert [row.pop("half") for row in rows] == [row["id2"] for row in want.values()]
+                assert rows == list(want.values())
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
 def test_a_reader_runs_once_and_the_table_is_let_go():
     table = _wide()
     alive = weakref.ref(table)
