@@ -327,7 +327,7 @@ void ScansKnowTheirNextRow(const ScanPlan& plan) {
     if (!scan) scan = plan.Open(state.budget(), projection, 1, {});
     ScanWork work;
     next = scan->NextOrdinal(index);
-    const auto result = scan->Next(state, index, 700, work);
+    const auto result = scan->Next(state, index, 70, work);
     if (result.status == ScanStatus::Finished) {
       right &= next == ScanState::no_more_rows;
       scan.reset();
@@ -338,22 +338,22 @@ void ScansKnowTheirNextRow(const ScanPlan& plan) {
     return InvokeResult::Ready;
   });
   query->Wait();
-  CHECK(right && results > 10);
+  CHECK(right && results > 40);  // also inside the row groups
 }
 
 void WritesOfAScanKeepTheOrder(const std::filesystem::path& dir) {
-  // 40 row groups of 1,000 rows.
+  // 40 row groups of 100 rows.
   const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
   std::vector<Cell> values;
-  for (int64_t i = 0; i < 40'000; ++i) values.push_back(i);
+  for (int64_t i = 0; i < 4000; ++i) values.push_back(i);
   const uint64_t limit = 512 << 20;
   auto runtime = MakeTestRuntime({4, 2, limit});
   Session session(runtime, limit);
   const auto source = (dir / "source.parquet").string(), copy = (dir / "copy.parquet").string();
   WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})})), source,
-               {.row_group_rows = 1000, .page_rows = 200});
+               {.row_group_rows = 100, .page_rows = 50});
   ScansKnowTheirNextRow(*QueryAccess::Data(ScanParquet(session, source)).input->scan);
-  WriteParquet(ScanParquet(session, source), copy, {.row_group_rows = 7000, .page_rows = 500});
+  WriteParquet(ScanParquet(session, source), copy, {.row_group_rows = 700, .page_rows = 50});
   CHECK(Values(ScanParquet(session, copy).Collect()) == values);
   CHECK(Values(ScanParquet(session, source).Collect()) == values);
 
