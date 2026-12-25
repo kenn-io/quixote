@@ -4570,6 +4570,7 @@ struct Stage {
   std::shared_ptr<SharedResult> producer;
   std::shared_ptr<Arm> arm = {};  // The innermost one that it is in, which then has its invocation.
   size_t arm_offset = 0;
+  Arm* outermost = nullptr;  // The outermost one that it is in.
   std::shared_ptr<UnionArms> arms = {};  // If it is a union.
   // Where the search for work goes on after this stage, and after its whole subtree: before this place. See SetExits().
   size_t exit = 0, subtree_exit = 0;
@@ -5592,15 +5593,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       for (auto j = first; j < stages.size(); ++j) {
         auto& stage = stages[j];
         if (stage.arm) {
-          auto* outermost = stage.arm.get();
-          while (outermost->outer) outermost = outermost->outer.get();
-          if (outermost != arm.get()) outermost->outer = arm;
+          stage.outermost->outer = arm;
         } else {
           stage.arm = arm;
           stage.arm_offset = branch.work->invocations.size();
           branch.work->invocations.push_back(std::move(stage.invoke));
           stage.invoke = {};
         }
+        stage.outermost = arm.get();
       }
       arms->ends.push_back(stages.size());
     }
