@@ -59,8 +59,8 @@ struct FileRange {
 };
 // The requests for `wanted`. Two ranges can share one that is not longer than `most`, and then it also brings what lies
 // between them. That is at most `gap` bytes, and in one request never more than what is wanted of it, unless it is at most
-// `small` bytes. A range that is longer than `most` needs several requests.
-std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t small, int64_t gap, int64_t most);
+// `always` bytes. A range that is longer than `most` needs several requests.
+std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t always, int64_t gap, int64_t most);
 
 // How a scan reads ahead of such a file, in bytes. A test sets less.
 struct ReadAhead {

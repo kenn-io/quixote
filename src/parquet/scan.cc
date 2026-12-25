@@ -343,7 +343,7 @@ ReadAhead& HostReadAhead() {
   return limits;
 }
 
-std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t small, int64_t gap, int64_t most) {
+std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t always, int64_t gap, int64_t most) {
   std::ranges::sort(wanted, {}, &FileRange::begin);
   std::vector<FileRange> requests;
   int64_t useful = 0;  // Of the last one.
@@ -353,7 +353,7 @@ std::vector<FileRange> PlanRequests(std::vector<FileRange> wanted, int64_t small
       range.begin = std::max(range.begin, last.end);
       if (range.begin >= range.end) continue;  // Another one has it.
       const auto between = range.begin - last.end, waste = last.size() - useful + between;
-      if (between <= std::max(gap, small) && waste <= std::max(small, useful + range.size()) && range.end - last.begin <= most) {
+      if (between <= std::max(gap, always) && waste <= std::max(always, useful + range.size()) && range.end - last.begin <= most) {
         useful += range.size();
         last.end = range.end;
         continue;
@@ -3110,8 +3110,8 @@ void State::FetchRanges(QueryState& query, Context& context, std::vector<FileRan
   // Of the whole scan at the same time, unless it has more contexts.
   constexpr size_t kAtOnce = 32;
   const auto& limits = HostReadAhead();
-  const auto plan = [&](int64_t small, int64_t gap) {
-    auto requests = PlanRequests(wanted, small, gap, limits.request);
+  const auto plan = [&](int64_t always, int64_t gap) {
+    auto requests = PlanRequests(wanted, always, gap, limits.request);
     std::erase_if(requests, [&](const FileRange& request) {
       return std::ranges::none_of(urgent, [&](const FileRange& range) { return range.begin < request.end && request.begin < range.end; });
     });
@@ -3213,8 +3213,8 @@ void State::ReadHostPages(Context& context) {
     for (size_t i = eager_columns_; i < context.chunks.size(); ++i) {
       const auto& chunk = context.chunks[i];
       const FileRange late{chunk.offset, chunk.offset + chunk.length};
-      const auto near = [&](const FileRange& range) { return late.begin - range.end <= cheap && range.begin - late.end <= cheap; };
-      if (context.columns[i].input.pending() || group.Constant(selected_[i]) || late.size() > spare || std::ranges::none_of(wanted, near)) continue;
+      const auto beside = [&](const FileRange& range) { return late.begin - range.end <= cheap && range.begin - late.end <= cheap; };
+      if (context.columns[i].input.pending() || group.Constant(selected_[i]) || late.size() > spare || std::ranges::none_of(wanted, beside)) continue;
       wanted.push_back(late);
       spare -= late.size();
     }
