@@ -44,12 +44,9 @@ const std::byte* Storage(const Batch& batch, size_t column) {
   return c.values.data() + c.offset * 8;
 }
 
-// Makes the batches on this thread, with a limit for the memory of all of them together. `held` is what the statement has
-// already.
-Table Apply(const Table& table, const sql::TableChanges& changes, uint64_t left = 1 << 20, uint64_t held = 0) {
+// Makes the batches on this thread, with a limit for the memory of all of them together.
+Table Apply(const Table& table, const sql::TableChanges& changes, uint64_t left = 1 << 20) {
   sql::StatementRunner run;
-  run.held = held;
-  run.left = [&] { return left; };
   run.build = [&](size_t count, const sql::StatementRunner::MakeBatch& make) {
     const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), left);
     std::vector<Batch> out;
@@ -551,8 +548,8 @@ void ImportsThatShareABuffer() {
   sql::rewrite_piece_rows = 65536;
 }
 
-// A MERGE copies rows only if it needs no larger memory limit for that, also if its new values are much longer than the
-// old ones.
+// No statement needs a larger memory limit because it would like to copy rows, also if its new values are much longer than
+// the old ones.
 void ACopyNeedsNoLargerLimit() {
   sql::rewrite_piece_rows = 4;
   const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
@@ -576,23 +573,26 @@ void ACopyNeedsNoLargerLimit() {
   const auto places = BatchOf(with_text, rows);
   with_text.fields.push_back(schema.fields[1]);
   const auto longer = detail::MakeBatch(budget, with_text, 50, std::array{detail::Columns(places)[0], detail::Columns(places)[1], texts(50, 1000)});
-  const sql::TableChanges changes{Table::FromBatches(with_text, {longer}), {1}, {false, true}};
+  sql::TableChanges changes{Table::FromBatches(with_text, {longer}), {1}, {false, true}};
   const auto smallest = [&](bool adds_up) {
     auto table = Table::FromBatches(schema, {batch});
     if (!adds_up) detail::SetSpareBytes(table, 1 << 30);
     for (uint64_t left = 1024;; left += 256) {
       try {
-        CHECK(Apply(table, changes, left, 50 * 1000).num_rows() == 200);
+        CHECK(Apply(table, changes, left).num_rows() == 200);
         return left;
       } catch (const EngineError& error) {
         CHECK(error.code() == ErrorCode::ResourceLimit);
       }
     }
   };
-  CHECK(smallest(true) == smallest(false));
-  // With enough memory it does copy.
-  const auto next = Apply(Table::FromBatches(schema, {batch}), changes, 1 << 20, 50 * 1000);
-  for (const auto& b : next.batches()) CHECK(detail::Columns(b)[0].values.storage().origin != origin);
+  for (const bool tidy : {false, true}) {
+    changes.tidy = tidy;
+    CHECK(smallest(true) == smallest(false));
+    // With enough memory it does copy.
+    const auto next = Apply(Table::FromBatches(schema, {batch}), changes);
+    for (const auto& b : next.batches()) CHECK(detail::Columns(b)[0].values.storage().origin != origin);
+  }
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -730,15 +730,15 @@ void AMergeWaitsToAddUp() {
   session.Execute("UPDATE t SET v = -1 WHERE k = 4");
   for (const auto& batch : Stored(session).batches()) CHECK(detail::Columns(batch)[0].values.storage().origin != origin);
 
-  // A MERGE that has no memory for a copy shares the rows, as it needs none for that.
+  // A MERGE that has no memory for a copy shares the rows, as it needs little for that.
   const Schema places{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
   std::vector<Row> most;
   for (int64_t place = 0; place < 120; ++place) most.push_back({place, 1});
   const sql::TableChanges changes{Table::FromBatches(places, {BatchOf(places, most)}), {}, {false, false}};
-  for (const uint64_t left : {4000, 100000}) {
+  for (const uint64_t left : {1200, 100000}) {
     const auto rest = Apply(large, changes, left);
     CHECK(rest.num_rows() == 80);
-    CHECK((detail::Columns(rest.batches()[0])[0].values.storage().origin == origin) == (left == 4000));
+    CHECK((detail::Columns(rest.batches()[0])[0].values.storage().origin == origin) == (left == 1200));
   }
   sql::rewrite_piece_rows = 65536;
 }

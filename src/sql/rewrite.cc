@@ -295,33 +295,122 @@ Table WithPlaces(const Table& table, StatementRunner& run) {
   }));
 }
 
-Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRunner& run) {
-  if (!changes.rows.num_rows()) return table;
+namespace {
+// Calls `f` with the old rows in order: pieces with changes, and between them those without, which can be longer.
+template <class F>
+ChangeCursor ForEachPiece(const Table& table, const TableChanges& changes, const F& f) {
+  const auto old = table.batches();
+  const auto most = rewrite_piece_rows;
+  ChangeCursor change(changes.rows);
+  uint64_t first = 0;
+  for (size_t b = 0; b < old.size(); ++b) {
+    const auto rows = old[b].num_rows();
+    uint64_t same = 0;  // the rows from here on have no change yet
+    const bool touched = !change.AtEnd() && !change.IsNewRow() && change.place() < first + rows;
+    for (uint64_t begin = 0; touched && begin < rows; begin += most) {
+      Piece piece{.batch = b, .begin = begin, .rows = std::min(most, rows - begin), .first = first + begin};
+      const auto before = change;
+      piece.removed = change.SkipTo(piece.first + piece.rows);
+      if (change == before) continue;
+      piece.changes.emplace(before, change);
+      if (same < begin) f(Piece{.batch = b, .begin = same, .rows = begin - same});
+      same = begin + piece.rows;
+      f(std::move(piece));
+    }
+    if (same < rows) f(Piece{.batch = b, .begin = same, .rows = rows - same});
+    first += rows;
+  }
+  return change;
+}
+
+// Makes the new version. With `copy`, no batch of it shares anything with the old one.
+Table WriteVersion(const Table& table, const TableChanges& changes, const NewVersion& version, StatementRunner& run, bool copy) {
   const auto old = table.batches(), added = changes.rows.batches();
   const auto fields = std::span(table.schema().fields);
   const auto most = rewrite_piece_rows;
-  // Calls `f` with the old rows in order: pieces with changes, and between them those without, which can be longer.
-  const auto for_each_piece = [&](ChangeCursor change, const auto& f) {
-    uint64_t first = 0;
-    for (size_t b = 0; b < old.size(); ++b) {
-      const auto rows = old[b].num_rows();
-      uint64_t same = 0;  // the rows from here on have no change yet
-      const bool touched = !change.AtEnd() && !change.IsNewRow() && change.place() < first + rows;
-      for (uint64_t begin = 0; touched && begin < rows; begin += most) {
-        Piece piece{.batch = b, .begin = begin, .rows = std::min(most, rows - begin), .first = first + begin};
-        const auto before = change;
-        piece.removed = change.SkipTo(piece.first + piece.rows);
-        if (change == before) continue;
-        piece.changes.emplace(before, change);
-        if (same < begin) f(Piece{.batch = b, .begin = same, .rows = begin - same});
-        same = begin + piece.rows;
-        f(std::move(piece));
-      }
-      if (same < rows) f(Piece{.batch = b, .begin = same, .rows = rows - same});
-      first += rows;
-    }
-    return change;
+  // The batches of the new version in order: as they are, or the pieces to make one from.
+  std::vector<std::variant<Batch, std::vector<Piece>>> parts;
+  parts.reserve(old.size() + added.size());
+  constexpr uint64_t kSmallBytes = 2 << 20;  // of a batch that is cheap to copy
+  constexpr uint64_t kMostBytes = 16 << 20;  // that one step reads, so that all threads get some
+  struct Room {
+    uint64_t rows, bytes;
   };
+  std::optional<Room> room;  // in the last part, if more pieces can join it
+  const auto put = [&](Piece& piece) {
+    const Batch& batch = old[piece.batch];
+    const bool whole = piece.rows == batch.num_rows();
+    // Each batch costs all later queries, so small neighbors become one, but only once for a table: any two of them fit
+    // into one batch.
+    const bool small = (copy || (changes.tidy && whole)) && piece.rows < most / 2;
+    if (whole && !piece.changes && !copy && !small) {
+      room.reset();
+      parts.push_back(batch);
+      return;
+    }
+    uint64_t size = 0;
+    for (size_t c = 0; c < fields.size() && (piece.removed || small); ++c)
+      size += detail::ColumnRangeBytes(fields[c].type, detail::Columns(batch)[c], piece.begin, piece.rows);
+    piece.copy = copy;
+    if (!piece.removed && !(small && size < kSmallBytes)) {
+      room.reset();
+      parts.push_back(std::vector{piece});
+      return;
+    }
+    // Where rows go away, all columns are made anew. So neighbors can become one batch at no further cost.
+    const auto stay = piece.rows - std::min(piece.rows, piece.removed);
+    if (!room || stay > room->rows || size > room->bytes) {
+      room = Room{most, std::max(size, kMostBytes)};
+      parts.push_back(std::vector<Piece>());
+    }
+    std::get<1>(parts.back()).push_back(piece);
+    *room = {room->rows - stay, room->bytes - size};
+  };
+  const auto change = ForEachPiece(table, changes, [&](Piece&& piece) {
+    for (; copy && piece.rows > most; piece.begin += most, piece.rows -= most) {
+      Piece part{.batch = piece.batch, .begin = piece.begin, .rows = most};
+      put(part);
+    }
+    put(piece);
+  });
+  if (!change.AtEnd()) {
+    if (!change.IsNewRow()) throw EngineError(ErrorCode::Internal, "a change has no row in the table");
+    for (auto b = change.batch(), begin = size_t{change.row()}; b < added.size(); ++b, begin = 0)
+      if (begin < added[b].num_rows())
+        parts.push_back(std::vector{Piece{.batch = b, .begin = begin, .rows = added[b].num_rows() - begin, .added = true}});
+  }
+
+  std::vector<size_t> to_make;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    const auto* pieces = std::get_if<1>(&parts[i]);
+    if (!pieces) continue;
+    const auto& piece = pieces->front();
+    if (pieces->size() == 1 && !piece.added && !piece.changes && !piece.copy && piece.rows == old[piece.batch].num_rows()) {
+      parts[i] = Batch(old[piece.batch]);  // a batch with few rows, but nothing was joined with it
+      continue;
+    }
+    to_make.push_back(i);
+  }
+  auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
+    const auto& pieces = std::get<1>(parts[to_make[i]]);
+    const auto& piece = pieces.front();
+    if (piece.added) return version.NewRows(budget, piece);
+    if (pieces.size() == 1 && !piece.changes && !piece.copy) return version.Unchanged(budget, piece);
+    return version.Changed(budget, pieces);
+  });
+  for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
+  std::vector<Batch> out;
+  out.reserve(parts.size());
+  for (auto& part : parts)
+    if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
+  return Table::FromBatches(table.schema(), std::move(out));
+}
+}  // namespace
+
+Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRunner& run) {
+  if (!changes.rows.num_rows()) return table;
+  const auto old = table.batches();
+  const auto fields = std::span(table.schema().fields);
 
   // A statement that changes a few rows must not pay for the size of the table, so it shares the others. But they keep
   // all of their old storage alive, also what is gone. If they need less than a quarter of it, all rows are copied.
@@ -331,7 +420,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
   };
   uint64_t gone = 0, made_anew = 0;  // bytes, and values, of which those of a long text count more than others
   if (!ChangeCursor(changes.rows).IsNewRow())
-    for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) {
+    ForEachPiece(table, changes, [&](const Piece& piece) {
       if (!piece.changes) return;
       uint64_t all = 0, anew = 0;
       for (size_t c = 0; c < fields.size(); ++c)
@@ -351,7 +440,7 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
     spare = -static_cast<int64_t>(made_anew);
   } else {
     std::vector<Piece> pieces;
-    for_each_piece(ChangeCursor(changes.rows), [&](const Piece& piece) { pieces.push_back(piece); });
+    ForEachPiece(table, changes, [&](const Piece& piece) { pieces.push_back(piece); });
     // The storage that the pieces share, or let go of, and how many bytes of it they use. Neighboring batches can be
     // parts of the same storage, with other lengths if it is an import. Other double entries can stay, and with
     // `origins` also those that came with another import.
@@ -395,93 +484,25 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, StatementRun
       parts.erase(twice.begin(), twice.end());
       kept = sum(parts);
     }
-    // A MERGE could do without memory for rows that stay. So that it does not fail for that, it copies them only if
-    // they fit easily beside what it writes itself: old values again, new ones, of which `held` has a copy, and 32
-    // bytes for each row while that goes on.
-    copy = needed < kept / 4 && (changes.tidy || needed + gone + run.held + 32 * table.num_rows() < run.left() / 2);
+    copy = needed < kept / 4;
     spare = std::max<int64_t>(0, static_cast<int64_t>(needed) - static_cast<int64_t>(kept / 4));
   }
 
-  // The batches of the new version in order: as they are, or the pieces to make one from.
-  std::vector<std::variant<Batch, std::vector<Piece>>> parts;
-  parts.reserve(old.size() + added.size());
-  constexpr uint64_t kSmallBytes = 2 << 20;  // of a batch that is cheap to copy
-  constexpr uint64_t kMostBytes = 16 << 20;  // that one step reads, so that all threads get some
-  struct Room {
-    uint64_t rows, bytes;
-  };
-  std::optional<Room> room;  // in the last part, if more pieces can join it
-  const auto put = [&](Piece& piece) {
-    const Batch& batch = old[piece.batch];
-    const bool whole = piece.rows == batch.num_rows();
-    // Each batch costs all later queries, so small neighbors become one, but only once for a table: any two of them fit
-    // into one batch.
-    const bool small = (copy || (changes.tidy && whole)) && piece.rows < most / 2;
-    if (whole && !piece.changes && !copy && !small) {
-      room.reset();
-      parts.push_back(batch);
-      return;
-    }
-    uint64_t size = 0;
-    for (size_t c = 0; c < fields.size() && (piece.removed || small); ++c)
-      size += detail::ColumnRangeBytes(fields[c].type, detail::Columns(batch)[c], piece.begin, piece.rows);
-    piece.copy = copy;
-    if (!piece.removed && !(small && size < kSmallBytes)) {
-      room.reset();
-      parts.push_back(std::vector{piece});
-      return;
-    }
-    // Where rows go away, all columns are made anew. So neighbors can become one batch at no further cost.
-    const auto stay = piece.rows - std::min(piece.rows, piece.removed);
-    if (!room || stay > room->rows || size > room->bytes) {
-      room = Room{most, std::max(size, kMostBytes)};
-      parts.push_back(std::vector<Piece>());
-    }
-    std::get<1>(parts.back()).push_back(piece);
-    *room = {room->rows - stay, room->bytes - size};
-  };
-  const auto change = for_each_piece(ChangeCursor(changes.rows), [&](Piece&& piece) {
-    for (; copy && piece.rows > most; piece.begin += most, piece.rows -= most) {
-      Piece part{.batch = piece.batch, .begin = piece.begin, .rows = most};
-      put(part);
-    }
-    put(piece);
-  });
-  if (!change.AtEnd()) {
-    if (!change.IsNewRow()) throw EngineError(ErrorCode::Internal, "a change has no row in the table");
-    for (auto b = change.batch(), begin = size_t{change.row()}; b < added.size(); ++b, begin = 0)
-      if (begin < added[b].num_rows())
-        parts.push_back(std::vector{Piece{.batch = b, .begin = begin, .rows = added[b].num_rows() - begin, .added = true}});
-  }
-
-  std::vector<size_t> to_make;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    const auto* pieces = std::get_if<1>(&parts[i]);
-    if (!pieces) continue;
-    const auto& piece = pieces->front();
-    if (pieces->size() == 1 && !piece.added && !piece.changes && !piece.copy && piece.rows == old[piece.batch].num_rows()) {
-      parts[i] = Batch(old[piece.batch]);  // a batch with few rows, but nothing was joined with it
-      continue;
-    }
-    to_make.push_back(i);
-  }
   const NewVersion version(table, changes);
-  auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
-    const auto& pieces = std::get<1>(parts[to_make[i]]);
-    const auto& piece = pieces.front();
-    if (piece.added) return version.NewRows(budget, piece);
-    if (pieces.size() == 1 && !piece.changes && !piece.copy) return version.Unchanged(budget, piece);
-    return version.Changed(budget, pieces);
-  });
-  for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
-  std::vector<Batch> out;
-  out.reserve(parts.size());
-  for (auto& part : parts)
-    if (std::get<0>(part).num_rows()) out.push_back(std::move(std::get<0>(part)));
-  auto next = Table::FromBatches(table.schema(), std::move(out));
-  // The next statement has to add up again if new values are in storage that this one took for gone.
-  detail::SetSpareBytes(next, version.new_storage() ? spare : std::min<int64_t>(spare, 0));
-  return next;
+  const auto finish = [&](Table next) {
+    // The next statement has to add up again if new values are in storage that this one took for gone.
+    detail::SetSpareBytes(next, version.new_storage() ? spare : std::min<int64_t>(spare, 0));
+    return next;
+  };
+  if (copy) {
+    // The statement can do without the copy, so it does not fail if there is not enough memory for it.
+    try {
+      return finish(WriteVersion(table, changes, version, run, true));
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+  }
+  return finish(WriteVersion(table, changes, version, run, false));
 }
 
 // --- UPDATE, DELETE and MERGE as queries -----------------------------------------

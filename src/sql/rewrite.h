@@ -53,7 +53,6 @@ struct StatementRunner {
   // adds what it returns, without storage that it shares with others. Nothing is taken off again when the statement
   // lets go of a result, because a later one can share its storage.
   uint64_t held = 0;
-  std::function<uint64_t()> left;  // bytes of the memory limit for the next step
   std::function<Table(const Query&)> collect;
   // Makes this many batches on the CPU threads, one in each step, and returns them in order.
   using MakeBatch = std::function<Batch(const std::shared_ptr<detail::QueryBudget>&, size_t)>;
