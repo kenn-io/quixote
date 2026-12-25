@@ -2146,7 +2146,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
         const auto received = std::exchange(current_, std::nullopt);
-        current_ = ImportBatch(budget_, resource_.get(), *received);
+        current_ = ImportBatch(budget_, resource_.get(), *received, !input_->table);
       }
     }
     if (eof_) return {};
