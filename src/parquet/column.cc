@@ -405,7 +405,7 @@ uint32_t ColumnReader::CountPresent(uint32_t rows) const {
   if (page_levels_) return std::ranges::count(std::span(page_levels_->definitions).first(rows), page_levels_->max_def);
   uint32_t present = 0;
   if (legacy_levels_) {
-    for (uint32_t i = 0; i < rows; ++i)
+    for (uint32_t i = legacy_offset_; i < legacy_offset_ + rows; ++i)
       present += (legacy_levels_[i / 8] >> (7 - i % 8)) & 1;
   } else {
     auto levels = definitions_;
@@ -481,6 +481,7 @@ void ColumnReader::FinishPage(Page page) {
       if (type_.is_text()) CheckDictionaryText(entries);
       if (!string_filters_.empty() && !MostlyDistinct()) {
         FilterDictionary(entries);
+        FindLongestEntry();
         return;
       }
       if (project_lengths_) {
@@ -494,6 +495,7 @@ void ColumnReader::FinishPage(Page page) {
       }
       shared_dictionary_.reset();
       string_dictionary_ = DecodeDenseStrings(budget_, entries, page.num_values, true);
+      FindLongestEntry();
       dictionary_string_width_ = dictionary_size_ && StringOffset(string_dictionary_, 0) == 0
           ? StringOffset(string_dictionary_, 1) : 0;
       for (uint32_t i = 1; dictionary_string_width_ && i < dictionary_size_; ++i) {
@@ -1744,6 +1746,53 @@ Column ColumnReader::ReadLengths(uint32_t count, std::optional<std::span<const u
   rows_left_ -= count;
   page_left_ -= count;
   return {std::move(lengths).Freeze(), std::move(validity).Freeze()};
+}
+
+void ColumnReader::FindLongestEntry() {
+  longest_entry_ = 0;
+  if (!string_dictionary_.offsets.size()) return;  // Only the filter needs the entries.
+  for (uint32_t i = 0; i < dictionary_size_; ++i)
+    longest_entry_ = std::max<uint64_t>(longest_entry_, StringOffset(string_dictionary_, i + 1) - StringOffset(string_dictionary_, i));
+}
+
+uint64_t ColumnReader::MostTextBytes(uint32_t rows) const {
+  // Without a needed row, a page is not loaded. What is here is then from the one before.
+  if (!type_.has_byte_offsets() || project_lengths_ || !page_left_ || skipped_page_) return 0;
+  if (dictionary_indices_) return uint64_t{rows} * longest_entry_;
+  if (plain_strings_) return plain_strings_->size();
+  if (delta_strings_) return delta_strings_->size();
+  return string_index_ < string_count_ ? StringOffset(strings_, string_count_) - StringOffset(strings_, string_index_) : 0;
+}
+
+uint64_t ColumnReader::NextTextBytes(uint32_t rows) const {
+  if (!MostTextBytes(rows)) return 0;
+  auto left = CountPresent(rows);
+  uint64_t bytes = 0;
+  std::array<uint32_t, 256> block;
+  if (dictionary_indices_) {
+    // Reading the rows checks the numbers.
+    for (auto indices = indices_; left;) {
+      const auto ids = std::span(block).first(std::min<size_t>(left, block.size()));
+      indices.Read(ids);
+      for (const auto id : ids)
+        if (id < dictionary_size_) bytes += StringOffset(string_dictionary_, id + 1) - StringOffset(string_dictionary_, id);
+      left -= ids.size();
+    }
+  } else if (plain_strings_) {
+    for (auto data = *plain_strings_; left; --left) bytes += TakePlainString(data).size();
+  } else if (delta_strings_) {
+    left = std::min(left, delta_.remaining());
+    for (auto lengths = delta_; left;) {
+      const auto part = std::span(reinterpret_cast<int32_t*>(block.data()), std::min<size_t>(left, block.size()));
+      lengths.Read(part);
+      for (const auto length : part) bytes += static_cast<uint32_t>(length);
+      left -= part.size();
+    }
+  } else {
+    const auto end = std::min(string_index_ + left, string_count_);
+    bytes = StringOffset(strings_, end) - StringOffset(strings_, string_index_);
+  }
+  return bytes;
 }
 
 Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,

@@ -830,7 +830,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     decimal_product_ = has_distinct_ ? std::nullopt : BindDecimalProduct(*plan_);
     masked_reduction_ = !has_distinct_ && SupportsMaskedReduction(*plan_);
-    FindLongTexts();
+    FindLongTexts(projection);
     if (plan_->row_limit == 0) eof_ = true;
   }
 
@@ -887,8 +887,27 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   ScanResult NextScanned(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) {
+    if (texts_) {
+      auto& factor = texts_->taken[index].factor;
+      factor = texts_->factor.load(std::memory_order_relaxed);
+      work.room = static_cast<double>(MakingShare()) / (factor * texts_->times);
+      work.row_bytes = sizeof(int32_t) + texts_->row_bytes / texts_->times;
+      work.text_bytes = 0;
+      work.tested_rows = 0;
+      work.cut = false;
+      while (max_rows > 1 && !work.Fits(max_rows, 0)) {
+        max_rows = (max_rows + 1) / 2;
+        work.cut = true;
+      }
+    }
     auto next = scan_->Next(query, index, max_rows, work);
     assert(next.status != ScanStatus::Ready || next.selection || next.columns.size() == scan_columns_);
+    if (texts_ && work.tested_rows) {
+      // The slices of a filter batch can have far fewer rows than the filter has built texts for.
+      auto& local = locals_[index];
+      local.filter_bytes = static_cast<double>(TakeMade(local.scratch, nullptr, true)) / static_cast<double>(work.tested_rows);
+      if (next.status == ScanStatus::Skipped) NoteScanned(work, next.rows, index, local, nullptr);
+    }
     return next;
   }
 
@@ -1081,7 +1100,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // A filtered scan may finish later row groups while an earlier one is
         // still being read. Let each context hold as many extra rows as one
         // unfiltered batch, in however many small batches that takes.
-        slot = ordered_.FreeSlot(index, scan_ahead_ ? locals_.size() * uint64_t{32768} : 0);
+        slot = ordered_.FreeSlot(index, scan_ahead_ ? locals_.size() * RowsHeldBack() : 0);
         const std::size_t in_flight = (scan_ || (replay_ && !spillable)) ? active_ : 0;
         if (slot == SIZE_MAX || ordered_.full(output_->Count() + in_flight)) {
           ordered_waiting_ = true;
@@ -1440,11 +1459,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
     }
+    if (texts_ && scan_) NoteScanned(scan_work, filter_input, index, local, result ? &*result : nullptr);
     if (held_) {
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
-    const auto made = texts_ && work ? TakeMade(local.scratch, result, selection.has_value()) : 0;
+    const auto made = texts_ && work ? TakeMade(local.scratch, result ? &*result : nullptr, selection.has_value()) : 0;
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -1734,6 +1754,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
     auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
                           0, count, selection, output_->internal_sink, std::move(row_positions));
+    if (texts_) NoteScanned(scan_work, filter_input, index, local, &result);
     if (gathered && result.num_rows() < Gathered::small_batch) {
       uint64_t bytes = 0;
       // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
@@ -1766,6 +1787,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         : scratch(resource), selection(resource), payload_rows(resource), accumulators(resource), decimals(resource) {}
     KernelScratch scratch;
     std::pmr::vector<uint32_t> selection, payload_rows;
+    double filter_bytes = 0;  // The texts that a scan built to test a row of its last filter batch.
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
     bool finished = false, pruning = false;
@@ -2163,40 +2185,47 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return work;
   }
 
-  // A stage over a table, a source or another stage that computes texts or nested values, or copies them. Long ones
-  // make a batch of the usual number of rows very large, and every context makes one. The same query would then work
-  // with few contexts and fail with many. So all contexts together have a quarter of the limit for what they are
-  // making. The blocks that texts are built in can be half empty, so it can be half of the limit, and the rest stays
-  // for the rest of the query.
+  // A stage that computes texts or nested values, or copies them. Long ones make a batch of the usual number of rows
+  // very large, and every context makes one. The same query would then work with few contexts and fail with many. So
+  // all contexts together have a quarter of the limit for what they are making. The blocks that texts are built in can
+  // be half empty, so it can be half of the limit, and the rest stays for the rest of the query. Over a scan it is an
+  // eighth, because the pages that each context has decoded take memory too.
   struct LongTexts {
     std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
     // many times the texts of its rows, and so many bytes for each row.
     double times = 8, row_bytes = 0;
-    double factor = 1;  // How much of the guess the batches take.
-    double Guess(double input, double rows) const { return factor * (times * input + row_bytes * rows); }
+    std::atomic<double> factor{1};  // How much of the guess the batches take.
+    double Guess(double input, double rows) const { return times * input + row_bytes * rows; }
     struct Taken {
-      double bytes = 0, factor = 1;  // The guess for a batch, and its factor.
+      double bytes = 0, factor = 1;  // The guess for a batch, with its factor.
       bool cut = false;              // Whether the guess has made it smaller.
     };
     std::vector<Taken> taken;  // The last batch of each context.
     // The factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
     // results do not make the next batches very large. But it falls after every batch that was cut and took less: after
     // a very long text, or with a wrong guess, a few batches later they have their size back. Contexts that have taken
-    // their batches with the same factor finish together, and only the first of them lowers it.
+    // their batches with the same factor finish together, and only the first of them lowers it. Contexts of a scan come
+    // here at the same time.
     void Note(const Taken& batch, double made) {
       const auto seen = batch.factor * made / batch.bytes;
-      if (seen > factor) factor = seen;
-      else if (batch.cut && batch.factor == factor) factor = std::max(seen, factor / 2);
+      auto now = factor.load(std::memory_order_relaxed);
+      while (seen > now)
+        if (factor.compare_exchange_weak(now, seen, std::memory_order_relaxed)) return;
+      if (batch.cut && now == batch.factor)
+        factor.compare_exchange_strong(now, std::max(seen, now / 2), std::memory_order_relaxed);
     }
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
+    std::atomic<double> scanned_row{0};  // What a row of a scan took in the last batch.
   };
 
-  void FindLongTexts() {
-    if (input_->scan || input_->shared || plan_->aggregate) return;
+  void FindLongTexts(const ScanProjection& projection) {
+    if (input_->shared || plan_->aggregate) return;
     constexpr uint64_t cap = 1 << 20;
     const auto holds_text = [](const Type& type) { return type.has_byte_offsets() || type.is_nested(); };
-    LongTexts texts;
+    const bool scan = input_->scan != nullptr;
+    auto found_texts = std::make_unique<LongTexts>();
+    auto& texts = *found_texts;
     bool found = false;
     TextSize size;
     size_t nodes = 10'000;
@@ -2206,21 +2235,51 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       size.times += times;
       size.bytes += bytes;
       VisitColumnRefs(e, [&](size_t c) {
-        if (holds_text(input_->schema.fields[c].type) && std::ranges::find(texts.columns, c) == texts.columns.end())
+        if (!scan && holds_text(input_->schema.fields[c].type) && std::ranges::find(texts.columns, c) == texts.columns.end())
           texts.columns.push_back(static_cast<uint32_t>(c));
       });
     };
     for (const auto& predicate : plan_->predicates) read(*predicate, false);
-    // A column that is passed on without a filter takes no memory.
+    // A column of a table that is passed on without a filter takes no memory. One of a scan is decoded.
     for (const auto& value : plan_->values)
-      if (value->op != Op::Column || !plan_->predicates.empty()) read(*value, true);
+      if (value->op != Op::Column || !plan_->predicates.empty() || scan) read(*value, true);
+    if (scan) {
+      // It decodes texts also for a number, as in length(s).
+      const auto decodes = [&](size_t c) {
+        return input_->scan->schema().fields[c].type.has_byte_offsets() &&
+               std::ranges::find(projection.byte_lengths, c) == projection.byte_lengths.end();
+      };
+      found |= std::ranges::any_of(projection.outputs, decodes) || std::ranges::any_of(projection.filters, decodes);
+    }
     if (!found) return;
     // Until the first batch is done, this is a guess. A text can be built, built into another one and copied. An
     // absurd count, perhaps in a branch that no row takes, must not slow down all batches.
     texts.times = std::clamp(3 * size.times, texts.times, 1e9);
     texts.row_bytes = std::min(3 * size.bytes, 1e9);
     texts.taken.resize(locals_.size());
-    texts_ = std::make_unique<LongTexts>(std::move(texts));
+    texts_ = std::move(found_texts);
+  }
+
+  // What the slice of a scan took, whether or not rows were left. The guess was for the texts that the scan expected, so
+  // this corrects that too. No context waits for another one: in an ordered scan the others wait for the rows whose turn
+  // it is.
+  void NoteScanned(const ScanWork& work, uint64_t count, size_t index, Local& local, const Batch* result) {
+    const auto rows = static_cast<double>(count);
+    // The decoded texts take memory too, even if the results are short.
+    const auto input = (sizeof(int32_t) + work.text_bytes) * rows;
+    const auto made = std::max(input, local.filter_bytes * rows + static_cast<double>(TakeMade(local.scratch, result, true)));
+    if (result) texts_->scanned_row.store(made / rows, std::memory_order_relaxed);
+    auto& taken = texts_->taken[index];
+    taken.bytes = taken.factor * texts_->Guess(input, rows);
+    taken.cut = work.cut;
+    texts_->Note(taken, made);
+  }
+
+  // How many rows each context can leave behind that wait for their turn.
+  uint64_t RowsHeldBack() const {
+    constexpr uint64_t batch = 32768;
+    const double row = texts_ ? texts_->scanned_row.load(std::memory_order_relaxed) : 0;
+    return row * batch > static_cast<double>(MakingShare()) ? static_cast<uint64_t>(static_cast<double>(MakingShare()) / row) : batch;
   }
 
   // The texts that the stage reads in these rows, and a little for each row that has none.
@@ -2235,15 +2294,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return bytes;
   }
 
-  uint64_t MakingShare() const { return budget_->state()->limit / 4 / locals_.size(); }
+  uint64_t MakingShare() const { return budget_->state()->limit / (scan_ ? 8 : 4) / locals_.size(); }
 
   // How many of the next rows this context can take. Zero if it has to wait: a row that is too large for a share
   // starts only when it has room beside all that the others make and that waits, or when there is nothing else. And
   // while there is such a row, all others need room beside it too. Called with mutex_ held.
   uint64_t RowsWithRoom(size_t index, uint64_t count) {
     const auto share = static_cast<double>(MakingShare());
+    const auto factor = texts_->factor.load(std::memory_order_relaxed);
     const auto guess = [&] {
-      return texts_->Guess(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
+      return factor * texts_->Guess(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
     };
     const auto all = count;
     auto bytes = guess();
@@ -2268,13 +2328,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, texts_->factor, count < all};
+    taken[index] = {bytes, factor, count < all};
     return count;
   }
 
   // The size of the texts that a batch built and of its result. Frees the texts that were built: they are in the
   // result now, and whoever waits for room needs their memory.
-  uint64_t TakeMade(KernelScratch& scratch, const std::optional<Batch>& result, bool filtered) const {
+  uint64_t TakeMade(KernelScratch& scratch, const Batch* result, bool copied) const {
     // Each slot can keep a block and a text that it was building.
     const auto keep = std::min<uint64_t>(MakingShare() / (2 * scratch.slots.size() + 1), BuiltText::kLastBlock);
     uint64_t made = 0;
@@ -2285,7 +2345,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     // The rows and not the buffers: a column that is passed on shares its buffer with other batches.
     for (size_t c = 0; result && c < plan_->values.size(); ++c)
-      if (filtered || plan_->values[c]->op != Op::Column)
+      if (copied || plan_->values[c]->op != Op::Column)
         made += ColumnRangeBytes(plan_->schema.fields[c].type, Columns(*result)[c], 0, result->num_rows());
     return made;
   }

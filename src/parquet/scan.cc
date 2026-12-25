@@ -17,6 +17,7 @@
 #include "simd_filter.h"
 #include "topk_cutoff.h"
 #include <bit>
+#include <cmath>
 #include <filesystem>
 #include "pipeline.h"
 #include "query.h"
@@ -329,6 +330,7 @@ struct Context {
   bool split = false;
   int64_t row = 0, search_row = 0, payload_row = 0;
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
+  double filter_text = 0, search_text = 0;  // The length of the texts in a row of `filters`, and of the late search.
   std::span<uint32_t> matches;
   size_t slice = 0, saved_offset = 0;
   size_t pos_index = 0, pos_end = 0;
@@ -2002,6 +2004,30 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     for (const auto& c : columns) count = std::min<uint64_t>(count, c.reader.BatchSize());
     return static_cast<uint32_t>(count);
   };
+  // Fewer rows if their texts are long. The pages of the columns are loaded. A text that is only tested in its page or
+  // dictionary takes no room.
+  auto rows_with_room = [&](auto columns, uint32_t count) {
+    if (std::isinf(work.room)) return count;
+    const auto texts = [&](auto bytes_of) {
+      uint64_t bytes = 0;
+      for (const auto& c : columns) {
+        const size_t slot = &c - context.columns.data();
+        if (!deferred || !c.reader.CanFilterStrings() || std::ranges::find(output_columns_, slot) != output_columns_.end())
+          bytes += (c.reader.*bytes_of)(count);
+      }
+      return static_cast<double>(bytes);
+    };
+    // Most batches fit even if all their texts are as long as they can be.
+    auto bytes = texts(&ColumnReader::MostTextBytes);
+    if (!work.Fits(count, bytes)) bytes = texts(&ColumnReader::NextTextBytes);
+    while (count > 1 && !work.Fits(count, bytes)) {
+      count = (count + 1) / 2;
+      work.cut = true;
+      bytes = texts(&ColumnReader::NextTextBytes);
+    }
+    if (count) work.text_bytes += bytes / count;
+    return count;
+  };
   auto rejected_rows = [](auto columns) {
     uint32_t count = 0;
     for (const auto& c : columns) count = std::max(count, c.reader.RejectedRows());
@@ -2188,7 +2214,9 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       }
       rows = page_rows(eager, rows);
     }
-    const auto count = static_cast<uint32_t>(rows);
+    const auto count = rows_with_room(eager, rows);
+    context.filter_text = work.text_bytes;
+    if (deferred) work.tested_rows = count;
     if (key_first) {
       const auto begin = context.key_begin;
       context.key_values = context.key;
@@ -2286,6 +2314,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
   // are independent of the payload pages and of the next CPU quantum.
   auto payload = cursors.subspan(eager_columns_);
   uint32_t count = std::min<uint64_t>(context.filter_rows, max_rows);
+  work.text_bytes = context.filter_text;
   const auto ordinal = group.ordinal + context.row;
   if (context.fused && !first_match)
     first_match = FirstRangeMatch(work, context.filters, count);
@@ -2296,7 +2325,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       auto search = cursors.subspan(EarlyColumns(), 1);
       auto status = align(search, context.search_row, first, Reading::Search);
       if (status != ScanStatus::Ready) return {status, {}, 0};
-      count = page_rows(search, count);
+      count = rows_with_room(search, page_rows(search, count));
+      context.search_text = work.text_bytes - context.filter_text;
       if (first < count) {
         ProfileScope filter(work.filter_profile);
         FilterSearch(context, count);
@@ -2306,6 +2336,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     } else {
       // Payload I/O can suspend or split an already filtered search page.
       count = std::min<uint64_t>(count, context.search_row - context.row);
+      work.text_bytes += context.search_text;
     }
   }
   bool matched = first < count;
@@ -2327,7 +2358,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
     auto status = align(payload, context.payload_row, first, Reading::Payload);
     if (joined) context.key_row = context.payload_row;
     if (status != ScanStatus::Ready) return {status, {}, 0};
-    count = page_rows(payload, count);
+    count = rows_with_room(payload, page_rows(payload, count));
     matched = first < count;
   }
   const auto end = std::lower_bound(context.matches.begin(), context.matches.end(),
