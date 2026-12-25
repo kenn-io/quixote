@@ -222,6 +222,27 @@ def test_no_write_fails_because_there_is_no_memory_to_compare(tmp_path, codec):
         assert sizes[0] > 1.05 * best  # The pages stayed plain.
 
 
+@pytest.mark.parametrize("codec, value", [("gzip", lambda i: 2**40), ("snappy", lambda i: i)])
+def test_a_failed_comparison_leaves_the_memory_to_the_page(tmp_path, codec, value):
+    """Doubles with the same bytes have no deltas to compare with. So they show how much memory the page itself needs."""
+    rows, least = 50_000, {}
+    integers = pa.array([None] * rows + [value(i) for i in range(rows)], pa.uint64())
+    for kind in (pa.uint64(), pa.float64()):
+        table = pa.table({"t": integers.view(kind)})
+        too_small, enough = 1 << 19, 16 << 20
+        while enough - too_small > 1 << 12:
+            middle = (too_small + enough) // 2
+            with qe.Runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+                try:
+                    session.from_arrow(table).write_parquet(tmp_path / "t.parquet", compression=codec, page_rows=rows,
+                                                            row_group_rows=2 * rows, memory_limit=middle, overwrite=True)
+                    enough = middle
+                except qe.ResourceLimitError:
+                    too_small = middle
+        least[kind] = enough
+    assert least[pa.uint64()] <= least[pa.float64()] + (1 << 14)
+
+
 def test_each_row_group_chooses_with_its_first_page(tmp_path):
     generator = random.Random(6)
     ordered, mixed = list(range(1000)), [generator.randrange(2**64) for _ in range(1000)]

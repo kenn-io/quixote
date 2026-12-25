@@ -83,6 +83,12 @@ class Compressor {
     if (ZSTD_isError(size)) throw EngineError(ErrorCode::Internal, ZSTD_getErrorName(size));
     return {output.data(), size};
   }
+  // Gives back the memory that it keeps for the next page.
+  void Release() {
+    std::pmr::vector<uint32_t>(table_.get_allocator()).swap(table_);
+    ZSTD_freeCCtx(std::exchange(context_, nullptr));
+    error_ = nullptr;
+  }
  private:
   struct alignas(std::max_align_t) Header { std::size_t size; };
   static void* Allocate(void* opaque, std::size_t size) noexcept {
@@ -766,6 +772,8 @@ class ColumnEncoder {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       dictionary_.reset();
       more = false;
+      Bytes(raw_.get_allocator()).swap(raw_);
+      Release();
     }
     if (more) return false;
     // Not only cleared: with a small limit, the pages need this memory now.
@@ -998,6 +1006,12 @@ class ColumnEncoder {
     return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
   }
 
+  // After a trial that did not fit: its buffers can be too small for the page and in the way of those that it needs.
+  void Release() {
+    Bytes(encoded_.get_allocator()).swap(encoded_);
+    compressor_.Release();
+  }
+
   // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
   // and read them. A codec can do better with the plain values, above all if they repeat, so the sizes are compared
   // after compression. That takes time, so it is not done for every page. The first page decides, and a later one only
@@ -1030,6 +1044,7 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
+      Release();
     }
     if (!use_deltas_) use_deltas_ = use;
     return use;
