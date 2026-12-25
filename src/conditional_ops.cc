@@ -56,6 +56,21 @@ void LoadBlock(const Vector& from, const LaneRows& rows, Block<std::string_view>
   }
 }
 
+// The lanes of a block where they lie in memory, or null if they have another form there or are not next to each other.
+template <class Lane>
+const Lane* LanesInPlace(const Vector& from, const LaneRows& rows) {
+  if (rows.selected) return nullptr;
+  if constexpr (std::is_same_v<Lane, std::string_view>) {
+    return from.strings ? from.strings + rows.begin : nullptr;
+  } else {
+    if (std::is_same_v<Lane, Int128> ? from.kind != Vector::Decimal128
+                                     : from.kind != Vector::Integers && from.kind != Vector::UInt64 && from.kind != Vector::Decimal64)
+      return nullptr;
+    const auto* at = from.values + (from.offset + rows.begin) * sizeof(Lane);
+    return reinterpret_cast<uintptr_t>(at) % alignof(Lane) ? nullptr : reinterpret_cast<const Lane*>(at);
+  }
+}
+
 // A bit for each row of a block.
 struct RowBits {
   std::array<uint64_t, kLaneBlock / 64> words;
@@ -129,15 +144,16 @@ template <class Lane>
 class Side {
  public:
   Side(const Vector& from, const Type& type, const Type& to) : from_(from) {
+    lanes = block_.data();
     constant_ = from.kind == Vector::DecimalScalar || (from.kind == Vector::Scalar && !from.string_column && !from.strings);
     if constexpr (std::is_same_v<Lane, std::string_view>) {
-      if (constant_) lanes.fill(from.string_literal);
+      if (constant_) block_.fill(from.string_literal);
     } else {
       const bool rescale = to.id() == TypeId::Decimal128 && type.scale() != to.scale();
       if (constant_) {
         Int128 value = ReadLane(from, 0);
         if (rescale && value != 0 && !ConvertNumeric(value, type, to, value)) value = 0, too_large_.fill(-1), checks_ = true;
-        lanes.fill(static_cast<Lane>(value));
+        block_.fill(static_cast<Lane>(value));
       } else if (rescale) {
         factor_ = static_cast<Lane>(DecimalPower(to.scale() - type.scale()));
         limit_ = static_cast<Lane>((DecimalPower(to.precision()) - 1) / factor_);
@@ -148,14 +164,17 @@ class Side {
 
   void Load(const LaneRows& rows) {
     if (constant_) return;
-    LoadBlock(from_, rows, lanes);
+    const auto* const in_place = LanesInPlace<Lane>(from_, rows);
+    if (!in_place) LoadBlock(from_, rows, block_);
+    lanes = in_place ? in_place : block_.data();
     if constexpr (!std::is_same_v<Lane, std::string_view>) {
       if (!checks_) return;
       for (uint64_t i = 0; i < rows.count; ++i) {
         const bool fits = lanes[i] <= limit_ && lanes[i] >= -limit_;
         too_large_[i] = -int64_t{!fits};
-        lanes[i] = fits ? lanes[i] * factor_ : 0;
+        block_[i] = fits ? lanes[i] * factor_ : 0;
       }
+      lanes = block_.data();
     }
   }
   bool HasNulls() const { return from_.validity; }
@@ -169,10 +188,12 @@ class Side {
     return Combine([&](size_t w) { return failed.words[w] | (too_large.words[w] & valid.words[w]); });
   }
 
-  Block<Lane> lanes;
+  // Of the rows that were loaded last.
+  const Lane* lanes;
 
  private:
   const Vector& from_;
+  Block<Lane> block_;
   bool constant_ = false;
   // For a decimal with fewer digits after the point than the result.
   bool checks_ = false;
@@ -181,7 +202,7 @@ class Side {
 };
 
 template <class Lane>
-void Select(const Mask& mask, const Block<Lane>& yes, const Block<Lane>& no, uint64_t count, Lane* to) {
+void Select(const Mask& mask, const Lane* yes, const Lane* no, uint64_t count, Lane* to) {
   if constexpr (std::is_same_v<Lane, std::string_view>) {
     for (uint64_t i = 0; i < count; ++i) to[i] = mask[i] ? yes[i] : no[i];
   } else {
@@ -191,7 +212,7 @@ void Select(const Mask& mask, const Block<Lane>& yes, const Block<Lane>& no, uin
 
 // The rows where a >= b. A NaN is the greatest number, and equal to another one.
 template <class Lane>
-void AtLeast(const Type& type, const Block<Lane>& a, const Block<Lane>& b, uint64_t count, Mask& mask) {
+void AtLeast(const Type& type, const Lane* a, const Lane* b, uint64_t count, Mask& mask) {
   const auto compare = [&](const auto& key) {
     for (uint64_t i = 0; i < count; ++i) {
       const auto x = key(a[i]), y = key(b[i]);
@@ -232,8 +253,9 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
       if (condition.kind == Vector::Bitmap) {
         taken = ReadBits(reinterpret_cast<const uint8_t*>(condition.values), condition.offset, rows, false);
       } else {
-        LoadBlock(condition, rows, take);
-        for (uint64_t i = 0; i < n; ++i) take[i] = -int64_t{take[i] != 0};
+        const auto* holds = LanesInPlace<int64_t>(condition, rows);
+        if (!holds) LoadBlock(condition, rows, take), holds = take.data();
+        for (uint64_t i = 0; i < n; ++i) take[i] = -int64_t{holds[i] != 0};
         if (needs_bits || condition.validity || condition.errors) taken = Pack(take, n);
       }
       if (condition.validity || condition.errors) {
@@ -262,7 +284,7 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
       }
     }
     auto* to = selection ? chosen.data() : values + at;
-    if (expr.op == Op::NullIf) std::copy_n(yes.lanes.begin(), n, to);
+    if (expr.op == Op::NullIf) std::copy_n(yes.lanes, n, to);
     else Select(take, yes.lanes, no.lanes, n, to);
     if (selection) for (uint64_t i = 0; i < n; ++i) values[rows.selected[i]] = to[i];
     if (!needs_bits) continue;
