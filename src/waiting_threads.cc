@@ -16,8 +16,10 @@ namespace quixote::detail {
 namespace {
 using Task = std::function<void()>;
 
-// Each task is given to one thread that is idle, or to a new one. So none waits behind another. The thread that went idle
-// last takes the next one. If they took turns, a burst of 100 tasks and then one now and then would keep all 100 awake.
+// Each task is given to a thread that is not at work, or to a new one. So none waits behind another. It stays there until
+// that thread looks, and any other that has finished its own task before may take it. On a busy machine a thread can stand
+// in line for long, and many short tasks need fewer threads this way. The thread that went to sleep last is the first to
+// be given one. If they took turns, a burst of 100 tasks and then one now and then would keep all 100 awake.
 class WaitingThreads final : public Executor {
  public:
   explicit WaitingThreads(std::chrono::nanoseconds idle_time) : idle_time_(idle_time) {}
@@ -29,11 +31,14 @@ class WaitingThreads final : public Executor {
     {
       std::lock_guard lock(mutex_);
       if (closed_) return false;
-      if (auto* const idle = idle_.first) {
-        idle_.Remove(*idle);
-        working_.Add(*idle);
-        idle->task.swap(task);
-        idle->ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
+      auto& free = idle_.first || count_ < kFew ? idle_ : looking_;
+      if (auto* const thread = free.first) {
+        free.Remove(*thread);
+        working_.Add(*thread);
+        thread->task.swap(task);
+        given_.Add(*thread);
+        thread->called = true;
+        thread->ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
         return true;
       }
     }
@@ -41,6 +46,7 @@ class WaitingThreads final : public Executor {
     thread->task.swap(task);
     {
       std::lock_guard lock(mutex_);
+      ++count_;
       working_.Add(*thread);
     }
     // Without the lock, because this can take long on a busy machine.
@@ -48,7 +54,9 @@ class WaitingThreads final : public Executor {
       thread->worker.emplace([this, &thread = *thread] { Run(thread); });
     } catch (...) {
       std::lock_guard lock(mutex_);
-      EndTask(*thread);
+      --count_;
+      working_.Remove(*thread);
+      if (Settled()) settled_.notify_all();
       throw;
     }
     std::lock_guard lock(mutex_);
@@ -58,11 +66,11 @@ class WaitingThreads final : public Executor {
   std::size_t capacity() const noexcept override { return std::numeric_limits<std::size_t>::max(); }
   std::size_t metadata_bytes() const noexcept override { return sizeof(*this); }
   bool IsWorker() const noexcept override { return current_ == this; }
-  // Returns when all threads are idle.
+  // Returns when all threads are asleep.
   void Drain() override {
     if (IsWorker()) throw std::logic_error("a waiting thread cannot drain itself");
     std::unique_lock lock(mutex_);
-    settled_.wait(lock, [&] { return !working_.first; });
+    settled_.wait(lock, [&] { return Settled(); });
   }
   void Close() override {
     if (IsWorker()) throw std::logic_error("a waiting thread cannot close itself");
@@ -73,18 +81,23 @@ class WaitingThreads final : public Executor {
         for (auto* thread = idle_.first; thread; thread = thread->after) thread->ready.notify_one();
       }
       // From now on the threads leave the lists alone.
-      for (auto* threads : {&working_, &idle_, &ended_}) threads->Join();
+      for (auto* threads : {&working_, &looking_, &idle_, &ended_}) threads->Join();
     });
   }
 
  private:
+  // Up to this number a new thread starts although one has just finished its task. On a busy machine, that one can have to
+  // wait for a core before it looks.
+  static constexpr std::size_t kFew = 4;
+
   struct Thread {
     std::optional<Worker> worker;
     bool has_worker = false;        // `worker` is complete. The thread can run, and even end, before that.
     std::atomic<bool> gone{false};  // Its thread-local objects are destroyed.
     std::condition_variable ready;
+    bool called = false;            // It was given a task, which can be gone when it looks.
     Task task;  // Always swapped: in libc++ a moved function can keep a copy of its captures.
-    Thread *before = nullptr, *after = nullptr;
+    Thread *before = nullptr, *after = nullptr, *given_after = nullptr;
   };
   // Needs no memory of its own, so a thread can always end.
   struct List {
@@ -106,6 +119,21 @@ class WaitingThreads final : public Executor {
       }
     }
   };
+  // Threads that hold a task which nobody has taken yet, the oldest first. There are never more of them than threads
+  // that were called and have not looked yet.
+  struct Given {
+    Thread *first = nullptr, *last = nullptr;
+    void Add(Thread& thread) noexcept {
+      thread.given_after = nullptr;
+      (last ? last->given_after : first) = &thread;
+      last = &thread;
+    }
+    void TakeFirst(Task& task) noexcept {
+      task.swap(first->task);
+      if (first == last) last = nullptr;
+      first = first->given_after;
+    }
+  };
   // The thread-local objects of a thread are destroyed in reverse order. This is the first one, so those of the host are
   // gone when it is.
   struct Mark {
@@ -113,10 +141,7 @@ class WaitingThreads final : public Executor {
     Thread* thread;
   };
 
-  void EndTask(Thread& thread) noexcept {
-    working_.Remove(thread);
-    if (!working_.first) settled_.notify_all();
-  }
+  bool Settled() const noexcept { return !working_.first && !looking_.first; }
 
   void Run(Thread& self) noexcept {
     static thread_local const Mark mark{&self};
@@ -125,20 +150,43 @@ class WaitingThreads final : public Executor {
     current_ = this;
     Task task;
     self.task.swap(task);
-    for (;;) {
+    do {
       task();
       task = {};
-      std::unique_lock lock(mutex_);
-      if (closed_) return;
-      EndTask(self);
-      idle_.Add(self);
-      // A source with small batches has the next task already. Then this thread need not go to sleep.
-      lock.unlock();
-      std::this_thread::yield();
-      lock.lock();
-      if (!self.ready.wait_for(lock, idle_time_, [&] { return self.task || closed_; })) return End(self, lock);
-      if (!self.task) return;
-      self.task.swap(task);
+    } while (Next(self, task));
+  }
+
+  // Finds the next task of a thread that has none. False if the thread has to end.
+  bool Next(Thread& self, Task& task) noexcept {
+    std::unique_lock lock(mutex_);
+    for (bool looked = false;;) {
+      if (given_.first) {
+        given_.TakeFirst(task);
+        return true;
+      }
+      if (closed_) return false;
+      working_.Remove(self);
+      if (!std::exchange(looked, true)) {
+        // A source with small batches has the next task already. Then this thread need not go to sleep.
+        looking_.Add(self);
+        lock.unlock();
+        std::this_thread::yield();
+        lock.lock();
+        if (!self.called) {
+          if (closed_) return false;
+          looking_.Remove(self);
+        }
+      }
+      if (!self.called) {
+        idle_.Add(self);
+        if (Settled()) settled_.notify_all();
+        if (!self.ready.wait_for(lock, idle_time_, [&] { return self.called || closed_; })) {
+          End(self, lock);
+          return false;
+        }
+        if (!self.called) return false;
+      }
+      self.called = false;
     }
   }
 
@@ -146,6 +194,7 @@ class WaitingThreads final : public Executor {
   // thread that ends, or to Close(). If it were joined here, all later threads would pile up behind it.
   void End(Thread& self, std::unique_lock<std::mutex>& lock) noexcept {
     idle_.Remove(self);
+    --count_;
     List gone;
     for (auto* thread = ended_.first; thread;) {
       auto* const next = thread->after;
@@ -163,7 +212,11 @@ class WaitingThreads final : public Executor {
   static thread_local const WaitingThreads* current_;
   const std::chrono::nanoseconds idle_time_;
   std::mutex mutex_;
-  List working_, idle_, ended_;  // The first idle one is the one that went idle last.
+  // Those with a task or called for one, those that have just finished one, those asleep, and those that have ended. The
+  // first one is the last that came.
+  List working_, looking_, idle_, ended_;
+  Given given_;
+  std::size_t count_ = 0;  // Of all but the last of these.
   bool closed_ = false;
   std::condition_variable settled_;
   std::once_flag close_;

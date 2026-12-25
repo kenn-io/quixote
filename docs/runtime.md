@@ -126,10 +126,13 @@ needs a file, a source or a function, and even their own. So the I/O pool gets o
 work that ends, and `QueryState::StartHostCall` gives the rest to
 `src/waiting_threads.cc`:
 
-- **No queue.** A call goes to one idle thread or to a new one. If the system gives
-  none, the query fails with `ResourceLimit`. A queue, or a limit on the number,
+- **No call waits behind another.** It goes to a thread that has none, or to a new one.
+  If the system gives none, the query fails with `ResourceLimit`. A limit on the number
   would let one call wait behind another that may never end.
-- **The thread that went idle last takes the next call.** If all took turns, a burst
+- **Another thread may take it first.** On a busy machine, the one that was woken can stand
+  in line for a core. A thread that has just finished its own call then takes that one.
+  Without this, sources that answer at once took up to five times as long there.
+- **The thread that went to sleep last is woken first.** If all took turns, a burst
   of 100 calls and then one now and then would keep 100 threads.
 - **No thread before the first call.** One ends after two seconds without work and joins
   those that have ended before. It leaves out a thread that is still in the destructor of

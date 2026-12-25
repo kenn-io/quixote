@@ -542,6 +542,23 @@ void NoTaskWaitsForAnother() {
   threads->Drain();
 }
 
+// A thread that has just finished takes a task that was given to another one. None gets lost on the way or waits behind
+// one that is at work.
+void TasksMoveBetweenThreads() {
+  auto threads = MakeWaitingThreads(std::chrono::hours(1));
+  constexpr int kRounds = 200, kTogether = 6, kQuick = 5;
+  std::atomic<int> quick{0};
+  for (int round = 0; round < kRounds; ++round) {
+    std::latch together{kTogether};
+    for (int i = 0; i < kTogether; ++i) {
+      for (int q = 0; q < kQuick; ++q) CHECK(threads->Submit([&] { ++quick; }));
+      CHECK(threads->Submit([&] { together.arrive_and_wait(); }));
+    }
+    threads->Drain();
+  }
+  CHECK(quick == kRounds * kTogether * kQuick);
+}
+
 void OneThreadTakesWhatOneCanDo() {
   // After a burst, single tasks go to one thread. The others get none, so they would end after their idle time.
   auto threads = MakeWaitingThreads(std::chrono::hours(1));
@@ -637,6 +654,7 @@ int main(int count, char** names) {
       {"fork", AForkedChildEnds},
 #endif
       {"tasks", NoTaskWaitsForAnother},
+      {"moving", TasksMoveBetweenThreads},
       {"one", OneThreadTakesWhatOneCanDo},
       {"idle", IdleThreadsEnd},
 #ifndef _WIN32
