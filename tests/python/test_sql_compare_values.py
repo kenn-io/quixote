@@ -124,6 +124,19 @@ def test_a_decimal_that_is_larger_than_its_type(session):
         assert pa.table(session.sql(f"SELECT list_contains(l, {value}) AS a, m[{value}] AS b FROM o", tables={"o": table}).collect()).to_pydict() == {"a": there, "b": found}, value
 
 
+@pytest.mark.parametrize("type_", [pa.int64(), pa.int16(), pa.uint64(), pa.float64(), pa.decimal128(4, 0), pa.decimal128(9, 2)], ids=str)
+def test_a_value_that_is_larger_than_its_type(session, type_):
+    wide = pa.array([D("1000.0"), D("2.0"), D("1000.5")], pa.decimal128(10, 1))
+    value = pa.Array.from_buffers(pa.decimal128(3, 1), 3, wide.buffers())
+    of = lambda *items: pa.array(items, pa.int64()).cast(pa.decimal128(38, 0)).cast(type_)
+    lists = pa.ListArray.from_arrays(pa.array([0, 2, 3, 4], pa.int32()), of(1000, 5, 2, 1000))
+    maps = pa.MapArray.from_arrays(pa.array([0, 1, 2, 3], pa.int32()), of(1000, 2, 1000), pa.array([7, 9, 8]))
+    table = pa.table({"i": [0, 1, 2], "d": value, "l": lists, "m": maps})
+    for l, m in (("l", "m"), ("CASE WHEN i < 9 THEN l END", "(CASE WHEN i < 9 THEN m END)")):  # A column, and one that is computed.
+        got = pa.table(session.sql(f"SELECT list_contains({l}, d) AS a, {m}[d] AS b FROM o ORDER BY i", tables={"o": table}).collect())
+        assert got.to_pydict() == {"a": [True, True, False], "b": [7, 9, None]}
+
+
 def test_a_day_that_nanoseconds_do_not_reach(session):
     type_ = pa.timestamp("ns")
     day = lambda y: dt.datetime(y, 1, 1)

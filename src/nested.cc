@@ -180,10 +180,11 @@ static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
     value = whole;
     return static_cast<double>(whole) == number && FitsInteger(whole, to);
   }
-  // A decimal from Arrow can have more digits than its type.
-  const auto type = to.id() == TypeId::Decimal128 ? Type::Decimal128(38, to.scale()) : to;
+  // A decimal from Arrow can have more digits than its type, on either side.
+  const auto widest = [](const Type& type) { return type.id() == TypeId::Decimal128 ? Type::Decimal128(38, type.scale()) : type; };
+  const auto source = widest(from), target = widest(to);
   Int128 converted = 0, back = 0;
-  if (!ConvertNumeric(value, from, type, converted, true) || !ConvertNumeric(converted, type, from, back, true)) return false;
+  if (!ConvertNumeric(value, source, target, converted, true) || !ConvertNumeric(converted, target, source, back, true)) return false;
   const bool same = from.is_floating() ? !FloatCompare(FloatValue(back, from), FloatValue(value, from)) : back == value;
   value = converted;
   return same;
