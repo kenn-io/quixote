@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "set_ops.h"
 #include "window.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "sort.h"
 #include "timeseries/asof_join.h"
@@ -882,8 +883,30 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
+      FreeSpent(query);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
     return result;
+  }
+
+  // Drops a batch while mutex_ is held. With rows of the application, the last reference that goes can call a release
+  // function, which can wait for what other contexts do or cancel the query. So these stay here until the step is over:
+  // then the lock is free, the step has published its rows, and FreeSpent has woken the others.
+  void Spend(std::optional<Batch>& batch) {
+    if (batch && IsForeign(*batch, *budget_)) {
+      spent_.push_back(*batch);
+      has_spent_.store(true, std::memory_order_relaxed);
+    }
+    batch.reset();
+  }
+  void FreeSpent(QueryState& query) {
+    if (!has_spent_.load(std::memory_order_relaxed)) return;
+    std::vector<Batch> spent;
+    {
+      std::lock_guard lock(mutex_);
+      spent.swap(spent_);
+      has_spent_.store(false, std::memory_order_relaxed);
+    }
+    query.Wake();
   }
 
   // Holds mutex_. An exception can leave what it guards half changed: some group tables ready for
@@ -1176,7 +1199,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (next.summary) {
         AddSummary(local, *next.summary, next.rows);
         // In a profile it makes no difference that nobody read them.
-        if (output_->scan_op) output_->scan_op->Output(next.rows);
+        if (auto* op = output_->filter_op ? output_->filter_op : output_->scan_op) op->Output(next.rows);
         if (output_->op) output_->op->Input(next.rows);
       }
       if (next.status == ScanStatus::Skipped) {
@@ -2073,7 +2096,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<Work> Acquire(QueryState& query, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
-      current_.reset();
+      // A table keeps its batches, so nothing of the application can run here.
+      if (input_->table) current_.reset();
+      else Spend(current_);
       position_ = 0;
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
@@ -2130,8 +2155,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
       if (current_ && !input_->channel && !input_->source_replay && (!spillable || !replay_)) {
-        const auto received = std::exchange(current_, std::nullopt);
-        current_ = ImportBatch(budget_, resource_.get(), *received);
+        // Spent before the import, which can fail.
+        const auto received = *current_;
+        if (!input_->table) Spend(current_);
+        current_ = ImportBatch(budget_, resource_.get(), received, !input_->table);
       }
     }
     if (eof_) return {};
@@ -2232,9 +2259,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool DrainReady() {
     bool drained = false;
     while (ordered_.front_ready()) {
-      // Destroyed without the lock. Freeing a batch can run host code or the cancel hook of a
-      // query, and the hook of this one takes the lock.
-      std::optional<Batch> batch, current, received;
+      // Destroyed after the output is unlocked. A cancel takes that lock.
+      std::optional<Batch> batch;
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed) return drained;
@@ -2248,11 +2274,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       uint64_t ordinal = 0;
       batch = ordered_.Take(&ordinal);
       drained = true;
-      if (!batch || quota_met) continue;
+      if (quota_met) Spend(batch);
+      if (!batch) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
         skipped_rows_ += skip;
-        if (skip == batch->num_rows()) continue;
+        if (skip == batch->num_rows()) {
+          Spend(batch);
+          continue;
+        }
         const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
         if (rows != batch->num_rows()) {
           auto columns = Columns(*batch);
@@ -2268,8 +2298,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
-          current.swap(current_);
-          received.swap(received_);
+          Spend(current_);
+          Spend(received_);
           output_->limit_reached = true;
         }
       }
@@ -2279,6 +2309,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         output_->PushBatch(std::move(*batch), ordinal);
         output_->Notify();
       }
+      // Moving copies the reference. The consumer must not be done with the batch before this one goes.
+      batch.reset();
     }
     return drained;
   }
@@ -2287,8 +2319,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // enough. Called with mutex_ held.
   void StopInput() {
     eof_ = true;
-    current_.reset();
-    received_.reset();
+    Spend(current_);
+    Spend(received_);
     output_->limit_reached = true;
   }
 
@@ -4179,6 +4211,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
   // See StateLock.
   std::atomic<bool> broken_{false};
+  std::vector<Batch> spent_;  // See Spend.
+  std::atomic<bool> has_spent_{false};
 };
 struct LazyPipeline {
   std::mutex mutex;
@@ -4291,9 +4325,9 @@ static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::share
 }
 
 // What the values of a plan need to know of each output of its scan, or nothing if they need the rows.
-static std::vector<SummaryNeed> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
-  if (!plan.aggregate || !plan.keys.empty() || !plan.predicates.empty() || projection.filtering ||
-      projection.outputs.empty() || !projection.byte_lengths.empty()) return {};
+static std::optional<std::vector<SummaryNeed>> SummariesFor(const BoundPlan& plan, const ScanProjection& projection) {
+  if (!plan.aggregate || !plan.keys.empty() || (projection.outputs.empty() && plan.predicates.empty()) ||
+      !projection.byte_lengths.empty()) return {};
   std::vector<SummaryNeed> needs(projection.outputs.size());
   for (const auto& value : plan.values) {
     if (value->op == Op::CountRows) continue;
@@ -4312,6 +4346,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
+  if (plan->host_groups) return MakeHostGroupPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect, contexts), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
@@ -4467,7 +4502,7 @@ PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr
     }
     const char* name = plan->window ? "Window" : plan->call ? "Call" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
         !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
-        plan->aggregate ? "GroupBy" : "Project";
+        plan->aggregate || plan->host_groups ? "GroupBy" : "Project";
     std::string detail;
     if (plan->call) detail = plan->call->function->name;
     else for (const auto& field : plan->schema.fields) {
@@ -5457,10 +5492,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
     stage_stops.push_back(stops);
-    if (stage->aggregate || stage->single_row || !stage->order.empty()) stops = false;
+    if (stage->aggregate || stage->host_groups || stage->single_row || !stage->order.empty()) stops = false;
     else if (stage->row_limit) stops = true;
-    if (stage->row_limit || stage->single_row || stage->ExtendsRows() || !stage->order.empty()) ordered = true;
-    else if (stage->aggregate) ordered = false;
+    if (stage->aggregate || stage->host_groups) ordered = false;
+    if (stage->row_limit || stage->single_row || stage->window || stage->call || !stage->order.empty()) ordered = true;
   }
   const auto begin = stages.size();
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
@@ -5663,7 +5698,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
       destination->may_stop = stage_stops[std::distance(it, plans.rend()) - 1];
-      destination->accepts_gathered = next != plans.rend() && (*next)->aggregate;
+      destination->accepts_gathered = next != plans.rend() && ((*next)->aggregate || (*next)->host_groups);
       if (next != plans.rend()) destination->wanted_rows = FirstRowsRead(**next);
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
@@ -5678,12 +5713,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (stage->ExtendsRows() && contexts > 1 && limit / contexts >= (64U << 20)) {
+      if ((stage->window || stage->call) && contexts > 1 && limit / contexts >= (64U << 20)) {
         // Overlap sorted input with window evaluation while Sort retains its index,
         // and have the next rows ready when a call returns.
         input->channel->max_buffered = 2;
         input->channel->max_buffered_rows = 2 * 32768;
-      } else if (!stage->ExtendsRows() && !stage->single_row &&
+      } else if (!stage->window && !stage->call && !stage->single_row &&
                  contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;

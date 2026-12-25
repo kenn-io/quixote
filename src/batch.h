@@ -52,11 +52,18 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
                     uint64_t rows, std::span<const Column> columns);
 void RequireCanonicalBatch(const Batch&);
 std::span<const Column> Columns(const Batch& batch);
+// Whether a batch has memory that is not from this query, so that dropping it can call a release function of the
+// application.
+bool IsForeign(const Batch&, const QueryBudget&);
 void ExportBatch(const Batch& batch);
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
 void ExportTableBuffers(const Table& table);
+// Takes a batch over into a query. Whatever made it has checked it, but host code that delivers batches can still
+// write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
+// that the query leaves out, and takes longer than many queries do. So the batches of a table, which stay as they
+// are, go without.
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input);
+                  const Batch& input, bool check = true);
 }  // namespace quixote::detail

@@ -32,9 +32,8 @@ Two areas need the most work right now:
   peak memory, compared with 10.71 s and 1.4 GiB peak for the hand-written plans
   in `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q07,
   and Q20, along with multi-key `GROUP BY` performance (#148).
-- **Scaling past 32 cores.**
-  [development-progress.md](development-progress.md) and open issue
-  #151 list the queries and waits that still leave cores idle.
+- **Scaling past 32 cores.** Issue #151 lists the queries and waits that still
+  leave cores idle.
 
 Comment on an issue before you start so two agents do not spend tokens on the
 same work.
@@ -68,8 +67,8 @@ Give the agent the issue with a prompt like this:
 > Read AGENTS.md and issue #N. Reproduce the problem first and write a test
 > that fails because of it. Fix it, run the native and Python test suites, and
 > if the change is about speed, measure it before and after on the same
-> machine. Record the result in docs/development-progress.md and open a pull
-> request that shows the evidence.
+> machine. Open a pull request whose text shows the evidence and what is left to
+> do.
 
 Let your agent read all of AGENTS.md. Most rules exist because an earlier agent
 made that mistake.

@@ -73,24 +73,27 @@ class Writer final : public QuerySink {
   }
 
   InvokeResult Write(QueryState& query, std::size_t index) override {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (in_flight_) return InvokeResult::Waiting;
     if (pending_) {
       in_flight_ = true;
-      query.StartIO(index, [this, &query, batch = std::move(*pending_)] {
+      auto batch = *std::exchange(pending_, std::nullopt);
+      // A query that has ended drops the batch at once. That can run host code.
+      lock.unlock();
+      query.StartIO(index, [this, &query, batch = std::move(batch)] {
         if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
         sink_.Push(batch);
         if (auto* op = ProfileScope::Current()) op->Output(batch.num_rows());
         Done(query);
       });
-      pending_.reset();
       query.Wake();
       return InvokeResult::Waiting;
     }
     if (!finished_) return InvokeResult::Waiting;
     if (published_) return InvokeResult::Finished;
     in_flight_ = true;
-    query.StartIO(index, [this, &query] {
+    // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
+    query.StartPublish(index, [this, &query] {
       if (IsCancelled()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       sink_.Close();
       // Writing the footer can take a while; a cancellation or failure that
