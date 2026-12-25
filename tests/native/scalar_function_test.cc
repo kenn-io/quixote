@@ -43,6 +43,7 @@ using namespace quixote;
 namespace {
 using Cells = std::vector<Cell>;
 using Rows = std::vector<Cells>;
+using OpenEvaluator = std::function<std::shared_ptr<FunctionEvaluator>(const CallRequest&)>;
 
 const Schema kInput{{{"id", Type::Int64, false, {}}, {"x", Type::Int64, true, {}}, {"g", Type::Int64, false, {}}}, {}};
 const Schema kResult{{{"result", Type::Int64, true, {}}}, {}};
@@ -140,10 +141,10 @@ struct Fixture {
   Fixture() {
     session.RegisterTable("t", rows);
     session.Execute("CREATE TABLE m AS SELECT * FROM t");
-    session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64, open());
+    session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64, open()});
   }
-  std::function<std::shared_ptr<FunctionEvaluator>()> open() {
-    return [this] { return std::make_shared<AbsEvaluator>(host); };
+  OpenEvaluator open() {
+    return [this](const CallRequest&) { return std::make_shared<AbsEvaluator>(host); };
   }
   Rows Run(const std::string& sql, bool ordered = false) { return Read(session.Sql(sql).Collect(), ordered); }
 };
@@ -317,12 +318,12 @@ void ArgumentsConvertAsElsewhereInSql() {
   Fixture f;
   std::vector<Cells> seen;
   const auto day = [](int64_t d) { return Cell(d); };
-  f.session.RegisterFunction("acme_pick", {Type::Date32, Type::Float64, Type::Decimal128(12, 2)}, Type::Int64, [&] {
+  f.session.RegisterFunction("acme_pick", {{Type::Date32, Type::Float64, Type::Decimal128(12, 2)}, Type::Int64, [&](const CallRequest&) {
     return std::make_shared<Scripted>([&](const Batch& arguments) {
       seen = {Argument(arguments, 0), Argument(arguments, 2)};
       return FixtureBatch(kResult, {Cells(arguments.num_rows(), 1)});
     });
-  });
+  }});
   // A quoted date, an integer for a double, a narrower decimal, and a null.
   f.Run("SELECT acme_pick('1970-01-03', 2, 5.0)");
   CHECK((seen == std::vector<Cells>{{day(2)}, {500}}));
@@ -362,7 +363,7 @@ struct Exported {
 void ListsOfAGroupReachTheHost() {
   Fixture f;
   // Adds up the items of each list, as sum() does.
-  f.session.RegisterFunction("acme_sum", {Type::List(Type::Int64)}, Type::Int64, [] {
+  f.session.RegisterFunction("acme_sum", {{Type::List(Type::Int64)}, Type::Int64, [](const CallRequest&) {
     return std::make_shared<Scripted>([](const Batch& arguments) {
       const Exported input(arguments);
       const auto& lists = *input.array.children[0];
@@ -378,7 +379,7 @@ void ListsOfAGroupReachTheHost() {
       }
       return FixtureBatch(kResult, {out});
     });
-  });
+  }});
   detail::host_call_rows = 3;  // so that most calls get a part of a batch
   for (const std::string values : {"SELECT g, x FROM t", "SELECT g, x FROM t WHERE id > 9", "SELECT g, x FROM t WHERE id = 3",
                                    "SELECT i % 100 AS g, CASE WHEN i % 7 > 0 THEN i END AS x FROM range(5000) AS r(i)"}) {
@@ -402,7 +403,7 @@ void ListsOfAGroupReachTheHost() {
     ArrowArray column{};
     ArrowArray* columns[1]{};
   };
-  f.session.RegisterFunction("acme_join", {Type::List(Type::Binary())}, Type::Binary(), [] {
+  f.session.RegisterFunction("acme_join", {{Type::List(Type::Binary())}, Type::Binary(), [](const CallRequest&) {
     return std::make_shared<Scripted>([](const Batch& arguments) {
       const Exported input(arguments);
       const auto& lists = *input.array.children[0];
@@ -433,7 +434,7 @@ void ListsOfAGroupReachTheHost() {
       out.release();
       return ImportArray(&schema, &array);
     });
-  });
+  }});
   f.session.Execute("CREATE TABLE b AS SELECT * FROM (VALUES (1, 1, x'00ff80'), (2, 1, x''), (3, 1, x'7f00'), (4, 2, NULL), "
                     "(5, 3, x''), (6, 4, x'01'), (7, 4, NULL)) AS v(id, g, b)");
   CHECK(f.Run("SELECT g, acme_join(l) IS NOT DISTINCT FROM s FROM (SELECT g, list(b ORDER BY id) AS l, "
@@ -447,12 +448,12 @@ void ListsOfAGroupReachTheHost() {
 void BatchesStaySmall() {
   Fixture f;
   std::vector<uint64_t> sizes;
-  f.session.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [&] {
+  f.session.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
     return std::make_shared<Scripted>([&](const Batch& arguments) {
       sizes.push_back(arguments.num_rows());
       return arguments;  // The host may give back what it got.
     });
-  });
+  }});
   detail::host_call_rows = 3;
   const auto rows = f.Run("SELECT id, x, acme_same(x), g FROM t ORDER BY id", true);
   detail::host_call_rows = 32768;
@@ -464,22 +465,22 @@ void BatchesStaySmall() {
 void ErrorsFromTheHostReachTheCaller() {
   Fixture f;
   struct Failure : std::runtime_error { using runtime_error::runtime_error; };
-  const auto message = [&](std::function<std::shared_ptr<FunctionEvaluator>()> open, ErrorCode code) {
-    f.session.RegisterFunction("acme_bad", {Type::Int64}, Type::Int64, std::move(open));
+  const auto message = [&](OpenEvaluator open, ErrorCode code) {
+    f.session.RegisterFunction("acme_bad", {{Type::Int64}, Type::Int64, std::move(open)});
     const auto error = Fails([&] { f.session.Sql("SELECT sum(acme_bad(x)) FROM t").Collect(); });
     CHECK(error.code() == code);
     CHECK(f.runtime->stats().active_reserved_bytes == 0);
     return std::string(error.what());
   };
   const auto returns = [](Scripted::Body body) {
-    return [body] { return std::make_shared<Scripted>(body); };
+    return [body](const CallRequest&) { return std::make_shared<Scripted>(body); };
   };
   // Its own exceptions arrive as they are, whatever their type.
   for (const bool opening : {true, false}) {
-    f.session.RegisterFunction("acme_bad", {Type::Int64}, Type::Int64, [opening] {
+    f.session.RegisterFunction("acme_bad", {{Type::Int64}, Type::Int64, [opening](const CallRequest&) {
       if (opening) throw Failure("worker went away");
       return std::make_shared<Scripted>([](const Batch&) -> Batch { throw Failure("worker went away"); });
-    });
+    }});
     try {
       f.session.Sql("SELECT acme_bad(x) FROM t").Collect();
       CHECK(!"the query succeeded");
@@ -492,13 +493,13 @@ void ErrorsFromTheHostReachTheCaller() {
     CHECK(message(returns([code](const Batch&) -> Batch { throw EngineError(code, "quota used up"); }), code) ==
           "quota used up");
   // Quixote checks what the host returns.
-  const auto rejected = [&](std::function<std::shared_ptr<FunctionEvaluator>()> open, ErrorCode code,
+  const auto rejected = [&](OpenEvaluator open, ErrorCode code,
                             std::string_view reason) {
     const auto got = message(std::move(open), code);
     if (!Has(got, "acme_bad") || !Has(got, reason)) throw std::runtime_error("got: " + got);
   };
-  rejected([] { return std::shared_ptr<FunctionEvaluator>(); }, ErrorCode::Invalid, "no evaluator");
-  rejected([shared = std::make_shared<Scripted>([](const Batch& b) { return b; })] {
+  rejected([](const CallRequest&) { return std::shared_ptr<FunctionEvaluator>(); }, ErrorCode::Invalid, "no evaluator");
+  rejected([shared = std::make_shared<Scripted>([](const Batch& b) { return b; })](const CallRequest&) {
              (void)detail::CallPlan::Claim(*shared);
              return shared;
            }, ErrorCode::Invalid, "already in use");
@@ -518,13 +519,13 @@ void ACancelEndsTheCall() {
     std::latch calling{1}, cancelled{1};
     auto alive = std::make_shared<int>(0);
     const std::weak_ptr<int> evaluator = alive;
-    f.session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] {
+    f.session.RegisterFunction("acme_wait", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
       return std::make_shared<Scripted>([&, kept = std::exchange(alive, nullptr)](const Batch&) -> Batch {
         calling.count_down();
         cancelled.wait();  // Hangs unless Quixote passes the request on.
         Stop();
       }, &cancelled);
-    });
+    }});
     auto query = f.session.Sql("SELECT acme_wait(x) FROM t");
     if (closing) {
       auto stream = query.Stream();
@@ -547,14 +548,14 @@ void ACancelDuringOpenPreventsTheCall() {
   Fixture f;
   std::latch opening{1}, release{1};
   std::atomic<int> calls{0};
-  f.session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
+  f.session.RegisterFunction("acme_slow", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
     opening.count_down();
     release.wait();
     return std::make_shared<Scripted>([&](const Batch& arguments) {
       ++calls;
       return arguments;
     });
-  });
+  }});
   auto query = f.session.Sql("SELECT acme_slow(x) FROM t");
   std::optional<ErrorCode> code;
   std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
@@ -593,18 +594,18 @@ void ALateCancelPreventsTheCall() {
   std::atomic<int> calls{0};
   session.RegisterQuery("t", session.FromSource(std::make_shared<OneBatchSource>(
       row, [] {}, [&] { telling.count_down(); ended.wait(); })));
-  session.RegisterFunction("acme_slow", {Type::Int64}, Type::Int64, [&] {
+  session.RegisterFunction("acme_slow", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
     opening.count_down();
     release.wait();
     return std::make_shared<Scripted>([&](const Batch& arguments) {
       ++calls;
       return arguments;
     });
-  });
+  }});
   other.RegisterTable("t", Table::FromBatches(kStepInput, {row}));
-  other.RegisterFunction("acme_same", {Type::Int64}, Type::Int64, [] {
+  other.RegisterFunction("acme_same", {{Type::Int64}, Type::Int64, [](const CallRequest&) {
     return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
-  });
+  }});
   auto query = session.Sql("SELECT acme_slow(x) FROM t");
   std::optional<ErrorCode> code;
   std::thread reader([&] { code = Fails([&] { query.Collect(); }).code(); });
@@ -633,9 +634,9 @@ void AWaitingSourceLeavesTheThreadToTheCalls() {
   session.RegisterQuery("t", session.FromSource(kStepInput, open));
   session.RegisterQuery("u", session.FromSource(kStepInput, open));
   for (const char* name : {"acme_first", "acme_second"}) {
-    session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] {
+    session.RegisterFunction(name, {{Type::Int64}, Type::Int64, [](const CallRequest&) {
       return std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
-    });
+    }});
   }
   for (const char* sql : {"SELECT y FROM (SELECT acme_second(acme_first(x)) AS y FROM t) WHERE y > 0 LIMIT 1",
                           "SELECT acme_second(acme_first(x)) FROM t UNION ALL SELECT x FROM u LIMIT 1"})
@@ -707,8 +708,8 @@ struct LoneStep {
   explicit LoneStep(std::function<Batch(const Batch&)> evaluate) {
     channel->internal_sink = output->internal_sink = true;
     const auto function = std::make_shared<const detail::HostFunction>(detail::HostFunction{
-        "acme_same", {Type::Int64}, Type::Int64,
-        [evaluate = std::move(evaluate)] { return std::make_shared<Scripted>(evaluate); }});
+        {{Type::Int64}, Type::Int64,
+         [evaluate = std::move(evaluate)](const CallRequest&) { return std::make_shared<Scripted>(evaluate); }}, "acme_same"});
     const auto bound = detail::BindCall(detail::BindInput(kStepInput), function, {Col("x")}, "y");
     step = detail::MakeCallPipeline(std::make_shared<detail::Input>(kStepInput, channel), bound.upstream, output, 2, 8 << 20);
   }
@@ -904,7 +905,7 @@ void RowsDoNotWaitForACall() {
   detail::host_call_rows = 2;
   for (int run = 0; run < 12; ++run) {
     SilentHost host(4 + run % 3);
-    session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] { return std::make_shared<SilentEvaluator>(host); });
+    session.RegisterFunction("acme_wait", {{Type::Int64}, Type::Int64, [&](const CallRequest&) { return std::make_shared<SilentEvaluator>(host); }});
     const auto calls = session.Sql("WITH c AS (SELECT acme_wait(x) AS x FROM calls) SELECT x FROM c");
     const auto matching = [&](const Query& rows) { return rows.Join(calls, {"x"}, {"x"}, JoinType::LeftSemi); };
     auto stream = table({pair}).UnionAll(matching(matching(table({pair})))).Join(many, {"x"}, {"x"}, JoinType::Inner)
@@ -930,7 +931,7 @@ void ALimitStopsACallItDoesNotNeed() {
     std::latch second{1}, cancelled{1};
     std::atomic<int> calls{0};
     // Its first call gives the rows that satisfy the LIMIT. The second one only ends on request.
-    f.session.RegisterFunction("acme_source", {Type::Int64}, Type::Int64, [&] {
+    f.session.RegisterFunction("acme_source", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
       return std::make_shared<Scripted>([&](const Batch& arguments) -> Batch {
         if (++calls == 1) return arguments;
         second.count_down();
@@ -938,15 +939,15 @@ void ALimitStopsACallItDoesNotNeed() {
         if (throwing) Stop();
         return FixtureBatch(kResult, {{}});
       }, &cancelled);
-    });
+    }});
     // Holds back the first rows until that second call runs. A real function must not wait for
     // another call. Here it shows that a query goes on around a call that waits.
-    f.session.RegisterFunction("acme_gate", {Type::Int64}, Type::Int64, [&] {
+    f.session.RegisterFunction("acme_gate", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
       return std::make_shared<Scripted>([&](const Batch& arguments) {
         second.wait();
         return arguments;
       });
-    });
+    }});
     f.session.RegisterQuery("stream", f.session.FromSource(std::make_shared<BatchesSource>(f.rows)));
     CHECK(f.Run("SELECT * FROM (SELECT acme_gate(s) AS s FROM (SELECT acme_source(id) AS s FROM stream)) "
                 "WHERE s > 0 LIMIT 1") == Rows{{1}});
@@ -963,18 +964,18 @@ void AStoppedCallGivesItsEvaluatorBack() {
                                                          FixtureBatch(kInput, {{3}, {3}, {1}})}));
   std::weak_ptr<FunctionEvaluator> first;
   bool opened = false, released = false;
-  session.RegisterFunction("acme_first", {Type::Int64}, Type::Int64, [&] {
+  session.RegisterFunction("acme_first", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
     auto evaluator = std::make_shared<Scripted>([](const Batch& arguments) { return arguments; });
     first = evaluator;
     opened = true;
     return evaluator;
-  });
-  session.RegisterFunction("acme_second", {Type::Int64}, Type::Int64, [&] {
+  }});
+  session.RegisterFunction("acme_second", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
     return std::make_shared<Scripted>([&](const Batch& arguments) {
       released = opened && first.expired();
       return arguments;
     });
-  });
+  }});
   const std::string limited = "(SELECT * FROM (SELECT acme_first(id) AS s FROM t) WHERE s > 0 LIMIT 1)";
   for (const auto& sql : {"SELECT * FROM " + limited + " UNION ALL SELECT acme_second(id) FROM t",
                           "SELECT b.s FROM (SELECT acme_second(id) AS s FROM t) b LEFT JOIN " + limited + " a ON a.s = b.s"}) {
@@ -992,8 +993,8 @@ void ALimitSparesLaterBatches() {
   for (int64_t i = 0; i < 40; ++i) batches.push_back(FixtureBatch(kInput, {{i}, {-i}, {0}}));
   session.RegisterTable("t", Table::FromBatches(kInput, std::move(batches)));
   Host host;
-  session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64,
-                           [&] { return std::make_shared<AbsEvaluator>(host); });
+  session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64,
+                           [&](const CallRequest&) { return std::make_shared<AbsEvaluator>(host); }});
   const auto result = session.Sql("SELECT * FROM (SELECT acme_abs(x) AS s FROM t) WHERE s >= 5 LIMIT 1").Collect();
   CHECK(Values(result) == Cells{5});
   const auto seen = host.TakeSeen().size();
@@ -1025,8 +1026,8 @@ void QueriesShareOneIoThread() {
         Session session(runtime, 192 << 10);
         session.RegisterTable("t", table);
         Host host;
-        session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64,
-                                 [&] { return std::make_shared<AbsEvaluator>(host); });
+        session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64,
+                                 [&](const CallRequest&) { return std::make_shared<AbsEvaluator>(host); }});
         const std::string sql = "SELECT sum(id * s) FROM (SELECT id, @(@(x) - 9) AS s FROM (SELECT id, x FROM t ORDER BY x LIMIT 5000) "
                                 "ORDER BY s DESC, id LIMIT 5000)";
         for (int run = 0; run < 3; ++run) {
@@ -1051,12 +1052,12 @@ void TheSessionLetsGoOfAFunction() {
   const std::weak_ptr<int> captured = kept;
   Host host;
   Session session(runtime, 16 << 20);
-  session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64,
-                           [&host, kept = std::move(kept)] { return std::make_shared<AbsEvaluator>(host); });
+  session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64,
+                           [&host, kept = std::move(kept)](const CallRequest&) { return std::make_shared<AbsEvaluator>(host); }});
   std::optional<Query> planned = session.Sql("SELECT acme_abs(CAST(-1 AS BIGINT))");
   session.Close();
   CHECK(Fails([&] {
-    session.RegisterFunction("acme_two", {Type::Int64}, Type::Int64, [] { return nullptr; });
+    session.RegisterFunction("acme_two", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return nullptr; }});
   }).code() == ErrorCode::Invalid);
   CHECK(!captured.expired());
   planned.reset();
@@ -1073,7 +1074,7 @@ void DecimalsFromParquetArriveWhole() {
   const auto file = "'" + path.string() + "'";
   f.session.Execute("COPY (SELECT id, CAST(x AS DECIMAL(9, 2)) AS small, CAST(x AS DECIMAL(18, 1)) AS large FROM t) TO " +
                     file + " (FORMAT PARQUET)");
-  f.session.RegisterFunction("acme_units", {Type::Decimal128(9, 2), Type::Decimal128(18, 1)}, Type::Int64, [] {
+  f.session.RegisterFunction("acme_units", {{Type::Decimal128(9, 2), Type::Decimal128(18, 1)}, Type::Int64, [](const CallRequest&) {
     return std::make_shared<Scripted>([](const Batch& arguments) {
       const auto small = Argument(arguments, 0), large = Argument(arguments, 1);
       Cells out;
@@ -1081,7 +1082,7 @@ void DecimalsFromParquetArriveWhole() {
         out.push_back(small[i] ? Cell(*small[i] * 10000 + *large[i]) : Cell());
       return FixtureBatch(kResult, {out});
     });
-  });
+  }});
   const auto rows = f.Run("SELECT id, small, acme_units(small, large) FROM " + file + " WHERE id > 1 AND id < 5 ORDER BY id", true);
   std::filesystem::remove(path);
   CHECK((rows == Rows{{2, 300, 3000030}, {3, {}, {}}, {4, -200, -2000020}}));
@@ -1210,16 +1211,16 @@ void NamesAreChecked() {
   // Also functions that stand in FROM.
   for (const std::string name : {"abs", "LOWER", "sum", "median", "row_number", "last", "coalesce", "if", "date_add",
                                  "sin", "atan2", "xor", "range", "Generate_Series", "read_parquet"}) {
-    const auto error = Fails([&] { f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, f.open()); });
+    const auto error = Fails([&] { f.session.RegisterFunction(name, {{Type::Int64}, Type::Int64, f.open()}); });
     if (error.code() != ErrorCode::Invalid || !Has(error.what(), name) || !Has(error.what(), "built-in"))
       throw std::runtime_error(name + ": got: " + error.what());
   }
   // Names that no statement can call, or that the parser uses itself.
   for (const std::string name : {"", "1abs", "my abs", "a.b", "abs(1) --", "__list_literal"})
-    CHECK(Fails([&] { f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, f.open()); }).code() ==
+    CHECK(Fails([&] { f.session.RegisterFunction(name, {{Type::Int64}, Type::Int64, f.open()}); }).code() ==
           ErrorCode::Invalid);
-  CHECK(Fails([&] { f.session.RegisterFunction("acme_now", {}, Type::Int64, f.open()); }).code() == ErrorCode::Invalid);
-  CHECK(Fails([&] { f.session.RegisterFunction("acme_none", {Type::Int64}, Type::Int64, {}); }).code() ==
+  CHECK(Fails([&] { f.session.RegisterFunction("acme_now", {{}, Type::Int64, f.open()}); }).code() == ErrorCode::Invalid);
+  CHECK(Fails([&] { f.session.RegisterFunction("acme_none", {{Type::Int64}, Type::Int64, {}}); }).code() ==
         ErrorCode::Invalid);
   // None of that changed what the session has.
   CHECK(f.Run("SELECT abs(x) FROM t WHERE id = 1") == Rows{{5}});
@@ -1232,8 +1233,8 @@ void FunctionsBelongToOneSession() {
   Fixture f;
   Host second;
   const auto planned = f.session.Sql("SELECT acme_abs(x) FROM t");
-  f.session.RegisterFunction("ACME_ABS", {Type::Int64}, Type::Int64,
-                             [&] { return std::make_shared<AbsEvaluator>(second); });
+  f.session.RegisterFunction("ACME_ABS", {{Type::Int64}, Type::Int64,
+                             [&](const CallRequest&) { return std::make_shared<AbsEvaluator>(second); }});
   CHECK(f.Run("SELECT acme_abs(x) FROM t WHERE id = 1") == Rows{{5}});
   CHECK(second.opens == 1 && f.host.opens == 0);
   CHECK(f.session.UnregisterFunction("Acme_Abs"));
@@ -1244,7 +1245,7 @@ void FunctionsBelongToOneSession() {
   CHECK(f.host.opens == 1 && f.host.TakeSeen() == kEveryX);
 
   Session other(f.runtime, 16 << 20);
-  f.session.RegisterFunction("acme_abs", {Type::Int64}, Type::Int64, f.open());
+  f.session.RegisterFunction("acme_abs", {{Type::Int64}, Type::Int64, f.open()});
   CHECK(Has(Fails([&] { other.Sql("SELECT acme_abs(CAST(1 AS BIGINT))"); }).what(), "unknown SQL function: acme_abs"));
 }
 }  // namespace

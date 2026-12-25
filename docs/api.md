@@ -131,7 +131,9 @@ one-shot source. `PruneColumns` collects the columns that all readers need and
 replaces the leaf with one execution-local source of the narrowed schema
 (`table_source.cc`). That source calls `open` in its first `Next()`, claims the
 returned `BatchSource`, checks its schema and passes on at most one
-`RequestCancel()`, also when the cancel arrives during the open. It drops the
+`RequestCancel()`, also when the cancel arrives during the open. The host hears of that
+one through `ScanRequest::cancel`, a token of this source alone, which is told first and
+no more after the source has ended. `CallStep` does the same for a function. It drops the
 host's source on the I/O worker at end of stream or on an error. The pipelines
 see an ordinary one-shot source. Its buffers are borrowed and not charged to Q,
 except where an operator copies them, such as for a second reader or the text keys

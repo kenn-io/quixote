@@ -165,8 +165,12 @@ you already have an Arrow C Stream of the requested columns, return
   another thread. Make `Next()` return soon, with `std::nullopt` or an
   `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
   `Session::Cancel()` can return while `Next()` still runs, but the query does not
-  end before `Next()` returns. `open` cannot be cancelled, so connect in `Next()`
-  instead.
+  end before `Next()` returns.
+- **Cancelling `open`.** `open` can connect to a server too. There is no source yet
+  that Quixote could call, so `open` gets a `CancelToken` in `ScanRequest::cancel`. Its
+  rules are those for [a lookup that waits](#cancel-a-lookup-that-waits). You can keep
+  the token and use it in `Next()` as well. It is cancelled just before
+  `RequestCancel()`, so you need only one of the two. This part is experimental.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
@@ -378,9 +382,9 @@ The details:
 This feature is experimental and can still change.
 
 `Session::RegisterFunction` lets SQL call a function that your application computes,
-for example by asking a remote service. You give its name, the types of its arguments
-and of its result, and a function that makes a `FunctionEvaluator`. Quixote passes the
-arguments to it in batches.
+for example by asking a remote service. You give its name and a `ScalarFunction`: the
+types of its arguments and of its result, and `open`, which makes a `FunctionEvaluator`.
+Quixote passes the arguments to that in batches.
 
 ```cpp
 --8<-- "examples/cpp/scalar_function.cc"
@@ -417,8 +421,8 @@ The program prints `most=2`.
   query.
 - **Threads.** Each run of a query makes its own evaluators and calls each of them from
   one thread at a time. Runs can overlap.
-- **Waiting.** `Evaluate` runs on an I/O thread. As with a data source above, it may
-  wait for a server, but not for something that another evaluator or source keeps
+- **Waiting.** `open` and `Evaluate` run on an I/O thread. As with a data source above, they
+  may wait for a server, but not for something that another evaluator or source keeps
   between its calls. Borrow a connection for each call.
 - **I/O threads.** C++ uses one by default, and a call that waits holds it, so no query
   of that runtime can read a file meanwhile. If your function waits, set
@@ -428,7 +432,9 @@ The program prints `most=2`.
   no more rows. The call comes at most once, on any thread, and can come just before
   `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
   throwing an `EngineError` of `ErrorCode::Cancelled`. Any other exception fails the
-  query. The query ends only after `Evaluate` returns. Set your own timeouts.
+  query. The query ends only after `Evaluate` returns. Set your own timeouts. For the
+  time before there is an evaluator, `open` gets a `CancelToken` in
+  `CallRequest::cancel`. It works as for a [data source](#read-your-own-data-source).
 - **Errors.** An exception ends the query and reaches the caller unchanged. Return null
   for a row that has no answer.
 - **Memory.** Quixote borrows your result, as with a data source.

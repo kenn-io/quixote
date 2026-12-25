@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "table_source.h"
+#include "cancel_token.h"
 #include "pipeline.h"
 #include "scan_predicate.h"
 #include "stack_guard.h"
@@ -68,14 +69,17 @@ class OpenedSource final : public BatchSource {
 
   void RequestCancel() noexcept override {
     // Next() can end the read while the host handles this call. As in Drop().
+    CancelledTokens to_tell;
     std::shared_ptr<const OpenSource> open;
     std::shared_ptr<BatchSource> source;
     {
       std::lock_guard lock(mutex_);
       if (std::exchange(cancelled_, true)) return;
+      cancel_.Cancel(to_tell);
       open = open_;
       source = source_;
     }
+    to_tell.Tell();
     if (source) source->RequestCancel();
   }
 
@@ -115,6 +119,7 @@ class OpenedSource final : public BatchSource {
     }
     auto request = request_;
     if (!AddBounds(request)) return false;
+    request.cancel = cancel_.token();
     auto source = (*open_)(request);
     if (!source) throw EngineError(ErrorCode::Invalid, "table source returned no batch source");
     if (!Input::Claim(*source))
@@ -136,6 +141,7 @@ class OpenedSource final : public BatchSource {
     std::lock_guard lock(mutex_);
     open.swap(open_);
     source.swap(source_);
+    cancel_.End();
   }
 
   const Schema schema_;
@@ -147,6 +153,7 @@ class OpenedSource final : public BatchSource {
   std::shared_ptr<BatchSource> source_;
   std::mutex mutex_;  // Guards cancelled_ and changes to open_ and source_.
   bool cancelled_ = false;
+  CancelSource cancel_;  // For the host. It ends with the read.
 };
 }  // namespace
 
