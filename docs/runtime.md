@@ -131,8 +131,10 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
   would let one call wait behind another that may never end.
 - **The thread that went idle last takes the next call.** If all took turns, a burst
   of 100 calls and then one now and then would keep 100 threads.
-- **No thread before the first call.** One ends after two seconds without work. It joins
-  the thread that ended before it, and `Runtime::Close` joins the rest.
+- **No thread before the first call.** One ends after two seconds without work and joins
+  those that have ended before. It leaves out a thread that is still in the destructor of
+  a thread-local object of the host, since that can wait too. `Runtime::Close` joins the
+  rest.
 - **A call belongs to its query, not to a context.** The query does not end while the
   call runs. If the query ends before the thread has begun, the host is not called.
 - **Cleanup.** If a cancelled query waited only for its call, that thread destroys the

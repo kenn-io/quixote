@@ -719,11 +719,12 @@ void AStepWakesOthersWithoutItsLocks() {
     auto runtime = MakeTestRuntime({2, 1, 64 << 20});
     Session session(runtime, 8 << 20);
     // A step whose input has a batch and a producer that waits for room, or has come to its end.
-    LoneStep lone([](const Batch& arguments) { return arguments; });
+    std::latch cancelled{1};
+    LoneStep lone([&](const Batch& arguments) { cancelled.wait(); return arguments; });
     if (ended) lone.channel->finished = true;
     else lone.channel->PushBatch(FixtureBatch(kStepInput, {{1}}));
     lone.channel->producer_blocked = !ended;
-    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); });
+    HookInLine hook(runtime, [&] { lone.step.cancel_sources(); cancelled.count_down(); });
 
     std::latch parked{1}, stepping{1}, go{1}, occupied{1}, over{1};
     std::thread::id stepped;

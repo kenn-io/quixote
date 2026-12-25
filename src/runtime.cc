@@ -560,7 +560,8 @@ struct RuntimeState : MemoryObserver {
     if (error && !(query->phase_ == QueryState::Phase::Stopping && IsCancellation(error)))
       FailLocked(*query, std::move(error));
     // If the query waited only for this call, the cleanup runs here. It destroys sources and functions of the host. That
-    // can wait too, and only this kind of thread may.
+    // can wait too, and only this kind of thread may. So it comes before the queries that others could clean up.
+    if (IsDue(*query)) queries.splice(queries.begin(), queries, query->registry_position_);
     Pump(lock, nullptr);
   }
 

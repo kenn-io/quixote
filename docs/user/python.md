@@ -109,9 +109,11 @@ or `qe.Session()` creates one shared default `Runtime` sized to your machine
 
 - `cpu_threads`: available process CPUs
 - `io_threads`: `min(cpu_threads, 8)`. They read and write files. Each Arrow stream that a
-  query reads has a thread of its own, so one that waits stops no other query
+  query reads has a thread of its own, so no other query needs the thread of one that waits
 - `memory_limit`: 80% of available RAM
-- default `Session` `query_memory_limit`: `runtime.memory_limit // 4`
+- default `Session` `query_memory_limit`: `runtime.memory_limit // 4`. Most queries reserve
+  all of it while they run, also while a stream waits, so a fifth query waits for one of
+  the first four. Lower it to run more at the same time
 
 Set `QUIXOTE_CPU_THREADS`, `QUIXOTE_IO_THREADS`, `QUIXOTE_MEMORY_LIMIT` or
 `QUIXOTE_QUERY_MEMORY_LIMIT` before the first call to override those defaults.

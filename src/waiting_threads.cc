@@ -2,9 +2,10 @@
 #include "executor.h"
 #include "worker_thread.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <limits>
-#include <list>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -25,37 +26,33 @@ class WaitingThreads final : public Executor {
   // Throws if the system gives no thread. Not during Close().
   bool Submit(Task task) override {
     if (!task) return false;
-    std::list<Thread>::iterator thread;
     {
       std::lock_guard lock(mutex_);
       if (closed_) return false;
-      ++busy_;
-      if (idle_) {
-        idle_->task.swap(task);
-        idle_->ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
-        Remove(*idle_);
+      if (auto* const idle = idle_.first) {
+        idle_.Remove(*idle);
+        working_.Add(*idle);
+        idle->task.swap(task);
+        idle->ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
         return true;
       }
-      try {
-        thread = threads_.emplace(threads_.end());
-      } catch (...) {
-        Settle();
-        throw;
-      }
-      thread->task.swap(task);
+    }
+    auto thread = std::make_unique<Thread>();
+    thread->task.swap(task);
+    {
+      std::lock_guard lock(mutex_);
+      working_.Add(*thread);
     }
     // Without the lock, because this can take long on a busy machine.
     try {
-      thread->worker.emplace([this, thread] { Run(thread); });
+      thread->worker.emplace([this, &thread = *thread] { Run(thread); });
     } catch (...) {
-      thread->task.swap(task);  // Its captures go after the lock.
       std::lock_guard lock(mutex_);
-      threads_.erase(thread);
-      Settle();
+      EndTask(*thread);
       throw;
     }
     std::lock_guard lock(mutex_);
-    thread->has_worker = true;
+    thread.release()->has_worker = true;
     return true;
   }
   std::size_t capacity() const noexcept override { return std::numeric_limits<std::size_t>::max(); }
@@ -65,85 +62,108 @@ class WaitingThreads final : public Executor {
   void Drain() override {
     if (IsWorker()) throw std::logic_error("a waiting thread cannot drain itself");
     std::unique_lock lock(mutex_);
-    settled_.wait(lock, [&] { return !busy_; });
+    settled_.wait(lock, [&] { return !working_.first; });
   }
   void Close() override {
     if (IsWorker()) throw std::logic_error("a waiting thread cannot close itself");
     std::call_once(close_, [&] {
-      std::list<Thread> all;
       {
         std::lock_guard lock(mutex_);
         closed_ = true;
-        all.splice(all.end(), threads_);
-        all.splice(all.end(), ended_);
-        for (auto& thread : all) thread.ready.notify_one();
+        for (auto* thread = idle_.first; thread; thread = thread->after) thread->ready.notify_one();
       }
-      for (auto& thread : all) thread.worker->Join();
+      // From now on the threads leave the lists alone.
+      for (auto* threads : {&working_, &idle_, &ended_}) threads->Join();
     });
   }
 
  private:
   struct Thread {
     std::optional<Worker> worker;
-    bool has_worker = false;  // `worker` is complete. The thread can run before that.
+    bool has_worker = false;        // `worker` is complete. The thread can run, and even end, before that.
+    std::atomic<bool> gone{false};  // Its thread-local objects are destroyed.
     std::condition_variable ready;
     Task task;  // Always swapped: in libc++ a moved function can keep a copy of its captures.
-    Thread *before = nullptr, *after = nullptr;  // among the idle threads
+    Thread *before = nullptr, *after = nullptr;
+  };
+  // Needs no memory of its own, so a thread can always end.
+  struct List {
+    Thread* first = nullptr;
+    void Add(Thread& thread) noexcept {
+      thread.before = nullptr;
+      thread.after = std::exchange(first, &thread);
+      if (thread.after) thread.after->before = &thread;
+    }
+    void Remove(Thread& thread) noexcept {
+      (thread.before ? thread.before->after : first) = thread.after;
+      if (thread.after) thread.after->before = thread.before;
+    }
+    void Join() noexcept {
+      while (first) {
+        const std::unique_ptr<Thread> thread(first);
+        Remove(*thread);
+        thread->worker->Join();
+      }
+    }
+  };
+  // The thread-local objects of a thread are destroyed in reverse order. This is the first one, so those of the host are
+  // gone when it is.
+  struct Mark {
+    ~Mark() { thread->gone.store(true, std::memory_order_release); }
+    Thread* thread;
   };
 
-  void Add(Thread& thread) noexcept {
-    thread.before = nullptr;
-    thread.after = std::exchange(idle_, &thread);
-    if (thread.after) thread.after->before = &thread;
-  }
-  void Remove(Thread& thread) noexcept {
-    (thread.before ? thread.before->after : idle_) = thread.after;
-    if (thread.after) thread.after->before = thread.before;
-  }
-  void Settle() noexcept {
-    if (!--busy_) settled_.notify_all();
+  void EndTask(Thread& thread) noexcept {
+    working_.Remove(thread);
+    if (!working_.first) settled_.notify_all();
   }
 
-  void Run(std::list<Thread>::iterator self) noexcept {
+  void Run(Thread& self) noexcept {
+    static thread_local const Mark mark{&self};
     // Never reset. The destructors of the host's thread-local objects run after this function. They must not wait for this
     // thread either.
     current_ = this;
     Task task;
-    self->task.swap(task);
+    self.task.swap(task);
     for (;;) {
       task();
       task = {};
       std::unique_lock lock(mutex_);
-      Settle();
       if (closed_) return;
-      Add(*self);
+      EndTask(self);
+      idle_.Add(self);
       // A source with small batches has the next task already. Then this thread need not go to sleep.
       lock.unlock();
       std::this_thread::yield();
       lock.lock();
-      while (!self->ready.wait_for(lock, idle_time_, [&] { return self->task || closed_; }))
-        if (self->has_worker) return End(self, lock);
-      if (!self->task) return;
-      self->task.swap(task);
+      if (!self.ready.wait_for(lock, idle_time_, [&] { return self.task || closed_; })) return End(self, lock);
+      if (!self.task) return;
+      self.task.swap(task);
     }
   }
 
-  // Each thread that ends joins the one that ended before it. So none is left over, and nobody waits with a lock.
-  void End(std::list<Thread>::iterator self, std::unique_lock<std::mutex>& lock) noexcept {
-    Remove(*self);
-    std::list<Thread> earlier;
-    earlier.swap(ended_);
-    ended_.splice(ended_.end(), threads_, self);
+  // Joins the threads that have ended before. One whose thread-local objects still wait for something is left to the next
+  // thread that ends, or to Close(). If it were joined here, all later threads would pile up behind it.
+  void End(Thread& self, std::unique_lock<std::mutex>& lock) noexcept {
+    idle_.Remove(self);
+    List gone;
+    for (auto* thread = ended_.first; thread;) {
+      auto* const next = thread->after;
+      if (thread->has_worker && thread->gone.load(std::memory_order_acquire)) {
+        ended_.Remove(*thread);
+        gone.Add(*thread);
+      }
+      thread = next;
+    }
+    ended_.Add(self);
     lock.unlock();
-    for (auto& thread : earlier) thread.worker->Join();
+    gone.Join();
   }
 
   static thread_local const WaitingThreads* current_;
   const std::chrono::nanoseconds idle_time_;
   std::mutex mutex_;
-  std::list<Thread> threads_, ended_;  // `ended_` has the last one that has ended, if any.
-  Thread* idle_ = nullptr;             // the one that went idle last
-  std::size_t busy_ = 0;
+  List working_, idle_, ended_;  // The first idle one is the one that went idle last.
   bool closed_ = false;
   std::condition_variable settled_;
   std::once_flag close_;

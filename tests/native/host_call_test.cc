@@ -300,27 +300,70 @@ void ALongUnionOfSources() {
   CheckIdle(*runtime);
 }
 
+// A source whose destructor does what the test says.
+struct Ending : Source {
+  Ending(std::function<void()> then, std::function<void()> end) : Source({}, std::move(then)), end(std::move(end)) {}
+  ~Ending() override { end(); }
+  const std::function<void()> end;
+};
+
 // The thread of a call cleans up when its query waited only for that. The destructor of a source can wait there, and
 // others need threads meanwhile.
 void ACleanupThatWaitsKeepsOnlyItsThread() {
-  struct Slow : Source {
-    Slow(ControlledCall& call, ControlledCall& destroyed) : Source({}, [&call] { call(); }), destroyed(destroyed) {}
-    ~Slow() override { destroyed(); }
-    ControlledCall& destroyed;
-  };
   auto runtime = MakeTestRuntime({1, 1, 64 * MiB});
   Session session(runtime, 16 * MiB), other(runtime, 16 * MiB);
   Register(other, "acme_same");
   other.RegisterTable("t", Table::FromBatches(kX, {Row(7)}));
   ControlledCall call, destroyed;
-  auto stream = session.FromSource(std::make_shared<Slow>(call, destroyed)).Stream();
+  auto stream = session.FromSource(std::make_shared<Ending>([&] { call(); }, [&] { destroyed(); })).Stream();
   call.entered.wait();
+  // The only CPU worker runs this after the step that made the call. Before that, it could be the one that cleans up.
+  CHECK(Values(other.Sql("SELECT x FROM t").Collect()) == Cells{7});
   session.Cancel();
   call.release.count_down();
   destroyed.entered.wait();
   CHECK(Values(other.Sql("SELECT acme_same(x) FROM t").Collect()) == Cells{7});
   destroyed.release.count_down();
   CHECK(Fails([&] { (void)stream.Next(); }).code() == ErrorCode::Cancelled);
+}
+
+// Another query waits for somebody to run its cancel hook. If the thread did that first, a CPU worker or an I/O worker
+// would get the cleanup of its own query.
+void ACleanupComesBeforeThoseOfOthers() {
+  auto runtime = MakeTestRuntime({1, 1, 64 * MiB});
+  Session first(runtime, 16 * MiB), session(runtime, 16 * MiB), last(runtime, 16 * MiB);
+  std::latch destroyed{1}, cancelled{1}, over{1};
+  auto hooked = detail::RuntimeAccess::Start(first, [](detail::QueryState&, std::size_t) {
+    return detail::InvokeResult::Waiting;
+  }, {}, [&] { destroyed.wait(); });
+  ControlledCall call;
+  std::thread::id caller, destroyer;
+  auto stream = session.FromSource(std::make_shared<Ending>([&] {
+    caller = std::this_thread::get_id();
+    call();
+    // A read that returns wakes its query, and that gives the hook to the I/O worker already.
+    throw EngineError(ErrorCode::Cancelled, "the read was cancelled");
+  }, [&] {
+    destroyer = std::this_thread::get_id();
+    destroyed.count_down();
+  })).Stream();
+  call.entered.wait();
+  session.Cancel();
+  // On the only CPU worker, which has no time for the hook then.
+  auto busy = detail::RuntimeAccess::Start(last, [&](detail::QueryState&, std::size_t) {
+    first.Cancel();
+    cancelled.count_down();
+    over.wait();
+    return detail::InvokeResult::Finished;
+  });
+  cancelled.wait();
+  call.release.count_down();
+  destroyed.wait();
+  over.count_down();
+  busy->Wait();
+  CHECK(Fails([&] { hooked->Wait(); }).code() == ErrorCode::Cancelled);
+  CHECK(Fails([&] { (void)stream.Next(); }).code() == ErrorCode::Cancelled);
+  CHECK(caller == destroyer);
 }
 
 // Runs `body` when the thread that called Set() ends, in the destructor of a thread-local object of the host.
@@ -475,6 +518,23 @@ void IdleThreadsEnd() {
   CHECK(closed == 8);
 }
 
+// A thread-local object of the host can wait in its destructor. The threads that end later do not wait for that thread.
+void AThreadThatCannotEndStopsNoOther() {
+  auto threads = MakeWaitingThreads(std::chrono::nanoseconds(0));
+  ControlledCall first;
+  (void)threads->Submit([&] { AtThreadEnd::Set([&] { first(); }); });
+  first.entered.wait();
+  std::latch together{3}, ended{3};  // Three threads, since the tasks run at the same time.
+  for (int i = 0; i < 3; ++i) {
+    (void)threads->Submit([&] {
+      AtThreadEnd::Set([&] { ended.count_down(); });
+      together.arrive_and_wait();
+    });
+  }
+  ended.wait();
+  first.release.count_down();
+}
+
 void ATaskWithoutMemoryLeavesTheRestAlone() {
   auto threads = MakeWaitingThreads(std::chrono::hours(1));
   bool ran = false;
@@ -503,6 +563,7 @@ int main(int count, char** names) {
       {"refused", WithoutAThreadTheQueryFails},
       {"union", ALongUnionOfSources},
       {"cleanup", ACleanupThatWaitsKeepsOnlyItsThread},
+      {"order", ACleanupComesBeforeThoseOfOthers},
       {"thread_local", ThreadLocalObjectsOfTheHost},
 #ifndef _WIN32
       {"fork", AForkedChildEnds},
@@ -510,6 +571,7 @@ int main(int count, char** names) {
       {"tasks", NoTaskWaitsForAnother},
       {"one", OneThreadTakesWhatOneCanDo},
       {"idle", IdleThreadsEnd},
+      {"stuck", AThreadThatCannotEndStopsNoOther},
       {"memory", ATaskWithoutMemoryLeavesTheRestAlone},
   };
   try {
