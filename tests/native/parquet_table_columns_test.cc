@@ -2,7 +2,6 @@
 // Scans with the columns of a table, whose files are from different times and call the columns otherwise.
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -13,65 +12,20 @@
 #include <vector>
 
 #include "check.h"
+#include "parquet_field_ids.h"
 #include "parquet_files.h"
+#include "quixote/c_abi.h"
 #include "quixote/error.h"
+#include "quixote/interchange.h"
 #include "quixote/parquet.h"
 #include "quixote/sql.h"
 #include "runtime_factory.h"
 #include "test_platform.h"
-#include "vendor/parquet/parquet_types.h"
-#include "vendor/thrift/protocol/TCompactProtocol.h"
-#include "vendor/thrift/transport/TBufferTransports.h"
 
 using namespace quixote;
 using namespace quixote::test;
 
 namespace {
-namespace format = quixote::detail::parquet_format;
-using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
-using Protocol = quixote_thrift::thrift::protocol::TCompactProtocolT<Transport>;
-using Ids = std::map<std::string, int32_t>;  // By the path of a field, such as "st.x" or "l.list.element".
-
-// The same file with these field IDs and no others.
-std::shared_ptr<const Bytes> WithIds(const Bytes& file, const Ids& ids) {
-  uint32_t length;
-  std::memcpy(&length, file.data() + file.size() - 8, 4);
-  const size_t start = file.size() - 8 - length;
-  auto* bytes = reinterpret_cast<uint8_t*>(const_cast<std::byte*>(file.data())) + start;
-  format::FileMetaData footer;
-  Protocol in(std::make_shared<Transport>(bytes, length, Transport::OBSERVE));
-  footer.read(&in);
-  size_t used = 0;
-  const auto visit = [&](auto& self, size_t& at, const std::string& parent) -> void {
-    auto& field = footer.schema[at++];
-    const auto path = at == 1 ? std::string() : parent.empty() ? field.name : parent + "." + field.name;
-    field.__isset.field_id = false;
-    if (const auto id = ids.find(path); id != ids.end()) {
-      field.__set_field_id(id->second);
-      ++used;
-    }
-    const int children = field.__isset.num_children ? field.num_children : 0;
-    for (int i = 0; i < children; ++i) self(self, at, path);
-  };
-  size_t at = 0;
-  visit(visit, at, "");
-  CHECK(used == ids.size());
-  const auto encoded = std::make_shared<Transport>();
-  Protocol out(encoded);
-  footer.write(&out);
-  const auto text = encoded->getBufferAsString();
-  auto result = std::make_shared<Bytes>(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(start));
-  const auto add = [&](const void* data, size_t size) {
-    const auto* from = static_cast<const std::byte*>(data);
-    result->insert(result->end(), from, from + size);
-  };
-  const auto size = static_cast<uint32_t>(text.size());
-  add(text.data(), text.size());
-  add(&size, 4);
-  add("PAR1", 4);
-  return result;
-}
-
 struct Fixture {
   const std::filesystem::path dir = MakeTestDirectory("quixote-parquet-table");
   Session session{MakeTestRuntime({4, 2, 512 << 20})};
@@ -148,13 +102,29 @@ std::string FailsWith(Fixture& f, std::vector<ParquetFile> files, std::vector<Pa
   return Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(f.session, std::move(files), {.columns = std::move(columns)}); });
 }
 
+// Nothing but the IDs differs between these files: neither names nor types nor places.
+void OnlyTheIdsDecide() {
+  Fixture f;
+  const std::string sql = "SELECT CAST(11 AS BIGINT) AS x, CAST(99 AS BIGINT) AS y FROM range(0, 2)";
+  const auto one = InMemory(f.File(sql, {{"x", 1}, {"y", 2}})), other = InMemory(f.File(sql, {{"x", 2}, {"y", 1}}));
+  f.session.RegisterQuery("t", ScanParquet(f.session, {one, one, other, other, one}, {.columns = {
+      {.name = "a", .type = Type::Int64, .field_ids = {1}}, {.name = "b", .type = Type::Int64, .field_ids = {2}}}}));
+  const std::vector<std::string> as_one(2, "11|99"), as_other(2, "99|11");
+  auto want = as_one;
+  for (const auto& next : {as_one, as_other, as_other, as_one}) want.insert(want.end(), next.begin(), next.end());
+  CHECK(f.Ask("SELECT a, b FROM t") == want);
+  CHECK(f.Ask("SELECT a, b FROM t WHERE a = 99") == std::vector<std::string>(4, "99|11"));
+  CHECK(f.Ask("SELECT sum(a), sum(b), count(*) FROM t WHERE b > 50") == std::vector<std::string>{"66|594|6"});
+}
+
 // Each of these could give the values of another column.
 void ADoubtIsAnError() {
   Fixture f;
   const std::string sql = "SELECT range AS id, range * 10 AS price FROM range(0, 5)";
   const ParquetColumn id{.name = "id", .type = Type::Int64, .field_ids = {1}}, price{.name = "price", .type = Type::Int64, .field_ids = {9}};
   const auto good = f.File(sql, {{"id", 1}, {"price", 9}});
-  CHECK(ScanParquet(f.session, {InMemory(good)}, {.columns = {price, id}}).Collect().num_rows() == 5);
+  f.session.RegisterQuery("t", ScanParquet(f.session, {InMemory(good)}, {.columns = {price, id}}));
+  CHECK(f.Ask("SELECT * FROM t") == (std::vector<std::string>{"0|0", "10|1", "20|2", "30|3", "40|4"}));
   // The price was dropped and added again: here it is still the old one.
   auto message = FailsWith(f, {InMemory(good), InMemory(f.File(sql, {{"id", 1}, {"price", 2}}), "old file")}, {id, price});
   CHECK(Has(message, "'price'") && Has(message, "9") && Has(message, "old file"));
@@ -163,7 +133,8 @@ void ADoubtIsAnError() {
   CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", -1}, {"price", -1}}))}, {id, price}), "no field IDs"));
   CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", 1}}))}, {id, price}), "some have none"));
   // Another column without an ID does not matter if the one that is asked for is there.
-  CHECK(ScanParquet(f.session, {InMemory(f.File(sql, {{"id", 1}}))}, {.columns = {id}}).Collect().num_rows() == 5);
+  CHECK(Rows(ScanParquet(f.session, {InMemory(f.File(sql, {{"id", 1}}))}, {.columns = {id}}).Collect()) ==
+        (std::vector<std::string>{"0", "1", "2", "3", "4"}));
   CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", 9}, {"price", 9}}))}, {price}), "two fields have the field ID 9"));
   CHECK(Has(FailsWith(f, {InMemory(f.File("SELECT range AS id, struct_pack(price := range) AS st FROM range(0, 5)", {{"id", 1}, {"st", 2}, {"st.price", 9}}))},
                       {id, price}), "inside another one"));
@@ -188,11 +159,85 @@ void FieldsInsideAColumnHaveIdsToo() {
   CHECK(f.Ask("SELECT count(*), sum(pair.x), max(pair.y), sum(list[2]) FROM t WHERE pair.x >= 100") ==
         std::vector<std::string>{"2900|4492100|y999|2248950"});
   // The field x was replaced by another one with the same name and type.
-  CHECK(Has(FailsWith(f, {InMemory(file)}, columns({2, 30, 4}, {5, 6})), "'pair'"));
-  CHECK(Has(FailsWith(f, {InMemory(file)}, columns({2, 3, 4}, {5, 60})), "'list'"));
-  CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", 1}, {"st", 2}, {"st.y", 4}, {"l", 5}}))}, columns({2, 3, 4}, {5, 6})), "'list'"));
+  auto message = FailsWith(f, {InMemory(file, "the file")}, columns({2, 30, 4}, {5, 6}));
+  CHECK(Has(message, "'pair.x' of the table has the field ID 30, and the field 'st.x' has 3") && Has(message, "the file"));
+  CHECK(Has(FailsWith(f, {InMemory(file)}, columns({2, 3, 4}, {5, 60})), "'list.item' of the table has the field ID 60"));
+  CHECK(Has(FailsWith(f, {InMemory(f.File(sql, {{"id", 1}, {"st", 2}, {"st.y", 4}, {"l", 5}}))}, columns({2, 3, 4}, {5, 6})), "has none"));
   // As many as the type has fields.
   CHECK(Has(FailsWith(f, {}, columns({2}, {5, 6})), "3 field IDs"));
+
+  const auto as = [&](Type type, std::string name) {
+    const std::string root = type.is_list() ? "l" : "st";
+    return std::pair(std::vector<ParquetFile>{InMemory(file)},
+                     std::vector<ParquetColumn>{{.name = std::move(name), .type = std::move(type), .field_ids = root == "l" ? std::vector{5, 6} : std::vector{2, 3, 4}}});
+  };
+  const auto fails = [&](Type type) {
+    auto [files, wanted] = as(std::move(type), "c");
+    return FailsWith(f, std::move(files), std::move(wanted));
+  };
+  CHECK(Has(fails(Type::Struct({{"x", Type::Int64, false}, {"y", Type::Utf8}})), "'c.x' of the table is not nullable"));
+  CHECK(Has(fails(Type::Struct({{"x", Type::Float64}, {"y", Type::Utf8}})), "'c.x' of the table is float64, and the field 'st.x' is int64"));
+  CHECK(Has(fails(Type::Struct({{"z", Type::Int64}, {"y", Type::Utf8}})), "struct<z: int64"));
+  // The table names the items of its lists, and its types can carry metadata, which no file has.
+  const auto item = Type::List(Field{"entry", Type::Int64, true, {{"from", "a catalog"}}});
+  auto [files, wanted] = as(item, "c");
+  const auto scan = ScanParquet(f.session, std::move(files), {.columns = std::move(wanted)});
+  CHECK(scan.schema().fields[0].type == item);
+  f.session.RegisterQuery("t", scan);
+  CHECK(f.Ask("SELECT sum(c[1]), sum(c[2]) FROM t") == std::vector<std::string>{"1124250|1125750"});
+}
+
+// Rows of `sql`, whose column 1 is a list of pairs, with a map in its place.
+Query WithMap(Session& session, const std::string& sql) {
+  Schema schema;
+  std::vector<Batch> batches;
+  const auto table = session.Sql(sql).Collect();
+  for (const auto& batch : table.batches()) {
+    ArrowSchema types{};
+    ArrowArray rows{};
+    ExportArray(batch, &types, &rows);
+    auto& map = *types.children[1];
+    auto& pair = *map.children[0];
+    CHECK(std::string(map.format) == "+l");
+    const_cast<char*>(map.format)[1] = 'm';  // The release frees this text.
+    pair.flags &= ~ARROW_FLAG_NULLABLE;
+    pair.children[0]->flags &= ~ARROW_FLAG_NULLABLE;
+    batches.push_back(ImportArray(&types, &rows));
+    schema = batches.back().schema();
+  }
+  return session.FromTable(Table::FromBatches(schema, std::move(batches)));
+}
+
+void MapsHaveIdsForKeysAndValues() {
+  Fixture f;
+  // The keys go down in each map.
+  f.session.RegisterQuery("maps", WithMap(f.session, "SELECT id, list(struct_pack(key := k, value := k * 3) ORDER BY k DESC) AS m FROM"
+      " (SELECT range AS id, range AS k FROM range(0, 1500) UNION ALL SELECT range, range + 1 FROM range(0, 1500)) GROUP BY id ORDER BY id"));
+  const std::string sql = "SELECT id, m, struct_pack(n := m, x := id) AS st FROM maps ORDER BY id";
+  const auto path = f.Write(sql);
+  const auto types = ScanParquet(f.session, path).schema();
+  const auto map = Type::Map(Type::Int64, Type::Int64);
+  const auto columns = [&](std::vector<int32_t> m, std::vector<int32_t> st) {
+    return std::vector<ParquetColumn>{{.name = "pairs", .type = types.fields[1].type, .field_ids = std::move(m)},
+                                      {.name = "both", .type = types.fields[2].type, .field_ids = std::move(st)}};
+  };
+  const Ids ids{{"m", 2}, {"m.key_value.key", 3}, {"m.key_value.value", 4},
+                {"st", 5}, {"st.n", 6}, {"st.n.key_value.key", 7}, {"st.n.key_value.value", 8}, {"st.x", 9}};
+  const auto file = InMemory(f.File(sql, ids));
+  CHECK(types.fields[1].type == map);
+  f.session.RegisterQuery("want", ScanParquet(f.session, path));
+  f.session.RegisterQuery("t", ScanParquet(f.session, {file}, {.columns = columns({2, 3, 4}, {5, 6, 7, 8, 9})}));
+  const auto want = f.Ask("SELECT st.x, map_keys(m)[1], map_values(m)[2], map_values(st.n)[1] FROM want");
+  CHECK(want.size() == 1500 && want[8] == "8|9|24|27");
+  CHECK(f.Ask("SELECT both.x, map_keys(pairs)[1], map_values(pairs)[2], map_values(both.n)[1] FROM t") == want);
+  CHECK(Has(FailsWith(f, {file}, columns({2, 3, 40}, {5, 6, 7, 8, 9})), "'pairs.value' of the table has the field ID 40"));
+  CHECK(Has(FailsWith(f, {file}, columns({2, 3, 4}, {5, 6, 70, 8, 9})), "'both.n.key' of the table has the field ID 70"));
+  CHECK(Has(FailsWith(f, {file}, columns({2, 3, 4, 5}, {6, 7, 8, 9, 10})), "3 field IDs"));
+  // Nobody looks whether the keys are in order, so no result may say so. This does not depend on the files.
+  const auto sorted = Type::Map(Type::Int64, Type::Int64, true);
+  for (const auto& type : {sorted, Type::Struct({{"l", Type::List(sorted)}})})
+    for (const auto& files : {std::vector<ParquetFile>{}, {{.path = path}}})
+      CHECK(Has(FailsWith(f, files, {{.name = "m", .type = type}}), "sorted"));
 }
 
 void ColumnsCanBeFoundByName() {
@@ -248,15 +293,17 @@ void ColumnsMustAgreeWithEachOther() {
   CHECK(Has(FailsWith(f, {}, {column("a", {}), column("b", {1})}), "or none"));
   CHECK(Has(FailsWith(f, {}, {column("a", {1, 2})}), "1 field IDs"));
   CHECK(Has(FailsWith(f, {}, {column("a", {-1})}), "negative"));
-  CHECK(Has(FailsWith(f, {}, {column("", {})}), "name"));
+  for (const auto& name : {std::string(), std::string("a\0b", 3)}) CHECK(Has(FailsWith(f, {}, {column(name, {})}), "name"));
 }
 }  // namespace
 
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"names", ColumnsKeepTheirIdUnderAnotherName},
+      {"only IDs", OnlyTheIdsDecide},
       {"doubts", ADoubtIsAnError},
       {"nested", FieldsInsideAColumnHaveIdsToo},
+      {"maps", MapsHaveIdsForKeysAndValues},
       {"by name", ColumnsCanBeFoundByName},
       {"nullable", ANullMakesAColumnNullable},
       {"no files", ATableCanHaveNoFiles},

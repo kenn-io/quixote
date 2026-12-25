@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <memory>
+#include <optional>
 #include <string>
 #include "file_metadata.h"
+#include "memory.h"
 #include "quixote/value.h"
 
 namespace quixote::detail::parquet_scan {
@@ -12,14 +14,14 @@ namespace quixote::detail::parquet_scan {
 class ConstantColumn {
  public:
   // Fails if a Parquet file cannot have a column of this type, or if it is nested.
-  explicit ConstantColumn(const Value& value);
+  // A `ledger` counts its memory.
+  explicit ConstantColumn(const Value& value, const std::shared_ptr<MemoryLedger>& ledger = {});
   bool null() const { return null_; }
   // How the value is stored.
   ValueEncoding encoding() const { return encoding_; }
   // As for a chunk of a row group with this many rows, but at no place in the file.
   ColumnRange Range(int64_t rows) const;
   Buffer Pages(const std::shared_ptr<QueryBudget>&, int64_t rows) const;
-  size_t memory() const { return sizeof(*this) + value_.capacity(); }
 
  private:
   // A slice ends where a page does. So this bounds the text in one of them.
@@ -29,5 +31,6 @@ class ConstantColumn {
   bool null_;
   ValueEncoding encoding_{};
   std::string value_;  // As statistics have it. In a page, the length comes before a text.
+  std::optional<MetadataCharge> charge_;
 };
 }  // namespace quixote::detail::parquet_scan

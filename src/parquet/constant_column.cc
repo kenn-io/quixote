@@ -30,7 +30,8 @@ std::string Run(int64_t rows, std::optional<char> value) {
 }
 }  // namespace
 
-ConstantColumn::ConstantColumn(const Value& value) : type_(value.type()), null_(value.is_null()) {
+ConstantColumn::ConstantColumn(const Value& value, const std::shared_ptr<MemoryLedger>& ledger)
+    : type_(value.type()), null_(value.is_null()) {
   const auto id = type_.id();
   const auto bits = null_ ? 0 : ValueAccess::Bits(value);
   if (type_ == Type::Boolean) {
@@ -61,6 +62,7 @@ ConstantColumn::ConstantColumn(const Value& value) : type_(value.type()), null_(
     throw EngineError(ErrorCode::NotImplemented, "a column of type " + type_.ToString() + " cannot have a value for Parquet files without it");
   }
   if (null_) value_.clear();
+  if (ledger) charge_.emplace(ledger, sizeof(*this) + value_.capacity());
 }
 
 int64_t ConstantColumn::PageRows() const {

@@ -1972,7 +1972,8 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
-            budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start, path));
+            budget_, context.decoder, field, group.rows, layout.leaves[c], group.Nested(c), layout.footer_start,
+            plan_.schema().fields[c].name, path));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
@@ -3240,7 +3241,8 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
 
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options) {
   if (options.columns.empty()) return ScanParquet(session, std::move(files), std::nullopt);
-  const detail::parquet_scan::TableColumns table(std::move(options.columns));
+  const detail::parquet_scan::TableColumns table(std::move(options.columns),
+                                                 detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)));
   if (files.empty()) return session.FromTable(Table::FromBatches(table.schema(), {}));
   return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
       OpenParquet(session, Inputs(session, std::move(files)), std::nullopt, &table)));

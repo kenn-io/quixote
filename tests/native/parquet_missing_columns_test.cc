@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Files that lack columns of their table. A scan gives what the same table gives when it is written in one piece.
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cmath>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +19,7 @@
 #include "check.h"
 #include "parquet/file.h"
 #include "parquet/table_columns.h"
+#include "parquet_field_ids.h"
 #include "parquet_files.h"
 #include "pipeline.h"
 #include "query.h"
@@ -173,11 +177,194 @@ void EveryQuerySeesTheValues() {
   }
   CHECK(!differences);
 }
+
+// One file under two names, as partitions with other values. The footers are equal, the statistics are not.
+void EachFileHasItsOwnValue() {
+  Folder folder;
+  Session session(MakeTestRuntime({4, 2, 512 << 20}));
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 2500)");
+  const auto with = folder.Write(session, "SELECT range AS id, CAST(5 AS BIGINT) AS p, 'x' AS s FROM range(0, 2500)");
+  const auto p = [](int64_t value) { return std::map<std::string, Value>{{"p", Value::Int64(value)}}; };
+  const auto null = Value::Null(Type::Int64);
+  const auto scan = [&](std::vector<ParquetFile> files) {
+    return ScanParquet(session, std::move(files), {.columns = {{.name = "p", .type = Type::Int64, .missing = Value::Int64(9)},
+        {.name = "id", .type = Type::Int64}, {.name = "s", .type = Type::Utf8, .missing = Value::Utf8("none")}}});
+  };
+  // A file that has the column gives its own values. Iceberg wants that, and nobody knows it before the footer is read.
+  session.RegisterQuery("t", scan({{.path = path, .values = p(1)}, {.path = path, .values = p(2)}, {.path = path, .values = {{"p", null}}},
+                                   {.path = path}, {.path = with, .values = p(1)}}));
+  using Lines = std::vector<std::string>;
+  CHECK(Ask(session, "SELECT p, s, count(*), sum(id) FROM t GROUP BY p, s ORDER BY p NULLS LAST") ==
+        (Lines{"1|none|2500|3123750", "2|none|2500|3123750", "5|x|2500|3123750", "9|none|2500|3123750", "null|none|2500|3123750"}));
+  CHECK(Ask(session, "SELECT min(p), max(p), count(p), count(*) FROM t") == Lines{"1|9|10000|12500"});
+  // The statistics rule out every other file, and prove the condition for each row of this one. A file has 18
+  // pages for each of its own columns. The profile does not count those that the scan makes up.
+  struct Case { std::string condition; uint64_t files, pages; };
+  for (const auto& [condition, matching, pages] : std::vector<Case>{{"p = 2", 1, 18}, {"p = 5", 1, 36}, {"p IS NULL", 1, 18},
+           {"p = 4", 0, 0}, {"p > 2", 2, 54}, {"p = 9 AND s = 'none'", 1, 18}}) {
+    const auto table = session.Sql("SELECT count(*), sum(id) FROM t WHERE " + condition).Collect({.profile = true});
+    CHECK(Rows(table) == Lines{matching ? std::to_string(matching * 2500) + "|" + std::to_string(matching * 3123750) : "0|null"});
+    const auto profile = *table.profile();
+    for (const auto& op : profile.operators)
+      if (op.name == "ParquetScan") CHECK(op.row_groups_total == 15 && op.row_groups_pruned == 15 - 3 * matching && op.pages_total == pages);
+  }
+  // Two scans of one file in a query, with other values each.
+  session.RegisterQuery("a", scan({{.path = path, .values = p(1)}}));
+  session.RegisterQuery("b", scan({{.path = path, .values = p(2)}}));
+  CHECK(Ask(session, "SELECT a.p, b.p, count(*), sum(a.id) FROM a JOIN b ON a.id = b.id WHERE a.id < 50 GROUP BY a.p, b.p") == Lines{"1|2|50|1225"});
+  CHECK(Ask(session, "SELECT p, count(*) FROM (SELECT * FROM a UNION ALL SELECT * FROM b) GROUP BY p ORDER BY p") == (Lines{"1|2500", "2|2500"}));
+  CHECK(Ask(session, "SELECT count(*) FROM a JOIN b ON a.p = b.p") == Lines{"0"});
+}
+
+Expr Literal(const Value& value) {
+  const auto& type = value.type();
+  if (type == Type::Boolean) return Lit(value.as_bool());
+  if (type == Type::UInt64) return LitUInt64(value.as_uint64());
+  if (type.integer_bits()) return Lit(value.as_int64()).Cast(type);
+  if (type == Type::Float32) return LitFloat32(static_cast<float>(value.as_double()));
+  if (type == Type::Float64) return Lit(value.as_double());
+  if (type.is_text()) return LitUtf8(value.as_string()).Cast(type);
+  if (type == Type::Binary() || type == Type::LargeBinary()) return LitBinary(value.as_string()).Cast(type);
+  if (type == Type::Date32) return Lit(std::chrono::sys_days(std::chrono::days(value.as_int64())));
+  if (type.id() == TypeId::Decimal128) return LitDecimal(value.ToString()).Cast(type);
+  return LitTicks(value.as_int64(), type);
+}
+
+// The bits of every type, through the filter and the projection.
+void EveryTypeCanHaveAValue() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 1500)");
+  const auto low = [](Type type) { return Value::Integer(type, int64_t{-1} << (type.integer_bits() - 1)); };
+  const auto high = [](Type type) { return Value::Integer(type, ~uint64_t{0} >> (64 - type.integer_bits())); };
+  const auto text = std::string("a\0\xc3\xa9", 4);
+  const std::vector<Value> values{
+      Value::Boolean(true), Value::Boolean(false), low(Type::Int8), low(Type::Int16), low(Type::Int32), low(Type::Int64),
+      high(Type::UInt8), high(Type::UInt16), high(Type::UInt32), high(Type::UInt64),
+      Value::Float32(-1.5F), Value::Float64(1e300), Value::Float64(-0.0), Value::Float64(std::numeric_limits<double>::quiet_NaN()),
+      Value::Utf8(""), Value::Utf8(text), Value::LargeUtf8(text), Value::Binary("\xff\xfe"), Value::LargeBinary(""),
+      Value::Temporal(Type::Date32, -1), Value::Temporal(Type::Timestamp(TimeUnit::Micro), 1766664000123456),
+      Value::Temporal(Type::Timestamp(TimeUnit::Nano, "UTC"), -1), Value::Temporal(Type::Timestamp(TimeUnit::Milli, "Europe/Berlin"), 7),
+      Value::Decimal(Type::Decimal128(9, 9), -1, ~uint64_t{0}), Value::Decimal(Type::Decimal128(18, 0), 0, 999999999999999999),
+      Value::Decimal(Type::Decimal128(38, 5), -(int64_t{1} << 60), 12345)};
+  for (const auto& value : values) {
+    const auto name = value.type().ToString();
+    const auto literal = Literal(value);
+    try {
+      const auto scan = [&](const Value& missing) {
+        return ScanParquet(session, {{.path = path}}, {.columns = {{.name = "id", .type = Type::Int64}, {.name = "v", .type = value.type(), .missing = missing}}});
+      };
+      const auto count = [&](const Query& query) { return query.Collect().num_rows(); };
+      const auto given = scan(value), null = scan(Value::Null(value.type()));
+      CHECK(given.schema().fields[1].type == value.type() && !given.schema().fields[1].name.empty());
+      CHECK(count(given.Filter(Col("v").Equal(literal))) == 1500);
+      CHECK(count(given.Filter(Col("v").NotEqual(literal))) == 0);
+      CHECK(count(given.Filter(Col("v").IsNull())) == 0);
+      CHECK(count(null.Filter(Col("v").IsNull().And(Col("id").Less(Lit(int64_t{700}))))) == 700);
+      CHECK(count(null.Filter(Col("v").Equal(literal))) == 0);
+      // Without the statistics: each row has the value, and all have the same.
+      CHECK(count(given.Filter(Col("v").Equal(literal).Equal(Col("id").GreaterEqual(Lit(int64_t{0}))))) == 1500);
+      CHECK(count(given.GroupBy({Col("v")}, {Col("id").Sum().Alias("m")})) == 1);
+      CHECK(count(null.GroupBy({Col("v")}, {Col("id").Sum().Alias("m")})) == 1);
+      if (value.type().id() == TypeId::Timestamp && value.type().unit() != TimeUnit::Micro) continue;  // Not for our writer.
+      // The file that comes out of it has the column.
+      const auto written = (folder.dir / "written.parquet").string();
+      WriteParquet(given, written, {.overwrite = true});
+      CHECK(count(ScanParquet(session, written).Filter(Col("v").Equal(literal))) == 1500);
+    } catch (const std::exception& error) { throw std::runtime_error(name + ": " + error.what()); }
+  }
+}
+
+// 30 GB if each row had its own copy.
+void ALongTextStaysOnce() {
+  Folder folder;
+  const auto runtime = MakeTestRuntime({4, 2, 64 << 20});
+  Session session(runtime, 48 << 20);
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 300000)", {.row_group_rows = 150000, .page_rows = 20000});
+  const std::string text(100000, 'x');
+  const std::vector<ParquetColumn> columns{{.name = "id", .type = Type::Int64}, {.name = "s", .type = Type::Utf8, .missing = Value::Utf8(text)}};
+  const auto before = runtime->stats().metadata_logical_bytes;
+  {
+    const auto ten = ScanParquet(session, std::vector<ParquetFile>(10, {.path = path}), {.columns = columns});
+    const auto held = runtime->stats().metadata_logical_bytes - before;
+    CHECK(held >= text.size() && held < 2 * text.size());
+  }
+  CHECK(runtime->stats().metadata_logical_bytes == before);
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path}}, {.columns = columns}));
+  using Lines = std::vector<std::string>;
+  CHECK(Ask(session, "SELECT count(*), sum(strlen(s)) FROM t") == Lines{"300000|30000000000"});
+  CHECK(Ask(session, "SELECT count(*) FROM t WHERE s LIKE '%xy%' OR id % 3 = 0") == Lines{"100000"});
+  CHECK(Ask(session, "SELECT id, s FROM t WHERE id = 299999") == Lines{"299999|" + text});
+  CHECK(Ask(session, "SELECT id, strlen(s) FROM t ORDER BY id DESC LIMIT 2") == (Lines{"299999|100000", "299998|100000"}));
+  CHECK(Ask(session, "SELECT strlen(s), count(*) FROM t GROUP BY s") == Lines{"100000|300000"});
+}
+
+void AFileCanLackEveryColumn() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto path = folder.Write(session, "SELECT range AS other FROM range(0, 2500)");
+  const std::vector<ParquetColumn> columns{{.name = "a", .type = Type::Int64, .nullable = false, .missing = Value::Int64(3)},
+                                           {.name = "b", .type = Type::Utf8, .missing = Value::Null(Type::Utf8)}};
+  const auto scan = ScanParquet(session, {{.path = path}, {.path = path, .hidden = {{1, 2500}}}}, {.columns = columns});
+  // The one value of a column that is NOT NULL is not null.
+  CHECK((scan.schema() == Schema{{{"a", Type::Int64, false}, {"b", Type::Utf8, true}}, {}}));
+  session.RegisterQuery("t", scan);
+  CHECK(Ask(session, "SELECT count(*), sum(a), count(b) FROM t") == std::vector<std::string>{"2501|7503|0"});
+  CHECK(Ask(session, "SELECT a, b, count(*) FROM t WHERE a < 5 GROUP BY a, b") == std::vector<std::string>{"3|null|2501"});
+  CHECK(Ask(session, "SELECT * FROM t LIMIT 1") == std::vector<std::string>{"3|null"});
+}
+
+// The old `price` was dropped, and another one came later. Old files only have the first.
+void AColumnThatCameBackIsNew() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto file = [&](const Ids& ids) {
+    return InMemory(WithIds(*Load(folder.Write(session, "SELECT range AS id, range * 10 AS price FROM range(0, 3)")), ids));
+  };
+  const std::vector<ParquetColumn> columns{{.name = "id", .type = Type::Int64, .field_ids = {1}},
+      {.name = "price", .type = Type::Int64, .field_ids = {9}, .missing = Value::Null(Type::Int64)}};
+  session.RegisterQuery("t", ScanParquet(session, {file({{"id", 1}, {"price", 2}}), file({{"id", 1}, {"price", 9}})}, {.columns = columns}));
+  CHECK(Ask(session, "SELECT id, price FROM t") == (std::vector<std::string>{"0|null", "1|null", "2|null", "0|0", "1|10", "2|20"}));
+  // Here nobody can say whether the file lacks the column. A value for missing ones does not change that.
+  for (const auto& ids : {Ids{}, Ids{{"id", 1}}, Ids{{"price", 2}}})
+    Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {file(ids)}, {.columns = columns}); });
+}
+
+void AMistakeIsAnError() {
+  Folder folder;
+  Session session(MakeTestRuntime());
+  const auto path = folder.Write(session, "SELECT range AS id FROM range(0, 3)");
+  const auto fails = [&](ParquetColumn column, std::map<std::string, Value> values = {}, ErrorCode code = ErrorCode::Invalid) {
+    column.name = "v";
+    return Fails(code, [&] {
+      (void)ScanParquet(session, {{.path = path}, {.path = path, .values = values}}, {.columns = {{.name = "id", .type = Type::Int64}, column}});
+    });
+  };
+  auto message = fails({.type = Type::Int64});
+  CHECK(Has(message, "'v'") && Has(message, "no value") && Has(message, path));
+  CHECK(Has(fails({.type = Type::Int64}, {{"v", Value::Int64(1)}}), "no value"));  // The first file has none.
+  CHECK(Has(fails({.type = Type::Int64, .missing = Value::Integer(Type::Int32, 1)}), "int32"));
+  CHECK(Has(fails({.type = Type::Int64, .nullable = false, .missing = Value::Null(Type::Int64)}), "NOT NULL"));
+  const ParquetColumn good{.type = Type::Int64, .missing = Value::Int64(1)};
+  CHECK(Has(fails(good, {{"w", Value::Int64(1)}}), "'w'"));
+  CHECK(Has(fails(good, {{"v", Value::Utf8("1")}}), "utf8"));
+  CHECK(Has(fails(good, {{"id", Value::Utf8("1")}}), "'id'"));  // Also where the file has the column.
+  CHECK(Has(fails({.type = Type::Utf8, .missing = Value::Utf8("\xff")}), "UTF-8"));
+  const auto list = Type::List(Type::Int64);
+  fails({.type = list, .missing = Value::Null(list)}, {}, ErrorCode::NotImplemented);
+  CHECK(Has(Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.path = path, .values = {{"id", Value::Int64(1)}}}}); }), "ParquetScanOptions"));
+}
 }  // namespace
 
 int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"every query", EveryQuerySeesTheValues},
+      {"values of files", EachFileHasItsOwnValue},
+      {"types", EveryTypeCanHaveAValue},
+      {"long text", ALongTextStaysOnce},
+      {"no column", AFileCanLackEveryColumn},
+      {"new column", AColumnThatCameBackIsNew},
+      {"mistakes", AMistakeIsAnError},
   };
   int failed = 0;
   for (const auto& [name, test] : tests) {

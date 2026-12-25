@@ -1571,15 +1571,37 @@ struct FooterSchema {
   }
 };
 
-// Whether a file holds a column as the table has it.
-void CheckColumn(const ParquetColumn& column, const Field& field, const std::vector<int32_t>& ids) {
-  const auto fail = [&](const std::string& what) {
-    throw EngineError(ErrorCode::Invalid, "the column '" + column.name + "' of the table " + what);
-  };
-  if (field.type != column.type)
-    fail("is " + column.type.ToString() + ", and the field '" + field.name + "' is " + field.type.ToString());
-  if (!column.field_ids.empty() && ids != column.field_ids) fail("has other fields inside than the field '" + field.name + "'");
-}
+// Fails unless a file holds a column as the table has it. A file can give the items of a list and the keys and
+// values of a map any name, and it has no metadata for the fields inside a column.
+class ColumnCheck {
+ public:
+  ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids) : want_ids_(column.field_ids), ids_(ids) {}
+  // The paths lead to the two fields. `next_` counts the fields depth first, as the lists of IDs do.
+  void Compare(const Field& want, const Field& field, const std::string& path, const std::string& path_in_file) {
+    CheckStack();
+    const auto at = next_++;
+    const auto fail = [&](const std::string& table, const std::string& file) {
+      throw EngineError(ErrorCode::Invalid, std::string(at ? "the field" : "the column") + " '" + path + "' of the table " + table +
+                                                ", and the field '" + path_in_file + "' " + file);
+    };
+    if (!want_ids_.empty() && ids_[at] != want_ids_[at])
+      fail("has the field ID " + std::to_string(want_ids_[at]), ids_[at] < 0 ? "has none" : "has " + std::to_string(ids_[at]));
+    // For a whole column, the scan takes what the files say. See ParquetScanOptions.
+    if (at && want.nullable != field.nullable) fail(want.nullable ? "is nullable" : "is not nullable", want.nullable ? "is not" : "is");
+    const auto wants = FieldsInside(want.type), has = FieldsInside(field.type);
+    const auto name = [](const Field* child) { return std::string_view(child->name); };
+    if (want.type.id() != field.type.id() || (wants.empty() && want.type != field.type) ||
+        (want.type.id() == TypeId::kStruct && !std::ranges::equal(wants, has, {}, name, name)))
+      fail("is " + want.type.ToString(), "is " + field.type.ToString());
+    for (size_t i = 0; i < wants.size(); ++i)
+      Compare(*wants[i], *has[i], path + "." + wants[i]->name, path_in_file + "." + has[i]->name);
+  }
+
+ private:
+  const std::vector<int32_t>& want_ids_;
+  const std::vector<int32_t>& ids_;
+  size_t next_ = 0;
+};
 
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
@@ -1698,7 +1720,11 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const auto column = result.schema.fields.size();
     auto field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
                               encodings, ids);
-    if (table) CheckColumn(table->columns()[column], field, ids);
+    if (table) {
+      const auto& wanted = table->columns()[column];
+      ColumnCheck(wanted, ids).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
+      field.type = wanted.type;
+    }
     auto& source = sources->emplace_back(field.type);
     result.schema.fields.push_back(field);
     result.encodings.push_back(encodings.front());
@@ -1798,7 +1824,8 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
   FooterColumns::Constants constants;
   if (table) {
     const auto has = [&](size_t c) { return !(*schema.sources)[c].leaves.empty(); };
-    constants = table->Values(has, file ? file->values : nullptr);
+    static const std::map<std::string, Value> none;
+    constants = table->Values(has, file ? *file->values : none);
     for (size_t c = 0; c < constants.size(); ++c) {
       if (!constants[c]) continue;
       result.schema.fields[c].nullable = constants[c]->null();
@@ -1918,10 +1945,12 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
                              std::vector<uint32_t> positions, Constants constants, std::shared_ptr<MemoryLedger> ledger)
     : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
-      rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)), slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
+      rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)),
+      slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
-                                            positions_.capacity() * sizeof(uint32_t));
+                                            positions_.capacity() * sizeof(uint32_t) +
+                                            constants_.capacity() * sizeof(constants_[0]));
 }
 
 FooterColumns::~FooterColumns() {

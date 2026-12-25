@@ -97,11 +97,29 @@ session.RegisterQuery("sales", quixote::ScanParquet(session, files, {.columns = 
     {.name = "price", .type = quixote::Type::Float64, .field_ids = {9}}}}));
 ```
 
-Quixote looks for the IDs in each file and does not care about the names there. A file that
-lacks one of these columns, or has no IDs at all, is an error and never a guess. So is another
-type. A struct, list or map also needs the IDs of the fields inside it. If you leave out all
-IDs, the names find the columns. With `columns`, the list of files can be empty: the table has
-no rows then.
+Quixote looks for the IDs in each file and does not care about the names there. A file that has
+no IDs is an error and never a guess. So is another type. A struct, list or map also needs the
+IDs of the fields inside it: a list has one for its items, and a map has one for its keys and
+one for its values. If you leave out all IDs, the names find the columns. With `columns`, the
+list of files can be empty: the table has no rows then.
+
+A column can be younger than a file. Say with `missing` which value the rows of such a file
+have. If the value is another one for each file, as with the partitions of Delta Lake and Hive,
+give it with the file:
+
+```cpp
+session.RegisterQuery("sales", quixote::ScanParquet(session, {
+    {.path = "country=PT/1.parquet", .values = {{"country", quixote::Value::Utf8("PT")}}},
+    {.path = "country=NZ/1.parquet", .values = {{"country", quixote::Value::Utf8("NZ")}}}}, {.columns = {
+    {.name = "id", .type = quixote::Type::Int64},
+    {.name = "country", .type = quixote::Type::Utf8},
+    {.name = "discount", .type = quixote::Type::Float64, .missing = quixote::Value::Float64(0.0)}}}));
+```
+
+`quixote::Value::Null(type)` stands for NULL. A file that has the column always gives its own
+values. A file without a column that has no value either is an error. A condition on such a
+column, such as `country = 'PT'`, skips the other files without reading their rows. A struct,
+list or map cannot be missing yet.
 
 This part of the interface is experimental.
 
