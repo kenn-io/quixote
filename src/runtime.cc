@@ -1215,6 +1215,12 @@ std::size_t RuntimeAccess::CpuCapacity(const SessionBinding& binding) {
   return binding.runtime->state_->options.cpu_threads;
 }
 
+std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.queries.size();
+}
+
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
   return override.value_or(binding.session->limit);
 }

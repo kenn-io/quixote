@@ -747,20 +747,21 @@ bool ReadsInput(const QueryData& query, const Input& input) { return Readers(inp
 size_t HostReads(const QueryData& query, size_t most) {
   size_t reads = 0;
   bool stops = false;
-  std::unordered_set<const void*> seen;
-  const auto visit = [&](auto& self, const QueryData& node) -> void {
+  std::unordered_set<const QueryData*> seen, counted;
+  const auto visit = [&](auto& self, const QueryData& node, const Input* above) -> void {
     CheckStack();
-    if (stops || !seen.insert(&node).second) return;
-    if ((stops = StopsItsInput(node))) return;
-    // The first node that reads a scan has all conditions on it.
-    if (node.input->scan && reads < most && seen.insert(node.input.get()).second) {
+    // Several nodes can stand for the steps of one scan. The last of them has all conditions on it.
+    if (node.input->scan && node.input.get() != above && reads < most && counted.insert(&node).second) {
       const auto* bottom = node.plan.get();
       while (bottom->upstream) bottom = bottom->upstream.get();
       reads += node.input->scan->HostGroups(bottom->predicates, most - reads);
     }
-    ForEachInput(node, [&](const QueryData& input) { self(self, input); });
+    if (stops || !seen.insert(&node).second) return;
+    if ((stops = StopsItsInput(node))) return;
+    ForEachInput(node, [&](const QueryData& input) { self(self, input, node.input.get()); });
+    if (node.IsRecursion()) self(self, *node.input->iterate->step, nullptr);
   };
-  visit(visit, query);
+  visit(visit, query, nullptr);
   return stops ? 0 : reads;
 }
 

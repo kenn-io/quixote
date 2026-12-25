@@ -94,8 +94,12 @@ std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   // have nothing to do. But each needs memory for what it decodes and for its part of the result.
   constexpr uint64_t kMostReads = 32, kContextBytes = 32 << 20;
   const auto most = std::min(kMostReads, RuntimeAccess::MemoryLimit(data.binding, options.memory_limit) / kContextBytes);
-  if (!options.max_contexts && contexts < most) contexts = std::max(contexts, HostReads(data, most));
-  return contexts;
+  if (options.max_contexts || contexts >= most) return contexts;
+  const auto reads = HostReads(data, most);
+  if (reads <= contexts) return contexts;
+  // Each read that waits keeps a thread waiting. With many queries, the store and the CPU have enough to do anyway.
+  constexpr std::size_t kMostWaiting = 256;
+  return std::max(contexts, std::min(reads, kMostWaiting / (RuntimeAccess::Queries(data.binding) + 1)));
 }
 
 std::unique_ptr<StreamData> StartExecution(const std::shared_ptr<const QueryData>& source, ExecutionOptions options,

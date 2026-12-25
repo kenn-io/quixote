@@ -829,7 +829,7 @@ void ClosingFollowsAFailedPlan() {
   }
 }
 
-// A query can wait for more row groups than it has threads.
+// A query can wait for more row groups than it has threads, also one that writes a file.
 void MoreReadsThanThreads() {
   constexpr int kFiles = 40;
   const auto runtime = MakeTestRuntime({1, 1, 4096 * MiB});
@@ -837,12 +837,13 @@ void MoreReadsThanThreads() {
   struct Requests {
     std::atomic<bool> planned{false};
     std::atomic<int> running{0}, most{0}, all{0};
-    std::latch* together = nullptr;  // As many as it says wait for each other.
+    std::latch* together = nullptr;  // The first `first` ones wait for each other.
+    int first = 0;
     void operator()() {
       if (!planned) return;
       const auto now = ++running;
       for (auto seen = most.load(); seen < now && !most.compare_exchange_weak(seen, now);) {}
-      if (++all <= 32 && together) together->arrive_and_wait();
+      if (++all <= first) together->arrive_and_wait();
       --running;
     }
   } requests;
@@ -856,10 +857,28 @@ void MoreReadsThanThreads() {
     (void)session.Sql(sql).Collect(options);
     return requests.most.load();
   };
-  std::latch together(32);
-  requests.together = &together;
-  CHECK(most("SELECT sum(id), count(*) FROM t") == 32);
-  requests.together = nullptr;
+  const auto together = [&](int count) {
+    std::latch latch(count);
+    requests.together = &latch;
+    requests.first = count;
+    const auto seen = most("SELECT sum(id), count(*) FROM t");
+    requests.first = 0;
+    return seen;
+  };
+  CHECK(together(32) == 32);
+  {
+    // With 15 other queries that wait too, each may keep 16 threads waiting.
+    const auto at = std::make_shared<AtRead>();
+    const auto hangs = ScanParquet(session, {{.file = std::make_shared<Remote>(Files()[0], AtRead::Of(at))}});
+    at->then = UntilCancelled;
+    std::vector<ResultStream> others;
+    for (int i = 0; i < 15; ++i) {
+      at->left = 0;
+      others.push_back(hangs.Stream({.memory_limit = 64 * MiB, .max_contexts = 1}));
+      while (!at->Reached()) std::this_thread::yield();
+    }
+    CHECK(together(16) == 16);
+  }
   // What the caller says counts, and so does the memory limit: 32 MiB for each.
   CHECK(most("SELECT sum(id) FROM t", {.max_contexts = 1}) == 1);
   CHECK(most("SELECT sum(id) FROM t", {.memory_limit = 100 * MiB}) <= 3);
@@ -867,6 +886,12 @@ void MoreReadsThanThreads() {
   for (const auto* sql : {"SELECT id FROM t LIMIT 3", "SELECT sum(id) FROM (SELECT id FROM t LIMIT 3)",
                           "SELECT id FROM t WHERE k < 5 LIMIT 3", "(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1"})
     CHECK(most(sql) == 1);
+
+  const auto dir = MakeTestDirectory("quixote-parquet-host-written");
+  const auto written = (dir / "copy.parquet").string();
+  WriteParquet(session.Sql("SELECT id, w FROM t"), written);
+  CHECK(Rows(ScanParquet(session, written).Collect()) == Rows(session.Sql("SELECT id, w FROM t").Collect()));
+  std::filesystem::remove_all(dir);
 
   // Only row groups of such files count, and only those that the statistics leave.
   const auto reads = [&](const Query& query) { return detail::HostReads(detail::QueryAccess::Data(query), 32); };
@@ -876,7 +901,10 @@ void MoreReadsThanThreads() {
            {"SELECT id FROM t", 32}, {"SELECT id FROM t ORDER BY k LIMIT 3", 32}, {"SELECT id FROM t WHERE id < 0", 0},
            {"SELECT id FROM two", 2}, {"SELECT id FROM two WHERE id < 3000", 1}, {"SELECT sum(id) FROM two WHERE id >= 3000 AND k > 5", 1},
            {"SELECT id FROM memory", 0}, {"SELECT count(*) FROM memory JOIN two ON memory.id = two.id", 2},
-           {"SELECT id FROM two UNION ALL SELECT id FROM t WHERE id < 3000", 22}, {"SELECT id FROM two UNION ALL (SELECT id FROM memory LIMIT 1)", 0}})
+           {"SELECT id FROM two UNION ALL SELECT id FROM t WHERE id < 3000", 22},
+           {"SELECT id FROM two WHERE id < 3000 UNION ALL SELECT id FROM two", 3}, {"SELECT id FROM two UNION ALL SELECT id FROM two WHERE id < 0", 2},
+           {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT id FROM two JOIN r ON id = n + 1500) SELECT n FROM r", 2},
+           {"WITH RECURSIVE r AS (SELECT id AS n FROM two UNION ALL (SELECT id FROM two JOIN r ON id = n + 1500 LIMIT 1)) SELECT n FROM r", 0}, {"SELECT id FROM two UNION ALL (SELECT id FROM memory LIMIT 1)", 0}})
     if (reads(session.Sql(sql)) != count) throw std::runtime_error(std::string(sql) + ": " + std::to_string(reads(session.Sql(sql))));
 }
 

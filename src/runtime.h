@@ -156,6 +156,8 @@ struct RuntimeAccess {
   static void CheckExternal(const SessionBinding& binding);
   static std::size_t IoCapacity(const SessionBinding&);
   static std::size_t CpuCapacity(const SessionBinding& binding);
+  // How many queries the runtime has now, those that wait for memory included.
+  static std::size_t Queries(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
   static std::shared_ptr<QueryState> Start(Session& session, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
