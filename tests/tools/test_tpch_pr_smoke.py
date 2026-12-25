@@ -106,6 +106,7 @@ def _make_pr(
     base_repo: str | None = "acme/quixote",
     head_repo_owner: str | None = None,
     head_repo_owner_type: str | None = None,
+    goes_first: bool = False,
 ) -> pr_smoke.PullRequest:
     resolved_head_repo = head_repo if head_repo is not None else ("outsider/quixote" if is_fork else "acme/quixote")
     resolved_head_owner = head_repo_owner if head_repo_owner is not None else ("outsider" if is_fork else "acme")
@@ -124,6 +125,7 @@ def _make_pr(
         base_repo=base_repo,
         head_repo_owner=resolved_head_owner,
         head_repo_owner_type=resolved_head_owner_type,
+        goes_first=goes_first,
     )
 
 
@@ -216,6 +218,7 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                         {
                             "number": 10,
                             "draft": False,
+                            "labels": [{"name": "run-windows"}, {"name": "smoke-first"}],
                             "user": {"login": "alice", "type": "User"},
                             "head": {
                                 "sha": "1111" * 10,
@@ -234,6 +237,7 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
                         {
                             "number": 11,
                             "draft": False,
+                            "labels": [{"name": "run-windows"}],
                             "user": {"login": "outsider", "type": "User"},
                             "head": {
                                 "sha": "2222" * 10,
@@ -327,6 +331,7 @@ def test_github_client_app_auth_fork_comment_and_errors(tmp_path: Path) -> None:
             (11, True, "outsider", "User", "outsider/quixote", "outsider"),
             (12, True, "ghost", "User", None, None),
         ]
+        assert [p.number for p in prs if p.goes_first] == [10]
         assert client.get_collaborator_permission("acme/quixote", "alice") == "write"
         assert client.get_collaborator_permission("acme/quixote", "outsider") == "read"
         assert client.get_collaborator_permission("acme/quixote", "dependabot[bot]") == "none"
@@ -2409,6 +2414,80 @@ def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tm
     assert compared == ["sha_main_1", "sha_stacked", "sha_main_2"]
     assert [(o["pr"], o["comment_id"]) for o in out4] == [(20, 1002)]
     assert [p[2] for p in posted if p[0] == 20] == [1000, 1002]
+
+
+@pytest.mark.parametrize(
+    ("labeled", "order"),
+    [
+        (set(), ["main", "stacked", "sent-back"]),
+        ({3}, ["sent-back", "main", "stacked"]),
+        ({2, 3}, ["stacked", "sent-back", "main"]),
+        ({1, 2, 3}, ["main", "stacked", "sent-back"]),
+    ],
+)
+def test_labeled_prs_go_first_and_keep_their_order(tmp_path: Path, labeled: set[int], order: list[str]) -> None:
+    open_prs = [
+        _make_pr(1, "main", goes_first=1 in labeled),
+        _make_pr(2, "stacked", base_ref="feature/parent", goes_first=2 in labeled),
+        _make_pr(3, "sent-back", goes_first=3 in labeled),
+    ]
+    compared: list[str] = []
+
+    class Client(_PrHeads):
+        def get_token(self, repo: str) -> str:
+            return "ghs_stub"
+
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            return list(open_prs)
+
+        def list_pr_files(self, repo: str, number: int) -> list[str]:
+            return ["src/a.cc"]
+
+        def get_branch_sha(self, repo: str, branch: str) -> str | None:
+            return None
+
+        def get_collaborator_permission(self, repo: str, username: str) -> str | None:
+            return "write"
+
+        def create_comment(self, repo: str, number: int, body: str) -> int:
+            return number
+
+    def fake_compare(repo_dir: Path, wdir: Path, ddir: Path, *, base_sha: str, head_sha: str, **kwargs: Any) -> pr_smoke.SmokeResult:
+        compared.append(head_sha)
+        return pr_smoke.SmokeResult(
+            status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
+            host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
+            base_total_ms=32000.0, head_total_ms=31900.0, total_delta_ms=-100.0, total_delta_pct=-0.31,
+            base_peak_bytes=1024**3, head_peak_bytes=1024**3, passed_count=22, total_count=22,
+        )
+
+    # The PR into main came last. The oldest one had a noisy run, long enough ago to try again.
+    state_path = tmp_path / "state.json"
+    pr_smoke.PollerState(
+        prs={
+            "1": pr_smoke.PRRecord(last_seen_sha="main", sha_first_seen_at=300.0, last_seen_base_ref="main"),
+            "2": pr_smoke.PRRecord(last_seen_sha="stacked", sha_first_seen_at=200.0, last_seen_base_ref="feature/parent"),
+            "3": pr_smoke.PRRecord(
+                last_seen_sha="sent-back", sha_first_seen_at=100.0, last_seen_base_ref="main", last_attempt_at=400.0
+            ),
+        }
+    ).save(state_path)
+
+    def tick(now: float) -> None:
+        pr_smoke.poll_once(
+            Client(), repo="acme/quixote", work_dir=tmp_path / "work", data_dir=tmp_path / "data",
+            state_path=state_path, settle_seconds=300, cooldown_seconds=1800, max_runs=3,
+            now_fn=lambda: now, compare_fn=fake_compare,
+            fetch_fn=lambda *a, **kw: ("base_sha", kw["expected_head_sha"]), ensure_clone_fn=lambda *a, **kw: None,
+        )
+
+    tick(10_000)
+    assert compared == order
+
+    # A label does not bring a commit back that has its result.
+    open_prs[:] = [_make_pr(pr.number, pr.head_sha, base_ref=pr.base_ref, goes_first=True) for pr in open_prs]
+    tick(20_000)
+    assert compared == order
 
 
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
