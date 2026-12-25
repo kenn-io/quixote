@@ -193,6 +193,17 @@ def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_
     assert rows_of(session) != before
 
 
+# Without a condition, the changes share the places of the rows, which so stay to the end. An import has one large
+# batch, whose new values are in two batches and have to be gathered.
+@pytest.mark.parametrize("threads", ["1", "4"])
+def test_shared_places_count_to_the_end(threads):
+    with adbc.connect(db_kwargs={"quixote.cpu_threads": threads, "quixote.query_memory_limit": "1450000"}) as conn, conn.cursor() as cursor:
+        cursor.adbc_ingest("t", pa.table({"k": pa.array(range(40_000), pa.int64())}), mode="create")
+        with pytest.raises(dbapi.Error, match="memory limit"):
+            cursor.execute("UPDATE t SET k = k + 1")
+        assert table(cursor, "SELECT sum(k) FROM t") == [(40_000 * 39_999 // 2,)]
+
+
 # Texts of 128 KiB that a statement does not change, or that the table already has, take none of it.
 @pytest.mark.parametrize("change", ["k = k + 512", "w = v", "l = l", "s = s"])
 def test_values_that_the_table_has_take_no_memory(session, change):

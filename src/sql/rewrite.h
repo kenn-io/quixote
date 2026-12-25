@@ -49,8 +49,9 @@ QueryAst SelectFrom(std::shared_ptr<TableRefAst> from, std::vector<SelectItemAst
 
 // Runs the steps of a statement with its options. A cancel of the statement ends them.
 struct StatementRunner {
-  // The bytes of what earlier steps have returned and the statement still has. The next step gets that much less of
-  // the memory limit. Each step adds what it returns, without storage that it shares with others.
+  // The bytes of what earlier steps have returned. The next step gets that much less of the memory limit. Each step
+  // adds what it returns, without storage that it shares with others. Nothing is taken off again when the statement
+  // lets go of a result, because a later one can share its storage.
   uint64_t held = 0;
   std::function<Table(const Query&)> collect;
   // Makes this many batches on the CPU threads, one in each step, and returns them in order.

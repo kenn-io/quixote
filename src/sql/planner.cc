@@ -4978,10 +4978,8 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     std::optional<Table> rows;
     int64_t affected = 0;
     try {
-      const auto places = run.held;
       const TableChanges changes{run.collect(*planned), prepared.columns, prepared.updated};
-      planned.reset();  // it has the places of all rows
-      run.held -= places;
+      planned.reset();  // It has the places of all rows, but the changes can share them, so they still count.
       affected = static_cast<int64_t>(changes.rows.num_rows());
       rows = ApplyChanges(read, changes, run);
     } catch (const EngineError& e) {
