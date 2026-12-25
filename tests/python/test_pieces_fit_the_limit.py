@@ -36,6 +36,10 @@ def table():
     # The rows of `c` are there before the first reader starts, in batches of 32,768 rows.
     ("WITH c AS (SELECT u FROM p LIMIT 150000) SELECT u + 1 AS a, u * 2 AS b, u - 1 AS c, -u AS d FROM c "
      "UNION ALL SELECT u + 2, u * 3, u - 2, u FROM c WHERE u % 4 > 0", 6),
+    ("WITH c AS (SELECT u FROM p LIMIT 150000) "
+     "SELECT (SELECT sum((u % 3) * (u % 5) + (u * 2) % 7) FROM c) AS a, (SELECT count(*) FROM c) AS b", 4),
+    # Texts from numbers, and several results on the way to one value. The few rows that pass are far apart.
+    ("SELECT x, upper(x::varchar) || lower(x::varchar) AS a FROM generate_series(0, 199999) AS g(x) WHERE x % 100 = 7", 2),
     # The filter drops all of the first rows, so these say nothing about the memory for the others.
     ("SELECT u, upper(t) AS t FROM p WHERE u >= 80000", 3),
     ("SELECT u, t, v FROM p WHERE u >= 80000", 3),

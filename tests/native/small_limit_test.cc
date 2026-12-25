@@ -140,6 +140,21 @@ void StepsBesideAJoin(const Table& input) {
   CHECK(!runtime->stats().working_live_bytes);
 }
 
+// The last context to end destroys what all of them had, while others can just have seen the end.
+void SumsOverAScan(const Table& input) {
+  auto runtime = MakeTestRuntime({16, 2, 64 << 20});
+  Session session(runtime, kLimit);
+  for (int i = 0; i < 20; ++i) {
+    const auto sum = Scan(session, input).Filter(Col("x").Modulo(Lit(int64_t{3})).Greater(Lit(int64_t{0})))
+        .Select({Col("a").Multiply(Lit(int64_t{2})).Add(Col("b")).Sum().Alias("s"), CountRows().Alias("n")}).Collect();
+    // 3 * (1 + 2 + 4 + 5 + ...) up to kRows, without the multiples of three.
+    const int64_t threes = (kRows - 1) / 3;
+    CHECK(Values(sum, 0) == std::vector<Cell>{3 * (kRows * (kRows - 1) / 2 - 3 * threes * (threes + 1) / 2)});
+    CHECK(Values(sum, 1) == std::vector<Cell>{kRows - threes - 1});
+  }
+  CHECK(!runtime->stats().working_live_bytes);
+}
+
 // The rows after a limit are not needed, and contexts can hold some of them.
 void ALimitEndsTheScan(const Table& input) {
   auto runtime = MakeTestRuntime({8, 2, 64 << 20});
@@ -172,5 +187,6 @@ int main() {
   RowsStayInOrder(input);
   StepsBesideAJoin(input);
   ALimitEndsTheScan(input);
+  SumsOverAScan(input);
   CancelledInTheMiddle(input);
 }

@@ -134,6 +134,18 @@ struct OutputState {
     std::atomic<bool> waiting{false};  // Somebody waits for these bytes to become fewer.
   };
   std::shared_ptr<Making> making = std::make_shared<Making>();
+  // The part of this stage in `making->bytes`. Adds `change`, which can be a negative number, and returns the new sum.
+  uint64_t Reserve(uint64_t change) {
+    reserved_.fetch_add(change);
+    const auto sum = making->bytes.fetch_add(change) + change;
+    if (retired_.load()) GiveBack();
+    return sum;
+  }
+  // The stage has ended or been stopped. What a context still sets after that does not stay.
+  void Retire() {
+    retired_ = true;
+    GiveBack();
+  }
   uint64_t max_buffered_rows = 0, buffered_rows = 0;
   bool ordered_output = true, producer_blocked = false;
   // Set before the first batch if the rows are complete groups already, by the
@@ -158,6 +170,11 @@ struct OutputState {
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
+
+ private:
+  void GiveBack() { making->bytes.fetch_sub(reserved_.exchange(0)); }
+  std::atomic<uint64_t> reserved_{0};
+  std::atomic<bool> retired_{false};
 };
 
 // Per execution. The output mutex guards publication and the readers.

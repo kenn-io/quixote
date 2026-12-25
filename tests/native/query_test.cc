@@ -1110,7 +1110,8 @@ void ExpressionScratchBudget() {
   auto query = session.FromTable(input).Select({Col("x").Add(Lit(int64_t{1}))
       .Add(Col("x").Add(Lit(int64_t{2}))).Sum()});
   bool exhausted = false;
-  try { query.Collect({.memory_limit = 65536}); }
+  // Too little for the scratch space of 64 rows, the fewest that are taken at once.
+  try { query.Collect({.memory_limit = 2048}); }
   catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
   CHECK(exhausted);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
