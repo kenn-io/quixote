@@ -63,6 +63,8 @@ ZSTD_compressionParameters ZstdParameters(int level, uint64_t page) {
   auto parameters = ZSTD_getCParams(level, std::max<uint64_t>(page, 1), 0);
   parameters.chainLog = std::min(parameters.chainLog, 22u);
   parameters.hashLog = std::min(parameters.hashLog, 22u);
+  // From 2^27 on, Zstd adds a table of 64 MiB for matches that are far away.
+  parameters.windowLog = std::min(parameters.windowLog, 26u);
   return parameters;
 }
 
