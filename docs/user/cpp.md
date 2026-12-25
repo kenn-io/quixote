@@ -278,7 +278,10 @@ The program prints `cancelled`.
   `Cancel()`. If the statement was cancelled before, it runs at once on your own
   thread. Several callbacks run in no particular order.
 - **What it must not do.** It must not wait, use the session, or take a lock that you
-  hold while you call the session. Quixote drops an exception from it.
+  hold while you call the session. Above all, it must not wait until the call that it is
+  to end has returned, such as a lookup or `Next()`. That call waits for the callback in
+  turn, when it destroys the object that `OnCancel` returned. Quixote drops an exception
+  from it.
 - **How long it stays.** Keep the object that `OnCancel` returns. Its destructor takes
   the callback back, and waits if the callback runs at that moment. After that you can
   free what the callback uses. Do not destroy it under a lock that the callback takes.
