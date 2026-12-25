@@ -40,6 +40,11 @@ def column(session, query):
     return pa.table(session.sql(query).collect()).column(0).to_pylist()
 
 
+def test_struct_pack_takes_both_forms_of_a_name(session, duck):
+    query = "SELECT struct_pack(a => id, \"b c\" := id + 1) FROM t ORDER BY id"
+    assert column(session, query) == [row[0] for row in duck.execute(query).fetchall()] == [{"a": n, "b c": n + 1} for n in (1, 2, 3)]
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

@@ -82,6 +82,7 @@ def main():
         run(*python, ROOT / "examples/polars_sql.py")
         run(*python, ROOT / "examples/sql_parquet.py")
         run(*python, ROOT / "examples/sql_primary_key.py")
+        run(*python, ROOT / "examples/sql_merge.py")
         run(*python, ROOT / "examples/sql_window_frames.py")
         run(*python, ROOT / "examples/asof_join.py")
         run(*python, ROOT / "examples/sql_recursive.py")
