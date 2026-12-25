@@ -70,7 +70,8 @@ MemoryStats Idle(const Runtime& runtime) {
   return stats;
 }
 
-#if defined(__linux__)
+// The engine asks for large pages only here.
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
 // Whether the system keeps this flag with the address: "hg" where it has been asked for large pages, and "nh"
 // where it has been told to give none.
 bool HasFlag(const void* data, const std::string& flag) {
@@ -685,7 +686,7 @@ int main() {
     ClosedHeapKeepsNothingThatIsFreedMeanwhile();
     MakingRoomWaitsForOtherThreads();
     ReleasedPagesLeaveTheProcess();
-#if defined(__linux__)
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
     AddressesForgetThatTheyAskedForLargePages();
 #endif
     IdleMemoryGoesBack();
