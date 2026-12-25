@@ -1758,8 +1758,8 @@ void ShortQueryRunsDuringWindowReduction(bool ordered) {
 }
 
 // The tests of large limits shrink the sizes at which the sort looks for a bound, so that some dozens of rows are enough:
-// heaps for limits of up to 4, and a sample of 10 rows.
-constexpr quixote::detail::SortStepRows kSmallLimits{.output = 8, .heap = 4, .heaps = 4, .sample = 10};
+// heaps for limits of up to 4, and a sample of 10 rows from four times as many as the limit.
+constexpr quixote::detail::SortStepRows kSmallLimits{.output = 8, .heap = 4, .heaps = 4, .sample = 10, .cut = 4};
 
 struct LimitedSort {
   quixote::Schema schema;
@@ -1854,7 +1854,7 @@ void LimitsAreStableSorts() {
     // In these, only the place in the input decides. The batches arrive almost backwards, so new ones keep winning, and the
     // sort has to drop many that it has.
     const bool ties = seed % 8 == 0;
-    ScopedSortSteps steps({.order = size_t(pick(12, 1000)), .output = 8, .heap = 4, .heaps = 4, .sample = size_t(ties ? 1000 : pick(10, 40, 1000))});
+    ScopedSortSteps steps({.order = size_t(pick(12, 1000)), .output = 8, .heap = 4, .heaps = 4, .sample = size_t(ties ? 1000 : pick(10, 40, 1000)), .cut = 4});
     const auto type = std::array{Type(Type::Int64), Type(Type::Float64), Type::Decimal128(18, 0), Type::Decimal128(18, 0), Type(Type::Utf8)}[seed % 5];
     const Schema schema{{{"k", type, true, {}}, {"id", Type::Int64, false, {}}}, {}};
     const auto rows = ties ? 400 : pick(30, 400), most = ties ? 4 : pick(4, 400), distinct = ties ? 1 : pick(3, 40, 1000),
@@ -1896,37 +1896,65 @@ void LimitsAreStableSorts() {
   }
 }
 
-// The first search for a bound looks at ten of 40 rows. Here those come before all others, so fewer rows than the limit
-// come before the bound that they suggest. In the second case, that is hard to see: the third batch stores its decimals in
-// 4 bytes, and none of them can be compared with the bound without losing its upper half.
+// The search for a bound looks at ten of 400 rows. Here those come before all others, so fewer rows than the limit come
+// before the bound that they suggest. In the second case, that is hard to see: one batch stores its decimals in 4 bytes,
+// and none of them can be compared with the bound without losing its upper half.
 void MisleadingSampleGivesNoBound(bool decimals) {
   using namespace quixote::detail;
-  ScopedSortSteps steps(kSmallLimits);
+  auto sizes = kSmallLimits;
+  sizes.cut = 40;
+  ScopedSortSteps steps(sizes);
   auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
   const Schema schema{{{"k", decimals ? Type::Decimal128(18, 0) : Type(Type::Int64), true, {}}, {"id", Type::Int64, false, {}}}, {}};
   const Schema id_schema{{{"id", Type::Int64, false, {}}}, {}};
-  constexpr int64_t kRows = 60, kBatch = 10, kSearched = 40;
+  constexpr std::array<int64_t, 6> kBatches{0, 100, 200, 220, 400, 500};
+  constexpr int64_t kSearched = 400;
   // Between two numbers there is room for one more. Those in 4 bytes are the only ones above zero.
-  const auto narrow = [&](int64_t row) { return decimals && row >= 20 && row < 30; };
+  const auto narrow = [&](int64_t row) { return decimals && row >= 200 && row < 220; };
   const auto key = [&](int64_t number, bool narrow) { return narrow || !decimals ? number : (number - 4000) * (int64_t{1} << 32); };
   std::vector<int64_t> sample;
-  for (uint64_t i = 0; i < kSmallLimits.sample; ++i) sample.push_back(int64_t(SampledRow(i, double(kSearched) / kSmallLimits.sample)));
+  for (uint64_t i = 0; i < sizes.sample; ++i) sample.push_back(int64_t(SampledRow(i, double(kSearched) / double(sizes.sample))));
   MaybeValues values;
   for (int64_t row = 0; row < kSearched; ++row)
     values.push_back(key(2 * row + (std::ranges::find(sample, row) == sample.end() ? 2000 : 0), narrow(row)));
-  // The bound is the eighth row of the sample. One of the later rows, which come right after it, belongs to the result.
+  // The bound is the third row of the sample. One of the later rows, which come right after it, belongs to the result.
   std::ranges::sort(sample, {}, [&](int64_t row) { return *values[size_t(row)]; });
-  CHECK(!narrow(sample[7]));
-  for (int64_t row = kSearched; row < kRows; ++row) values.push_back(key(2 * sample[7] + 1, false));
+  CHECK(!narrow(sample[2]));
+  for (int64_t row = kSearched; row < kBatches.back(); ++row) values.push_back(key(2 * sample[2] + 1, false));
   std::vector<std::pair<uint64_t, Batch>> batches;
-  for (int64_t first = 0; first < kRows; first += kBatch) {
+  for (size_t b = 0; b + 1 < kBatches.size(); ++b) {
+    const auto first = kBatches[b], count = kBatches[b + 1] - first;
     std::vector<Cell> ids;
-    for (auto row = first; row < first + kBatch; ++row) ids.push_back(row);
-    const std::vector<Column> columns{LimitKeys(storage, schema.fields[0].type, std::span(values).subspan(first, kBatch), narrow(first) ? 4 : 8),
+    for (auto row = first; row < first + count; ++row) ids.push_back(row);
+    const std::vector<Column> columns{LimitKeys(storage, schema.fields[0].type, std::span(values).subspan(first, count), narrow(first) ? 4 : 8),
                                       Columns(FixtureBatch(id_schema, {ids}))[0]};
-    batches.emplace_back(first, MakeSinkBatch(storage, schema, kBatch, columns));
+    batches.emplace_back(first, MakeSinkBatch(storage, schema, count, columns));
   }
   CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k"}}, 9}, 1), 1) == StableOrder(values, false, false, 9));
+}
+
+// If the keys have no nulls, the sort picks the rows of a batch that pass the bound 1,024 at a time. The best rows are at the
+// end of the second batch.
+void WinnersFarIntoABatch() {
+  using namespace quixote::detail;
+  auto sizes = kSmallLimits;
+  sizes.sample = 1000;
+  ScopedSortSteps steps(sizes);
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kBatch = 1100;
+  std::vector<std::pair<uint64_t, Batch>> batches;
+  for (int64_t first : {int64_t{0}, kBatch}) {
+    MaybeValues keys, ids;
+    for (int64_t row = first; row < first + kBatch; ++row) {
+      keys.push_back(row < 2 * kBatch - 5 ? 10 + row * 7 % kBatch : 2 * kBatch - row);
+      ids.push_back(row);
+    }
+    const std::vector<Column> columns{LimitKeys(storage, Type::Int64, keys, 8), LimitKeys(storage, Type::Int64, ids, 8)};
+    batches.emplace_back(first, MakeSinkBatch(storage, schema, kBatch, columns));
+  }
+  CHECK(Values(SortWithLimit(MakeTestRuntime({1, 1, 256 << 20}), {schema, batches, {{"k"}}, 5}, 1), 1) ==
+        (std::vector<Cell>{2199, 2198, 2197, 2196, 2195}));
 }
 
 // A key can repeat at any distance. The sample must see all its values, also if it looks at one row for each repetition.
@@ -4067,6 +4095,7 @@ int main() {
   LimitsAreStableSorts();
   for (const bool decimals : {false, true}) MisleadingSampleGivesNoBound(decimals);
   RowsKeepTheirPlacesInACut();
+  WinnersFarIntoABatch();
   LargeLimitWorksInSteps();
   SampleDoesNotFollowRepeatingKeys();
   UnorderedOrdinalSortPreservesTies();

@@ -273,7 +273,7 @@ void CheckPartitionTopK(const std::filesystem::path& directory) {
 
 // A limit that is too large for a heap. Here that is more than four rows, and the sort looks for a bound among all it has.
 struct SmallLimits {
-  SortStepRows saved = std::exchange(sort_step_rows, {.heap = 4, .heaps = 4, .sample = 1000});
+  SortStepRows saved = std::exchange(sort_step_rows, {.heap = 4, .heaps = 4, .sample = 1000, .cut = 4});
   ~SmallLimits() { sort_step_rows = saved; }
 };
 
@@ -338,12 +338,14 @@ void CheckBoundWithoutOtherColumns() {
   CHECK(Values(result) == (std::vector<Cell>{0, 1, 2, 3, 4, 5}));
 }
 
-// With this memory limit a run takes at most 1,024 rows. The sort has to go on with a heap before that, which needs no more
-// than an index of 128 rows, so it writes nothing to disk. Falling input is the worst for it, since every row wins when it
-// comes. A batch that is longer than a run comes in two parts, and the heap has to take the rest of it, too.
-void CheckLargeLimitNeedsNoDisk(const std::filesystem::path& directory) {
-  SmallLimits limits;
-  for (const int64_t batch : {64, 1600}) {
+// With this memory limit a run takes at most 1,024 rows. If the limit is small enough for that, the sort goes on with a heap
+// before it writes one, which needs no more than an index of 128 rows. Falling input is the worst for it, since every row
+// wins when it comes. A batch that is longer than a run comes in two parts, and the heap has to take the rest of it, too.
+// A sort that may not use a heap writes the run. It looks for a bound at 512 rows, and again at the moment the run is full.
+void CheckLargeLimitWithLittleMemory(const std::filesystem::path& directory) {
+  for (const bool heap : {true, false}) for (const int64_t batch : {64, 1600}) {
+    SmallLimits limits;
+    sort_step_rows.spill_heap = heap ? 128 : 127;
     auto runtime = Runtime::Make({1, 1, 32 << 20, directory, 16 << 20});
     Session session(runtime, 128 << 10);
     const auto result = NumberedRows(session, 1600, batch, [](int64_t i) { return -i; })
@@ -351,7 +353,7 @@ void CheckLargeLimitNeedsNoDisk(const std::filesystem::path& directory) {
     const auto ids = Values(result, 1);
     CHECK(ids.size() == 128);
     for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(1599 - i));
-    CHECK(runtime->stats().total_spilled_bytes == 0);
+    CHECK((runtime->stats().total_spilled_bytes == 0) == heap);
   }
 }
 
@@ -366,6 +368,25 @@ void CheckLargeLimitChoosesHeapFirst() {
   const auto ids = Values(result, 2);
   CHECK(ids.size() == 100);
   for (size_t i = 0; i < ids.size(); ++i) CHECK(ids[i] == int64_t(i));
+}
+
+// The index to sort 4,096 rows takes 128 KiB. In the first case that is too much, and the sort starts again with a heap of
+// 600 rows. In the second one it fits, but not beside the output of 120 KB, unless the sort only keeps 600 rows of it.
+void CheckLargeLimitWithoutDisk() {
+  SmallLimits limits;
+  for (const uint64_t memory : {96 << 10, 170 << 10}) {
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime, memory);
+    const bool wide = memory == 170 << 10;
+    std::vector<Expr> columns{Col("k"), Col("id")};
+    if (wide) columns.push_back(Col("id").Cast(Type::Utf8).LPad(Lit(int64_t{200}), LitUtf8("x")).Alias("s"));
+    auto rows = NumberedRows(session, 4096, 4096, [](int64_t i) { return i * 5 % 4096; });
+    if (wide) rows = session.FromTable(rows.Select(columns).Collect({.memory_limit = 8 << 20}));  // The table is not part of the query.
+    const auto result = rows.Sort({{"k"}}).Limit(600).Collect({.max_contexts = 1});
+    const auto keys = Values(result, 0), ids = Values(result, 1);
+    CHECK(keys.size() == 600);
+    for (int64_t i = 0; i < 600; ++i) CHECK(keys[size_t(i)] == i && *ids[size_t(i)] * 5 % 4096 == i);
+  }
 }
 
 void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory) {
@@ -998,8 +1019,9 @@ int main() {
     CheckPartitionTopK(name);
     CheckMemoryOfLargeLimit(name);
     CheckBoundWithoutOtherColumns();
-    CheckLargeLimitNeedsNoDisk(name);
+    CheckLargeLimitWithLittleMemory(name);
     CheckLargeLimitChoosesHeapFirst();
+    CheckLargeLimitWithoutDisk();
     CheckNumericPartitionDiskTransitions(name);
     CheckPrepareMergeHeadroomSpill(name);
     CheckLargeTable(name);

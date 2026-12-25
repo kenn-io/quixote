@@ -17,10 +17,14 @@ struct SortRow { std::size_t batch; uint64_t row; };
 // shrink the steps for one submission without changing any worker's state.
 struct SortStepRows {
   std::size_t order = 65536, output = 32768;
-  // The largest limits for which one context keeps a heap, and each context one of its own. With a larger limit the sort
-  // looks for a bound in a sample of this size (see SortState::Cut). For numbers that is faster than heaps from about
-  // 8,000 rows on, but not for long texts or many small batches, because one context takes in all rows.
-  std::size_t heap = 2048, heaps = 16384, sample = 4096;
+  // The largest limits for which one context keeps a heap, and each of 32 contexts one of its own. With a larger limit the
+  // sort looks for a bound in a sample of this size (see SortState::Cut). There one context takes in all rows, so heaps
+  // pay up to larger limits the more contexts there are.
+  std::size_t heap = 2048, heaps = 8192, sample = 4096;
+  // It does so when it has this many times as many rows as the limit. A bound then leaves out nine of ten.
+  std::size_t cut = 16;
+  // The largest limit for which a sort uses a heap to stay off the disk.
+  std::size_t spill_heap = 16384;
 };
 // The rows in a sample, one of every `stride`. Each lies somewhere else in its stretch of rows. Otherwise a key that repeats
 // at the same distance could show the sample only one of its values.
@@ -141,6 +145,8 @@ class KeyOrder {
   // Valid from Sorted until destruction. Only batch and row are meaningful
   // for output, since different runs may have finished on different words.
   std::size_t size() const { return count_; }
+  // Forgets all but the first `count` rows, from Sorted on.
+  void Keep(std::size_t count);
   Entry operator[](std::size_t i) const { return compact_ ? Decode(compact_[i]) : entries_[i]; }
   // Select the representation once per output chunk. Spill runs are
   // always serial and use the wide index.
