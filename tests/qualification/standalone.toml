@@ -88,7 +88,8 @@ grouping_test = [
   "grouping", "grouping_decimal", "grouping_merge",
   "grouping_distinct_failures", "grouping_distinct_sets", "grouping_distinct_counts",
   "grouping_distinct_sums",
-  "grouping_partitions", "grouping_partition_limits", "grouping_partition_keys", "grouping_partition_inputs",
+  "grouping_partitions", "grouping_partition_limits", "grouping_partition_keys", "grouping_partition_top",
+  "grouping_partition_top_skewed", "grouping_partition_inputs",
   "grouping_partition_floats", "grouping_partition_spill", "grouping_partition_spill_serial",
 ]
 distinct_group_test = ["distinct_group"]
