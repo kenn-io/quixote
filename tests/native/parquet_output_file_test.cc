@@ -300,11 +300,11 @@ void LimitsOfConvertedTypes(Session& session) {
   CHECK(info.type == Type::Date64() && info.min->type() == Type::Date64());
   CHECK(info.min->as_int64() == -2 * 86'400'000LL && info.max->as_int64() == 19782 * 86'400'000LL && info.min_exact);
 
-  // A file has no seconds, so a writer that takes them stores milliseconds.
-  try {
-    const auto seconds = Write(session.Sql("SELECT CAST(d AS TIMESTAMP(0)) AS s FROM (VALUES (DATE '1969-12-30'), (DATE '2024-02-29')) AS v(d)")).info.columns.at(0);
-    CHECK(seconds.min->as_int64() == -2 * 86'400LL && seconds.max->as_int64() == 19782 * 86'400LL);
-  } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::NotImplemented); }
+  // The file has milliseconds where a column has seconds.
+  const auto times = Write(session.Sql("SELECT CAST(d AS TIMESTAMP(0)) AS s, CAST(d AS TIMESTAMP(9)) AS n "
+                                       "FROM (VALUES (DATE '1969-12-30'), (DATE '2024-02-29')) AS v(d)")).info.columns;
+  CHECK(times.at(0).min->as_int64() == -2 * 86'400LL && times.at(0).max->as_int64() == 19782 * 86'400LL);
+  CHECK(times.at(1).min->as_int64() == -2 * 86'400'000'000'000LL && times.at(1).max->as_int64() == 19782 * 86'400'000'000'000LL);
 }
 
 // Each stored part has an entry and an ID of its own. The groups that Parquet puts inside lists and maps have none.
