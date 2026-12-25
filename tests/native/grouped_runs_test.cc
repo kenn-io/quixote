@@ -253,6 +253,40 @@ void ASearchTakesNoMemory() {
   }
 }
 
+// Runs of three rows on average are the shortest that are looked up once. The first rows of the runs and their groups
+// then lie closest together in one array. Every row must get the group with its own keys, from the smallest batch that
+// is searched to the largest, and with a selection.
+void ShortestRunsInEveryBatch() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m"), Col("v")}, {CountRows()});
+  for (const size_t rows : {64, 1023, 1024, 32'768}) for (const bool some : {false, true}) {
+    std::vector<std::vector<Cell>> columns(4);
+    std::vector<uint32_t> odd;
+    for (size_t r = 0; r < rows; ++r) {
+      // Each 1,024 rows are searched by themselves, and one run more would be too many.
+      const size_t tile = std::min<size_t>(1024, rows - r / 1024 * 1024);
+      const auto run = int64_t(r / 1024 * 341 + std::min<size_t>(r % 1024 / 3, tile / 3 - 1));
+      for (auto& column : columns) {
+        if (some) column.push_back(-1 - int64_t(r));  // Other rows lie between those of a run.
+        column.push_back(run % 7 || &column != &columns[1] ? Cell{run} : Cell{});
+      }
+      odd.push_back(static_cast<uint32_t>(2 * r + 1));
+    }
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    AccumulateGroups(scratch, plan, Columns(FixtureBatch(kSchema, columns)), 0, columns[0].size(), some ? Selection(odd) : Selection{}, groups);
+    CHECK(groups.scratch.run_gauge.Look());  // The runs were long enough. Else the next batch would go without a look.
+    for (size_t n = 0; n < rows; ++n) {
+      const auto id = groups.scratch.ids[n];
+      for (size_t c = 0; c < 3; ++c) {
+        const auto& cell = columns[c][some ? odd[n] : n];
+        CHECK(groups.Valid(id)[c] == cell.has_value() && groups.Key(id)[c] == cell.value_or(0));
+      }
+    }
+    CHECK(groups.size() == static_cast<size_t>(*columns[0].back() + 1));
+  }
+}
+
 // The digits of a float sum depend on the order of the additions, so its rows stay single.
 void FloatSumsStaySingle() {
   const Schema schema{{{"k", Type::Int64, false}, {"x", Type::Float64, false}}};
@@ -307,6 +341,7 @@ int main() {
     RowsOfARunAreHandedBack();
     ErrorsAreThoseOfSingleRows();
     ASearchTakesNoMemory();
+    ShortestRunsInEveryBatch();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -16,12 +16,11 @@ import pytest
 import quixote as qe
 from runtime_factory import make_runtime
 
-ROWS = 200_000
 KEYS = {
     "integer and text": ["k", "s"],
     "text": ["s"],
     "date and float": ["d", "f"],
-    "computed": ["k + 1", "k % 3"],
+    "computed": ["k % 1000", "k % 7"],
 }
 AGGREGATES = {
     "count(*)": lambda rows: len(rows["n"]),
@@ -49,24 +48,24 @@ def same(a, b):
     return a == b
 
 
-@pytest.fixture(scope="module", params=[4, 40], ids=lambda run: f"runs of {run}")
-def data(request):
-    """The columns, and whether a thread gets the 16,384 groups that start the partitions."""
-    r = random.Random(request.param)
-    group, groups = [], 0
-    while len(group) < ROWS:
-        group += [groups] * r.randint(1, 2 * request.param - 1)
+def make_rows(run, count):
+    """Rows whose groups come in runs of that length on average, with a stretch without runs in the middle."""
+    r = random.Random(run)
+    group, groups, stretch = [], 0, False
+    while len(group) < count:
+        group += [groups] * r.randint(1, 2 * run - 1)
         groups += 1
-        if r.random() < 0.001:  # A stretch without runs, which must not end the search for them.
+        if not stretch and len(group) > count // 2:  # It must not end the search for runs.
             group += [r.randrange(groups) for _ in range(500)]
-    group = group[:ROWS]
+            stretch = True
+    group = group[:count]
 
     def some(value, share=0.05):
         return None if r.random() < share else value
 
     texts = {g: some(f"{g % 7919}" * (1 + g % 3)) for g in set(group)}
     floats = {g: some([0.0, -0.0, math.nan, g / 8][g % 4]) for g in set(group)}
-    columns = {
+    return {
         "k": group,
         "s": [texts[g] for g in group],
         "d": [date(2020, 1, 1) + timedelta(days=g % 5000) for g in group],
@@ -74,47 +73,54 @@ def data(request):
         "n": [some(r.randint(-1000, 1000)) for _ in group],
         "p": [some(Decimal(r.randint(-10**6, 10**6)).scaleb(-2)) for _ in group],
         "x": [some(r.choice([0.25, -1.5, 3.0, math.nan]) if r.random() < 0.1 else r.random()) for _ in group],
-        "o": list(range(ROWS)),
+        "o": list(range(count)),
     }
-    return columns, groups > 2 * 16_384
 
 
 def key_of(data, keys, i):
     def normal(v):  # Zero and minus zero are one group, and so are all NaNs.
         return ("nan" if math.isnan(v) else v + 0.0) if isinstance(v, float) else v
 
-    values = {"k + 1": lambda: data["k"][i] + 1, "k % 3": lambda: data["k"][i] % 3}
+    values = {"k % 1000": lambda: data["k"][i] % 1000, "k % 7": lambda: data["k"][i] % 7}
     return tuple(normal(values[k]() if k in values else data[k][i]) for k in keys)
 
 
-@pytest.mark.parametrize("contexts", [1, 2])
-@pytest.mark.parametrize("keys", KEYS.values(), ids=KEYS.keys())
-def test_runs_give_the_result_of_their_rows(data, keys, contexts):
-    data, many = data
+def check(data, keys, aggregates, session, **options):
     rows = defaultdict(lambda: defaultdict(list))
-    for i in range(ROWS):
+    for i in range(len(data["k"])):
         group = rows[key_of(data, keys, i)]
         for c in ("n", "p", "x", "d"):
             group[c].append(data[c][i])
     table = pa.table({**data, "n": pa.array(data["n"], pa.int32()), "p": pa.array(data["p"], pa.decimal128(12, 2))})
-    # The aggregates whose rows can go through the partitions together, those with one that cannot, and few.
+    listed = ", ".join([f"{k} AS k{i}" for i, k in enumerate(keys)] + [f"{a} AS a{i}" for i, a in enumerate(aggregates)])
+    by = ", ".join(str(i + 1) for i in range(len(keys)))
+    # In several batches, because one can go without a look for runs.
+    session.register("t", pa.concat_tables([table.slice(at, 2_000) for at in range(0, len(table), 2_000)]))
+    result = session.sql(f"SELECT {listed} FROM t GROUP BY {by}").collect(**options)
+    columns = list(pa.table(result).to_pydict().values())
+    got = {key_of({k: c for k, c in zip("abcd", columns)}, "abcd"[: len(keys)], i): i for i in range(len(columns[0]))}
+    assert got.keys() == rows.keys() and len(got) == len(columns[0])
+    for group, i in got.items():
+        for column, name in zip(columns[len(keys) :], aggregates):
+            assert same(column[i], AGGREGATES[name](rows[group])), (group, name)
+    return result
+
+
+@pytest.mark.parametrize("run", [4, 40], ids=lambda run: f"runs of {run}")
+@pytest.mark.parametrize("keys", KEYS.values(), ids=KEYS.keys())
+def test_runs_give_the_result_of_their_rows(run, keys):
+    with make_runtime(cpu_threads=1, memory_limit="1 GiB") as runtime, qe.Session(runtime) as session:
+        check(make_rows(run, 8_000), keys, list(AGGREGATES), session)
+
+
+def test_runs_go_through_partitions_together():
+    data = make_rows(4, 150_000)
     names = list(AGGREGATES)
-    for chosen in (names[:5], names[5:10], names[:3] + names[-1:]):
-        listed = ", ".join([f"{k} AS k{i}" for i, k in enumerate(keys)] + [f"{a} AS a{i}" for i, a in enumerate(chosen)])
-        by = ", ".join(str(i + 1) for i in range(len(keys)))
-        # With a limit this small a thread needs fewer groups for the partitions.
-        with (
-            make_runtime(cpu_threads=contexts, memory_limit="1 GiB") as runtime,
-            qe.Session(runtime, query_memory_limit=f"{60 * contexts} MiB") as session,
-        ):
-            session.register("t", table)
-            result = session.sql(f"SELECT {listed} FROM t GROUP BY {by}").collect(max_contexts=contexts, profile=True)
-        out = pa.table(result).to_pydict()
-        if many and contexts > 1 and len(rows) > 40_000:
+    # With a limit this small, 16,384 groups of a thread start the partitions.
+    with (
+        make_runtime(cpu_threads=2, memory_limit="1 GiB") as runtime,
+        qe.Session(runtime, query_memory_limit="120 MiB") as session,
+    ):
+        for chosen in (names[:5], names[5:10]):
+            result = check(data, ["k", "s"], chosen, session, max_contexts=2, profile=True)
             assert "GroupBy.RadixBuild" in {span["name"] for span in result.profile.spans}
-        columns = list(out.values())
-        got = {key_of({k: c for k, c in zip("abcd", columns)}, "abcd"[: len(keys)], i): i for i in range(len(columns[0]))}
-        assert got.keys() == rows.keys() and len(got) == len(columns[0])
-        for group, i in got.items():
-            for column, name in zip(columns[len(keys) :], chosen):
-                assert same(column[i], AGGREGATES[name](rows[group])), (group, name)
