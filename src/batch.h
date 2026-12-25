@@ -59,8 +59,9 @@ bool IsForeign(const Batch&, const QueryBudget&);
 bool HasOwnStorage(const Batch& batch, size_t column);
 // Both return the bytes that the caller holds now and did not before (Buffer::Export).
 uint64_t ExportBatch(const Batch& batch);
+// The first `known` batches have this schema already, as those of another table with it do.
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
-                std::pmr::vector<Batch> batches);
+                std::pmr::vector<Batch> batches, std::size_t known = 0);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
 // How many bytes of its rows a stored table can lose before a statement has to add up again whether they are worth the
 // storage that they keep (sql::ApplyChanges). If that is not known, minus the number of values that statements have

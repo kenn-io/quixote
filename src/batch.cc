@@ -395,10 +395,11 @@ int64_t SpareBytes(const Table& table) { return TableAccess::Get(table).spare; }
 void SetSpareBytes(Table& result, int64_t bytes) { TableAccess::Get(result).spare = bytes; }
 
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
-                std::pmr::vector<Batch> batches) {
+                std::pmr::vector<Batch> batches, std::size_t known) {
   uint64_t rows = 0;
   for (const auto& batch : batches) {
-    if (schema != batch.schema()) throw EngineError(ErrorCode::Type, "batch schema differs from table");
+    if (known) --known;
+    else if (schema != batch.schema()) throw EngineError(ErrorCode::Type, "batch schema differs from table");
     rows = Add(rows, batch.num_rows());
   }
   return TableAccess::Make(std::make_shared<TableData>(std::move(resource), std::move(schema),

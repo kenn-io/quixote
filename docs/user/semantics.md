@@ -100,13 +100,20 @@ so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
 These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
 where a group has only one row. That holds for plain floating-point keys too.
 
+Sorts, the keys of a window, `min` and `max` order them element by element, and
+structs field by field. A shorter list goes before a longer one that starts the
+same, and a map is a list of its entries. A null inside a value is greater than
+anything else, whatever `NULLS FIRST` says about values that are null as a whole.
+`min` and `max` return 0.0 for -0.0 inside such a value.
+
 Nested types support up to 32 levels, including the entries struct in a map.
-Sort and join by a scalar key to carry nested data through a query.
+Join by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
 would exceed 2,147,483,647 bytes; `try_cast` nulls individual values over that
-limit, while a cumulative output array over 2,147,483,647 bytes still fails.
+limit. Values that exceed it only together mostly go into several batches. If they
+get into one array, both casts fail.
 Casts between text and binary types keep the bytes, as in Arrow. A cast to text
 raises an error for bytes that are not valid UTF-8, and `try_cast` returns null.
 A SQL `CAST` writes a `BLOB` as DuckDB does instead; see [SQL](sql.md#numbers-and-casts).
@@ -439,7 +446,10 @@ Partitions run on several threads. Without partitions these do as well:
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
-because one long string could go into every row. A running total of
+because one long string could go into every row. `percent_rank()`,
+`cume_dist()`, `ntile()` and integer or decimal totals of all rows, or of those
+from the current one on, run on several threads if a function in the same
+window has an `ORDER BY`. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one

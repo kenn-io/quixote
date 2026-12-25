@@ -632,7 +632,8 @@ void AMergeWaitsToAddUp() {
   };
   // Each makes the other three of four rows anew.
   CHECK(statements("", 0) == 23);
-  CHECK(statements("INSERT INTO t VALUES (-1, 0)", 1) == 25);
+  // Sixteen INSERTs of a row join 32 rows that were there, so 17 * 8 + 32 * 2 are half of the 400 values.
+  CHECK(statements("INSERT INTO t VALUES (-1, 0)", 1) == 17);
   // An UPDATE does not wait.
   Store(session, large);
   session.Execute("UPDATE t SET v = -1 WHERE k = 4");
@@ -648,6 +649,34 @@ void AMergeWaitsToAddUp() {
     CHECK(rest.num_rows() == 80);
     CHECK((detail::Columns(rest.batches()[0])[0].values.storage().origin == origin) == (left == 4000));
   }
+  sql::rewrite_piece_rows = 65536;
+}
+
+// An INSERT passes on how many values were made anew since somebody added up, whether it joins small batches or not. The
+// rows that it joins count as well, because their old storage can be a part of an import.
+void AnInsertCountsWhatItJoins() {
+  sql::rewrite_piece_rows = 4;
+  auto runtime = MakeTestRuntime({.cpu_threads = 1, .io_threads = 1});
+  Session session(runtime);
+  const auto count = [&] { return -detail::SpareBytes(Stored(session)); };
+  Store(session, Numbers(400, 100));
+  CHECK(count() == 0);
+  session.Execute("MERGE INTO t USING (VALUES (5)) s(k) ON t.k = s.k WHEN MATCHED THEN DELETE");
+  CHECK(count() == 4 * 3);
+  // One row does not join the 100 before it, the next one joins the first, and a third is alone again.
+  for (const int64_t values : {12, 12 + 3, 12 + 3}) {
+    session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
+    CHECK(count() == values);
+  }
+  detail::joined_batch_bytes = 0;  // and now none is joined
+  session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
+  CHECK(count() == 15 && Stored(session).batches().back().num_rows() == 1);
+  detail::joined_batch_bytes = 1 << 20;
+  // An UPDATE adds up, and then rows with storage that nobody has looked at follow.
+  session.Execute("UPDATE t SET v = 0 WHERE k = 7");
+  CHECK(count() < 0);
+  session.Execute("INSERT INTO t VALUES (1000, 1, 1)");
+  CHECK(count() >= 0);
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -790,6 +819,7 @@ int main() {
   StatementsShareStorage();
   FewStatementsCopyTheTable();
   AMergeWaitsToAddUp();
+  AnInsertCountsWhatItJoins();
   AnEarlyEndChangesNothing();
   NoProfileIsMade();
   ASourceCannotRunOne();
