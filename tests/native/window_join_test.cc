@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
+#include <atomic>
 #include <numeric>
 #include <random>
 #include <set>
@@ -164,6 +165,32 @@ void PrunedFunctions() {
   CHECK(Values(joined().Filter(Col("c").Greater(Lit(int64_t{50}))).Select({Col("v")}).Collect({.max_contexts = 2})) == (V{6}));
 }
 
+// A distinct count looks at right rows before the first range. It must not look at a whole series for each
+// left row: these are in the order of time, so each one has another series than the one before it.
+void PreparesFewRows() {
+  struct Counter {
+    std::atomic<uint64_t> rows{0};
+    Counter() { detail::window_rows_prepared = &rows; }
+    ~Counter() { detail::window_rows_prepared = nullptr; }
+  };
+  constexpr int64_t kSeries = 5, kRight = 5'000, kLeft = 1'000;
+  Rows right(3), left(3);
+  for (int64_t i = 0; i < kRight; ++i) right[0].push_back(i % kSeries), right[1].push_back(i / kSeries), right[2].push_back(i % 7);
+  for (int64_t i = 0; i < kLeft; ++i) left[0].push_back(i % kSeries), left[1].push_back(i), left[2].push_back(i);
+  // Left rows one by one, some at a time, and all at once.
+  for (const size_t batch_rows : {size_t{1}, size_t{30}, size_t(kLeft)}) {
+    const Counter counter;
+    const auto kinds = Aggregates(left, right, {-3, 0}, batch_rows, 1, {Col("v").CountDistinct().Alias("kinds")})[0];
+    CHECK(kinds.back() == 4);
+    CHECK(counter.rows < 4 * kRight);
+  }
+  // One series from its start to its end.
+  std::ranges::fill(left[0], 0);
+  const Counter counter;
+  (void)Aggregates(left, right, {-3, 0}, 30, 1, {Col("v").CountDistinct().Alias("kinds")});
+  CHECK(counter.rows < 4 * kRight / kSeries);
+}
+
 // The planner runs a repeated input once and builds the join again on its result.
 void SharedInput() {
   Session session(MakeTestRuntime({4, 1, 64 << 20}), 32 << 20);
@@ -213,7 +240,9 @@ void Rejects() {
   CHECK(code({}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").Sum()}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").Sum().Alias("sym")}, {-1, 0}) == ErrorCode::Invalid);
-  CHECK(code({Col("v").Lag().Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
+  CHECK(code({Col("v").AnyValue().Alias("x"), Col("v").NthValue(2).Alias("y")}, {-1, 0}) == std::nullopt);
+  for (const auto& other : {Col("v").Lag(), RowNumber(), Rank(), Col("v").Add(Col("v")), Col("v")})
+    CHECK(code({other.Alias("x")}, {-1, 0}) == ErrorCode::Invalid);
   CHECK(code({Col("v").Sum().Alias("x")}, {{-1, "second"}, 0}) == ErrorCode::Type);
 }
 }  // namespace
@@ -223,6 +252,7 @@ int main() {
   ExtremeTimes();
   AgreesWithAllPairs();
   PrunedFunctions();
+  PreparesFewRows();
   SharedInput();
   FinishedJoinHoldsNoRows();
   Rejects();

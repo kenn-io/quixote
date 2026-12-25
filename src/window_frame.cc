@@ -644,6 +644,7 @@ class FrameFunction {
       if (begins || needed.begin < prepared_.begin || needed.end > prepared_.end) {
         const auto more = prepared_.end - prepared_.begin;
         prepared_ = {needed.begin - std::min(more, needed.begin - all.begin), needed.end + std::min(more, all.end - needed.end)};
+        if (window_rows_prepared) *window_rows_prepared += prepared_.end - prepared_.begin;
         prepare(prepared_);
       }
       for (size_t i = partition.first; i < partition.first + partition.count; ++i) row(i);

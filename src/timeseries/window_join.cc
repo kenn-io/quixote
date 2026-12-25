@@ -191,6 +191,9 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     const auto& node = ExprAccess::Get(expression);
     if (node.op != Op::Alias || node.name.empty())
       throw EngineError(ErrorCode::Invalid, "the aggregates of a window join require an alias");
+    // The others need the current row, and a left row is none of the right rows.
+    if (!ReadsFrame(node.left->op))
+      throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
     output_names.push_back(node.name);
     auto name = "aggregate" + std::to_string(renamed.size());
     const auto& taken = right.schema.fields;
@@ -219,9 +222,6 @@ RangeInputs BindRangeInputs(const BoundPlan& right, const std::vector<std::strin
     inputs.schema.fields.push_back({std::move(name), source.schema.fields[column].type, source.schema.fields[column].nullable, {}});
   };
   for (const auto& function : bound.functions) {
-    if (function.op == Op::RowNumber || function.op == Op::Rank || function.op == Op::DenseRank ||
-        function.op == Op::Lag || function.op == Op::Lead)
-      throw EngineError(ErrorCode::Invalid, "a window join takes aggregates, first_value, last_value and nth_value");
     const auto i = result.aggregates.functions.size();
     // A function without an input still gets a column, so that columns and functions stay pairs.
     add(function.op == Op::CountRows ? bound.keys.back().column : function.column, "value" + std::to_string(i));
