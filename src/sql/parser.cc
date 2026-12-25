@@ -207,7 +207,7 @@ std::vector<Token> Tokenize(std::string_view input) {
     }
     if (i + 1 < input.size()) {
       const std::string_view two = input.substr(i, 2);
-      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" ||
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "<<" || two == ">>" || two == "**" || two == ":=" || two == "=>" ||
           two == "!~" || two == "~*" ||
           (two == "//" && !(i + 2 < input.size() && input[i + 2] == '*'))) {
         advance(); advance();
@@ -428,6 +428,15 @@ class Parser {
     } while (MatchSym(","));
     ExpectSym(")");
     return cols;
+  }
+
+  // Steps over `name =>` or `name :=` in front of an argument and returns the name. Empty if there is none.
+  std::string ParseArgumentName() {
+    if (Peek().kind != TokKind::Ident && Peek().kind != TokKind::QuotedIdent) return {};
+    if (!AtSym("=>", 1) && !AtSym(":=", 1)) return {};
+    auto name = Advance().text;
+    Advance();
+    return name;
   }
 
   void ParseQualifiedName(std::string& catalog, std::string& schema, std::string& name) {
@@ -1374,7 +1383,16 @@ class Parser {
       ref->name = detail::FoldAscii(n);
       ExpectSym("(");
       if (!AtSym(")")) {
-        do { ref->func_args.push_back(ParseExpr()); } while (MatchSym(","));
+        do {
+          const auto pos = Peek().pos;
+          if (auto name = ParseArgumentName(); !name.empty()) {
+            ref->arg_names.resize(ref->func_args.size());
+            ref->arg_names.push_back({std::move(name), pos});
+          } else if (!ref->arg_names.empty()) {
+            Fail(pos, "an argument without a name cannot follow one with a name");
+          }
+          ref->func_args.push_back(ParseExpr());
+        } while (MatchSym(","));
         SetNesting(*ref);
       }
       ExpectSym(")");
@@ -2491,17 +2509,13 @@ class Parser {
       else MatchKw("all");
       if (!AtSym(")")) {
         do {
-          if (call.text == "struct_pack" &&
-              (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) &&
-              AtSym(":=", 1)) {
-            std::string field_name = Advance().text;
-            Advance();  // :=
+          const auto pos = Peek().pos;
+          if (auto name = ParseArgumentName(); !name.empty()) {
+            if (call.text != "struct_pack") Fail(pos, "only a table function takes arguments by name");
             call.arg_names.resize(call.args.size());
-            call.arg_names.push_back(std::move(field_name));
-            call.args.push_back(ParseExpr());
-          } else {
-            call.args.push_back(ParseExpr());
+            call.arg_names.push_back(std::move(name));
           }
+          call.args.push_back(ParseExpr());
         } while (MatchSym(","));
         if (MatchKw("order")) {
           ExpectKw("by");
