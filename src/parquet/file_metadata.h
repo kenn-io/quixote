@@ -31,7 +31,8 @@ struct ColumnRange {
   int64_t null_count = -1;
   std::optional<std::string_view> lower, upper;  // In the footer, which FooterColumns holds.
   int64_t nan_count = -1;
-  bool exact_bounds = false;
+  bool exact_bounds = false;  // Both are marked as values of the chunk.
+  bool extremes = false;      // Both are the least and the greatest value of the chunk. A bound need not be.
   int32_t wire_codec = 0;  // Names an unsupported codec in the error.
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   void Validate(int64_t rows, int64_t footer_start) const;
@@ -156,6 +157,10 @@ void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<cons
                  std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end);
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
+// The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
+std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
+// The same for text and binary values.
+std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange&, Type);
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates);
 // A condition that is true for exactly the rows for which `expr` is false. Nothing if statistics cannot decide it.

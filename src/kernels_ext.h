@@ -55,14 +55,27 @@ inline bool FitsInteger(Int128 value, Type type) {
   const auto minimum = IntegerMinimum(type);
   return value >= minimum && value <= minimum + (Int128{1} << type.integer_bits()) - 1;
 }
+inline double RoundHalfToEven(double x) noexcept {
+  // |x| >= 2^52 has no fractional part in IEEE-754 binary64.
+  if (!std::isfinite(x) || std::fabs(x) >= 0x1p52) return x;
+  const double lo = std::floor(x);
+  const double frac = x - lo;
+  if (frac > 0.5) return lo + 1.0;
+  if (frac < 0.5) return lo;
+  return std::fmod(lo, 2.0) == 0.0 ? lo : lo + 1.0;
+}
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result, bool round = false);
+// ABS and rounding of decimals and floating-point numbers, and functions of one or two numbers that give a
+// DOUBLE. False for all others.
+bool EvaluateMath(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection, KernelScratch::Slot&,
+                  Vector& result);
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
-// Evaluates an operator on whole numbers, or returns false if it is not one that integer_ops.cc has.
+// Evaluates an operator on integers or floating-point numbers, or returns false if number_ops.cc does not have it.
 // `validity` has a bit for each row, or is null if no operand has nulls. So has `errors`, where bits are only
 // set, or it is null for an operator that cannot fail.
-bool EvaluateIntegers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
+bool EvaluateNumbers(const BoundExpr&, const Vector& left, const Vector& right, uint64_t count, Selection,
                       int64_t* values, uint8_t* validity, uint8_t* errors, bool& failed);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);

@@ -132,16 +132,20 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false};
     return Type::Date32;
   }
-  const bool legacy_time = field.__isset.converted_type &&
-                           field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
-  if (set.TIMESTAMP || legacy_time) {
+  const bool legacy_millis = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MILLIS;
+  const bool legacy_micros = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
+  if (set.TIMESTAMP || legacy_millis || legacy_micros) {
     const auto& stamp = logical.TIMESTAMP;
-    if ((field.__isset.converted_type && !legacy_time) ||
-        (field.__isset.logicalType && (!set.TIMESTAMP || !stamp.unit.__isset.MICROS ||
-                                     stamp.unit.__isset.MILLIS || stamp.unit.__isset.NANOS)))
-      Unsupported("expected Parquet TIMESTAMP(MICROS)");
+    const auto& unit = stamp.unit.__isset;
+    // The annotations of old files have no nanoseconds. If both kinds are there, they must agree.
+    const bool millis = set.TIMESTAMP ? unit.MILLIS : legacy_millis, micros = set.TIMESTAMP ? unit.MICROS : legacy_micros,
+               nanos = set.TIMESTAMP && unit.NANOS;
+    if (millis + micros + nanos != 1 || (field.__isset.logicalType && !set.TIMESTAMP) ||
+        (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)))
+      Unsupported("unsupported Parquet TIMESTAMP annotation");
     encoding = {8, false};
-    return !set.TIMESTAMP || stamp.isAdjustedToUTC ? Type::TimestampUtc() : Type::TimestampUs();
+    const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
+    return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
   Unsupported("unsupported Parquet INT64 annotation");
 }
@@ -478,6 +482,38 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stat
   const int64_t hi = DecodeBound(*stats.upper, encoding.big_endian);
   if (lo > hi) return {};
   return std::pair{lo, hi};
+}
+
+std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange& stats, ValueEncoding encoding, Type type) {
+  // Floating-point statistics leave out NaN, which is the greatest value here, and may name either zero.
+  if (!encoding.bytes || type == Type::Boolean || type.is_floating() || !stats.lower || !stats.upper ||
+      stats.lower->size() != encoding.bytes || stats.upper->size() != encoding.bytes) return {};
+  if (!stats.extremes) return {};
+  Int128 low = DecodeBound(*stats.lower, encoding.big_endian), high = DecodeBound(*stats.upper, encoding.big_endian);
+  if (type.is_unsigned_integer()) {
+    const auto mask = (Int128{1} << (8 * encoding.bytes)) - 1;
+    low &= mask;
+    high &= mask;
+  }
+  if (low > high) return {};
+  // The reader reports a value that is too large for its type.
+  if (type.id() == TypeId::Decimal128) {
+    const auto limit = DecimalPower(type.precision());
+    if (high >= limit || low <= -limit) return {};
+  }
+  if (const int bits = type.integer_bits(); bits && bits < 8 * encoding.bytes) {
+    const auto limit = Int128{1} << (type.is_unsigned_integer() ? bits : bits - 1);
+    if (high >= limit || low < (type.is_unsigned_integer() ? Int128{0} : -limit)) return {};
+  }
+  return std::pair{low, high};
+}
+
+std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange& stats, Type type) {
+  if (!stats.extremes || *stats.lower > *stats.upper) return {};
+  // The reader reports text that is not UTF-8.
+  const auto valid = [](std::string_view s) { return ValidUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
+  if (type.is_text() && (!valid(*stats.lower) || !valid(*stats.upper))) return {};
+  return std::pair{*stats.lower, *stats.upper};
 }
 
 namespace {
@@ -1665,9 +1701,15 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool type_order
     range.upper = stats.max_value;
     range.exact_bounds = range.lower && range.upper &&
         stats.min_exact.value_or(false) && stats.max_exact.value_or(false);
+    // Without a mark, a bound can lie outside the data. The old fields name the extremes of signed numbers.
+    const auto extreme = [&](const auto& exact, const auto& old, const auto& bound) {
+      return bound && (exact ? *exact : legacy && old == bound);
+    };
+    range.extremes = extreme(stats.min_exact, stats.min, stats.min_value) && extreme(stats.max_exact, stats.max, stats.max_value);
   } else if (legacy) {
     range.lower = stats.min;
     range.upper = stats.max;
+    range.extremes = range.lower && range.upper;
   }
   if (chunk.type == format::Type::BOOLEAN) {
     auto valid = [](const std::optional<std::string_view>& bound) {

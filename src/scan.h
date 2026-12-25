@@ -27,6 +27,12 @@ struct ScanWork {
   ProfileSlot* filter_profile = nullptr;
   ProfileSlot* scan_profile = nullptr;
 };
+// What a scan knows of rows that it has skipped, for the summaries of its projection.
+struct ScanSummary {
+  explicit ScanSummary(std::pmr::memory_resource* resource) : extremes(resource), present(resource) {}
+  std::pmr::vector<Column> extremes;  // Two rows for each output: its least and its greatest value, or two NULLs.
+  std::pmr::vector<uint64_t> present;  // For each output, how many values are not NULL.
+};
 struct ScanResult {
   ScanStatus status;
   // Of a Ready slice without a `selection`: the projection's filters if it is filtering, and
@@ -35,6 +41,8 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  // Of a Skipped slice, if the query needs to know more about it than that. Valid until Next, as `columns` are.
+  const ScanSummary* summary = nullptr;
   // The first can also be set while a context waits: it reads for its next row group then,
   // so the rows of the last one are complete.
   bool first_in_group = false, last_in_group = false;
@@ -151,6 +159,8 @@ class ScanPlan {
   // A scan that can supply lengths directly may replace exclusive uses of
   // ByteLength(column) with an Int64 output slot after input pruning.
   virtual void ProjectByteLengths(BoundPlan&, ScanProjection&) const {}
+  // A scan that can hand over the numbers of dictionary entries may call the function of this name.
+  virtual void ProjectCodedText(const BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
   // Total row count from metadata when known without reading data.
