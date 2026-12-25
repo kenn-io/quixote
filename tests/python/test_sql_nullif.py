@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: MIT
+"""nullif(a, b) is CASE WHEN a = b THEN NULL ELSE a END, so it has the type of `a`. DuckDB is the reference."""
+
+import datetime as dt
+from decimal import Decimal as D
+
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+T = pa.table({
+    "id": [0, 1, 2],
+    "tiny": pa.array([1, 100, None], pa.int8()),
+    "i": pa.array([1, 10, None], pa.int32()),
+    "b": pa.array([2**53 + 1, 10, 3], pa.int64()),
+    "d": pa.array([D("1.5"), D("10.0"), None], pa.decimal128(3, 1)),
+    "wide": pa.array([D("1.5"), D("10"), None], pa.decimal128(38, 20)),
+    "f": [2.0**53, 10.0, 0.5],
+    "s": ["1", "x", None],
+    "day": pa.array([dt.date(2024, 1, 1), dt.date(2024, 1, 2), None], pa.date32()),
+    "ts": pa.array([dt.datetime(2024, 1, 1), dt.datetime(2024, 1, 2, 12), None], pa.timestamp("us")),
+})
+
+
+@pytest.fixture(scope="module")
+def session():
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as opened:
+        opened.register("t", T)
+        yield opened
+
+
+@pytest.fixture(scope="module")
+def duck():
+    duckdb = pytest.importorskip("duckdb")
+    with duckdb.connect() as con:
+        con.register("t", T)
+        yield con
+
+
+@pytest.mark.parametrize("value", [
+    "nullif(i, 2.5)", "nullif(i, 1.0)", "nullif(i, 1)", "nullif(i, d)", "nullif(i, f)", "nullif(i, b)", "nullif(i, '1')", "nullif(i, 99999999999)",
+    "nullif(tiny, 1)", "nullif(tiny, 1000)", "nullif(tiny, 100.0)", "nullif(b, i)", "nullif(b, f)", "nullif(b, 10.5)",
+    "nullif(d, 10)", "nullif(d, 1000)", "nullif(d, 1.50)", "nullif(d, 12.345)", "nullif(d, i)", "nullif(d, f)", "nullif(d, wide)", "nullif(wide, d)", "nullif(wide, b)", "nullif(f, 10)", "nullif(f, d)",
+    "nullif(day, ts)", "nullif(ts, day)", "nullif(day, '2024-01-01')", "nullif(day, TIMESTAMP '2024-01-01 12:00:00')", "nullif(s, 'x')", "nullif(s, s)", "nullif('1', i)",
+    "nullif(i, NULL)", "nullif(d, NULL::DOUBLE)", "nullif(nullif(i, 1.0), 10.0)", "nullif(sum(i) OVER (), 11.0)::INTEGER", "nullif(i + 1, 2.0) + 1", "coalesce(nullif(i, 1.0), 7)",
+    "10 / nullif(d, 1.5)", "10 // nullif(i, 1)", "i % nullif(tiny, 100.0)",
+])
+def test_nullif_keeps_the_first_type(session, duck, value):
+    sql = f"SELECT {value} AS v FROM t ORDER BY id"
+    ours, theirs = pa.table(session.sql(sql).collect())["v"], duck.sql(sql).to_arrow_table()["v"]
+    assert ours.to_pylist() == theirs.to_pylist()
+    if value.startswith("nullif(") and value.endswith(")") and value.count("(") == 1:
+        assert ours.type == theirs.type
+
+
+def test_nullif_of_literals_and_of_a_null(session):
+    row = pa.table(session.sql("SELECT nullif(10, 2.5) AS a, nullif(10, 2.5)::VARCHAR AS b, nullif(2.5, 10) AS c, nullif(1, 1.0) AS d, nullif(NULL, 1) AS e").collect())
+    assert row.to_pylist() == [{"a": 10, "b": "10", "c": D("2.5"), "d": None, "e": None}]
+
+
+def test_nullif_in_other_clauses(session, duck):
+    for sql in ("SELECT nullif(i, 1.0) AS k, count(*) AS n FROM t GROUP BY 1 ORDER BY 1 NULLS LAST", "SELECT id FROM t WHERE nullif(b, 10.0) > 3 ORDER BY id",
+                "SELECT max(nullif(day, ts)) AS v FROM t", "SELECT nullif(max(i), 10.0) AS v FROM t", "SELECT t.id FROM t JOIN t u ON nullif(t.i, 1.0) = u.i ORDER BY 1"):
+        assert pa.table(session.sql(sql).collect()).to_pylist() == duck.sql(sql).to_arrow_table().to_pylist()
+
+
+def test_nullif_refuses_what_cannot_be_compared(session):
+    with pytest.raises(TypeError, match="incompatible SQL types"):
+        session.sql("SELECT nullif(i, day) FROM t")

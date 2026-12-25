@@ -3259,8 +3259,20 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           a = CoerceTo(st, std::move(a), *expected_type, ast.args[0].pos);
           b = CoerceTo(st, std::move(b), *expected_type, ast.args[1].pos);
         }
-        auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
-        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
+        if (a.is_untyped_null || b.is_untyped_null) {
+          auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
+          return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
+        }
+        NarrowComparisonLiterals(a, {&b, 1});
+        if (DecimalCommonFits(a.type, b.type))
+          if (auto [au, bu] = UnifyPair(st, a, b, ast.pos); au.type == a.type) return {NullIf(std::move(au.expr), std::move(bu.expr)), a.type, false, nullptr};
+        // Only the comparison takes another type. The result is the first argument as it was.
+        auto equal = CompareTicks(st, "=", a, b, ast.pos);
+        if (!equal) {
+          const auto [au, bu] = UnifyForCompare(st, a, std::move(b), ast.pos);
+          equal = au.expr.Equal(bu.expr);
+        }
+        return {IfElse(std::move(*equal), LitNull(a.type), a.expr), a.type, false, nullptr};
       }();
       if (fn == "if" || fn == "iff") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 3) Fail(ast.pos, (fn == "if" ? "IF" : "IFF") + std::string(" requires 3 arguments"));
