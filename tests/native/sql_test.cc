@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -936,6 +937,40 @@ void ReviewRegressionTests() {
     CHECK(std::get<detail::TableCatalogEntry>(kept->payload).table.num_rows() == 2);
   }
 
+  // Another session can change the table after an append gave its rows the schema of it. Then the rows take the
+  // schema that the table has now, and a table that is gone is made from the data as it came.
+  {
+    using Status = detail::DatabaseCatalog::IngestStatus;
+    const auto data = IntTable("x", {7, 8});
+    const Schema required{{{"x", Type::Int64, false, {{"unit", "m"}}}}, {}}, renamed{{{"y", Type::Int64}}, {}};
+    // Appends `data` to a table with `before` as its schema. `change` runs between the two looks at the table.
+    const auto append = [&](const Schema& before, const auto& change) {
+      detail::SessionCatalog catalog;
+      catalog.database->Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(before, {})});
+      bool changed = false;
+      const auto status = catalog.Ingest(*catalog.database, "main", "t", data, detail::DatabaseCatalog::IngestMode::CreateAppend, [&] {
+        if (!std::exchange(changed, true)) change(*catalog.database);
+        return false;
+      });
+      const auto stored = catalog.database->Lookup("main", "t");
+      CHECK(changed && stored);
+      return std::pair(status, std::get<detail::TableCatalogEntry>(stored->payload).table);
+    };
+    const auto become = [](const Schema& schema) {
+      return [&schema](detail::DatabaseCatalog& db) {
+        db.Put("main", "t", detail::TableCatalogEntry{Table::FromBatches(schema, {})}, true);
+      };
+    };
+    for (const auto& [before, after] : {std::pair(data.schema(), required), std::pair(required, data.schema())}) {
+      const auto [status, table] = append(before, become(after));
+      CHECK(status == Status::Ok && table.schema() == after && table.num_rows() == 2);
+    }
+    const auto [refused, other] = append(required, become(renamed));
+    CHECK(refused == Status::SchemaMismatch && other.schema() == renamed && other.num_rows() == 0);
+    const auto [made, table] = append(required, [](detail::DatabaseCatalog& db) { CHECK(db.Drop("main", "t")); });
+    CHECK(made == Status::Ok && table.schema() == data.schema() && table.num_rows() == 2);
+  }
+
   // A rewrite publishes only over the version it read, even when the table is empty and
   // was replaced by another empty table with the same schema.
   {
@@ -949,6 +984,139 @@ void ReviewRegressionTests() {
     const auto current = db->Lookup("main", "t")->version;
     CHECK(db->RewriteTable("main", "t", current, IntTable("x", {7})) == detail::DatabaseCatalog::RewriteStatus::Ok);
     CHECK(db->Lookup("main", "t")->version != current);
+  }
+
+  // Rows that arrive one by one end in few batches. Large batches stay where they are, and whoever has read an older
+  // version of the table keeps it.
+  {
+    using Mode = detail::DatabaseCatalog::IngestMode;
+    auto append_rt = MakeTestRuntime({1, 1, 64 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    auto session = detail::CatalogAccess::MakeSession(append_rt, 16 << 20, shared);
+    auto catalog = detail::CatalogAccess::Get(session);
+    const auto stored = [&] { return std::get<detail::TableCatalogEntry>(shared->Lookup("main", "t")->payload).table; };
+    const auto numbers = [](const Table& table) {
+      std::vector<std::optional<int64_t>> all;
+      for (const auto& batch : table.batches())
+        for (const auto x : IntValues(Table::FromBatches(table.schema(), {batch}), 0)) all.push_back(x);
+      return all;
+    };
+    std::vector<std::optional<int64_t>> expected(40);
+    std::iota(expected.begin(), expected.end(), 0);
+    CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", expected), Mode::Create) == detail::DatabaseCatalog::IngestStatus::Ok);
+    const auto* first = detail::Columns(stored().batches()[0])[0].values.data();
+    std::optional<Table> older;
+    for (int64_t x = 40; x < 62; ++x) {
+      if (x == 50) older = stored();
+      session.Execute("INSERT INTO t VALUES (" + std::to_string(x) + ")");
+      expected.emplace_back(x);
+    }
+    CHECK(numbers(stored()) == expected);
+    CHECK(stored().batches().size() <= 6);  // One for the first rows, and one for each bit of 22.
+    CHECK(detail::Columns(stored().batches()[0])[0].values.data() == first);
+    CHECK(numbers(*older) == std::vector(expected.begin(), expected.begin() + 50));
+    CHECK(append_rt->stats().working_live_bytes == 0 && append_rt->stats().active_reserved_bytes == 0);
+    // An INSERT without rows adds no batch.
+    session.Execute("INSERT INTO t SELECT x FROM t WHERE x < 0");
+    CHECK(numbers(stored()) == expected && stored().batches().size() <= 6);
+    // What was made from an older version of the table does not replace a newer one.
+    const detail::DatabaseCatalog::Appended stale{shared->Lookup("main", "t")->version, IntTable("x", {1})};
+    session.Execute("INSERT INTO t VALUES (-1)");
+    expected.emplace_back(-1);
+    CHECK(shared->IngestTable("main", "t", IntTable("x", {-2}), Mode::Append, {}, nullptr, &stale) ==
+          detail::DatabaseCatalog::IngestStatus::Ok);
+    expected.emplace_back(-2);
+    CHECK(numbers(stored()) == expected);
+    // Batches with enough bytes stay apart, so that long texts are not copied again and again.
+    struct Limit {
+      uint64_t saved = std::exchange(detail::joined_batch_bytes, 40);
+      ~Limit() { detail::joined_batch_bytes = saved; }
+    } limit;
+    session.Execute("CREATE OR REPLACE TABLE t (s VARCHAR)");
+    for (const auto* text : {"'a text of 24 characters'", "'another of 24 characters'", "'x'", "'y'"})
+      session.Execute(std::string("INSERT INTO t VALUES (") + text + ")");
+    CHECK(stored().num_rows() == 4 && stored().batches().size() == 3);
+  }
+
+  // Sessions that append to one table at the same time lose no row, and each keeps its order.
+  {
+    auto append_rt = MakeTestRuntime({2, 1, 64 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared).Execute("CREATE TABLE t (x BIGINT)");
+    constexpr int64_t kThreads = 4, kRows = 20;
+    std::vector<std::thread> threads;
+    for (int64_t thread = 0; thread < kThreads; ++thread) threads.emplace_back([&, thread] {
+      auto session = detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared);
+      for (int64_t row = 0; row < kRows; ++row)
+        session.Execute("INSERT INTO t VALUES (" + std::to_string(thread * kRows + row) + ")");
+    });
+    for (auto& thread : threads) thread.join();
+    auto session = detail::CatalogAccess::MakeSession(append_rt, 4 << 20, shared);
+    std::vector<int64_t> next(kThreads);
+    const auto all = session.Sql("SELECT x FROM t").Collect();
+    for (const auto& batch : all.batches())
+      for (const auto x : IntValues(Table::FromBatches(all.schema(), {batch}), 0))
+        CHECK(*x % kRows == next[*x / kRows]++);
+    CHECK(std::ranges::all_of(next, [&](int64_t rows) { return rows == kRows; }));
+  }
+
+  // Joining batches takes only memory that is free. Without it, the rows are there all the same.
+  {
+    using Mode = detail::DatabaseCatalog::IngestMode;
+    constexpr uint64_t kLimit = 16 << 20;
+    auto busy_rt = MakeTestRuntime({1, 1, kLimit});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    // One query leaves room for a few stored rows, but not for a copy.
+    auto session = detail::CatalogAccess::MakeSession(busy_rt, kLimit - 4096, shared);
+    auto catalog = detail::CatalogAccess::Get(session);
+    const auto batches = [&] { return std::get<detail::TableCatalogEntry>(shared->Lookup("main", "t")->payload).table.batches().size(); };
+    const auto add = [&](int64_t x) {
+      CHECK(catalog->Ingest(*shared, "main", "t", IntTable("x", {x}), Mode::CreateAppend) == detail::DatabaseCatalog::IngestStatus::Ok);
+    };
+    add(0);
+    {
+      auto source = std::make_shared<BlockingCancelSource>(Schema{{{"x", Type::Int64, true, {}}}, {}});
+      auto stream = session.FromSource(source).Stream();
+      source->WaitEntered();
+      add(1);
+      add(2);
+      CHECK(batches() == 3 && busy_rt->stats().peak_reserved_bytes == kLimit - 4096);
+      source->RequestCancel();
+      CHECK(!stream.Next());
+    }
+    add(3);
+    CHECK(batches() == 1);
+    CHECK(IntValues(session.Sql("SELECT x FROM t").Collect(), 0) == (std::vector<std::optional<int64_t>>{0, 1, 2, 3}));
+  }
+
+  // Memory of the host goes back to it only when the session is not locked, as the host can use the session then.
+  {
+    auto host_rt = MakeTestRuntime({1, 1, 16 << 20});
+    auto shared = std::make_shared<detail::DatabaseCatalog>();
+    auto session = detail::CatalogAccess::MakeSession(host_rt, 4 << 20, shared);
+    auto catalog = detail::CatalogAccess::Get(session);
+    session.Execute("CREATE TABLE t (x BIGINT)");
+    session.Execute("INSERT INTO t VALUES (1)");
+    int released = 0;
+    {
+      const Schema schema = IntTable("x", {}).schema();
+      auto* number = new int64_t{2};
+      std::shared_ptr<void> owner(number, [&](void*) {
+        catalog->CheckOpen();
+        ++released;
+        delete number;
+      });
+      auto ledger = std::make_shared<detail::MemoryLedger>();
+      auto budget = std::make_shared<detail::QueryBudget>(ledger, 1 << 20);
+      auto rows = [&] {
+        const detail::Column column{detail::Buffer::Import(ledger, std::move(owner), std::as_bytes(std::span(number, 1)))};
+        return Table::FromBatches(schema, {detail::MakeBatch(budget, schema, 1, std::span(&column, 1))});
+      }();
+      CHECK(catalog->Ingest(*shared, "main", "t", std::move(rows), detail::DatabaseCatalog::IngestMode::Append) ==
+            detail::DatabaseCatalog::IngestStatus::Ok);
+    }
+    CHECK(released == 1);
+    CHECK(IntValues(session.Sql("SELECT x FROM t").Collect(), 0) == (std::vector<std::optional<int64_t>>{1, 2}));
   }
 
   // A closed session cannot append to or rewrite a shared catalog.
@@ -2216,9 +2384,10 @@ void EstimatesAskForTheColumnsTheyUseTests() {
   };
   check("SELECT sum(a.v) FROM a JOIN b ON a.k = b.j", {"k"}, {"j"});
   check("SELECT sum(a.v) FROM a, b WHERE a.k = b.k AND a.j = b.j AND a.d < 5", {"k", "j", "d"}, {"k", "j"});
-  // These joins only compare the sizes of their inputs.
+  check("SELECT sum(a.v) FROM a JOIN b ON a.k + a.d = b.k", {}, {"k"});
+  // These joins only compare the sizes of their inputs. An expression that can fail keeps the order as it is.
   check("SELECT a.v, b.w FROM a LEFT JOIN b ON a.k = b.k AND b.d IS NULL", {}, {"d"});
-  check("SELECT sum(a.v) FROM a JOIN b ON a.k + a.d = b.k", {}, {});
+  check("SELECT sum(a.v) FROM a JOIN b ON a.k // a.d = b.k", {}, {});
   // The number of groups comes from their keys, and a condition on a sum needs its column.
   check("SELECT q.s FROM (SELECT k AS x, d, sum(v) AS s FROM a GROUP BY k, d) q JOIN b ON q.x = b.k", {"k", "d"}, {"k"});
   check("SELECT q.s FROM (SELECT k AS x, sum(v) AS s FROM a GROUP BY k HAVING sum(v) > 5000) q JOIN b ON q.x = b.k",

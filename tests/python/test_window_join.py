@@ -41,6 +41,21 @@ def test_before_and_after_events(session):
     assert (after["trades"], after["volume"], after["venue"]) == ([1, 0, 0], [1, None, None], [None, None, None])
 
 
+def test_the_least_and_the_greatest_nested_value(session):
+    left = pa.table({"k": ["a", "b", "c", "d"], "ts": stamps([10] * 4)})
+    right = pa.table({"k": ["a", "a", "a", "a", "b"], "ts": stamps([4, 6, 9, 10, 8]), "l": [[0], [3, 1], [1, 9], None, None],
+                      "s": [{"x": 9}, {"x": 2}, {"x": None}, None, {"x": 1}], "n": [1, 2, 3, 4, 5]})
+    values = [qe.col("l").min().alias("low"), qe.col("n").sum().alias("n"), qe.col("l").max().alias("high"), qe.col("s").min().alias("s"), qe.col("s").max().alias("most")]
+    joined = session.from_arrow(left).window_join(session.from_arrow(right), *values, on="ts", by="k", start=-5 * MINUTE, end=0)
+    got = joined.collect().to_arrow()
+    # A missing field is greater than any other.
+    assert got.drop_columns(["ts"]).to_pydict() == {"k": ["a", "b", "c", "d"], "low": [[1, 9], None, None, None], "n": [9, 5, None, None], "high": [[3, 1], None, None, None],
+                                                    "s": [{"x": 2}, {"x": 1}, None, None], "most": [{"x": None}, {"x": 1}, None, None]}
+    assert got.schema.field("low").type == right.schema.field("l").type and got.schema.field("s").type == right.schema.field("s").type
+    query = session.from_arrow(left).window_join(session.from_arrow(right), *values, on="ts", by="k", start=-5 * MINUTE, end=0)
+    assert query.select("k", "high").collect().to_arrow()["high"].to_pylist() == [[3, 1], None, None, None]
+
+
 @pytest.mark.parametrize("closed, trades, volume", [("both", 4, 1151), ("left", 3, 151), ("right", 3, 1051), ("none", 2, 51)])
 def test_end_points(session, closed, trades, volume):
     first = around(session, -5 * MINUTE, 5 * MINUTE, closed).select("trades", "volume").collect().to_arrow().to_pylist()[0]

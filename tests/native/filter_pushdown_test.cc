@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+// A condition on the keys of a grouping also runs below it, where that gives the same rows and the same errors, and
+// where it is sure to save time.
+#include "array_fixture.h"
+#include "check.h"
+#include "filter_pushdown.h"
+#include "quixote/error.h"
+#include "quixote/profile.h"
+#include "quixote/sql.h"
+#include "runtime_factory.h"
+#include <algorithm>
+#include <cstdint>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace quixote;
+
+namespace {
+using Rows = std::vector<std::vector<Cell>>;
+constexpr Cell null = std::nullopt;
+constexpr uint64_t kRows = 200;
+
+// Days 0 to 23 and null, each with eight sales. Every shop sells on every day.
+const std::string kSales =
+    "CREATE TABLE sales AS SELECT NULLIF(range % 25, 24) AS day, range % 4 AS shop, range AS price,"
+    " CASE WHEN range % 3 = 0 THEN 0.0e0 ELSE -0.0e0 END AS zero, CASE WHEN range % 25 = 7 THEN 'x' ELSE '5' END AS text,"
+    " 'only one' AS tenant, CASE WHEN range % 50 = 1 THEN CAST('50000000000000000000000000000000000000' AS DECIMAL(38, 0))"
+    " ELSE CAST(1 AS DECIMAL(38, 0)) END AS amount FROM range(0, 200)";
+const std::string kDaily = "(SELECT day, sum(price) AS total, count(*) AS n FROM sales GROUP BY day)";
+constexpr int64_t kTotal5 = 740;  // Of day 5.
+const std::string kTwoDays = "WITH daily AS " + kDaily + " SELECT a.n, b.n FROM daily a, daily b WHERE a.day = 5";
+
+struct Found {
+  Rows rows;                      // sorted
+  std::vector<uint64_t> grouped;  // How many rows each grouping has read, sorted.
+};
+Found Run(Session& session, const std::string& sql) {
+  const auto table = session.Sql(sql).Collect({.profile = true});
+  Found found{Rows(table.num_rows()), {}};
+  for (size_t c = 0; c < table.schema().fields.size(); ++c) {
+    const auto values = Values(table, c);
+    for (size_t r = 0; r < values.size(); ++r) found.rows[r].push_back(values[r]);
+  }
+  std::ranges::sort(found.rows);
+  const auto profile = *table.profile();
+  for (const auto& op : profile.operators)
+    if (op.name == "GroupBy" || op.name == "Distinct") found.grouped.push_back(op.rows_in);
+  std::ranges::sort(found.grouped);
+  return found;
+}
+
+// Eighteen comparisons, more than it is worth to make for each row.
+std::string NineReaders() {
+  std::string from, where;
+  for (int day = 0; day < 9; ++day) {
+    const auto name = "d" + std::to_string(day);
+    from += (day ? ", daily " : " FROM daily ") + name;
+    where += (day ? " AND " : " WHERE ") + name + ".day = " + std::to_string(day) + " AND " + name + ".day < 24";
+  }
+  return " SELECT d0.n" + from + where;
+}
+
+// Of a single reader, and too many as well.
+std::string ManyConditions() {
+  std::string sql;
+  for (int day = 100; day < 300; ++day) sql += " AND a.day < " + std::to_string(day);
+  return sql;
+}
+
+struct Case {
+  std::string sql;
+  Rows rows;
+  std::vector<uint64_t> grouped = {};  // Not checked if there is none.
+};
+const std::vector<Case> kCases = {
+    // Rows of other groups are not grouped.
+    {"SELECT * FROM " + kDaily + " WHERE day = 5", {{5, kTotal5, 8}}, {8}},
+    {"WITH daily AS " + kDaily + " SELECT * FROM daily WHERE day = 5 AND total > 0", {{5, kTotal5, 8}}, {8}},
+    {"SELECT day, count(*) FROM sales GROUP BY day HAVING day = 5", {{5, 8}}, {8}},
+    {"SELECT n FROM " + kDaily + " WHERE day IS NULL", {{8}}, {8}},
+    {"SELECT * FROM (SELECT DISTINCT day, shop FROM sales) WHERE day = 5 AND shop = 1", {{5, 1}}, {2}},
+    {"SELECT * FROM (SELECT day, max(n) FROM (SELECT day, shop, count(*) AS n FROM sales GROUP BY day, shop) GROUP BY day) WHERE day = 5",
+     {{5, 2}}, {4, 8}},
+    {"SELECT * FROM (SELECT day, count(DISTINCT shop) FROM sales GROUP BY day) WHERE day = 5", {{5, 4}}, {8}},
+    {"SELECT * FROM (SELECT week, count(*) FROM sales JOIN days USING (day) GROUP BY week) WHERE week = 0", {{0, 56}}, {56}},
+    {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day FROM days) GROUP BY day) WHERE day = 5",
+     {{5, 9}}, {9}},
+    {"SELECT a.day, b.n FROM days a LEFT JOIN " + kDaily + " b ON a.day = b.day WHERE a.day = 5", {{5, 8}}, {8}},
+    {"SELECT day FROM days WHERE day = 5 AND NOT EXISTS (SELECT 1 FROM " + kDaily + " d WHERE d.day = days.day)", {}, {8}},
+    // The days that are computed all stay.
+    {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day + 1 FROM days) GROUP BY day) WHERE day = 5",
+     {{5, 9}}, {8 + 25}},
+
+    // Of a grouping with several readers, the rows stay that one of them wants.
+    {kTwoDays + " AND b.day = 6", {{8, 8}}, {16}},
+    {kTwoDays + " AND b.day = 5", {{8, 8}}, {8}},
+    {kTwoDays + " AND cos(a.day) < 2 AND b.day = 6", {{8, 8}}, {16}},
+    {kTwoDays + " AND a.total > 0 AND ((b.day = 6 AND b.n > 0) OR b.day = 7)", {{8, 8}, {8, 8}}, {24}},
+    {"WITH daily AS " + kDaily + " SELECT a.day, b.n FROM (SELECT day, max(n) FROM daily WHERE day < 2 GROUP BY day) a, daily b WHERE b.day = 5",
+     {{0, 8}, {1, 8}}, {2, 24}},
+    {"WITH both AS (SELECT 's' AS kind, day, count(*) AS n FROM sales GROUP BY day UNION ALL SELECT 'd', day, count(*) FROM days GROUP BY day)"
+     " SELECT a.n, b.n, c.n FROM both a, both b, both c"
+     " WHERE a.kind = 's' AND a.day = 5 AND b.kind = 'd' AND b.day = 5 AND c.kind = 's' AND c.day = 6", {{8, 1, 8}}, {2, 16}},
+    // One of them needs all rows. That of day 7 is only known by its total, and a count needs each day.
+    {kTwoDays + " AND (b.day = 6 OR b.total = 756)", {{8, 8}, {8, 8}}, {kRows}},
+    {"WITH daily AS " + kDaily + " SELECT a.n, b.n FROM daily a, (SELECT count(*) AS n FROM daily) b WHERE a.day = 5", {{8, 25}}, {25, kRows}},
+    {"WITH daily AS " + kDaily + " SELECT count(*), count(b.n) FROM daily a LEFT JOIN daily b ON a.day = b.day + 1 AND b.day = 5",
+     {{25, 1}}, {25, kRows}},
+    // The weeks have two readers as well, and need all days.
+    {"WITH daily AS " + kDaily + ", weeks AS (SELECT day // 7 AS week, sum(n) AS n FROM daily GROUP BY day // 7)"
+     " SELECT a.n, b.n, c.n FROM daily a, weeks b, weeks c WHERE a.day = 5 AND b.week = 0 AND c.week = 1", {{8, 56, 56}}, {25, kRows}},
+    // The rounds start at day 3, which the join at the end does not want.
+    {"WITH RECURSIVE daily AS " + kDaily + ", steps AS (SELECT day, n FROM daily WHERE day = 3"
+     " UNION ALL SELECT d.day, d.n FROM steps s JOIN daily d ON d.day = s.day + 7)"
+     " SELECT s.day FROM steps s JOIN daily d ON d.day = s.day WHERE d.day IN (5, 10)", {{10}}, {kRows}},
+    {"WITH daily AS " + kDaily + NineReaders(), {{8}}, {kRows}},
+    {kTwoDays + " AND b.day = 6" + ManyConditions(), {{8, 8}}, {kRows}},
+
+    // To test each row would take time and drop few of them, or a search in a text would take longer than to group it.
+    {"SELECT n FROM (SELECT tenant, count(*) AS n FROM sales GROUP BY tenant) WHERE tenant = 'only one'", {{200}}, {kRows}},
+    {"SELECT count(*) FROM " + kDaily + " WHERE day >= 1", {{23}}, {kRows, 23}},
+    {"SELECT n FROM " + kDaily + " WHERE day = 5 OR day = 30 OR day = 31", {{8}}, {8}},
+    {"SELECT n FROM " + kDaily + " WHERE day = 5 OR day = 30 OR day = 31 OR day = 32 OR day = 33", {{8}}, {kRows}},
+    {"SELECT n FROM " + kDaily + " WHERE day IN (5, 30, 31, 32, 33, 34, 35, 36, 37)", {{8}}, {kRows}},
+    {"SELECT n FROM " + kDaily + " WHERE sin(day) = 0.0e0", {{8}}, {kRows}},
+    {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text IN ('x', 'a', 'b', 'c', 'd')", {{8}}, {8}},
+    {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text LIKE '%x%'", {{8}}, {kRows}},
+    {"SELECT n FROM (SELECT text, count(*) AS n FROM sales GROUP BY text) WHERE text = 'x'", {{8}}, {8}},
+
+    // Below, these would give other rows.
+    {"SELECT day FROM (SELECT * FROM " + kDaily + " ORDER BY day LIMIT 3) WHERE day = 5", {}},
+    {"SELECT place FROM (SELECT day, row_number() OVER (ORDER BY day) AS place FROM " + kDaily + ") WHERE day = 5", {{6}}},
+    {"SELECT day FROM " + kDaily + " WHERE total = 740", {{5}}, {kRows}},
+    // A row without a partner is one because of rows that the condition drops.
+    {"SELECT a.day, b.day FROM (SELECT DISTINCT day FROM sales WHERE day < 24) a FULL JOIN (SELECT day + 23 AS day FROM days WHERE day < 3) b"
+     " ON a.day = b.day WHERE a.day IS NULL OR a.day < 2", {{null, 24}, {null, 25}, {0, null}, {1, null}}},
+    {"SELECT count(*) FROM sales a LEFT JOIN (SELECT DISTINCT day FROM sales) b ON a.day = b.day WHERE b.day IS NULL OR b.day = 5", {{16}}},
+    {"SELECT a.day, b.day FROM days a LEFT JOIN " + kDaily + " b ON a.day = b.day WHERE b.day IS NULL OR b.day = 5", {{5, 5}, {24, null}}},
+    // No sale has day 24, but some have no day at all, and then nobody knows.
+    {"SELECT day FROM days WHERE day = 24 AND day NOT IN (SELECT day FROM " + kDaily + ")", {}},
+    {"SELECT day FROM days WHERE day = 24 AND NOT EXISTS (SELECT 1 FROM " + kDaily + " d WHERE d.day = days.day)", {{24}}},
+    // This count is a row without any input, so what holds for the input says nothing about it.
+    {"SELECT c.n, d.day FROM (SELECT count(*) AS n FROM sales WHERE false) c JOIN " + kDaily + " d ON c.n = d.day", {{0, 0}}},
+    // Day 0 would fail the division, and its total keeps it out.
+    {"SELECT day FROM " + kDaily + " WHERE total <> 700 AND 100 // day = 50", {{2}}},
+};
+
+struct Failure { std::string sql, message; };
+const std::vector<Failure> kFailures = {
+    // Day 0 fails the division, and so it does above the grouping.
+    {"SELECT day FROM " + kDaily + " WHERE 100 // day = 50", "division"},
+    // Day 7 has a text that is no number. The query fails for it although it wants another day.
+    {"SELECT * FROM (SELECT day, sum(CAST(text AS BIGINT)) FROM sales GROUP BY day) WHERE day = 5", "invalid cast"},
+    {"SELECT * FROM (SELECT day, count(*) FROM sales WHERE CAST(text AS BIGINT) > 0 GROUP BY day) WHERE day = 5", "invalid cast"},
+    // The sum of day 1 is too large.
+    {"SELECT day FROM (SELECT day, sum(amount) AS s FROM sales GROUP BY day) WHERE day = 5 AND s > 0", "overflow"},
+};
+}  // namespace
+
+int main() {
+  detail::RowsWorthFiltering() = 1;
+  int wrong = 0;
+  for (const size_t threads : {1, 3}) {
+    Session session(MakeTestRuntime({threads, 1, 64 << 20}), 32 << 20);
+    session.Execute(kSales);
+    session.Execute("CREATE TABLE days AS SELECT range AS day, range // 7 AS week FROM range(0, 25)");
+    for (const auto& [sql, rows, grouped] : kCases) {
+      const auto found = Run(session, sql);
+      if (found.rows == rows && (grouped.empty() || [&] { auto sorted = grouped; std::ranges::sort(sorted); return sorted == found.grouped; }())) continue;
+      std::cerr << sql << "\n  " << found.rows.size() << " rows, grouped:";
+      for (const auto n : found.grouped) std::cerr << ' ' << n;
+      std::cerr << '\n';
+      ++wrong;
+    }
+    // atan2 tells 0.0 from -0.0. The group shows one of them, and either all of its rows count or none.
+    const auto zeros = Run(session, "SELECT n FROM (SELECT zero, count(*) AS n FROM sales GROUP BY zero)"
+                                    " WHERE atan2(zero, -1.0e0) = atan2(0.0e0, -1.0e0)");
+    CHECK(zeros.rows.empty() || zeros.rows == Rows{{kRows}});
+    const auto expect_failure = [&](const std::string& name, const Query& query, const std::string& message) {
+      std::string got = "no error";
+      try { (void)query.Collect(); }
+      catch (const EngineError& error) { got = error.what(); }
+      if (got.find(message) != std::string::npos) return;
+      std::cerr << name << "\n  " << got << '\n';
+      ++wrong;
+    };
+    for (const auto& [sql, message] : kFailures) expect_failure(sql, session.Sql(sql), message);
+    // Around a sale of day 1 there are two of the largest amounts, and around one of day 5 there is one.
+    const auto sales = session.Sql("SELECT day, tenant, price, amount FROM sales");
+    expect_failure("window join", sales.WindowJoin(sales, {"tenant"}, {"tenant"}, "price", "price", {Col("amount").Sum().Alias("around")}, {-50, 0})
+        .GroupBy({Col("day")}, {Col("around").Max().Alias("most")}).Filter(Col("day").Equal(Lit(int64_t{5}))), "overflow");
+  }
+  return wrong != 0;
+}

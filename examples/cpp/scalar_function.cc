@@ -91,8 +91,11 @@ class Excitement : public FunctionEvaluator {
 int main() {
   auto runtime = Runtime::Make({2, 1, 64 * 1024 * 1024});
   Session session(runtime, 16 * 1024 * 1024);
-  session.RegisterFunction("acme_excitement", {Type::Utf8}, Type::Int64,
-                           [] { return std::make_shared<Excitement>(); });
+  // `open` could connect here. The request has a token that says when to give up.
+  session.RegisterFunction("acme_excitement", {
+      .arguments = {Type::Utf8},
+      .result = Type::Int64,
+      .open = [](const CallRequest&) { return std::make_shared<Excitement>(); }});
 
   const auto result = session.Sql(
       "SELECT max(acme_excitement(review)) AS most "

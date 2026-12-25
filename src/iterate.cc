@@ -68,6 +68,16 @@ bool Iteration::Enter() {
   return false;
 }
 
+void Iteration::RequestCancel() noexcept {
+  std::shared_ptr<const std::function<void()>> cancel;
+  {
+    std::lock_guard lock(cancel_mutex_);
+    cancelled_ = true;
+    cancel = cancel_round_;
+  }
+  if (cancel) (*cancel)();
+}
+
 // Whether the caller was the last one in a round that is over. It then owns the work after it.
 bool Iteration::Leave() {
   return gate_.fetch_sub(kInside, std::memory_order_acq_rel) == (kInside | kClosed);
@@ -181,6 +191,16 @@ void Iteration::Open(QueryState& query, size_t context) {
   round->pipeline = PrepareRound(plan_->round, {plan_->working, *std::exchange(rows_, std::nullopt)}, round->output,
                                  contexts, limit_, spill_enabled_);
   round->invocations.resize(contexts);
+  if (round->pipeline.cancel_sources) {
+    auto cancel = std::make_shared<const std::function<void()>>(std::move(round->pipeline.cancel_sources));
+    bool cancelled;
+    {
+      std::lock_guard lock(cancel_mutex_);
+      cancel_round_ = cancel;
+      cancelled = cancelled_;
+    }
+    if (cancelled) (*cancel)();
+  }
   const bool others = contexts > 1 || context;
   round_ = std::move(round);
   phase_ = Phase::Run;
@@ -190,6 +210,11 @@ void Iteration::Open(QueryState& query, size_t context) {
 
 void Iteration::Retire(QueryState& query) {
   const auto table = std::move(*round_->output->table);
+  {
+    std::shared_ptr<const std::function<void()>> last;
+    std::lock_guard lock(cancel_mutex_);
+    last.swap(cancel_round_);
+  }
   round_.reset();
   EndRound(query, table.batches());
 }

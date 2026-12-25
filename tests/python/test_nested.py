@@ -228,7 +228,7 @@ def test_list_offset_width_and_masked_materialization():
         ends = pa.py_buffer(struct.pack(f"={len(offsets)}{fmt}", *offsets))
         return pa.Array.from_buffers(t, len(offsets) - 1, [None, ends], children=[values])
 
-    with qe.Runtime() as rt, qe.Session(rt) as s:
+    with qe.Runtime(memory_limit="16 GiB") as rt, qe.Session(rt) as s:
         large = lists(pa.large_list(pa.bool_()), [0, n], child)
         q = s.from_arrow(pa.record_batch({"l": large}))
         col = qe.col("l")
@@ -253,8 +253,9 @@ def test_list_offset_width_and_masked_materialization():
             [],
             [],
         ]
-        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
-            q.select(wide).collect()
+        # Together they have too many elements for 32-bit offsets, so each row gets a batch of its own.
+        with q.select(wide.alias("l")).stream(memory_limit="8 GiB") as rows:
+            assert [pc.list_value_length(pa.record_batch(batch)["l"]).to_pylist() for batch in rows] == [[2**30], [2**30]]
         probe = s.from_arrow(pa.record_batch({"k": [1], "v": lists(t, [0, 2**30], half)}))
         build = s.from_arrow(pa.record_batch({"j": [1, 1]}))
         # Both rows of the join in one batch would exceed the 32-bit offsets.
