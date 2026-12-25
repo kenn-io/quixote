@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "key_runs.h"
+#include "grouping.h"
 #include "kernels_ext.h"
 #include "kernels_visit.h"
 #include "string_ops_view.h"
 
 namespace quixote::detail {
-bool MarkKeyChanges(KernelScratch& scratch, std::span<const std::shared_ptr<const BoundExpr>> keys, std::span<const Column> input,
+void MarkKeyChanges(KernelScratch& scratch, std::span<const std::shared_ptr<const BoundExpr>> keys, std::span<const Column> input,
                     uint64_t begin, uint64_t count, Selection selection, std::span<uint8_t> changed) {
   const auto row_at = [&](size_t r) { return selection ? size_t((*selection)[r]) : r; };
   std::ranges::fill(changed, uint8_t{0});
@@ -36,10 +37,26 @@ bool MarkKeyChanges(KernelScratch& scratch, std::span<const std::shared_ptr<cons
       }
       continue;
     }
+    if (key->op != Op::Column && !InternedGroupKey(type) && !type.is_floating() && type.id() != TypeId::Decimal128) {
+      // As the grouping computes such a key, which often needs no memory for the values.
+      VisitExpression(scratch, *key, input, begin, count, selection, [&](auto get, auto valid) {
+        int64_t previous = 0;
+        bool present = false;
+        for (size_t r = 0; r < changed.size(); ++r) {
+          const auto row = row_at(r);
+          const bool here = valid(row);
+          const int64_t value = here ? get(row) : 0;
+          changed[r] |= value != previous || here != present;
+          previous = value;
+          present = here;
+        }
+      });
+      continue;
+    }
     scratch.next = 0;
     const auto v = key->op == Op::Column ? ColumnVector(type, input[key->column], begin)
                                          : Evaluate(scratch, *key, input, begin, count, selection);
-    if (FirstError(v, {}, count, selection, false)) return false;
+    if (const auto row = FirstError(v, {}, count, selection, false)) ThrowFailure(scratch, *key, input, begin, count, *row);
     if (type.has_byte_offsets()) {
       auto previous = ReadString(v, row_at(0));
       for (size_t r = 1; r < changed.size(); ++r) {
@@ -64,6 +81,5 @@ bool MarkKeyChanges(KernelScratch& scratch, std::span<const std::shared_ptr<cons
       for (size_t r = 1; r < changed.size(); ++r) changed[r] |= IsValid(v, row_at(r)) != IsValid(v, row_at(r - 1));
   }
   changed[0] = 1;
-  return true;
 }
 }  // namespace quixote::detail

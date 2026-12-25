@@ -34,8 +34,10 @@ class RunGauge {
 };
 
 // Marks each of the grouped rows whose keys can differ from those of the row before. A mark too many only makes a run
-// shorter: zero and minus zero, or two NULLs with other bits below them. False if a key cannot be computed for a row.
-// The caller then goes on without runs, so that the same error is reported as ever.
-[[nodiscard]] bool MarkKeyChanges(KernelScratch&, std::span<const std::shared_ptr<const BoundExpr>> keys, std::span<const Column> input,
+// shorter: zero and minus zero, or two NULLs with other bits below them.
+//
+// This computes keys, so it can fail. A search for runs must not fail a query, or change which of two errors one
+// reports. So its caller catches any error but a cancel, and goes on without runs.
+void MarkKeyChanges(KernelScratch&, std::span<const std::shared_ptr<const BoundExpr>> keys, std::span<const Column> input,
                     uint64_t begin, uint64_t count, Selection, std::span<uint8_t> changed);
 }  // namespace quixote::detail

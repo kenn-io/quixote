@@ -89,6 +89,13 @@ struct GroupScratch {
   std::pmr::vector<uint8_t> changed;
   std::pmr::vector<uint32_t> run_starts, run_rows;
   RunGauge run_gauge{64};  // A look reads 1,024 rows of a batch.
+  // Gives back their memory, and looks for the next ones later.
+  void DropRuns() {
+    changed = std::pmr::vector<uint8_t>(changed.get_allocator());
+    run_starts = std::pmr::vector<uint32_t>(changed.get_allocator());
+    run_rows = std::pmr::vector<uint32_t>(changed.get_allocator());
+    run_gauge.Long(1, 1);
+  }
   // Whether two keys are single bytes, which have a faster way than runs. The first batch finds out.
   bool byte_pairs = true;
 };

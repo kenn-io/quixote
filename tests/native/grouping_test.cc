@@ -3937,13 +3937,15 @@ void GroupingThatKeepsFewGroupsFitsWithoutSpilling() {
     // rows that each context has not queued yet, and for the tables of the first batches and of the sample.
     const uint64_t all_rows_wait = (uint64_t(batches) * kPerBatch * 40 + (6 << 20)) * 8 / 7;
     const auto v = Col("v");
-    // Staged rows with one key become one row if the query only counts and adds. Extremes keep them apart.
+    // Staged rows with one key become one row if the query only counts and adds, and neighbors also with extremes.
+    // BIT_XOR keeps them apart.
     const std::vector<Expr> sums{CountRows().Alias("n"), v.Sum().Alias("s"), v.Avg().Alias("m")};
     const std::vector<Expr> extremes{CountRows().Alias("n"), v.Max().Alias("hi"), v.Min().Alias("lo")};
+    const std::vector<Expr> apart{CountRows().Alias("n"), v.Max().Alias("hi"), v.BitXor().Alias("x")};
     using Shape = std::function<Query(const Query&)>;
     const Shape few_groups[] = {
         [&](const Query& t) { return t.GroupBy({Col("a"), Col("b")}, sums).Sort({{"s", true}, {"b"}}).Limit(10); },
-        [&](const Query& t) { return t.GroupBy({Col("b"), Col("one")}, extremes).Sort({{"hi", true}, {"b"}}).Limit(7, 3); },
+        [&](const Query& t) { return t.GroupBy({Col("b"), Col("one")}, apart).Sort({{"hi", true}, {"b"}}).Limit(7, 3); },
     };
     const Shape others[] = {
         // Many groups have the count of the last one that is kept, and all of them stay until the end.

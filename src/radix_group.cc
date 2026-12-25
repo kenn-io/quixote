@@ -559,29 +559,25 @@ bool RadixGroupState::AddStagedSums(std::byte* row, const std::byte* src) const 
 }
 
 size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::span<const Column> input,
-                                 uint64_t begin, uint64_t count, Selection selection, size_t rows) {
+                                 uint64_t begin, uint64_t count, Selection selection, size_t rows) try {
   using AggKind = RadixGroupLayout::AggKind;
   if (rows < 64) return 0;
   const size_t K = layout_.keys.size(), A = layout_.aggs.size(), stride = layout_.row_stride;
   const auto row_at = [&](size_t r) { return selection ? uint64_t{(*selection)[r]} : r; };
   auto& changed = w.tile_changed;
   changed.resize(rows);
-  if (!MarkKeyChanges(scratch, plan_.keys, input, begin, count, selection, changed) ||
-      !w.run_gauge.Long(rows, std::ranges::count(changed, uint8_t{1}))) return 0;
+  MarkKeyChanges(scratch, plan_.keys, input, begin, count, selection, changed);
+  if (!w.run_gauge.Long(rows, std::ranges::count(changed, uint8_t{1}))) return 0;
 
   // A staged row says once for each aggregate whether it has a value, and has one count for all. So a run ends where
-  // a value to count follows a NULL, or the other way round. If a value cannot be computed, the rows go on one by one,
-  // so that the same error is reported as ever.
-  Vector v;
+  // a value to count follows a NULL, or the other way round.
   const auto evaluate = [&](size_t a) {
     const auto& expr = *plan_.values[a]->left;
-    if (expr.op == Op::Column) {
-      v = ColumnVector(expr.type, input[expr.column], begin);
-      return true;
-    }
+    if (expr.op == Op::Column) return ColumnVector(expr.type, input[expr.column], begin);
     scratch.next = 0;
-    v = Evaluate(scratch, expr, input, begin, count, selection);
-    return !FirstError(v, {}, count, selection, false);
+    const auto v = Evaluate(scratch, expr, input, begin, count, selection);
+    if (const auto err = FirstError(v, {}, count, selection, false)) ThrowFailure(scratch, expr, input, begin, count, *err);
+    return v;
   };
   const auto counts = [&](size_t a) {
     return layout_.aggs[a].kind != AggKind::CountRows && layout_.aggs[a].kind != AggKind::KeptNumber &&
@@ -589,7 +585,7 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
   };
   for (size_t a = 0; a < A; ++a) {
     if (!counts(a)) continue;
-    if (!evaluate(a)) return 0;
+    const auto v = evaluate(a);
     if (v.validity) for (size_t r = 1; r < rows; ++r) changed[r] |= IsValid(v, row_at(r)) != IsValid(v, row_at(r - 1));
   }
   w.run_starts.clear();
@@ -611,7 +607,7 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
     const auto& slot = layout_.aggs[a];
     const auto& expr = *plan_.values[a];
     if (slot.kind == AggKind::CountRows) continue;
-    if (!evaluate(a)) return 0;
+    const auto v = evaluate(a);
     auto* to = staged + slot.offset;
     const auto put = [&](size_t i, const auto& what) {
       SetValidBit(staged + i * stride, K + a);
@@ -682,6 +678,11 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
     if (overflow && (slot.kind == AggKind::SumDecimal64 || slot.kind == AggKind::AvgDecimal64)) return 0;
   }
   return runs;
+} catch (const EngineError& error) {
+  if (error.code() == ErrorCode::Cancelled) throw;
+  // The rows are staged one by one, which finds the same fault again.
+  w.run_gauge.Long(1, 1);
+  return 0;
 }
 
 std::span<const uint32_t> RadixGroupState::ScatterBatch(size_t worker, KernelScratch& scratch,

@@ -355,7 +355,7 @@ void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colu
 // Finds the runs of a batch, if they are long enough to look up only their first rows. A few rows decide that, and
 // after a batch without such runs the next ones go without a look, more of them each time.
 bool FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
-              uint64_t count, Selection selection, GroupState& groups) {
+              uint64_t count, Selection selection, GroupState& groups) try {
   constexpr size_t kSample = 1024;
   auto& work = groups.scratch;
   const size_t rows = selection ? selection->size() : count;
@@ -368,8 +368,8 @@ bool FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Col
   size_t runs = 0;
   const auto look = [&](size_t n) {
     work.changed.resize(n);
-    if (!MarkKeyChanges(scratch, plan.keys, input, begin, selection ? count : n,
-                        selection ? Selection(selection->first(n)) : selection, work.changed)) return false;
+    MarkKeyChanges(scratch, plan.keys, input, begin, selection ? count : n,
+                   selection ? Selection(selection->first(n)) : selection, work.changed);
     runs = std::ranges::count(work.changed, uint8_t{1});
     return work.run_gauge.Long(n, runs);
   };
@@ -381,6 +381,11 @@ bool FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Col
   for (size_t r = 0; r < rows; ++r) if (work.changed[r]) work.run_starts[n++] = static_cast<uint32_t>(r);
   for (size_t i = 0; i < runs; ++i) work.run_rows[i] = selection ? (*selection)[work.run_starts[i]] : work.run_starts[i];
   return true;
+} catch (const EngineError& error) {
+  if (error.code() == ErrorCode::Cancelled) throw;
+  // The rows are looked up one by one, in the memory that the search leaves. A fault in a key is found there again.
+  groups.scratch.DropRuns();
+  return false;
 }
 
 void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,

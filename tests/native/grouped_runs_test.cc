@@ -216,19 +216,35 @@ void ErrorsAreThoseOfSingleRows() {
   CHECK(has(error([&] { values({modulo.Min(), division.Count()}); }), "modulo"));
 }
 
-// The first 1,024 rows of a batch are one run, and the others have none. Then the batch must need no more memory
-// than one without runs, beside a mark for each row.
-void AMisleadingStartTakesNoMemory() {
-  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m"), Col("v")}, {CountRows()});
-  std::vector<std::vector<Cell>> columns(4);
-  for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column.push_back(i < 1024 ? 0 : i % 2);
+// The groups of 32,768 rows, or of the selected ones, within so much memory.
+size_t GroupsWithin(size_t limit, const std::vector<Expr>& keys, const std::vector<std::vector<Cell>>& columns,
+                    Selection selection = {}) {
+  const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
   const auto input = FixtureBatch(kSchema, columns);
-  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 10);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
   BudgetResource resource(budget);
   KernelScratch scratch(&resource);
   GroupState groups(&resource, plan, &resource);
-  AccumulateGroups(scratch, plan, Columns(input), 0, 32'768, {}, groups);
-  CHECK(groups.size() == 2 && groups.accumulators()[0].count == 16'896);
+  AccumulateGroups(scratch, plan, Columns(input), 0, columns[0].size(), selection, groups);
+  uint64_t rows = 0;
+  for (const auto& group : groups.accumulators()) rows += group.count;
+  CHECK(rows == (selection ? selection->size() : columns[0].size()));
+  return groups.size();
+}
+
+// A search for runs must not fail a query that fits without it. The number of the group of each row takes 128 KiB.
+void ASearchFailsNoQuery() {
+  std::vector<std::vector<Cell>> columns(4);
+  // The first 1,024 rows are one run, and the others have none.
+  for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column.push_back(i < 1024 ? 0 : i % 2);
+  CHECK(GroupsWithin(256 << 10, {Col("k"), Col("m"), Col("v")}, columns) == 2);
+  // Few selected rows, and a key that is computed for each of them without a buffer.
+  std::vector<uint32_t> some;
+  for (uint32_t i = 0; i < 64; ++i) some.push_back(1024 + i * 100);
+  CHECK(GroupsWithin(64 << 10, {Col("k").Add(Lit(int64_t{1}))}, columns, some) == 1);
+  // The marks fit and the places of the runs do not.
+  for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column[i] = i / 8 % 2;
+  CHECK(GroupsWithin(170 << 10, {Col("k"), Col("m"), Col("v")}, columns) == 2);
 }
 
 // The digits of a float sum depend on the order of the additions, so its rows stay single.
@@ -284,7 +300,7 @@ int main() {
     EqualRanksKeepTheFirstOfARun();
     RowsOfARunAreHandedBack();
     ErrorsAreThoseOfSingleRows();
-    AMisleadingStartTakesNoMemory();
+    ASearchFailsNoQuery();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
