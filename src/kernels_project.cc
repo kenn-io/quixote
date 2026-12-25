@@ -2,6 +2,7 @@
 #include "kernels_visit.h"
 #include "nested.h"
 #include "nested_copy.h"
+#include "nested_key.h"
 #include "kernels_output.h"
 #include "profile.h"
 #include "range_selection.h"
@@ -276,6 +277,18 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size() + (row_positions.has_value() ? 1 : 0));
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    if (expr.op == Op::EncodeKey || expr.op == Op::DecodeKey) {
+      scratch.next = 0;
+      const auto values = Evaluate(scratch, *expr.left, input, begin, count, selection);
+      if (const auto row = FirstError(values, {}, count, selection, false))
+        ThrowFailure(scratch, *expr.left, input, begin, count, *row);
+      const auto at = [&](size_t i) -> uint64_t { return filtered ? (*selection)[i] : i; };
+      columns.push_back(expr.op == Op::EncodeKey ? EncodeKeys(budget, expr.left->type, values, rows, at, scratch.query) :
+          DecodeKeys(budget, expr.type, rows, [&](size_t i) -> StringValue {
+            return IsValid(values, at(i)) ? ReadString(values, at(i)) : std::nullopt;
+          }, scratch.query));
+      continue;
+    }
     if (expr.type.is_nested() && expr.op != Op::Column) {
       scratch.next = 0;
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
