@@ -199,6 +199,36 @@ void ReduceFloat(const Vector& values, uint64_t count, Selection selection, Op o
   }
 }
 
+// AccumulateLanes for a single state and computed values that lie in 64-bit lanes already. The loops of columns
+// keep the state in registers, and take less than half the time. Returns false, and has done nothing, for an
+// aggregate or a type that has no such loop.
+bool ReduceLanes(const BoundExpr& expr, const Vector& values, uint64_t count, Selection selection, Accumulator& state,
+                 DecimalSum* wide, AggregateStorage& storage) {
+  const auto& type = expr.left->type;
+  const bool minimum = expr.op == Op::Min, maximum = expr.op == Op::Max;
+  const bool number = type == Type::Float64;
+  if (values.kind != Vector::Integers) return false;
+  if (!minimum && !maximum && expr.op != Op::Avg && !(expr.op == Op::Sum && number)) return false;
+  if (number) {
+    ReduceFloat<double>(values, count, selection, expr.op, state);
+    return true;
+  }
+  if (!(type.integer_bits() && type != Type::UInt64) && !(type == Type::Date32 && (minimum || maximum))) return false;
+  if (minimum || maximum) {
+    Extremes<int64_t>(values, count, selection, minimum ? &state : nullptr, maximum ? &state : nullptr);
+    return true;
+  }
+  Int128 total = 0;
+  const auto present = VisitPresent(values, count, selection, [&](uint64_t row) { total += LoadLane<int64_t>(values, row); });
+  if (wide) {
+    wide->Add(total);
+    state.count += present;
+  } else {
+    AddNarrowAverage(state, storage, type, total, present);
+  }
+  return true;
+}
+
 bool ConditionalSum(const BoundExpr& branch, std::span<const Column> input,
                     uint64_t begin, uint64_t count, Accumulator& state) {
   if (branch.op != Op::IfElse || branch.otherwise->op != Op::Literal ||
@@ -255,6 +285,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   if (!rows) return;
   if (plan.values.size() == 2 && AccumulateConditionalTotal(
       scratch, plan, input, begin, count, selection, state, decimals, Evaluate)) return;
+  const ReuseScope reuse(scratch, ReuseScope::Outputs(scratch), begin, count, selection);
   struct CachedColumnSum {
     std::size_t col;
     uint64_t sum;
@@ -375,9 +406,11 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
         KeepNumbers(expr, v, rows, selection, {}, &accumulator, 0, {&decimals[c], 0});
         continue;
       }
+      auto* wide = WideAggregate(expr) ? &decimals[c] : nullptr;
+      if (ReduceLanes(expr, v, count, selection, accumulator, wide, scratch.aggregate_storage)) continue;
+      if (AccumulateLanes(expr, v, rows, selection, {nullptr, &accumulator, 0, wide, 0, scratch.aggregate_storage})) continue;
       for (size_t r = 0; r < rows; ++r)
-        AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
-                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
+        AccumulateExtended(expr, v, selection ? (*selection)[r] : r, accumulator, wide, scratch.aggregate_storage);
       continue;
     }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {

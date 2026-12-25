@@ -131,16 +131,20 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {4, false};
     return Type::Date32;
   }
-  const bool legacy_time = field.__isset.converted_type &&
-                           field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
-  if (set.TIMESTAMP || legacy_time) {
+  const bool legacy_millis = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MILLIS;
+  const bool legacy_micros = field.__isset.converted_type && field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
+  if (set.TIMESTAMP || legacy_millis || legacy_micros) {
     const auto& stamp = logical.TIMESTAMP;
-    if ((field.__isset.converted_type && !legacy_time) ||
-        (field.__isset.logicalType && (!set.TIMESTAMP || !stamp.unit.__isset.MICROS ||
-                                     stamp.unit.__isset.MILLIS || stamp.unit.__isset.NANOS)))
-      Unsupported("expected Parquet TIMESTAMP(MICROS)");
+    const auto& unit = stamp.unit.__isset;
+    // The annotations of old files have no nanoseconds. If both kinds are there, they must agree.
+    const bool millis = set.TIMESTAMP ? unit.MILLIS : legacy_millis, micros = set.TIMESTAMP ? unit.MICROS : legacy_micros,
+               nanos = set.TIMESTAMP && unit.NANOS;
+    if (millis + micros + nanos != 1 || (field.__isset.logicalType && !set.TIMESTAMP) ||
+        (field.__isset.converted_type && !(legacy_millis && millis) && !(legacy_micros && micros)))
+      Unsupported("unsupported Parquet TIMESTAMP annotation");
     encoding = {8, false};
-    return !set.TIMESTAMP || stamp.isAdjustedToUTC ? Type::TimestampUtc() : Type::TimestampUs();
+    const bool utc = !set.TIMESTAMP || stamp.isAdjustedToUTC;
+    return Type::Timestamp(nanos ? TimeUnit::Nano : micros ? TimeUnit::Micro : TimeUnit::Milli, utc ? "UTC" : "");
   }
   Unsupported("unsupported Parquet INT64 annotation");
 }
@@ -737,6 +741,10 @@ void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
 }
 
 namespace {
+// The names of the fields that lead to a leaf, in the schema that was read. Not copies: many leaves can lie
+// below one long name.
+using WirePath = std::vector<std::string_view>;
+
 struct WireNode {
   const format::SchemaElement& field;
   size_t first_leaf;
@@ -744,8 +752,7 @@ struct WireNode {
 };
 
 WireNode ReadNode(std::span<const format::SchemaElement> schema, size_t& index,
-                  std::vector<size_t>& leaves, std::vector<std::vector<std::string>>& paths,
-                  std::vector<std::string>& path) {
+                  std::vector<size_t>& leaves, std::vector<WirePath>& paths, WirePath& path) {
   if (index >= schema.size() || path.size() > 64) Invalid("invalid Parquet schema nesting");
   const auto pos = index++;
   const auto& field = schema[pos];
@@ -824,7 +831,7 @@ struct LeafPlan {
   std::unordered_map<std::string_view, std::size_t> positions;
   std::vector<WireNode> roots;
   std::vector<size_t> leaves;
-  std::vector<std::vector<std::string>> paths;
+  std::vector<WirePath> paths;
   std::vector<std::size_t> selected;
   // For each leaf, its position among the leaves of the selected fields.
   std::vector<size_t> slots;
@@ -841,7 +848,7 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   const auto& root = plan->schema.front();
   if (root.__isset.type || !root.__isset.num_children || root.num_children < 0)
     Invalid("invalid Parquet schema root");
-  std::vector<std::string> path;
+  WirePath path;
   size_t pos = 1;
   for (int i = 0; i < root.num_children; ++i) {
     auto node = ReadNode(plan->schema, pos, plan->leaves, plan->paths, path);
@@ -1006,7 +1013,7 @@ class GroupDecoder {
   // over the same way.
   template <bool Keep>
   [[gnu::always_inline]] static void ReadChunk(In& in, Chunk& chunk, ChunkCheck& check,
-                                               const std::vector<std::string>* path) {
+                                               const WirePath* path) {
     bool has_offset = false;
     int16_t id = 0;
     for (auto type = in.Field(id); type != In::Stop; type = in.Field(id)) {
@@ -1041,7 +1048,7 @@ class GroupDecoder {
 
   template <bool Keep>
   [[gnu::always_inline]] static void ReadColumn(In& in, Chunk& chunk, ChunkCheck& check,
-                                                const std::vector<std::string>* path) {
+                                                const WirePath* path) {
     unsigned required = 0;
     int32_t physical = check.type;
     // One bit for each encoding below 32, and the highest for any other.
@@ -1439,7 +1446,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
     if (field.type.is_nested()) {
-      auto layout = ParquetSchema(Schema{{field}});
+      ParquetSchema layout(Schema{{field}}, ParquetSchema::Use::Read);
       for (size_t l = 0; l < layout.leaves.size(); ++l)
         nested.push_back({std::move(layout.leaves[l]), encodings[l]});
     }

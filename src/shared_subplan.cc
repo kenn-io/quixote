@@ -84,10 +84,13 @@ void SharedReader::Release() noexcept {
 }
 
 InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
-  std::optional<Table> retired, unread;
+  // Both are freed after the lock. `rows` keeps what this call reads: the last reader can take the
+  // table away while the rows are copied without the lock.
+  std::optional<Table> rows, unread;
   std::unique_lock lock(output->mutex);
   if (!output->table || output->finished || query.IsTerminal()) return result;
-  const auto& table = *output->table;
+  rows = output->table;
+  const auto& table = *rows;
   const auto batches = table.batches();
   if (coalesce && !packed) {
     auto budget = query.budget();
@@ -135,11 +138,7 @@ InvokeResult SharedResult::Publish(QueryState& query, InvokeResult result) {
     if (coalesce && next < batches.size()) return InvokeResult::Ready;
   }
   if (active) return InvokeResult::Waiting;
-  if (coalesce) {
-    auto combined = MakeTable(table.schema(), resource, std::move(*packed));
-    retired.swap(output->table);
-    output->table.emplace(std::move(combined));
-  }
+  if (coalesce) output->table = MakeTable(table.schema(), resource, std::move(*packed));
   packed.reset();
   if (readers.empty()) unread.swap(output->table);
   output->finished = true;
@@ -238,7 +237,7 @@ bool SourceReplay::Pull(QueryState& query, const std::shared_ptr<Input>& input, 
   lock.unlock();
   query.StartStreamRead([this, input, &query] {
     std::optional<Batch> next;
-    try { next = input->source->Next(); }
+    try { next = ReadSource(*input->source, query); }
     catch (const EngineError& error) {
       if (error.code() != ErrorCode::Cancelled || !Stopped()) throw;
     }
@@ -386,7 +385,7 @@ bool EvaluatesOnce(const QueryData& node) {
   return !node.right && OrderDependentStages(*node.plan) > OrderDependentStages(*node.left->plan);
 }
 
-QueryPlan BuildPlan(const QueryData&, size_t contexts,
+QueryPlan BuildPlan(const QueryData&, bool whole, size_t contexts,
                     const std::unordered_map<const QueryData*, std::shared_ptr<SharedResult>>& kept = {});
 
 class SharedPlanner {
@@ -425,18 +424,30 @@ class SharedPlanner {
   // evaluation could differ must be shared: its readers then see the same rows, and so
   // does every unshared node above it. A stream that feeds a union is the exception. Its
   // readers replay it batch by batch, which also serves an unbounded stream under a LIMIT.
-  JoinChild Build(bool optional, size_t contexts) {
+  // Where sharing is not `optional`, a query can stop early without it, or give its first rows
+  // sooner, or hold fewer of them. So each reader evaluates a node again there. But if every
+  // level of a query reads the one below twice, the work doubles with each of them. That ends
+  // at a node that is `kRepeated` in a row with several readers, one node inside the other, if
+  // one of them is sure to read it in full. Whatever comes of that, such as an error in its last row,
+  // then comes without sharing too. `whole` is whether the caller takes all rows of the query.
+  JoinChild Build(bool optional, bool whole, size_t contexts) {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
+    Read(uses_.at(order_.back()), 0, whole ? Sure::Values : Sure::Nothing);
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
       if (kept_.contains(&node)) continue;
+      if (use.reads > 1) ++use.repeated;
       const bool required = use.once && !(!node.left && use.streams_to_union);
       use.share = use.readers > 1 &&
           (required || (!use.probe && HasSharedWork(node) &&
-                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values))));
+                        (node.read_whole || (optional && !use.streams_to_union && use.needs_values) ||
+                         (use.repeated >= kRepeated && use.sure == Sure::Values))));
+      const bool in_full = use.share || use.sure != Sure::Nothing;
+      const size_t scope = use.runs ? use.scope : NewScope(use.scope);
+      size_t place = 0;  // of an input: left, right, or what a recursion keeps
       ForEachInput(node, [&](const QueryData& input) {
         auto& upstream = uses_.at(&input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
@@ -447,6 +458,13 @@ class SharedPlanner {
         const bool union_branch = node.right && node.input->set_op && node.input->set_op->kind == SetKind::UnionAll;
         if (union_branch || (use.streams_to_union && !use.share && (&input == node.left.get() || node.IsRecursion())))
           upstream.streams_to_union = true;
+        upstream.repeated = std::max(upstream.repeated, use.share ? size_t{0} : use.repeated);
+        ++upstream.reads;
+        // More than one row for `single_row` is an error, which ends the query.
+        const bool all = !StopsItsInput(node) && !node.plan->single_row && (in_full || ReadsAll(node, place));
+        Read(upstream, MayNotRun(node, place, in_full) ? NewScope(scope) : scope,
+             !all ? Sure::Nothing : NeedsValues(node, input) ? Sure::Values : Sure::Rows);
+        ++place;
       });
     }
     for (const auto* node : order_) {
@@ -490,7 +508,7 @@ class SharedPlanner {
           }
           kept.emplace(part.get(), std::move(rows));
         }
-        recursion->round = BuildPlan(*recursion->step, contexts, kept);
+        recursion->round = BuildPlan(*recursion->step, false, contexts, kept);
         result.input = std::make_shared<Input>(node->input->schema, std::move(recursion));
       } else if (node->left) {
         const auto& parent = uses_.at(node->left.get()).result;
@@ -516,12 +534,63 @@ class SharedPlanner {
   bool streaming_limit = false, has_repeated_node = false, has_recursion = false;
   std::vector<SharedProducer> producers;
  private:
+  // Do not lower this to share more. Several readers side by side cost a fixed number of evaluations,
+  // and only nodes inside each other make it grow with each level. A shared node has to hold its rows,
+  // which cannot go to disk, while evaluating it again may need next to no memory. With 8 in a row the
+  // query would evaluate the node 256 times, so it only holds many rows where it would take long
+  // without that. With 4, a query of 2 s failed with ten times the memory that it needs.
+  static constexpr size_t kRepeated = 8;
+  // All rows of a node, or also the values that it computes for them.
+  enum class Sure { Nothing, Rows, Values };
   struct Use {
     int readers = 0;
     bool needs_values = false, share = false, probe = false, streams_to_union = false;
     bool once = false;
+    // How many nodes read it, and how many nodes with several readers there are in a row, one
+    // inside the other, from the last shared one down to this one.
+    size_t reads = 0, repeated = 0;
+    // All readers are in `scope`. Whether one of them is sure to run when that does, and what one of
+    // those is sure to take in full.
+    size_t scope = SIZE_MAX;
+    bool runs = false;
+    Sure sure = Sure::Nothing;
     JoinChild result;
   };
+  // Whether a node that runs may end without a row of the input at this place. The left side of a join
+  // starts after the right one, and not at all if that is empty.
+  static bool MayNotRun(const QueryData& node, size_t place, bool in_full) {
+    if (node.IsRecursion()) return place > 0;
+    if (!node.right) return node.plan->row_limit && !*node.plan->row_limit;
+    if (node.input->join) return place == 0;
+    return node.input->set_op->kind == SetKind::UnionAll && place == 1 && !in_full;
+  }
+  // Whether a node takes all rows of the input at this place before it gives one.
+  static bool ReadsAll(const QueryData& node, size_t place) {
+    if (node.IsRecursion()) return place > 0;
+    if (node.right) return node.input->join ? place == 1 : node.input->set_op->kind != SetKind::UnionAll;
+    // With keys, a LIMIT above can stop a grouping as soon as it has enough groups.
+    const auto collects = [](const BoundPlan& plan) { return (plan.aggregate && plan.keys.empty()) || !plan.order.empty(); };
+    return collects(*node.plan) && !collects(*node.left->plan);
+  }
+  // A scope is a part of the query that may not run, inside another. The query itself has number 0.
+  size_t NewScope(size_t outer) {
+    outer_scopes_.push_back(outer);
+    return outer_scopes_.size() - 1;
+  }
+  // Notes a reader in `scope`. Only what the readers in the scope around all of them do is sure.
+  void Read(Use& use, size_t scope, Sure sure) const {
+    auto common = scope;
+    for (auto other = use.scope == SIZE_MAX ? scope : use.scope; common != other;)
+      (common > other ? common : other) = outer_scopes_[std::max(common, other)];
+    if (common != std::exchange(use.scope, common)) {
+      use.runs = false;
+      use.sure = Sure::Nothing;
+    }
+    if (scope != common) return;
+    use.runs = true;
+    use.sure = std::max(use.sure, sure);
+  }
+  std::vector<size_t> outer_scopes_{0};
   const Kept& kept_;
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;
@@ -590,14 +659,14 @@ class PlanCopy {
   std::unordered_map<const SharedResult*, std::shared_ptr<SharedResult>> results_;
 };
 
-QueryPlan BuildPlan(const QueryData& data, size_t contexts, const SharedPlanner::Kept& kept) {
+QueryPlan BuildPlan(const QueryData& data, bool whole, size_t contexts, const SharedPlanner::Kept& kept) {
   // A union drives one branch at a time. Its repeated one-shot inputs replay
   // on demand, including when the first branch is an unbounded stream.
   if (data.input->join || data.input->set_op || data.input->iterate || !kept.empty()) {
     SharedPlanner planner(kept);
     planner.Visit(data);
     if (planner.has_repeated_node || planner.has_recursion || !kept.empty()) {
-      auto built = planner.Build(data.input->join && !planner.streaming_limit, contexts);
+      auto built = planner.Build(data.input->join && !planner.streaming_limit, whole, contexts);
       if (!planner.producers.empty() || planner.has_recursion || !kept.empty())
         return {std::move(built), std::move(planner.producers)};
     }
@@ -619,7 +688,7 @@ const HostFunction* HostFunctionIn(const QueryData& step) {
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
   const bool spill_enabled = RuntimeAccess::Ledger(data.binding)->spill != nullptr;
-  auto [root, producers] = BuildPlan(data, contexts);
+  auto [root, producers] = BuildPlan(data, collect, contexts);
   PruneColumns(root, producers);
   return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts,
                       limit, producers, spill_enabled);

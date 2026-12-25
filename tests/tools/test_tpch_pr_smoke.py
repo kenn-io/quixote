@@ -384,6 +384,8 @@ def test_is_docs_only_and_harness_touch_classification() -> None:
     assert pr_smoke.is_non_engine_only(["docs/user/sql.md", "tests/tools/test_foo.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/clickbench/benchdb_runner.py", "tests/tools/test_clickbench_benchdb_runner.py"]) is True
     assert pr_smoke.is_non_engine_only(["benchmarks/tpch/pr_smoke.py", "examples/basic.py", "scripts/workspace.py"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/whole_set.py", "benchmarks/query_probe.cc", "benchmarks/CMakeLists.txt", "docs/benchmarking.md"]) is True
+    assert pr_smoke.is_non_engine_only(["benchmarks/whole_set.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only([]) is False
     assert pr_smoke.is_non_engine_only(["tests/python/test_sql.py", "src/sql/planner.cc"]) is False
     assert pr_smoke.is_non_engine_only(["CMakeLists.txt"]) is False
@@ -446,6 +448,9 @@ def test_eligibility_invalidates_cached_decision_when_base_ref_changes() -> None
     pr_rel = _make_pr(head_sha="sha1", base_ref="release-0.2")
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2000.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (False, "settling")
+    # It waits for a result for that branch since then, also if a push follows.
+    _, _, pushed = pr_smoke.evaluate_pr_eligibility(_make_pr(head_sha="sha2", base_ref="release-0.2"), rec, now=2100.0)
+    assert pushed is not None and pushed.waiting_since == 2000.0
     ok, reason, rec = pr_smoke.evaluate_pr_eligibility(pr_rel, rec, now=2300.0, settle_seconds=300, cooldown_seconds=1800)
     assert (ok, reason) == (True, "eligible")
 
@@ -1393,6 +1398,24 @@ def test_a_total_that_moved_is_judged_by_the_mean_over_builds(
     assert "base and head were each built 4 times with their code at other addresses" in comment
     # The log says what all others wait for.
     assert "aaaaaaaa: TPC-H (total 4.0% slower) moved; pair of builds 2 of 4\n" in capsys.readouterr().out
+
+
+def test_no_round_pays_for_files_that_the_other_suite_pushed_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The files of one suite fit into memory, so a run after one of the other suite reads its own from the disk.
+    in_memory = ["clickbench"]
+
+    def ms(suite: str, side: str, shift: int) -> dict[str, float]:
+        reads, in_memory[0] = suite != in_memory[0], suite
+        # The first build of head is 4% slower, so further builds have to settle it.
+        return {"Q00": 1500.0 if reads else 1040.0 if (side, shift) == ("head", 0) else 1000.0}
+
+    bench = _Bench(tmp_path, monkeypatch, ms)
+    result = bench.compare(preheat_queries="0", clickbench_data_dir=bench.dirs["clickbench"], clickbench_rounds=2, clickbench_queries="0")
+    assert [side for suite, side, shift, _ in bench.runs if suite == "clickbench" and not shift] == ["base", "base", "head", "head", "base"]
+    assert bench.builds == ALL_BUILDS and result.clickbench is not None
+    for suite in (result, result.clickbench):
+        assert (suite.base_build_totals_ms, suite.head_build_totals_ms) == ([1000.0] * 4, [1040.0] + [1000.0] * 3)
+        assert suite.status == "no_regression"
 
 
 def test_a_total_that_is_slower_in_every_build_stays_slower(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

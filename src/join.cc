@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "join.h"
+#include "partitioned_keys.h"
 #include "nested.h"
 #include "nested_copy.h"
 #include "join_lookup.h"
+#include "range_publisher.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "group_hash.h"
@@ -215,22 +217,28 @@ uint64_t MixKey(uint64_t hash, uint64_t value) {
   return Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + value);
 }
 
-uint64_t JoinHash(std::span<const Column> columns, const Schema& schema,
-                  const std::vector<size_t>& keys, uint32_t row, uint8_t& valid) {
+// `key(k)` is the column of the key k, and `type(k)` its type.
+template <class Key, class KeyType>
+uint64_t HashJoinKeys(size_t keys, uint32_t row, uint8_t& valid, Key key, KeyType type) {
   uint64_t hash = 0;
   valid = true;
-  for (auto key : keys) {
-    const auto& col = columns[key];
+  for (size_t k = 0; k < keys; ++k) {
+    const Column& col = key(k);
     if (!Valid(col, row)) { valid = false; break; }
-    const auto& type = schema.fields[key].type;
-    const UInt128 value = type.has_byte_offsets()
+    const Type& t = type(k);
+    const UInt128 value = t.has_byte_offsets()
         ? HashText(*StringAt(col, row))
-        : static_cast<UInt128>(KeyValue(type, col, row));
+        : static_cast<UInt128>(KeyValue(t, col, row));
     hash = MixKey(hash, static_cast<uint64_t>(value));
-    if (type.id() == TypeId::Decimal128)
+    if (t.id() == TypeId::Decimal128)
       hash = Mix(hash + static_cast<uint64_t>(value >> 64));
   }
   return hash;
+}
+uint64_t JoinHash(std::span<const Column> columns, const Schema& schema,
+                  const std::vector<size_t>& keys, uint32_t row, uint8_t& valid) {
+  return HashJoinKeys(keys.size(), row, valid, [&](size_t k) -> const Column& { return columns[keys[k]]; },
+                      [&](size_t k) -> const Type& { return schema.fields[keys[k]].type; });
 }
 
 struct IntegerLanes {
@@ -282,7 +290,9 @@ class BuildRows {
   }
 
   uint32_t size() const { return size_; }
+  size_t batches() const { return starts_.size(); }
   uint32_t start(uint32_t batch) const { return starts_[batch]; }
+  uint32_t count(size_t batch) const { return (batch + 1 < starts_.size() ? starts_[batch + 1] : size_) - starts_[batch]; }
 
  private:
   static constexpr uint32_t kPage = 64;
@@ -290,7 +300,6 @@ class BuildRows {
   std::pmr::vector<uint32_t> starts_;
   std::pmr::vector<Row> pages_;
 };
-struct Chain { uint32_t first, last; };
 struct Pair { uint32_t left, right; };
 
 // Each partition owns its SwissTable and the duplicate links for keys in its
@@ -329,81 +338,6 @@ bool ConsecutiveKeys(const Batch& batch, size_t key, int64_t low, QueryState& qu
   }
   return true;
 }
-
-template <class T>
-class RawArray {
-  static_assert(std::is_trivially_copyable_v<T>);
- public:
-  explicit RawArray(std::pmr::memory_resource* r) noexcept : resource_(r) {}
-  RawArray(const RawArray&) = delete;
-  RawArray& operator=(const RawArray&) = delete;
-  RawArray(RawArray&& other) noexcept
-      : resource_(other.resource_), data_(std::exchange(other.data_, nullptr)),
-        size_(std::exchange(other.size_, 0)), capacity_(std::exchange(other.capacity_, 0)) {}
-  RawArray& operator=(RawArray&& other) noexcept {
-    if (this == &other) return *this;
-    Release();
-    resource_ = other.resource_;
-    data_ = std::exchange(other.data_, nullptr);
-    size_ = std::exchange(other.size_, 0);
-    capacity_ = std::exchange(other.capacity_, 0);
-    return *this;
-  }
-  ~RawArray() { Release(); }
-
-  std::pmr::memory_resource* resource() const noexcept { return resource_; }
-  T* data() noexcept { return data_; }
-  const T* data() const noexcept { return data_; }
-  size_t size() const noexcept { return size_; }
-  bool empty() const noexcept { return size_ == 0; }
-  T* begin() noexcept { return data_; }
-  T* end() noexcept { return data_ + size_; }
-  const T* begin() const noexcept { return data_; }
-  const T* end() const noexcept { return data_ + size_; }
-  T& operator[](size_t i) noexcept { return data_[i]; }
-  const T& operator[](size_t i) const noexcept { return data_[i]; }
-  T& back() noexcept { return data_[size_ - 1]; }
-  const T& back() const noexcept { return data_[size_ - 1]; }
-
-  void reserve(size_t n) {
-    if (n <= capacity_) return;
-    auto* next = static_cast<T*>(resource_->allocate(n * sizeof(T), alignof(T)));
-    if (size_) std::memcpy(next, data_, size_ * sizeof(T));
-    if (data_) resource_->deallocate(data_, capacity_ * sizeof(T), alignof(T));
-    data_ = next;
-    capacity_ = n;
-  }
-  void resize_uninitialized(size_t n) {
-    if (n > capacity_) reserve(n);
-    size_ = n;
-  }
-  void resize(size_t n) {
-    const auto old = size_;
-    if (n > capacity_) reserve(capacity_ ? std::max(n, capacity_ * 2) : n);
-    size_ = n;
-    if (n > old) std::memset(data_ + old, 0, (n - old) * sizeof(T));
-  }
-  void resize(size_t n, T value) {
-    const auto old = size_;
-    if (n > capacity_) reserve(capacity_ ? std::max(n, capacity_ * 2) : n);
-    size_ = n;
-    if (n > old) std::fill_n(data_ + old, n - old, value);
-  }
-  void push_back(T value) {
-    if (size_ == capacity_) reserve(capacity_ ? capacity_ * 2 : 64);
-    data_[size_++] = value;
-  }
-
-  void Release() noexcept {
-    if (data_) resource_->deallocate(data_, capacity_ * sizeof(T), alignof(T));
-    data_ = nullptr;
-    size_ = capacity_ = 0;
-  }
- private:
-  std::pmr::memory_resource* resource_;
-  T* data_ = nullptr;
-  size_t size_ = 0, capacity_ = 0;
-};
 
 class IntegerIndex {
   struct Chunk { uint32_t start, count; KeyRange range; };
@@ -1285,7 +1219,7 @@ class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
       : integer_(plan, r), plan_(plan), batches_(r), views_(r), widths_(r), key_columns_(r),
-        rows_(r), next_(r), chains_(r), index_(r), keyless_(plan.right_keys.empty()),
+        rows_(r), next_(r), chains_(r), index_(r), task_batches_(r), keyless_(plan.right_keys.empty()),
         parallel_filters_(r), filter_zero_tasks_(r), filter_insert_tasks_(r), filter_insert_distinct_(r) {}
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
@@ -1315,10 +1249,12 @@ class BuildStore {
     return true;
   }
 
+  // With `defer_keys` the keys go into the index later: for integers by Extract, for others by the tasks of
+  // PartitionedKeys or by InsertStaged.
   void Append(Batch batch, Lookup& scratch, QueryState& query, bool defer_keys = false) {
     if (!batch.num_rows()) return;
-    const bool keys_only = !integer_.enabled && integer_.membership();
-    const auto batch_count = keys_only ? key_columns_.size() / plan_.right_keys.size() : batches_.size();
+    const bool keys_only = KeysOnly();
+    const auto batch_count = rows_.batches();
     if (batch.num_rows() > missing - rows_.size() || batch_count >= missing)
       throw EngineError(ErrorCode::ResourceLimit, "right join input has too many rows or batches");
     const auto base = static_cast<uint32_t>(rows_.size());
@@ -1326,21 +1262,6 @@ class BuildStore {
       if (!defer_keys) integer_.Append(batch, plan_.right_keys, base, scratch, query);
       if (integer_.membership()) return;
     }
-    // Imported buffers normally remain caller-owned. Retain variable-width build
-    // keys inside the working budget, reusing keys produced by this query.
-    std::pmr::vector<Column> owned(batches_.get_allocator().resource());
-    const auto budget = query.budget();
-    for (auto key : plan_.right_keys) {
-      if (!batch.schema().fields[key].type.has_byte_offsets()) continue;
-      const auto& col = owned.empty() ? Columns(batch)[key] : owned[key];
-      if (col.values.ChargedTo(*budget) && col.offsets.ChargedTo(*budget) &&
-          col.validity.ChargedTo(*budget)) continue;
-      if (owned.empty()) owned.assign(Columns(batch).begin(), Columns(batch).end());
-      owned[key] = col.validity.size()
-          ? MakeStrings(budget, batch.num_rows(), col.offset_width, [&](size_t row) { return StringAt(col, row); })
-          : CopyStringRun(budget, col, 0, batch.num_rows());
-    }
-    if (!owned.empty()) batch = MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
     if (keys_only) {
       for (auto key : plan_.right_keys) key_columns_.push_back(Columns(batch)[key]);
       if (SingleStringKey()) views_.emplace_back(key_columns_.back());
@@ -1356,35 +1277,31 @@ class BuildStore {
       }
     }
     rows_.Append(static_cast<uint32_t>(batch.num_rows()));
-    if (integer_.enabled || keyless_) return;
-    if (!keys_only) next_.resize(rows_.size(), missing);
-    for (uint64_t offset = 0; offset < batch.num_rows(); offset += kLookup) {
-      const auto start = static_cast<uint32_t>(offset);
-      if (query.IsTerminal()) return;
-      const auto count = std::min<uint32_t>(kLookup, batch.num_rows() - start);
-      KeyBatch keys{*this, batch, plan_.right_keys, start, base + start, &chains_};
-      Find(keys, count, scratch);
-      uint32_t absent = 0;
-      for (uint32_t i = 0; i < count; ++i)
-        if (scratch.valid[i] && !swiss_util::GetBit(scratch.matches.data(), i))
-          scratch.absent[absent++] = i;
-      index_.map_new_keys(absent, scratch.absent.data(), scratch.hashes.data(), scratch.groups.data(),
-          &scratch.workspace, Compare, [](int n, const uint16_t* selection, void* opaque) {
-            auto& keys = *static_cast<KeyBatch*>(opaque);
-            for (int j = 0; j < n; ++j)
-              keys.new_groups->push_back({keys.base + selection[j], missing});
-          }, &keys);
-      // The first row already identifies a complete key for a membership
-      // test. Only joins that enumerate matches need duplicate links.
-      if (keys_only) continue;
-      for (uint32_t i = 0; i < count; ++i) {
-        if (!scratch.valid[i]) continue;
-        auto& chain = chains_[scratch.groups[i]];
-        const auto row = base + start + i;
-        if (chain.last == missing) chain.first = row;
-        else next_[chain.last] = row;
-        chain.last = row;
-      }
+    if (HasHashedKeys() && defer_keys && (staged_ || !base)) {
+      staged_ = true;
+      staged_bytes_ += batch.num_rows() * PartLimits().bytes_per_row;
+      for (size_t k = 0; k < plan_.right_keys.size(); ++k)
+        if (const auto& col = BuildKey(batch_count, k); KeyType(k).has_byte_offsets())
+          staged_bytes_ += StringOffset(col, col.offset + batch.num_rows()) - StringOffset(col, col.offset);
+      // With less memory the rows go into the index as they come. The other side of the join could begin to read
+      // while rows wait here, and that would need more than such a query has.
+      if (!RoomForParts(query)) InsertStaged(scratch, query);
+      return;
+    }
+    OwnKeys(batch_count, query);
+    if (HasHashedKeys()) Insert(batch_count, scratch, query);
+  }
+
+  // Whether the keys are neither one or two integers nor none at all.
+  bool HasHashedKeys() const { return !integer_.enabled && !keyless_; }
+
+  // Puts the rows into the index that Append has left out, unless tasks of several contexts do that.
+  void InsertStaged(Lookup& scratch, QueryState& query) {
+    if (!staged_ || partitioned_) return;
+    staged_ = false;
+    for (size_t batch = 0; batch < rows_.batches() && !query.IsTerminal(); ++batch) {
+      OwnKeys(batch, query);
+      Insert(batch, scratch, query);
     }
   }
 
@@ -1397,7 +1314,7 @@ class BuildStore {
       integer_.Probe(batch, plan_.left_keys, start, count, scratch);
       return;
     }
-    KeyBatch keys{*this, batch, plan_.left_keys, start};
+    KeyBatch keys{*this, Columns(batch), plan_.left_keys.data(), start};
     Find(keys, count, scratch);
     for (uint32_t i = 0; i < count; ++i)
       scratch.groups[i] = scratch.valid[i] && swiss_util::GetBit(scratch.matches.data(), i)
@@ -1776,22 +1693,50 @@ class BuildStore {
   }
 
   bool CanDeferIntegerKeys() const { return integer_.enabled && !integer_.membership(); }
+  bool staged() const { return staged_; }
   size_t PrepareExtract(size_t contexts, QueryState& query) {
+    if (HasHashedKeys()) return PreparePartitions(contexts, query);
     return integer_.PrepareExtract(batches_, plan_.right_keys, rows_, contexts, query);
   }
   void Extract(size_t task, Lookup& s, QueryState& query) {
-    integer_.Extract(task, batches_, plan_.right_keys, rows_, s, query);
+    if (partitioned_) TryPartitioned([&] { SortKeys(task, s, query); });
+    else integer_.Extract(task, batches_, plan_.right_keys, rows_, s, query);
   }
-  void FinishExtract() { integer_.FinishExtract(); }
+  void FinishExtract() {
+    if (partitioned_) DropFailedPartitions();
+    else integer_.FinishExtract();
+  }
   void FinishBuild() { integer_.FinishBuild(next_); }
 
   size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
+    if (partitioned_) return partitioned_->parts();
     const auto partitions = integer_.Prepare(contexts, filters, query, next_);
     if (partitions && integer_.needs_partition_links()) next_.resize(rows_.size(), missing);
     return partitions;
   }
   void Build(size_t partition, Lookup& s, QueryState& query) {
-    integer_.Build(partition, s, next_, query);
+    if (!partitioned_) return integer_.Build(partition, s, next_, query);
+    TryPartitioned([&] {
+      partitioned_->Build(partition, s, KeysOnly() ? nullptr : next_.data(),
+                          [&](uint32_t a, uint32_t b) { return SameKeys(rows_[a], rows_[b]); },
+                          [&] { return query.IsTerminal(); });
+    });
+  }
+  // The number of tasks that put the tables of all parts into one. None if one thread has to insert the rows.
+  size_t PrepareMerge() {
+    if (partitioned_) TryPartitioned([&] { partitioned_->BeginMerge(index_, chains_); });
+    DropFailedPartitions();
+    return partitioned_ ? partitioned_->parts() : 0;
+  }
+  void Merge(size_t partition) {
+    TryPartitioned([&] { partitioned_->Merge(partition, index_, chains_); });
+  }
+  void FinishMerge() {
+    DropFailedPartitions();
+    if (!partitioned_) return;
+    partitioned_->FinishMerge(index_);
+    partitioned_.reset();
+    staged_ = false;
   }
 
   size_t row_count() const { return rows_.size(); }
@@ -2059,75 +2004,251 @@ class BuildStore {
         plan_.right.plan->schema.fields[plan_.right_keys.front()].type.has_byte_offsets();
   }
 
+  // A membership join without a filter keeps no more than its keys.
+  bool KeysOnly() const { return !integer_.enabled && integer_.membership(); }
+  const Type& KeyType(size_t key) const { return plan_.right.plan->schema.fields[plan_.right_keys[key]].type; }
+  // The column of a key in a batch of the build side.
+  const Column& BuildKey(size_t batch, size_t key) const {
+    return key_columns_.empty() ? Columns(batches_[batch])[plan_.right_keys[key]] :
+        key_columns_[batch * plan_.right_keys.size() + key];
+  }
+  const PayloadView& BuildText(size_t batch) const {
+    return key_columns_.empty() ? views_[batch * plan_.right.plan->schema.fields.size() + plan_.right_keys.front()] :
+        views_[batch];
+  }
+
+  // Imported buffers normally remain caller-owned. Retain variable-width build keys inside the working budget,
+  // reusing keys produced by this query.
+  void OwnKeys(size_t batch, QueryState& query) {
+    const auto budget = query.budget();
+    std::pmr::vector<Column> owned(batches_.get_allocator().resource());
+    const auto rows = rows_.count(batch);
+    for (size_t k = 0; k < plan_.right_keys.size(); ++k) {
+      if (!KeyType(k).has_byte_offsets()) continue;
+      const auto c = plan_.right_keys[k];
+      if (!key_columns_.empty()) {
+        // One column can be a key more than once.
+        const auto same = std::ranges::find(plan_.right_keys, c) - plan_.right_keys.begin();
+        if (same < static_cast<ptrdiff_t>(k)) {
+          key_columns_[batch * plan_.right_keys.size() + k] = BuildKey(batch, same);
+          continue;
+        }
+      }
+      const auto& col = owned.empty() ? BuildKey(batch, k) : owned[c];
+      if (col.values.ChargedTo(*budget) && col.offsets.ChargedTo(*budget) && col.validity.ChargedTo(*budget)) continue;
+      auto copy = col.validity.size()
+          ? MakeStrings(budget, rows, col.offset_width, [&](size_t row) { return StringAt(col, row); })
+          : CopyStringRun(budget, col, 0, rows);
+      if (!key_columns_.empty()) {
+        auto& kept = key_columns_[batch * plan_.right_keys.size() + k];
+        kept = std::move(copy);
+        if (SingleStringKey()) views_[batch] = PayloadView(kept);
+        continue;
+      }
+      const auto columns = Columns(batches_[batch]);
+      if (owned.empty()) owned.assign(columns.begin(), columns.end());
+      owned[c] = std::move(copy);
+    }
+    if (owned.empty()) return;
+    batches_[batch] = MakeSinkBatch(budget, batches_[batch].schema(), rows, owned);
+    for (const auto c : plan_.right_keys)
+      views_[batch * owned.size() + c] = PayloadView(Columns(batches_[batch])[c]);
+  }
+
+  // Rows of one input, the build side or the probe side, that are looked up in the index.
   struct KeyBatch {
     const BuildStore& store;
-    const Batch& input;
-    const std::vector<std::size_t>& keys;
+    std::span<const Column> columns;
+    const size_t* keys;  // the column of each key, or null if they are the only columns
     uint32_t start, base = 0;
-    std::pmr::vector<Chain>* new_groups = nullptr;
+    RawArray<Chain>* new_groups = nullptr;
+    const Column& key(size_t k) const { return columns[keys ? keys[k] : k]; }
   };
+  KeyBatch BuildBatch(size_t batch, uint32_t start) {
+    const auto keys = plan_.right_keys.size();
+    if (key_columns_.empty())
+      return {*this, Columns(batches_[batch]), plan_.right_keys.data(), start, rows_.start(batch) + start, &chains_};
+    return {*this, std::span(key_columns_).subspan(batch * keys, keys), nullptr, start, rows_.start(batch) + start, &chains_};
+  }
+
+  void Insert(size_t batch, Lookup& scratch, QueryState& query) {
+    const auto rows = rows_.count(batch), base = rows_.start(batch);
+    const bool keys_only = KeysOnly();
+    if (!keys_only) next_.resize(base + rows, missing);
+    for (uint32_t start = 0; start < rows;) {
+      if (query.IsTerminal()) return;
+      const auto count = std::min(kLookup, rows - start);
+      auto keys = BuildBatch(batch, start);
+      Find(keys, count, scratch);
+      uint32_t absent = 0;
+      for (uint32_t i = 0; i < count; ++i)
+        if (scratch.valid[i] && !swiss_util::GetBit(scratch.matches.data(), i))
+          scratch.absent[absent++] = i;
+      index_.map_new_keys(absent, scratch.absent.data(), scratch.hashes.data(), scratch.groups.data(),
+          &scratch.workspace, Compare, [](int n, const uint16_t* selection, void* opaque) {
+            auto& keys = *static_cast<KeyBatch*>(opaque);
+            for (int j = 0; j < n; ++j)
+              keys.new_groups->push_back({keys.base + selection[j], missing});
+          }, &keys);
+      // The first row already identifies a complete key for a membership
+      // test. Only joins that enumerate matches need duplicate links.
+      for (uint32_t i = 0; !keys_only && i < count; ++i) {
+        if (!scratch.valid[i]) continue;
+        auto& chain = chains_[scratch.groups[i]];
+        const auto row = base + start + i;
+        if (chain.last != missing) next_[chain.last] = row;
+        chain.last = row;
+      }
+      start += count;
+    }
+  }
+
   static void Compare(int n, const uint16_t* selection, const uint32_t* groups,
                       uint32_t* mismatches, uint16_t* out, void* opaque) {
     const auto& keys = *static_cast<KeyBatch*>(opaque);
     const auto& store = keys.store;
-    *mismatches = 0;
+    uint32_t missed = 0;
     if (store.SingleStringKey()) {
-      // Every indexed key is non-null. A membership build retains just
-      // that column, while other joins retain the whole build batch.
-      const PayloadView probe(Columns(keys.input)[keys.keys.front()]);
-      const auto width = store.key_columns_.empty() ? store.plan_.right.plan->schema.fields.size() : 1;
-      const auto key = store.key_columns_.empty() ? store.plan_.right_keys.front() : 0;
+      const PayloadView probe(keys.key(0));
       for (int i = 0; i < n; ++i) {
         const uint16_t lane = selection ? selection[i] : i;
         const auto row = keys.start + lane;
         const auto ref = store.rows_[store.chains_[groups[lane]].first];
-        const auto& build = store.views_[size_t(ref.batch) * width + key];
-        if (!probe.Valid(row) || probe.NonNullString(row) != build.NonNullString(ref.offset))
-          out[(*mismatches)++] = lane;
+        // Every indexed key is non-null.
+        if (!probe.Valid(row) || probe.NonNullString(row) != store.BuildText(ref.batch).NonNullString(ref.offset))
+          out[missed++] = lane;
+      }
+    } else {
+      for (int i = 0; i < n; ++i) {
+        const uint16_t lane = selection ? selection[i] : i;
+        const auto ref = store.rows_[store.chains_[groups[lane]].first];
+        if (!store.SameKeys([&](size_t k) -> const Column& { return keys.key(k); }, keys.start + lane, ref))
+          out[missed++] = lane;
+      }
+    }
+    *mismatches = missed;
+  }
+  // Whether a row has the keys of a build row, in which none is null.
+  template <class Key>
+  bool SameKeys(Key key, uint32_t row, Row build) const {
+    for (size_t k = 0; k < plan_.right_keys.size(); ++k) {
+      const Column& a = key(k);
+      const Column& b = BuildKey(build.batch, k);
+      const auto& type = KeyType(k);
+      if (!Valid(a, row) || (type.has_byte_offsets() ? StringAt(a, row) != StringAt(b, build.offset) :
+                             KeyValue(type, a, row) != KeyValue(type, b, build.offset))) return false;
+    }
+    return true;
+  }
+  bool SameKeys(Row a, Row b) const {
+    if (SingleStringKey())
+      return BuildText(a.batch).NonNullString(a.offset) == BuildText(b.batch).NonNullString(b.offset);
+    return SameKeys([&](size_t k) -> const Column& { return BuildKey(a.batch, k); }, a.offset, b);
+  }
+
+  // The hash of each row, zero if a key is null.
+  void HashRows(const KeyBatch& input, uint32_t count, uint32_t* hashes, uint8_t* valid) const {
+    const auto finish = [](uint64_t hash) { return std::max<uint32_t>(static_cast<uint32_t>(hash), 1); };
+    if (SingleStringKey()) {
+      const PayloadView key(input.key(0));
+      for (uint32_t i = 0; i < count; ++i) {
+        valid[i] = key.Valid(input.start + i);
+        hashes[i] = valid[i] ? finish(MixKey(0, HashText(key.NonNullString(input.start + i)))) : 0;
       }
       return;
     }
-    const auto columns = Columns(keys.input);
-    const auto& fields = keys.input.schema().fields;
-    for (int i = 0; i < n; ++i) {
-      const uint16_t lane = selection ? selection[i] : i;
-      const auto& ref = store.rows_[store.chains_[groups[lane]].first];
-      for (std::size_t k = 0; k < keys.keys.size(); ++k) {
-        const auto c = keys.keys[k];
-        const auto& a = columns[c];
-        const auto& b = store.key_columns_.empty() ?
-            Columns(store.batches_[ref.batch])[store.plan_.right_keys[k]] :
-            store.key_columns_[size_t(ref.batch) * keys.keys.size() + k];
-        const auto& type = fields[c].type;
-        if (!Valid(a, keys.start + lane) ||
-            (type.has_byte_offsets() ? StringAt(a, keys.start + lane) != StringAt(b, ref.offset) :
-             KeyValue(type, a, keys.start + lane) != KeyValue(type, b, ref.offset))) {
-          out[(*mismatches)++] = lane;
-          break;
-        }
-      }
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto hash = HashJoinKeys(plan_.right_keys.size(), input.start + i, valid[i],
+          [&](size_t k) -> const Column& { return input.key(k); }, [&](size_t k) -> const Type& { return KeyType(k); });
+      hashes[i] = valid[i] ? finish(hash) : 0;
     }
   }
   void Find(KeyBatch& input, uint32_t count, Lookup& s) const {
-    const auto columns = Columns(input.input);
-    const auto& schema = input.input.schema();
-    const auto start = input.start;
-    if (SingleStringKey()) {
-      const PayloadView key(columns[input.keys.front()]);
-      for (uint32_t i = 0; i < count; ++i) {
-        s.valid[i] = key.Valid(start + i);
-        s.hashes[i] = s.valid[i] ? static_cast<uint32_t>(MixKey(0, HashText(key.NonNullString(start + i)))) : 0;
-      }
-    } else {
-      for (uint32_t i = 0; i < count; ++i) {
-        const auto hash = JoinHash(columns, schema, input.keys, start + i, s.valid[i]);
-        s.hashes[i] = static_cast<uint32_t>(hash);
-      }
-    }
+    HashRows(input, count, s.hashes.data(), s.valid.data());
     index_.prefetch_blocks(count, s.hashes.data());
     index_.early_filter(count, s.hashes.data(), s.matches.data(), s.slots.data());
     index_.find(count, s.hashes.data(), s.matches.data(), s.slots.data(), s.groups.data(),
                 &s.workspace, Compare, &input);
+  }
+
+  // Whether there is plenty of memory for the staged rows, which can need more than in the finished index while
+  // their parts are built and merged.
+  bool RoomForParts(const QueryState& query) const {
+    return staged_bytes_ <= query.budget()->state()->Available() / 2;
+  }
+
+  // Divides the staged rows between the contexts, if that is worth it.
+  size_t PreparePartitions(size_t contexts, QueryState& query) {
+    // One key can have most of the rows, and its part takes longer than others. With several parts for each context,
+    // the rest finds other work meanwhile. Small parts also fit into the caches.
+    constexpr size_t kPartsPerContext = 4, kMostParts = 1024;
+    const uint32_t rows = rows_.size(), rows_per_part = PartLimits().rows_per_part;
+    if (!staged_ || contexts < 2 || rows / 2 < rows_per_part || !RoomForParts(query)) return 0;
+    const auto parts = std::bit_ceil(static_cast<uint32_t>(std::min<size_t>({rows / rows_per_part, contexts * kPartsPerContext, kMostParts})));
+    // Each part goes through the rows of all tasks, so there should not be too many.
+    const auto rows_per_task = std::max<size_t>(2 * rows_per_part, rows / (8 * contexts));
+    TryPartitioned([&] {
+      std::pmr::vector<uint32_t> ends(batches_.get_allocator().resource());
+      task_batches_.clear();
+      for (size_t batch = 0; batch < rows_.batches(); ++batch) {
+        const auto end = rows_.start(batch) + rows_.count(batch);
+        if (ends.empty() || end - (ends.size() > 1 ? ends[ends.size() - 2] : 0) > rows_per_task) {
+          ends.push_back(end);
+          task_batches_.push_back(batch);
+        } else {
+          ends.back() = end;
+        }
+      }
+      partitioned_.emplace(batches_.get_allocator().resource());
+      if (!KeysOnly()) next_.resize_uninitialized(rows);
+      partitioned_->Begin(ends, std::countr_zero(parts));
+    });
+    DropFailedPartitions();
+    return partitioned_ ? partitioned_->ranges() : 0;
+  }
+
+  void SortKeys(size_t task, Lookup& s, QueryState& query) {
+    const size_t end = task + 1 < task_batches_.size() ? task_batches_[task + 1] : rows_.batches();
+    const auto first = rows_.start(task_batches_[task]);
+    RawArray<uint32_t> hashes(batches_.get_allocator().resource());
+    hashes.resize_uninitialized(rows_.start(end - 1) + rows_.count(end - 1) - first);
+    if (!KeysOnly()) std::fill_n(next_.data() + first, hashes.size(), missing);
+    for (size_t batch = task_batches_[task]; batch < end; ++batch) {
+      OwnKeys(batch, query);
+      const auto rows = rows_.count(batch);
+      for (uint32_t start = 0; start < rows; start += kLookup) {
+        if (query.IsTerminal()) return;
+        const auto keys = BuildBatch(batch, start);
+        HashRows(keys, std::min(kLookup, rows - start), hashes.data() + (keys.base - first), s.valid.data());
+      }
+    }
+    partitioned_->Sort(task, hashes);
+  }
+
+  // Another part of the query can take the memory that was free before. Then all tasks end soon, and one thread
+  // inserts the rows, which needs less.
+  template <class Work>
+  void TryPartitioned(Work work) {
+    if (partitions_failed_.load(std::memory_order_relaxed)) return;
+    try {
+      work();
+      auto& failing = PartLimits().failing_task;
+      auto left = failing.load(std::memory_order_relaxed);
+      while (left && !failing.compare_exchange_weak(left, left - 1)) {}
+      if (left == 1) throw EngineError(ErrorCode::ResourceLimit, "memory limit exceeded");
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      partitions_failed_.store(true, std::memory_order_relaxed);
+    }
+  }
+  // Only while no task runs.
+  void DropFailedPartitions() {
+    if (!partitions_failed_.exchange(false, std::memory_order_relaxed)) return;
+    partitioned_.reset();
+    chains_.Release();
+    next_.Release();
+    index_.cleanup();  // or it would keep the memory
+    index_.init();
   }
 
   IntegerIndex integer_;
@@ -2153,8 +2274,13 @@ class BuildStore {
   };
   BuildRows rows_;
   RawArray<uint32_t> next_;
-  std::pmr::vector<Chain> chains_;
+  RawArray<Chain> chains_;
   SwissTable index_;
+  bool staged_ = false;  // the index has none of the rows yet
+  uint64_t staged_bytes_ = 0;  // that they may need
+  std::optional<PartitionedKeys> partitioned_;
+  std::pmr::vector<size_t> task_batches_;  // the first batch of each task that sorts keys
+  std::atomic<bool> partitions_failed_{false};
   const bool keyless_;  // every build row is a candidate for every probe row
   KeyRange attempted_range_;
   std::pmr::vector<ParallelFilter> parallel_filters_;
@@ -2293,7 +2419,7 @@ class GraceJoin {
     }
     if (!staged_.empty() && (spilled_ || build_eof_)) {
       if (spilled_) return WriteInput(q, index, true, lock);
-      store.Append(staged_.front(), local(0).lookup, q);
+      store.Append(staged_.front(), local(0).lookup, q, contexts_ > 1 && store.HasHashedKeys());
       staged_.pop_front();
       return InvokeResult::Ready;
     }
@@ -3167,7 +3293,8 @@ class JoinState {
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
         store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()),
         filter_non_throwing_(plan.filter && std::ranges::all_of(
-            plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })) {
+            plan.filter->predicates, [](const auto& e) { return IsNonThrowingScanExpr(*e); })),
+        publisher_(contexts * 4, contexts * uint64_t{kPairs}, resource_.get()) {
     if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
         IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
         (RightOnly(plan.type) || plan.schema.fields.empty() || plan.output_columns.empty() ||
@@ -3222,6 +3349,7 @@ class JoinState {
         if (filter_only_) {
           SettleInScan(built);
         } else {
+          store_->InsertStaged(Local(index).lookup, query);
           const auto count = store_->Prepare(locals_.size(), filters, query);
           if (count) {
             partitions_.store(count, std::memory_order_release);
@@ -3271,7 +3399,8 @@ class JoinState {
         std::unique_lock append(mutex_, std::try_to_lock);
         if (!append || built || build_phase_.load(std::memory_order_acquire) != BuildPhase::Ingest)
           return InvokeResult::Waiting;
-        const bool defer_keys = !resource_->ledger()->spill && store_->CanDeferIntegerKeys() && locals_.size() > 1;
+        const bool defer_keys = locals_.size() > 1 && (store_->HasHashedKeys() ||
+            (!resource_->ledger()->spill && store_->CanDeferIntegerKeys()));
         if (!defer_keys && sequence_ && !sequence_->matches) {
           if (sequence_->active) return InvokeResult::Waiting;
           ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
@@ -3347,7 +3476,7 @@ class JoinState {
               }
               sequence_.reset();
             }
-            if (deferred_keys_ && store_->row_count()) {
+            if ((deferred_keys_ || store_->staged()) && store_->row_count()) {
               if (start_membership(true) || start_extract()) {
                 wake = true;
                 break;
@@ -3383,6 +3512,26 @@ class JoinState {
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
         store_->Build(task, Local(index).lookup, query);
         if (completed_.fetch_add(1, std::memory_order_acq_rel) + 1 == partitions) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          if (const auto merges = store_->PrepareMerge()) {
+            merge_tasks_.store(merges, std::memory_order_release);
+            build_phase_.store(BuildPhase::Merge, std::memory_order_release);
+          } else {
+            store_->InsertStaged(Local(index).lookup, query);
+            publish();
+          }
+          wake = true;
+        }
+      } else if (phase_state == BuildPhase::Merge) {
+        const auto total = merge_tasks_.load(std::memory_order_acquire);
+        const auto task = next_merge_.fetch_add(1, std::memory_order_relaxed);
+        if (task >= total) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+        store_->Merge(task);
+        if (completed_merge_.fetch_add(1, std::memory_order_acq_rel) + 1 == total) {
+          if (query.IsTerminal()) return InvokeResult::Cancelled;
+          store_->FinishMerge();
+          store_->InsertStaged(Local(index).lookup, query);
           publish();
           wake = true;
         }
@@ -3493,13 +3642,20 @@ class JoinState {
     }
     std::unique_lock lock(mutex_);
     if (ended_) return InvokeResult::Finished;
+    // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
+    if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
+      output.limit_reached = true;
+      ended_ = true;
+      lock.unlock();
+      return FinishProbe(query, output);
+    }
     auto& local = Local(index);
     // A right semi or anti join emits nothing while it probes. Its build rows
     // come afterwards, in build order like those of a right or full join.
     bool ordered = output.ordered_output && (tail_ || !RightOnly(plan_.type));
     bool consumed = false;
     // Wake the contexts that wait for room in the window once there is some.
-    bool wake = ordered && PublishParked(output);
+    bool wake = ordered && publisher_.Publish(output);
     auto leave = [&](InvokeResult result) {
       lock.unlock();
       if (wake) query.Wake();
@@ -3509,58 +3665,26 @@ class JoinState {
     if (!assigned || local.pending || local.lane == local.count) {
       if (assigned) {
         if (local.pending) {
-          auto* parked = ordered ? &Window(local.ordinal) : nullptr;
-          if (!ordered || (local.ordinal == publish_ && parked->next == parked->batches.size())) {
-            bool full;
-            {
-              std::lock_guard out(output.mutex);
-              full = output.Full();
-              if (full) {
-                output.BlockProducer();
-              } else {
-                ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-                output.CountOutput(local.pending->num_rows());
-                output.PushBatch(std::move(*local.pending));
-                output.Notify();
-              }
-            }
-            if (full) return leave(InvokeResult::OutputBlocked);
-          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs}) {
-            // An earlier range has yet to publish. Keep this batch for its
-            // turn so the context can go on probing.
-            parked_rows_ += local.pending->num_rows();
-            parked->batches.emplace_back(std::move(*local.pending));
-          } else {
-            window_waiting_ = true;
-            return leave(InvokeResult::OutputBlocked);
-          }
-          local.pending.reset();
+          ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+          if (!publisher_.Add(local.ordinal, local.pending, output, ordered)) return leave(InvokeResult::OutputBlocked);
         }
         if (local.lane == local.count) {
           local.left.reset();
           local.tail = false;
-          if (ordered) {
-            Window(local.ordinal).finished = true;
-            wake |= PublishParked(output);
-          } else {
-            ++publish_;
-          }
+          publisher_.Finish(local.ordinal, ordered);
+          if (ordered) wake |= publisher_.Publish(output);
         }
-        wake |= !current_ && left.finished && publish_ == assigned_;
+        wake |= !current_ && left.finished && publisher_.Idle();
         return leave(InvokeResult::Ready);
       }
-      // The window holds every range that is assigned and not yet published.
-      if (ordered && assigned_ - publish_ == WindowCapacity()) {
-        window_waiting_ = true;
-        return leave(InvokeResult::OutputBlocked);
-      }
+      if (publisher_.Full(ordered)) return leave(InvokeResult::OutputBlocked);
       if (!current_ && !tail_) {
         bool more;
         {
           std::lock_guard in(left.mutex);
           current_ = left.TakeBatch(&consumed);
           if (output.op && current_) output.op->ProbeInput(current_->num_rows());
-          more = !left.finished || publish_ != assigned_;
+          more = !left.finished || !publisher_.Idle();
         }
         if (!current_ && more) return leave(InvokeResult::Waiting);
         // Every probe range has published, so the matched build rows are final.
@@ -3571,23 +3695,13 @@ class JoinState {
         position_ = 0;
       }
       if (tail_ && tail_position_ == matched_build_.size()) {
-        if (publish_ != assigned_) return leave(InvokeResult::Waiting);
+        if (!publisher_.Idle()) return leave(InvokeResult::Waiting);
         // No other context uses the build side any more, or looks at it after this.
         ended_ = true;
         leave(InvokeResult::Finished);
         return FinishProbe(query, output);
       }
-      if (ordered) {
-        if (window_.empty()) {
-          window_.reserve(WindowCapacity());
-          while (window_.size() < WindowCapacity()) window_.emplace_back(resource_.get());
-        }
-        auto& parked = Window(assigned_);
-        parked.batches.clear();
-        parked.next = 0;
-        parked.finished = false;
-      }
-      local.ordinal = assigned_++;
+      local.ordinal = publisher_.Assign(ordered);
       if (tail_) {
         local.tail = true;
         local.tail_begin = tail_position_;
@@ -3671,57 +3785,6 @@ class JoinState {
     locals_.clear();
     if (!early) announce();
     return InvokeResult::Finished;
-  }
-
-  // The output of one probe range that waits for the ranges before it.
-  struct Parked {
-    explicit Parked(std::pmr::memory_resource* resource) : batches(resource) {}
-    // A published batch is emptied at once: the consumer may free its storage
-    // long before this range finishes. Emptied entries are dropped once they
-    // are half of the vector, so it stays in proportion to what is waiting.
-    std::pmr::vector<std::optional<Batch>> batches;
-    size_t next = 0;  // batches[next] is the first one not yet published.
-    void DropPublished() {
-      if (next * 2 < batches.size()) return;
-      batches.erase(batches.begin(), batches.begin() + static_cast<std::ptrdiff_t>(next));
-      next = 0;
-    }
-    bool finished = false;
-  };
-  size_t WindowCapacity() const { return locals_.size() * 4; }
-  Parked& Window(uint64_t ordinal) { return window_[ordinal % window_.size()]; }
-
-  // Called with mutex_ held. Publishes, in range order, every parked batch
-  // that the output has room for. Returns true when contexts that wait for
-  // room in the window should be woken.
-  bool PublishParked(OutputState& output) {
-    bool progress = false;
-    while (publish_ != assigned_) {
-      auto& front = Window(publish_);
-      if (front.next < front.batches.size()) {
-        std::lock_guard out(output.mutex);
-        while (front.next < front.batches.size()) {
-          if (output.Full()) {
-            output.BlockProducer();
-            front.DropPublished();
-            return progress && std::exchange(window_waiting_, false);
-          }
-          auto& batch = front.batches[front.next++];
-          parked_rows_ -= batch->num_rows();
-          output.CountOutput(batch->num_rows());
-          output.PushBatch(std::move(*batch));
-          batch.reset();
-          output.Notify();
-          progress = true;
-        }
-        front.DropPublished();
-      }
-      if (!front.finished) break;
-      front.batches.clear();
-      ++publish_;
-      progress = true;
-    }
-    return progress && std::exchange(window_waiting_, false);
   }
 
   ProbeContext& Local(std::size_t i) {
@@ -3908,12 +3971,13 @@ class JoinState {
   bool ended_ = false;
   bool filter_non_throwing_ = false;
   enum class BuildPhase : uint8_t {
-    Ingest, Extract, MembershipZero, MembershipInsert, Build, FilterZero, FilterInsert
+    Ingest, Extract, MembershipZero, MembershipInsert, Build, Merge, FilterZero, FilterInsert
   };
   std::atomic<bool> received_build_batch_{false};
   std::atomic<BuildPhase> build_phase_{BuildPhase::Ingest};
   std::atomic<size_t> extract_tasks_{0}, next_extract_{0}, completed_extract_{0};
   std::atomic<size_t> partitions_{0}, next_partition_{0}, completed_{0};
+  std::atomic<size_t> merge_tasks_{0}, next_merge_{0}, completed_merge_{0};
   // The membership bitmap has its own counters: a join whose bitmap does not
   // settle it goes on to build its index and its ordinary filters.
   std::atomic<size_t> membership_zero_tasks_{0}, next_membership_zero_{0}, completed_membership_zero_{0};
@@ -3926,12 +3990,8 @@ class JoinState {
   JoinBounds bounds_;
   std::optional<Batch> current_;
   uint32_t position_ = 0;
-  uint64_t assigned_ = 0, publish_ = 0;
-  // Ordered output only: a ring with one entry for each range from publish_
-  // up to assigned_, so a context need not wait for its turn to publish.
-  std::pmr::vector<Parked> window_{resource_.get()};
-  uint64_t parked_rows_ = 0;
-  bool window_waiting_ = false;
+  // With ordered output a context need not wait for its turn to publish.
+  RangePublisher publisher_;
 };
 
 class SpillableJoinState final : public JoinState {
@@ -3982,6 +4042,11 @@ class SpillableJoinState final : public JoinState {
   std::atomic<bool> in_memory_{false};
 };
 }  // namespace
+
+JoinPartLimits& PartLimits() {
+  static JoinPartLimits limits;
+  return limits;
+}
 
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,

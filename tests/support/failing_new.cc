@@ -2,6 +2,7 @@
 #include "failing_new.h"
 #include <cstdlib>
 #include <new>
+#include <utility>
 
 namespace {
 // Windows frees aligned allocations separately; elsewhere free() handles both.
@@ -13,14 +14,27 @@ void FreeAligned(void* ptr) noexcept {
 #endif
 }
 thread_local int remaining = -1;
+thread_local bool only_one = false;
 thread_local int failures = 0;
+thread_local bool (*call_before)(void*) = nullptr;
+thread_local void* call_argument = nullptr;
 void CheckAllocation() {
-  if (remaining == 0) { ++failures; throw std::bad_alloc(); }
+  if (auto* call = std::exchange(call_before, nullptr); call && !call(call_argument)) call_before = call;
+  if (remaining == 0) {
+    ++failures;
+    if (only_one) remaining = -1;
+    throw std::bad_alloc();
+  }
   if (remaining > 0) --remaining;
 }
 }
-void FailNewAfter(int count) noexcept { remaining = count; }
+void FailNewAfter(int count) noexcept { remaining = count; only_one = false; }
+void FailOneNewAfter(int count) noexcept { remaining = count; only_one = true; }
 int FailedNewCount() noexcept { return failures; }
+void CallBeforeNew(bool (*call)(void*), void* argument) noexcept {
+  call_before = call;
+  call_argument = argument;
+}
 void* operator new(std::size_t size) {
   CheckAllocation();
   if (auto* ptr = std::malloc(size ? size : 1)) return ptr;

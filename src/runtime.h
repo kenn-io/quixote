@@ -25,6 +25,18 @@ struct QueryQueueLink {
 };
 using Invocation = std::function<InvokeResult(QueryState&, std::size_t)>;
 
+// A context whose thread others wait for goes on for a while, because its data is in the caches of
+// that thread. Tests change the lengths and the clock.
+struct TimeSlices {
+  // Nanoseconds from the first look that finds somebody waiting.
+  std::atomic<int64_t> length{5'000'000};
+  // The same while a query waits that has no thread at all.
+  std::atomic<int64_t> length_for_new{200'000};
+  std::atomic<int64_t (*)()> now;
+  TimeSlices();
+};
+TimeSlices& TimeSliceSettings();
+
 struct ExecutionContext {
   explicit ExecutionContext(Invocation body) : invoke(std::move(body)) {}
   enum class Phase { Ready, Running, Waiting, Finished };
@@ -45,7 +57,8 @@ class QueryState {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
-  // A different query currently has runnable CPU work without an I/O dependency.
+  // A different query has runnable CPU work without an I/O dependency, and the time slice of the
+  // context on this thread is over.
   bool ShouldYield() const;
   void RestrictWorkingMemory(uint64_t additional_bytes);
   void Wake() noexcept;

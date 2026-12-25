@@ -13,7 +13,9 @@ queries take their turn before one runs again. The suites use this with --condit
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 import ctypes
 import json
 import mmap
@@ -54,9 +56,24 @@ def times(register_ms: float, query_ms: float) -> dict:
             "register_ms": [round(register_ms, 3)], "query_ms": [round(query_ms, 3)]}
 
 
+@contextmanager
+def timed(query: str) -> Iterator[None]:
+    """Enclose what the clock of a first run sees. Fails if that loads Python modules.
+
+    chDB loads pandas with its first result. Where Python could not store compiled modules, that took a
+    second for every query, and looked like a slow engine.
+    """
+    before = set(sys.modules)
+    with file_reads.marks(query):
+        yield
+    if loaded := Counter(name.partition(".")[0] for name in sys.modules.keys() - before):
+        raise RuntimeError(f"{query}: the clock saw Python load {loaded.total()} modules, most of them from "
+                           f"{loaded.most_common(1)[0][0]}. The runner has to import it before.")
+
+
 def measure(query: str, register: Callable[[], None], execute: Callable[[], Any]) -> tuple[Any, dict]:
     """Register the tables and run the query, both timed."""
-    with file_reads.marks(query):
+    with timed(query):
         start = time.perf_counter()
         register()
         registered = time.perf_counter()
