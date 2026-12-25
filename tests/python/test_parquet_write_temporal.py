@@ -182,7 +182,9 @@ def test_inside_nested_values(tmp_path, kind):
     arrow = pa.ipc.read_schema(pa.py_buffer(base64.b64decode(file.metadata.metadata[b"ARROW:schema"])))
     assert [arrow.field("t").type, arrow.field("list").type.value_type, arrow.field("struct").type.field("t").type,
             arrow.field("map").type.item_type] == [stored] * 4
-    assert set(converted_types(path)) >= {OLD.get(("timestamp" if pa.types.is_timestamp(kind) else "time", in_file(unit)))}
+    # The old annotations: of the list, the time and the text of the struct, key and value of the map, and the flat columns.
+    old, utf8 = OLD.get(("timestamp" if pa.types.is_timestamp(kind) else "time", in_file(unit))), 0
+    assert converted_types(path) == [old, old, utf8, utf8, old, utf8, old]
     assert back.schema.field("long").type == pa.large_string()
     times = lambda *values: [None if v is None else v * scale for v in values]
     assert ticks(back["list"].combine_chunks().flatten()) == times(1, None, 3, 4)
