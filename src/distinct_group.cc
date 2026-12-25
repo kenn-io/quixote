@@ -793,7 +793,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
   // The more partitions, the more likely the table of each fits into a cache. Groups gain nothing by that. Each
   // partition has a part of most groups, and these have to be added up in the end.
-  if (!key_count_) max_p = std::max<size_t>(max_p, std::bit_floor(std::min<uint64_t>(expected_rows / kPartitionRows, kMostPartitions)));
+  if (!key_count_) max_p = std::max<size_t>(max_p, std::bit_floor(expected_rows / kPartitionRows));
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
@@ -1435,7 +1435,8 @@ void DistinctState::IngestBatch(size_t worker, KernelScratch& scratch,
         wo.local_rows += valid_count;
         if (contexts_ >= 2 && tbl.size() > kPartitionThreshold) {
           const double read = double(read_before) + double(count) * double(tile_start + n) / double(total_rows);
-          TryActivatePartitioned(d, uint64_t(double(input_rows_) * double(wo.local_rows) / read));
+          const double expected = double(input_rows_) * double(wo.local_rows) / read;
+          TryActivatePartitioned(d, uint64_t(std::min(expected, double(kPartitionRows * kMostPartitions))));
         }
         continue;
       }

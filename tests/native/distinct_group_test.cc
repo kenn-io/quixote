@@ -169,7 +169,7 @@ void PartitionsFollowTheRows() {
     state.PrepareFinalTasks();
     return state.TotalFinalTasks();
   };
-  CHECK(partitions(false, 100'000'000, false) == 256);
+  CHECK(partitions(false, 100'000'000, false) == 256 && partitions(false, UINT64_MAX, false) == 256);
   CHECK(partitions(false, 64 * 16384, false) == 64);
   CHECK(partitions(false, 0, false) == 16);  // As many as the contexts need.
   CHECK(partitions(false, 0, false, 20) == 128);

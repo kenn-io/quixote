@@ -395,6 +395,7 @@ class DistinctState {
   };
 
   DistinctTable* NextSpillTable(size_t d, size_t& drain_rows);
+  // `expected_rows` is at most what fills the most partitions.
   void TryActivatePartitioned(size_t d, uint64_t expected_rows);
   template <bool Filter>
   bool StageFixed(size_t d, WorkerOperandState& wo, uint64_t hash, int64_t key, uint8_t valid, int64_t value);
