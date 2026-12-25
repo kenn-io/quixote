@@ -1292,9 +1292,31 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
     }
     bool nullable = else_b.field.nullable;
+    for (const auto& then : thens) nullable |= then.field.nullable;
+    // A column can be compared again for each value, and a chain of comparisons runs in blocks. Those of a text
+    // do not.
+    const auto comparable = [&](const Binding& when) {
+      return left.field.type == when.field.type || (left.field.type.id() == TypeId::Decimal128 &&
+          when.field.type.id() == TypeId::Decimal128 && left.field.type.scale() == when.field.type.scale());
+    };
+    if (arms <= 16 && left.expr->op == Op::Column && !left.field.type.is_nested() &&
+        !left.field.type.has_byte_offsets() && !out_type.is_nested() &&
+        std::ranges::all_of(whens, comparable)) {
+      auto chain = else_b.expr;
+      for (size_t k = arms; k-- > 0;) {
+        BoundExpr equal{Op::Equal, Type::Boolean, left.field.nullable || whens[k].field.nullable};
+        equal.left = left.expr;
+        equal.right = whens[k].expr;
+        BoundExpr chosen{Op::IfElse, out_type, nullable};
+        chosen.left = std::make_shared<BoundExpr>(std::move(equal));
+        chosen.right = thens[k].expr;
+        chosen.otherwise = std::move(chain);
+        chain = std::make_shared<BoundExpr>(std::move(chosen));
+      }
+      return {chain, {"case(" + left.field.name + ")", out_type, nullable}};
+    }
     result->fields.reserve(node.fields.size());
     for (size_t k = 0; k < arms; ++k) {
-      nullable |= thens[k].field.nullable;
       result->fields.push_back(whens[k].expr);
       result->fields.push_back(thens[k].expr);
     }
@@ -1523,6 +1545,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::RegexpExtract && (node.value < 0 || node.value > 9))
         throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
+      if (auto plain = node.op == Op::RegexpLike ? AsPlainText(*result->regex) : std::nullopt) {
+        result->op = plain->begin ? Op::StartsWith : plain->end ? Op::EndsWith : Op::Contains;
+        result->text = std::move(plain->text);
+        result->regex = nullptr;
+      }
     }
     if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
@@ -2011,6 +2038,21 @@ bool CanFail(const BoundExpr& e) {
   }
 }
 
+}  // namespace
+
+bool CanFailOnAnyRow(const BoundExpr& e) {
+  CheckStack();
+  // The operand of another operator, unlike a result, is not stored as text.
+  const bool fails = !e.type.has_byte_offsets() ? CanFail(e) : IsComputed(e) &&
+      (e.op == Op::Cast ? e.type.offset_width() < e.left->type.offset_width() :
+       e.op != Op::IfElse && e.op != Op::SimpleCase && e.op != Op::NullIf &&
+       (e.op < Op::Year || e.op > Op::ParseBoolean || CanFailOnARow(e.op)));
+  return fails || (e.left && CanFailOnAnyRow(*e.left)) || (e.right && CanFailOnAnyRow(*e.right)) ||
+         (e.otherwise && CanFailOnAnyRow(*e.otherwise)) ||
+         std::ranges::any_of(e.fields, [](const auto& field) { return CanFailOnAnyRow(*field); });
+}
+
+namespace {
 // An expression over a computed column contains the column's own expression, once for each use.
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.

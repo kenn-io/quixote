@@ -74,6 +74,11 @@ class ScanState {
   virtual bool EnableKeyOrderCheck(size_t /*column*/) { return false; }
   virtual ScanResult Next(QueryState&, std::size_t context, uint64_t max_rows,
                           ScanWork&) = 0;
+  // The first source row that Next would return on this context, which is not reading at the moment. For
+  // one between two ranges, that is the start of the next range that any context takes. no_more_rows if
+  // Next has nothing but Finished for this context, and nothing if the scan cannot say.
+  static constexpr uint64_t no_more_rows = UINT64_MAX;
+  virtual std::optional<uint64_t> NextOrdinal(std::size_t /*context*/) const { return {}; }
   // Consume all rows and borrow immutable source-positioned output, or miss
   // without advancing any payload. Call once after Ready, instead of Hydrate.
   virtual std::optional<std::span<const Column>> BorrowOutput(std::size_t context,
