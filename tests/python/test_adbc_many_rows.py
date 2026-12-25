@@ -70,20 +70,26 @@ def test_an_error_leaves_the_rows_before_it(cursor, wrong, columns, bad):
     assert [row["a"] for row in got] == list(range(wrong))
 
 
-def test_long_texts(cursor):
-    got, error = both_ways(cursor, "a VARCHAR", "INSERT INTO t VALUES (?)", [(str(k % 10) * (400_000 if k % 5 == 0 else 3),) for k in range(20)])
-    assert error is None and [len(row["a"]) for row in got] == [400_000 if k % 5 == 0 else 3 for k in range(20)]
+@pytest.mark.parametrize("size", [600, 70_000])  # Too much for 128 rows together, and too much for two.
+def test_long_texts(cursor, size):
+    rows = [(str(k % 10) * (size if k % 9 else 3),) for k in range(140 if size < 1000 else 4)]
+    got, error = both_ways(cursor, "a VARCHAR", "INSERT INTO t VALUES (?)", rows)
+    assert error is None and [row["a"] for row in got] == [text for text, in rows]
+    constant = "c" * size
+    got, error = both_ways(cursor, "k BIGINT, a VARCHAR", f"INSERT INTO t VALUES (?, CAST('{constant}' AS VARCHAR))", [(k,) for k in range(len(rows))])
+    assert error is None and got == [{"k": k, "a": constant} for k in range(len(rows))]
 
 
-def test_the_statement_reports_one_count(cursor):
+@pytest.mark.parametrize("rows", [2, 128, 129, 130, 256, N])
+def test_the_statement_reports_one_count(cursor, rows):
     cursor.execute("CREATE TABLE t (a BIGINT)")
     with cursor.connection.cursor() as other:
         statement = cursor.adbc_statement
         statement.set_sql_query("INSERT INTO t VALUES (?)")
-        statement.bind(pa.record_batch({"a": range(N)}))
-        for expected in (N, 2 * N):  # A binding can run again.
+        statement.bind(pa.record_batch({"a": range(rows)}))
+        for expected in (rows, 2 * rows):  # A binding can run again.
             stream, affected = statement.execute_query()
-            assert pa.RecordBatchReader._import_from_c(stream.address).read_all().to_pydict() == {"Count": [N]}
-            assert affected in (-1, N)
+            assert pa.RecordBatchReader._import_from_c(stream.address).read_all().to_pydict() == {"Count": [rows]}
+            assert affected in (-1, rows)
             other.execute("SELECT count(*) FROM t")
             assert other.fetchone()[0] == expected

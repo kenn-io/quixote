@@ -1004,6 +1004,13 @@ bool InsertsPlainRow(const sql::StatementAst& stmt) {
          std::ranges::all_of(values->rows[0], IsPlainValue);
 }
 
+// The bytes of the constants in a plain value.
+size_t ConstantBytes(const sql::ExprAst& value) {
+  auto bytes = value.text.size();
+  for (const auto& part : value.args) bytes += ConstantBytes(part);
+  return bytes;
+}
+
 void ShiftParameters(sql::ExprAst& value, int64_t by) {
   if (value.kind == sql::ExprKind::Param) value.param_index += by;
   for (auto& part : value.args) ShiftParameters(part, by);
@@ -1145,9 +1152,13 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       };
       // Many rows for one INSERT go in together, some at a time, because most of what an INSERT costs does not depend on
       // its rows. If one of them fails, none of these is in the table yet. Then they go in one by one, so that the rows
-      // before it are there, and the error is its own.
-      constexpr size_t kMostRows = 128, kMostText = 1 << 20;
+      // before it are there, and the error is its own. Long texts, which would be copied, go in with few rows or alone.
+      constexpr size_t kMostRows = 128, kMostText = 64 << 10;
       bool together = statements.size() == 1 && param_rows.size() > 1 && InsertsPlainRow(statements.front());
+      size_t constant_text = 0;
+      if (together)
+        for (const auto& value : std::get<sql::ValuesAst>(std::get<sql::InsertAst>(statements.front().body).query->body).rows[0])
+          constant_text += ConstantBytes(value);
       std::optional<sql::StatementAst> repeated;
       size_t repeated_rows = 0;
       for (size_t next = 0; next < param_rows.size(); ++next) {
@@ -1156,8 +1167,9 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
           size_t rows = 0, text = 0;
           for (; rows < kMostRows && next + rows < param_rows.size(); ++rows) {
             const auto& row = param_rows[next + rows];
+            text += constant_text;
             for (const auto& value : row) text += value.text_val.size();
-            if (rows && text > kMostText) break;
+            if (text > kMostText) break;
             all.insert(all.end(), row.begin(), row.end());
           }
           if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
