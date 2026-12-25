@@ -57,6 +57,7 @@ def expect_duckdb(session, duck, sql):
     "[{'a': NULL}, {'b': 1}]::STRUCT(a DATE, b VARCHAR)[]", "TRY_CAST(['1', 'x'] AS INTEGER[])", "TRY_CAST([{'a': NULL, 'b': 'x'}] AS STRUCT(a DATE, b INTEGER)[])", "coalesce([NULL], [])::DATE[]",
     "(CASE WHEN true THEN [NULL] ELSE [] END)::DATE[]",
     "[1, NULL]::VARCHAR[]", "[NULL, 1.5, 2]::VARCHAR[]", "list_value(true, NULL)::VARCHAR[]", "[[1, NULL], []]::VARCHAR[][]", "{'a': [1, NULL]}::STRUCT(a VARCHAR[])", "TRY_CAST(['x', NULL, '1'] AS INTEGER[])",
+    "[[1::DECIMAL(38,0)], [0::DECIMAL(38,38)], [1::DOUBLE]]", "[{'a': 1::DECIMAL(38,0)}, {'a': 0::DECIMAL(38,38)}, {'a': 1::DOUBLE}]",
     # Only the element that is wanted is converted.
     "([{'a': '1', 'b': NULL}, {'a': 'bad', 'b': NULL}])[1]::STRUCT(a INTEGER, b DATE)", "([{'a': 'bad', 'b': []}, {'a': '1', 'b': [NULL]}])[-1]::STRUCT(a INTEGER, b DATE[])",
     "[NULL][1]::DATE", "coalesce([NULL][1], 'x')", "coalesce([[], [NULL]][2][1], 'x')", "[[NULL][1], 'x']", "[NULL][1] = DATE '2024-01-01'", "coalesce([NULL][0], 'x')", "[1, 2][0]", "list_element([1, 2], 0)",
@@ -120,6 +121,8 @@ def test_sql_insert_list_and_struct_values(session, duck):
     ("SELECT {1: 2}", ValueError, "expected the name of a field"), ("SELECT {'a' 1}", ValueError, "expected ':'"), ("SELECT {'a': }", ValueError, "unexpected token"), ("SELECT [1", ValueError, "expected"), ("SELECT [1,,2]", ValueError, "unexpected token"),
     ("SELECT [i / 0, 10 // (i - 1)] FROM t", ValueError, "division"), ("SELECT CASE WHEN false THEN [1 // 0] ELSE [CAST(s AS INTEGER)] END FROM t", ValueError, "cannot be converted to int32"),
     ("SELECT [CASE WHEN 10 // (i - 1) > 0 THEN NULL END][1] FROM t", ValueError, "division"), ("SELECT [10 // (i - 1)][0] FROM t", ValueError, "division"), ("SELECT (CASE WHEN 1 % (i - 1) = 0 THEN [NULL] ELSE [] END)[1] FROM t", ValueError, "division"),
+    ("SELECT list_contains([1], [CASE WHEN 10 // (i - 1) > 0 THEN NULL END][1]) FROM t", ValueError, "division"), ("SELECT list_contains([1], CASE WHEN 10 // (i - 1) > 0 THEN NULL END) FROM t", ValueError, "division"),
+    ("SELECT [[1::DECIMAL(38,0)], [0::DECIMAL(38,38)]]", TypeError, "38 decimal digits"),
     # A comparison asks for the same fields on both sides. DuckDB gives NULL to the others.
     ("SELECT {'a': 1} = {'b': 1}", TypeError, "only one of the compared structs has a field"), ("SELECT st = {'a': 1} FROM t", TypeError, "has a field 'b'"), ("SELECT [{'a': 1}] IN ([{'a': 1, 'c': 2}])", TypeError, "has a field 'c'"),
     ("SELECT nullif({'a': NULL}, {'b': NULL})", TypeError, "has a field 'b'"), ("SELECT {'a': 1} BETWEEN {'b': 0} AND {'a': 5}", TypeError, "has a field 'b'"),

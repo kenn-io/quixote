@@ -1418,8 +1418,11 @@ Shaped CommonShape(const std::vector<Shaped>& values, Position pos) {
     }
     return {Type::Struct(std::move(common)), parts->parts.empty() ? nullptr : parts};
   }
-  Type common = typed.front()->type;
-  for (const auto* v : typed) common = CommonSqlType(common, v->type, pos);
+  // Beside a DOUBLE, decimals are doubles from the start. On their own they may need too many digits.
+  const bool floats = std::ranges::any_of(typed, [](const Shaped* v) { return v->type.is_floating(); });
+  const auto number = [&](const Type& t) { return floats && t.id() == TypeId::Decimal128 ? Type(Type::Float64) : t; };
+  Type common = number(typed.front()->type);
+  for (const auto* v : typed) common = CommonSqlType(common, number(v->type), pos);
   return {common, nullptr};
 }
 
@@ -3354,9 +3357,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       if (container.type.id() == TypeId::kMap) {
         const Type kt = container.type.key_field().type;
         auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        if (key.is_untyped_null) {
-          return {container.expr.MapGet(std::nullopt), container.type.item_field().type, false, nullptr};
-        }
         key = CoerceTo(st, std::move(key), kt, ast.args[1].pos);
         return {container.expr.MapGet(std::move(key.expr)), container.type.item_field().type, false, nullptr};
       }
@@ -4054,8 +4054,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         // The elements of [] and [NULL] have the type of the value.
         const bool open = HasNoType(PartOf(l.untyped_parts, ""));
         auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, open ? std::nullopt : std::optional(l.type.value_field().type));
-        if (needle.is_untyped_null) return {l.expr.ListContains(std::nullopt), Type::Boolean, false, nullptr};
-        if (open) l = CoerceTo(st, std::move(l), Type::List(needle.type), ast.args[0].pos);
+        if (open && !needle.is_untyped_null) l = CoerceTo(st, std::move(l), Type::List(needle.type), ast.args[0].pos);
         const Type et = l.type.value_field().type;
         needle = CoerceTo(st, std::move(needle), et, ast.args[1].pos);
         return {l.expr.ListContains(std::move(needle.expr)), Type::Boolean, false, nullptr};
@@ -4078,7 +4077,6 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
         const Type kt = m.type.key_field().type;
         auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
-        if (k.is_untyped_null) return {m.expr.MapGet(std::nullopt), m.type.item_field().type, false, nullptr};
         k = CoerceTo(st, std::move(k), kt, ast.args[1].pos);
         return {m.expr.MapGet(std::move(k.expr)), m.type.item_field().type, false, nullptr};
       }();
