@@ -269,14 +269,21 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
     }
     claiming.fetch_sub(1, std::memory_order_seq_cst);
   }
-  if (!claimed) {
+  for (bool last = optional; !claimed; last = true) {
     // Grant changes hold the same mutex, so the public limit can be told
     // apart from an underestimated prepared bound.
-    std::lock_guard lock(ledger->mutex);
-    Exact exact(*this);
+    std::unique_lock lock(ledger->mutex);
+    std::optional<Exact> exact(std::in_place, *this);
     const auto free = remaining.load(std::memory_order_acquire);
     if (bytes > free) {
       if (optional) return std::nullopt;
+      if (!last) {
+        exact.reset();
+        lock.unlock();
+        std::lock_guard spare_lock(spare_mutex_);
+        for (const auto& spare : spare_) spare.give_back(spare.owner);
+        continue;
+      }
       if (bytes - free > limit - reservation)
         throw EngineError(ErrorCode::ResourceLimit,
                           "query working memory limit exceeded (limit=" + std::to_string(limit) +
@@ -284,6 +291,7 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
     remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+    claimed = true;
   }
   uint64_t working;
   try {
@@ -302,6 +310,15 @@ std::optional<uint64_t> BudgetState::Claim(uint64_t bytes, bool optional, uint64
   }
   usage = used.fetch_add(bytes, std::memory_order_relaxed) + bytes;
   return working;
+}
+
+void BudgetState::AddSpare(void* owner, void (*give_back)(void* owner) noexcept) {
+  std::lock_guard lock(spare_mutex_);
+  spare_.push_back({owner, give_back});
+}
+void BudgetState::RemoveSpare(void* owner) noexcept {
+  std::lock_guard lock(spare_mutex_);
+  std::erase_if(spare_, [&](const Spare& spare) { return spare.owner == owner; });
 }
 
 std::optional<uint64_t> BudgetState::Reserve(uint64_t bytes, bool optional) {

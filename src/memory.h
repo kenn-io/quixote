@@ -9,6 +9,7 @@
 #include <span>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 #ifndef _WIN32
 #include <sys/types.h>
 #include <unistd.h>
@@ -97,6 +98,12 @@ class MetadataCharge {
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState() = default;
+  // Memory of the query that it can do without, such as what a scan has read ahead. When the query runs out of memory,
+  // it calls `give_back(owner)`, on any thread. The caller can hold any lock of a stage. So that must neither allocate
+  // from the budget nor take a lock under which somebody does.
+  void AddSpare(void* owner, void (*give_back)(void* owner) noexcept);
+  // After this, nobody calls it any more.
+  void RemoveSpare(void* owner) noexcept;
   // Returns the working bytes of all queries with these, or nothing if an optional request does not fit.
   virtual std::optional<uint64_t> Reserve(uint64_t bytes, bool optional = false);
   std::optional<uint64_t> Claim(uint64_t bytes, bool optional, uint64_t& usage);
@@ -127,6 +134,14 @@ struct BudgetState {
   };
   uint64_t reservation;
   MetadataCharge metadata;
+
+ private:
+  struct Spare {
+    void* owner;
+    void (*give_back)(void* owner) noexcept;
+  };
+  std::mutex spare_mutex_;
+  std::vector<Spare> spare_;
 };
 
 class QueryBudget {
