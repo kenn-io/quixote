@@ -481,8 +481,18 @@ Cost CostOf(const BoundExpr& expr, const KernelScratch& scratch, const KeptResul
     if (id != RepeatedParts::kNone && scratch.reuse->IsHeld(id)) return Cost::Low;
     kept = id != RepeatedParts::kNone;
   }
-  auto cost = Cost::High;
-  switch (expr.op) {
+  auto cost = RunsInBlocks(expr.op) ? Cost::Low : Cost::High;
+  const auto add = [&](const auto& part) { if (part && cost != Cost::High) cost = std::max(cost, CostOf(*part, scratch, rows)); };
+  add(expr.left);
+  add(expr.right);
+  add(expr.otherwise);
+  for (const auto& field : expr.fields) add(field);
+  return kept ? std::min(cost, Cost::Kept) : cost;
+}
+}  // namespace
+
+bool RunsInBlocks(Op op) {
+  switch (op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: case Op::CastPart: case Op::Cast: case Op::Add: case Op::Subtract:
     case Op::Multiply: case Op::Divide: case Op::Modulo: case Op::IntDivide: case Op::Negate: case Op::Less:
     case Op::LessEqual: case Op::Equal: case Op::NotEqual: case Op::And: case Op::Or: case Op::Not: case Op::IsNull:
@@ -492,18 +502,10 @@ Cost CostOf(const BoundExpr& expr, const KernelScratch& scratch, const KeptResul
     case Op::DateDiffDays: case Op::ByteLength: case Op::Abs: case Op::Sign: case Op::IsNan: case Op::IsInfinite:
     case Op::IsFinite: case Op::BitwiseAnd: case Op::BitwiseOr: case Op::BitwiseXor: case Op::BitwiseNot:
     case Op::ShiftLeft: case Op::ShiftRight: case Op::StructField: case Op::ListLength:
-      cost = Cost::Low;
-      break;
-    default: break;  // All other functions go row by row.
+      return true;
+    default: return false;
   }
-  const auto add = [&](const auto& part) { if (part && cost != Cost::High) cost = std::max(cost, CostOf(*part, scratch, rows)); };
-  add(expr.left);
-  add(expr.right);
-  add(expr.otherwise);
-  for (const auto& field : expr.fields) add(field);
-  return kept ? std::min(cost, Cost::Kept) : cost;
 }
-}  // namespace
 
 bool SecondGoesFirst(const KernelScratch& scratch, const BoundExpr& expr, uint64_t begin, uint64_t count,
                      Selection selection, bool narrow_decimals) {

@@ -21,6 +21,7 @@ struct IteratePlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
+class WindowTotals;
 size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
   // The rows that a round of a recursion reads, before there are any, and how many a planner expects.
@@ -155,6 +156,8 @@ struct OutputState {
   std::optional<SinkProducerBound> producer_bound;
   // Set during planning on a channel from a scan to a top-K.
   std::shared_ptr<TopKCutoff> cutoff;
+  // Set during planning on a channel from a sort to a window that wants the totals of all rows.
+  std::shared_ptr<WindowTotals> totals;
   std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
@@ -420,6 +423,8 @@ struct PreparedPipeline {
 // then have to wait. Up to 131,072 rows a group the order can pay for that; with 1,048,576
 // it made joins ten times as slow. A test can lower it.
 std::atomic<uint64_t>& OrderedBuildGroupRows();
+// Whether the plan gives the columns of `schema` as they are.
+bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema);
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers = {}, bool spill_enabled = false, bool round = false);

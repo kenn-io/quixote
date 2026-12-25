@@ -759,7 +759,7 @@ void Names() {
   Fixture f;
   const auto add = [&](const std::string& name) { f.session.RegisterAggregate(name, Summing(f.host)); };
   const auto scalar = [&](const std::string& name) {
-    f.session.RegisterFunction(name, {Type::Int64}, Type::Int64, [] { return std::shared_ptr<FunctionEvaluator>(); });
+    f.session.RegisterFunction(name, {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::shared_ptr<FunctionEvaluator>(); }});
   };
   CHECK(Has(ErrorOf([&] { add("sum"); }, ErrorCode::Invalid), "built-in function with that name"));
   CHECK(Has(ErrorOf([&] { add("abs"); }, ErrorCode::Invalid), "built-in function with that name"));

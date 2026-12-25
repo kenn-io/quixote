@@ -120,7 +120,8 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     column.offset_width = type.offset_width();
     const uint64_t end = column.offset + rows;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
-    column.validity = import(child->buffers[0], bitmap_bytes);
+    // Some producers (DuckDB) send a bitmap also without nulls. Every query would have to read it.
+    if (child->null_count != 0) column.validity = import(child->buffers[0], bitmap_bytes);
     // An empty byte array has no referenced bytes, even if its first offset
     // is nonzero. Export supplies a zero offset for this canonical empty view.
     if (!rows && type.has_byte_offsets()) return column;

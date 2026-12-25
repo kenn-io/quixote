@@ -173,8 +173,9 @@ void CancelledWhileTheRowsAreOnDisk() {
   Session session(runtime, 900 << 10);
   std::atomic<uint64_t> on_disk{0};
   session.RegisterTable("t", Numbers(Session(runtime, 8 << 20)).Collect());
-  session.RegisterFunction("acme_cancel", {Type::Int64}, Type::Int64,
-                           [&] { return std::make_shared<Canceller>(session, *runtime, on_disk); });
+  session.RegisterFunction("acme_cancel", {{Type::Int64}, Type::Int64, [&](const CallRequest&) {
+    return std::make_shared<Canceller>(session, *runtime, on_disk);
+  }});
   const auto query = session.Sql("WITH p AS (SELECT x, row_number() OVER (ORDER BY x DESC) AS n FROM t) "
                                  "SELECT (SELECT sum(acme_cancel(n)) FROM p) AS a, (SELECT max(x) FROM p) AS b");
   auto stream = query.Stream();
@@ -214,7 +215,7 @@ void RowsOfAHostFunctionCount() {
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
   Session session(runtime, 900 << 10);
   session.RegisterTable("t", Numbers(Session(runtime, 8 << 20)).Collect());
-  session.RegisterFunction("acme_twice", {Type::Int64}, Type::Int64, [] { return std::make_shared<Twice>(); });
+  session.RegisterFunction("acme_twice", {{Type::Int64}, Type::Int64, [](const CallRequest&) { return std::make_shared<Twice>(); }});
   const auto rows = session.Sql("WITH p AS (SELECT acme_twice(x) AS y FROM t LIMIT 40000) "
                                 "SELECT (SELECT max(y) FROM p) AS a, (SELECT sum(y) FROM p) AS b").Collect();
   CHECK(Values(rows, 0) == std::vector<Cell>{2 * (kRows - 1)} && Values(rows, 1) == std::vector<Cell>{kRows * (kRows - 1)});

@@ -412,6 +412,22 @@ default frame ends at the current row's last peer, so `last_value()` needs
 `ignore_nulls=True` they, `lag()` and `lead()` pass over nulls. Row numbers,
 ranks, `lag()` and `lead()` take no notice of the frame.
 
+`ewm_mean()` averages all rows of the partition up to the current one, with weights
+that fall with their age. Give one of these:
+
+- `alpha`: a row that lies k rows back has the weight `(1 - alpha) ** k`.
+- `span`: the same with `alpha = 2 / (span + 1)`.
+- `half_life`: weights halve every so many rows. A `timedelta`, or a pair such as
+  `(5, "minute")`, makes them halve with the time in the only order key instead,
+  for rows that are not evenly spaced.
+
+The result is Float64: the weighted sum divided by the sum of the weights. With
+`adjust=False` it is `alpha * x + (1 - alpha) * previous` instead, starting from the first
+value, as is common for charts. Nulls take no part, but their rows count as age, and a row
+with a null shows the mean so far. Rows with equal order keys count one after the
+other. An infinity or NaN stays in all later results of its partition. The function takes
+no notice of the frame.
+
 Integer window sums use Decimal128(38, 0). Integer and decimal totals over a
 moving frame are exact. A floating-point sum, average or variance adds up only
 the values in its frame, so a NaN, an infinity or a much larger number leaves
@@ -423,7 +439,10 @@ Partitions run on several threads. Without partitions these do as well:
 without `DISTINCT` over a frame with a fixed number of rows, and running
 `count`, `min`, `max` and integer or decimal `sum` and `avg`. So do
 `first_value()` and `last_value()` of all rows so far, unless they return text,
-because one long string could go into every row. A running total of
+because one long string could go into every row. `percent_rank()`,
+`cume_dist()`, `ntile()` and integer or decimal totals of all rows, or of those
+from the current one on, run on several threads if a function in the same
+window has an `ORDER BY`. A running total of
 floating-point numbers stays on one thread, because its last digits would
 otherwise change with the number of threads. If an exact total will do, cast the
 numbers to a decimal type first. Other frames without partitions also use one
