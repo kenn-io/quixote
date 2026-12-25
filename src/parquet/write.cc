@@ -964,7 +964,7 @@ class Writer final : public QuerySink {
          std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
       : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
         file_(std::move(file)), options_(options),
-        groups_{Group(resource_.get()), Group(resource_.get())},
+        groups_{Group(resource_.get()), Group(resource_.get())}, spent_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         encoders_(EncoderCount(preparations), resource_.get()) {}
 
@@ -1094,13 +1094,15 @@ class Writer final : public QuerySink {
             ProfileSlot::Add(op->op.row_groups_total, 1);
           }
           group_rows_.push_back(group.rows);
-          group.slices.clear();
+          spent_.swap(group.slices);
           group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
         }
       } else return InvokeResult::Waiting;
     }
+    // The next column can need the memory of these batches.
+    std::erase_if(spent_, [&](const Slice& slice) { return !IsForeign(slice.batch, *query.budget()); });
     const bool last = chunk->final;
     auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
@@ -1125,7 +1127,11 @@ class Writer final : public QuerySink {
     // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
     if (last) query.StartPublish(index, std::move(write));
     else query.StartIO(index, std::move(write));
-    query.Wake(); return InvokeResult::Waiting;
+    query.Wake();
+    // The last reference to a batch of the application can call its release function, which can wait for whatever the
+    // query still has to do. So it goes without the lock, and when the others can go on without this context.
+    spent_.clear();
+    return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
  private:
@@ -1205,6 +1211,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<WriteFile> file_;
   ParquetWriteOptions options_;
   std::array<Group, 2> groups_;
+  std::pmr::vector<Slice> spent_;  // Of the last group, for the context that writes. The next one gets its room back.
   std::pmr::vector<int64_t> group_rows_;
   std::pmr::vector<ColumnSummary> summaries_;
   std::pmr::string bounds_;
