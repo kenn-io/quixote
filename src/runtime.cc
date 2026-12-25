@@ -350,14 +350,19 @@ struct RuntimeState : MemoryObserver {
   }
 
   // Runs a step. Memory of the application that it lets go of is released right after it: without a lock, when the results
-  // are out and the others have been woken. After an error, the query knows of it first, because a release function can
-  // wait until its source is cancelled.
+  // are out and the others have been woken. After an error, the query knows of it first, and another thread cancels its
+  // sources, because a release function can wait for that.
   template <class Step>
-  static void RunStep(QueryState& query, const Step& step) {
+  void RunStep(QueryState& query, const Step& step) {
     const ReleaseScope released;
     try { step(); }
     catch (...) {
-      if (!released.empty() && !query.IsTerminal()) query.Fail(std::current_exception());
+      if (!released.empty()) {
+        auto error = query.IsTerminal() ? nullptr : std::current_exception();  // Goes after the lock, see FailLocked.
+        std::lock_guard lock(mutex);
+        if (error) FailLocked(query, std::move(error));
+        if (CleanupDueLocked()) HandOverLocked();
+      }
       throw;
     }
     if (!released.empty()) query.Wake();
@@ -500,7 +505,11 @@ struct RuntimeState : MemoryObserver {
             }
             QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
             ProfileScope io((*query->contexts_)[index].io_profile);
-            RunStep(*query, [&] { io_body(); });
+            query->runtime_->RunStep(*query, [&] {
+              std::function<void()> body;  // What it holds goes with the step.
+              body.swap(io_body);
+              body();
+            });
           } catch (...) {
             completion.error = std::current_exception();
           }

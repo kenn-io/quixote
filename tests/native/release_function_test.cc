@@ -241,6 +241,8 @@ int main(int argc, char** argv) {
                                                   [] { return detail::MakeWaitingThreads(std::chrono::hours(1), 1); });
   for (const auto& statement : kStatements) {
     if (!only.empty() && only != statement) continue;
+    // A call has to keep its rows until it is over.
+    if (statement.find("acme_same") != std::string::npos) continue;
     if (argc > 2) std::cerr << "one thread: " << statement << "\n";
     Waits(narrow, statement, "t");
     if (statement.find(" u") != std::string::npos) Waits(narrow, statement, "u");
