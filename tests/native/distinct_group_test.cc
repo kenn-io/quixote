@@ -147,14 +147,14 @@ void PartitionsFollowTheRows() {
     for (int64_t i = 0; i < rows; ++i) values[i] = b * 100'000 + i;
     filtered_batches.push_back(FixtureBatch(schema, {keys, values}));
   }
-  const auto partitions = [&](bool groups, uint64_t input_rows, bool filtered, size_t contexts = 2) {
+  const auto partitions = [&](bool groups, uint64_t input_rows, bool filtered, size_t contexts = 2, uint64_t limit = 1 << 30) {
     std::shared_ptr<const BoundPlan> plan = std::make_shared<BoundPlan>(
         BindGroupBy(BindInput(schema), groups ? std::vector<Expr>{Col("k")} : std::vector<Expr>{}, {Col("v").CountDistinct(), CountRows()}));
     while (plan && !DistinctState::HasDistinct(*plan)) plan = plan->upstream;
     CHECK(plan);
     const auto storage = DistinctStoragePlan(plan);
     const auto operands = DistinctOperands(*plan, *storage);
-    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
     BudgetResource resource(budget);
     DistinctState state(&resource, budget, *plan, operands, contexts, input_rows);
     KernelScratch scratch(&resource);
@@ -175,6 +175,8 @@ void PartitionsFollowTheRows() {
   CHECK(partitions(false, 0, false, 20) == 128);
   CHECK(partitions(false, 320 * 16384, true) == 32);
   CHECK(partitions(true, 100'000'000, false) == 16);
+  // With a small limit, additional ones have to be small beside it.
+  CHECK(partitions(false, 100'000'000, false, 2, 60 << 20) == 32 && partitions(false, 100'000'000, false, 2, 20 << 20) == 16);
 }
 }
 

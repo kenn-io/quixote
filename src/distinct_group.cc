@@ -790,17 +790,20 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
     std::lock_guard bguard(bstate.ledger->mutex);
     headroom = bstate.limit > bstate.used ? bstate.limit - bstate.used : 0;
   }
-  size_t max_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
+  const size_t usual_p = std::clamp<size_t>(std::bit_ceil(contexts_ * 4), 16, 128);
   // The more partitions, the more likely the table of each fits into a cache. Groups gain nothing by that. Each
   // partition has a part of most groups, and these have to be added up in the end.
-  if (!key_count_) max_p = std::max<size_t>(max_p, std::bit_floor(expected_rows / kPartitionRows));
+  const size_t max_p = key_count_ ? usual_p : std::max<size_t>(usual_p, std::bit_floor(expected_rows / kPartitionRows));
   size_t chosen_p = 0;
   size_t chosen_chunk = 0;
   for (size_t p = max_p; p >= 16; p >>= 1) {
     for (size_t chunk : {size_t{256}, size_t{128}, size_t{64}}) {
       const uint64_t staging = static_cast<uint64_t>(contexts_) * p * chunk * op.layout.row_stride;
       const uint64_t per_part = static_cast<uint64_t>(p) * (24ULL << 10);
-      if (headroom >= (staging + per_part) * 3) {
+      // More than usual are only for speed. So those of all operands and the rows that wait in them may take just a
+      // small share of the memory.
+      const uint64_t waiting = static_cast<uint64_t>(p) * kFewestPassRows * op.layout.row_stride;
+      if (headroom >= (p > usual_p ? (staging + per_part + waiting) * 16 * operands_.size() : (staging + per_part) * 3)) {
         chosen_p = p;
         chosen_chunk = chunk;
         break;
@@ -813,7 +816,7 @@ void DistinctState::TryActivatePartitioned(size_t d, uint64_t expected_rows) {
   op.num_partitions = chosen_p;
   op.part_shift = 64 - static_cast<unsigned>(std::countr_zero(chosen_p));
   op.chunk_rows = chosen_chunk;
-  op.pass_rows = key_count_ ? kGroupedPassRows : kPassRows;
+  op.pass_rows = key_count_ ? kFewestPassRows : kPassRows;
   op.max_queued_bytes = std::clamp<size_t>(headroom / 8, 256ULL << 10, 32ULL << 20);
   op.max_recycled_chunks = std::clamp<size_t>(
       op.max_queued_bytes / std::max<size_t>(1, chosen_p * chosen_chunk * op.layout.row_stride * 2),
@@ -850,7 +853,12 @@ void DistinctState::FlushChunkToPartition(size_t d, WorkerOperandState& wo, size
       part.free_chunks.pop_back();
     }
   }
-  if (allow_drain && (p_rows >= op.pass_rows || total_q >= op.max_queued_bytes)) {
+  // With little memory left, rows wait no longer than they have to.
+  const auto scarce = [&] {
+    const auto& state = *budget_->state();
+    return total_q >= (state.limit - std::min<uint64_t>(state.limit, state.used.load(std::memory_order_relaxed))) / 64;
+  };
+  if (allow_drain && (p_rows >= op.pass_rows || total_q >= op.max_queued_bytes || (p_rows >= kFewestPassRows && scarce()))) {
     DrainPartitionTry(d, p);
     if (op.queued_bytes.load(std::memory_order_relaxed) >= op.max_queued_bytes) {
       for (size_t off = 1; off < op.num_partitions; ++off) {

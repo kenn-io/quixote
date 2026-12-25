@@ -176,8 +176,9 @@ struct DistinctReducer {
 class DistinctState {
  public:
   static constexpr size_t kPartitionThreshold = 8192;
-  // A context adds the rows of a partition to its table once so many wait there.
-  static constexpr size_t kGroupedPassRows = 4096, kPassRows = 16384;
+  // A context adds the rows of a partition to its table once so many wait there: the fewest with groups, or if memory
+  // is scarce.
+  static constexpr size_t kFewestPassRows = 4096, kPassRows = 16384;
   // So many rows are worth a partition of their own, up to so many partitions.
   static constexpr size_t kPartitionRows = 16384, kMostPartitions = 256;
   static constexpr size_t kSeenFilterSlots = 2048;
