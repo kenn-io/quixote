@@ -7,7 +7,7 @@
 
 namespace quixote::detail {
 namespace {
-constexpr uint64_t kMostPlaces = uint64_t{1} << 16;
+constexpr uint64_t kMostPlaces = uint64_t{1} << 16, kFewPlaces = uint64_t{1} << 14;
 constexpr size_t kSample = 1024;
 // In the table for a moment: a place that the present batch is the first to use, before and after it is listed.
 constexpr uint32_t kNew = UINT32_MAX, kListed = kNew - 1;
@@ -73,9 +73,10 @@ Range RangeOf(const SmallKeys::Digit& digit) {
   });
 }
 
-// Whether at least one of 128 rows has the place of an earlier one. If 65,536 places are equally likely, eight of 1,024
-// rows do on average.
-[[gnu::noinline]] bool Repeat(std::span<const uint32_t> places) {
+// Whether a batch of so many rows probably has at least as many as there are different places, judged by its first ones.
+// If all of p places are equally likely, about n * n / 2p of n rows repeat an earlier one. If there are more places than
+// rows, most rows are the first at theirs. Then the next batches show whether they come again.
+[[gnu::noinline]] bool Repeat(std::span<const uint32_t> places, uint64_t rows) {
   std::array<uint64_t, kMostPlaces / 64> seen{};
   size_t repeats = 0;
   for (const auto place : places) {
@@ -84,7 +85,7 @@ Range RangeOf(const SmallKeys::Digit& digit) {
     repeats += (word & bit) != 0;
     word |= bit;
   }
-  return repeats * 128 >= places.size();
+  return 2 * repeats * rows >= places.size() * places.size();
 }
 
 // Whether something takes little of the memory that a query has left. Only then a table is made, or the lists for new
@@ -102,8 +103,9 @@ bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
                 uint64_t count, Selection selection, SmallKeys& known, bool repeated, std::span<uint32_t> ids) {
   const size_t keys = plan.keys.size();
   std::array<const Column*, SmallKeys::kMostKeys> texts{};
-  // The table is cleared for each new dictionary, so it must be small beside the rows too.
-  const uint64_t most = std::min<uint64_t>(kMostPlaces, 4 * uint64_t{ids.size()});
+  // The table is cleared for each new dictionary, so it must be small beside the rows too. A filter can leave few rows
+  // of each batch, though, and many batches share a dictionary. See Paid for tables that are not used for long.
+  const uint64_t most = std::clamp<uint64_t>(4 * uint64_t{ids.size()}, kFewPlaces, kMostPlaces);
   uint64_t entries = 1;
   bool same = !known.groups.empty();
   for (size_t c = 0; c < keys; ++c) {
@@ -189,7 +191,7 @@ bool FindPlaces(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   // have shown already that they do.
   if (known.groups.empty() && !known.Paid() && !repeated) {
     place(sample);
-    if (!Repeat(sample)) return give_up();
+    if (!Repeat(sample, ids.size())) return give_up();
   }
   // The range of the sample, or that of the batches before, can be too small. Then a second pass has the right one.
   for (int pass = 0; !place(ids); ++pass)

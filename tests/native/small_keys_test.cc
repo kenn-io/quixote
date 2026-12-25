@@ -218,15 +218,40 @@ void FewCombinationsTakeLittleMemory() {
   CHECK(peak(1) <= peak(int64_t{1} << 40) + 4096);
 }
 
-// Where every combination comes once, a table would only be one more thing to fill. The first rows show it, before the
-// table takes memory. Where the same combinations come in any order, a table is made although most are still new.
+// A filter can leave few rows of each batch, while two dictionaries have far more combinations. One table serves all
+// batches that share them. Where each batch has its own, clearing a table for so few rows would cost more than it saves.
+void FewRowsOfLargeDictionaries() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("s"), Col("u")}, {CountRows().Alias("c")});
+  Texts texts;
+  for (int i = 0; i < 64; ++i) texts.push_back(std::string(1, static_cast<char>('0' + i)));
+  for (const bool shared : {true, false}) {
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    const auto first = Entries(memory, texts);
+    size_t tables = 0;
+    for (int64_t batch = 0; batch < 100; ++batch) {
+      std::vector<std::vector<Cell>> cells(5);
+      for (int64_t r = 0; r < 300; ++r) for (int64_t c = 0; c < 5; ++c) cells[c].push_back((r % 4 + 1) * (c + 3));
+      const auto entries = shared ? first : Entries(memory, texts);
+      AccumulateGroups(scratch, plan, Input(memory, {texts, texts}, {entries, entries}, cells), 0, 300, {}, groups);
+      const auto& known = groups.scratch.small_keys;
+      tables += !known.groups.empty() && known.digits[0].dictionary.lock() == entries;
+    }
+    CHECK(groups.size() == 4 && (shared ? tables == 100 : tables <= 8));
+  }
+}
+
+// Where nearly every combination comes once, a table would only be one more thing to fill. The first rows show it, before
+// the table takes memory. Where the same combinations come in any order, a table is made.
 void CombinationsThatDoNotRepeat() {
   const auto plan = BindGroupBy(BindInput(kSchema), {Col("i"), Col("v")}, {CountRows().Alias("c")});
-  const auto peak = [&](bool once, int64_t distance) {
+  const auto peak = [&](bool once, int64_t distance, size_t twice = 0) {
     std::mt19937 random(3);
     std::vector<int64_t> pairs(16'384);
-    for (int64_t n = 0; auto& pair : pairs) pair = once ? n++ : random() % 16'384;
+    for (int64_t n = 0; auto& pair : pairs) pair = once ? n++ : random() % 8192;
     std::ranges::shuffle(pairs, random);
+    for (size_t i = 0; i < twice; ++i) pairs[1000 + i] = pairs[i];
     std::vector<std::vector<Cell>> cells(5);
     for (const auto pair : pairs)
       for (int64_t c = 0; c < 5; ++c) cells[c].push_back(c < 2 ? 0 : c == 2 ? pair / 128 : c == 4 ? pair % 128 * distance : 0);
@@ -234,10 +259,10 @@ void CombinationsThatDoNotRepeat() {
     KernelScratch scratch(&memory.resource);
     GroupState groups(&memory.resource, plan, &memory.resource);
     AccumulateGroups(scratch, plan, Input(source, {Texts{"a"}, Texts{"a"}}, {}, cells), 0, 16'384, {}, groups);
-    CHECK(groups.scratch.small_keys.groups.empty() == (once || distance > 1) && (!once || groups.size() == 16'384));
+    CHECK(groups.scratch.small_keys.groups.empty() == (once || distance > 1) && (!once || groups.size() == 16'384 - twice));
     return memory.resource.ledger()->stats().peak_working_bytes;
   };
-  CHECK(peak(true, 1) == peak(true, int64_t{1} << 40));
+  CHECK(peak(true, 1) == peak(true, int64_t{1} << 40) && peak(true, 1, 8) == peak(true, int64_t{1} << 40, 8));
   peak(false, 1);
   // No batch repeats a combination, but each has those of the first one. The next look after that finds it out.
   Memory memory;
@@ -379,6 +404,7 @@ int main() {
     TablesThatDoNotPay();
     FewCombinationsTakeLittleMemory();
     CombinationsThatDoNotRepeat();
+    FewRowsOfLargeDictionaries();
     OneTableForTwoRanges();
     ManyDictionaries();
     SortedKeysKeepTheirRanges();

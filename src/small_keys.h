@@ -29,13 +29,14 @@ struct SmallKeys {
   // While the first rows of a batch are looked up: the new places, their first rows, and the groups of these.
   std::pmr::vector<uint32_t> added, first, ids;
   // The first row at a place costs more than this saves for another one. So a table must have had several rows for each
-  // place that it used before another one may follow it. Else, or after it was given up, the next batches go another way.
+  // place that it used before another one may follow it, and enough of them for the time to clear all places. Else, or
+  // after it was given up, the next batches go another way.
   uint64_t rows = 0, first_rows = 0;
   // Of the batch before this one, and the groups that there were when it came. If it brought few new ones, its rows
   // repeated combinations of earlier batches.
   uint64_t last_rows = 0, last_groups = 0;
   RunGauge gauge{64};
-  bool Paid() const { return first_rows * 3 < rows; }
+  bool Paid() const { return first_rows * 3 < rows && groups.size() <= 4 * rows; }
   void GiveUp() {
     for (auto* v : {&groups, &added, &first, &ids}) std::pmr::vector<uint32_t>(v->get_allocator()).swap(*v);
     rows = first_rows = 0;
