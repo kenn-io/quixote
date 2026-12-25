@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
+from parquet_footer import MAX, MAX_EXACT, NULL_COUNT, edit_statistics
 from runtime_factory import make_runtime
 
 pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
@@ -126,3 +127,56 @@ def test_the_profile_counts_the_rows_all_the_same(session):
     result = session.sql(f"SELECT count(*) AS n, max(price) AS a FROM plain WHERE {RANGE}").collect(profile=True)
     rows = {op["name"]: (op["rows_in"], op["rows_out"]) for op in result.profile.operators}
     assert rows["Filter"] == (ROWS, 5100 - 700)
+
+
+def _change(number, value):
+    def change(statistics, group):
+        statistics.pop(number, None)
+        if value is not None:
+            statistics[number] = value
+    return change
+
+
+# `id >= 2` cuts through the first of three row groups and holds in the others.
+@pytest.mark.parametrize("statistics, changes, read", [
+    (True, [], {"count(*)": 1, "max(s)": 1, "count(s)": 1, "max(n)": 1}),
+    # Statistics for some columns only.
+    (["id"], [], {"count(*)": 1, "max(s)": 3, "count(s)": 3, "max(n)": 3}),
+    (["id", "n"], [], {"count(*)": 1, "max(s)": 3, "max(n)": 1}),
+    (["s", "n"], [], {"count(*)": 3, "max(s)": 3, "max(n)": 3}),
+    # Without the number of NULLs, or with one that cannot be, nobody knows how many texts there are.
+    (True, [("s", NULL_COUNT, None)], {"count(*)": 1, "max(s)": 1, "count(s)": 3}),
+    (True, [("s", NULL_COUNT, 5)], {"count(*)": 1, "count(s)": 3}),
+    (True, [("s", NULL_COUNT, -1)], {"count(*)": 1, "count(s)": 3}),
+    # A row whose `id` is NULL would not pass the filter.
+    (True, [("id", NULL_COUNT, None)], {"count(*)": 3, "max(s)": 3}),
+    (True, [("id", NULL_COUNT, 5)], {"count(*)": 3, "max(s)": 3}),
+    # A writer may cut a long text, and then the largest value is only a limit.
+    (True, [("s", MAX, b"zz"), ("s", MAX_EXACT, False)], {"count(*)": 1, "max(s)": 3, "count(s)": 1}),
+    (True, [("s", MAX, b"zz"), ("s", MAX_EXACT, None)], {"count(*)": 1, "max(s)": 3, "count(s)": 1}),
+])
+def test_statistics_that_say_too_little(tmp_path, statistics, changes, read):
+    table = pa.table({"id": pa.array(range(12), pa.int64()), "n": pa.array([5, 1, 9, 4, 7, 3, 8, 2, 6, 0, 11, 10], pa.int64()),
+                      "s": ["b", "y", "a", "c", None, "q", "d", "x", "e", None, "w", "f"]})
+    pq.write_table(table, tmp_path / "t.parquet", row_group_size=4, write_statistics=statistics, use_dictionary=False)
+    for column, number, value in changes:
+        edit_statistics(tmp_path / "t.parquet", column, _change(number, value))
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("memory", table)
+        session.register("t", tmp_path / "t.parquet")
+        for value, groups in read.items():
+            answer, _, seen = ask(session, f"SELECT {value} AS a FROM t WHERE id >= 2")
+            assert answer.equals(ask(session, f"SELECT {value} AS a FROM memory WHERE id >= 2")[0]), value
+            assert seen == groups, value
+
+
+def test_a_long_text_inside_the_range_is_read(tmp_path):
+    # Our writer cuts these, and the largest one is in the second row group.
+    texts = ["a", "b", "x" * 3000 + "a", "x" * 3000 + "z", "n", "o"]
+    table = pa.table({"id": pa.array(range(6), pa.int64()), "s": texts})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.register("memory", table)
+        session.sql("SELECT * FROM memory").write_parquet(tmp_path / "t.parquet", row_group_rows=2, page_rows=2)
+        session.register("t", tmp_path / "t.parquet")
+        answer, _, groups = ask(session, "SELECT max(s) AS a, min(s) AS b, count(*) AS n FROM t WHERE id >= 1")
+        assert answer.to_pylist() == [{"a": texts[3], "b": "b", "n": 5}] and groups == 2
