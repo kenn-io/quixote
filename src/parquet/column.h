@@ -93,6 +93,8 @@ class ColumnReader {
     return !prefix_ && page_left_;
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
+  // The pages are not from the file, so a profile must not count them.
+  void SetMadeUp() { made_up_ = true; }
   bool decoding() const;
   // A suspended page that uses the context's Zstd state or holds a Brotli window.
   bool owns_decoder() const;
@@ -235,7 +237,7 @@ class ColumnReader {
   std::shared_ptr<parquet_gzip::Decoder> gzip_;
   std::shared_ptr<parquet_brotli::Decoder> brotli_;
   DecodedPages* pages_;
-  bool save_pages_;
+  bool save_pages_, made_up_ = false;
   int64_t page_offset_ = 0;
   Page encoded_;
   MutableBuffer decoded_;
