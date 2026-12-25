@@ -472,6 +472,11 @@ struct ScanProjection {
   // Physical columns whose output slots receive Int64 byte lengths. Filter
   // slots continue to see the original column.
   std::vector<size_t> byte_lengths;
+  // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
+  // utf8.h. A scan decides that for each batch.
+  std::vector<size_t> coded_text;
+  // Not for a dictionary of single bytes: a grouping by two such texts looks up the pair of bytes.
+  bool single_bytes_as_text = false;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
@@ -482,5 +487,7 @@ ScanProjection PruneInput(BoundPlan& plan, std::optional<size_t> first_filter = 
 // Turn each ByteLength of a string column that nothing else reads into an Int64
 // column, and list the columns whose output slots must then receive lengths.
 void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection);
+// List the text columns that a grouping uses as keys and for nothing else in `coded_text`.
+void ProjectCodedText(const BoundPlan& plan, ScanProjection& projection);
 
 }  // namespace quixote::detail

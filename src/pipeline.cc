@@ -17,6 +17,7 @@
 #include "radix_group.h"
 #include "spill.h"
 #include "utf8.h"
+#include "string_ops_view.h"
 #include "filtered_collect.h"
 #include "masked_reduce.h"
 #include "decimal_reduce.h"
@@ -228,7 +229,22 @@ struct GroupSpill {
     }
   }
 
+  // The bytes of the strings from row `begin` to `end` of a column with a dictionary, and those of the longest.
+  // Stops at the row that brings them to `most`.
+  static std::pair<uint64_t, uint64_t> CodedBytes(const Column& column, uint64_t begin, uint64_t end,
+                                                  uint64_t most = UINT64_MAX) {
+    const StringColumnView texts(column);
+    uint64_t total = 0, longest = 0;
+    for (uint64_t row = begin; row < end && total < most; ++row) {
+      const uint64_t bytes = texts.Get(row).value_or(std::string_view{}).size();
+      total += bytes;
+      longest = std::max(longest, bytes);
+    }
+    return {total, longest};
+  }
+
   static uint64_t LongestString(const Column& column, uint64_t begin, uint64_t end) {
+    if (Dictionary(column)) return CodedBytes(column, begin, end).second;
     const auto longest = [&]<class Offset>(Offset) {
       const auto* offsets = column.offsets.data();
       Offset previous = LoadOffset<Offset>(offsets, column.offset + begin), most = 0;
@@ -248,11 +264,22 @@ struct GroupSpill {
   // before a flush, which needs room for copies of its longest key.
   size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
+    // A group table takes the text of an entry once, so small dictionaries need no look at the rows. Larger ones
+    // together could exceed the bound for any number of rows.
+    WorkingBound dictionaries(input_bytes);
+    for (const auto& column : columns) if (const auto* texts = Dictionary(column)) dictionaries.Add(texts->values.size());
     while (count) {
       const auto first = begin + (selection ? selection->front() : 0);
       const auto end = begin + (selection ? uint64_t((*selection)[count - 1]) + 1 : count);
       WorkingBound growth(input_bytes + 1);
       for (const auto& column : columns) {
+        if (const auto* texts = Dictionary(column)) {
+          uint64_t bytes = texts->values.size();
+          if (count == 1 || dictionaries.bytes() > input_bytes / 2)
+            bytes = std::min(bytes, CodedBytes(column, first, end, std::min(bytes, input_bytes + 1)).first);
+          growth.Add(bytes);
+          continue;
+        }
         if (column.children || !column.offsets.size()) continue;
         growth.Add(StringOffset(column, column.offset + end) - StringOffset(column, column.offset + first));
       }
@@ -273,7 +300,8 @@ struct GroupSpill {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
           } else if (growth.bytes() > long_key_bytes && std::ranges::any_of(columns, [&](const auto& column) {
-                return !column.children && column.offsets.size() && LongestString(column, first, end) > long_key_bytes;
+                return (Dictionary(column) || (!column.children && column.offsets.size())) &&
+                    LongestString(column, first, end) > long_key_bytes;
               })) {
             oversized_keys.store(true, std::memory_order_relaxed);
           }
@@ -4143,6 +4171,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     lazy->projection.cutoff = cutoff;
     lazy->projection.filtering |= selects_rows;
     input->scan->ProjectByteLengths(*bound, lazy->projection);
+    input->scan->ProjectCodedText(*bound, lazy->projection);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     lazy->projection.require_positions = bound->emit_row_position;

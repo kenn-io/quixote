@@ -151,6 +151,8 @@ class ScanPlan {
   // A scan that can supply lengths directly may replace exclusive uses of
   // ByteLength(column) with an Int64 output slot after input pruning.
   virtual void ProjectByteLengths(BoundPlan&, ScanProjection&) const {}
+  // A scan that can hand over the numbers of dictionary entries may call the function of this name.
+  virtual void ProjectCodedText(const BoundPlan&, ScanProjection&) const {}
   // True for a scan plan produced by FetchPositions (or a deferred proxy for one).
   virtual bool IsPositionFetch() const { return false; }
   // Total row count from metadata when known without reading data.
