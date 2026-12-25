@@ -31,8 +31,8 @@ def tables():
             None if j % 5 == 0 else "x" * (8000 if j == 7 else 5) for j in range(i, i + 500)]}) for i in range(0, BUILD, 500)),
         "q": pa.table({"k": pa.array(range(BUILD), pa.int64()), "s": ["x" * (8000 if i == 7 else 5) for i in range(BUILD)]}),
         "many": pa.table({"id": pa.array([7 if i % 10 == 0 else i for i in range(BUILD)], pa.int64())}),
-        "ids": pa.table({"id": pa.array(range(40_000), pa.int64())}),
-        "start": pa.table({"k": pa.array(range(40_000), pa.int64()), "s": ["x" * (8000 if i < 1000 else 5) for i in range(40_000)]}),
+        "ids": pa.table({"id": pa.array(range(BUILD), pa.int64())}),
+        "start": pa.table({"k": pa.array(range(BUILD), pa.int64()), "s": ["x" * (8000 if i < 150 else 5) for i in range(BUILD)]}),
         # A null of the struct takes about 500 bytes.
         "z": pa.table({"id": pa.array(range(BUILD), pa.int64()), "st": pa.StructArray.from_arrays(
             [pa.array(range(BUILD), pa.int64())] * 60, names=[f"f{i}" for i in range(60)])}),
@@ -55,7 +55,7 @@ QUERIES = {
     "one long text": ("SELECT * FROM f JOIN o ON f.k = o.id", PROBE),
     "one long text in several batches": ("SELECT * FROM f JOIN parts ON f.k = parts.id", PROBE),
     "one long text with many matches": ("SELECT * FROM q JOIN many ON q.k = many.id", BUILD),
-    "long texts in a row": ("SELECT * FROM start JOIN ids ON start.k = ids.id", 40_000),
+    "long texts in a row": ("SELECT * FROM start JOIN ids ON start.k = ids.id", BUILD),
     "one long text and a condition": ("SELECT * FROM f JOIN o ON f.k = o.id AND f.k + o.id >= 0", PROBE),
     # Most rows of `w` pass the join without a candidate for the condition. Every hundredth has two matches, so
     # the join has to copy the rows and cannot hand on a part of the table.
@@ -112,11 +112,26 @@ def test_a_batch_that_is_cut_keeps_its_rows(name):
     for id in right["id"].to_pylist():
         matches[id] = matches.get(id, 0) + 1
     expected = [(k, k, texts[k]) for k in left["k"].to_pylist() for _ in range(matches.get(k, 0))]
-    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime, query_memory_limit=6 * 2**20) as session:
+    limit = 1.25 if "row" in name else 6
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime, query_memory_limit=int(limit * 2**20)) as session:
         for table in ("f", "o", "parts", "q", "many", "start", "ids"):
             session.register(table, tables()[table])
         batches = list(pa.RecordBatchReader.from_stream(session.sql(query).stream()))
     assert [row for batch in batches for row in zip(*(column.to_pylist() for column in batch.columns))] == expected
+
+
+@pytest.mark.parametrize("text", ["t", "CASE WHEN k = '9' THEN k ELSE t END"], ids=["of the caller", "computed"])
+@pytest.mark.parametrize("others", [["1", "2"], ["3"]], ids=["semi", "anti"])
+def test_two_long_rows_that_stay(others, text):
+    """There is room for the batch with both, but not for a copy of each. So the join has to hand on the batch."""
+    table = pa.table({"k": ["1", "2"], "t": ["a" * 300_000, "b" * 300_000]})
+    exists = "EXISTS" if "1" in others else "NOT EXISTS"
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime, query_memory_limit=(1000 if text == "t" else 1500) << 10) as session:
+        session.register("p", table)
+        session.register("others", pa.table({"k": others}))
+        query = session.sql(f"SELECT * FROM (SELECT k, {text} AS t FROM p) AS p WHERE {exists} (SELECT 1 FROM others AS o WHERE o.k = p.k)")
+        for _ in range(20):  # by chance, one thread can make both copies one after the other
+            assert pa.table(pa.RecordBatchReader.from_stream(query.stream()).read_all()).equals(table)
 
 
 if hasattr(os, "sched_setaffinity"):

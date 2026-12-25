@@ -749,35 +749,42 @@ void LimitedJoinTakesFewerContexts(JoinType type, bool filtered) {
   }
 }
 
-// A copy of all these texts is larger than the usual batch of a join with such a limit. If all rows stay and there is
-// room for the input batch in each context, the join hands it on and copies nothing. Otherwise it copies a part at a time.
+// If all rows of a batch stay, a semi join hands it on. A copy of these texts would be larger than its usual batches, and
+// it makes that a part at a time if some rows do not stay.
 void SemiJoinHandsOnABatchWhoseRowsAllStay() {
-  constexpr int64_t kRows = 4000;
+  constexpr int64_t kRows = 500;
   std::vector<Cell> ids(kRows);
   std::iota(ids.begin(), ids.end(), 0);
   const Schema schema{{{"id", Type::Int64, false, {}}}, {}};
-  auto runtime = MakeTestRuntime({2, 1, 128 << 20});
-  Session session(runtime, 32 << 20);
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  Session session(runtime, 16 << 20);
   const auto numbers = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {ids})}));
-  const auto probe = session.Sql("SELECT id, CAST(id % 50 AS VARCHAR) AS k, lpad(CAST(id AS VARCHAR), 2000, 'x') AS t FROM n", {{"n", numbers}}).Collect();
-  CHECK(probe.batches().size() == 1);
-  for (const int64_t keys : {50, 49})
-    for (const uint64_t mib : {24, 8}) {
-      const auto build = session.Sql("SELECT CAST(id AS VARCHAR) AS k FROM n WHERE id < " + std::to_string(keys), {{"n", numbers}}).Collect();
-      Session limited(runtime, mib << 20);
-      auto stream = limited.FromTable(probe).Join(limited.FromTable(build), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
-      const bool whole = keys == 50 && mib == 24;
-      std::size_t parts = 0;
-      std::vector<Cell> found;
-      while (auto part = stream.Next()) {
-        ++parts;
-        CHECK((Columns(*part)[2].values.data() == Columns(probe.batches().front())[2].values.data()) == whole);
-        for (auto value : Values(Table::FromBatches(part->schema(), {*part}))) found.push_back(value);
-      }
-      auto expected = ids;
-      std::erase_if(expected, [&](Cell id) { return *id % 50 >= keys; });
-      CHECK((parts == 1) == whole && found == expected);
+  const std::string texts = "SELECT id, CAST(id % 50 AS VARCHAR) AS k, lpad(CAST(id AS VARCHAR), 1000, 'x') AS t FROM n";
+  const auto held = session.Sql(texts, {{"n", numbers}}).Collect();
+  CHECK(held.batches().size() == 1);
+  const auto run = [&](uint64_t kib, int64_t keys, bool computed) {
+    const auto build = session.Sql("SELECT CAST(id AS VARCHAR) AS k FROM n WHERE id < " + std::to_string(keys), {{"n", numbers}}).Collect();
+    Session limited(runtime, kib << 10);
+    const auto probe = computed ? limited.Sql(texts, {{"n", limited.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {ids})}))}})
+                                : limited.FromTable(held);
+    auto stream = probe.Join(limited.FromTable(build), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
+    std::size_t parts = 0;
+    std::vector<Cell> found;
+    while (auto part = stream.Next()) {
+      ++parts;
+      if (!computed && keys == 50) CHECK(Columns(*part)[2].values.data() == Columns(held.batches().front())[2].values.data());
+      for (auto value : Values(Table::FromBatches(part->schema(), {*part}))) found.push_back(value);
     }
+    auto expected = ids;
+    std::erase_if(expected, [&](Cell id) { return *id % 50 >= keys; });
+    CHECK(found == expected);
+    return parts;
+  };
+  // These belong to somebody else, so they take no memory of the query, whatever its limit is.
+  CHECK(run(4 << 10, 50, false) == 1 && run(400, 50, false) == 1);
+  CHECK(run(1 << 10, 49, false) > 1);
+  // The query pays for these. Each thread has to have room for such a batch, since the next step keeps it for a while.
+  CHECK(run(4 << 10, 50, true) == 1 && run(1200, 50, true) > 1);
 }
 
 // Keeps the last batches, like threads of a next step that hold one each while they wait for a core.

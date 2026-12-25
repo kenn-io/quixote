@@ -3834,11 +3834,10 @@ class JoinState {
           const auto bytes = [&](uint64_t rows) {
             return rows * copied_.fixed + BatchBytes(*current_, copied_.left, position_, rows);
           };
-          // If all rows of a batch stay, the join hands it on without a copy. The next step then keeps all of it for a
-          // while. So take the batch as a whole if there is room for one like it in each context. Otherwise all rows
-          // of the range should fit into one batch.
+          // If all rows of a batch stay, the join hands it on without a copy, and takes such a batch as a whole.
+          // Otherwise all rows of the range should fit into one batch.
           const auto all = static_cast<uint32_t>(current_->num_rows());
-          if (!position_ && all <= std::max(most_, kPairs) && bytes(all) <= room_ / locals_.size()) local.count = all;
+          if (!position_ && all <= std::max(most_, kPairs) && CanHandOn(*current_, bytes(all))) local.count = all;
           else local.count = std::max<uint64_t>(1, LongestFit(local.count, share_, bytes));
         }
         position_ += local.count;
@@ -3933,6 +3932,18 @@ class JoinState {
     const auto usual = most_ * width;
     share_ = std::min(kMostBytes, std::max<uint64_t>(usual + usual / 8, free / 4 / locals_.size()));
     plenty_ = 2 * locals_.size() * (kScratchBytes + usual) <= free / 2;
+  }
+
+  // Called with mutex_ held. Whether a semi or anti join can hand on this batch as it is. The next step then keeps all
+  // of it for a while, so there has to be room for one like it in each context. With less, a copy of a few rows at a
+  // time is better. But it is not if the batch takes no memory of this query, or if a single row needs much of what
+  // is left.
+  bool CanHandOn(const Batch& batch, uint64_t bytes) const {
+    if (bytes <= room_ / locals_.size()) return true;
+    bool charged = false;
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out)
+      charged |= Columns(batch)[plan_.output_columns.empty() ? out : plan_.output_columns[out]].ChargedTo(*budget_);
+    return !charged || MaxRowBytes(batch, copied_.left, 0, batch.num_rows()) > Free() / 4 / locals_.size();
   }
 
   // Copies the columns of the first pairs that fit into one batch, and reduces `pairs` to those. Nearly always all of
