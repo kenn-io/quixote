@@ -10,6 +10,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "quixote/cancel_token.h"
 #include "quixote/parquet.h"
 #include "scan.h"
 
@@ -40,6 +41,28 @@ class File {
   // open file does not change what a reader finds in it.
   virtual bool SameContent() const { return true; }
 };
+// A file that the application reads. A read can take any time.
+class HostFile final : public File {
+ public:
+  HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
+  // The same file for one execution. Asks the application nothing.
+  HostFile(const HostFile& planned, CancelToken cancel)
+      : file_(planned.file_), cancel_(std::move(cancel)), name_(planned.name_), size_(planned.size_) {}
+  int64_t size() const override { return size_; }
+  std::string_view path() const override { return name_; }
+  bool CanReadAvailable() const noexcept override { return false; }
+  std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+  void Read(int64_t offset, std::span<std::byte> to) const override;
+  // Whether the last read has thrown what the application threw.
+  bool failed() const { return failed_; }
+
+ private:
+  std::shared_ptr<RandomAccessFile> file_;
+  CancelToken cancel_;
+  std::string name_;
+  int64_t size_;
+  mutable bool failed_ = false;
+};
 std::shared_ptr<File> OpenFile(const std::string& path);
 // One of the files of a scan: `file`, or if that is null, the local file at `path`, opened when it is read.
 struct ScanFile {
@@ -63,13 +86,3 @@ std::shared_ptr<ScanPlan> MakeScan(const std::vector<ScanFile>&, std::shared_ptr
 void RegisterParquetAt(Session&, std::string name, std::vector<std::string> paths,
                        std::chrono::system_clock::time_point now);
 }  // namespace quixote::detail::parquet_scan
-
-namespace quixote {
-// Closed until an application can write one of its own. What MemoryFile() was given.
-class RandomAccessFile {
- public:
-  std::span<const std::byte> bytes;
-  std::shared_ptr<const void> owner;
-  std::string name;
-};
-}  // namespace quixote

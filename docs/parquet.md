@@ -22,6 +22,20 @@ private, with no compatibility promise to Arrow's Parquet reader API. A list of
 such a file themselves. Its page index is read on an I/O thread, as for other
 files. Because the file never changes, the scan does not compare versions of it.
 
+The application can also read a file itself (`RandomAccessFile`). Such a read can take
+any time, so it runs neither on a CPU worker nor on an I/O thread, but on a waiting
+thread, like the calls of a table source (`StartStorageRead`). It reads what the I/O
+thread would read for a local file, and then the CPU workers decode it. Until it
+returns, its thread owns the context of the scan. The runtime calls that context again
+all the same, so that it can hand on finished rows. `State::Next` therefore looks at
+`host_reads_` before anything else. A read can also outlast its stage, for example a
+branch of a `UNION ALL` that a `LIMIT` ends. So it holds the stage (`ScanOwner`).
+A stage cancels the token of its reads when its own `LIMIT` has enough rows, when a later
+stage stops it and when the query ends. What the application throws after that counts
+for nothing. A footer is read while a query is planned, on the thread that plans it.
+A scan that is planned without SQL is an `ActiveStatement` for this, or `Session::Cancel()`
+would not find it.
+
 `ParquetFile::hidden` names rows that no query may see. A slice that has such rows
 starts its filter from a mask without them, and does not expand their text from a
 dictionary. A test of a whole dictionary can include values that only they use. It

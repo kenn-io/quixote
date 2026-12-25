@@ -156,7 +156,7 @@ you already have an Arrow C Stream of the requested columns, return
   [memory budget](semantics.md#memory-budgets) while its source waits. Give sessions small
   budgets if many of them wait, or the next query has to wait for memory.
 - **Limits of a server.** Sources wait at the same time, however many there are.
-  `RuntimeOptions::io_threads` limits only files. If a server allows a certain number of
+  `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
   requests, count them in your code, for example with a semaphore. The wait for it must
   end when `RequestCancel()` comes.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for

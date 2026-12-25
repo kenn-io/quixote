@@ -3,7 +3,9 @@
 #include "parquet/write.h"
 #include "quixote/parquet.h"
 #include "sql/catalog.h"
+#include "active_statement.h"
 #include "batch.h"
+#include "cancel_token.h"
 #include "file.h"
 #include "path_text.h"
 #include "column.h"
@@ -301,6 +303,52 @@ class BytesInMemory final : public File {
   const std::string name_;
 };
 
+}  // namespace
+
+HostFile::HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel)
+    : file_(std::move(file)), cancel_(std::move(cancel)), name_(file_->name()) {
+  const auto size = file_->size();
+  if (size > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
+  size_ = static_cast<int64_t>(size);
+}
+
+void HostFile::Read(int64_t offset, std::span<std::byte> to) const {
+  if (offset < 0 || offset > size_ || to.size() > uint64_t(size_ - offset))
+    throw EngineError(ErrorCode::IO, "Parquet read beyond the end of the file");
+  if (to.empty()) return;
+  failed_ = true;
+  if (cancel_.cancelled()) ThrowCancelled();
+  const auto read = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel_);
+  if (cancel_.cancelled()) ThrowCancelled();
+  if (read != to.size())
+    throw EngineError(ErrorCode::IO, (name_.empty() ? "a file" : "file '" + name_ + "'") + " of the application gave " + std::to_string(read) +
+                                         " bytes instead of " + std::to_string(to.size()) + " at offset " + std::to_string(offset));
+  failed_ = false;
+}
+
+namespace {
+bool IsHostFile(const File* file) { return dynamic_cast<const HostFile*>(file); }
+
+// What MemoryFile() returns. A scan takes the bytes from it and never calls ReadAt.
+class BytesFile final : public RandomAccessFile {
+ public:
+  BytesFile(std::span<const std::byte> bytes, std::shared_ptr<const void> owner, std::string name)
+      : bytes(bytes), owner(std::move(owner)), name_(std::move(name)) {}
+  uint64_t size() const override { return bytes.size(); }
+  std::string name() const override { return name_; }
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken&) override {
+    const auto from = bytes.subspan(std::min<uint64_t>(offset, bytes.size()));
+    const auto count = std::min(from.size(), to.size());
+    if (count) std::memcpy(to.data(), from.data(), count);
+    return count;
+  }
+  const std::span<const std::byte> bytes;
+  const std::shared_ptr<const void> owner;
+
+ private:
+  const std::string name_;
+};
+
 class Plan;
 
 uint64_t ReductionWorkingBytes(const Plan& plan,
@@ -332,7 +380,18 @@ struct Context {
       : decoder(budget), columns(resource), chunks(resource), levels(resource), indices(resource), position_matches(resource), mask(resource), answers(resource), entry_pauses(resource), new_entries(resource), passing_entries(resource), unused_mask(resource), candidates(resource), filters(resource), output(resource), summary(resource) {}
   const Partition* partition = nullptr;
   std::unique_ptr<LocalFile> opened;
+  std::optional<HostFile> host;
   const File* file = nullptr;
+  // `planned` is the file of the plan, or null for a local one that this context opens.
+  void SetFile(const File* planned, const CancelToken& cancel) {
+    host.reset();
+    if (const auto* of_host = dynamic_cast<const HostFile*>(planned)) planned = &host.emplace(*of_host, cancel);
+    file = planned;
+  }
+  // The error of an index, which a scan can do without, unless it is one of the application.
+  bool CanIgnore(const EngineError& error) const {
+    return error.code() == ErrorCode::ResourceLimit && !(host && host->failed());
+  }
   const VectoredFile* vectored = nullptr;
   const FileLayout* layout = nullptr;
   void OpenForRead() {
@@ -422,10 +481,12 @@ class State final : public ScanState {
   std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t, uint32_t) override;
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
+  void SetOwner(const ScanOwner& owner) override { owner_ = &owner; }
+  void RequestCancel() noexcept override;
 #if defined(__APPLE__)
   void EnableAdaptiveIO() override {
     // The reduction planner qualified a complete contiguous Apple range.
-    adaptive_io_ = true;
+    adaptive_io_ = !host_reads_;
   }
 #endif
  private:
@@ -437,6 +498,7 @@ class State final : public ScanState {
   void CheckEmpty();
   bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
+  template <class Body> void StartStorageRead(QueryState&, std::size_t, Context&, Body body);
   bool HasSummary(const RowGroup&) const;
   bool Summarize(Context&) const;
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
@@ -508,6 +570,12 @@ class State final : public ScanState {
   }
   size_t ApplyKnownAnswers(Context&, uint32_t count);
   size_t SelectEntries(Context&, size_t filter, size_t active, ScanWork&);
+  // For each context, whether the application reads for it now. The thread of that call then owns the context, and
+  // others only look here. Null if the application reads no file.
+  std::unique_ptr<std::atomic<bool>[]> host_reads_;
+  const ScanOwner* owner_ = nullptr;
+  std::atomic<bool> stopped_{false};
+  CancelSource cancel_;  // Of all reads of this execution.
   std::pmr::vector<Context> contexts_;
   SelectedRows* saving_ = nullptr;
   const SelectedRows* replay_ = nullptr;
@@ -724,6 +792,7 @@ class Plan final : public ScanPlan {
   }
   const Schema& schema() const override { return metadata.schema; }
   const char* ProfileName() const override { return "ParquetScan"; }
+  bool ReadsHostFiles() const override { return reads_host_files; }
   // Adds the most that a reader holds for one column of a row group, other than
   // the text it decodes. False if the file does not tell.
   bool AddReader(WorkingBound& bytes, WorkingBound& pages, uint64_t& brotli, const RowGroup& group, size_t c) const {
@@ -1086,6 +1155,8 @@ class Plan final : public ScanPlan {
   std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
+  bool reads_host_files = std::ranges::any_of(bound->parts, [](const auto& part) { return IsHostFile(part->file.get()); }) ||
+                          IsHostFile(file.get());
   // Its row counts and statistics include hidden rows. They can rule rows out, but they can answer a
   // question only for a row group without hidden rows, where VisibleRows(group) == group.rows.
   const FileMetadata& metadata;
@@ -1265,11 +1336,12 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
     ProfileSlot::Add(op->op.row_groups_pruned, next_ticket_.load());
   }
+  if (plan.ReadsHostFiles()) host_reads_ = std::make_unique<std::atomic<bool>[]>(contexts);
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
   for (std::size_t i = 0; i < contexts; ++i) {
     auto& context = contexts_.emplace_back(budget_, &resource_);
-    context.file = plan.file.get();
+    context.SetFile(plan.file.get(), cancel_.token());
     context.vectored = vectored;
     context.layout = &plan.metadata;
   }
@@ -1577,7 +1649,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
   if (std::ranges::none_of(columns, [&](size_t c) {
         return group.Indexes(c).offsets.valid(context.layout->footer_start);
       })) return false;
-  query.StartIO(index, [this, &context, &group, columns, payload] {
+  StartStorageRead(query, index, context, [this, &context, &group, columns, payload] {
     context.OpenForRead();
     auto& selection = context.selection.emplace(&resource_);
     try {
@@ -1589,7 +1661,7 @@ bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
                       context.layout->footer_start, group.rows, selection.locations[i]);
       }
     } catch (const EngineError& error) {
-      if (error.code() != ErrorCode::ResourceLimit) throw;
+      if (!context.CanIgnore(error)) throw;
       context.selection.reset();
       return;
     }
@@ -1822,6 +1894,7 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
+  if (host_reads_ && host_reads_[index].load(std::memory_order_acquire)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
   auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this
@@ -1935,7 +2008,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.opened.reset();
       context.vectored = nullptr;
       context.partition = plan_.bound->parts[group.file_index].get();
-      context.file = context.partition->file.get();
+      context.SetFile(context.partition->file.get(), cancel_.token());
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
@@ -2038,7 +2111,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       context.interval = 0;
       context.checked_payload_index = seek;
       const auto keys = work.runtime_filters;
-      query.StartIO(index, [this, &context, &layout, &group, keys, use_bounds, seek] {
+      StartStorageRead(query, index, context, [this, &context, &layout, &group, keys, use_bounds, seek] {
         context.OpenForRead();
         auto& selection = context.selection.emplace(&resource_);
         try {
@@ -2055,7 +2128,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
             }
           }
         } catch (const EngineError& e) {
-          if (e.code() != ErrorCode::ResourceLimit) throw;
+          if (!context.CanIgnore(e)) throw;
           context.selection.reset();
           return;
         }
@@ -2821,6 +2894,40 @@ bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
   return true;
 }
 
+// Runs `body`, which reads the file of the context. Until it is done, the context belongs to its thread: one of the
+// I/O pool, or a thread of its own if the application reads, because that can take any time. The runtime does not
+// bind the context to such a read, so that it can go on with what the stage holds back. See Next().
+template <class Body>
+void State::StartStorageRead(QueryState& query, std::size_t index, Context& context, Body body) {
+  if (!context.host) {
+    query.StartIO(index, std::move(body));
+    return;
+  }
+  auto& reads = host_reads_[index];
+  reads.store(true, std::memory_order_relaxed);
+  // The stage can be gone before the read is over, for example a part of a UNION ALL under a LIMIT.
+  query.StartHostCall([this, keep = owner_->Keep(), &query, &reads, body = std::move(body)] {
+    if (stopped_.load(std::memory_order_acquire)) return;
+    try {
+      body();
+    } catch (...) {
+      // After a stop, what the application throws is only its way to stop. If the stop came from an error, the query
+      // has that one. Nobody reads on in this context, so it stays with this call.
+      if (stopped_.load(std::memory_order_acquire)) return;
+      throw;
+    }
+    reads.store(false, std::memory_order_release);
+    query.Wake();
+  });
+}
+
+void State::RequestCancel() noexcept {
+  if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+  CancelledTokens to_tell;
+  cancel_.Cancel(to_tell);
+  to_tell.Tell();
+}
+
 void State::ReadPending(Context& context) {
   if (context.io_query->IsTerminal()) return;
   context.OpenForRead();
@@ -2906,7 +3013,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
           (!plan_.positions && (!skip_rows || context.EarlyPayloadMatch(skip_rows))) || context.dense_positions;
       context.reading = true;
       context.io_query = &query;
-      query.StartIO(index, [this, &context] { ReadPending(context); });
+      StartStorageRead(query, index, context, [this, &context] { ReadPending(context); });
       return ScanStatus::Waiting;
     }
 #if defined(__APPLE__)
@@ -3218,7 +3325,9 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
   }
   return ScanExpandedParquet(session, expanded, std::move(columns));
 }
-static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session, std::vector<ParquetFile> files) {
+// `cancel` is for the footers.
+static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session, std::vector<ParquetFile> files,
+                                                          const CancelToken& cancel) {
   const auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   std::vector<detail::parquet_scan::ScanFile> inputs;
   inputs.reserve(files.size());
@@ -3233,16 +3342,34 @@ static std::vector<detail::parquet_scan::ScanFile> Inputs(const Session& session
     input.field_ids = std::move(field_ids);
     if (!file) continue;
     // The runtime reports the bytes as imported for as long as the scan holds them.
-    auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(file->owner), file->bytes);
-    input.file = std::make_shared<detail::parquet_scan::BytesInMemory>(std::move(bytes), file->name);
+    if (const auto* memory = dynamic_cast<const detail::parquet_scan::BytesFile*>(file.get())) {
+      auto bytes = detail::Buffer::Import(ledger, std::const_pointer_cast<void>(memory->owner), memory->bytes);
+      input.file = std::make_shared<detail::parquet_scan::BytesInMemory>(std::move(bytes), memory->name());
+    } else {
+      input.file = std::make_shared<detail::parquet_scan::HostFile>(std::move(file), cancel);
+    }
   }
   return inputs;
 }
 
+// Runs `plan` with a token for the reads of footers. If the application makes them, they can take any time. Then
+// Session::Cancel() and Close() have to find what is planned here, as they find a statement.
+template <class F>
+static Query PlanFiles(const Session& session, const std::vector<ParquetFile>& files, F plan) {
+  if (std::ranges::all_of(files, [](const ParquetFile& file) {
+        return !file.file || dynamic_cast<const detail::parquet_scan::BytesFile*>(file.file.get());
+      })) return plan(CancelToken{});
+  return detail::ActiveStatement::Plan(session, [&](const detail::ActiveStatement& statement) {
+    return statement.AskHost([&](const BindContext& context) { return plan(context.cancel()); });
+  });
+}
+
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
     std::optional<std::vector<std::string>> columns) {
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
-      OpenParquet(session, Inputs(session, std::move(files)), std::move(columns))));
+  return PlanFiles(session, files, [&](const CancelToken& cancel) {
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
+        OpenParquet(session, Inputs(session, std::move(files), cancel), std::move(columns))));
+  });
 }
 
 Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options) {
@@ -3250,19 +3377,17 @@ Query ScanParquet(const Session& session, std::vector<ParquetFile> files, Parque
   const detail::parquet_scan::TableColumns table(std::move(options.columns),
                                                  detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session)));
   if (files.empty()) return session.FromTable(Table::FromBatches(table.schema(), {}));
-  return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
-      OpenParquet(session, Inputs(session, std::move(files)), std::nullopt, &table)));
+  return PlanFiles(session, files, [&](const CancelToken& cancel) {
+    return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(
+        OpenParquet(session, Inputs(session, std::move(files), cancel), std::nullopt, &table)));
+  });
 }
 
 std::shared_ptr<RandomAccessFile> MemoryFile(std::span<const std::byte> bytes, std::shared_ptr<const void> owner,
                                              std::string name) {
   if (bytes.size() > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
   if (!bytes.empty() && !owner.use_count()) throw EngineError(ErrorCode::Invalid, "MemoryFile needs an owner of the bytes");
-  auto file = std::make_shared<RandomAccessFile>();
-  file->bytes = bytes;
-  file->owner = std::move(owner);
-  file->name = std::move(name);
-  return file;
+  return std::make_shared<detail::parquet_scan::BytesFile>(bytes, std::move(owner), std::move(name));
 }
 
 void EnableParquetSql(Session& session) {

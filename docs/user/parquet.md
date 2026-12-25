@@ -73,6 +73,41 @@ it alive. The bytes do not count toward `memory_limit` and appear in
 `MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
 it is written: no directory and no pattern.
 
+If a file is in an object store, your program can read only the parts that a query needs. Derive a
+class from `RandomAccessFile` and pass an object of it as `.file`:
+
+```cpp
+class StoredObject final : public quixote::RandomAccessFile {
+ public:
+  explicit StoredObject(Version version) : version_(std::move(version)) {}
+  uint64_t size() const override { return version_.size; }
+  std::string name() const override { return version_.url; }  // For error messages.
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const quixote::CancelToken& cancel) override {
+    auto request = Get(version_, offset, to);  // Of your client for the store.
+    const auto stop = cancel.OnCancel([&] { request.Abort(); });
+    return request.Wait();  // How many bytes it got.
+  }
+
+ private:
+  const Version version_;
+};
+```
+
+- **One version.** The bytes must never change. If the store can replace the object, ask for the
+  version that you opened, and throw if the store has another one.
+- **Threads.** Quixote can call `ReadAt` on several threads at once, up to one for each CPU thread
+  of the runtime in each scan. It can take as long as it needs: other queries go on meanwhile.
+- **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
+  error too.
+- **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
+  enough rows. Return or throw soon, because the query waits for that. See
+  [Cancel a lookup that waits](cpp.md#cancel-a-lookup-that-waits) for the callback.
+- **Footers.** `ScanParquet` reads the footers of all files before it returns, one file after the
+  other. `Session::Cancel()` and `Session::Close()` end that as well.
+- **Small requests.** Quixote starts with one page of a column at a time, and asks for up to
+  512 KiB at once when it sees that reads take long. If your store works best with larger
+  requests, let your class fetch more and keep it for the next calls.
+
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:
 
