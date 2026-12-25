@@ -1523,6 +1523,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::RegexpExtract && (node.value < 0 || node.value > 9))
         throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
+      if (auto plain = node.op == Op::RegexpLike ? AsPlainText(*result->regex) : std::nullopt) {
+        result->op = plain->begin ? Op::StartsWith : plain->end ? Op::EndsWith : Op::Contains;
+        result->text = std::move(plain->text);
+        result->regex = nullptr;
+      }
     }
     if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
         node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||

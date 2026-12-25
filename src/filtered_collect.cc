@@ -83,8 +83,9 @@ class FilteredCollect {
     return total.bytes();
   }
 
-  InvokeResult Invoke(std::size_t index) {
+  InvokeResult Invoke(const QueryState& query, std::size_t index) {
     auto& local = locals_[index];
+    local.scratch.query = &query;
     if (local.done) return InvokeResult::Waiting;
     if (!local.remaining) return coalesced_ ? FinishTail(local) : Complete(local);
     const auto batches = input_.table().batches();
@@ -277,7 +278,7 @@ Invocation MakeFilteredCollect(std::shared_ptr<Input> input,
       query.Wake();
     }
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    return lazy->value->Invoke(index);
+    return lazy->value->Invoke(query, index);
   };
 }
 }
