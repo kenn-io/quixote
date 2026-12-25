@@ -170,25 +170,15 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
   CheckStack();
   switch (e.op) {
     case Op::Column: case Op::Literal: case Op::TypedNull: return true;
-    case Op::Cast: {
-      const auto from = e.left->type, to = e.type;
-      auto int_digits = [](Type t) {
-        return t.integer_bits() == 64 ? (t.is_unsigned_integer() ? 20 : 19)
-             : t.integer_bits() == 32 ? 10
-             : t.integer_bits() == 16 ? 5 : 3;
-      };
-      if (e.left->op == Op::Column &&
-          ((from == Type::Float32 && to == Type::Float64) ||
-           (from.integer_bits() && to.integer_bits() &&
-            ((from.is_unsigned_integer() == to.is_unsigned_integer() && to.integer_bits() >= from.integer_bits()) ||
-             (!to.is_unsigned_integer() && to.integer_bits() > from.integer_bits()))) ||
-           (from.integer_bits() && to.id() == TypeId::Decimal128 && !to.scale() &&
-            to.precision() >= int_digits(from)))) {
-        return true;
-      }
-      return to == Type::Int32 && e.left->op == Op::Literal && from == Type::Int64 &&
-             e.left->value >= INT32_MIN && e.left->value <= INT32_MAX;
-    }
+    // These fail for some types and operands only.
+    case Op::Cast: case Op::Add: case Op::Subtract: case Op::Multiply: case Op::Divide: case Op::IntDivide:
+    case Op::Modulo: case Op::Negate: case Op::Abs:
+      return !OperatorCanFail(e) && IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+    // A part of a text is no longer than all of it, so it fits wherever the column does. A literal is there once
+    // and could have a part for each row. Lower and Upper are absent, because other letters can take more bytes.
+    case Op::Substr: case Op::Slice: case Op::Left: case Op::Right: case Op::Trim: case Op::LTrim: case Op::RTrim:
+      return e.left->op != Op::Literal && IsNonThrowingScanExpr(*e.left) &&
+             (!e.right || IsNonThrowingScanExpr(*e.right)) && (!e.otherwise || IsNonThrowingScanExpr(*e.otherwise));
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual: case Op::IsDistinctFrom:
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:

@@ -1973,16 +1973,22 @@ bool DecimalCanFail(const BoundExpr& e) {
     }
     case Op::Multiply: return digits < e.left->type.precision() + e.right->type.precision();
     case Op::Modulo: return !NeverZero(*e.right);
-    case Op::Cast: return !FitsType(e.left->type, e.type);
+    case Op::Cast: {
+      const auto from = e.left->type;
+      if (!from.integer_bits()) return !FitsType(from, e.type);
+      const int most = from.integer_bits() == 64 ? (from.is_unsigned_integer() ? 20 : 19)
+                     : from.integer_bits() == 32 ? 10 : from.integer_bits() == 16 ? 5 : 3;
+      return digits - e.type.scale() < most;
+    }
     case Op::IfElse: return !FitsType(e.right->type, e.type) || !FitsType(e.otherwise->type, e.type);
     case Op::Coalesce: return !FitsType(e.left->type, e.type) || !FitsType(e.right->type, e.type);
     case Op::NullIf: return !FitsType(e.left->type, e.type);
     default: return true;
   }
 }
-// Whether the operator can fail on a row although its operands did not, or could if its result
-// were stored: text can outgrow the offsets of a batch.
-bool CanFail(const BoundExpr& e) {
+}  // namespace
+
+bool OperatorCanFail(const BoundExpr& e) {
   if (!IsComputed(e)) return false;
   if (e.type.id() == TypeId::Decimal128) return DecimalCanFail(e);
   if (e.type.has_byte_offsets() || e.type.is_nested()) return true;
@@ -2005,6 +2011,7 @@ bool CanFail(const BoundExpr& e) {
              !(e.type.integer_bits() && PossibleRange(*e.left).first > IntegerRange(e.type).first);
     case Op::Cast: {
       const auto from = e.left->type;
+      if (from.id() == TypeId::Decimal128) return !e.type.is_floating();
       if (!from.integer_bits()) return !(from == Type::Float32 && e.type == Type::Float64);
       if (e.type.is_floating()) return false;
       if (!e.type.integer_bits()) return true;
@@ -2016,6 +2023,7 @@ bool CanFail(const BoundExpr& e) {
   }
 }
 
+namespace {
 // An expression over a computed column contains the column's own expression, once for each use.
 // They share it, but an evaluation walks it every time, and so do most passes over a plan. If each
 // of some nested selects uses a column twice, every level doubles the work.
@@ -2025,7 +2033,7 @@ struct ExprWalk {
   Seen Of(const BoundExpr& e) {
     CheckStack();
     if (const auto known = seen.find(&e); known != seen.end()) return known->second;
-    Seen all{1, CanFail(e)};
+    Seen all{1, OperatorCanFail(e)};
     const auto add = [&](const auto& part) {
       if (!part) return;
       const auto one = Of(*part);

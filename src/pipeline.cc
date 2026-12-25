@@ -5080,13 +5080,8 @@ bool TryAppendLateTopK(std::vector<Stage>& stages, std::size_t begin,
   return true;
 }
 
-// Integer addition, subtraction and multiplication wrap at the lane width.
-// A cast or other operation inside them must itself be safe to skip.
 bool SafeGroupProjection(const BoundExpr& e) {
-  CheckStack();
   if (e.type.has_byte_offsets() || e.type.is_nested()) return e.op == Op::Column || e.op == Op::Literal;
-  if (e.type.integer_bits() && (e.op == Op::Add || e.op == Op::Subtract || e.op == Op::Multiply))
-    return SafeGroupProjection(*e.left) && SafeGroupProjection(*e.right);
   return IsNonThrowingScanExpr(e);
 }
 
