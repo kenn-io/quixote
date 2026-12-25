@@ -20,6 +20,8 @@ class WriteDictionary {
   size_t size() const noexcept { return table_.num_inserted(); }
   std::span<const int64_t> words() const noexcept { return words_; }
   std::span<const std::string_view> texts() const noexcept { return texts_; }
+  // What the values take on the dictionary page. Words have `lane` bytes there, and each text four more for its length.
+  size_t bytes(size_t lane) const noexcept { return words_.size() * lane + texts_.size() * 4 + text_bytes_; }
 
   // Writes the numbers of at most kBatch values. With `add`, new values get the next numbers. Otherwise the answer is
   // false if one of the values is new.
@@ -32,5 +34,6 @@ class WriteDictionary {
   std::pmr::vector<int64_t> words_;
   std::pmr::vector<uint8_t> present_;  // The table wants to know which words are not null: all.
   std::pmr::vector<std::string_view> texts_;
+  size_t text_bytes_ = 0;
 };
 }  // namespace quixote::detail::parquet_write

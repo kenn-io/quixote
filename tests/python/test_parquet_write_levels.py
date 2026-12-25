@@ -141,12 +141,12 @@ def test_integers_without_any_order_stay_plain(tmp_path, kind, nested):
     assert pq.read_table(tmp_path / "t.parquet").equals(table)
 
 
-@pytest.mark.parametrize("kind", [pa.uint64(), pa.timestamp("us"), pa.list_(pa.int64())], ids=str)
+@pytest.mark.parametrize("kind", [pa.list_(pa.uint64()), pa.list_(pa.timestamp("us")), pa.list_(pa.int64())], ids=str)
 def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
     """Deltas take fewer bits for values that repeat in blocks, but hide the repetition from Zstd."""
     generator = random.Random(5)
     numbers = [n for _ in range(4000) for n in [generator.randrange(2**45)] * 5]
-    table = pa.table({"t": pa.array([numbers[i:i + 2] for i in range(0, 20_000, 2)] if pa.types.is_list(kind) else numbers, kind)})
+    table = pa.table({"t": pa.array([numbers[i:i + 2] for i in range(0, 20_000, 2)], kind)})
     for codec in ("uncompressed", "zstd"):
         chunk = write(tmp_path / f"{codec}.parquet", table, compression=codec).metadata.row_group(0).column(0)
         assert ("DELTA_BINARY_PACKED" in chunk.encodings) == (codec == "uncompressed")

@@ -70,7 +70,7 @@ def test_float_dictionary_bounds(tmp_path, dtype, word):
     source = pa.table({"x": values})
     path = tmp_path / "bounds.parquet"
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as session:
-        session.from_arrow(source).sink_parquet(path, row_group_rows=10, page_rows=10)
+        session.from_arrow(source).sink_parquet(path, row_group_rows=10, page_rows=10, compression="uncompressed")
         meta = pq.read_metadata(path)
         chunk = meta.row_group(0).column(0)
         assert "RLE_DICTIONARY" in chunk.encodings

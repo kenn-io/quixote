@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "write_values.h"
 #include "write_delta.h"
+#include "write_runs.h"
 #include <array>
 #include <bit>
 
@@ -59,7 +60,67 @@ void AppendBytes(std::string_view value, Bytes& out) {
   out.insert(out.end(), bytes.begin(), bytes.end());
 }
 
-// A dictionary can only grow while scanning the first page. Stop as soon
+}  // namespace
+
+bool NumberValues(std::span<const std::string_view> values, std::span<const std::byte> plain, bool add,
+                  WriteDictionary& dictionary, std::span<uint32_t> numbers) {
+  constexpr auto kBatch = WriteDictionary::kBatch;
+  const size_t lane = plain.empty() ? 0 : plain.size() / values.size();
+  std::array<int64_t, kBatch> words;
+  for (size_t begin = 0; begin < values.size(); begin += kBatch) {
+    const auto count = std::min(kBatch, values.size() - begin);
+    if (!lane) {
+      if (!dictionary.Number(values.subspan(begin, count), add, numbers.data() + begin)) return false;
+      continue;
+    }
+    const auto* at = plain.data() + begin * lane;
+    for (size_t i = 0; i < count; ++i) {
+      if (lane == 4) {
+        uint32_t word;
+        std::memcpy(&word, at + i * 4, 4);
+        words[i] = word;
+      } else std::memcpy(&words[i], at + i * 8, 8);
+    }
+    if (!dictionary.Number(std::span(words).first(count), add, numbers.data() + begin)) return false;
+  }
+  return true;
+}
+
+void AppendEntries(const WriteDictionary& dictionary, size_t lane, Bytes& out) {
+  for (const auto value : dictionary.texts()) AppendBytes(value, out);
+  for (const auto word : dictionary.words()) {
+    std::array<std::byte, 8> stored;
+    if (lane == 4) {
+      const auto half = static_cast<uint32_t>(word);
+      std::memcpy(stored.data(), &half, 4);
+    } else std::memcpy(stored.data(), &word, 8);
+    out.insert(out.end(), stored.begin(), stored.begin() + lane);
+  }
+}
+
+namespace {
+unsigned NumberWidth(size_t entries) { return std::bit_width(static_cast<uint32_t>(entries - 1)); }
+}  // namespace
+
+size_t MostNumbersSize(size_t count, size_t entries) {
+  const auto groups = (count + 7) / 8, header = groups * 2 + 1;
+  return 1 + (std::bit_width(header) + 6) / 7 + groups * NumberWidth(entries);
+}
+
+void EncodeNumbers(std::span<const uint32_t> numbers, size_t entries, Bytes& out) {
+  constexpr auto kBatch = WriteDictionary::kBatch;
+  const auto width = NumberWidth(entries);
+  out.clear();
+  out.reserve(MostNumbersSize(numbers.size(), entries));
+  out.push_back(std::byte(width));
+  AppendRuns(out, numbers, width, [&](std::span<const uint32_t> values, std::span<std::byte> to) {
+    for (size_t begin = 0; begin < values.size(); begin += kBatch)
+      PackIds(values.subspan(begin, std::min(kBatch, values.size() - begin)), width, to.subspan(begin / 8 * width));
+  });
+}
+
+namespace {
+// The dictionary of a nested column can only grow while scanning the first page. Stop as soon
 // as its payload plus the minimum packed run cannot beat the other encoding.
 // Values of a fixed width come as the words of a PLAIN page.
 bool TryDictionary(std::span<const std::string_view> values, bool first_page,
@@ -69,74 +130,27 @@ bool TryDictionary(std::span<const std::string_view> values, bool first_page,
   auto* resource = ids.get_allocator().resource();
   if (first_page) dict = std::allocate_shared<WriteDictionary>(ids.get_allocator(), resource);
   if (!dict) return false;
-  const bool texts = plain.empty();
-  const size_t lane = texts ? 0 : plain.size() / values.size();
-  const auto groups = (values.size() + 7) / 8;
-  const auto header = groups * 2 + 1;
-  const auto prefix = 1 + (std::bit_width(header) + 6) / 7;  // bit width and varint run length
-  const auto width = [&] { return std::bit_width(static_cast<uint32_t>(dict->size() - 1)); };
-  if (!first_page && prefix + groups * width() >= limit) return false;
-
+  const size_t lane = plain.empty() ? 0 : plain.size() / values.size();
+  if (!first_page && MostNumbersSize(values.size(), dict->size()) >= limit) return false;
   std::pmr::vector<uint32_t> numbers(values.size(), resource);
-  std::array<int64_t, kBatch> words;
-  size_t bytes = 0;
   for (size_t begin = 0; begin < values.size(); begin += kBatch) {
     const auto count = std::min(kBatch, values.size() - begin);
-    const auto known = dict->size();
-    if (texts) {
-      if (!dict->Number(values.subspan(begin, count), first_page, numbers.data() + begin)) return false;
-    } else {
-      const auto* at = plain.data() + begin * lane;
-      for (size_t i = 0; i < count; ++i) {
-        if (lane == 4) {
-          uint32_t word;
-          std::memcpy(&word, at + i * 4, 4);
-          words[i] = word;
-        } else std::memcpy(&words[i], at + i * 8, 8);
-      }
-      if (!dict->Number(std::span(words).first(count), first_page, numbers.data() + begin)) return false;
-    }
-    if (!first_page) continue;
-    if (texts) for (const auto value : dict->texts().subspan(known)) bytes += value.size() + 4;
-    else bytes += (dict->size() - known) * lane;
-    if (bytes + prefix + groups * width() >= limit) {
+    if (!NumberValues(values.subspan(begin, count), plain.subspan(begin * lane, count * lane), first_page, *dict,
+                      std::span(numbers).subspan(begin, count)))
+      return false;
+    if (first_page && dict->bytes(lane) + MostNumbersSize(values.size(), dict->size()) >= limit) {
       dict.reset();
       return false;
     }
   }
-  if (first_page) {
-    dictionary_page.reserve(bytes);
-    for (const auto value : dict->texts()) AppendBytes(value, dictionary_page);
-    for (const auto word : dict->words()) {
-      std::array<std::byte, 8> stored;
-      if (lane == 4) {
-        const auto half = static_cast<uint32_t>(word);
-        std::memcpy(stored.data(), &half, 4);
-      } else std::memcpy(stored.data(), &word, 8);
-      dictionary_page.insert(dictionary_page.end(), stored.begin(), stored.begin() + lane);
-    }
-  }
-
-  const auto bits = width();
-  ids.clear();
-  ids.reserve(prefix + groups * bits);
-  ids.push_back(std::byte(bits));
-  auto h = header;
-  while (h >= 128) {
-    ids.push_back(std::byte((h & 127) | 128));
-    h >>= 7;
-  }
-  ids.push_back(std::byte(h));
-  ids.resize(prefix + groups * bits);
-  for (size_t begin = 0; begin < numbers.size(); begin += kBatch)
-    PackIds(std::span(numbers).subspan(begin, std::min(kBatch, numbers.size() - begin)), bits,
-            std::span(ids).subspan(prefix + begin / 8 * bits));
+  if (first_page) AppendEntries(*dict, lane, dictionary_page);
+  EncodeNumbers(numbers, dict->size(), ids);
   return true;
 }
 }  // namespace
 ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> values, bool first_page,
                                std::shared_ptr<WriteDictionary>& dictionary, Bytes& dictionary_page, Bytes& output,
-                               int64_t& byte_array_data_bytes) {
+                               int64_t& byte_array_data_bytes, bool try_dictionary) {
   auto* resource = output.get_allocator().resource();
   ValueEncoding best = Plain;
   if (values.empty()) { output.clear(); return best; }
@@ -147,7 +161,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
         best = Delta;
     }
     const auto limit = best == Delta ? delta.size() : output.size();
-    if (TryDictionary(values, first_page, dictionary, dictionary_page, limit, ids, output)) {
+    if (try_dictionary && TryDictionary(values, first_page, dictionary, dictionary_page, limit, ids, output)) {
       output.swap(ids);
       return Dictionary;
     }
@@ -187,7 +201,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
       best_size = suffix_size;
     }
     Bytes ids(resource);
-    if (TryDictionary(values, first_page, dictionary, dictionary_page, best_size, ids)) {
+    if (try_dictionary && TryDictionary(values, first_page, dictionary, dictionary_page, best_size, ids)) {
       output.swap(ids);
       return Dictionary;
     }

@@ -73,8 +73,10 @@ bool WriteDictionary::Number(std::span<const std::string_view> texts, bool add, 
   swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &unknown, missing.data());
   if (!unknown) return true;
   if (!add) return false;
+  const auto known = texts_.size();
   table_.map_new_keys(unknown, missing.data(), hashes.data(), numbers, &temporary_, kCompare<std::string_view>,
                       kAppend<std::string_view>, &input);
+  for (size_t i = known; i < texts_.size(); ++i) text_bytes_ += texts_[i].size();
   return true;
 }
 }  // namespace quixote::detail::parquet_write
