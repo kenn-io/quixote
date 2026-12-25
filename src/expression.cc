@@ -1357,7 +1357,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         break;
       case Op::Hour: case Op::Minute: case Op::Second:
         name = node.op == Op::Hour ? "hour" : node.op == Op::Minute ? "minute" : "second";
-        if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, name + " requires Timestamp");
+        if (type.id() != TypeId::Timestamp && !type.is_time())
+          throw EngineError(ErrorCode::Type, name + " requires Timestamp or Time");
         break;
       case Op::TimeBucket:
         name = "time_bucket";
