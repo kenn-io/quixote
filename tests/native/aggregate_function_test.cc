@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <functional>
 #include <iostream>
+#include <latch>
 #include <list>
 #include <map>
 #include <memory>
@@ -31,6 +32,7 @@
 #include "quixote/sql.h"
 #include "runtime.h"
 #include "runtime_factory.h"
+#include "shared_subplan.h"
 
 using namespace quixote;
 
@@ -128,9 +130,9 @@ Rows Read(const Table& table, bool ordered) {
   return rows;
 }
 
-// Six thousand rows in uneven batches. `g` has 97 values and some nulls, `x` is null in every fifth row, and
-// all rows of the groups 5 and 6 have no value.
-Table Input(int64_t rows = 6000) {
+// Rows in uneven batches. `g` has 97 values and some nulls, `x` is null in every fifth row, and all rows of the
+// groups 5 and 6 have no value.
+Table Input(int64_t rows) {
   std::vector<Batch> batches;
   for (int64_t begin = 0, size = 1; begin < rows; begin += size, size = size * 3 % 1000 + 1) {
     std::vector<Cells> columns(3);
@@ -148,7 +150,10 @@ Table Input(int64_t rows = 6000) {
 struct Fixture {
   explicit Fixture(uint64_t memory = 64 << 20, size_t threads = 4)
       : runtime(MakeTestRuntime({threads, 2, 4 * memory})), session(runtime, memory) {
-    session.RegisterTable("t", Input());
+    // A scan uses one thread for each 32,768 rows, so it takes `many` until four of them work.
+    static const Table few = Input(6000), many = Input(100000);
+    session.RegisterTable("t", few);
+    session.RegisterTable("many", many);
     session.RegisterTable("none", Table::FromBatches(kInput, {}));
     session.RegisterAggregate("acme_sum", Summing(host));
   }
@@ -241,9 +246,9 @@ void SameAsSum() {
 
 // Whether several threads group rows depends on the machine. So here no thread goes on with its second batch
 // before another one has had its first. (Not with the first: a thread wakes the others only after that.) The
-// table has several batches, and an update gets a whole one.
+// table `many` has several batches, and an update gets a whole one.
 struct TwoThreads {
-  TwoThreads(Fixture& f, int calls_per_batch) : calls(calls_per_batch) { f.session.RegisterTable("many", Input(200000)); }
+  explicit TwoThreads(int calls_per_batch) : calls(calls_per_batch) {}
   void Updating() {
     std::unique_lock lock(mutex);
     const bool second = ++updates[std::this_thread::get_id()] == calls + 1;
@@ -267,7 +272,7 @@ struct TwoThreads {
 void StatesAreMerged() {
   for (const int pairs : {1, -1}) {
     Fixture f;
-    TwoThreads threads(f, 1);
+    TwoThreads threads(1);
     detail::host_group_settings = {.merge_in_pairs = pairs};
     f.host.on_call = [&](const std::string& name) { if (name == "update") threads.Updating(); };
     const std::string rest = ", count(x), length(min('text ' || x)), length(list(id)) FROM many GROUP BY g";
@@ -321,7 +326,7 @@ void ErrorsOfTheHost() {
     for (const int after : {0, 1, 5}) {
       for (const int pairs : {1, -1}) {
         Fixture f;
-        TwoThreads threads(f, 2);
+        TwoThreads threads(2);
         detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = pairs};
         std::atomic<int> calls{0};
         f.host.on_call = [&](const std::string& name) {
@@ -369,7 +374,7 @@ void CancelInEachCall() {
   for (const std::string where : {"create", "update", "merge", "finish"}) {
     for (const int pairs : {1, -1}) {
       Fixture f;
-      TwoThreads threads(f, 1);
+      TwoThreads threads(1);
       detail::host_group_settings = {.result_bytes = 1, .merge_in_pairs = pairs};
       std::atomic<bool> reached{false};
       f.host.on_call = [&](const std::string& name) {
@@ -536,60 +541,81 @@ struct Tracked {
 
 // A thread leaves the step while no other is in it. Before it looks whether the step has ended, another one comes
 // in and works, and a LIMIT ends the step. The first thread must not free what the other one uses.
+// The test runs the step itself. In a query, the thread that is held here can be the one that all others wait for.
 void ALimitWaitsForTheLastThread() {
-  bool reached = false, freed = false;
-  // The threads can also come in another order. Then nothing is shown, and the query runs again.
-  for (int attempt = 0; attempt < 200 && !reached; ++attempt) {
-    Living living;
-    Fixture f;
-    TwoThreads threads(f, 1);
-    std::mutex mutex;
-    std::condition_variable changed;
-    std::set<std::thread::id> reading;
-    std::thread::id leaving, working;
-    bool stopped = false, left = false;
-    detail::host_group_settings = {.merge_in_pairs = -1};
-    const std::function<void(std::string_view)> on_visit = [&](std::string_view what) {
-      std::unique_lock lock(mutex);
-      const auto self = std::this_thread::get_id();
-      if (what == "stopped") stopped = true;
-      if (what == "out" && self == leaving && stopped) left = true;
-      if (what == "empty" && reading.size() > 1 && !stopped && leaving == std::thread::id{}) {
-        leaving = self;
-        changed.wait(lock, [&] { return stopped; });
-      }
-      changed.notify_all();
-    };
-    detail::host_group_settings.on_visit = &on_visit;
-    f.session.RegisterAggregate("acme_tracked", Aggregate<Tracked>{
-        .arguments = {Type::Int64},
-        .result = Type::Int64,
-        .create = [&](const AggregateRequest&) { return Tracked(living); },
-        .update = [&](const Batch&, AggregateStates<Tracked>) {
-          threads.Updating();
-          std::lock_guard lock(mutex);
-          reading.insert(std::this_thread::get_id());
-        },
-        .merge = [](auto, auto) {},
-        .finish = [&](AggregateStates<const Tracked> states) {
-          std::vector<const void*> mine;
-          for (size_t i = 0; i < states.size(); ++i) mine.push_back(&states[i]);
-          std::unique_lock lock(mutex);
-          if (leaving != std::thread::id{} && working == std::thread::id{}) {
-            working = std::this_thread::get_id();
-            changed.wait(lock, [&] { return left; });
-            reached = true;
-            std::lock_guard look(living.mutex);
-            freed = !std::ranges::all_of(mine, [&](const void* state) { return living.states.contains(state); });
-          }
-          return FixtureBatch(kResult, {Cells(mine.size(), 1)});
-        },
-    });
-    CHECK(f.Run("SELECT id % 6000, acme_tracked(x) FROM many GROUP BY 1 LIMIT 200").num_rows() == 200);
-    detail::host_group_settings = {};
-    CHECK(living.states.empty());
+  Living living;
+  Fixture f;
+  std::latch outside(1), working(1), stopped(1), left(1);
+  std::atomic<int> finishes{0};
+  std::thread::id leaving;
+  bool held = false, reached = false, freed = false;
+  f.session.RegisterAggregate("acme_tracked", Aggregate<Tracked>{
+      .arguments = {Type::Int64},
+      .result = Type::Int64,
+      .create = [&](const AggregateRequest&) { return Tracked(living); },
+      .update = [](const Batch&, AggregateStates<Tracked>) {},
+      .merge = [](auto, auto) {},
+      .finish = [&](AggregateStates<const Tracked> states) {
+        std::vector<const void*> mine;
+        for (size_t i = 0; i < states.size(); ++i) mine.push_back(&states[i]);
+        if (++finishes == 2) {  // The other thread, see below.
+          working.count_down();
+          left.wait();
+          std::lock_guard lock(living.mutex);
+          reached = true;
+          freed = !std::ranges::all_of(mine, [&](const void* state) { return living.states.contains(state); });
+        }
+        return FixtureBatch(kResult, {Cells(mine.size(), 1)});
+      },
+  });
+  const std::function<void(std::string_view)> on_visit = [&](std::string_view what) {
+    if (what == "stopped") stopped.count_down();
+    if (std::this_thread::get_id() != leaving) return;
+    if (what == "empty") {
+      held = true;
+      outside.count_down();
+      stopped.wait();
+    }
+    if (what == "out" && held) left.count_down();
+  };
+  detail::host_group_settings = {.merge_in_pairs = -1, .on_visit = &on_visit};
+
+  const auto query = f.session.Sql("SELECT id, acme_tracked(x) FROM t GROUP BY id");
+  auto plan = detail::QueryAccess::Data(query).plan;
+  while (!plan->host_groups) plan = plan->upstream;
+  const Schema input = plan->upstream ? plan->upstream->schema : kInput;
+  // Each of two contexts has a batch and then hands out half of the groups.
+  const auto rows = std::make_shared<detail::OutputState>(), output = std::make_shared<detail::OutputState>();
+  rows->max_buffered = output->max_buffered = 2;
+  for (int64_t batch = 0; batch < 2; ++batch) {
+    Cells numbers(1000);
+    std::iota(numbers.begin(), numbers.end(), 1000 * batch);
+    rows->PushBatch(FixtureBatch(input, std::vector<Cells>(input.fields.size(), numbers)));
   }
+  rows->finished = true;
+  const auto step = std::make_shared<detail::PreparedPipeline>(
+      detail::MakeHostGroupPipeline(std::make_shared<detail::Input>(input, rows), plan, output, 2, 16 << 20));
+  detail::RuntimeAccess::Start(f.session, [&, step](detail::QueryState& state, size_t) {
+    const auto go_on = [&](size_t context) { CHECK(step->invoke(state, context) == detail::InvokeResult::Ready); };
+    go_on(0);
+    go_on(1);
+    while (!finishes) go_on(0);
+    leaving = std::this_thread::get_id();
+    std::jthread other([&] {
+      outside.wait();
+      while (finishes < 2 && step->invoke(state, 1) == detail::InvokeResult::Ready) {}
+      if (finishes < 2) working.count_down();
+    });
+    std::jthread limit([&] {
+      working.wait();
+      output->stopped = true;
+      step->cancel_sources();
+    });
+    (void)step->invoke(state, 0);
+    return detail::InvokeResult::Finished;
+  })->Wait();
   CHECK(reached && !freed);
+  CHECK(living.states.empty());
 }
 
 void MemoryLimit() {
@@ -779,11 +805,12 @@ int main(int argc, char** argv) {
   int failed = 0;
   for (const auto& [name, test] : tests) {
     if (argc > 1 && std::string(argv[1]) != name) continue;
+    std::cerr << name << std::endl;  // At once, so that the log of a run that hangs ends with it.
     try {
       test();
     } catch (const std::exception& error) {
       ++failed;
-      std::cerr << name << ": " << error.what() << "\n";
+      std::cerr << "  failed: " << error.what() << std::endl;
     }
   }
   if (!failed) std::cout << "aggregate function tests passed\n";
