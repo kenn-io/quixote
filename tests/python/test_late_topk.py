@@ -344,6 +344,29 @@ def test_eligibility_decline_rules_and_error_preservation(tmp_path):
         assert "TopK" in ops_ok and "Fetch" in ops_ok and "RankGather" in ops_ok
 
 
+@pytest.mark.parametrize("writer", ["counts", "index", "own"])
+def test_a_second_pass_needs_pages_to_leave_out(tmp_path, writer):
+    # The footer says how many pages there are, in the page index or in counts for each encoding.
+    n = 40_000
+    table = pa.table({"k": pa.array([i * 7919 % n for i in range(n)], pa.int64()),
+                      **{f"c{c}": pa.array([i * (c + 3) % 9973 for i in range(n)], pa.int64()) for c in range(6)}})
+    with make_runtime(cpu_threads=2, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        for rows in (50, 10_000):
+            path = tmp_path / f"{rows}.parquet"
+            if writer == "own":
+                s.sql("SELECT * FROM ref").write_parquet(path, row_group_rows=10_000, page_rows=rows)
+            else:
+                pq.write_table(table, path, row_group_size=10_000, max_rows_per_page=rows, write_batch_size=rows,
+                               write_page_index=writer == "index")
+            s.register("pq", str(path))
+            for columns, limit, late in (("*", 30, rows == 50), ("*", 3000, False), ("k, c1", 30, rows == 50)):
+                sql = f"SELECT {columns} FROM {{t}} ORDER BY k LIMIT {limit}"
+                result = s.sql(sql.format(t="pq")).collect(profile=True)
+                assert pa.table(result).equals(pa.table(s.sql(sql.format(t="ref")).collect()))
+                assert ("Fetch" in _op_names(result.profile)) == late, (rows, columns, limit)
+
+
 def test_streaming_sparse_winners_at_rg_ends_compacts_pages(tmp_path):
     # 12 row groups x 16,384 rows, 5 uncompressed PLAIN int64 columns (~640 KiB per RG).
     # One winner sits at the very end of each RG so uncompacted fetched slices would

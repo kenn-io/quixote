@@ -354,8 +354,8 @@ hundreds of files.
 
 The constants come from 240 cases on a 64-core Threadripper PRO 5995WX: TPC-H
 SF10 `lineitem` as written by Quixote, PyArrow and DuckDB, and 16 files of
-ClickBench, with K from 1 to 10,000, eleven kinds of keys, filters and column
-lists, and 8 or 32 threads. Each was timed in both ways. Compared with always
+ClickBench, with K from 1 to 10,000, 18 combinations of keys, filters and
+columns, and 8 or 32 threads. Each was timed in both ways. Compared with always
 taking the better one, this rule loses 3.7 % on average and 1.9 s in total. The
 rule before it (up to 1/64 of the rows) lost 12.2 % and 16.2 s, and one pass
 always loses 60 %.
