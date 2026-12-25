@@ -321,6 +321,14 @@ Query detail::QueryAccess::Nullable(const Query& query) {
     return out;
   }));
 }
+Query detail::QueryAccess::WithSchema(const Query& query, Schema schema) {
+  return Query(QueryData::Derive(query.data_, [schema = std::move(schema)](const auto& plan) {
+    auto out = BindInput(plan.schema);
+    out.schema = schema;
+    out.upstream = std::make_shared<BoundPlan>(plan);
+    return out;
+  }));
+}
 Query detail::QueryAccess::ReadWhole(const Query& query) {
   if (query.data_->read_whole) return query;
   auto data = std::make_shared<QueryData>(*query.data_);

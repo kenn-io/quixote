@@ -3783,6 +3783,87 @@ void RequireSameColumnCount(const Relation& left, const Relation& right, Positio
                 " vs " + std::to_string(right.columns.size()) + ")");
 }
 
+// INTERSECT or EXCEPT without ALL as a join, if that is likely to take less. A set operation groups the rows
+// of both sides. The join only makes the rows of one side distinct, and looks for them in the other one, which
+// a file scan can answer without reading most of the rows. `left` and `right` have the same types.
+std::optional<Query> SetOperationAsJoin(PlannerState& st, const Query& left, const Query& right, bool intersect) {
+  constexpr double kFewRows = 10'000;  // Then neither takes long, and one step is simpler than several.
+  const auto& names = left.schema().fields;
+  const auto other_fields = right.schema().fields;
+  bool integers = names.size() <= 2;
+  for (const auto& field : names) {
+    // A join compares numbers with a fraction in its own way, and has no nested keys.
+    if (field.type.is_floating() || field.type.is_nested()) return std::nullopt;
+    integers = integers && (field.type == Type::Int64 || field.type == Type::Int32 || field.type == Type::Date32);
+  }
+  if (names.empty() || st.inferred_params) return std::nullopt;
+  const double lrows = EstimateCardinality(left), rrows = EstimateCardinality(right);
+  const double few = std::min(lrows, rrows), many = std::max(lrows, rrows);
+  // Without a short way for the keys, distinct rows and a join together take longer than one grouping.
+  if (many < kFewRows || (!integers && few * 4 > many)) return std::nullopt;
+
+  Schema schema = left.schema();
+  for (size_t i = 0; i < names.size(); ++i) schema.fields[i].nullable |= other_fields[i].nullable;
+
+  // The rows of the result come from `kept`. Those of an INTERSECT are in both sides.
+  const bool from_right = intersect && rrows < lrows;
+  const auto renamed = [&](const Query& query, std::vector<std::string>& keys) {
+    std::vector<Expr> columns;
+    for (const auto& field : query.schema().fields) {
+      keys.push_back(st.FreshCol("__sk"));
+      columns.push_back(Col(field.name).Alias(keys.back()));
+    }
+    return query.Select(std::move(columns));
+  };
+  std::vector<std::string> kept_keys, other_keys;
+  Query kept = renamed(from_right ? right : left, kept_keys);
+  const Query other = renamed(from_right ? left : right, other_keys);
+  const auto join = [&](const Query& rows) {
+    const auto type = intersect ? JoinType::LeftSemi : JoinType::LeftAnti;
+    return EstimateCardinality(rows) <= EstimateCardinality(other)
+        ? other.Join(rows, other_keys, kept_keys, FlipJoinType(type))
+        : rows.Join(other, kept_keys, other_keys, type);
+  };
+  const auto result = [&](const Query& rows) {
+    std::vector<Expr> output;
+    for (size_t i = 0; i < names.size(); ++i) output.push_back(Col(kept_keys[i]).Alias(names[i].name));
+    return detail::QueryAccess::WithSchema(rows.Select(std::move(output)), std::move(schema));
+  };
+
+  // NULL is equal to NULL here, but not in a join.
+  std::vector<Expr> kept_nulls, other_nulls;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (!names[i].nullable || !other_fields[i].nullable) continue;
+    kept_nulls.push_back(Col(kept_keys[i]).IsNull());
+    other_nulls.push_back(Col(other_keys[i]).IsNull());
+  }
+  if (kept_nulls.empty()) return result(join(kept.Distinct()));
+
+  // Rows with a NULL in such a column go through a set operation of their own. So each side is read twice, and has
+  // to be a plain scan. Holding the distinct rows instead is only for a few of them, since they would have to fit
+  // into memory.
+  constexpr double kHeldRows = 100'000;
+  if (!FilteredScan(other)) return std::nullopt;
+  const bool held = !FilteredScan(kept);
+  if (held) {
+    if (EstimateCardinality(kept) > kHeldRows) return std::nullopt;
+    kept = detail::QueryAccess::ReadWhole(kept.Distinct());
+  }
+  const Expr kept_null = FoldBalanced(std::move(kept_nulls), &Expr::Or);
+  const auto part = [&](Expr condition) {
+    const auto rows = kept.Filter(std::move(condition));
+    return held ? rows : rows.Distinct();
+  };
+  Query candidates = other.Filter(FoldBalanced(std::move(other_nulls), &Expr::Or));
+  // A larger side is read again only if there is a row with a NULL to look for.
+  if (EstimateCardinality(kept) < EstimateCardinality(other))
+    candidates = candidates.Join(kept.Filter(kept_null).Limit(1), {}, {}, JoinType::LeftSemi, Lit(true));
+  const Query with_null = part(kept_null);
+  const Query parts[] = {join(part(kept_null.Not())),
+                         intersect ? with_null.Intersect(candidates) : with_null.Except(candidates)};
+  return result(detail::UnionAllInOrder(parts));
+}
+
 Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relation right,
                       const std::vector<OrderAst>& order_by,
                       std::optional<uint64_t> limit, uint64_t offset) {
@@ -3812,6 +3893,8 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
   Query lq = left.query.Select(std::move(lproj));
   Query rq = right.query.Select(std::move(rproj));
   Query combined = [&]() {
+    if (op.kind == SetOpKind::Intersect || op.kind == SetOpKind::Except)
+      if (auto joined = SetOperationAsJoin(st, lq, rq, op.kind == SetOpKind::Intersect)) return std::move(*joined);
     switch (op.kind) {
       case SetOpKind::UnionAll: return lq.UnionAll(std::move(rq));
       case SetOpKind::Union: return lq.UnionAll(std::move(rq)).Distinct();

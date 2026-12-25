@@ -3642,6 +3642,11 @@ class JoinState {
     }
     std::unique_lock lock(mutex_);
     if (!store_) return InvokeResult::Finished;
+    // Without keys, a semi join asks whether there is any build row. If not, nobody needs its other input.
+    if (plan_.type == JoinType::LeftSemi && plan_.right_keys.empty() && !store_->row_count()) {
+      output.limit_reached = true;
+      return FinishProbe(output);
+    }
     auto& local = Local(index);
     // A right semi or anti join emits nothing while it probes. Its build rows
     // come afterwards, in build order like those of a right or full join.
