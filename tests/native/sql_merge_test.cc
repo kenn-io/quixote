@@ -54,14 +54,15 @@ sql::StatementRunner OnThisThread() {
   }};
 }
 
-// Random tables of several batches, in pieces of four rows, against what the changes mean row by row.
+// Random tables of several batches, against what the changes mean row by row. Pieces have 4 rows, or 48, and then
+// those that keep one or two are joined.
 void RandomChanges() {
-  sql::rewrite_piece_rows = 4;
   std::mt19937 random(625);
   const auto below = [&](size_t n) { return static_cast<size_t>(random() % n); };
   const auto cell = [&] { return below(4) ? Cell(static_cast<int64_t>(below(100))) : Cell(); };
   size_t whole = 0, columns_shared = 0, gone = 0;
   for (int round = 0; round < 2000; ++round) {
+    sql::rewrite_piece_rows = below(2) ? 4 : 48;
     std::vector<Batch> batches;
     std::vector<Row> old;
     for (size_t b = below(5); b-- > 0;) {
@@ -166,6 +167,28 @@ void PiecesShareColumns() {
   CHECK((Values(replaced, 1) == std::vector<Cell>{1, 2, 3, 4, 5, 6, 7}));
   CHECK(Storage(replaced.batches()[0], 1) == Storage(values, 2) && Storage(replaced.batches()[1], 1) == Storage(values, 2) + 3 * 8);
   CHECK(Storage(replaced.batches()[2], 0) == Storage(batch, 0) + 6 * 8);
+  sql::rewrite_piece_rows = 65536;
+}
+
+void NearlyEmptyBatchesAreJoined() {
+  sql::rewrite_piece_rows = 32;
+  std::vector<Batch> batches;
+  std::vector<Row> changes;
+  for (int64_t b = 0; b < 5; ++b) {
+    std::vector<Row> rows;
+    for (int64_t k = 0; k < 8; ++k) {
+      rows.push_back({10 * b + k, k ? Cell(k) : Cell(), b});
+      if (b != 3 && k > 0) changes.push_back({8 * b + k, 1});  // the fourth batch stays as it is
+    }
+    batches.push_back(BatchOf(kSchema, rows, 3));
+  }
+  const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}}, {}};
+  const auto next = ApplyChanges(Table::FromBatches(kSchema, batches),
+                                 {Table::FromBatches(schema, {BatchOf(schema, changes)}), {}, {false, false, false}}, OnThisThread());
+  CHECK(next.num_rows() == 12 && next.batches().size() == 3);
+  CHECK((RowsOf(Table::FromBatches(kSchema, {next.batches()[0]})) == std::vector<Row>{{0, {}, 0}, {10, {}, 1}, {20, {}, 2}}));
+  CHECK(Storage(next.batches()[1], 0) == Storage(batches[3], 0));
+  CHECK((RowsOf(Table::FromBatches(kSchema, {next.batches()[2]})) == std::vector<Row>{{40, {}, 4}}));
   sql::rewrite_piece_rows = 65536;
 }
 
@@ -347,6 +370,7 @@ void ASourceCannotRunOne() {
 int main() {
   RandomChanges();
   PiecesShareColumns();
+  NearlyEmptyBatchesAreJoined();
   ChangesThatDoNotFit();
   StatementsShareStorage();
   AnEarlyEndChangesNothing();

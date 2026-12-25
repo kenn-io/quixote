@@ -268,10 +268,41 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
     if (piece.changes) return version.Changed(budget, piece);
     return piece.added ? version.NewRows(budget, piece) : version.Unchanged(budget, piece);
   }, taken);
-  for (size_t i = 0; i < pieces.size(); ++i) batches[pieces[i].first] = std::move(made[i]);
+  std::vector<bool> small(batches.size());  // whether the statement left only a few rows of it
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    const auto& [at, piece] = pieces[i];
+    small[at] = piece.changes && made[i].num_rows() < std::min(piece.rows, most / 16);
+    batches[at] = std::move(made[i]);
+  }
+
+  // Many batches of a few rows would slow down each query on the table. Neighbors become one.
+  std::vector<std::vector<Batch>> runs;
+  uint64_t joined = 0;  // the rows of the last run, if small batches can still join it
+  for (size_t b = 0; b < batches.size(); ++b) {
+    const auto rows = batches[b]->num_rows();
+    if (!rows) continue;
+    if (small[b] && joined && joined + rows <= most) {
+      runs.back().push_back(std::move(*batches[b]));
+      joined += rows;
+    } else {
+      runs.push_back({std::move(*batches[b])});
+      joined = small[b] ? rows : 0;
+    }
+  }
+  std::vector<size_t> to_join;
+  for (size_t r = 0; r < runs.size(); ++r)
+    if (runs[r].size() > 1) to_join.push_back(r);
+  auto whole = run.build(to_join.size(), [&](const auto& budget, size_t i) {
+    const auto& parts = runs[to_join[i]];
+    detail::BudgetResource scratch(budget);
+    std::pmr::vector<detail::SortRow> rows(&scratch);
+    for (size_t b = 0; b < parts.size(); ++b)
+      for (uint64_t row = 0; row < parts[b].num_rows(); ++row) rows.push_back({b, row});
+    return detail::MaterializeRows(budget, &scratch, table.schema(), parts, rows);
+  }, taken);
+  for (size_t i = 0; i < to_join.size(); ++i) runs[to_join[i]] = {std::move(whole[i])};
   std::vector<Batch> out;
-  for (auto& batch : batches)
-    if (batch->num_rows()) out.push_back(std::move(*batch));
+  for (auto& batch : runs) out.push_back(std::move(batch.front()));
   return Table::FromBatches(table.schema(), std::move(out));
 }
 

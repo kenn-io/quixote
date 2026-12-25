@@ -72,8 +72,8 @@ struct TableChanges {
   std::vector<bool> updated;    // for each column of the table, whether a change can give a row another value
 };
 // The table with its changes. Rows that stay keep their order, and new ones come behind them. Batches in which
-// nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Fails if
-// two changes have the same place.
+// nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Batches that
+// lose nearly all of their rows are joined. Fails if two changes have the same place.
 Table ApplyChanges(const Table& table, const TableChanges& changes, const StatementRunner& run);
 
 // --- UPDATE, DELETE and MERGE --------------------------------------------------
