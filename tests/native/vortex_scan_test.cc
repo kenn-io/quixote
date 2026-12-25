@@ -1139,8 +1139,9 @@ void FetchPositionsDirectAndMultiFile(const Session& session, const TempDir& dir
     auto fetch = long_plan->FetchPositions(positions);
     const auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch))
                          .Collect({.max_contexts = contexts, .profile = true});
+    const auto profile = tbl.profile();
     uint64_t rows = 0;
-    for (const auto& span : tbl.profile()->spans)
+    for (const auto& span : profile->spans)
       if (span.name == "VortexScan.Read") rows = std::max(rows, span.rows);
     return rows;
   };
