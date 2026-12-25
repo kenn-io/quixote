@@ -112,6 +112,16 @@ class Compressor {
   std::exception_ptr error_;
 };
 
+// What the encoder needs of the options.
+struct EncodingOptions {
+  ParquetCompression compression;
+  uint32_t row_group_rows, page_rows;
+};
+// The rest, for the end of the file.
+struct FooterOptions {
+  std::vector<std::vector<int32_t>> field_ids;
+  std::shared_ptr<ParquetFileInfo> info;
+};
 struct Slice { Batch batch; uint64_t begin, count; };
 uint64_t CopyLevels(const uint8_t* validity, uint64_t index, uint64_t length,
                     uint8_t* levels, uint64_t row) {
@@ -338,7 +348,7 @@ class ColumnEncoder {
     clear_ = false;
     prepared_ = false;
   }
-  bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
+  bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const EncodingOptions& options) {
     source_index_ = leaf.root;
     if (!prepared_) {
       prepared_ = !leaf.children.empty() || !HasDictionary(leaf.type) || rows <= options.page_rows ||
@@ -364,7 +374,7 @@ class ColumnEncoder {
                                 : EncodeValues<uint64_t>(slices, rows, schema, options);
   }
   template <class Word, bool Decimal = false>
-  bool EncodeValues(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
+  bool EncodeValues(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const EncodingOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
     const auto& field = schema.fields[source_index_];
     // This path can encode directly from borrowed native words or a delta cursor.
@@ -581,7 +591,7 @@ class ColumnEncoder {
   }
 
   bool EncodeBooleans(std::span<const Slice> slices, uint64_t rows, bool nullable,
-                      const ParquetWriteOptions& options) {
+                      const EncodingOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
     const auto prefix = StartLevels(count, nullable);
     raw_.assign((count + 7) / 8, std::byte{0});
@@ -641,7 +651,7 @@ class ColumnEncoder {
   }
 
   bool EncodeNested(std::span<const Slice> slices, uint64_t rows, const Field& root,
-                    const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
+                    const ParquetLeaf& leaf, const EncodingOptions& options) {
     auto* resource = raw_.get_allocator().resource();
     std::pmr::vector<uint8_t> defs(resource), reps(resource);
     std::pmr::vector<std::string_view> texts(resource);
@@ -749,7 +759,7 @@ class ColumnEncoder {
 
   // Before the first page: numbers the values of a column, with each call the rows of one page. The answer is true at the
   // end. If a dictionary is worth it, its page is written then, and dictionary_ and numbers_ stay for the other pages.
-  bool NumberPage(std::span<const Slice> slices, uint64_t rows, const Field& field, const ParquetWriteOptions& options) {
+  bool NumberPage(std::span<const Slice> slices, uint64_t rows, const Field& field, const EncodingOptions& options) {
     bool more = false;
     try {
       if (!column_rows_) {
@@ -893,7 +903,7 @@ class ColumnEncoder {
 
   // Writes the page of the dictionary if the column is better off with it. The numbers and the best other encoding are
   // compared after compression, for as many values as a page has. The dictionary itself is there already.
-  bool ChooseDictionary(std::span<const Slice> slices, uint64_t rows, const Field& field, const ParquetWriteOptions& options) {
+  bool ChooseDictionary(std::span<const Slice> slices, uint64_t rows, const Field& field, const EncodingOptions& options) {
     if (numbers_.empty()) return false;
     const auto type = field.type;
     const auto lane = WordSize(type);
@@ -940,7 +950,7 @@ class ColumnEncoder {
   }
 
   bool EncodeDictionaryOrDelta(std::span<const Slice> slices, uint64_t rows, const Field& field,
-                               const ParquetWriteOptions& options) {
+                               const EncodingOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
     const auto level_prefix = StartLevels(count, field.nullable);
     std::pmr::vector<std::string_view> texts(raw_.get_allocator().resource());
@@ -1003,7 +1013,7 @@ class ColumnEncoder {
 
   // A page of a nested column, or the only one. The dictionary has the values of the first page.
   ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> texts,
-                                     const ParquetWriteOptions& options) {
+                                     const EncodingOptions& options) {
     const PageValues values{texts, raw_, WordSize(type)};
     BoundPage(type, values);
     Bytes dictionary(raw_.get_allocator().resource());
@@ -1161,7 +1171,7 @@ class ColumnEncoder {
   double delta_share_ = 0, plain_sample_ = 0;  // Of the page that decided: what deltas took of it, and some plain values.
 };
 
-uint64_t EncoderAllowance(const ParquetWriteOptions& options) {
+uint64_t EncoderAllowance(const EncodingOptions& options) {
   // Per-page dictionary nodes, value views, levels and length streams plus
   // the compressor workspace. Raw string bytes are counted from their spans.
   // A dictionary takes about 64 bytes for each entry with its table, and four for each number.
@@ -1178,7 +1188,7 @@ uint64_t FixedPayloadWidth(Type type) {
 // Extra contexts and codec buffers can outlive the first group. Admit them
 // only if the grant covers the largest possible later group and the final
 // footer, even when the first projected batch contains only short values.
-uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& options,
+uint64_t WriterWorkingBytes(const Schema& schema, const EncodingOptions& options,
                             const SinkProducerBound& input, size_t workers, uint64_t limit) {
   const uint64_t rows = std::min<uint64_t>(input.rows, options.row_group_rows);
   const uint64_t groups = input.rows ? (input.rows - 1) / options.row_group_rows + 1 : 0;
@@ -1205,9 +1215,10 @@ uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& opt
 class Writer final : public QuerySink {
  public:
   Writer(std::shared_ptr<BudgetResource> resource, std::shared_ptr<BudgetState> budget, Schema schema,
-         std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
+         std::shared_ptr<WriteFile> file, EncodingOptions options, std::size_t preparations,
+         std::shared_ptr<const FooterOptions> footer)
       : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
-        file_(std::move(file)), options_(options),
+        file_(std::move(file)), options_(options), footer_(std::move(footer)),
         groups_{Group(resource_.get()), Group(resource_.get())}, spent_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         encoders_(EncoderCount(preparations), resource_.get()) {}
@@ -1272,8 +1283,9 @@ class Writer final : public QuerySink {
       if (index_bytes_ > INT64_MAX - offset_)
         throw EngineError(ErrorCode::ResourceLimit, "Parquet indexes exceed format limit");
       auto& footer = encoders_[0].StartPage(0);
-      AppendFooter(footer, schema_, options_.compression, group_rows_, summaries_, bounds_, offset_);
+      AppendFooter(footer, schema_, options_.compression, group_rows_, summaries_, bounds_, offset_, footer_->field_ids);
       encoders_[0].chunk_size = footer.size();
+      if (footer_->info) Describe(footer.size());
       lock.lock(); footer_ready_ = true; lock.unlock();
       query.Wake(); return InvokeResult::Finished;
     }
@@ -1442,6 +1454,14 @@ class Writer final : public QuerySink {
     std::lock_guard lock(budget_->ledger->mutex);
     return need.bytes() < budget_->reservation - budget_->used;
   }
+  // Before the file is finished: whatever fails later could not take that back.
+  void Describe(size_t footer_size) {
+    auto& info = *footer_->info;
+    for (const auto rows : group_rows_) info.rows += rows;
+    info.bytes = uint64_t(offset_) + index_bytes_ + footer_size;
+    info.footer_bytes = footer_size - 8;  // Its length and the magic number.
+    info.columns = DescribeColumns(schema_, group_rows_, summaries_, bounds_, footer_->field_ids);
+  }
   std::shared_ptr<Chunk> TakeChunk(ColumnEncoder& encoder, bool final) {
     if (index_bytes_ > INT64_MAX - offset_ || encoder.chunk_size > uint64_t(INT64_MAX - offset_ - index_bytes_))
       throw EngineError(ErrorCode::ResourceLimit, "Parquet file exceeds format size limit");
@@ -1453,7 +1473,8 @@ class Writer final : public QuerySink {
   Schema schema_;
   ParquetSchema layout_;
   std::shared_ptr<WriteFile> file_;
-  ParquetWriteOptions options_;
+  EncodingOptions options_;
+  std::shared_ptr<const FooterOptions> footer_;
   std::array<Group, 2> groups_;
   std::pmr::vector<Slice> spent_;  // Of the last group, for the context that writes. The next one gets its room back.
   std::pmr::vector<int64_t> group_rows_;
@@ -1472,7 +1493,7 @@ class Writer final : public QuerySink {
 }
 
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
-                         ParquetWriteOptions options, ExecutionOptions execution) {
+                         ParquetWriteOptions options, ExecutionOptions execution, std::shared_ptr<ParquetFileInfo> info) {
   const auto& schema = QueryAccess::OutputSchema(query);
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
@@ -1481,13 +1502,16 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
        options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
+  CheckFieldIds(schema, options.field_ids);
   constexpr const char* codecs[] = {"uncompressed", "zstd", "snappy", "lz4_raw", "gzip"};
-  return QueryAccess::StartSink(query, [file = std::move(file), options](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
+  auto footer = std::make_shared<const FooterOptions>(FooterOptions{std::move(options.field_ids), std::move(info)});
+  const EncodingOptions encoding{options.compression, options.row_group_rows, options.page_rows};
+  return QueryAccess::StartSink(query, [file = std::move(file), encoding, footer = std::move(footer)](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
-    return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, options, preparations);
+    return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, encoding, preparations, footer);
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
-      [&schema, options](const SinkProducerBound& input, size_t workers, uint64_t limit) {
-        return WriterWorkingBytes(schema, options, input, workers, limit);
+      [&schema, encoding](const SinkProducerBound& input, size_t workers, uint64_t limit) {
+        return WriterWorkingBytes(schema, encoding, input, workers, limit);
       }, "ParquetWrite", codecs[static_cast<size_t>(options.compression)]});
 }
 }  // namespace quixote::detail::parquet_write
