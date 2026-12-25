@@ -24,6 +24,7 @@
 //   Session session(runtime, 128 << 20);
 //   order->Seed(seed);
 //   auto stream = session.Sql(sql).Stream();
+//   CHECK(order->waiting() == 5);  // Over a single small table a query has only one context.
 //   order->TakeAll(stream);  // Throws if the query stands still.
 //
 // Reads of files and calls of the application run on the I/O threads. A query with such steps can still go on when no
@@ -54,6 +55,23 @@ class ChosenOrder : public quixote::detail::Executor {
     for (std::size_t i = 1; i < threads; ++i) others.emplace_back([this] { Work(); });
     Work();
     for (auto& other : others) other.join();
+  }
+
+  // How many tasks wait. Before the first one has run, that is the number of contexts of the query that has begun.
+  std::size_t waiting() {
+    std::lock_guard lock(mutex_);
+    return tasks_.size();
+  }
+
+  // Runs a query to its end, for which it needs no more news from outside.
+  void RunToEnd(quixote::detail::QueryState& query, std::size_t threads = 1) {
+    RunAll(threads);
+    if (!query.WaitFor(std::chrono::milliseconds(0))) {
+      query.Cancel();
+      RunAll();
+      throw std::runtime_error("the query stands still");
+    }
+    query.Wait();
   }
 
   // Takes all batches of a result and returns how many rows they have.

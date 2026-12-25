@@ -37,16 +37,21 @@ struct Fixture {
 // sleep while the others take the last input or end the stage before.
 void NothingStandsStill(size_t contexts) {
   Fixture f(contexts);
-  std::vector<Batch> batches;
-  for (int64_t batch = 0; batch < 7; ++batch) {
-    std::vector<Cell> a, b;
-    for (int64_t i = 0; i < 6; ++i) {
-      a.push_back((batch + i) % 4);
-      b.push_back(batch * 10 + i);
+  // Over a single table of this size, a query would have only one context.
+  std::vector<Query> halves;
+  for (int64_t half = 0; half < 2; ++half) {
+    std::vector<Batch> batches;
+    for (int64_t batch = 4 * half; batch < 4 + 3 * half; ++batch) {
+      std::vector<Cell> a, b;
+      for (int64_t i = 0; i < 6; ++i) {
+        a.push_back((batch + i) % 4);
+        b.push_back(batch * 10 + i);
+      }
+      batches.push_back(FixtureBatch(kPairs, {a, b}));
     }
-    batches.push_back(FixtureBatch(kPairs, {a, b}));
+    halves.push_back(f.session.FromTable(Table::FromBatches(kPairs, std::move(batches))));
   }
-  f.session.RegisterTable("t", Table::FromBatches(kPairs, std::move(batches)));
+  f.session.RegisterQuery("t", halves[0].UnionAll(halves[1]));
   const std::pair<const char*, uint64_t> queries[]{
       {"SELECT n, count(*) FROM (SELECT a, count(*) AS n FROM t GROUP BY a) GROUP BY n", 2},
       {"SELECT a, b, count(*) FROM t GROUP BY CUBE (a, b)", 4 + 42 + 42 + 1},
@@ -60,6 +65,7 @@ void NothingStandsStill(size_t contexts) {
       for (uint64_t seed = 0; seed < 25; ++seed) {
         f.order->Seed(seed);
         auto stream = f.session.Sql(sql).Stream();
+        CHECK(f.order->waiting() == contexts);
         uint64_t rows = 0;
         try { rows = f.order->TakeAll(stream, threads); }
         catch (const std::exception& error) {
@@ -113,9 +119,8 @@ void OthersTakeTheRestOfABatch() {
   CHECK(steps[0] > 0 && std::accumulate(steps.begin() + 1, steps.end(), 0) > 0);
   channel->finished = true;
   query->Wake();
-  f.order->RunAll();
+  f.order->RunToEnd(*query);
   CHECK(output->table && Values(*output->table, 1) == Cells{2 * kRows});
-  query->Wait();
 }
 }  // namespace
 
