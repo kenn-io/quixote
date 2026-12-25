@@ -222,7 +222,8 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
                                  size_t contexts,
                                  size_t partitions,
                                  size_t chunk_rows,
-                                 size_t max_queued_bytes)
+                                 size_t max_queued_bytes,
+                                 size_t group_bytes)
     : table_resource_(table_resource),
       budget_(std::move(budget)),
       plan_(plan),
@@ -234,6 +235,8 @@ RadixGroupState::RadixGroupState(std::pmr::memory_resource* table_resource,
       max_queued_rows_(std::clamp<size_t>(
           4 * max_queued_bytes / std::max<size_t>(1, partitions * layout_.row_stride),
           4 * chunk_rows, kMaxQueuedRows)),
+      group_bytes_(group_bytes),
+      pass_bytes_(std::min(kPassBytes, max_queued_bytes / partitions)),
       max_recycled_chunks_(std::clamp<size_t>(
           max_queued_bytes / std::max<size_t>(1, partitions * chunk_rows * layout_.row_stride * 2),
           1, kMaxRecycledChunks)),
@@ -400,9 +403,20 @@ size_t RadixGroupState::QueueBlock(StagedChunk& block, size_t p) {
   block.queued_bytes = block.rows.capacity();
   queued_bytes_.fetch_add(block.queued_bytes, std::memory_order_relaxed);
   std::lock_guard lock(part.mu);
+  part.waiting_bytes += DataBytes(block);
   part.queue.push_back(std::move(block));
   block.count = 0;
   return part.queued_rows.fetch_add(rows, std::memory_order_relaxed) + rows;
+}
+
+// Whether a pass over so many waiting rows is worth it. The table of a partition can be far larger than the cache. The
+// more rows a pass has, the more of them find a part of it that an earlier row of the pass has read. That ends where
+// the rows themselves, with their text, no longer fit the cache. It also ends where memory is short: at end of input
+// every row that waits may start a group, and a grouping that has no memory for all of these goes to disk. Before that,
+// tables that grow need the room. So together the rows and their groups may take an eighth of what is free now.
+bool RadixGroupState::EnoughForAPass(size_t rows, size_t bytes) const {
+  return rows >= kFewestPassRows &&
+         (bytes >= pass_bytes_ || (rows * group_bytes_ + bytes) * num_partitions_ >= FreeBytes() / 8);
 }
 
 void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
@@ -422,9 +436,13 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
   full.queued_bytes = full.rows.capacity() + (!layout_.text_offsets.empty() ? full.text.capacity() + 1 : 0);
   const size_t added_rows = full.count;
   const size_t total_q = queued_bytes_.fetch_add(full.queued_bytes, std::memory_order_relaxed) + full.queued_bytes;
-  size_t p_rows = 0, arrived = 0;
+  size_t p_rows = 0, p_bytes = 0, arrived = 0;
+  bool groups_wait = false;
   {
     std::lock_guard lock(part.mu);
+    p_bytes = part.waiting_bytes += DataBytes(full);
+    // Groups that a context handed over take more memory than in the table.
+    groups_wait = !part.partial_batches.empty();
     part.queue.push_back(std::move(full));
     p_rows = part.queued_rows.fetch_add(added_rows, std::memory_order_relaxed) + added_rows;
     arrived = part.arrived_rows += added_rows;
@@ -433,8 +451,9 @@ void RadixGroupState::FlushChunkToPartition(WorkerState& w, size_t p) {
       part.free_chunks.pop_back();
     }
   }
-  const size_t enough = deferring && p == kSampledPartition ? kSampleRows : kDrainThresholdRows;
-  if (p_rows >= enough || (!deferring && total_q >= max_queued_bytes_)) {
+  const bool enough = deferring && p == kSampledPartition ? p_rows >= kSampleRows
+                                                          : EnoughForAPass(p_rows, groups_wait ? SIZE_MAX : p_bytes);
+  if (enough || (!deferring && total_q >= max_queued_bytes_)) {
     // After rows were deferred, a long queue does not show that rows arrive too fast.
     // Then only the rows count that arrived during the pass of another context.
     DrainOrTakeBack(w, p, w.blocks.empty() ? p_rows >= max_queued_rows_ || total_q / 2 >= max_queued_bytes_
@@ -1472,6 +1491,8 @@ size_t RadixGroupState::DrainPartitionPass(size_t p, size_t max_rows) {
       if (!rows_wait) take(part.queue, chunks, [](const StagedChunk& chunk) { return size_t(chunk.count); });
       part.queued_rows.store(queued - std::min(queued, rows), std::memory_order_relaxed);
     }
+    part.waiting_bytes = 0;
+    for (const auto& chunk : part.queue) part.waiting_bytes += DataBytes(chunk);
   }
   size_t popped_bytes = 0;
   for (const auto& batch : partials) partial_bytes_.fetch_sub(EncodedBytes(batch), std::memory_order_relaxed);
