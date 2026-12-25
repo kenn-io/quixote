@@ -273,6 +273,14 @@ within a fixed number of rows and bytes, if its consumer says that it takes rows
 in any order (`accepts_gathered`). Join probes and groupings do. The default is
 off, so that a new consumer never gets rows out of order by accident.
 
+A context of a stage that filters or computes columns takes up to 32,768 rows at once.
+With a small limit there is no room for such a batch in each context. The stage then
+measures the bytes of a row, scratch space included, and lets in only as many contexts
+as fit; one always may. All stages of the query share one account for this
+(`OutputState::Making`). The number of rows at once depends on the limit alone and not
+on the contexts, because the row order after a join on disk depends on the batches
+before it. An ungrouped aggregate hands on no rows, so there each context takes fewer.
+
 Use the query's existing context count for the whole chain, independent of
 worker identity. Each invocation tries downstream stages first and stops after
 one pipeline reports progress, retaining the bounded work quantum. Waiting for
