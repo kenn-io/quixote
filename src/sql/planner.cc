@@ -21,6 +21,7 @@
 #include <list>
 #include <ranges>
 #include <sstream>
+#include <typeinfo>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -4025,6 +4026,7 @@ std::optional<std::vector<Type>> TypesOfNulls(PlannerState& st, size_t columns,
         if (one_type_error) same = std::current_exception();
       }
     }
+    st.statement.active.CheckHost();
     if (settled.size() == 2 || (settled.size() == 1 && std::ranges::find(settled[0].second, guess) == settled[0].second.end())) break;
   }
   if (settled.empty()) {
@@ -4103,6 +4105,7 @@ Relation PlanRecursiveCte(PlannerState& st, const CteAst& cte) {
     } catch (const EngineError& e) {
       error = e;
     }
+    st.statement.active.CheckHost();
     // Not in the handler, because one recursion can stand inside another. On Windows a handler runs on top of the
     // function that threw, and what it throws would add to the stack at each level.
     if (error) {
@@ -5062,7 +5065,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       if (prepared.hit_column) affected = CountTrue(collected, read.schema().fields.size());
       rows = WithSchema(collected, read.schema());
     } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) throw;
+      if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string(deleting ? "DELETE from " : "UPDATE ") + table_name + ": " + e.what());
     }
     if (deleting) {
@@ -5087,7 +5090,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     try {
       rows = WithSchema(collect(prepared.query, options), prepared.schema);
     } catch (const EngineError& e) {
-      if (e.code() == ErrorCode::Cancelled) throw;
+      if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
     }
     const auto inserted = static_cast<int64_t>(rows->num_rows());
