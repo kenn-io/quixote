@@ -356,6 +356,98 @@ void LongTextInHiddenRows() {
   CHECK(batch && batch->num_rows() == 1 && !stream.Next());
 }
 
+// The same inside of a struct, a list and a list of structs. All text of the file together is 60 MB.
+void LongTextInsideHiddenRows() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 1 << 30}), 512 << 20);
+  const std::string text = "CASE WHEN id = 5 THEN 'a' ELSE repeat('x', 100000) END";
+  const auto path = folder.Write(session, "SELECT id, struct_pack(y := " + text + ", n := id) AS st, l, ls FROM (SELECT range AS id FROM range(0, 120)) JOIN"
+      " (SELECT id AS i, list(" + text + ") AS l, list(struct_pack(y := " + text + ", n := id)) AS ls FROM"
+      " (SELECT range AS id FROM range(0, 120) UNION ALL SELECT range FROM range(0, 120)) GROUP BY id) ON id = i ORDER BY id",
+      {.row_group_rows = 120, .page_rows = 32});
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = {{0, 5}, {6, 120}}}}));
+  for (const auto& [sql, row] : {std::pair<std::string, std::string>{"SELECT st.y, st.n FROM t", "a|5"}, {"SELECT l[1], l[2], ls[2].y FROM t", "a|a|a"},
+                                 {"SELECT id FROM t WHERE st.y || l[1] = 'aa'", "5"}, {"SELECT st.y, l[2] FROM t ORDER BY id DESC LIMIT 1", "a|a"},
+                                 {"SELECT max(st.y), count(*), sum(strlen(l[1])) FROM t", "a|1|1"}})
+    CHECK(Ask(session, sql, {.memory_limit = 8 << 20}).rows == std::vector<std::string>{row});
+}
+
+// Values of hidden rows stand between those of others, on pages that end within a row. There are lists without
+// items and none at all, items that are NULL and texts of all kinds.
+void NestedTextBetweenHiddenRows() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto data = [](const std::string& where) {
+    return "SELECT id, CASE WHEN id % 11 <> 0 THEN struct_pack(s := CASE WHEN id % 7 <> 0 THEN 's' || CAST(id % 50 AS VARCHAR) END, u := 'u' || CAST(id * 7919 AS VARCHAR)) END AS st,"
+           " CASE WHEN id % 13 <> 0 THEN l END AS l FROM (SELECT range AS id FROM range(0, 3000)) LEFT JOIN"
+           " (SELECT id AS i, list(CASE WHEN n % 3 <> 0 THEN CASE WHEN n % 5 = 0 THEN '' ELSE 't' || CAST(id * n AS VARCHAR) END END ORDER BY n) AS l"
+           " FROM (SELECT range AS id FROM range(0, 3000)), (SELECT range AS n FROM range(0, 9)) WHERE n < id % 9 GROUP BY id) ON id = i" + where + " ORDER BY id";
+  };
+  const std::vector<std::vector<RowRange>> patterns{{{0, 1}}, {{2999, 3000}}, {{0, 700}, {701, 702}, {1400, 1500}, {2100, 3000}}, {{5, 2995}}, [] {
+    std::vector<RowRange> odd;
+    for (uint64_t row = 1; row < 3000; row += 2) odd.push_back({row, row + 1});
+    return odd;
+  }()};
+  for (const auto compression : {ParquetCompression::Uncompressed, ParquetCompression::Zstd}) {
+    const ParquetWriteOptions options{.compression = compression, .row_group_rows = 1000, .page_rows = 90};
+    const auto path = folder.Write(session, data(""), options);
+    for (const auto& hidden : patterns) {
+      std::string where = " WHERE TRUE";
+      if (hidden.size() > 10) where += " AND id % 2 = 0";
+      else for (const auto& [begin, end] : hidden) where += " AND NOT (id >= " + std::to_string(begin) + " AND id < " + std::to_string(end) + ")";
+      const auto without = ScanParquet(session, folder.Write(session, data(where), options));
+      for (const std::string sql : {"SELECT id, st.s, st.u, CAST(CAST(st IS NULL AS INTEGER) AS BIGINT), array_length(l), l[1], l[2], l[5], l[8] FROM t",
+                                    "SELECT id, l[2] FROM t WHERE st.s = 's7' OR l[2] = '' OR l[5] IS NOT NULL", "SELECT id, st.u, l[3] FROM t ORDER BY id DESC LIMIT 5",
+                                    "SELECT st.s, count(*), max(l[2]) FROM t GROUP BY st.s"}) {
+        session.RegisterQuery("t", without);
+        const auto want = Ask(session, sql).rows;
+        session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = hidden}}));
+        if (Ask(session, sql).rows != want) throw std::runtime_error(sql + " with " + std::to_string(hidden.size()) + " hidden ranges");
+      }
+    }
+  }
+}
+
+// Pages that end within a list, of a hidden row or of another one, and lists without items beside missing ones.
+void ListsAcrossPages() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto path = fixtures + "/arrow-split-lists.parquet";
+  session.RegisterQuery("whole", ScanParquet(session, path));
+  for (const uint64_t step : {2, 3, 7, 50}) {
+    std::vector<RowRange> hidden;
+    std::string where;
+    for (uint64_t row = step / 2; row < 400; row += step) {
+      const auto end = std::min<uint64_t>(400, row + (step + 1) / 3 + (step == 50));
+      hidden.push_back({row, end});
+      where += (where.empty() ? " WHERE NOT (" : " OR ") + ("id >= " + std::to_string(row)) + " AND id < " + std::to_string(end);
+    }
+    const auto without = ScanParquet(session, folder.Write(session, "SELECT * FROM whole" + where + ") ORDER BY id"));
+    const auto given = ScanParquet(session, {{.path = path, .hidden = hidden}});
+    for (const std::string sql : {"SELECT id, array_length(coded), coded[1], coded[2], coded[8], array_length(plain), plain[1], plain[3], plain[7] FROM t",
+                                  "SELECT id, plain[1] FROM t WHERE coded[2] IS NULL AND array_length(plain) > 1", "SELECT id, coded[1] FROM t WHERE plain[1] = ''",
+                                  "SELECT count(*), max(plain[2]), min(coded[3]), sum(strlen(plain[4])) FROM t"}) {
+      session.RegisterQuery("t", without);
+      const auto want = Ask(session, sql).rows;
+      session.RegisterQuery("t", given);
+      if (want.empty() || Ask(session, sql).rows != want) throw std::runtime_error(sql + " with every row of " + std::to_string(step));
+    }
+  }
+}
+
+// One page has nine lists, one of them with 325,000 items. What says which of them to see must not grow with the page.
+void ALongListBesideHiddenRows() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 512 << 20}));
+  const auto path = folder.Write(session, "SELECT i AS id, l FROM (SELECT i, list('a') AS l FROM (SELECT CASE WHEN range < 325000 THEN 8 ELSE range - 325000 END AS i"
+      " FROM range(0, 325008)) GROUP BY i) ORDER BY i", {.compression = ParquetCompression::Uncompressed});
+  const std::string sql = "SELECT sum(array_length(l)), count(l[1]) FROM t";
+  session.RegisterQuery("t", ScanParquet(session, path));
+  CHECK(Ask(session, sql, {.memory_limit = 9 << 20}).rows == std::vector<std::string>{"325008|9"});
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = {{0, 1}, {2, 3}, {5, 7}}}}));
+  CHECK(Ask(session, sql, {.memory_limit = 9 << 20}).rows == std::vector<std::string>{"325004|5"});
+}
+
 // Two versions of a table read one file. The second scan can take over the rows that the first one has
 // selected, if both look for the same keys and hide the same rows. Each key has four rows here.
 void TwoVersionsOfOneFile() {
@@ -483,6 +575,10 @@ int main(int argc, char** argv) {
       {"fetch", FetchBetweenHiddenRows},
       {"uneven pages", UnevenPages},
       {"long text", LongTextInHiddenRows},
+      {"long text inside", LongTextInsideHiddenRows},
+      {"nested text", NestedTextBetweenHiddenRows},
+      {"lists across pages", ListsAcrossPages},
+      {"long list", ALongListBesideHiddenRows},
       {"two versions", TwoVersionsOfOneFile},
       {"small memory", SmallMemoryAndStreams},
       {"profile", WhatAProfileShows},
