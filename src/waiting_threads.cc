@@ -53,7 +53,8 @@ class WaitingThreads final : public Executor {
         working_.Add(*thread);
         ++making_;
         ends = ends_;
-        allowed = ++count_ <= most_;
+        allowed = count_ < most_;
+        count_ += allowed;
       }
       // Without the lock, because this can take long on a busy machine.
       try {
@@ -61,13 +62,13 @@ class WaitingThreads final : public Executor {
         thread->worker.emplace([this, &thread = *thread] { Run(thread); });
       } catch (const std::system_error&) {
         std::unique_lock lock(mutex_);
-        Forget(*thread);
+        Forget(*thread, allowed);
         if (StandInLine(thread, lock)) return true;
         // If the last one has ended since the system refused, it can give one now.
         if (closed_ || ends == ends_) throw;
       } catch (...) {
         std::lock_guard lock(mutex_);
-        Forget(*thread);
+        Forget(*thread, allowed);
         throw;
       }
     }
@@ -171,9 +172,9 @@ class WaitingThreads final : public Executor {
     thread.ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
   }
   // One that the system has not given.
-  void Forget(Thread& thread) noexcept {
+  void Forget(Thread& thread, bool counted) noexcept {
     working_.Remove(thread);
-    --count_;
+    count_ -= counted;
     --making_;
     changed_.notify_all();
   }

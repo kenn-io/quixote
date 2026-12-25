@@ -577,7 +577,7 @@ void TasksStandInLineWithoutMoreThreads() {
   }
   // Many tasks at once meet the limit while the first threads are being made.
   for (int round = 0; round < 50; ++round) {
-    auto few = MakeWaitingThreads(std::chrono::nanoseconds(round % 2 ? 0 : 1'000'000'000), 3);
+    auto few = MakeWaitingThreads(std::chrono::nanoseconds(round % 2 ? 0 : 1'000'000'000), 1 + round % 3);
     std::atomic<int> count{0};
     {
       std::vector<std::jthread> callers;
