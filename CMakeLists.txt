@@ -88,7 +88,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/date_ops.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
-  src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
+  src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
@@ -234,7 +234,7 @@ if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Brotli.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/nested_reader.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
-    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/rle.cc src/parquet/delta.cc
+    src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/brotli_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/table_columns.cc src/parquet/constant_column.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
@@ -341,6 +341,33 @@ if(QUIXOTE_BUILD_PARQUET)
     add_test(NAME parquet_footer COMMAND parquet_footer_test
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
     set_tests_properties(parquet_footer PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_files_test tests/native/parquet_files_test.cc)
+    target_include_directories(parquet_files_test PRIVATE src tests/support)
+    target_link_libraries(parquet_files_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_files COMMAND parquet_files_test)
+    set_tests_properties(parquet_files PROPERTIES LABELS parquet TIMEOUT 30)
+    add_executable(parquet_table_columns_test tests/native/parquet_table_columns_test.cc)
+    target_include_directories(parquet_table_columns_test PRIVATE src tests/support)
+    target_link_libraries(parquet_table_columns_test PRIVATE Quixote::parquet Quixote::interchange)
+    add_test(NAME parquet_table_columns COMMAND parquet_table_columns_test)
+    set_tests_properties(parquet_table_columns PROPERTIES LABELS parquet TIMEOUT 30)
+    add_executable(parquet_wider_types_test tests/native/parquet_wider_types_test.cc)
+    target_include_directories(parquet_wider_types_test PRIVATE src tests/support)
+    target_link_libraries(parquet_wider_types_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_wider_types COMMAND parquet_wider_types_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
+    set_tests_properties(parquet_wider_types PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_missing_columns_test tests/native/parquet_missing_columns_test.cc)
+    target_include_directories(parquet_missing_columns_test PRIVATE src tests/support)
+    target_link_libraries(parquet_missing_columns_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_missing_columns COMMAND parquet_missing_columns_test)
+    set_tests_properties(parquet_missing_columns PROPERTIES LABELS parquet TIMEOUT 60)
+    add_executable(parquet_hidden_rows_test tests/native/parquet_hidden_rows_test.cc)
+    target_include_directories(parquet_hidden_rows_test PRIVATE src tests/support)
+    target_link_libraries(parquet_hidden_rows_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_hidden_rows COMMAND parquet_hidden_rows_test
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/parquet)
+    set_tests_properties(parquet_hidden_rows PROPERTIES LABELS parquet TIMEOUT 60)
     add_executable(parquet_first_statement_test tests/native/parquet_first_statement_test.cc tests/support/failing_new.cc)
     target_include_directories(parquet_first_statement_test PRIVATE src tests/support)
     target_link_libraries(parquet_first_statement_test PRIVATE Quixote::parquet)
@@ -376,6 +403,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(build_order_test PRIVATE Quixote::parquet)
     add_test(NAME build_order COMMAND build_order_test)
     set_tests_properties(build_order PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(read_ahead_test tests/native/read_ahead_test.cc)
+    target_include_directories(read_ahead_test PRIVATE src tests/support)
+    target_link_libraries(read_ahead_test PRIVATE Quixote::parquet)
+    add_test(NAME read_ahead COMMAND read_ahead_test)
+    set_tests_properties(read_ahead PROPERTIES LABELS parquet TIMEOUT 30)
     add_executable(iterate_parquet_test tests/native/iterate_parquet_test.cc)
     target_include_directories(iterate_parquet_test PRIVATE src tests/support)
     target_link_libraries(iterate_parquet_test PRIVATE Quixote::parquet)
@@ -618,6 +650,11 @@ if(BUILD_TESTING)
   target_include_directories(join_lookup_test PRIVATE src tests/support)
   target_link_libraries(join_lookup_test PRIVATE Quixote::core)
   add_test(NAME join_lookup COMMAND join_lookup_test)
+  add_executable(join_end_test tests/native/join_end_test.cc)
+  target_include_directories(join_end_test PRIVATE src tests/support)
+  target_link_libraries(join_end_test PRIVATE Quixote::core)
+  add_test(NAME join_end COMMAND join_end_test)
+  set_tests_properties(join_end PROPERTIES TIMEOUT 30)
   add_executable(series_index_test tests/native/series_index_test.cc)
   target_include_directories(series_index_test PRIVATE src tests/support)
   target_link_libraries(series_index_test PRIVATE Quixote::core)

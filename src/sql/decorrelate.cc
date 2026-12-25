@@ -1149,6 +1149,8 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
   return true;
 }
 
+}  // namespace
+
 BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   if ((st.inferred_params && st.params.empty() && val.has_param) || val.is_untyped_null || val.type.is_nested()) {
     return val;
@@ -1158,8 +1160,6 @@ BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   if (auto folded = TryFoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
   return val;
 }
-
-}  // namespace
 
 bool IsSqlIntegerLiteral(const ExprAst* ast) {
   if (!ast) return false;
