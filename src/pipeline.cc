@@ -4489,6 +4489,67 @@ struct UnionWork {
   }
 };
 
+// The arms of a union run one after another. Each has the stages up to its entry in `ends`.
+struct UnionArms {
+  static constexpr size_t kNone = SIZE_MAX;
+  std::vector<size_t> ends;
+  // The arm that runs. Between two of them, and after the last one, there is none.
+  std::atomic<size_t> open{0};
+};
+// One arm of a union, with the stages from `begin` on.
+struct Arm {
+  bool IsOpen() const { return arms->open == number; }
+  std::shared_ptr<const UnionArms> arms;
+  size_t number, begin;
+  std::weak_ptr<UnionWork> work;
+  std::shared_ptr<Arm> outer = {};  // The arm of another union that this union stands in.
+};
+
+// The arms that a thread is in while it looks for work and works. A reference to each keeps its state. An arm closes
+// when it has given all rows, and the next one opens when the last reference to it is gone. So a thread that sleeps
+// keeps none, or the next arm would wait until that thread has run again.
+// References are taken from the outside in and dropped from the inside out. While a thread has one to an arm, the
+// unions in that arm exist, and only then does it ask which of their arms is open.
+class HeldArms {
+ public:
+  HeldArms() = default;
+  HeldArms(const HeldArms&) {}  // Each context has its own.
+  HeldArms& operator=(const HeldArms&) = delete;
+  ~HeldArms() { Drop(0); }
+  void Drop(size_t depth) noexcept {
+    while (held_.size() > depth) held_.pop_back();
+  }
+  // Leaves the arms that `arm` is not in, and enters it and those around it. Null stands for no arm. Returns the
+  // outermost one that has closed, or null. No thread begins anything in a closed arm, also if it is still there.
+  const Arm* GoTo(const Arm* arm) {
+    if (!arm) {
+      Drop(0);
+      return nullptr;
+    }
+    if (held_.empty() || held_.back().first != arm) {
+      around_.clear();
+      for (auto* at = arm; at; at = at->outer.get()) around_.push_back(at);
+      std::ranges::reverse(around_);
+      size_t same = 0;
+      while (same < held_.size() && same < around_.size() && held_[same].first == around_[same]) ++same;
+      Drop(same);
+      for (; same < around_.size(); ++same) {
+        auto work = around_[same]->IsOpen() ? around_[same]->work.lock() : nullptr;
+        if (!work) return around_[same];
+        held_.emplace_back(around_[same], std::move(work));
+      }
+    }
+    for (const auto& [held, work] : held_)
+      if (!held->IsOpen()) return held;
+    return nullptr;
+  }
+  const UnionWork& innermost() const { return *held_.back().second; }
+
+ private:
+  std::vector<std::pair<const Arm*, std::shared_ptr<UnionWork>>> held_;
+  std::vector<const Arm*> around_;  // of the last call, from the outermost
+};
+
 // A subtree occupies a contiguous range ending at its consumer. This lets a
 // limit stop exactly its own inputs, including either branch of a nested join.
 struct Stage {
@@ -4500,9 +4561,21 @@ struct Stage {
   std::function<void()> cancel;
   std::vector<std::shared_ptr<std::atomic<bool>>> build_gates;
   std::shared_ptr<SharedResult> producer;
-  std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
-  size_t branch_offset = 0;
+  std::shared_ptr<Arm> arm = {};  // The innermost one that it is in, which then has its invocation.
+  size_t arm_offset = 0;
+  std::shared_ptr<UnionArms> arms = {};  // If it is a union.
 };
+// Where the search goes on after the stage at a place, or after a subtree that begins there: from the first stage of
+// an arm to what stands before its union, since the other arms are closed, and else to the stage before. This does not
+// change while the query runs.
+std::vector<size_t> StageExits(const std::vector<Stage>& stages) {
+  std::vector<size_t> exits(stages.size() + 1);
+  std::iota(exits.begin(), exits.end(), size_t{0});
+  for (const auto& stage : stages)
+    if (stage.arms)
+      for (size_t arm = 0; arm + 1 < stage.arms->ends.size(); ++arm) exits[stage.arms->ends[arm]] = stage.begin;
+  return exits;
+}
 // Nobody reads what these stages give any more. Drops what waits there, and ends their reads.
 void StopStages(std::span<Stage> stages) {
   for (auto& previous : stages) {
@@ -4703,16 +4776,15 @@ void UnionLeaves(const JoinChild& child, std::vector<JoinChild>& leaves) {
 struct UnionBranch {
   explicit UnionBranch(QueryProfiler* profiler) : channel(Channel(profiler)) {}
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<std::atomic<bool>> open = std::make_shared<std::atomic<bool>>(false);
   // Invocations in flight own their reference until they return. At EOF the
   // union drops this branch's execution state before opening its successor.
   std::shared_ptr<UnionWork> work = std::make_shared<UnionWork>();
 };
 
-Invocation Concatenate(std::vector<UnionBranch> branches,
+Invocation Concatenate(std::vector<UnionBranch> branches, std::shared_ptr<UnionArms> arms,
                        Schema schema, std::shared_ptr<OutputState> output,
                        std::optional<uint64_t> quota) {
-  return [branches = std::move(branches), schema = std::move(schema), output,
+  return [branches = std::move(branches), arms = std::move(arms), schema = std::move(schema), output,
           index = size_t{0}, quota](QueryState& query, size_t) mutable {
     // Drop the owning reference after releasing both channel locks.
     std::shared_ptr<UnionWork> retired;
@@ -4722,7 +4794,7 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
       if (output->batch) output->producer_blocked = true;
       return InvokeResult::OutputBlocked;
     }
-    if (index == branches.size() || !*branches[index].open) return InvokeResult::Waiting;
+    if (arms->open != index) return InvokeResult::Waiting;
     auto& branch = branches[index];
     std::lock_guard input_lock(branch.channel->mutex);
     auto& batch = branch.channel->batch;
@@ -4735,13 +4807,14 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
       if (output->op) { output->op->Input(output->batch->num_rows()); output->op->Output(output->batch->num_rows()); }
       if (quota) *quota -= std::min(*quota, output->batch->num_rows());
     } else if (branch.channel->finished) {
-      *branch.open = false;
+      arms->open = UnionArms::kNone;
       retired = std::move(branch.work);
-      auto next = ++index == branches.size() ? nullptr : branches[index].open;
-      retired->on_retire = [next, output, &query] {
+      const size_t next = ++index;
+      retired->on_retire = [next, arms, output, &query] {
         if (query.IsTerminal()) return;
-        if (next) {
-          *next = true;
+        // Each of these is written before the wake, so a thread that has seen the old state looks again.
+        if (next < arms->ends.size()) {
+          arms->open = next;
         } else {
           std::lock_guard lock(output->mutex);
           output->finished = true;
@@ -5492,6 +5565,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     std::vector<UnionBranch> branches;
     branches.reserve(leaves.size());
+    auto arms = std::make_shared<UnionArms>();
     for (const auto& leaf : leaves) {
       auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
@@ -5503,25 +5577,30 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         auto prepared = MakeStagePipeline(rows, projection, branch.channel, false, contexts, limit, false);
         stages.push_back({std::move(prepared.invoke), branch.channel, first});
       }
+      const auto arm = std::make_shared<Arm>(arms, arms->ends.size(), first, branch.work);
       for (auto j = first; j < stages.size(); ++j) {
         auto& stage = stages[j];
-        if (stage.branches.empty()) {
-          stage.branch_offset = branch.work->invocations.size();
+        if (stage.arm) {
+          auto* outermost = stage.arm.get();
+          while (outermost->outer) outermost = outermost->outer.get();
+          if (outermost != arm.get()) outermost->outer = arm;
+        } else {
+          stage.arm = arm;
+          stage.arm_offset = branch.work->invocations.size();
           branch.work->invocations.push_back(std::move(stage.invoke));
           stage.invoke = {};
         }
-        stage.branches.push_back(branch.work);
-        stage.build_gates.push_back(branch.open);
       }
+      arms->ends.push_back(stages.size());
     }
-    *branches.front().open = true;
     const auto& schema = projection ? projection->schema : input->schema;
     auto channel = Channel(output->profiler);
     if (output->profiler) {
       channel->op = output->profiler->Operator("UnionAll");
       for (const auto& branch : branches) Connect(branch.channel->op, channel->op);
     }
-    stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
+    stages.push_back({Timed(channel->op, Concatenate(std::move(branches), arms, schema, channel, quota)), channel, begin});
+    stages.back().arms = std::move(arms);
     input = std::make_shared<Input>(schema, channel);
   } else if (input->iterate) {
     const auto iterate = StartRecursion(*input->iterate);
@@ -5726,7 +5805,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     stages->back().producer = producer.result;
   }
   AppendStages(*stages, input, plan, output, collect, contexts, limit, {}, spill_enabled);
-  if (std::ranges::any_of(*stages, [](const Stage& stage) { return !stage.branches.empty(); })) {
+  if (std::ranges::any_of(*stages, [](const Stage& stage) { return stage.arm != nullptr; })) {
     std::unordered_map<BatchSource*, std::vector<Stage*>> uses;
     for (auto& stage : *stages)
       if (stage.source_input) uses[stage.source_input->source.get()].push_back(&stage);
@@ -5749,14 +5828,22 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       else if (stage.output->source_claimed) stage.source_input->source->RequestCancel();
     }
   };
-  return {[stages, active = std::vector<std::shared_ptr<UnionWork>>{}](QueryState& query, std::size_t index) mutable {
+  const auto exits = std::make_shared<const std::vector<size_t>>(StageExits(*stages));
+  return {[stages, exits, held = HeldArms{}](QueryState& query, std::size_t index) mutable {
     // Each execution context gets its own copy of this invocation. The
     // runtime re-enters it only after its previous CPU and I/O calls return.
-    auto release = [&] {
-      // Drop inner work before an outer retirement can open its successor.
-      while (!active.empty()) active.pop_back();
-    };
-    release();
+    held.Drop(0);
+    // However this call ends, it keeps no arm. The exception is a read of an arm that goes on after the call. It uses
+    // the state of the arm, and its end wakes this very context, which then drops the arm.
+    struct Leave {
+      ~Leave() {
+        if (!reads_on) held.Drop(0);
+        if (auto* count = count_stage_looks.load(std::memory_order_relaxed)) *count += looks;
+      }
+      HeldArms& held;
+      bool reads_on = false;
+      uint64_t looks = 0;
+    } leave{held};
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
     OutputState* deferred_wake = nullptr;
@@ -5767,26 +5854,25 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         deferred_wake = nullptr;
       }
     };
-    for (auto i = stages->size(); i-- > 0;) {
+    // Whoever goes to sleep has noted the count of wakes before this search. So it can miss nothing that is written
+    // before a wake.
+    for (auto end = stages->size(); end > 0;) {
+      const auto i = end - 1;
       const auto& stage = (*stages)[i];
-      const bool last = i + 1 == stages->size();
-      if (stage.producer && !stage.producer->requested) { i = stage.begin; continue; }
+      ++leave.looks;
+      const bool last = end == stages->size();
+      const auto before = (*exits)[stage.begin];  // The end of what stands before the subtree of this stage.
+      end = (*exits)[i];
+      if (stage.producer && !stage.producer->requested) { end = before; continue; }
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) continue;
       if (stage.output->stopped) continue;
       if (stage.output->finished.load(std::memory_order_acquire)) {
         if (last) { flush_deferred(); return InvokeResult::Finished; }
-        i = stage.begin;
+        end = before;
         continue;
       }
-      for (const auto& branch : std::views::reverse(stage.branches)) {
-        if (auto owner = branch.lock()) active.push_back(std::move(owner));
-        else break;
-      }
-      if (active.size() != stage.branches.size()) {
-        release();
-        continue;
-      }
-      const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
+      if (const auto* closed = held.GoTo(stage.arm.get())) { end = (*exits)[closed->begin]; continue; }
+      const auto& invoke = stage.arm ? held.innermost().invocations[stage.arm_offset] : stage.invoke;
       auto result = invoke(query, index);
       flush_deferred();
       if (stage.producer) result = stage.producer->Publish(query, result);
@@ -5797,11 +5883,11 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       }
       const bool published = !last && stage.output->sink_wake.exchange(false);
       const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
-      if (!active.empty() && query.HasOutstandingIO(index)) {
+      if (stage.arm && query.HasOutstandingIO(index)) {
+        leave.reads_on = true;
         if (stage_done || published) query.Wake();
         return InvokeResult::Waiting;
       }
-      release();
       const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
           hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
           !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index);
@@ -5809,7 +5895,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (will_hop) {
         ++hops;
         deferred_wake = stage.output.get();
-        i = stage.output->consumer + 1;
+        end = stage.output->consumer + 1;
         continue;
       }
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
@@ -5824,16 +5910,21 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
             !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index)) {
           ++hops;
           blocked_hop_consumer = stage.output->consumer;
-          i = stage.output->consumer + 1;
+          end = stage.output->consumer + 1;
           continue;
         }
-        i = stage.begin;
+        end = before;
         continue;
       }
       // At a subtree boundary the next stage belongs to a sibling. A channel
       // wait can fall through, but a context with a pending read must yield.
       if (result == InvokeResult::Waiting && i == stage.begin && i != 0 &&
           query.HasOutstandingIO(index)) return InvokeResult::Waiting;
+      // From a union to the arm that runs. This thread still has the arms around the union.
+      if (stage.arms) {
+        const auto open = stage.arms->open.load();
+        end = open == UnionArms::kNone ? before : stage.arms->ends[open];
+      }
     }
     flush_deferred();
     return InvokeResult::Waiting;

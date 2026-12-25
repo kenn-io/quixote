@@ -171,6 +171,8 @@ ReadAheadLimits& ReadAheadSettings();
 uint64_t MaxReadAhead(size_t contexts, uint64_t limit);
 
 // Per execution. The output mutex guards publication and the readers.
+// For tests. If set, this counts the stages that threads look at when they search for work.
+inline std::atomic<std::atomic<uint64_t>*> count_stage_looks{nullptr};
 struct SharedResult {
   std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
   std::atomic<bool> requested{false};
