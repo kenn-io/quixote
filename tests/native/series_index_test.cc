@@ -5,6 +5,7 @@
 #include <thread>
 #include "array_fixture.h"
 #include "timeseries/series_index.h"
+#include "utf8.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -103,6 +104,38 @@ void HandlesNoRows(size_t threads) {
   CHECK(nothing.index.series() == 1 && nothing.Series(1).empty());
 }
 
+// A thread looks up one batch after the other with the same Lookup. A null key must not read the string that was in
+// its place in a batch that is gone.
+void FindsStringsAfterTheLastBatchIsGone() {
+  const Schema schema{{{"sym", Type::Utf8, true, {}}, {"ts", Type::Int64, true, {}}}, {}};
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  const auto resource = std::make_shared<BudgetResource>(budget);
+  const auto batch = [&](std::vector<StringValue> texts) {
+    const Schema times{{schema.fields[1]}, {}};
+    const auto ts = FixtureBatch(times, {std::vector<Cell>(texts.size(), 1)});
+    const auto sym = MakeStrings(budget, texts.size(), 4, [&](size_t i) { return texts[i]; });
+    return MakeBatch(budget, schema, texts.size(), std::vector{sym, Columns(ts)[0]});
+  };
+  SeriesIndex index(resource, schema, {{0}, 1}, 8);
+  index.Append(budget, batch({"the first symbol", "the second symbol", "the first symbol"}));
+  const auto stopped = [] { return false; };
+  while (auto tasks = index.NextPhase(stopped))
+    while (tasks > 0) index.RunTask(--tasks, stopped);
+  CHECK(index.series() == 2);
+  SeriesIndex::Lookup lookup(resource.get());
+  const auto find = [&](std::vector<StringValue> texts) {
+    const auto left = batch(texts);
+    std::vector<uint64_t> rows(texts.size());
+    std::iota(rows.begin(), rows.end(), 0);
+    std::vector<uint32_t> found(texts.size());
+    index.Find(std::vector<size_t>{0}, Columns(left), rows, found, lookup);
+    return found;
+  };
+  const auto first = find({"the second symbol", "the first symbol", "another symbol"});
+  CHECK(first[0] < 2 && first[1] == 1 - first[0] && first[2] == SeriesIndex::none);
+  CHECK(find({{}, {}, "the first symbol"}) == (std::vector{SeriesIndex::none, SeriesIndex::none, first[1]}));
+}
+
 // The bits of 0, 2^63 - 1, 2^63 and 2^64 - 1, which order differently as signed numbers.
 void ReadsUnsignedTimes() {
   const auto batch = FixtureBatch({{kSchema.fields[1]}, {}}, {{0, INT64_MAX, INT64_MIN, INT64_MIN, -1}}, 1);
@@ -134,6 +167,7 @@ int main() {
     NumbersKeysAcrossLookups(threads);
     HandlesNoRows(threads);
   }
+  FindsStringsAfterTheLastBatchIsGone();
   ReadsUnsignedTimes();
   SearchesFromAnyHint();
 }

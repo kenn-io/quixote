@@ -86,7 +86,7 @@ class RankedNumbers {
  private:
   // The same order for all types: that of unsigned numbers.
   UInt128 Rank(Int128 lane) const {
-    if (!floating_) return base_ | (static_cast<uint64_t>(lane) ^ flip_);
+    if (!floating_) return base_ | (static_cast<uint64_t>(Lane64(lane, type_)) ^ flip_);
     const auto bits = static_cast<uint64_t>(FloatKey(FloatValue(lane, type_)));
     return base_ | ((bits >> 63 ? ~bits : bits | uint64_t{1} << 63) ^ flip_);
   }

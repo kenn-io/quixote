@@ -40,25 +40,52 @@ static size_t FindLiteralNeon(std::string_view text, std::string_view needle) {
     return vaddv_u8(vget_low_u8(bits)) | (unsigned(vaddv_u8(vget_high_u8(bits))) << 8);
   });
 }
+
+static size_t FindLiteralIgnoreCaseNeon(std::string_view text, std::string_view needle) {
+  if (needle.empty()) return 0;
+  const auto first = vdupq_n_u8(needle.front()), first_case = vdupq_n_u8(CaseBit(needle.front()));
+  const auto last = vdupq_n_u8(needle.back()), last_case = vdupq_n_u8(CaseBit(needle.back()));
+  const uint8x16_t weights = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+  return FindLiteralBlocks<16, true>(text, needle, [&](const char* a, const char* b) {
+    const auto x = vorrq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(a)), first_case);
+    const auto y = vorrq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(b)), last_case);
+    const auto bits = vandq_u8(weights, vandq_u8(vceqq_u8(x, first), vceqq_u8(y, last)));
+    return vaddv_u8(vget_low_u8(bits)) | (unsigned(vaddv_u8(vget_high_u8(bits))) << 8);
+  });
+}
 #endif
 
-LiteralSearch NativeLiteralSearch() {
+LiteralSearch NativeLiteralSearch(bool ignore_case) {
 #if defined(QUIXOTE_HAS_STRING_AVX2)
-  if (__builtin_cpu_supports("avx2")) return FindLiteralAvx2;
+  if (__builtin_cpu_supports("avx2")) return ignore_case ? FindLiteralIgnoreCaseAvx2 : FindLiteralAvx2;
 #elif defined(__aarch64__)
-  return FindLiteralNeon;
+  return ignore_case ? FindLiteralIgnoreCaseNeon : FindLiteralNeon;
 #endif
+  if (ignore_case) return FindLiteralScalar<true>;
   return [](std::string_view text, std::string_view needle) { return text.find(needle); };
 }
 
-LikeLiterals LikeLiterals::Parse(std::string_view pattern) {
+LikeLiterals LikeLiterals::Parse(std::string_view pattern, bool ignore_case) {
+  const auto whole = pattern;
   if (!pattern.starts_with('%') || !pattern.ends_with('%') ||
       pattern.find('_') != pattern.npos) return {};
   const auto start = pattern.find_first_not_of('%');
   if (start == pattern.npos) return {};
   pattern.remove_prefix(start);
   const auto end = pattern.find('%');
-  return {pattern.substr(0, end), pattern.substr(end)};
+  return {pattern.substr(0, end), pattern.substr(end),
+          ignore_case && pattern.find_first_of("sk") != pattern.npos ? whole : std::string_view{}};
+}
+
+// The only characters outside ASCII that match an ASCII letter when case is ignored: s and k.
+static constexpr std::string_view kLongS = "\u017f", kKelvinSign = "\u212a";
+
+bool HasOtherCaseOfAscii(std::string_view text) {
+  unsigned char bits = 0;
+  for (char c : text) bits |= static_cast<unsigned char>(c);
+  if (bits < 0x80) return false;
+  const auto search = NativeLiteralSearch();
+  return search(text, kLongS) != text.npos || search(text, kKelvinSign) != text.npos;
 }
 
 bool LikeLiterals::Matches(std::string_view text, LiteralSearch search) const {
@@ -75,6 +102,10 @@ bool LikeLiterals::Matches(std::string_view text, LiteralSearch search) const {
     literal = remaining.substr(0, end);
     remaining.remove_prefix(end);
   }
+}
+
+bool LikeLiterals::MatchesIgnoringCase(std::string_view text, LiteralSearch search) const {
+  return Matches(text, search) || (!recheck.empty() && HasOtherCaseOfAscii(text) && ILikeString(text, recheck));
 }
 
 ByteSearch NativeByteSearch() {
@@ -106,7 +137,26 @@ static size_t NextCharacter(std::string_view text, size_t pos) {
   return pos;
 }
 
-bool LikeString(std::string_view text, std::string_view pattern, ByteSearch search) {
+// How many bytes of the text at `pos` match a lower-case ASCII character when case is ignored.
+static size_t MatchIgnoringCase(std::string_view text, size_t pos, char lower) {
+  if (LowerAscii(text[pos]) == lower) return 1;
+  text.remove_prefix(pos);
+  if (lower == 's' && text.starts_with(kLongS)) return kLongS.size();
+  return lower == 'k' && text.starts_with(kKelvinSign) ? kKelvinSign.size() : 0;
+}
+
+// The next byte that MatchIgnoringCase may accept, or the size of the text.
+static size_t FindIgnoringCase(std::string_view text, char lower) {
+  const char other = lower == 's' ? kLongS.front() : lower == 'k' ? kKelvinSign.front() : lower;
+  size_t i = 0;
+  while (i < text.size() && LowerAscii(text[i]) != lower && text[i] != other) ++i;
+  return i;
+}
+
+// To ignore case, the pattern must be ASCII without upper-case letters. Inlined, because a jump
+// from LikeString costs short texts several percent.
+template <bool IgnoreCase>
+[[gnu::always_inline]] static inline bool MatchPattern(std::string_view text, std::string_view pattern, ByteSearch search) {
   size_t pos = 0, token = 0, retry = 0, after_percent = pattern.npos;
   while (pos < text.size()) {
     if (token < pattern.size() && pattern[token] == '%') {
@@ -116,8 +166,11 @@ bool LikeString(std::string_view text, std::string_view pattern, ByteSearch sear
     } else if (token < pattern.size() && pattern[token] == '_') {
       pos = NextCharacter(text, pos);
       ++token;
-    } else if (token < pattern.size() && text[pos] == pattern[token]) {
+    } else if (!IgnoreCase && token < pattern.size() && text[pos] == pattern[token]) {
       ++pos;
+      ++token;
+    } else if (const size_t bytes = IgnoreCase && token < pattern.size() ? MatchIgnoringCase(text, pos, pattern[token]) : 0) {
+      pos += bytes;
       ++token;
     } else if (after_percent != pattern.npos && retry < text.size()) {
       retry = NextCharacter(text, retry);
@@ -129,6 +182,14 @@ bool LikeString(std::string_view text, std::string_view pattern, ByteSearch sear
   }
   while (token < pattern.size() && pattern[token] == '%') ++token;
   return token == pattern.size();
+}
+
+bool LikeString(std::string_view text, std::string_view pattern, ByteSearch search) {
+  return MatchPattern<false>(text, pattern, search);
+}
+
+bool ILikeString(std::string_view text, std::string_view pattern) {
+  return MatchPattern<true>(text, pattern, FindIgnoringCase);
 }
 
 static int DecodeCodePoint(std::string_view s) {

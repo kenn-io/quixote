@@ -4,6 +4,8 @@
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <span>
+#include <string>
 #include <vector>
 #include "check.h"
 #include "vendor/parquet/parquet_types.h"
@@ -14,12 +16,40 @@
 #include "parquet/block_codec.h"
 #include "parquet/gzip_codec.h"
 #include "parquet/column.h"
+#include "parquet/dremel.h"
 #include "parquet/delta.h"
 #include <zstd.h>
 #include "quixote/error.h"
 
 using namespace quixote;
 using quixote::detail::parquet_scan::RleDecoder;
+
+// Types share their children by reference. Here every struct has the same child twice, so eight of them, one in
+// the other, have 256 leaves. A writer refuses a schema that grows past its limits before it is built.
+void SharedTypesCannotGrowASchemaWithoutLimit() {
+  using namespace quixote::detail;
+  using Use = ParquetSchema::Use;
+  const auto refused = [](const Type& type, Use use, ParquetSchemaLimits limits) {
+    try { ParquetSchema(Schema{{{"c", type, false, {}}}}, use, limits); }
+    catch (const EngineError& error) { return error.code() == ErrorCode::ResourceLimit; }
+    return false;
+  };
+  Type shared = Type::Int64;
+  for (int i = 0; i < 8; ++i) shared = Type::Struct({{"a", shared, false, {}}, {"b", shared, false, {}}});
+  // 256 leaves and the 255 structs above them, with one letter each. Every leaf has a path of nine names.
+  constexpr size_t kNodes = 511, kNames = 256 * 9 * (sizeof(std::string) + 1) + kNodes;
+  const ParquetSchema schema(Schema{{{"c", shared, false, {}}}});
+  CHECK(schema.leaves.size() == 256 && schema.leaves[1].path.size() == 9 && schema.nodes.size() == kNodes);
+  CHECK(!refused(shared, Use::Write, {.nodes = kNodes, .name_bytes = kNames}));
+  CHECK(refused(shared, Use::Write, {.nodes = kNodes - 1}));
+  CHECK(refused(shared, Use::Write, {.name_bytes = kNames - 1}));
+  CHECK(!refused(shared, Use::Read, {.nodes = 0, .name_bytes = 0}));
+  // The items of a list have a name of their own in the file, but the Arrow schema beside it keeps the long one.
+  // Metadata is not written, so it is not kept either.
+  const auto list = Type::List({std::string(1000, 'n'), Type::Int64, false, {{"note", std::string(1000, 'm')}}});
+  CHECK(refused(list, Use::Write, {.name_bytes = 1000}) && !refused(list, Use::Write, {.name_bytes = 1200}));
+  for (const auto& node : ParquetSchema(Schema{{{"c", list, false, {}}}}).nodes) CHECK(node.field.metadata.empty());
+}
 
 void DeltaInputs() {
   using quixote::detail::parquet_scan::DeltaDecoder;
@@ -332,6 +362,126 @@ void BlockCodecs() {
   }
 }
 
+// Snappy blocks, and what they decode to, worked out one byte at a time.
+struct SnappyBlock {
+  std::vector<uint8_t> tags;
+  std::string text;
+  void Literal(size_t length) {
+    if (length <= 60) {
+      tags.push_back(static_cast<uint8_t>((length - 1) << 2));
+    } else {
+      tags.push_back(61 << 2);  // The length takes two bytes.
+      tags.push_back(static_cast<uint8_t>(length - 1));
+      tags.push_back(static_cast<uint8_t>((length - 1) >> 8));
+    }
+    for (; length; --length) {
+      text.push_back(static_cast<char>(text.size() * 7 + text.size() / 251));
+      tags.push_back(static_cast<uint8_t>(text.back()));
+    }
+  }
+  // The tag has 1, 2 or 4 bytes for the distance.
+  void Copy(size_t length, size_t distance, int bytes) {
+    if (bytes == 1) tags.push_back(static_cast<uint8_t>(1 | (length - 4) << 2 | (distance >> 8) << 5));
+    else tags.push_back(static_cast<uint8_t>((bytes == 2 ? 2 : 3) | (length - 1) << 2));
+    for (int i = 0; i < bytes; ++i) tags.push_back(static_cast<uint8_t>(distance >> (8 * i)));
+    for (; length; --length) text.push_back(text[text.size() - distance]);
+  }
+  std::vector<uint8_t> Wire() const {
+    std::vector<uint8_t> wire;
+    auto size = text.size();
+    for (; size >= 128; size >>= 7) wire.push_back(static_cast<uint8_t>(size | 128));
+    wire.push_back(static_cast<uint8_t>(size));
+    wire.insert(wire.end(), tags.begin(), tags.end());
+    return wire;
+  }
+};
+
+// The text, or the error behind a mark. Both buffers end where their memory ends, so ASan sees each step too far.
+std::string DecodeSnappy(std::span<const uint8_t> wire, size_t size, size_t step) {
+  const auto input = std::make_unique<std::byte[]>(wire.size());
+  if (!wire.empty()) std::memcpy(input.get(), wire.data(), wire.size());
+  const auto output = std::make_unique<std::byte[]>(size);
+  quixote::detail::parquet_block::Decoder decoder;
+  try {
+    decoder.Begin(ParquetCompression::Snappy, {input.get(), wire.size()}, {output.get(), size});
+    for (bool done = false; !done;) {
+      auto quantum = step;
+      done = decoder.Advance(quantum);
+      CHECK(quantum <= step && (done || !quantum));  // No more than it was asked for, and no less.
+    }
+  } catch (const EngineError& error) { return std::string("error: ") + error.what(); }
+  return {reinterpret_cast<const char*>(output.get()), size};
+}
+
+// Many tags are decoded at once while there is much room, and one by one near the end or in small steps.
+void SnappyTagsAtOnceAndOneByOne() {
+  constexpr size_t whole = 1 << 20;
+  size_t blocks = 0;
+  const auto check = [&](const SnappyBlock& block) {
+    const auto wire = block.Wire();
+    CHECK(DecodeSnappy(wire, block.text.size(), whole) == block.text);
+    CHECK(DecodeSnappy(wire, block.text.size(), 1 + blocks++ % 200) == block.text);
+  };
+  // Every length and tag of a copy, from 1 to 17 bytes back and from the very beginning. What follows decides
+  // how near the end the copy is.
+  for (size_t length = 1; length <= 64; ++length)
+    for (const int bytes : {1, 2, 4}) {
+      if (bytes == 1 && (length < 4 || length > 11)) continue;
+      for (size_t distance = 1; distance <= 18; ++distance)
+        for (const size_t rest : {0, 1, 40, 63, 64, 65, 130}) {
+          SnappyBlock block;
+          block.Literal(distance < 18 ? 17 + length % 5 : 33);
+          block.Copy(length, distance < 18 ? distance : 33, bytes);
+          if (rest) block.Literal(rest);
+          check(block);
+        }
+    }
+  for (size_t length = 1; length <= 70; ++length)
+    for (size_t after = 0; after <= 70; ++after) {
+      SnappyBlock block;
+      block.Literal(length);
+      if (after) block.Literal(after);
+      check(block);
+    }
+  // The output ends soon, but the input does not: many tags that make a single byte each.
+  for (size_t length = 33; length <= 50; ++length)
+    for (size_t room = 60; room <= 70; ++room) {
+      SnappyBlock block;
+      block.Literal(40);
+      block.Copy(length, 33, 2);
+      while (block.text.size() < 40 + room) block.Copy(1, 40, 4);
+      check(block);
+    }
+
+  // Damage: every cut, and every byte changed. The error and the text are those of single steps.
+  SnappyBlock block;
+  for (size_t round = 0; round < 4; ++round) {
+    block.Literal(3 + 20 * round);
+    block.Copy(5, 3, 1);
+    block.Copy(64, 1 + 6 * round, 2);
+    block.Literal(61 + round);
+    block.Copy(11, 200 * round + 60, 1);
+    block.Copy(17, block.text.size(), 4);
+  }
+  const auto wire = block.Wire();
+  const auto same = [&](std::span<const uint8_t> damaged) {
+    const auto expected = DecodeSnappy(damaged, block.text.size(), 63);  // Too little to decode many at once.
+    for (const size_t step : {size_t{64}, size_t{65}, size_t{200}, whole})
+      CHECK(DecodeSnappy(damaged, block.text.size(), step) == expected);
+    return expected.starts_with("error: ");
+  };
+  CHECK(!same(wire));
+  for (size_t n = 0; n < wire.size(); ++n) CHECK(same(std::span(wire).first(n)));
+  size_t refused = 0;
+  for (size_t n = 0; n < wire.size(); ++n)
+    for (const int change : {0x01, 0x02, 0x04, 0x20, 0x80, 0xff}) {
+      auto damaged = wire;
+      damaged[n] ^= static_cast<uint8_t>(change);
+      refused += same(damaged);
+    }
+  CHECK(refused > 100);
+}
+
 void GzipPages() {
   using namespace quixote::detail;
   auto decode = [](std::span<const uint8_t> wire, size_t size) {
@@ -591,8 +741,10 @@ void ZeroSizePageDoesNotReuseDictionaryIndices() {
 }
 
 int main() {
+  SharedTypesCannotGrowASchemaWithoutLimit();
   BooleanPages();
   BlockCodecs();
+  SnappyTagsAtOnceAndOneByOne();
   NamesInAnArrowSchemaAreLimited();
   GzipPages();
   AttachOffsetsAfterReadingAPage();

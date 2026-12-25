@@ -28,7 +28,8 @@ before. So we measure two conditions and never put their times into the same tab
 The clock of the first run starts before the tables are registered, because engines read the
 footers of Parquet files at different moments: some when you register a file, some when you
 query it. The sum is fair to both. Starting the process and importing the library are not in
-the time. Every engine registers only the tables that the query uses, so that none pays for
+the time. A first run fails if Python loads a module while the clock runs, because a package can
+do that with its first result. Every engine registers only the tables that the query uses, so that none pays for
 files that the query does not need.
 
 **Not measured: cold storage.** In both conditions the files are in the page cache of the
@@ -160,8 +161,10 @@ builds only measure that luck more exactly.
 To find out:
 
 1. Build each version three or four times, and move its code a little each time. One line at
-   the end of `src/kernels_ext.cc` does that, with another number for each build:
-   `asm(".text\n.skip 21040, 0x90\n");`
+   the end of `src/interchange/array.cc` does that, with another number for each build:
+   `asm(".text\n.skip 1088, 0x90\n");`. Use 1088, 2240 and 3392, which spread the code over
+   a page of 4096 bytes. In a file that is linked later, the line leaves the code before it
+   where it was, and in the Python bindings the linker drops it.
 2. Run all builds in turns, in a new order every round, for 9 to 12 rounds. Four or five
    queries are enough.
 3. Compare the mean over the builds of one version with the mean over those of the other, in

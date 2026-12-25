@@ -2,6 +2,7 @@
 #include "block_codec.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 
@@ -38,6 +39,58 @@ void Lz4Literal(Bytes& out, std::span<const std::byte> literal, size_t match_cod
   out.push_back(std::byte((literals << 4) | std::min<size_t>(match_code, 15)));
   Lz4Length(out, literal.size());
   out.insert(out.end(), literal.begin(), literal.end());
+}
+
+// The fast loop for Snappy takes whole tags with their data, one after the other, by these rules:
+//
+// - It runs only while the input has kMostRead bytes left, and the output kMostWritten. No step reads or
+//   writes more than that, also where it copies more bytes than the tag says.
+// - It checks the distance of a copy against what is written so far before it copies anything.
+// - It copies 16 bytes at a time. A copy from less than 16 bytes back overlaps itself and has a path of its own.
+// - It takes no tag that is invalid, long, or that it cannot decide on. It stops before such a tag, and
+//   Advance, which goes step by step, copies it or says what is wrong. So all errors come from there.
+constexpr size_t kMostLength = 64;
+constexpr size_t kMostRead = 1 + kMostLength;
+constexpr size_t kMostWritten = kMostLength;
+
+struct SnappyTagInfo {
+  uint8_t length;  // Of the data, 1 to 64, or 0 for a literal whose length stands behind the tag.
+  uint8_t high;    // Bits 8 to 10 of the distance.
+};
+constexpr auto kSnappyTags = [] {
+  std::array<SnappyTagInfo, 256> tags{};
+  for (unsigned tag = 0; tag < 256; ++tag) {
+    const uint8_t upper = tag >> 2;
+    switch (tag & 3) {
+      case 0: if (upper < 60) tags[tag] = {uint8_t(upper + 1), 0}; break;
+      case 1: tags[tag] = {uint8_t(4 + (upper & 7)), uint8_t(tag >> 5)}; break;
+      default: tags[tag] = {uint8_t(upper + 1), 0}; break;
+    }
+  }
+  return tags;
+}();
+constexpr std::array<uint32_t, 4> kDistanceBits{0, 0xff, 0xffff, 0xffffffff};
+
+inline void Copy16(std::byte* to, const std::byte* from) {
+  std::array<std::byte, 16> block;
+  std::memcpy(block.data(), from, 16);
+  std::memcpy(to, block.data(), 16);
+}
+
+// Repeats the last `distance` bytes, 1 to 15 of them, before `to`. Writes in steps of 8 bytes.
+inline void CopyPattern(std::byte* to, size_t distance, size_t length) {
+  size_t done = 0;
+  if (distance < 8) {
+    for (; done < 8; ++done) to[done] = *(to + done - distance);
+    // From here on, a multiple of the distance from 8 to 14 back has the same bytes. It is taken off a place
+    // 8 bytes further on. So it stays behind the first byte of the pattern.
+    distance *= (7 + distance) / distance;
+  }
+  for (; done < length; done += 8) {
+    uint64_t word;
+    std::memcpy(&word, to + done - distance, 8);
+    std::memcpy(to + done, &word, 8);
+  }
 }
 }  // namespace
 
@@ -130,9 +183,55 @@ void Decoder::Lz4Sequence() {
   }
 }
 
+void Decoder::SnappyTags(size_t& quantum) {
+  // The caller wants no more than `quantum` bytes. A step produces no more than it may write.
+  static_assert(kMostWritten >= kMostLength);
+  const size_t room = std::min(quantum, output_.size() - produced_);
+  if (input_.size() < kMostRead || room < kMostWritten) return;
+  const auto* in = input_.data();
+  auto* const begin = output_.data();
+  auto* out = begin + produced_;
+  // The last places where a step may begin.
+  const auto* const last_in = in + (input_.size() - kMostRead);
+  auto* const last_out = out + (room - kMostWritten);
+  while (in <= last_in && out <= last_out) {
+    const auto tag = uint8_t(*in);
+    const auto info = kSnappyTags[tag];
+    const size_t kind = tag & 3;
+    const size_t length = info.length;
+    uint32_t low;
+    std::memcpy(&low, in + 1, sizeof(low));
+    if constexpr (std::endian::native == std::endian::big) low = __builtin_bswap32(low);
+    const size_t distance = (size_t{info.high} << 8) + (low & kDistanceBits[kind]);
+    if (!length) break;
+    if (kind && (distance < 16 || distance > size_t(out - begin))) {
+      if (!distance || distance > size_t(out - begin)) break;
+      CopyPattern(out, distance, length);
+    } else {
+      const auto* from = kind ? out - distance : in + 1;
+      Copy16(out, from);
+      if (length > 16) {
+        Copy16(out + 16, from + 16);
+        if (length > 32) {
+          Copy16(out + 32, from + 32);
+          Copy16(out + 48, from + 48);
+        }
+      }
+    }
+    // From the tag and not from the table: the next round waits for nothing but this.
+    in += kind ? kind + 1 + (kind == 3) : size_t(tag >> 2) + 2;
+    out += length;
+  }
+  const size_t count = out - (begin + produced_);
+  input_ = input_.subspan(in - input_.data());
+  produced_ += count;
+  quantum -= count;
+}
+
 bool Decoder::Advance(size_t& quantum) {
   for (;;) {
     if (!remaining_) {
+      if (codec_ == ParquetCompression::Snappy) SnappyTags(quantum);
       if (input_.empty()) {
         if (produced_ != output_.size() ||
             (codec_ == ParquetCompression::Lz4Raw && match_nibble_ < 0))

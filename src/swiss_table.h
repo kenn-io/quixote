@@ -71,6 +71,16 @@ class SwissTable {
                       const EqualImpl& equal_impl, const AppendImpl& append_impl,
                       void* callback_ctx);
 
+  // Several threads can fill one table. Each of them first makes a table of its own for the keys whose hashes
+  // begin with the same `bits` bits, the number of the part. There, a key has its hash without these bits. Then
+  // this table is made with room for all groups, and each part goes into the range of blocks that belongs to
+  // it. What does not fit there is left for one thread to insert at the end. Such a table cannot grow.
+  struct Overflow { uint32_t group, hash; };
+  void init_for_merge(uint32_t groups, int bits);
+  void merge_part(const SwissTable& source, uint32_t part, int bits, uint32_t first_group,
+                  std::pmr::vector<Overflow>& overflow);
+  void insert_overflow(const std::pmr::vector<Overflow>& overflow);
+
   static constexpr int kMiniBatchLength = 1024;
 
   uint32_t num_inserted() const { return num_inserted_; }
@@ -227,6 +237,9 @@ class SwissTable {
                              void* callback_ctx);
 
   void grow_double();
+  // False if there is no empty slot from the block of the hash up to `last_block`. With the number of blocks as
+  // `last_block`, the search goes on at the first one.
+  bool insert_new_group(uint32_t group, uint32_t hash, uint32_t last_block);
 
   // When log_blocks is greater than 25, there will be overlapping bits between block id
   // and stamp within a 32-bit hash value. So we must check if this is the case when

@@ -696,7 +696,7 @@ class State final : public ScanState {
     }
     const bool ordered = order_ && order_->status.load(std::memory_order_acquire) == KeyOrder::Status::Ordered;
     return {ScanStatus::Ready, filtering_ ? std::span<const Column>(c.filter) : std::span<const Column>(c.output),
-            rows, ordinal, {}, ordered && c.delivered == rows,
+            rows, ordinal, {}, nullptr, ordered && c.delivered == rows,
             ordered && c.delivered == c.granule->end - c.granule->begin};
   }
 
