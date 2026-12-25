@@ -18,6 +18,7 @@
 #include "batch.h"
 #include "check.h"
 #include "failing_resource.h"
+#include "large_pages.h"
 #include "memory.h"
 #include "table_input.h"
 #include "quixote/error.h"
@@ -489,6 +490,48 @@ void ResourceHandoff() {
   CHECK(ledger->stats().held_bytes == 0);
 }
 
+void FreeLargeBlocksOfANode() {
+  // Two nodes. The blocks of 2 and 4 MiB are the last two numbers of a line.
+  constexpr std::string_view text =
+      "Node 0, zone      DMA      0      0      0      0      0      0      0      0      1      1      2 \n"
+      "Node 0, zone   Normal 695429 311321 631961 355899 187993  48779  43394  16861   4029     10      3 \n"
+      "Node 1, zone   Normal      5      5      5      5      5      5      5      5      5      0      0 \n";
+  CHECK(FreeInLargeBlocks(text, 0) == (1 * 2 + 2 * 4 + 10 * 2 + 3 * 4) * (uint64_t{1} << 20));
+  CHECK(FreeInLargeBlocks(text, 1) == 0);
+  CHECK(!FreeInLargeBlocks(text, 2));
+  // Cut off within the second line, as by a buffer that is too small.
+  CHECK(FreeInLargeBlocks(text.substr(0, 120), 0) == (1 * 2 + 2 * 4) * (uint64_t{1} << 20));
+  for (const std::string_view other : {"", "\n\n", "Node", "Node x, zone Normal 1", "Node 0", "nothing like it"})
+    CHECK(!FreeInLargeBlocks(other, 0));
+  CHECK(LargePagesOnRequest("always [madvise] never\n"));
+  CHECK(!LargePagesOnRequest("[always] madvise never\n") && !LargePagesOnRequest("always madvise [never]\n"));
+}
+
+void LargePagesArePromisedOnce() {
+  LargePageRoom room;
+  uint64_t now = 1'000'000;
+  // Three quarters of 4,000 MiB, in two parts. The memory still counts as free until it is used.
+  CHECK(room.Take(2000, 4000, now) == 2000);
+  CHECK(room.Take(2000, 4000, now + 10) == 1000);
+  CHECK(room.Take(2000, 4000, now + 20) == 0);
+  // By now half of what was promised counts as used, and two seconds later half of the rest.
+  CHECK(room.Take(10'000, 4000, now + 2100) == 1500);
+  CHECK(room.Take(10'000, 4000, now + 4200) == 1500);
+  // Nothing is remembered after a while, and there may be nothing to give either.
+  CHECK(room.Take(100, 0, now + 60'000) == 0);
+  CHECK(room.Take(10'000, 4000, now + 60'000) == 3000);
+
+  LargePageRoom shared;
+  std::atomic<uint64_t> taken{0};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 8; ++i)
+    threads.emplace_back([&] {
+      for (int k = 0; k < 100; ++k) taken += shared.Take(7, 4000, now);
+    });
+  for (auto& thread : threads) thread.join();
+  CHECK(taken == 3000);
+}
+
 void LargeResourceHandoff() {
   // Exercise a partial page at the limit without populating the whole allocation.
   constexpr std::size_t bytes = (32U << 20) + 1;
@@ -794,6 +837,8 @@ int main() {
     ReclaimExclusiveAllocation();
     CopyMutableScratch();
     ResourceHandoff();
+    FreeLargeBlocksOfANode();
+    LargePagesArePromisedOnce();
     LargeResourceHandoff();
     ExternalOwnership();
     ConcurrentAliasExport();

@@ -44,10 +44,16 @@ void Allow([[maybe_unused]] uintptr_t at, [[maybe_unused]] std::size_t bytes) no
   __asan_unpoison_memory_region(reinterpret_cast<void*>(at), bytes);
 #endif
 }
-void GiveBack([[maybe_unused]] uintptr_t at, [[maybe_unused]] std::size_t bytes) noexcept {
+void GiveBack([[maybe_unused]] uintptr_t at, [[maybe_unused]] std::size_t bytes,
+              [[maybe_unused]] bool large_pages) noexcept {
 #if defined(__linux__)
   const int saved = errno;
   (void)::madvise(reinterpret_cast<void*>(at), bytes, MADV_DONTNEED);
+#if defined(MADV_NOHUGEPAGE)
+  // There is no call that only takes the request back. Only a system that gives large pages on
+  // request gets one, and there this is the same.
+  if (large_pages) (void)::madvise(reinterpret_cast<void*>(at), bytes, MADV_NOHUGEPAGE);
+#endif
   errno = saved;
 #endif
 }
@@ -287,7 +293,7 @@ void PageHeap::Free(void* data, std::size_t bytes) noexcept {
 }
 
 void PageHeap::Return(uintptr_t at, std::size_t bytes) noexcept {
-  GiveBack(at, bytes);
+  GiveBack(at, bytes, large_pages_.load(std::memory_order_relaxed));
   returned_.fetch_add(bytes, std::memory_order_seq_cst);
   returned_.notify_all();
 }

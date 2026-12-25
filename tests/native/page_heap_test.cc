@@ -12,6 +12,11 @@
 #include <random>
 #include <thread>
 #include <vector>
+#if defined(__linux__)
+#include <fstream>
+#include <string>
+#include <sys/mman.h>
+#endif
 #ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -64,6 +69,39 @@ MemoryStats Idle(const Runtime& runtime) {
   CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0);
   return stats;
 }
+
+#if defined(__linux__)
+// Whether the system has been asked for large pages at this address.
+bool AsksForLargePages(const void* data) {
+  std::ifstream maps("/proc/self/smaps");
+  bool here = false;
+  for (std::string line; std::getline(maps, line);) {
+    std::size_t end = 0, last = 0;
+    const auto dash = line.find('-');
+    if (dash != std::string::npos && dash < line.find(' ') && line.find(':') > dash) {
+      const auto from = std::stoull(line, &end, 16), to = std::stoull(line.substr(dash + 1), &last, 16);
+      here = from <= reinterpret_cast<uintptr_t>(data) && reinterpret_cast<uintptr_t>(data) < to;
+    } else if (here && line.starts_with("VmFlags:")) return (line + ' ').find(" hg ") != std::string::npos;
+  }
+  throw std::runtime_error("no such address");
+}
+
+// The system keeps the request with the addresses, also when their pages go back. The next block there
+// may come at a time when no large pages are free.
+void AddressesForgetThatTheyAskedForLargePages() {
+  auto heap = PageHeap::Make(Manual(4 * MiB));
+  auto* const block = Take(*heap, 40 * MiB, true);
+  if (::madvise(block, 40 * MiB, MADV_HUGEPAGE) != 0) return;  // This system has none.
+  heap->NoteLargePages();
+  CHECK(AsksForLargePages(block) && AsksForLargePages(block + 39 * MiB));
+  heap->Free(block, 40 * MiB);  // More than the cap, so most of it goes back.
+  heap->MakeRoom(uint64_t{1} << 30);
+  CHECK(heap->kept() == 0);
+  auto* const next = Take(*heap, 40 * MiB, true);
+  CHECK(next == block && !AsksForLargePages(next) && !AsksForLargePages(next + 39 * MiB));
+  heap->Free(next, 40 * MiB);
+}
+#endif
 
 // Three neighbours that are freed in any order serve one request of their joined size.
 void FreedNeighboursServeALargerRequest() {
@@ -634,6 +672,9 @@ int main() {
     ClosedHeapKeepsNothingThatIsFreedMeanwhile();
     MakingRoomWaitsForOtherThreads();
     ReleasedPagesLeaveTheProcess();
+#if defined(__linux__)
+    AddressesForgetThatTheyAskedForLargePages();
+#endif
     IdleMemoryGoesBack();
     IdleThreadGivesMemoryBack();
     SanitizerSeesFreedAndForeignBytes();

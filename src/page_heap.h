@@ -90,6 +90,11 @@ class PageHeap {
   void MakeRoom(uint64_t others) noexcept {
     if (kept() > Room(others)) MakeRoomSlow(others);
   }
+  // A block has asked the system for large pages. Its addresses must not go on to ask for them once
+  // its pages are back.
+  void NoteLargePages() noexcept {
+    if (!large_pages_.load(std::memory_order_relaxed)) large_pages_.store(true, std::memory_order_relaxed);
+  }
   // Gives everything back, and from now on each block when it is freed. The heap's thread has ended.
   void Close() noexcept;
   // Called at even intervals. Returns whether nothing is kept any more.
@@ -164,6 +169,7 @@ class PageHeap {
   alignas(64) std::atomic<uint64_t> leaving_{0};
   std::atomic<uint64_t> returned_{0};
   alignas(64) std::atomic<bool> closed_{false};
+  std::atomic<bool> large_pages_{false};
   uint64_t seen_uses_ = 0;  // Only Tick reads and writes these two.
   unsigned quiet_ = 0;
   std::unique_ptr<Watcher> watch_;

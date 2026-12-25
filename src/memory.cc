@@ -5,16 +5,23 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <limits>
+#include <span>
+#include <string_view>
 #include <utility>
 #if defined(__linux__) && defined(__x86_64__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
 
+#include "large_pages.h"
 #include "quixote/error.h"
 
 namespace quixote::detail {
@@ -389,19 +396,55 @@ std::size_t CheckedSize(std::size_t count, std::size_t width) {
 }
 
 namespace {
+#if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
+// Empty if the file cannot be read, as in some containers.
+std::string_view ReadSystemFile(const char* name, std::span<char> text) noexcept {
+  const int file = ::open(name, O_RDONLY | O_CLOEXEC);
+  if (file < 0) return {};
+  const auto size = ::read(file, text.data(), text.size());
+  ::close(file);
+  return {text.data(), static_cast<std::size_t>(std::max<ssize_t>(size, 0))};
+}
+
+// How many of `mib` can have pages of 2 MiB without a wait. All of them if the system does not say.
+uint64_t LargePagesFor(uint64_t mib) noexcept {
+  static constinit LargePageRoom room;
+  static const bool on_request = [] {
+    char text[64];
+    const auto enabled = ReadSystemFile("/sys/kernel/mm/transparent_hugepage/enabled", text);
+    return enabled.empty() || LargePagesOnRequest(enabled);
+  }();
+  if (!on_request) return 0;
+  char text[16 << 10];
+  const auto buddyinfo = ReadSystemFile("/proc/buddyinfo", text);
+  // Threads of other nodes may touch the memory too. This node then keeps more than its share free.
+  unsigned cpu = 0, node = 0;
+  (void)::syscall(SYS_getcpu, &cpu, &node, nullptr);
+  const auto free = FreeInLargeBlocks(buddyinfo, node);
+  if (!free) return mib;
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  return room.Take(mib, *free >> 20, std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+#endif
+
 // Large working arrays can fault once per 2 MiB instead of once per 4 KiB.
 // Leave smaller allocations alone. Rounding both ends inward excludes at
-// most two pages and keeps the hint inside the charged capacity.
-void PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t bytes) noexcept {
+// most two pages and keeps the hint inside the charged capacity. If there are too few
+// free blocks of 2 MiB, only the first part of the array gets the hint. Returns whether any part does.
+bool PreferLargePages([[maybe_unused]] void* ptr, [[maybe_unused]] std::size_t bytes) noexcept {
 #if defined(__linux__) && defined(__x86_64__) && defined(MADV_HUGEPAGE)
   constexpr uintptr_t kHugePage = 2 * 1024 * 1024;
-  if (bytes < 16 * kHugePage) return;
+  if (bytes < 16 * kHugePage) return false;
   const auto base = reinterpret_cast<uintptr_t>(ptr);
   const auto first = (base + kHugePage - 1) & ~(kHugePage - 1);
   const auto last = (base + bytes) & ~(kHugePage - 1);
   const int saved_errno = errno;
-  (void)madvise(reinterpret_cast<void*>(first), last - first, MADV_HUGEPAGE);
+  const auto length = LargePagesFor((last - first) >> 20) << 20 & ~(kHugePage - 1);
+  if (length) (void)madvise(reinterpret_cast<void*>(first), length, MADV_HUGEPAGE);
   errno = saved_errno;
+  return length != 0;
+#else
+  return false;
 #endif
 }
 
@@ -416,13 +459,13 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
     const auto block = pages->Allocate(bytes);
     if (block.data) {
       ledger.MakeRoom(working);
-      if (block.fresh && array) PreferLargePages(block.data, bytes);
+      if (block.fresh && array && PreferLargePages(block.data, bytes)) pages->NoteLargePages();
       return block.data;
     }
   }
   ledger.MakeRoom(working);
   auto* ptr = upstream.allocate(bytes, alignment);
-  if (array && plain) PreferLargePages(ptr, bytes);
+  if (array && plain) (void)PreferLargePages(ptr, bytes);
   return ptr;
 }
 
