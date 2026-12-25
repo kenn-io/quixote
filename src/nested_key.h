@@ -13,6 +13,9 @@ namespace quixote::detail {
 //   number           big endian; the sign bit of a signed one is flipped, and all bits of a negative float
 //   text, binary     its bytes, where 00 and 01 become 01 01 and 01 02, then 00
 
+// Whether this aggregate of lists, structs or maps compares and keeps their keys, and makes a value from the last one.
+inline bool KeepsKey(Op op) { return op == Op::Min || op == Op::Max; }
+
 // A column of such keys for `rows` values, where at(i) is the row of the i-th one. Both functions stop when
 // the query, if there is one, is cancelled.
 Column EncodeKeys(const std::shared_ptr<QueryBudget>& budget, const Type& type, const Vector& values, size_t rows,
