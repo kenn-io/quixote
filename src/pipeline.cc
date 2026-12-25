@@ -1435,7 +1435,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
-    const auto growth = texts_ && work && work->count ? TakeGrowth(*work, local.scratch, result, selection.has_value()) : 0;
+    const auto made = texts_ && work ? TakeMade(local.scratch, result, selection.has_value()) : 0;
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -1558,7 +1558,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 #endif
       if (!plan_->aggregate) {
         if (scan_ || replay) ordered_.Reserve(slot, slice_ordinal, slice_extent);
-        if (texts_) texts_->Note(growth, result.has_value());
+        if (texts_ && work && work->count) texts_->Note(texts_->taken[index], static_cast<double>(made));
         ordered_.Publish(slot, std::move(result));
         if (scan_ && !plan_->row_limit && DrainOrdered() && ordered_waiting_) {
           ordered_waiting_ = false;
@@ -2161,20 +2161,25 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // for the rest of the query.
   struct LongTexts {
     std::vector<uint32_t> columns;  // The texts and nested values of the input that the stage reads.
-    // What a batch makes, built and copied to the result: so many times the texts of its rows, and so many bytes for
-    // each row. This is a guess from the constants in the expressions.
+    // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
+    // many times the texts of its rows, and so many bytes for each row.
     double times = 8, row_bytes = 0;
-    double growth = 0;  // And this is what batches took, as a multiple of the texts of their rows.
-    double Making(double input, double rows) const { return std::max(times, growth) * input + row_bytes * rows; }
-    // Both fall in small steps, so that batches get their size back. The growth can come from a few unusual rows, and
-    // it falls with every batch: if a filter drops all rows that follow, there is no other result. The guess falls
-    // only with results, because nothing else says that it is wrong.
-    void Note(double seen, bool result) {
-      constexpr double step = 0.875;
-      growth = std::max(seen, growth * step);
-      if (result) times *= step, row_bytes *= step;
+    double factor = 1;  // How much of the guess the batches take.
+    double Guess(double input, double rows) const { return factor * (times * input + row_bytes * rows); }
+    struct Taken {
+      double bytes = 0, factor = 1;  // The guess for a batch, and its factor.
+      bool cut = false;              // Whether the guess has made it smaller.
+    };
+    std::vector<Taken> taken;  // The last batch of each context.
+    // The factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
+    // results do not make the next batches very large. But it falls after every batch that was cut and took less: after
+    // a very long text, or with a wrong guess, a few batches later they have their size back. Contexts that have taken
+    // their batches with the same factor finish together, and only the first of them lowers it.
+    void Note(const Taken& batch, double made) {
+      const auto seen = batch.factor * made / batch.bytes;
+      if (seen > factor) factor = seen;
+      else if (batch.cut && batch.factor == factor) factor = std::max(seen, factor / 2);
     }
-    std::vector<double> making;  // The guessed size of the last batch of each context.
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
   };
 
@@ -2205,7 +2210,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     // absurd count, perhaps in a branch that no row takes, must not slow down all batches.
     texts.times = std::clamp(3 * size.times, texts.times, 1e9);
     texts.row_bytes = std::min(3 * size.bytes, 1e9);
-    texts.making.resize(locals_.size());
+    texts.taken.resize(locals_.size());
     texts_ = std::make_unique<LongTexts>(std::move(texts));
   }
 
@@ -2228,38 +2233,39 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // while there is such a row, all others need room beside it too. Called with mutex_ held.
   uint64_t RowsWithRoom(size_t index, uint64_t count) {
     const auto share = static_cast<double>(MakingShare());
-    const auto made = [&] {
-      return texts_->Making(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
+    const auto guess = [&] {
+      return texts_->Guess(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
     };
-    auto bytes = made();
+    const auto all = count;
+    auto bytes = guess();
     while (bytes > share && count > 1) {
       count = (count + 1) / 2;
-      bytes = made();
+      bytes = guess();
     }
-    auto& making = texts_->making;
+    auto& taken = texts_->taken;
     double others = 0, largest = 0, last = 0;
-    for (size_t i = 0; i < making.size(); ++i) {
-      last = std::max(last, making[i]);
+    for (size_t i = 0; i < taken.size(); ++i) {
+      last = std::max(last, taken[i].bytes);
       if (ordered_.available(i)) continue;
-      others += making[i];
-      largest = std::max(largest, making[i]);
+      others += taken[i].bytes;
+      largest = std::max(largest, taken[i].bytes);
     }
     if (bytes > share || largest > share) {
       std::lock_guard output_lock(output_->mutex);
       others += static_cast<double>(output_->Count()) * last;
-      if (others > 0 && others + bytes > share * static_cast<double>(making.size())) {
+      if (others > 0 && others + bytes > share * static_cast<double>(taken.size())) {
         texts_->output_blocked = output_->batch.has_value();
         if (texts_->output_blocked) output_->producer_blocked = true;
         return 0;
       }
     }
-    making[index] = bytes;
+    taken[index] = {bytes, texts_->factor, count < all};
     return count;
   }
 
-  // How much larger than the texts of its rows a batch was. Frees the texts that were built: they are in the result
-  // now, and whoever waits for room needs their memory.
-  double TakeGrowth(const Work& work, KernelScratch& scratch, const std::optional<Batch>& result, bool filtered) const {
+  // The size of the texts that a batch built and of its result. Frees the texts that were built: they are in the
+  // result now, and whoever waits for room needs their memory.
+  uint64_t TakeMade(KernelScratch& scratch, const std::optional<Batch>& result, bool filtered) const {
     // Each slot can keep a block and a text that it was building.
     const auto keep = std::min<uint64_t>(MakingShare() / (2 * scratch.slots.size() + 1), BuiltText::kLastBlock);
     uint64_t made = 0;
@@ -2272,7 +2278,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     for (size_t c = 0; result && c < plan_->values.size(); ++c)
       if (filtered || plan_->values[c]->op != Op::Column)
         made += ColumnRangeBytes(plan_->schema.fields[c].type, Columns(*result)[c], 0, result->num_rows());
-    return static_cast<double>(made) / static_cast<double>(InputBytes(work.input, work.begin, work.count));
+    return made;
   }
 
   bool DrainOrdered() {

@@ -144,29 +144,58 @@ def test_batches_get_their_size_back_after_long_texts(runtime):
     assert [(i, len(x)) for i, x in rows(got)] == [(i, len(f"w{i}") * (2000 if i < 1000 else 1)) for i in range(n)]
 
 
-@pytest.mark.parametrize("query,length", [
-    ("SELECT i, repeat(w, c) AS x FROM t WHERE i = 0 OR i = {last}", 2_000_000),
-    ("SELECT i, w AS x FROM t WHERE length(repeat(w, c)) > 1000 OR i = {last}", 2),
-], ids=["long result", "long text in the filter"])
-def test_dropped_rows_are_not_taken_one_by_one_after_a_long_text(query, length):
-    """The first row makes 2 MB. A filter drops the 100,000 rows behind it, so no result shows that they are short."""
-    n = 100_001
-    data = pa.table({"i": pa.array(range(n), pa.int64()), "w": ["ab"] * n, "c": pa.array([1_000_000] + [1] * (n - 1), pa.int64())})
-    data = pa.Table.from_batches(data.slice(0, 1).to_batches() + data.slice(1).to_batches(max_chunksize=8192))
-    with make_runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as session:
-        result = session.sql(query.format(last=n - 1), tables={"t": data}).collect(memory_limit="64 MiB", profile=True)
-    assert [(i, len(x)) for i, x in rows(result.to_arrow().to_batches())] == [(0, length), (n - 1, 2)]
-    (filtered,) = [op for op in result.profile.to_dict()["operators"] if op["name"] == "Filter"]
-    assert filtered["rows_in"] == n and filtered["batches_in"] < 500
+def filtered(runtime, query, data, limit):
+    """The rows of the result, and how many batches the filter got."""
+    with qe.Session(runtime) as session:
+        result = session.sql(query, tables={"t": data}).collect(memory_limit=limit, profile=True)
+    (op,) = [op for op in result.profile.to_dict()["operators"] if op["name"] == "Filter"]
+    assert op["rows_in"] == data.num_rows
+    return rows(result.to_arrow().to_batches()), op["batches_in"]
 
 
-def test_a_padding_counts_after_the_first_results(runtime):
+@pytest.mark.parametrize("threads", [1, 16])
+@pytest.mark.parametrize("value,condition,long", [
+    ("repeat(w, c)", "i IN ({at}, {last})", 1_000_000),
+    ("w", "length(repeat(w, c)) > 1000 OR i = {last}", 1_000_000),
+    ("repeat(w, 1000000)", "i = {at} AND c > 1", 2),
+    ("rpad(w, 500000, '-')", "i = {at} AND c > 1", 2),
+], ids=["long result", "long text in the filter", "large constant", "large padding"])
+@pytest.mark.parametrize("at", [0, 50_000, 99_999], ids=["first", "in the middle", "last"])
+def test_dropped_rows_are_not_taken_one_by_one(threads, value, condition, long, at):
+    """At most one row of 100,000 makes 1 or 2 MB. A filter drops the others, so no result shows that they are short."""
+    n = 100_000
+    data = pa.table({"i": pa.array(range(n), pa.int64()), "w": ["ab"] * n, "c": pa.array([long if i == at else 1 for i in range(n)], pa.int64())})
+    # The long one is in a small batch of its own, so that nothing hides it.
+    parts = [data.slice(0, at), data.slice(at, 1), data.slice(at + 1)]
+    data = pa.Table.from_batches([batch for part in parts for batch in part.to_batches(max_chunksize=8192)])
+    with make_runtime(cpu_threads=threads, io_threads=1) as rt:
+        got, batches = filtered(rt, f"SELECT i, length({value}) AS n FROM t WHERE {condition}".format(at=at, last=n - 1), data, f"{32 * threads} MiB")
+    length = {"repeat(w, c)": 2 * long, "w": 2, "repeat(w, 1000000)": 2_000_000}.get(value, 500_000)
+    want = {at: length}
+    if "last" in condition and at != n - 1:
+        want[n - 1] = 2
+    assert dict(got) == want and len(got) == len(want)
+    # From one row, 15 steps lead back to whole batches. Every thread can take one in each step.
+    assert batches < 200 + 40 * threads
+
+
+def test_a_padding_counts_after_many_results(runtime):
     """The first rows are as long as the padding, so their results do not show it. All rows behind them take 16 MiB."""
-    word = lambda i: "z" * LETTERS if i < 4 else "a"
-    data = pa.table({"i": pa.array(range(4100), pa.int64()), "w": [word(i) for i in range(4100)]})
-    data = pa.Table.from_batches(data.slice(0, 4).to_batches(max_chunksize=1) + data.slice(4).to_batches())
+    word = lambda i: "z" * LETTERS if i < 200 else "a"
+    data = pa.table({"i": pa.array(range(4296), pa.int64()), "w": [word(i) for i in range(4296)]})
+    data = pa.Table.from_batches(data.slice(0, 200).to_batches(max_chunksize=1) + data.slice(200).to_batches())
     got = run(runtime, f"SELECT i, rpad(w, {LETTERS}, 'x') AS x FROM t", "12 MiB", t=data)
-    assert rows(got) == [(i, word(i).ljust(LETTERS, "x")) for i in range(4100)]
+    assert rows(got) == [(i, word(i).ljust(LETTERS, "x")) for i in range(4296)]
+
+
+@pytest.mark.parametrize("wave", [40, 700, 5000])
+def test_lengths_that_rise_and_fall(runtime, wave):
+    """From 1 to 4,000 letters and back. The input shows it, so no batch gets too large, whatever the last ones were."""
+    letters = lambda i: 1 + abs(i % (2 * wave) - wave) * 4000 // wave
+    data = pa.table({"i": pa.array(range(12_000), pa.int64()), "s": ["x" * letters(i) for i in range(12_000)]})
+    data = pa.Table.from_batches(data.to_batches(max_chunksize=1000))
+    got = run(runtime, "SELECT i, concat(s, s) AS x FROM t", "16 MiB", t=data)
+    assert [(i, len(x)) for i, x in rows(got)] == [(i, 2 * letters(i)) for i in range(12_000)]
 
 
 def test_other_batches_stay_whole(runtime, table, words):
