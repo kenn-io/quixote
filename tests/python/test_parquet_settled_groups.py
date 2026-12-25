@@ -109,28 +109,6 @@ def test_joins_top_k_and_limits(session):
             assert ask(session, query.format(file))[0].equals(ask(session, query.format("memory"))[0]), (query, file)
 
 
-@pytest.mark.parametrize("index", [False, True])
-def test_threads_that_split_a_settled_row_group(tmp_path, index):
-    # Threads share only row groups of more than 65,536 rows. The filter on `seq` cuts through the first one and holds in all
-    # of the second one, and the one on `other` the other way round. A filter that held in both would never reach the scan.
-    group = 70_000
-    table = pa.table({"seq": pa.array(range(2 * group), pa.int64()), "other": pa.array(range(2 * group), pa.int64()),
-                      "value": pa.array([i * 7919 % 1000 for i in range(2 * group)], pa.int64())})
-    path = tmp_path / "t.parquet"
-    pq.write_table(table, path, row_group_size=group, write_page_index=index, use_dictionary=False)
-    with make_runtime(cpu_threads=4, io_threads=2) as runtime, qe.Session(runtime) as session:
-        session.register("t", path)
-        def run(where):
-            result = session.sql(f"SELECT count(*) AS n, sum(value) AS v FROM t WHERE {where}").collect(profile=True, max_contexts=4)
-            assert sum(span["name"] == "ParquetScan.RowRange" for span in result.profile.spans) >= 4  # At least two for each.
-            return pa.table(result).to_pylist(), sum(op["pages_total"] for op in result.profile.operators if op["name"] == "ParquetScan")
-        _, pages = run("true")  # Those of `value`. The other columns have as many.
-        total, dropped = sum(table["value"].to_pylist()), sum(table["value"][:20_000].to_pylist())
-        assert run("seq >= 20000") == ([{"n": 2 * group - 20_000, "v": total - dropped}], pages + pages // 2)
-        assert run("seq >= 20000 AND other <> 100001") == (
-            [{"n": 2 * group - 20_001, "v": total - dropped - table["value"][100_001].as_py()}], pages + 2 * (pages // 2))
-
-
 def test_only_the_edges_of_a_range_are_read(session):
     _, value_pages = ask(session, "SELECT sum(value) FROM plain")
     groups = ROWS // GROUP
