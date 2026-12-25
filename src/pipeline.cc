@@ -1897,6 +1897,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   struct Part { uint64_t rows, bytes, scratch; };
   Part CutPart(std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection) const {
     auto rows = selection ? selection->size() : count;
+    if (!rows) return {0, 0, 0};
     for (;; rows -= rows / 2) {
       const auto first = selection ? selection->front() : begin;
       const auto end = selection ? (*selection)[rows - 1] + uint64_t{1} : begin + rows;

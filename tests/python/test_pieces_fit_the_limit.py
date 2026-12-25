@@ -82,3 +82,16 @@ def test_collecting_a_few_rows_of_a_filtered_table():
         session.register("p", table())
         rows = session.sql("SELECT u, upper(t) AS t FROM p WHERE u % 20000 = 7").collect()
         assert pa.table(rows)["u"].to_pylist() == list(range(7, ROWS, 20_000))
+
+
+def test_empty_batches_between_others():
+    schema = pa.schema([("u", pa.int64()), ("t", pa.string())])
+    none, some = pa.record_batch({"u": [], "t": []}, schema), pa.record_batch({"u": range(3), "t": ["a", None, "c"]}, schema)
+    query = [(qe.col("u") + 1).alias("u"), qe.col("t").upper().alias("t")]
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime, query_memory_limit=1 << 20) as session:
+        for batches in ([none], [none, some, none, none, some], [some, none]):
+            expected = pa.Table.from_batches(batches, schema)
+            for source in (expected, pa.RecordBatchReader.from_batches(schema, batches)):
+                rows = pa.table(session.from_arrow(source).select(*query).stream())
+                assert rows["u"].to_pylist() == [u + 1 for u in expected["u"].to_pylist()]
+                assert rows["t"].to_pylist() == [t and t.upper() for t in expected["t"].to_pylist()]
