@@ -957,9 +957,8 @@ class Writer final : public QuerySink {
         }
       } else return InvokeResult::Waiting;
     }
-    // The last reference to a batch can call a release function of the application, which can do anything. So it goes
-    // without the lock.
-    spent_.clear();
+    // The next column can need the memory of these batches.
+    std::erase_if(spent_, [&](const Slice& slice) { return !IsForeign(slice.batch, *query.budget()); });
     const bool last = chunk->final;
     auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
@@ -984,7 +983,11 @@ class Writer final : public QuerySink {
     // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
     if (last) query.StartPublish(index, std::move(write));
     else query.StartIO(index, std::move(write));
-    query.Wake(); return InvokeResult::Waiting;
+    query.Wake();
+    // The last reference to a batch of the application can call its release function, which can wait for whatever the
+    // query still has to do. So it goes without the lock, and when the others can go on without this context.
+    spent_.clear();
+    return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
  private:

@@ -7,11 +7,11 @@
 #include "quixote/query.h"
 #include "check.h"
 #include <atomic>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
-#include <latch>
 #include <memory>
 #include "test_platform.h"
 
@@ -21,23 +21,25 @@ using namespace quixote::detail::parquet_write;
 namespace {
 const Schema kTwo{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}}}, {}};
 constexpr uint64_t kRows = 100;
+constexpr int kBatches = 6;
 
-// What the test below waits for, in this order.
-struct Order { std::latch second_read{1}, releasing{1}, third_read{1}; };
+// How far the source is. A release function or a file can wait until it was asked for the batch with this number.
+struct Reads {
+  std::atomic<int> count = 0;
+  void Wait(int number) const {
+    for (int now = count; now < number; now = count) count.wait(now);
+  }
+};
 
 // Rows that belong to the application, with a release function that a test writes in place.
 class ForeignRows final : public BatchSource {
  public:
-  ForeignRows(std::shared_ptr<Order> order, std::function<void(int)> release) : order_(std::move(order)), release_(std::move(release)) {}
+  ForeignRows(std::shared_ptr<Reads> reads, std::function<void(int)> release) : reads_(std::move(reads)), release_(std::move(release)) {}
   const Schema& schema() const override { return kTwo; }
   std::optional<Batch> Next() override {
-    const int read = ++reads_;
-    if (read == 2) {
-      order_->second_read.count_down();
-      order_->releasing.wait();
-    }
-    if (read == 3) order_->third_read.count_down();
-    if (read > 4) return {};
+    const int read = ++reads_->count;
+    reads_->count.notify_all();
+    if (read > kBatches) return {};
     const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(kRows, read), [release = release_, read](auto* data) {
       release(read);
       delete data;
@@ -49,16 +51,15 @@ class ForeignRows final : public BatchSource {
   void RequestCancel() noexcept override {}
 
  private:
-  std::shared_ptr<Order> order_;
+  std::shared_ptr<Reads> reads_;
   std::function<void(int)> release_;
-  int reads_ = 0;
 };
 
 class LateFile final : public WriteFile {
  public:
-  LateFile(std::shared_ptr<WriteFile> file, std::shared_ptr<Order> order) : file_(std::move(file)), order_(std::move(order)) {}
+  LateFile(std::shared_ptr<WriteFile> file, std::shared_ptr<Reads> reads, int late) : file_(std::move(file)), reads_(std::move(reads)), late_(late) {}
   void Write(std::span<const std::byte> bytes) override {
-    order_->second_read.wait();
+    reads_->Wait(late_);
     file_->Write(bytes);
   }
   void Finish() override { file_->Finish(); }
@@ -66,41 +67,42 @@ class LateFile final : public WriteFile {
 
  private:
   std::shared_ptr<WriteFile> file_;
-  std::shared_ptr<Order> order_;
+  std::shared_ptr<Reads> reads_;
+  const int late_;
 };
 
-// The release function of the first rows waits until the source is asked for the third ones. The writer has to take the
-// second rows for that, so it must not hold its lock while it lets go of the first ones.
+// The release function of the first rows waits until the source is asked for more. The writer has to take the rows that
+// wait before that. So it must not hold its lock while it lets go of the first ones, and all that the others wait for
+// must be under way by then.
 //
-// Nobody else has the first rows by then. The query lets go of them before it asks for the second ones, and the file
-// does not take the first of the two columns until that has happened. The second rows come when the release function is
-// running, and wake the writer.
-void ReleaseFunctionsRunWithoutTheLock(const std::string& path) {
+// The file takes nothing before the source is at the batch `late`. So the rows up to there are on their way already,
+// and nothing but the writer can wake the others when it lets go of the first ones. Each batch is a row group.
+void ReleaseFunctionsHoldNothingUp(const std::string& path, uint64_t limit, size_t contexts, int late, int wanted) {
   // One CPU thread waits in the release function. The source and the file both need an I/O thread.
   auto runtime = Runtime::Make({2, 2, 8 << 20});
-  const auto order = std::make_shared<Order>();
+  const auto reads = std::make_shared<Reads>();
   std::atomic<int> released = 0;
   const auto release = [&](int read) {
     if (read == 1) {
-      order->releasing.count_down();
-      order->third_read.wait();
+      reads->Wait(wanted);
       CHECK(runtime->stats().working_live_bytes > 0);  // It can also ask the runtime something.
     }
     ++released;
   };
   {
     Session session(runtime, 4 << 20);
-    StartWrite(session.FromSource(std::make_shared<ForeignRows>(order, release)), std::make_shared<LateFile>(OpenWriteFile(path, true), order),
-               {.row_group_rows=kRows, .page_rows=kRows}, {.max_contexts=1}).Finish();
+    StartWrite(session.FromSource(std::make_shared<ForeignRows>(reads, release)), std::make_shared<LateFile>(OpenWriteFile(path, true), reads, late),
+               {.compression=ParquetCompression::Uncompressed, .row_group_rows=kRows, .page_rows=kRows}, {.memory_limit=limit, .max_contexts=contexts}).Finish();
     const auto written = Values(ScanParquet(session, path).Collect(), 1);
-    CHECK(written.size() == 4 * kRows);
+    CHECK(written.size() == kBatches * kRows);
     for (uint64_t row = 0; row < written.size(); ++row) CHECK(written[row] == int64_t(row / kRows + 1));
   }
-  CHECK(released == 4);
+  CHECK(released == kBatches);
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1) { const int c = std::atoi(argv[1]); ReleaseFunctionsHoldNothingUp("/dev/shm/x678-" + std::to_string(getpid()), c == 2 ? 1 << 20 : 4 << 20, c == 3 ? 4 : 1, c == 3 ? 3 : 2, c == 3 ? 4 : 3); return 0; }
   char pattern[] = "quixote-write-XXXXXX";
   CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern), path = dir / "data.parquet";
@@ -165,5 +167,8 @@ int main() {
     CHECK(Values(result, 0) == (std::vector<Cell>{1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0}));
     CHECK(Values(result, 1) == (std::vector<Cell>{0, {}, 1, {}, 1, 0, 0, {}, 1, {}, 1, 0}));
   }
-  ReleaseFunctionsRunWithoutTheLock(path.string());
+  // One row group after the other, with memory for the next one and without. Then two at once.
+  ReleaseFunctionsHoldNothingUp(path.string(), 4 << 20, 1, 2, 3);
+  ReleaseFunctionsHoldNothingUp(path.string(), 1 << 20, 1, 2, 3);
+  ReleaseFunctionsHoldNothingUp(path.string(), 4 << 20, 4, 3, 4);
 }
