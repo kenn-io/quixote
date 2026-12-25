@@ -171,10 +171,11 @@ void EachFileHasItsOwnValue() {
         (Lines{"1|none|2500|3123750", "2|none|2500|3123750", "5|x|2500|3123750", "9|none|2500|3123750", "null|none|2500|3123750"}));
   CHECK(Ask(session, "SELECT min(p), max(p), count(p), count(*) FROM t") == Lines{"1|9|10000|12500"});
   // The statistics rule out every other file, and prove the condition for each row of this one. A file has 18
-  // pages for each of its own columns. The profile does not count those that the scan makes up.
+  // pages for each of its own columns. The profile does not count those that the scan makes up, and those of `p` are
+  // not read, since the statistics settle the condition.
   struct Case { std::string condition; uint64_t files, pages; };
-  for (const auto& [condition, matching, pages] : std::vector<Case>{{"p = 2", 1, 18}, {"p = 5", 1, 36}, {"p IS NULL", 1, 18},
-           {"p = 4", 0, 0}, {"p > 2", 2, 54}, {"p = 9 AND s = 'none'", 1, 18}}) {
+  for (const auto& [condition, matching, pages] : std::vector<Case>{{"p = 2", 1, 18}, {"p = 5", 1, 18}, {"p IS NULL", 1, 18},
+           {"p = 4", 0, 0}, {"p > 2", 2, 36}, {"p = 9 AND s = 'none'", 1, 18}}) {
     const auto table = session.Sql("SELECT count(*), sum(id) FROM t WHERE " + condition).Collect({.profile = true});
     CHECK(Rows(table) == Lines{matching ? std::to_string(matching * 2500) + "|" + std::to_string(matching * 3123750) : "0|null"});
     const auto profile = *table.profile();
