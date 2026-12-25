@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <span>
@@ -42,6 +43,25 @@ struct ParquetFile {
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files,
     std::optional<std::vector<std::string>> columns = std::nullopt);
+// A column of a table, whatever its files call it.
+struct ParquetColumn {
+  std::string name;
+  Type type;
+  bool nullable = true;
+  // What finds the column in a file: its field ID, and after it those of the fields inside it, depth first,
+  // as `type` lists them. A struct {a, b} has three. Without IDs, the name finds it.
+  std::vector<int32_t> field_ids = {};
+};
+struct ParquetScanOptions {
+  // The columns of the table, in its order. Either all have field IDs or none. With IDs, the name of a column
+  // in a file does not matter, and a file that has no IDs is an error: a name could belong to a column that
+  // was dropped. Each file must have each column with this type, and what is inside a struct, list or map must
+  // be the same. A column that is not nullable here is nullable in the query if a file could hold a null.
+  // Empty: the columns of the first file, by name, as above.
+  std::vector<ParquetColumn> columns = {};
+};
+// Scan the files of a table. If `columns` are given, `files` can be empty: a table without rows.
+QUIXOTE_EXPORT Query ScanParquet(const Session& session, std::vector<ParquetFile> files, ParquetScanOptions options);
 
 enum class ParquetCompression { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip };
 struct ParquetWriteOptions {

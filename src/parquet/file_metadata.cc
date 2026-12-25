@@ -8,6 +8,7 @@
 #include "kernels_ext.h"
 #include "file.h"
 #include "scan_predicate.h"
+#include "table_columns.h"
 #include "runtime_filter.h"
 #include "utf8_check.h"
 #include "quixote/error.h"
@@ -961,13 +962,15 @@ WireNode ReadNode(std::span<const format::SchemaElement> schema, size_t& index,
   return node;
 }
 
+// Adds the ID of the field and of those inside it to `ids`, depth first, or -1 for one that has none.
 Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector<ValueEncoding>& encodings,
-                   bool repeated_element = false) {
+                   std::vector<int32_t>& ids, bool repeated_element = false) {
   const auto& f = node.field;
   const bool nullable = f.repetition_type == format::FieldRepetitionType::OPTIONAL;
   const auto repeated = format::FieldRepetitionType::REPEATED;
+  ids.push_back(f.__isset.field_id ? f.field_id : -1);
   if (f.repetition_type == repeated && !repeated_element) {
-    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, true);
+    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
     return {f.name, Type::List(std::move(item)), false};
   }
   const bool list = f.logicalType.__isset.LIST || (f.__isset.converted_type && f.converted_type == format::ConvertedType::LIST);
@@ -981,8 +984,8 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
     if (map) {
       if (wrapper.children.size() != 2 || wrapper.children[0].field.repetition_type != format::FieldRepetitionType::REQUIRED ||
           wrapper.children[1].field.repetition_type == repeated) Invalid("invalid Parquet map entries");
-      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings);
-      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings);
+      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings, ids);
+      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings, ids);
       if (item_hint && item_hint->Child(0)) key.name = item_hint->Child(0)->name;
       if (item_hint && item_hint->Child(1)) value.name = item_hint->Child(1)->name;
       return {f.name, Type::Map(std::move(key), std::move(value), hint && hint->sorted), nullable};
@@ -991,8 +994,8 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
     const bool wrapped = wrapper.children.size() == 1 && wrapper.children[0].field.repetition_type != repeated &&
                          wrapper.field.name != "array" &&
                          wrapper.field.name != f.name + "_tuple";
-    auto item = wrapped ? ResolveField(wrapper.children[0], item_hint, encodings)
-                        : ResolveField(wrapper, item_hint, encodings, true);
+    auto item = wrapped ? ResolveField(wrapper.children[0], item_hint, encodings, ids)
+                        : ResolveField(wrapper, item_hint, encodings, ids, true);
     if (item_hint) item.name = item_hint->name;
     return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) :
                                                                Type::List(std::move(item)), nullable};
@@ -1000,7 +1003,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   if (!node.children.empty()) {
     std::vector<Field> fields;
     for (size_t i = 0; i < node.children.size(); ++i)
-      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings));
+      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings, ids));
     return {f.name, Type::Struct(std::move(fields)), nullable};
   }
   ValueEncoding encoding{};
@@ -1026,8 +1029,50 @@ struct LeafPlan {
   std::vector<bool> whole;
 };
 
+// The places of the columns of a table among the fields of a file.
+std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table) {
+  const auto missing = [](const ParquetColumn& column, const std::string& what) {
+    throw EngineError(ErrorCode::Invalid, "no column '" + column.name + "' of the table: " + what);
+  };
+  std::vector<size_t> found;
+  if (!table.by_id()) {
+    for (const auto& column : table.columns()) {
+      const auto root = plan.positions.find(column.name);
+      if (root == plan.positions.end()) missing(column, "no field has its name");
+      found.push_back(root->second);
+    }
+    return found;
+  }
+  // The IDs of all fields, and the place of those that are not inside another one.
+  std::unordered_map<int32_t, std::optional<size_t>> ids;
+  bool unnamed = false;
+  const auto add = [&](auto&& self, const WireNode& node, std::optional<size_t> root) -> void {
+    CheckStack();
+    if (!node.field.__isset.field_id) unnamed |= root.has_value();
+    else if (!ids.emplace(node.field.field_id, root).second)
+      throw EngineError(ErrorCode::Invalid, "two fields have the field ID " + std::to_string(node.field.field_id));
+    for (const auto& child : node.children) self(self, child, {});
+  };
+  for (size_t i = 0; i < plan.roots.size(); ++i) add(add, plan.roots[i], i);
+  for (const auto& column : table.columns()) {
+    const auto id = column.field_ids.front();
+    const auto field = ids.find(id);
+    if (field != ids.end() && field->second) {
+      found.push_back(*field->second);
+      continue;
+    }
+    const auto text = std::to_string(id);
+    if (field != ids.end()) missing(column, "its field ID " + text + " is that of a field inside another one");
+    if (ids.empty()) missing(column, "the file has no field IDs");
+    // One of these could be the column.
+    if (unnamed) missing(column, "no field has the ID " + text + ", and some have none");
+    missing(column, "no field has the ID " + text);
+  }
+  return found;
+}
+
 std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema,
-    const std::optional<std::vector<std::string>>& columns, bool require_all) {
+    const std::optional<std::vector<std::string>>& columns, bool require_all, const TableColumns* table) {
   auto plan = std::make_unique<LeafPlan>();
   plan->schema = std::move(schema);
   if (plan->schema.empty()) Invalid("missing Parquet schema");
@@ -1045,7 +1090,9 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   }
   if (pos != plan->schema.size()) Invalid("Parquet schema child count disagrees");
   std::vector<bool> included(plan->roots.size());
-  if (columns) {
+  if (table) {
+    plan->selected = FindColumns(*plan, *table);
+  } else if (columns) {
     plan->selected.reserve(columns->size());
     for (const auto& name : *columns) {
       const auto found = plan->positions.find(name);
@@ -1521,9 +1568,19 @@ struct FooterSchema {
   }
 };
 
+// Whether a file holds a column as the table has it.
+void CheckColumn(const ParquetColumn& column, const Field& field, const std::vector<int32_t>& ids) {
+  const auto fail = [&](const std::string& what) {
+    throw EngineError(ErrorCode::Invalid, "the column '" + column.name + "' of the table " + what);
+  };
+  if (field.type != column.type)
+    fail("is " + column.type.ToString() + ", and the field '" + field.name + "' is " + field.type.ToString());
+  if (!column.field_ids.empty() && ids != column.field_ids) fail("has other fields inside than the field '" + field.name + "'");
+}
+
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
-    const Share& share) {
+    const Share& share, const TableColumns* table) {
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -1561,7 +1618,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           head.push_back(CompactReader::Stop);
           auto parsed = ParseFileMetaData(head.data(), head.size());
           CheckVersion(parsed);
-          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all);
+          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table);
           groups = ReadList(in, begin, *plan, share);
           groups_end = in.position();
           continue;
@@ -1607,7 +1664,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
   const bool ascending = plan != nullptr;
   if (!plan) {
-    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all);
+    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table);
     CompactReader in(groups_begin, groups_end);
     groups = ReadList(in, begin, *plan, share);
     if (in.remaining()) Invalid("invalid Parquet row group metadata");
@@ -1617,7 +1674,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   const auto& leaves = plan->leaves;
   const auto& selected = plan->selected;
   std::vector<ArrowFieldHint> hints;
-  for (const auto& kv : parsed.key_value_metadata)
+  if (!table) for (const auto& kv : parsed.key_value_metadata)
     if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
   std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
@@ -1626,7 +1683,11 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   for (auto index : selected) {
     const auto hint = hints_by_name.find(roots[index].field.name);
     std::vector<ValueEncoding> encodings;
-    auto field = ResolveField(roots[index], hint == hints_by_name.end() ? nullptr : hint->second, encodings);
+    std::vector<int32_t> ids;
+    const auto column = result.schema.fields.size();
+    auto field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
+                              encodings, ids);
+    if (table) CheckColumn(table->columns()[column], field, ids);
     auto& source = sources->emplace_back(field.type);
     result.schema.fields.push_back(field);
     result.encodings.push_back(encodings.front());
@@ -1774,17 +1835,25 @@ Footer FooterReader::Read(const File& file) {
 }
 
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
-                                        const std::shared_ptr<MemoryLedger>& ledger, const Share& share) {
-  const bool require_all = !columns;
+                                        const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
+                                        const TableColumns* table, std::span<const std::string_view> names) {
+  const bool require_all = !columns && !table;
   std::vector<FileMetadata> files;
   files.reserve(footers.size());
   auto most = footers.size();
   while (files.size() < footers.size()) {
     auto& footer = footers[files.size()];
     FooterSchema schema;
-    auto groups = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share);
+    GroupList groups;
+    try {
+      groups = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table);
+    } catch (const EngineError& error) {
+      const auto name = files.size() < names.size() ? names[files.size()] : std::string_view();
+      if (name.empty()) throw;
+      throw EngineError(error.code(), std::string(error.what()) + " (Parquet file '" + std::string(name) + "')");
+    }
     files.push_back(Assemble(std::move(footer), std::move(groups), schema, schema.rows, ledger));
-    if (!columns) {
+    if (!columns && !table) {
       columns.emplace();
       for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
     }

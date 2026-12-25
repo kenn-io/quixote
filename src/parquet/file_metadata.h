@@ -11,6 +11,7 @@
 
 namespace quixote::detail::parquet_scan {
 class HiddenRows;
+class TableColumns;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Brotli, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
 struct IndexBlock {
@@ -143,8 +144,10 @@ class FooterReader {
 };
 // Decodes the footers of one data set. The first file sets the column order when no
 // projection is supplied. Then every other file must have the same columns.
+// With the columns of a `table`, every file must have those instead. Then `names` are those of the files, for errors.
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer>, std::optional<std::vector<std::string>> columns,
-                                        const std::shared_ptr<MemoryLedger>&, const Share& = {});
+                                        const std::shared_ptr<MemoryLedger>&, const Share& = {},
+                                        const TableColumns* table = nullptr, std::span<const std::string_view> names = {});
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
   // Half-open candidate intervals in source-row order.
