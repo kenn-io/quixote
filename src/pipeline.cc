@@ -4,6 +4,7 @@
 #include "host_function.h"
 #include "sort.h"
 #include "timeseries/asof_join.h"
+#include "timeseries/window_join.h"
 #include "topk_cutoff.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
@@ -634,7 +635,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         filtered_(input_->scan &&
-                  (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch())),
+                  (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
+                   input_->scan->HidesRows())),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
                     (MaxReadAhead(contexts, budget_->state()->limit) ||
                      (filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))))),
@@ -5604,15 +5606,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (output->profiler) {
       constexpr const char* kinds[] = {
           "inner", "left", "semi", "anti", "cross", "right", "full", "right_semi", "right_anti"};
-      joined->op = join->asof ? output->profiler->Operator("AsofJoin", join->asof->forward ? "forward" : "backward")
+      joined->op = join->asof && join->asof->aggregates ? output->profiler->Operator("WindowJoin")
+                 : join->asof ? output->profiler->Operator("AsofJoin", join->asof->forward ? "forward" : "backward")
                               : output->profiler->Operator("HashJoin", kinds[static_cast<unsigned>(join->type)]);
       Connect(left->op, joined->op);
       Connect(right->op, joined->op);
     }
     left->consumer = right->consumer = stages.size();
-    stages.push_back({join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts)
-                                 : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),
-                                                    BindSourceBounds(*join)),
+    stages.push_back({join->asof && join->asof->aggregates ? MakeWindowJoinPipeline(join, left, right, joined, built, contexts)
+                      : join->asof ? MakeAsofPipeline(join, left, right, joined, built, contexts)
+                                   : MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters),
+                                                      BindSourceBounds(*join)),
                       joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);

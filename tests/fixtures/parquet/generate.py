@@ -6,15 +6,21 @@
 import argparse
 import csv
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import sys
 
 import duckdb
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
+import parquet_footer  # noqa: E402
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--corpus", type=Path, required=True)
@@ -101,6 +107,42 @@ pq.write_table(pa.table(narrow), out / "arrow-narrow-numbers.parquet", compressi
                row_group_size=1500, data_page_size=1024, write_batch_size=100, use_dictionary=["coded"], write_page_index=True,
                column_encoding={"id": "PLAIN", "plain": "PLAIN", "delta": "DELTA_BINARY_PACKED", "split": "BYTE_STREAM_SPLIT",
                                 "u": "PLAIN", "f": "BYTE_STREAM_SPLIT", "g": "PLAIN"})
+
+# Lists of texts whose V1 pages end anywhere, also within a list, which no writer here does by itself. Only for the
+# native test of hidden rows.
+split_rows = 400
+items = [None if i % 13 == 0 else [None if (i + n) % 5 == 0 else "" if (i + n) % 7 == 0 else f"t{i * n}" for n in range(i % 9)]
+         for i in range(split_rows)]
+events = []  # Whether it goes on with the list of the one before, its definition level and its text.
+for row in items:
+    events += [(int(n > 0), 2 + (text is not None), text) for n, text in enumerate(row)] if row else [(0, int(row is not None), None)]
+texts = sorted({text for _, _, text in events if text is not None})
+
+
+def text_bytes(values):
+    return b"".join(struct.pack("<I", len(value)) + value.encode() for value in values)
+
+
+def index_bytes(values):  # A run for each index of 16 bits.
+    return b"\x10" + b"".join(b"\x02" + struct.pack("<H", texts.index(value)) for value in values)
+
+
+def list_pages(encoding, encode):
+    pages, start, sizes = [], 0, itertools.cycle([3, 5, 1, 8, 13])
+    while start < len(events):
+        part = events[start:start + next(sizes)]
+        start += len(part)
+        pages.append(parquet_footer.data_page([event[0] for event in part], [event[1] for event in part],
+                                              encode([text for _, _, text in part if text is not None]), 1, 3, encoding=encoding))
+    return pages
+
+
+path = out / "arrow-split-lists.parquet"
+pq.write_table(pa.table({"id": pa.array(range(split_rows), pa.int64()), "coded": items, "plain": items}), path)
+parquet_footer.replace_pages(path, [
+    [parquet_footer.data_page([0] * split_rows, [1] * split_rows, struct.pack(f"<{split_rows}q", *range(split_rows)), 0, 1)],
+    [parquet_footer.dictionary_page(text_bytes(texts), len(texts)), *list_pages(8, index_bytes)], list_pages(0, text_bytes)])
+assert pq.read_table(path).to_pydict() == {"id": list(range(split_rows)), "coded": items, "plain": items}
 
 payloads = {"p": [3, 0, 2, 1], "a": [5, 7, 5, 7], "b": [11, 13, 11, 13]}
 required = pa.schema([pa.field(key, pa.int64(), nullable=False) for key in payloads])
