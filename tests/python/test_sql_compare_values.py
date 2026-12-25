@@ -113,6 +113,27 @@ def test_lookups_in_a_column(session, kind, list_type, where):
     assert list(map(repr, got["b"])) == list(map(repr, found)) and list(map(repr, got["c"])) == [repr(get(maps[k], f)) for k, f in zip(ids, found)]
 
 
+def test_a_decimal_that_is_larger_than_its_type(session):
+    # Arrow columns are taken without a look at every value.
+    items = pa.Array.from_buffers(pa.decimal128(3, 1), 3, [None, pa.py_buffer(b"".join(n.to_bytes(16, "little") for n in (10000, 25, 10)))])
+    lists = pa.ListArray.from_arrays(pa.array([0, 2, 3], pa.int32()), items)
+    maps = pa.MapArray.from_arrays(pa.array([0, 2, 3], pa.int32()), items, pa.array(["large", "b", "c"]))
+    table = pa.table({"l": lists, "m": maps, "x": pa.array([1000, 1000], pa.int64()), "f": [1000.0, 1.0]})
+    for value, there, found in (("1000", [True, False], ["large", None]), ("1000.00", [True, False], ["large", None]), ("2.5", [True, False], ["b", None]), ("2.55", [False, False], [None, None]),
+                                ("x", [True, False], ["large", None]), ("f", [True, True], ["large", "c"]), ("1e10", [False, False], [None, None])):
+        assert pa.table(session.sql(f"SELECT list_contains(l, {value}) AS a, m[{value}] AS b FROM o", tables={"o": table}).collect()).to_pydict() == {"a": there, "b": found}, value
+
+
+def test_a_day_that_nanoseconds_do_not_reach(session):
+    type_ = pa.timestamp("ns")
+    day = lambda y: dt.datetime(y, 1, 1)
+    table = pa.table({"l": pa.array([[day(2024)], [], None, [day(2025)]], pa.list_(type_)), "m": pa.array([[(day(2024), 1)], [], None, [(day(2025), 2)]], pa.map_(type_, pa.int64())),
+                      "d": pa.array([dt.date(9999, 12, 31), None, dt.date(1, 1, 1), dt.date(2025, 1, 1)], pa.date32()), "s": pa.array([10**12, 5, 5, 1735689600], pa.timestamp("s"))})
+    for value, there, found in (("DATE '9999-12-31'", [False, False, None, False], [None] * 4), ("DATE '2025-01-01'", [False, False, None, True], [None, None, None, 2]),
+                                ("d", [False, False, None, True], [None, None, None, 2]), ("s", [False, False, None, True], [None, None, None, 2])):
+        assert pa.table(session.sql(f"SELECT list_contains(l, {value}) AS a, m[{value}] AS b FROM o", tables={"o": table}).collect()).to_pydict() == {"a": there, "b": found}, value
+
+
 def test_lookups_inside_one_another(session):
     # The value looked up must stand in the expression only once. Three times at each of 40 levels would never end.
     table = pa.table({"m": pa.array([[(1, 2.0), (2, 1.0), (3, 2.5)]] * 3, pa.map_(pa.int32(), pa.float64())), "x": [1.0, 3.0, 0.5]})

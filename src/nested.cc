@@ -180,8 +180,10 @@ static bool ConvertExactly(Int128& value, const Type& from, const Type& to) {
     value = whole;
     return static_cast<double>(whole) == number && FitsInteger(whole, to);
   }
+  // A decimal from Arrow can have more digits than its type.
+  const auto type = to.id() == TypeId::Decimal128 ? Type::Decimal128(38, to.scale()) : to;
   Int128 converted = 0, back = 0;
-  if (!ConvertNumeric(value, from, to, converted, true) || !ConvertNumeric(converted, to, from, back, true)) return false;
+  if (!ConvertNumeric(value, from, type, converted, true) || !ConvertNumeric(converted, type, from, back, true)) return false;
   const bool same = from.is_floating() ? !FloatCompare(FloatValue(back, from), FloatValue(value, from)) : back == value;
   value = converted;
   return same;
@@ -532,11 +534,10 @@ Vector ListLengths(const Vector& lists, uint64_t count, Selection selection, Ker
   Vector result{.kind = Vector::Integers};
   out.values.resize(count);
   auto fill = [&]<class Offset>() {
-    const auto* ends = lists.nested_column->offsets.data();
-    auto* values = out.values.data();
-    const auto length = [&](uint64_t row) {
-      return int64_t{LoadOffset<Offset>(ends, lists.offset + row + 1)} - LoadOffset<Offset>(ends, lists.offset + row);
-    };
+    // Copies, so that a compiler sees that no result changes them, and computes several rows at once.
+    const auto* const ends = lists.nested_column->offsets.data() + lists.offset * sizeof(Offset);
+    auto* const values = out.values.data();
+    const auto length = [ends](uint64_t row) { return int64_t{LoadOffset<Offset>(ends, row + 1)} - LoadOffset<Offset>(ends, row); };
     if (selection) for (const auto row : *selection) values[row] = length(row);
     else for (uint64_t row = 0; row < count; ++row) values[row] = length(row);
   };

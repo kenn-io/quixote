@@ -1574,8 +1574,9 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   if (as_float || (!numbers && !(time(value.type) && time(type)) && !(value.type.is_time() && type.is_time())))
     return find(CoerceTo(st, std::move(value), type, pos).expr);
   const auto own = numbers && type.id() == TypeId::Decimal128 ? IntegerOperandAsDecimal(value).value_or(value.type) : value.type;
-  if (own == type || (DecimalCommonFits(own, type) && CommonSqlType(own, type, pos) == type))
-    return find(CoerceTo(st, std::move(value), type, pos).expr);
+  // Not for points in time: finer units reach less far, so that not every date is a timestamp in nanoseconds.
+  const auto common = own != type && DecimalCommonFits(own, type) ? CommonSqlType(own, type, pos) : own;
+  if (own == type || (numbers && common == type)) return find(CoerceTo(st, std::move(value), type, pos).expr);
   value = FoldConstantVal(st, std::move(value));
   const auto kind = [](const Expr& e) { return detail::ExprAccess::Get(e).op; };
   auto same = CastTo(st, value, type, pos, true);  // Also an error if there is no such cast.
@@ -1585,6 +1586,8 @@ Expr FindIn(PlannerState& st, detail::Op op, const Expr& in, BoundVal value, con
   same.expr = IfElse(CastTo(st, same, value.type, pos, true).expr.Equal(value.expr), same.expr, LitNull(type));
   same = FoldConstantVal(st, std::move(same));
   if (kind(same.expr) == detail::Op::Literal) return find(same.expr);
+  // A decimal from Arrow can be larger than its type, and then it can also equal a constant that is.
+  if (type.id() == TypeId::Decimal128) return detail::ExprAccess::FindValue(op, in, value.expr);
   return list ? IfElse(in.IsNull(), LitNull(Type::Boolean), Lit(false)) : unknown();
 }
 
