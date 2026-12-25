@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <numeric>
 
