@@ -1391,6 +1391,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                          begin, count, selection, output_->internal_sink, std::move(row_positions));
         if (collect_ && output_->internal_sink)
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
+        else if (output_->keeps_rows)
+          result = OwnIfRoom(budget_, resource_.get(), std::move(*result), locals_.size());
       }
     }
     if (held_) {
@@ -5512,6 +5514,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     part->output->profiler = output->profiler;
     if (spill_enabled && !round && !part->in_memory) {
       auto rows = Channel(output->profiler);
+      rows->keeps_rows = true;
       if (contexts > 1 && limit / contexts >= (64U << 20)) {
         rows->max_buffered = std::min<size_t>(contexts, 32);
         rows->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;

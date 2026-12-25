@@ -24,5 +24,10 @@ struct StoredRows {
 // they go to disk, and so does all that follows.
 Invocation StoreRows(std::shared_ptr<OutputState> from, std::shared_ptr<SharedResult> part, Schema schema);
 
+// Copies the columns of a batch for StoreRows that this query is not charged for. Each of `contexts` does so with its
+// own batches, side by side. If a copy in each of them would take much of the memory, StoreRows does it later, a part
+// of a batch at a time.
+Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch, size_t contexts);
+
 std::shared_ptr<ScanPlan> ScanStoredRows(Schema schema, std::shared_ptr<const StoredRows> rows);
 }  // namespace quixote::detail

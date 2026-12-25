@@ -18,14 +18,8 @@ uint64_t RangeBytes(const Batch& batch, uint64_t first, uint64_t rows) {
   return bytes;
 }
 
-// What writing a batch would free. A column of a table that the caller holds takes no memory of the query. One of a
-// stream does, so RowStore copies it.
-uint64_t OwnedBytes(const Batch& batch, const QueryBudget& budget) {
-  uint64_t bytes = 0;
-  for (size_t c = 0; c < Columns(batch).size(); ++c)
-    if (const auto& column = Columns(batch)[c]; column.ChargedTo(budget))
-      bytes += ColumnRangeBytes(batch.schema().fields[c].type, column, 0, batch.num_rows());
-  return bytes;
+bool Charged(const Batch& batch, const QueryBudget& budget) {
+  return std::ranges::all_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(budget); });
 }
 
 Batch Slice(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, const Batch& batch, uint64_t first,
@@ -43,6 +37,7 @@ class RowStore {
       : from_(std::move(from)), part_(std::move(part)), schema_(std::move(schema)) {}
 
   InvokeResult Invoke(QueryState& query, size_t index) {
+    std::optional<Batch> copied;  // freed after the lock, since that can run code of the host
     std::unique_lock lock(mutex_, std::try_to_lock);
     if (!lock || done_) return InvokeResult::Waiting;
     if (query.IsTerminal()) return InvokeResult::Cancelled;
@@ -57,21 +52,25 @@ class RowStore {
     bool wake_producer = false, took = false;
     // While a write runs, only as much more as the next one takes.
     while (!eof_ && (!writing_ || waiting_bytes_ < 2 * frame_bytes)) {
-      std::optional<Batch> batch;
-      {
+      if (!source_) {
         std::lock_guard from_lock(from_->mutex);
-        batch = from_->TakeBatch(&wake_producer);
-        if (!batch) eof_ = from_->finished;
+        source_ = from_->TakeBatch(&wake_producer);
+        if (!source_) eof_ = from_->finished;
       }
-      if (!batch) break;
+      if (!source_) break;
       took = true;
-      if (!batch->num_rows()) continue;
-      if (part_->reads_stream) *batch = OwnSharedBuffers(budget, resource_.get(), std::move(*batch));
-      owned_bytes_ += OwnedBytes(*batch, *budget);
-      waiting_bytes_ += RangeBytes(*batch, 0, batch->num_rows());
-      batches_->push_back(std::move(*batch));
+      if (source_->num_rows()) {
+        batches_->push_back(OwnPiece(budget, frame_bytes));
+        waiting_bytes_ += RangeBytes(batches_->back(), 0, batches_->back().num_rows());
+      }
+      if (source_row_ == source_->num_rows()) {
+        copied.swap(source_);
+        source_row_ = 0;
+      }
       // The memory that is free now, since other parts of the query grow at the same time.
-      to_disk_ = to_disk_ || owned_bytes_ > budget->state()->Available() / 4;
+      to_disk_ = to_disk_ || waiting_bytes_ > budget->state()->Available() / 4;
+      if (copied && !Charged(*copied, *budget)) break;
+      copied.reset();
       if (to_disk_ && !no_room_ && waiting_bytes_ >= frame_bytes) break;
     }
     if (wake_producer) query.Wake();
@@ -88,6 +87,20 @@ class RowStore {
 
  private:
   static constexpr uint64_t kFrameBytes = 1 << 20, kFrameRows = 32768;
+
+  // The next rows of `source_`, in memory that this query is charged for. A stream, a function or a table of the
+  // host gives columns that it is not, and nobody else may hold them. They are copied, a part of them at a time,
+  // since such a batch can be larger than the limit.
+  Batch OwnPiece(const std::shared_ptr<QueryBudget>& budget, uint64_t frame_bytes) {
+    auto rows = source_->num_rows() - source_row_;
+    if (!Charged(*source_, *budget)) {
+      const auto most = std::max(frame_bytes, budget->state()->Available() / 8);
+      while (rows > 1 && RangeBytes(*source_, source_row_, rows) > most) rows /= 2;
+    }
+    auto piece = Slice(budget, resource_.get(), *source_, source_row_, rows);
+    source_row_ += rows;
+    return OwnSharedBuffers(budget, resource_.get(), std::move(piece));
+  }
 
   // Writing a frame needs some memory, just when there is little of it.
   void Reserve(const std::shared_ptr<QueryBudget>& budget) {
@@ -143,7 +156,6 @@ class RowStore {
       first_ += frame->num_rows();
       if (first_ == batches_->front().num_rows()) {
         written = std::move(batches_->front());
-        owned_bytes_ -= std::min(owned_bytes_, OwnedBytes(*written, *budget));
         batches_->pop_front();
         first_ = 0;
       }
@@ -185,7 +197,9 @@ class RowStore {
   std::shared_ptr<StoredRows> stored_;            // once a row goes to disk
   std::optional<std::pmr::deque<Batch>> batches_;  // the rows that are not there
   uint64_t first_ = 0;                             // of the first batch that is not on disk
-  uint64_t owned_bytes_ = 0, waiting_bytes_ = 0;   // of `batches_`, what they take, and what there is to write
+  uint64_t waiting_bytes_ = 0;                     // of the rows in `batches_` that are not on disk
+  std::optional<Batch> source_;                    // the last batch, until all of its rows are in `batches_`
+  uint64_t source_row_ = 0;                        // the first one that is not
   MutableBuffer reserve_;
   bool eof_ = false, to_disk_ = false, writing_ = false, no_room_ = false, done_ = false;
 };
@@ -302,6 +316,12 @@ class Plan final : public ScanPlan {
 Invocation StoreRows(std::shared_ptr<OutputState> from, std::shared_ptr<SharedResult> part, Schema schema) {
   auto store = std::make_shared<RowStore>(std::move(from), std::move(part), std::move(schema));
   return [store = std::move(store)](QueryState& query, size_t index) { return store->Invoke(query, index); };
+}
+
+Batch OwnIfRoom(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch, size_t contexts) {
+  if (Charged(batch, *budget)) return batch;
+  if (RangeBytes(batch, 0, batch.num_rows()) > budget->state()->Available() / 8 / contexts) return batch;
+  return OwnSharedBuffers(budget, resource, std::move(batch));
 }
 
 std::shared_ptr<ScanPlan> ScanStoredRows(Schema schema, std::shared_ptr<const StoredRows> rows) {

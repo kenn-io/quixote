@@ -165,6 +165,28 @@ void AReaderCanStopEarly() {
   CHECK(runtime->stats().total_spilled_bytes);
 }
 
+// Nobody but the query holds what a function of the host returns. So the rows of a shared part take memory, and
+// have to go to disk like those that the engine computes.
+void RowsOfAHostFunctionCount() {
+  struct Twice final : FunctionEvaluator {
+    Batch Evaluate(const Batch& arguments) override {
+      auto values = Values(Table::FromBatches(arguments.schema(), {arguments}));
+      for (auto& value : values) value = *value * 2;
+      return FixtureBatch(schema, {values});
+    }
+    void RequestCancel() noexcept override {}
+  };
+  const Directory directory;
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
+  Session session(runtime, 900 << 10);
+  session.RegisterTable("t", Numbers(Session(runtime, 8 << 20)).Collect());
+  session.RegisterFunction("acme_twice", {Type::Int64}, Type::Int64, [] { return std::make_shared<Twice>(); });
+  const auto rows = session.Sql("WITH p AS (SELECT acme_twice(x) AS y FROM t LIMIT 40000) "
+                                "SELECT (SELECT max(y) FROM p) AS a, (SELECT sum(y) FROM p) AS b").Collect();
+  CHECK(Values(rows, 0) == std::vector<Cell>{2 * (kRows - 1)} && Values(rows, 1) == std::vector<Cell>{kRows * (kRows - 1)});
+  CHECK(runtime->stats().total_spilled_bytes > kRows * 8 / 2);
+}
+
 // The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
 void TheLastReaderFreesTheRows() {
   const Directory directory;
@@ -184,6 +206,7 @@ int main() {
   RowsGoToDisk();
   AFullDiskIsNoError();
   HalfOfTheRoomIsForOthers();
+  RowsOfAHostFunctionCount();
   TheLastReaderFreesTheRows();
   CancelledAtAnyTime();
   AReaderCanStopEarly();

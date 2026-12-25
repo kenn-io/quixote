@@ -137,6 +137,8 @@ struct OutputState {
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
+  // The next stage keeps all batches. See OwnIfRoom.
+  bool keeps_rows = false;
   // Internal set counts materialize one group per distinct input row.
   bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
@@ -165,8 +167,6 @@ struct SharedResult {
   bool coalesce = false;
   // A recursion reads the rows in each round, and only knows tables.
   bool in_memory = false;
-  // Some of the rows come from a stream. Then nobody but the query holds its batches.
-  bool reads_stream = false;
   InvokeResult Publish(QueryState& query, InvokeResult result);
 
  private:

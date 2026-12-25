@@ -77,12 +77,12 @@ def test_batches_of_a_stream_count(tmp_path):
         assert runtime.stats()["total_spilled_bytes"] > ROWS * 300
 
 
-def test_columns_of_a_table_do_not_count(tmp_path):
-    # The session holds the table anyway. Its text is larger than the limit, and no query has to copy it.
+def test_a_batch_larger_than_the_limit(tmp_path):
+    # The table has one batch. Its rows are copied a part at a time, on their way to the disk.
     rows = pa.table({"id": pa.array(range(ROWS), pa.int64()), "text": ["x" * 300] * ROWS})
     query = "WITH p AS (SELECT * FROM t LIMIT 19000) SELECT (SELECT max(id) FROM p) AS n, (SELECT sum(length(text)) FROM p) AS s"
     result, spilled = run(rows, query, tmp_path, 4, "5 MiB")
-    assert result.to_pylist() == [{"n": 18_999, "s": 19_000 * 300}] and not spilled
+    assert result.to_pylist() == [{"n": 18_999, "s": 19_000 * 300}] and spilled > 19_000 * 300
 
 
 def test_metadata_of_the_columns(rows, tmp_path):
