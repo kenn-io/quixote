@@ -60,9 +60,8 @@ def test_inside_nested_values(tmp_path, unit):
     result = session.scan_parquet(path).collect().to_arrow()
     assert [field.type for field in result.schema] == [field.type for field in table.schema]
     assert result.to_pydict() == table.to_pydict()
-    if unit != "us":
-        with pytest.raises(NotImplementedError, match="Parquet output does not support"):
-            session.scan_parquet(path).select("list").write_parquet(tmp_path / "out.parquet")
+    session.scan_parquet(path).write_parquet(tmp_path / "out.parquet")
+    assert session.scan_parquet(tmp_path / "out.parquet").collect().to_arrow().equals(result)
 
 
 def test_files_of_one_table_need_the_same_unit(tmp_path):
@@ -70,13 +69,3 @@ def test_files_of_one_table_need_the_same_unit(tmp_path):
         pq.write_table(pa.table({"t": pa.array([0], pa.timestamp(unit))}), tmp_path / f"{unit}.parquet")
     with pytest.raises(ValueError, match="incompatible Parquet type"):
         qe.Session().scan_parquet([tmp_path / "ms.parquet", tmp_path / "ns.parquet"]).collect()
-
-
-def test_only_microseconds_are_written(tmp_path):
-    session = qe.Session()
-    session.register("t", pa.table({"t": pa.array([1_500], pa.timestamp("ns"))}))
-    path = tmp_path / "out.parquet"
-    with pytest.raises(NotImplementedError, match=r"Parquet output does not support timestamp\(ns\) \(column t\)"):
-        session.sql("SELECT t FROM t").write_parquet(path)
-    session.sql("SELECT CAST(t AS TIMESTAMP) AS t FROM t").write_parquet(path)
-    assert session.scan_parquet(path).collect().to_arrow()["t"].cast(pa.int64()).to_pylist() == [1]
