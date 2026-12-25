@@ -233,16 +233,19 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
 int64_t ValidateOffsets(const Column& column, uint64_t end, bool list) {
   const auto* offsets = column.offsets.data();
   auto validate = [&]<class Offset>() {
-    auto previous = LoadOffset<Offset>(offsets, column.offset);
-    if (previous < 0)
+    if (LoadOffset<Offset>(offsets, column.offset) < 0)
       throw EngineError(ErrorCode::Invalid, list ? "negative list offset" : "negative UTF-8 offset");
+    // While no offset is negative, the difference of two is negative only if they descend. Without a branch for each
+    // row, compilers make vector code of this.
+    using Bits = std::make_unsigned_t<Offset>;
+    Bits wrong = 0;
     for (auto i = column.offset; i < end; ++i) {
-      const auto next = LoadOffset<Offset>(offsets, i + 1);
-      if (next < previous)
-        throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
-      previous = next;
+      const auto next = static_cast<Bits>(LoadOffset<Offset>(offsets, i + 1));
+      wrong |= next | (next - static_cast<Bits>(LoadOffset<Offset>(offsets, i)));
     }
-    return previous;
+    if (static_cast<Offset>(wrong) < 0)
+      throw EngineError(ErrorCode::Invalid, list ? "descending list offsets" : "descending UTF-8 offsets");
+    return LoadOffset<Offset>(offsets, end);
   };
   return column.offset_width == 8 ? validate.operator()<int64_t>() : validate.operator()<int32_t>();
 }
@@ -481,7 +484,7 @@ TableInputLease::~TableInputLease() {
 }
 
 Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch,
-                  const Batch& input) {
+                  const Batch& input, bool check) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
 
@@ -497,7 +500,15 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
     }
     return result;
   };
-  return BuildBatch(budget, input.schema(), input.num_rows(), [&](size_t i) { return import(import, Columns(input)[i]); });
+  const auto& schema = input.schema();
+  auto data = std::make_shared<BatchData>(budget, schema, input.num_rows(), std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t i = 0; i < schema.fields.size(); ++i) {
+    auto column = import(import, Columns(input)[i]);
+    if (check) ValidateColumn(schema.fields[i], input.num_rows(), column, false);
+    data->columns.push_back(std::move(column));
+  }
+  return BatchAccess::Make(std::move(data));
 }
 
 void ExportBatch(const Batch& batch) {
