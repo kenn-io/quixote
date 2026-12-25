@@ -47,9 +47,8 @@ void Lz4Literal(Bytes& out, std::span<const std::byte> literal, size_t match_cod
 //   writes more than that, also where it copies more bytes than the tag says. LZ4 has longer steps too, and
 //   checks the room for each of them before it takes it.
 // - They check the distance of a copy against what is written so far before they copy from there.
-// - They copy 16 bytes at a time. A copy from less than 32 bytes back overlaps itself. It has a path of its own that
-//   does not read what it has just written. Such a load waits until the stores that it overlaps are done, and with one
-//   in each step a page took up to twice as long.
+// - They copy 16 bytes at a time. If the bytes repeat within less than 32, they come from registers. A load of what
+//   the step before has just stored waits until that store is done, and a page took up to four times as long.
 // - They take nothing that is invalid, very long, or that they cannot decide on. They stop before it, and
 //   Advance, which goes step by step, copies it or says what is wrong. So all errors come from there.
 constexpr size_t kMostLength = 64;
@@ -113,17 +112,25 @@ constexpr auto kShortPatterns = [] {
   return patterns;
 }();
 
-// Repeats the last `distance` bytes, 1 to 31 of them, before `to`. Writes up to 30 bytes more than `length`.
-constexpr size_t kPatternDistance = 32;
+// Repeats the last `distance` bytes, 16 to 31 of them, before `to`. Writes up to 30 bytes more than `length`.
+inline void CopyLongPattern(std::byte* to, size_t distance, size_t length) {
+  // The first and the last 16 bytes of the pattern. Clang keeps four words in registers, but two arrays on the stack.
+  const uint64_t first = LoadLittle(to - distance), second = LoadLittle(to - distance + 8);
+  const uint64_t third = LoadLittle(to - 16), fourth = LoadLittle(to - 8);
+  for (size_t done = 0; done < length; done += distance) {
+    auto* const end = to + done + distance;
+    StoreLittle(to + done, first);
+    StoreLittle(to + done + 8, second);
+    StoreLittle(end - 16, third);
+    StoreLittle(end - 8, fourth);
+  }
+}
+// The same for 1 to 15 bytes. Writes up to 15 bytes more than `length`.
 inline void CopyPattern(std::byte* to, size_t distance, size_t length) {
-  if (distance >= 16) {
-    std::array<std::byte, 16> first, last;
-    std::memcpy(first.data(), to - distance, 16);
-    std::memcpy(last.data(), to - 16, 16);
-    for (size_t done = 0; done < length; done += distance) {
-      std::memcpy(to + done, first.data(), 16);
-      std::memcpy(to + done + distance - 16, last.data(), 16);
-    }
+  if (length <= distance) {  // It does not repeat. In words, since a load of 16 bytes waits longer for the stores before.
+    const uint64_t first = LoadLittle(to - distance), second = LoadLittle(to - distance + 8);
+    StoreLittle(to, first);
+    StoreLittle(to + 8, second);
     return;
   }
   // The first 16 bytes of the pattern without an end.
@@ -254,12 +261,15 @@ void Decoder::SnappyTags(size_t& quantum) {
     if constexpr (std::endian::native == std::endian::big) low = __builtin_bswap32(low);
     const size_t distance = (size_t{info.high} << 8) + (low & kDistanceBits[kind]);
     if (!length) break;
-    // Up to 16 bytes from at least as far back take one load, which overlaps nothing that this step writes.
-    if (kind && (distance < (length > 16 ? kPatternDistance : 16) || distance > size_t(out - begin))) {
-      if (!distance || distance > size_t(out - begin)) break;
-      CopyPattern(out, distance, length);
+    const size_t written = out - begin;
+    // A copy from nearer than this comes from registers. Up to 32 bytes from 16 to 31 back are faster without them.
+    const size_t least = length > 32 ? 32 : std::min<size_t>(length, 16);
+    if (kind && (distance < least || distance > written)) {
+      if (!distance || distance > written) break;
+      if (distance < 16) CopyPattern(out, distance, length);
+      else CopyLongPattern(out, distance, length);
     } else {
-      const auto* from = kind ? out - distance : in + 1;
+      const auto* const from = (kind ? out : in + 1) - distance;  // The distance of a literal is 0.
       Copy16(out, from);
       if (length > 16) {
         Copy16(out + 16, from + 16);
@@ -293,7 +303,7 @@ void Decoder::Lz4Sequences(size_t& quantum) {
   auto* const last_out = out_end - kMostWritten;
   while (in <= last_in && out <= last_out) {
     // A short step reads the token, 16 bytes of literals and, behind up to 14 of them, 2 or 3 more. It writes up
-    // to 14 literals and 48 bytes of the match. So at least 12 bytes of the output follow the literals, and 5 the
+    // to 14 literals and 33 bytes of the match. So at least 12 bytes of the output follow the literals, and 5 the
     // match, as the format wants it.
     const auto token = uint8_t(*in);
     size_t literals = token >> 4, length = (token & 15) + 4;
@@ -323,18 +333,23 @@ void Decoder::Lz4Sequences(size_t& quantum) {
       }
       ++next;
     }
-    if (distance < kPatternDistance || distance > size_t(match - begin)) {
+    if (distance < 16 || distance > size_t(match - begin)) {
       if (!distance || distance > size_t(match - begin)) break;
       CopyPattern(match, distance, length);
     } else {
       Copy16(match, match - distance);
       Copy16(match + 16, match + 16 - distance);
       if (length > 32) {
-        // From twice the distance on, what a load reads was written long enough ago. The bytes there are the same.
-        const bool twice = distance < 64 && length > distance;
-        const size_t done = twice ? distance : 32;
-        if (twice) Copy16(match + 32, match + 32 - distance), Copy16(match + 48, match + 48 - distance);
-        CopyLong(match + done, match - (twice ? distance : distance - 32), length - done);
+        if (distance < 32) {
+          CopyLongPattern(match, distance, length);
+        } else if (distance < 64 && length > 64) {
+          // Twice as far back stand the same bytes, and they were written long enough ago for a load.
+          Copy16(match + 32, match + 32 - distance);
+          Copy16(match + 48, match + 48 - distance);
+          CopyLong(match + distance, match - distance, length - distance);
+        } else {
+          CopyLong(match + 32, match + 32 - distance, length - 32);
+        }
       }
     }
     in = next;
