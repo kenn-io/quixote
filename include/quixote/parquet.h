@@ -52,10 +52,11 @@ struct ParquetFile {
   // row count of a profile includes it.
   std::vector<RowRange> hidden = {};
   // By the name of a column of ParquetScanOptions: its value in all rows of this file, if the file does not have
-  // the column. For example the value of a partition, which Hive and most Delta tables keep outside of the file.
+  // the column, or if only `field_ids` below find it. For example the value of a partition, which Hive and most
+  // Delta tables keep outside of the file.
   std::map<std::string, Value> values = {};
   // Without them, a file that has no field IDs is an error if the columns of the table have some. Files can share
-  // them. If they find a column that `values` has too, `values` count, as in Iceberg.
+  // them. If they find a column that `values` has too, the value counts and not the file, as in Iceberg.
   std::shared_ptr<const ParquetFieldIds> field_ids = {};
 };
 // Scan a nonempty list in its order, as above. Paths and file objects can be mixed.

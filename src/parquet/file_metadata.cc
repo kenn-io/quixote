@@ -1141,11 +1141,15 @@ std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table)
   // The IDs of all fields, and the place of those that are not inside another one.
   std::unordered_map<int32_t, std::optional<size_t>> ids;
   bool unnamed = false;
+  const auto put = [&](int32_t id, std::optional<size_t> root) {
+    if (!ids.emplace(id, root).second) throw EngineError(ErrorCode::Invalid, "two fields have the field ID " + std::to_string(id));
+  };
   const auto add = [&](auto&& self, const WireNode& node, std::optional<size_t> root) -> void {
     CheckStack();
     if (!node.field.__isset.field_id || node.field.field_id < 0) unnamed |= root.has_value();
-    else if (!ids.emplace(node.field.field_id, root).second)
-      throw EngineError(ErrorCode::Invalid, "two fields have the field ID " + std::to_string(node.field.field_id));
+    else put(node.field.field_id, root);
+    if (const auto element = plan.element_ids.find(&node.field); element != plan.element_ids.end() && element->second >= 0)
+      put(element->second, {});
     for (const auto& child : node.children) self(self, child, {});
   };
   for (size_t i = 0; i < plan.roots.size(); ++i) add(add, plan.roots[i], i);
@@ -1193,6 +1197,8 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   if (table) {
     const auto has_id = [](const auto& field) { return field.__isset.field_id && field.field_id >= 0; };
     if (field_ids && (field_ids->always || std::none_of(plan->schema.begin() + 1, plan->schema.end(), has_id))) {
+      // Also those of the groups between a list or a map and what is in it, which have no name in the table.
+      for (auto& field : plan->schema) field.__isset.field_id = false;
       IdsByName ids(*plan, *field_ids);
       for (const auto& node : plan->roots) ids.Set(node, node.field.name);
       plan->ids_by_name = true;

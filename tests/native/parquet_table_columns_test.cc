@@ -284,6 +284,7 @@ void ANameCanStandForAnId() {
   const auto swapped = InMemory(f.File(sql, {{"price", 2}, {"cost", 1}}));
   CHECK(rows({with(swapped, a)}, "SELECT * FROM t") == (Lines{"99|11", "99|11"}));
   CHECK(rows({with(swapped, ByName(a->by_name, true)), with(none, ByName(a->by_name, true))}, "SELECT * FROM t") == Lines(4, "11|99"));
+  CHECK(rows({with(swapped, ByName(a->by_name, true), {{"price", Value::Int64(5)}})}, "SELECT * FROM t") == Lines(2, "5|99"));
   CHECK(Has(FailsWith(f, {with(InMemory(f.File(sql, {{"price", 1}})), a)}, {price, cost}), "some have none"));
   // For a file with IDs, the field comes before the value.
   CHECK(rows({with(swapped, a, {{"price", Value::Int64(5)}})}, "SELECT * FROM t") == (Lines{"99|11", "99|11"}));
@@ -311,6 +312,18 @@ void NamesReachInsideAColumn() {
   f.session.RegisterQuery("t", ScanParquet(f.session, files, {.columns = columns}));
   CHECK(f.Ask("SELECT sum(id), sum(both.key), sum(both.l[1]), sum(map_keys(pairs)[1]), sum(map_values(pairs)[1]) FROM t") ==
         std::vector<std::string>{"1124250|2248500|5621250|1124250|3372750"});
+  // The file can have IDs of its own everywhere, which mean other columns.
+  auto [other, wanted] = scan(names);
+  other[0] = InMemory(f.File(sql, {{"st.l", 8}, {"st", 7}, {"m", 1}, {"m.key_value", 2}, {"m.key_value.key", 3}}));
+  other[0].field_ids = ByName(names, true);
+  f.session.RegisterQuery("t", ScanParquet(f.session, other, {.columns = wanted}));
+  CHECK(f.Ask("SELECT sum(id), sum(both.l[1]), sum(map_values(pairs)[1]) FROM t") == std::vector<std::string>{"1124250|5621250|3372750"});
+  // Those of the groups inside a list and a map mean nothing, also beside a column that has nothing to do with them.
+  for (const std::string group : {"st.l.list", "m.key_value"}) {
+    other[0] = InMemory(f.File(sql, {{group, 1}}));
+    other[0].field_ids = ByName(names, true);
+    CHECK(ScanParquet(f.session, other, {.columns = {wanted[0]}}).Collect().num_rows() == 1500);
+  }
   for (const auto& [path, shown] : std::vector<std::pair<std::vector<std::string>, std::string>>{
            {{"st", "key"}, "'both.key'"}, {{"st", "l", "element"}, "'both.l."}, {{"m", "value"}, "'pairs.value'"}}) {
     auto fewer = names;
@@ -356,6 +369,11 @@ void ARepeatedFieldHasTwoNames() {
   file.field_ids = ByName({{{"l"}, 5}, {{"l", "element"}, 6}});
   f.session.RegisterQuery("t", ScanParquet(f.session, {file}, {.columns = columns}));
   CHECK(f.Ask("SELECT sum(tags[1]), sum(tags[2]), count(*) FROM t") == std::vector<std::string>{"499500|999000|1000"});
+  // The item has an ID like any field inside another one, also if the table does not ask for the list.
+  const ParquetColumn price{.name = "price", .type = Type::Int64, .field_ids = {6}, .missing = Value::Int64(-1)};
+  CHECK(Has(FailsWith(f, {file}, {price}), "inside another one"));
+  file.field_ids = ByName({{{"l"}, 5}, {{"l", "element"}, 5}});
+  CHECK(Has(FailsWith(f, {file}, {price}), "two fields have the field ID 5"));
   file.field_ids = ByName({{{"l"}, 5}});
   CHECK(Has(FailsWith(f, {file}, columns), "'tags.item' of the table has the field ID 6, and the field 'l.l' has none"));
 }
