@@ -202,13 +202,13 @@ int main(int argc, char** argv) {
   const auto directory = MakeTestDirectory("quixote-release");
   struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
   const auto spilling = MakeTestRuntime({4, 4, 64 << 20, directory, 64 << 20});
-  // With 2 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them.
+  // With 1 MiB, a join copies text keys as they come, and writes to disk if it can. With 32 MiB, tasks copy them.
   for (const auto& statement : kJoins) {
     if (!only.empty() && only != statement) continue;
-    for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {2 << 20, 32 << 20}) {
+    for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {1 << 20, 32 << 20}) {
       if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
-      for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, texts, 800, 5000);
-      WaitsForTheResult(on, statement, limit, texts, 800, 5000);
+      for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, texts, 1000, 5000);
+      WaitsForTheResult(on, statement, limit, texts, 1000, 5000);
     }
   }
   CHECK(spilling->stats().total_spilled_bytes > 0);
