@@ -1652,6 +1652,10 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         scan_work.read_bytes = 0;
         return InvokeResult::Ready;
       }
+      // The application can take any time for its read, and these rows can be all that the query still needs. Then
+      // only they can end the read.
+      if (gathered && !gathered->batches.empty() && input_->scan->ReadsHostFiles() && !query.HasOutstandingIO(index))
+        if (const auto result = PublishGathered(*gathered); result != InvokeResult::Ready) return result;
       return InvokeResult::Waiting;
     }
     if (!next.rows || next.rows > remaining)

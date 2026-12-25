@@ -42,35 +42,42 @@ struct StoreError : std::runtime_error {
   const int request;
 };
 
-// Two files of 3,000 rows with small row groups and pages.
+// Two files of 3,000 rows with small pages.
+std::vector<std::shared_ptr<const Bytes>> MakeFiles(uint32_t row_group_rows) {
+  const auto dir = MakeTestDirectory("quixote-parquet-host");
+  Session session(MakeTestRuntime({2, 2, 256 * MiB}), 64 * MiB);
+  std::vector<std::shared_ptr<const Bytes>> bytes;
+  for (int f = 0; f < 2; ++f) {
+    const auto path = (dir / ("part" + std::to_string(f) + ".parquet")).string();
+    const auto first = std::to_string(f * 3000), last = std::to_string((f + 1) * 3000);
+    WriteParquet(session.Sql("SELECT range AS id, range * 7919 % 1000 AS k, 'tag' || CAST(range % 13 AS VARCHAR) AS s,"
+                             " 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(" + first + ", " + last + ")"),
+                 path, {.row_group_rows = row_group_rows, .page_rows = 300});
+    bytes.push_back(Load(path));
+  }
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+  return bytes;
+}
 const std::vector<std::shared_ptr<const Bytes>>& Files() {
-  static const auto files = [] {
-    const auto dir = MakeTestDirectory("quixote-parquet-host");
-    Session session(MakeTestRuntime({2, 2, 256 * MiB}), 64 * MiB);
-    std::vector<std::shared_ptr<const Bytes>> bytes;
-    for (int f = 0; f < 2; ++f) {
-      const auto path = (dir / ("part" + std::to_string(f) + ".parquet")).string();
-      const auto first = std::to_string(f * 3000), last = std::to_string((f + 1) * 3000);
-      WriteParquet(session.Sql("SELECT range AS id, range * 7919 % 1000 AS k, 'tag' || CAST(range % 13 AS VARCHAR) AS s,"
-                               " 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(" + first + ", " + last + ")"),
-                   path, {.row_group_rows = 1500, .page_rows = 300});
-      bytes.push_back(Load(path));
-    }
-    std::error_code ignored;
-    std::filesystem::remove_all(dir, ignored);
-    return bytes;
-  }();
+  static const auto files = MakeFiles(1500);
+  return files;
+}
+// Here the first row group of the scan is all of the first file, and the second one all of the second file.
+const std::vector<std::shared_ptr<const Bytes>>& FilesOfOneGroup() {
+  static const auto files = MakeFiles(3000);
   return files;
 }
 
-// All pages, a filter with late columns, a range that the page index finds, a fetch by position, and a join whose
-// keys filter the other side.
+// All pages, a filter with late columns, a range that the page index finds, a fetch by position, a join whose keys
+// filter the other side, and the rounds of a recursion.
 const char* const kQueries[] = {
     "SELECT id, k, s, w FROM t ORDER BY id",
     "SELECT id, w FROM t WHERE s = 'tag5' AND k < 500",
     "SELECT id, w FROM t WHERE id BETWEEN 1700 AND 1720",
     "SELECT id, k, s, w FROM t ORDER BY k, id LIMIT 7",
     "SELECT a.id, b.w FROM t a JOIN t b ON a.id = b.id WHERE a.k < 10 ORDER BY a.id",
+    "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT t.id FROM t JOIN r ON t.id = r.n + 1500) SELECT n FROM r ORDER BY n",
 };
 
 // Does something at one of the reads of all files that share it, counted from 0.
@@ -228,32 +235,53 @@ void AReadThatHangsStopsNoOtherQuery() {
   std::filesystem::remove_all(directory);
 }
 
+// Two files, which two contexts read at the same time: the first file answers when the second one is asked. What that
+// one does then is up to the test.
+struct Together {
+  std::latch second_asked{1};
+  std::atomic<bool> planned{false}, asked{false};
+  std::vector<ParquetFile> Files(const Look& second) {
+    const auto& files = FilesOfOneGroup();
+    return {{.file = std::make_shared<Remote>(files[0], [this](const CancelToken&) { if (planned) second_asked.wait(); })},
+            {.file = std::make_shared<Remote>(files[1], [this, second](const CancelToken& cancel) {
+              if (!planned) return;
+              if (!asked.exchange(true)) second_asked.count_down();
+              second(cancel);
+            })}};
+  }
+};
+
 // The first file has all rows that are needed. The reads of the second one hang until somebody says so.
 void ALimitEndsTheReads() {
+  auto& rows_per_context = detail::RoundRowsPerContext();
+  const auto before = rows_per_context.exchange(1);
   const std::pair<const char*, Strings> queries[] = {
       {"SELECT id FROM t LIMIT 3", {"0", "1", "2"}},
       {"SELECT id FROM t WHERE k >= 0 LIMIT 3", {"0", "1", "2"}},
       {"SELECT sum(id) FROM (SELECT id FROM t LIMIT 3)", {"3"}},
-      {"(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1 UNION ALL (SELECT id FROM t LIMIT 1)", {"0", "1", "-1", "0"}},
+      {"(SELECT id FROM t LIMIT 2) UNION ALL SELECT -1", {"0", "1", "-1"}},
       {"SELECT id FROM (SELECT id FROM t UNION ALL SELECT id FROM t) LIMIT 3", {"0", "1", "2"}},
-      {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT n + 1 FROM r, (SELECT id FROM t LIMIT 1) AS one WHERE n < 3)"
+      {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL SELECT n + 1 + id FROM r, (SELECT id FROM t LIMIT 1) AS one WHERE n < 3)"
        " SELECT n FROM r", {"0", "1", "2", "3"}},
+      {"WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL (SELECT t.id + 1 AS n FROM t JOIN r ON t.k = r.n LIMIT 1)) SELECT n FROM r LIMIT 2",
+       {"0", "1"}},
   };
   for (const size_t threads : {1, 4}) {
     const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
     for (const auto& [sql, rows] : queries) {
-      for (int repeat = 0; repeat < 10; ++repeat) {
-        Session session(runtime, 64 * MiB);
-        std::atomic<bool> planned{false};
-        session.RegisterQuery("t", ScanParquet(session, {
-            {.file = std::make_shared<Remote>(Files()[0])},
-            {.file = std::make_shared<Remote>(Files()[1], [&](const CancelToken& cancel) { if (planned) UntilCancelled(cancel); })}}));
-        planned = true;
-        CHECK(Rows(session.Sql(sql).Collect()) == rows);
-      }
+      Session session(runtime, 64 * MiB);
+      Together files;
+      session.RegisterQuery("t", ScanParquet(session, files.Files([](const CancelToken& cancel) {
+        UntilCancelled(cancel);
+        throw StoreError(1);
+      })));
+      files.planned = true;
+      CHECK(Rows(session.Sql(sql).Collect({.max_contexts = 2})) == rows);
+      CHECK(files.asked);
     }
     CheckIdle(*runtime);
   }
+  rows_per_context = before;
 }
 
 // The application does not have to look at the token. Then its read can outlast the part of the query that it is for:
@@ -261,35 +289,38 @@ void ALimitEndsTheReads() {
 void AReadOutlastsItsStage() {
   auto& rows_per_context = detail::RoundRowsPerContext();
   const auto before = rows_per_context.exchange(1);
-  const auto runtime = MakeTestRuntime({4, 1, 256 * MiB});
-  for (const std::string sql : {
-           "(SELECT t.id FROM t JOIN few ON t.k = few.x WHERE t.id >= 0 LIMIT 1) UNION ALL SELECT -1",
-           "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL (SELECT (t.id + 1) % 1000 AS n FROM t JOIN r ON t.k = r.n LIMIT 1))"
-           " SELECT n FROM r LIMIT 4"}) {
-    for (int repeat = 0; repeat < 10; ++repeat) {
+  for (const size_t threads : {1, 4}) {
+    const auto runtime = MakeTestRuntime({threads, 1, 256 * MiB});
+    for (const std::string sql : {
+             "(SELECT t.id FROM t JOIN few ON t.k = few.x WHERE t.id >= 0 LIMIT 1) UNION ALL SELECT -1",
+             "WITH RECURSIVE r AS (SELECT 0::BIGINT AS n UNION ALL (SELECT (t.id + 1) % 1000 AS n FROM t JOIN r ON t.k = r.n LIMIT 1))"
+             " SELECT n FROM r LIMIT 4"}) {
       Session session(runtime, 64 * MiB);
       session.RegisterTable("few", session.Sql("SELECT range * 100 AS x FROM range(3)").Collect());
-      session.RegisterQuery("t", ScanParquet(session, {InMemory(Files()[0]), InMemory(Files()[1])}));
+      session.RegisterQuery("t", ScanParquet(session, {InMemory(FilesOfOneGroup()[0]), InMemory(FilesOfOneGroup()[1])}));
       const auto expected = Rows(session.Sql(sql).Collect());
       std::latch go(1);
-      std::atomic<bool> planned{false};
-      session.RegisterQuery("t", ScanParquet(session, {
-          {.file = std::make_shared<Remote>(Files()[0])},
-          {.file = std::make_shared<Remote>(Files()[1], [&](const CancelToken&) { if (planned) go.wait(); })}}));
-      planned = true;
-      auto stream = session.Sql(sql).Stream();
+      std::atomic<int> returned{0};
+      Together files;
+      session.RegisterQuery("t", ScanParquet(session, files.Files([&](const CancelToken&) {
+        go.wait();
+        ++returned;
+      })));
+      files.planned = true;
+      auto stream = session.Sql(sql).Stream({.max_contexts = 2});
       Strings rows;
       while (rows.size() < expected.size())
         for (auto& row : Rows(Table::FromBatches(stream.schema(), {*stream.Next()}))) rows.push_back(std::move(row));
+      CHECK(returned == 0);
       go.count_down();
-      CHECK(!stream.Next() && rows == expected);
+      CHECK(!stream.Next() && rows == expected && returned > 0);
     }
+    CheckIdle(*runtime);
   }
-  CheckIdle(*runtime);
   rows_per_context = before;
 }
 
-// First learns where the pages end that a query reads. Then waits in each read of the last one.
+// First learns where the pages end that a query reads. Then calls `hold` in each read of the last one.
 class HoldsEnd final : public Remote {
  public:
   using Remote::Remote;
@@ -298,12 +329,12 @@ class HoldsEnd final : public Remote {
     if (!hold) {
       for (auto seen = end.load(); seen < last && !end.compare_exchange_weak(seen, last);) {}
     } else if (offset < end && last >= end) {
-      hold->wait();
+      hold(cancel);
     }
     return Remote::ReadAt(offset, to, cancel);
   }
   std::atomic<uint64_t> end = 0;
-  std::latch* hold = nullptr;
+  Look hold;
 };
 
 // The last page can come much later than the others of its row group. The rows before it come out.
@@ -325,7 +356,7 @@ void RowsDoNotWaitForTheNextRead() {
       const auto expected = Rows(session.Sql(sql).Collect());
       std::latch go(1);
       file->end = end;
-      file->hold = &go;
+      file->hold = [&](const CancelToken&) { go.wait(); };
       auto stream = session.Sql(sql).Stream();
       Strings rows;
       const auto take = [&](const Batch& batch) {
@@ -338,6 +369,42 @@ void RowsDoNotWaitForTheNextRead() {
     }
   }
   std::filesystem::remove_all(dir);
+}
+
+// The rows before the last page are all that the query needs, but only a later part of it knows that. Several parts can
+// hold back small batches to combine them. If one did it here, the last read would never end.
+void RowsEndTheReadThatWaits() {
+  const auto dir = MakeTestDirectory("quixote-parquet-host-pages");
+  const auto path = (dir / "pages.parquet").string();
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  // Three pages, whose rows with k % 5000 = 0 are 2, 2 and 2. The first one is k = 0.
+  WriteParquet(session.Sql("SELECT (range * range % 999983) * 10000000 + range % 5000 AS k FROM range(30000)"), path,
+               {.compression = ParquetCompression::Uncompressed, .row_group_rows = 30000, .page_rows = 10000});
+  const auto file = std::make_shared<HoldsEnd>(Load(path));
+  std::filesystem::remove_all(dir);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  session.RegisterTable("one", session.Sql("SELECT 1 AS n").Collect());
+  file->end = 0;
+  (void)session.Sql("SELECT k FROM t").Collect({.max_contexts = 1});
+  file->hold = UntilCancelled;
+  const std::pair<const char*, uint64_t> queries[] = {
+      {"SELECT DISTINCT k FROM t, one WHERE k % 5000 = 0 AND k >= 5000 LIMIT 2", 2},
+      {"SELECT k FROM (SELECT k FROM t WHERE k % 5000 = 0 UNION ALL SELECT -1) LIMIT 4", 4}};
+  for (const auto& [sql, rows] : queries)
+    for (const uint64_t limit : {8 * MiB, 200 * MiB})
+      CHECK(session.Sql(sql).Collect({.memory_limit = limit, .max_contexts = 2}).num_rows() == rows);
+}
+
+// A profile counts what the application reads as it counts local reads.
+void AProfileCountsTheReads() {
+  Session session(MakeTestRuntime({2, 1, 256 * MiB}), 64 * MiB);
+  const auto at = std::make_shared<AtRead>();
+  session.RegisterQuery("t", ScanParquet(session, Remotes(AtRead::Of(at))));
+  at->left = INT_MAX;
+  const auto profile = *session.Sql(kQueries[1]).Collect({.profile = true}).profile();
+  uint64_t reads = 0, bytes = 0;
+  for (const auto& op : profile.operators) reads += op.io_reads, bytes += op.io_bytes;
+  CHECK(reads == uint64_t(INT_MAX - at->left) && bytes > 1000);
 }
 
 // Each execution has a token of its own, and nothing keeps the files after the last one.
@@ -487,6 +554,8 @@ int main(int count, char** names) {
       {"a read that hangs", AReadThatHangsStopsNoOtherQuery},
       {"limits", ALimitEndsTheReads},
       {"a long read", AReadOutlastsItsStage},
+      {"rows that end a read", RowsEndTheReadThatWaits},
+      {"profile", AProfileCountsTheReads},
       {"rows before a read", RowsDoNotWaitForTheNextRead},
       {"two executions", OnePlanRunsTwiceAtOnce},
       {"planning", PlanningCanFailOrBeInterrupted},

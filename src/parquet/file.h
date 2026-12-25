@@ -47,9 +47,9 @@ class HostFile final : public File {
   HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel);
   // The same file for one execution. Asks the application nothing.
   HostFile(const HostFile& planned, CancelToken cancel)
-      : file_(planned.file_), cancel_(std::move(cancel)), name_(planned.name_), size_(planned.size_) {}
+      : file_(planned.file_), name_(planned.name_), size_(planned.size_), cancel_(std::move(cancel)) {}
   int64_t size() const override { return size_; }
-  std::string_view path() const override { return name_; }
+  std::string_view path() const override { return *name_; }
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> to) const override;
@@ -58,9 +58,9 @@ class HostFile final : public File {
 
  private:
   std::shared_ptr<RandomAccessFile> file_;
-  CancelToken cancel_;
-  std::string name_;
+  std::shared_ptr<const std::string> name_;
   int64_t size_;
+  CancelToken cancel_;
   mutable bool failed_ = false;
 };
 std::shared_ptr<File> OpenFile(const std::string& path);

@@ -306,7 +306,7 @@ class BytesInMemory final : public File {
 }  // namespace
 
 HostFile::HostFile(std::shared_ptr<RandomAccessFile> file, CancelToken cancel)
-    : file_(std::move(file)), cancel_(std::move(cancel)), name_(file_->name()) {
+    : file_(std::move(file)), name_(std::make_shared<const std::string>(file_->name())), cancel_(std::move(cancel)) {
   const auto size = file_->size();
   if (size > INT64_MAX) throw EngineError(ErrorCode::Invalid, "file is too large");
   size_ = static_cast<int64_t>(size);
@@ -318,10 +318,14 @@ void HostFile::Read(int64_t offset, std::span<std::byte> to) const {
   if (to.empty()) return;
   failed_ = true;
   if (cancel_.cancelled()) ThrowCancelled();
-  const auto read = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel_);
+  const auto read = [&] {
+    ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
+    io.bytes = file_->ReadAt(static_cast<uint64_t>(offset), to, cancel_);
+    return io.bytes;
+  }();
   if (cancel_.cancelled()) ThrowCancelled();
   if (read != to.size())
-    throw EngineError(ErrorCode::IO, (name_.empty() ? "a file" : "file '" + name_ + "'") + " of the application gave " + std::to_string(read) +
+    throw EngineError(ErrorCode::IO, (name_->empty() ? "a file" : "file '" + *name_ + "'") + " of the application gave " + std::to_string(read) +
                                          " bytes instead of " + std::to_string(to.size()) + " at offset " + std::to_string(offset));
   failed_ = false;
 }
