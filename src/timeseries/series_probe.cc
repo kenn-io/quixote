@@ -126,6 +126,7 @@ InvokeResult SeriesProbe::Probe(QueryState& query, size_t context, OutputState& 
     if (output.op) phase.rows = range.count;
     result = Compute(range, *local, query);
   }
+  SpentRows::Keep(*batch, *budget_);  // Until the result is out: later ones wait for it.
   batch.reset();
 
   lock.lock();

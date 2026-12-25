@@ -31,6 +31,7 @@ struct Size {
   int batches = 16;
   int64_t rows = 100, keys = 10;
   bool texts = false;  // For the keys.
+  bool only_keys = false;  // Whether nobody is told when the other column goes. That can be much earlier.
 };
 const Schema kSchema{{{"i", Type::Int64, false, {}}, {"k", Type::Int64, false, {}}}, {}};
 // With texts for keys, a join replaces the keys of its build side by copies.
@@ -50,8 +51,8 @@ class ForeignRows final : public BatchSource {
     const auto rows = size_.rows;
     std::vector<detail::Column> columns;
     for (int c = 0; c < 2; ++c) {
-      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(rows), [release = release_, batch](auto* data) {
-        release(batch);
+      const std::shared_ptr<std::vector<int64_t>> values(new std::vector<int64_t>(rows), [release = c || !size_.only_keys ? release_ : nullptr, batch](auto* data) {
+        if (release) release(batch);
         delete data;
       });
       for (int64_t row = 0; row < rows; ++row) (*values)[row] = c ? (batch * rows + row) % size_.keys : batch * rows + row;
@@ -210,7 +211,7 @@ int main(int argc, char** argv) {
     if (!only.empty() && only != statement) continue;
     for (const auto& on : {runtime, spilling}) for (const bool texts : {false, true}) for (const uint64_t limit : {1 << 20, 32 << 20}) {
       if (statement == "ASOF" && limit < (32 << 20)) continue;  // It keeps all rows in memory.
-      const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts};
+      const Size size{.batches = 48, .rows = 330, .keys = 5000, .texts = texts, .only_keys = true};
       if (argc > 2) std::cerr << statement << (on == spilling ? ", can spill" : "") << (texts ? ", texts" : "") << ", " << (limit >> 20) << " MiB\n";
       for (const std::string side : {"t", "u"}) Waits(on, statement, side, limit, size);
       WaitsForTheResult(on, statement, limit, size);
