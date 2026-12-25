@@ -123,3 +123,27 @@ def test_spilling_goes_on_when_the_bound_drops_nothing(tmp_path):
             result = session.sql(f"SELECT id FROM t ORDER BY k LIMIT {limit}").collect(memory_limit=4 << 20, profile=True)
             assert ids(result) == stable(values, False, False)[:limit]
             assert result.profile.total_spilled_bytes > 0
+
+
+@pytest.mark.parametrize("values", [1, 17])
+def test_memory_depends_on_the_limit_among_equal_keys(values):
+    """Only their place in the input tells these rows apart. An index of all rows would take 6 MiB or more."""
+    rows = 200_000
+    table = pa.table({"k": [i % values for i in range(rows)], "id": range(rows)})
+    expected = [i for k in range(values) for i in range(k, rows, values)][: HEAP + 1]
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.Table.from_batches(table.to_batches(max_chunksize=BATCH)))
+        result = session.sql(f"SELECT id FROM t ORDER BY k LIMIT {HEAP + 1}").collect(memory_limit=2 << 20)
+        assert ids(result) == expected
+
+
+def test_a_bound_needs_no_memory_for_other_columns():
+    """The first search for a bound picks row 2,306 of these, whose text is larger than the memory limit. No such row is
+    in the result, and the sort only refers to the texts of a table."""
+    rows = 5 * BATCH
+    large = "x" * (3 << 20)
+    table = pa.table({"k": range(rows), "id": range(rows), "s": [large if 2300 <= i < 2312 else "s" for i in range(rows)]})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", pa.Table.from_batches(table.to_batches(max_chunksize=BATCH)))
+        result = session.sql(f"SELECT id, s FROM t ORDER BY k LIMIT {HEAP + 1}").collect(memory_limit=2 << 20)
+        assert ids(result) == list(range(HEAP + 1))

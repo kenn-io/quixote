@@ -303,6 +303,11 @@ bool WithIntegers(Type type, const Column& column, Work&& work) {
   return true;
 }
 
+// Whether a stored value of a column can be equal to `value`. If not, all of them are less, or all are greater. One column
+// can store its decimals in 4, 8 or 16 bytes from batch to batch, so a value from another batch may not fit.
+template <class Lane>
+bool Fits(Int128 value) { return Int128(static_cast<Lane>(value)) == value; }
+
 // The rows of a batch that a heap looks at in one step. A heap may look at the rows in any order, because equal ones
 // are told apart by their place in the input. If the input rises against the order that is asked for, such as the
 // latest rows of a table that grows by time, then from the front each row would replace one in the heap. So the last
@@ -395,7 +400,14 @@ uint64_t NextBefore(const BoundPlan& plan, std::span<const Column> columns, uint
         const auto* data = incoming.values.data() + incoming.offset * sizeof(Lane);
         const auto* valid = incoming.validity.size() ? reinterpret_cast<const uint8_t*>(incoming.validity.data()) : nullptr;
         const bool has_threshold = Valid(limit, bound_row);
-        const auto threshold = has_threshold ? static_cast<Lane>(Value(type, limit, bound_row)) : Lane{};
+        const Int128 exact = has_threshold ? Value(type, limit, bound_row) : 0;
+        if (!Fits<Lane>(exact)) {
+          // Either every value wins or none does, and nulls as ever.
+          const bool wins = key.descending ? exact < 0 : exact > 0;
+          while (row < end && !(!valid || bits::GetBit(valid, incoming.offset + row) ? wins : key.nulls_first)) ++row;
+          return;
+        }
+        const auto threshold = static_cast<Lane>(exact);
         const auto value = [&](uint64_t at) {
           Lane loaded;
           std::memcpy(&loaded, data + at * sizeof(Lane), sizeof(loaded));
@@ -437,32 +449,34 @@ uint64_t NextBefore(const BoundPlan& plan, std::span<const Column> columns, uint
   return row;
 }
 
-// How many rows of a batch sort before the bound, whatever their place in the input. If not `exact`, integers are
-// compared by the first key alone. That needs no branch, and leaves out the rows that tie on it.
-uint64_t CountBefore(const BoundPlan& plan, const Batch& batch, std::span<const Column> bound, uint64_t bound_row, bool exact) {
+// How many rows of a batch sort before the bound by the first key alone, which needs no branch for integers. Null if the
+// key has another type or the bound is null.
+std::optional<uint64_t> CountByFirstKey(const BoundPlan& plan, const Batch& batch, std::span<const Column> bound) {
   const auto& key = plan.order.front();
   const auto type = plan.schema.fields[key.column].type;
-  const auto columns = Columns(batch);
-  const auto& column = columns[key.column];
+  const auto& column = Columns(batch)[key.column];
+  if (!Valid(bound[key.column], 0)) return {};
   const auto rows = batch.num_rows();
   uint64_t count = 0;
-  if (!exact && Valid(bound[key.column], bound_row) && WithIntegers(type, column, [&]<class Lane>() {
-        const auto threshold = static_cast<Lane>(Value(type, bound[key.column], bound_row));
-        const auto* data = column.values.data() + column.offset * sizeof(Lane);
-        const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-        const auto add = [&](auto before) {
-          for (uint64_t row = 0; row < rows; ++row) {
-            Lane value;
-            std::memcpy(&value, data + row * sizeof(Lane), sizeof(value));
-            if (!valid) count += before(value);
-            else count += bits::GetBit(valid, column.offset + row) ? before(value) : key.nulls_first;
-          }
-        };
-        if (key.descending) add([&](Lane value) { return value > threshold; });
-        else add([&](Lane value) { return value < threshold; });
-      })) return count;
-  for (uint64_t row = 0; (row = NextBefore(plan, columns, row, rows, bound, bound_row, false)) < rows; ++row) ++count;
-  return count;
+  const bool counted = WithIntegers(type, column, [&]<class Lane>() {
+    const auto exact = Value(type, bound[key.column], 0);
+    const auto* data = column.values.data() + column.offset * sizeof(Lane);
+    const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+    const auto add = [&](auto before) {
+      for (uint64_t row = 0; row < rows; ++row) {
+        Lane value;
+        std::memcpy(&value, data + row * sizeof(Lane), sizeof(value));
+        if (!valid) count += before(value);
+        else count += bits::GetBit(valid, column.offset + row) ? before(value) : key.nulls_first;
+      }
+    };
+    const auto threshold = static_cast<Lane>(exact);
+    const bool wins = key.descending ? exact < 0 : exact > 0;
+    if (!Fits<Lane>(exact)) add([&](Lane) { return wins; });
+    else if (key.descending) add([&](Lane value) { return value > threshold; });
+    else add([&](Lane value) { return value < threshold; });
+  });
+  return counted ? std::optional{count} : std::nullopt;
 }
 
 class SortState {
@@ -585,7 +599,7 @@ class SortState {
           query.Wake();
           return InvokeResult::Ready;
         }
-        if (cut_.bound && !DropAfterBound(*batch)) return InvokeResult::Ready;
+        if (cut_.bound && !DropAfterBound(*batch, batch_ordinal)) return InvokeResult::Ready;
         const auto index = batches_.size();
         cut_.rows += batch->num_rows();
         batches_.push_back(*batch);
@@ -1454,10 +1468,15 @@ class SortState {
   // many as the limit, it looks for a bound: a row with at least that many before it. Neither the bound nor any row after
   // it can be in the result. The scan and the intake drop such rows from then on, and the sort drops those it has if
   // most of them go. So its time and memory depend on the limit more than on the input.
+  struct Bound {
+    explicit Bound(std::pmr::memory_resource* resource) : keys(resource) {}
+    std::pmr::vector<Column> keys;  // One row. Only the columns of the sort keys have it, the others are empty.
+    uint64_t number = 0, row = 0;   // Its place in the input, which decides among rows with equal keys.
+  };
   struct Cut {
     enum class Phase : uint8_t { None, Count, Copy };
     Phase phase = Phase::None;
-    std::optional<Batch> bound, candidate;  // One row each.
+    std::optional<Bound> bound, candidate;
     uint64_t rows = 0, before = 0;  // The rows that the sort has, and those before the candidate.
     uint64_t next = 0, next_if_short = 0;  // How many rows it has when it looks again. Sooner when memory is short.
     size_t batch = 0, kept = 0;     // The next batch of a phase, and how many batches it has kept.
@@ -1472,13 +1491,27 @@ class SortState {
     return state.used.load(std::memory_order_relaxed) >= state.limit / 3;
   }
 
-  // Looks for a candidate in a sample. In most cases a tenth more rows than the limit come before it.
+  // Whether there is a candidate now. In most cases a tenth more rows than the limit come before it.
   bool StartCut() {
     const auto limit = *plan_->row_limit;
     cut_.short_memory = ShortOfMemory();
     if (cut_.short_memory ? cut_.rows / 2 < limit || cut_.rows < cut_.next_if_short
                           : cut_.rows / kCutRows < limit || cut_.rows < cut_.next) return false;
     LookAgainLater();
+    try {
+      cut_.candidate = FindCandidate(limit);
+    } catch (const EngineError& error) {
+      // The sort can do without a bound.
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+    }
+    if (!cut_.candidate) return false;
+    cut_.before = cut_.batch = cut_.kept = 0;
+    cut_.exact = false;
+    cut_.phase = Cut::Phase::Count;
+    return true;
+  }
+
+  std::optional<Bound> FindCandidate(uint64_t limit) {
     std::pmr::vector<SortRow> sample(resource_.get());
     const auto stride = std::max(1.0, double(cut_.rows) / kCutSample);
     uint64_t start = 0;
@@ -1487,22 +1520,41 @@ class SortState {
       for (; next < double(start + batches_[b].num_rows()); next += stride) sample.push_back({b, uint64_t(next) - start});
     const auto share = double(limit) / double(cut_.rows), size = double(sample.size());
     const auto place = size_t(size * share + 3 * std::sqrt(size * share * (1 - share))) + 1;
-    if (place >= sample.size()) return false;
+    if (place >= sample.size()) return {};
     std::ranges::nth_element(sample, sample.begin() + place, [this](SortRow a, SortRow b) { return BeforeWinner(a, b); });
-    const std::array found{sample[place]};
-    cut_.candidate.emplace(GatherRows(budget_, resource_.get(), plan_->schema, batches_, std::span<const SortRow>(found), true));
-    cut_.before = cut_.batch = cut_.kept = 0;
-    cut_.exact = false;
-    cut_.phase = Cut::Phase::Count;
-    return true;
+    const auto [batch, row] = sample[place];
+    if (row > UINT32_MAX) return {};
+    const auto selected = static_cast<uint32_t>(row);
+    Bound found(resource_.get());
+    found.number = batch_numbers_[batch];
+    found.row = row;
+    found.keys.resize(plan_->schema.fields.size());
+    for (const auto& key : plan_->order)
+      found.keys[key.column] = GatherColumn(budget_, plan_->schema.fields[key.column], Columns(batches_[batch])[key.column],
+                                            std::span(&selected, 1), true);
+    return found;
+  }
+
+  // Calls `visit` for each row of a batch that comes before the bound.
+  template <class Visit>
+  void VisitBefore(const Batch& batch, uint64_t number, const Bound& bound, Visit visit) const {
+    const auto columns = Columns(batch);
+    const auto look = [&](uint64_t row, uint64_t end, bool earlier) {
+      while ((row = NextBefore(*plan_, columns, row, end, bound.keys, 0, earlier)) < end) visit(row++);
+    };
+    // Among rows with the keys of the bound, those before it in the input come first.
+    const auto rows = batch.num_rows();
+    const auto earlier = number < bound.number ? rows : number > bound.number ? 0 : std::min(rows, bound.row);
+    look(0, earlier, true);
+    look(earlier, rows, false);
   }
 
   InvokeResult CutStep() {
     ProfileScope phase(output_->op, "Sort.Cut");
     for (uint64_t rows = 0; cut_.batch < batches_.size() && rows < order_rows_; ++cut_.batch) {
       rows += batches_[cut_.batch].num_rows();
-      if (cut_.phase == Cut::Phase::Count) cut_.before += CountBefore(*plan_, batches_[cut_.batch], Columns(*cut_.candidate), 0, cut_.exact);
-      else if (KeepBefore(batches_[cut_.batch], !cut_.short_memory || TakesMemory(batches_[cut_.batch]))) {
+      if (cut_.phase == Cut::Phase::Count) CountBeforeCandidate(batches_[cut_.batch], batch_numbers_[cut_.batch]);
+      else if (KeepBefore(batches_[cut_.batch], batch_numbers_[cut_.batch], !cut_.short_memory || TakesMemory(batches_[cut_.batch]))) {
         const auto index = cut_.kept++;
         if (index < cut_.batch) batches_[index] = std::move(batches_[cut_.batch]);
         batch_numbers_[index] = batch_numbers_[cut_.batch];
@@ -1513,14 +1565,14 @@ class SortState {
     if (cut_.batch < batches_.size()) return InvokeResult::Ready;
     if (cut_.phase == Cut::Phase::Count) {
       if (cut_.before < *plan_->row_limit) {
-        // Too many rows tie with the candidate, on the first key or on all of them, or the sample was misleading.
-        if (plan_->order.size() == 1 || std::exchange(cut_.exact, true)) return EndCut();
+        // Too many rows tie with the candidate on the first key, or the sample was misleading.
+        if (std::exchange(cut_.exact, true)) return EndCut();
         cut_.before = cut_.batch = 0;
         return InvokeResult::Ready;
       }
       cut_.bound.swap(cut_.candidate);
-      // Rows that are equal to the bound cannot be in the result either, wherever they are in the input.
-      if (auto* cutoff = input_->channel->cutoff.get()) PublishCutoff(*cutoff, *plan_, Columns(*cut_.bound), 0, 0);
+      if (auto* cutoff = input_->channel->cutoff.get())
+        PublishCutoff(*cutoff, *plan_, cut_.bound->keys, 0, cut_.bound->number + cut_.bound->row);
       if (cut_.before > (cut_.short_memory ? cut_.rows - cut_.rows / 4 : cut_.rows / kCopyRows)) return EndCut();
       cut_.phase = Cut::Phase::Copy;
       cut_.batch = cut_.rows = 0;
@@ -1533,6 +1585,12 @@ class SortState {
     indexed_batches_ = external_ ? batches_.size() : 0;
     LookAgainLater();
     return EndCut();
+  }
+
+  void CountBeforeCandidate(const Batch& batch, uint64_t number) {
+    const auto count = cut_.exact ? std::nullopt : CountByFirstKey(*plan_, batch, cut_.candidate->keys);
+    if (count) cut_.before += *count;
+    else VisitBefore(batch, number, *cut_.candidate, [&](uint64_t) { ++cut_.before; });
   }
 
   void LookAgainLater() {
@@ -1552,26 +1610,24 @@ class SortState {
     return std::ranges::any_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(*budget_); });
   }
 
-  // Drops the rows of a new batch that do not sort before the bound. False if none are left.
-  bool DropAfterBound(Batch& batch) {
-    // The scan has dropped them. But of a text it only compares the statistics of row groups.
-    if (const auto* cutoff = input_->channel->cutoff.get(); cutoff && !cutoff->is_text()) return true;
-    return KeepBefore(batch, true);
+  // Drops the rows of a new batch that do not come before the bound. False if none are left.
+  bool DropAfterBound(Batch& batch, uint64_t number) {
+    // The scan has dropped them if there is one key. Of more keys it knows the first, and of a text only the statistics.
+    if (const auto* cutoff = input_->channel->cutoff.get(); cutoff && cutoff->only_key && !cutoff->is_text()) return true;
+    return KeepBefore(batch, number, true);
   }
 
-  // Without `copy` the batch stays as it is if any row does.
-  bool KeepBefore(Batch& batch, bool copy) {
+  // Without `copy` the batch stays as it is if any row does. So it does without the memory for a copy.
+  bool KeepBefore(Batch& batch, uint64_t number, bool copy) {
     const auto rows = batch.num_rows();
-    const auto columns = Columns(batch), bound = Columns(*cut_.bound);
-    std::pmr::vector<SortRow> kept(resource_.get());
-    for (uint64_t row = 0; (row = NextBefore(*plan_, columns, row, rows, bound, 0, false)) < rows; ++row) kept.push_back({0, row});
-    if (kept.empty()) return false;
-    if (!copy || kept.size() > rows - rows / 4) return true;
     try {
-      batch = GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1),
-                         std::span<const SortRow>(kept), true);
+      std::pmr::vector<SortRow> kept(resource_.get());
+      VisitBefore(batch, number, *cut_.bound, [&](uint64_t row) { kept.push_back({0, row}); });
+      if (kept.empty()) return false;
+      if (copy && kept.size() <= rows - rows / 4)
+        batch = GatherRows(budget_, resource_.get(), plan_->schema, std::span<const Batch>(&batch, 1),
+                           std::span<const SortRow>(kept), true);
     } catch (const EngineError& error) {
-      // Without room for a copy all rows stay.
       if (error.code() != ErrorCode::ResourceLimit) throw;
     }
     return true;

@@ -1783,6 +1783,78 @@ void LargeLimitWorksInSteps() {
   CHECK(cuts > 100);  // Each looks at no more than three batches.
 }
 
+// Decimals of one column can be stored in 4, 8 or 16 bytes from batch to batch. The best rows so far then come from
+// another width than the next ones, both in a heap and as the bound of a large limit.
+void LimitsOverDecimalsOfMixedWidths(bool misleading) {
+  using namespace quixote::detail;
+  const Schema schema{{{"d", Type::Decimal128(18, 0), true, {}}, {"id", Type::Int64, false, {}}}, {}};
+  // The first search for a bound looks at every third row of three batches of 4,096. If those are `misleading`, far
+  // fewer rows come before the bound than the sample says.
+  const int64_t batch_rows = misleading ? 4096 : 1000, batch_count = misleading ? 4 : 15;
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 32 << 20);
+  std::vector<Batch> batches;
+  std::vector<std::optional<int64_t>> values;
+  for (int64_t b = 0; b < batch_count; ++b) {
+    // Small numbers in 4 bytes. In 8 and 16 bytes they are multiples of 2^32, whose lowest 4 bytes are zero.
+    const size_t kind = (b + misleading) % 3, width = std::array{4, 8, 16}[kind];
+    const int64_t scale = std::array{int64_t{1}, int64_t{1} << 32, int64_t{1000} << 32}[kind];
+    auto numbers = MutableBuffer::Allocate(storage, batch_rows * width);
+    auto valid = MutableBuffer::Allocate(storage, (batch_rows + 7) / 8);
+    std::memset(numbers.data(), 0, numbers.size());
+    std::memset(valid.data(), 0, valid.size());
+    std::vector<Cell> ids;
+    for (int64_t i = 0; i < batch_rows; ++i) {
+      const auto id = b * batch_rows + i;
+      const auto number = id * 7919 % 2001;
+      ids.push_back(id);
+      if (misleading) values.push_back((id % 3 == 1 ? -1 - number : number) * scale);
+      else values.push_back(id % 10 == 3 ? std::nullopt : std::optional{(number - 1000) * scale});
+      if (!values.back()) continue;
+      valid.data()[i / 8] |= std::byte(1U << (i % 8));
+      const Int128 value = *values.back();
+      std::memcpy(numbers.data() + i * width, &value, width);  // Little-endian, so these are its lowest bytes.
+    }
+    const Schema id_schema{{{"id", Type::Int64, false, {}}}, {}};
+    const std::vector<Column> columns{
+        Column(std::move(numbers).Freeze(), std::move(valid).Freeze(), 0, uint8_t(width == 16 ? 0 : width)),
+        Columns(FixtureBatch(id_schema, {ids}))[0]};
+    batches.push_back(MakeSinkBatch(storage, schema, batch_rows, columns));
+  }
+  std::vector<int64_t> order(values.size());
+  for (const bool descending : {false, true}) {
+    std::iota(order.begin(), order.end(), int64_t{0});
+    std::ranges::stable_sort(order, [&](int64_t a, int64_t b) {
+      if (!values[a] || !values[b]) return values[a].has_value() && !values[b];  // Nulls come last.
+      return descending ? *values[a] > *values[b] : *values[a] < *values[b];
+    });
+    for (const size_t contexts : {1, 4}) {
+      for (const uint64_t limit : {3, 700, 2049, 3500}) {
+        auto runtime = MakeTestRuntime({4, 1, 256 << 20});
+        Session session(runtime, 192 << 20);
+        auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+        channel->ordered_output = false;
+        channel->internal_sink = true;
+        channel->max_buffered = batches.size() + 1;
+        for (size_t b = 0; b < batches.size(); ++b) channel->PushBatch(batches[b], b * batch_rows);
+        channel->finished = true;
+        channel->Notify();
+        auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"d", descending, false}}));
+        plan->row_limit = limit;
+        auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, true, contexts);
+        auto query = RuntimeAccess::Start(session, [invoke = std::move(invoke), output](QueryState& state, size_t index) {
+          const auto result = invoke(state, index);
+          std::lock_guard lock(output->mutex);
+          if (!output->table) return result;
+          state.Wake();
+          return InvokeResult::Finished;
+        }, {}, {}, contexts);
+        query->Wait();
+        CHECK(Values(*output->table, 1) == std::vector<Cell>(order.begin(), order.begin() + limit));
+      }
+    }
+  }
+}
+
 void UnorderedOrdinalSortPreservesTies() {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({2, 1, 32 << 20});
@@ -3889,6 +3961,7 @@ int main() {
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
   LargeLimitWorksInSteps();
+  for (const bool misleading : {false, true}) LimitsOverDecimalsOfMixedWidths(misleading);
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);
