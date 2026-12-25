@@ -1932,6 +1932,7 @@ ColumnRange MakeRange(const Chunk& chunk) {
       ReadCodec(static_cast<format::CompressionCodec::type>(chunk.codec)),
       chunk.external, chunk.encrypted, chunk.supported_encodings};
   range.wire_codec = chunk.codec;
+  range.data_pages = chunk.data_pages;
   return range;
 }
 

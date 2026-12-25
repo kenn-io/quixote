@@ -141,6 +141,11 @@ void Compare(const FileMetadata& got, const format::FileMetaData& ref, const std
       if (column.__isset.index_page_offset) offset = std::min(offset, column.index_page_offset);
       CHECK(range.offset == offset && range.length == column.total_compressed_size);
       CHECK(range.values == column.num_values && range.uncompressed_bytes == column.total_uncompressed_size);
+      int64_t data_pages = 0;
+      for (const auto& pages : column.encoding_stats)
+        if (pages.page_type == format::PageType::DATA_PAGE || pages.page_type == format::PageType::DATA_PAGE_V2)
+          data_pages += std::max(pages.count, 0);
+      CHECK(range.data_pages == data_pages);
       CHECK(range.external == !chunk.file_path.empty());
       const bool indexed = chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length;
       if (indexed) {
