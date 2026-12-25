@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,13 +14,18 @@ struct HostTableFunction {
   TableFunction function;
 };
 
+// The arguments of a call, one for each parameter. Nothing stands for one that the call left out, and
+// that is not the same as NULL.
+using TableFunctionArguments = std::vector<std::optional<Value>>;
+
 struct TableFunctionCallData {
   std::vector<std::string> names;  // of the parameters
   std::vector<Value> arguments;
+  std::vector<bool> given;
 };
 
 struct TableFunctionAccess {
   // Calls the host.
-  static Query Bind(const BindContext& context, const TableFunction& function, std::vector<Value> arguments);
+  static Query Bind(const BindContext& context, const TableFunction& function, const TableFunctionArguments& arguments);
 };
 }  // namespace quixote::detail

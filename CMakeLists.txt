@@ -90,7 +90,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
+  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
@@ -1052,6 +1052,10 @@ if(BUILD_TESTING)
     target_compile_definitions(sql_test PRIVATE QUIXOTE_TEST_PARQUET=1)
   endif()
   add_test(NAME sql COMMAND sql_test)
+  add_executable(sql_merge_test tests/native/sql_merge_test.cc)
+  target_include_directories(sql_merge_test PRIVATE src tests/support)
+  target_link_libraries(sql_merge_test PRIVATE Quixote::core)
+  add_test(NAME sql_merge COMMAND sql_merge_test)
   set_tests_properties(sql PROPERTIES LABELS core TIMEOUT 30 PROCESSORS 4)
   add_executable(sql_recursive_test tests/native/sql_recursive_test.cc)
   target_include_directories(sql_recursive_test PRIVATE src tests/support)
