@@ -66,7 +66,7 @@ int main() {
     std::vector<Cell> values;
     for (int64_t i = 0; i < 5000; ++i) values.push_back(i * i % 1009);
     auto runtime = Runtime::Make({1, 1, 32 << 20});
-    Session session(runtime);
+    Session session(runtime, 16 << 20);
     const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
     const auto levels = dir / "levels.parquet";
     const auto fails = [&](ParquetCompression codec, int level) {
