@@ -1098,13 +1098,13 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
           else if (dense_merge_) result = MergeDenseRange(query, lock);
 #endif
-          else result = FinishGroups(lock);
+          else result = FinishGroups(query, lock);
           // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
           if (finished_) query.Wake();
           return result;
         }
-        Finish();
+        Finish(query);
         if (!finished_) return InvokeResult::OutputBlocked;
       }
       if (finished_) {
@@ -1649,7 +1649,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         // Imported descriptors must not overlap the scalar output's budget peak.
         work.reset();
         current_.reset();
-        Finish();
+        Finish(query);
         return InvokeResult::Waiting;
       }
     }
@@ -2576,11 +2576,11 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   bool CountsPrefixes(const BoundPlan& groups) const { return prefix_ && &groups == plan_.get(); }
 
   // Finishes `count` groups. Returns nothing if the next stage needs none.
-  std::optional<Batch> FinishRows(const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
+  std::optional<Batch> FinishRows(const QueryState& query, const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
     if (SumPredicate()) return SumPredicate()->Reduce(budget_, resource_.get(), groups, begin, count);
     if (CountsPrefixes(groups.plan))
       return KeepGroups(ReduceTuples(budget_, resource_.get(), *prefix_, groups, begin, count));
-    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count));
+    return KeepGroups(ReduceGroups(budget_, resource_.get(), plan, groups, begin, count, &query));
   }
 
   struct GroupSlice {
@@ -3161,7 +3161,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     {
       // This looks at each group, so not under the lock.
       count = StringBatchRows(target, begin, count, locals_.size());
-      batch = FinishRows(target.plan, target, begin, count);
+      batch = FinishRows(query, target.plan, target, begin, count);
     }
     lock.lock();
     slice.begin += count;
@@ -3589,7 +3589,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     std::exception_ptr refused;
     while (reduced) {
       try {
-        batch = FinishRows(target.plan, target, begin, reduced);
+        batch = FinishRows(query, target.plan, target, begin, reduced);
         break;
       } catch (const EngineError& error) {
         if (error.code() != ErrorCode::ResourceLimit) throw;
@@ -3962,7 +3962,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       if (spill.distinct_replay_op == spill.distinct_runs.size()) {
         if (groups_.empty()) {
-          Finish();
+          Finish(query);
           return finished_ ? InvokeResult::Ready : InvokeResult::OutputBlocked;
         }
         spill.Push(spill.partitions, 1);
@@ -4242,7 +4242,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       std::optional<Batch> batch;
       while (true) {
         try {
-          batch = FinishRows(plan, target, position, n);
+          batch = FinishRows(query, plan, target, position, n);
           break;
         } catch (const EngineError& error) {
           if (error.code() != ErrorCode::ResourceLimit || n <= 1) throw;
@@ -4259,7 +4259,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  InvokeResult FinishGroups(std::unique_lock<std::mutex>& lock) {
+  InvokeResult FinishGroups(QueryState& query, std::unique_lock<std::mutex>& lock) {
     auto& target = *groups_[*merge_target_].state;
     if (!merged_) {
       std::size_t remaining = 32768;
@@ -4322,7 +4322,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 #endif
     if (group_output_ < end) {
       const auto count = OutputBatchRows(target, group_output_, end, 32768, 1);
-      auto batch = FinishRows(target.plan, target, group_output_, count);
+      auto batch = FinishRows(query, target.plan, target, group_output_, count);
       group_output_ += count;
       if (batch) {
         output_->CountOutput(batch->num_rows());
@@ -4342,7 +4342,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
     return InvokeResult::Ready;
   }
 
-  void Finish() {
+  void Finish(QueryState& query) {
     ProfileScope phase(output_->op);
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return;
@@ -4373,7 +4373,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage);
+      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage, &query);
       output_->CountOutput(batch.num_rows());
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
