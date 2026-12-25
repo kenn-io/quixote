@@ -212,6 +212,50 @@ void BoundedMemoryWorkBeforeFault(bool empty, bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// CASE and COALESCE read bitmaps that start at any bit, in buffers without a byte to spare.
+void ChoicesInBlocks() {
+  using detail::Op;
+  const auto bit = [](const std::vector<uint8_t>& bits, uint64_t i) { return bits[i / 8] >> (i % 8) & 1; };
+  detail::BoundExpr column{Op::Column, Type::Int64, true}, flag{Op::Column, Type::Boolean, true};
+  detail::BoundExpr conditional{Op::IfElse, Type::Int64, true}, coalesce{Op::Coalesce, Type::Int64, true};
+  conditional.left = std::make_shared<detail::BoundExpr>(flag);
+  conditional.right = conditional.otherwise = coalesce.left = coalesce.right = std::make_shared<detail::BoundExpr>(column);
+  for (const uint64_t rows : {1, 7, 8, 9, 63, 64, 65, 127, 129, 255, 256, 257, 300, 513}) {
+    for (const uint64_t offset : {0, 1, 7, 13}) {
+      const auto total = offset + rows;
+      std::vector<int64_t> a(total), b(total);
+      std::vector<uint8_t> valid_a((total + 7) / 8), valid_b = valid_a, take = valid_a, known = valid_a, errors((rows + 7) / 8);
+      for (uint64_t i = 0; i < total; ++i) a[i] = static_cast<int64_t>(i), b[i] = -a[i] - 1;
+      const auto fill = [](std::vector<uint8_t>& bits, unsigned seed) { for (auto& byte : bits) byte = static_cast<uint8_t>(seed = seed * 75 + 74); };
+      fill(valid_a, 1), fill(valid_b, 2), fill(take, 3), fill(known, 4), fill(errors, 5);
+      const auto bytes = [](const auto& values) { return reinterpret_cast<const std::byte*>(values.data()); };
+      detail::Vector left{detail::Vector::Integers, bytes(a), valid_a.data(), offset}, right{detail::Vector::Integers, bytes(b), valid_b.data(), offset};
+      right.errors = errors.data();
+      const detail::Vector condition{detail::Vector::Bitmap, bytes(take), known.data(), offset};
+      std::vector<uint32_t> odd;
+      for (uint32_t i = 1; i < rows; i += 2) odd.push_back(i);
+      for (const bool all : {true, false}) {
+        const auto selection = all ? detail::Selection{} : detail::Selection{odd};
+        for (const auto* expr : {&conditional, &coalesce}) {
+          const bool decide = expr == &conditional;
+          detail::KernelScratch::Slot out(std::pmr::new_delete_resource());
+          detail::Vector result;
+          CHECK(decide ? detail::EvaluateChoice(*expr, condition, left, right, rows, selection, out, result)
+                       : detail::EvaluateChoice(*expr, left, right, {}, rows, selection, out, result));
+          for (uint64_t i = all ? 0 : 1; i < rows; i += all ? 1 : 2) {
+            const auto at = offset + i;
+            const bool first = decide ? bit(take, at) && bit(known, at) : bit(valid_a, at);
+            const bool failed = !first && bit(errors, i), valid = bit(first ? valid_a : valid_b, at);
+            CHECK((result.errors && bits::GetBit(result.errors, i)) == failed);
+            CHECK(detail::IsValid(result, i) == (valid || failed));
+            if (valid && !failed) CHECK(detail::ReadLane(result, i) == (first ? a[at] : b[at]));
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void LiteralQueries() {
@@ -3512,6 +3556,7 @@ void BuiltTextKeepsStringsUntilCleared() {
 
 int main() {
   try {
+    ChoicesInBlocks();
     BuiltTextKeepsStringsUntilCleared();
     TraceIdIgnoresHostLocale();
     FusedIntegerProfile();
