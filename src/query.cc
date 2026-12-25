@@ -218,6 +218,7 @@ class UnionThreads {
     CheckStack();
     if (!parts_left_) return {};
     --parts_left_;
+    if (input.set_op && CanStopEarly(plan)) return {};
     Work out{};
     if (input.table) {
       const auto bytes = TextBytes(*input.table);
@@ -253,6 +254,15 @@ class UnionThreads {
   }
 
  private:
+  // A limit without a sort or a grouping below it can end the query before the later arms run.
+  static bool CanStopEarly(const BoundPlan& plan) {
+    bool early = false;  // as the lowest step that decides it says
+    for (auto stage = &plan; stage; stage = stage->upstream.get()) {
+      if (stage->aggregate || !stage->order.empty()) early = false;
+      else if (stage->row_limit) early = true;
+    }
+    return early;
+  }
   static uint64_t Busy(const Work& work) {
     constexpr uint64_t kPiece = 4096;  // which one thread takes at a time
     return std::max(work.rows / kPiece + (work.rows % kPiece != 0), work.texts);

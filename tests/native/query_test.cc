@@ -1384,6 +1384,11 @@ void QueriesOverFewRowsTakeFewThreads() {
   CHECK(above(large_arms) == std::vector<size_t>(6, 30));
   // A large arm beside many small ones: the fewer changes, the more threads.
   CHECK(contexts(million.UnionAll(few), up_to_30) == 30 && contexts(million.UnionAll(arms(few, 8)), up_to_30) == 16);
+  // With a limit, the first arm can be the only one that runs, so nothing is known about the changes. A sort, or a group,
+  // needs the rows of all arms.
+  const auto mixed = million.UnionAll(arms(few, 8));
+  CHECK(contexts(mixed.Limit(1), up_to_30) == 30 && contexts(counted(mixed.Limit(1)), up_to_30) == 30);
+  CHECK(contexts(mixed.Sort({{"x"}}).Limit(1), up_to_30) < 30 && contexts(counted(mixed).Limit(1), up_to_30) < 30);
 
   // Nobody knows what a row costs in these: a function that goes row by row, a window, a join, in an arm or above.
   // They keep the threads that they have without this rule, one for each arm if there are enough.
