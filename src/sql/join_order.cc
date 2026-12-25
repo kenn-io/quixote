@@ -692,6 +692,8 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         double rows = 0.0;
         double base_rows = 0.0;
         double cost = std::numeric_limits<double>::infinity();
+        size_t guesses = 0;  // How many equalities of these joins have an effect that nobody knows,
+        size_t early = 0;    // and the sum of this over all of the joins.
         bool has_parquet_probe = false;
       };
       std::vector<DpEntry> dp(num_masks);
@@ -742,14 +744,23 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         }
         const double step_cost = ComputeJoinStepCost(P.rows, P.has_parquet_probe, B.rows, out_rows);
         const double total_cost = SafeAdd(SafeAdd(P.cost, B.cost), step_cost);
+        // The values of a key without statistics count as unique. Then one equality looks as good as four, but
+        // it can give many more rows. So between equal costs, the joins that compare more of these come first.
+        const size_t guesses = P.guesses + B.guesses + std::ranges::count_if(key_ndvs, [&](const auto& ndvs) {
+          return ndvs.first.value_or(P.base_rows) >= P.base_rows && ndvs.second.value_or(B.base_rows) >= B.base_rows;
+        });
+        const size_t early = P.early + B.early + guesses;
         auto& dst = dp[probe_l | build_l];
-        if (!dst.valid || total_cost < dst.cost) {
+        const bool tie = std::abs(total_cost - dst.cost) <= 1e-9 * total_cost;
+        if (!dst.valid || (tie ? early > dst.early : total_cost < dst.cost)) {
           dst.valid = true;
           dst.left_local = probe_l;
           dst.right_local = build_l;
           dst.rows = out_rows;
           dst.base_rows = est.base_rows;
           dst.cost = total_cost;
+          dst.guesses = guesses;
+          dst.early = early;
           dst.has_parquet_probe = P.has_parquet_probe;
         }
       };
