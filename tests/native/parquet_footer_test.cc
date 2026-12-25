@@ -696,6 +696,22 @@ void EveryCheckIsMade() {
   CHECK(Refusal({file.begin(), file.begin() + 11}).find("too short") != std::string::npos);
 }
 
+// Offsets and lengths are checked when a column is read. Until then they can be anything.
+void OffsetsCanBeAnything(const std::vector<std::byte>& file) {
+  auto ref = Reference(file);
+  CHECK(ref);
+  struct Case { int64_t dictionary, data, length, dictionary_bytes; };
+  for (const auto& [dictionary, data, length, bytes] :
+       {Case{4, 40, 100, 36}, Case{4, 40, 10, 10}, Case{4, 40, -5, 0}, Case{40, 4, 100, 0}, Case{0, INT64_MAX, INT64_MAX, INT64_MAX},
+        Case{INT64_MIN, INT64_MAX, 100, 0}, Case{INT64_MAX, INT64_MIN, 100, 0}}) {
+    auto& column = ref->row_groups[0].columns[0].meta_data;
+    column.__set_dictionary_page_offset(dictionary);
+    column.data_page_offset = data;
+    column.total_compressed_size = length;
+    CHECK(Read(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})).groups[0].Column(0).dictionary_bytes == bytes);
+  }
+}
+
 // Integers of one to ten bytes, read and passed over, against the generated writer. The
 // reader loads eight bytes at once, also when the integer is the last value.
 void IntegersOfEveryLength() {
@@ -934,6 +950,7 @@ int main(int argc, char** argv) {
   PiecesAreOfUse(groups);
   WrongGuessesEndSoon(groups);
   OddFilesCostLittle(groups);
+  OffsetsCanBeAnything(groups);
   FieldOrderDoesNotChangeTheResult(groups);
   ColumnCountMustFitTheSchema(groups);
   LongNamesAreNotCopiedForEachLeaf(groups);
