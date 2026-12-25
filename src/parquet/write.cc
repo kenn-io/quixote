@@ -796,9 +796,8 @@ class ColumnEncoder {
     return encoding;
   }
 
-  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression) {
-    if (compression == ParquetCompression::Uncompressed) return page.size();
-    return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
+  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression, Bytes& output) {
+    return std::min(page.size(), compressor_.Encode(compression, page, output).size());
   }
 
   // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
@@ -812,14 +811,20 @@ class ColumnEncoder {
     const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
     bool use = false;
     try {
-      Bytes deltas(raw_.get_allocator());
+      // The comparison must not make the write fail, also not after it has succeeded. How large a buffer gets that has to
+      // grow depends on what it held before, and on the standard library. So the comparison has its own ones, which are
+      // gone before the page needs memory, and those of the page grow as if nothing had been compared.
+      Bytes deltas(raw_.get_allocator()), trial(raw_.get_allocator());
       use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
       if (use && compression != ParquetCompression::Uncompressed) {
         const auto share = double(deltas.size()) / raw_.size();
         const auto few = std::min<size_t>(raw_.size(), 4096);
-        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression)) / few;
+        trial.reserve(few + few / 4);  // Enough for each codec.
+        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression, trial)) / few;
         if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
-          use = worth(CompressedSize(deltas, compression), CompressedSize(raw_, compression));
+          const auto coded = CompressedSize(deltas, compression, trial);
+          Bytes(trial.get_allocator()).swap(trial);
+          use = worth(coded, CompressedSize(raw_, compression, encoded_));
           use_deltas_ = use;
           delta_share_ = share;
           plain_sample_ = sample;
@@ -831,8 +836,8 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
-      // Buffers for a small sample are in the way of those for the whole page, which it needs now.
-      Bytes(encoded_.get_allocator()).swap(encoded_);
+      // What the codec keeps from a small sample is in the way of what it needs for the whole page now. But encoded_ stays,
+      // also if it is from a larger column: a new one grows in steps, with the old one beside it, and can need more.
       compressor_.Release();
     }
     if (!use_deltas_) use_deltas_ = use;
@@ -960,7 +965,7 @@ class Writer final : public QuerySink {
          std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
       : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
         file_(std::move(file)), options_(options),
-        groups_{Group(resource_.get()), Group(resource_.get())},
+        groups_{Group(resource_.get()), Group(resource_.get())}, spent_(resource_.get()),
         group_rows_(resource_.get()), summaries_(resource_.get()), bounds_(resource_.get()),
         encoders_(EncoderCount(preparations), resource_.get()) {}
 
@@ -1090,13 +1095,15 @@ class Writer final : public QuerySink {
             ProfileSlot::Add(op->op.row_groups_total, 1);
           }
           group_rows_.push_back(group.rows);
-          group.slices.clear();
+          spent_.swap(group.slices);
           group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
         }
       } else return InvokeResult::Waiting;
     }
+    // The next column can need the memory of these batches.
+    std::erase_if(spent_, [&](const Slice& slice) { return !IsForeign(slice.batch, *query.budget()); });
     const bool last = chunk->final;
     auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
@@ -1121,7 +1128,11 @@ class Writer final : public QuerySink {
     // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
     if (last) query.StartPublish(index, std::move(write));
     else query.StartIO(index, std::move(write));
-    query.Wake(); return InvokeResult::Waiting;
+    query.Wake();
+    // The last reference to a batch of the application can call its release function, which can wait for whatever the
+    // query still has to do. So it goes without the lock, and when the others can go on without this context.
+    spent_.clear();
+    return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
  private:
@@ -1201,6 +1212,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<WriteFile> file_;
   ParquetWriteOptions options_;
   std::array<Group, 2> groups_;
+  std::pmr::vector<Slice> spent_;  // Of the last group, for the context that writes. The next one gets its room back.
   std::pmr::vector<int64_t> group_rows_;
   std::pmr::vector<ColumnSummary> summaries_;
   std::pmr::string bounds_;
