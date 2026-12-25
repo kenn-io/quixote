@@ -161,7 +161,8 @@ def test_a_long_text_now_and_then_costs_few_batches(threads):
     with make_runtime(cpu_threads=threads, io_threads=1) as runtime:
         got = run(runtime, "SELECT repeat('a', n) AS x FROM t", "256 MiB", t=pa.Table.from_batches([long, short] * turns))
     assert sum(batch.num_rows for batch in got) == turns * (1 + many)
-    assert len(got) < 7 * turns
+    # Some 3 to 7 for each turn, as the threads happen to run. Without learning, it would be 11 and more.
+    assert len(got) < 10 * turns
 
 
 def filtered(runtime, query, data, limit):
