@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-#include "sql/planner_internal.h"
+#include "sql/rewrite.h"
 #include "sql/cardinality.h"
 #include "sql/join_order.h"
 #include "batch.h"
 #include "expression.h"
 #include "memory.h"
+#include "nested.h"
 #include "query.h"
 #include "runtime.h"
 #include "scan_predicate.h"
@@ -116,6 +117,30 @@ Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<
     return detail::Column{std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), 4};
   });
   return Table::FromBatches(std::move(schema), {std::move(batch)});
+}
+
+Table TableOfLiterals(Schema schema, std::span<const std::vector<Expr>> rows, uint64_t memory_limit, size_t batch_rows,
+                      size_t batch_text) {
+  const auto node = [&](size_t r, size_t c) -> const detail::ExprNode& { return detail::ExprAccess::Get(rows[r][c]); };
+  for (size_t c = 0; c < schema.fields.size(); ++c)
+    for (size_t r = 0; r < rows.size() && !schema.fields[c].nullable; ++r)
+      schema.fields[c].nullable = node(r, c).op == detail::Op::TypedNull;
+  const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), memory_limit);
+  std::vector<Batch> batches;
+  for (size_t begin = 0, end = 0; begin < rows.size(); begin = end) {
+    for (size_t text = 0; end < rows.size() && end - begin < batch_rows; ++end) {
+      for (size_t c = 0; c < schema.fields.size(); ++c) text += node(end, c).name.size();
+      if (text > batch_text && end > begin) break;
+    }
+    batches.push_back(detail::BuildBatch(budget, schema, end - begin, [&](size_t c) {
+      const auto& type = schema.fields[c].type;
+      return detail::PackCells(budget, type, end - begin, [&](size_t i) -> detail::CellValue {
+        const auto& value = node(begin + i, c);
+        return {value.op == detail::Op::Literal, type.id() == TypeId::Decimal128 ? value.decimal : value.value, value.name, {}};
+      });
+    }));
+  }
+  return Table::FromBatches(std::move(schema), std::move(batches));
 }
 
 std::string TooManyNames(size_t names, size_t columns) {
@@ -337,6 +362,11 @@ std::vector<std::string> ExtractFilePaths(PlannerState& st, const TableRefAst& r
   return expanded;
 }
 
+bool IsLiteralOf(const Expr& expr, const Type& type) {
+  const auto& node = detail::ExprAccess::Get(expr);
+  return (node.op == detail::Op::Literal || node.op == detail::Op::TypedNull) && node.type == type;
+}
+
 Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& rows,
                     Position pos, std::string qualifier,
                     const std::vector<std::string>* col_aliases = nullptr,
@@ -413,21 +443,48 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
                         std::move(col_untyped_params)});
   }
 
+  // Rows of literals that follow each other become one table. Every other row is a branch of a union, and the
+  // scheduler looks through all branches for each step.
   std::vector<Query> parts;
-  for (size_t r = 0; r < bound_rows.size(); ++r) {
-    std::vector<Expr> proj;
-    proj.reserve(ncols);
-    for (size_t c = 0; c < ncols; ++c) {
-      if (unified[c]) {
-        auto cv = CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos);
-        proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
-      } else {
-        auto cv = DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
-        proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
+  const auto add_row = [&](std::vector<Expr> row) {
+    for (size_t c = 0; c < ncols; ++c) row[c] = row[c].Alias(phys_names[c]);
+    parts.push_back(one_row.Select(std::move(row)));
+  };
+  const auto memory_limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(st.session), {});
+  std::vector<std::vector<Expr>> literals;
+  const auto add_literals = [&] {
+    const auto run = std::exchange(literals, {});
+    if (run.size() > 1) {
+      Schema schema;
+      for (size_t c = 0; c < ncols; ++c) schema.fields.push_back({phys_names[c], out_cols[c].type, false, {}});
+      try {
+        parts.push_back(st.session.FromTable(TableOfLiterals(std::move(schema), run, memory_limit)));
+        return;
+      } catch (const EngineError& error) {
+        // A query that reads one row after the other can do with less memory than all of them take.
+        if (error.code() != ErrorCode::ResourceLimit) throw;
       }
     }
-    parts.push_back(one_row.Select(std::move(proj)));
+    std::ranges::for_each(run, add_row);
+  };
+  for (size_t r = 0; r < bound_rows.size(); ++r) {
+    std::vector<Expr> row;
+    row.reserve(ncols);
+    bool literal = true;
+    for (size_t c = 0; c < ncols; ++c) {
+      auto value = unified[c] ? CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos)
+                              : DefaultUntypedNull(st, std::move(bound_rows[r][c]), Type::Int32);
+      row.push_back(FoldConstantVal(st, std::move(value)).expr);
+      literal = literal && IsLiteralOf(row.back(), out_cols[c].type);
+    }
+    if (literal) {
+      literals.push_back(std::move(row));
+    } else {
+      add_literals();
+      add_row(std::move(row));
+    }
   }
+  add_literals();
   return {detail::UnionAllInOrder(parts), std::move(out_cols)};
 }
 
@@ -518,7 +575,7 @@ namespace {
 struct ActiveLookup {
   const Session* session;
   const detail::HostName* name;
-  const std::vector<Value>* arguments;
+  const detail::TableFunctionArguments* arguments;
   const TableFunction* function;
   const ActiveLookup* outer;
 };
@@ -530,7 +587,7 @@ thread_local const ActiveLookup* active_lookup = nullptr;
 // cycle.
 template <class Ask>
 const detail::StoredCatalogObject& AnswerOfHost(PlannerState& st, const detail::HostName& name,
-                                              const std::vector<Value>& arguments, const TableFunction* function,
+                                              const detail::TableFunctionArguments& arguments, const TableFunction* function,
                                               const std::string& shown, Position pos, const Ask& ask) {
   if (const auto known = st.statement.host_tables.find(name); known != st.statement.host_tables.end())
     for (const auto& answer : known->second)
@@ -566,7 +623,7 @@ const detail::StoredCatalogObject& LookUpHostTable(PlannerState& st, const Table
 Relation CallTableFunction(PlannerState& st, const std::string& name, const TableFunction& function, const TableRefAst& ref) {
   if (!st.allow_temp_in_view)
     Fail(ref.pos, "persistent view cannot use table function '" + name + "'; use CREATE TEMP VIEW");
-  const auto arguments = TableFunctionArguments(st, name, function, ref);
+  const auto arguments = ArgumentsOfCall(st, name, function, ref);
   if (!arguments) {
     if (st.ends_at_unknown) throw UnboundTableParam{};
     Fail(ref.pos, "table function '" + name + "' needs a value for each parameter of the statement in its arguments");
@@ -1621,7 +1678,7 @@ std::vector<std::optional<WaitingConditions>> OpenOuterJoins(PlannerState& st, s
   name += written(ref.name);
   std::string message = "unknown table function: " + name;
   // Up to 0.5.1, main.t(x, y) was the table main.t with other names for its columns.
-  if (!ref.func_args.empty() && std::ranges::all_of(ref.func_args, [](const ExprAst& arg) {
+  if (!ref.func_args.empty() && ref.arg_names.empty() && std::ranges::all_of(ref.func_args, [](const ExprAst& arg) {
         return arg.kind == ExprKind::Column && arg.qualifier.empty();
       })) {
     message += "; to name the columns of a table, write " + name + " AS " + written(ref.name) + "(";
@@ -1638,6 +1695,15 @@ void CheckTableFunctionSchema(PlannerState& st, const TableRefAst& ref) {
   };
   const auto& own = *st.catalog.main_catalog;
   if (!is(ref.schema, own.default_schema()) || !is(ref.catalog, own.default_catalog())) FailUnknownTableFunction(st, ref);
+}
+
+// Only functions of the host have names for their arguments. No other call may ignore one.
+void RefuseArgumentNames(PlannerState& st, const TableRefAst& ref) {
+  if (ref.arg_names.empty()) return;
+  const auto fn = detail::FoldAscii(ref.name);
+  if (fn != "range" && fn != "generate_series" && !(fn.starts_with("read_") && KnownFileFormat(fn.substr(5))))
+    FailUnknownTableFunction(st, ref);
+  Fail(ref.arg_names.back().pos, "table function '" + fn + "' takes its arguments by position only", ErrorCode::NotImplemented);
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
@@ -1676,13 +1742,12 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
     }
     case TableRefKind::TableFunc: {
       CheckTableFunctionSchema(st, ref);
-      if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto fn = detail::FoldAscii(ref.name);
+      if (const auto host = FindTableFunction(st, fn)) return CallTableFunction(st, host->name, host->function, ref);
+      RefuseArgumentNames(st, ref);
+      if (auto series = PlanSeries(st, ref)) return std::move(*series);
       const auto format = fn.starts_with("read_") ? fn.substr(5) : std::string();
-      if (!KnownFileFormat(format)) {
-        if (const auto host = FindTableFunction(st, fn)) return CallTableFunction(st, host->name, host->function, ref);
-        FailUnknownTableFunction(st, ref);
-      }
+      if (!KnownFileFormat(format)) FailUnknownTableFunction(st, ref);
       const auto hooks = FormatHooks(st, format, ref.pos);
       Query q = ScanFiles(st, hooks, format, ExtractFilePaths(st, ref, format));
       std::vector<ColumnRef> cols;
@@ -4382,18 +4447,12 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
   });
 }
 
-// Resolves a DDL target to (catalog, schema). Unknown catalogs and schemas fail
-// before any mutation; schema "temp" selects the temporary catalog.
-struct DdlTarget {
-  std::shared_ptr<detail::DatabaseCatalog> db;
-  std::string schema;
-  bool temporary;
-};
-
 [[noreturn]] void RefuseWrite(const detail::SessionCatalog& cat, const std::string& catalog, Position pos) {
   Fail(pos, (cat.Snapshot().FindHost(catalog) ? "catalog is read-only: " : "unknown catalog: ") + catalog);
 }
 
+// Resolves a DDL target to (catalog, schema). Unknown catalogs and schemas fail
+// before any mutation; schema "temp" selects the temporary catalog.
 DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
                            bool temporary, Position pos) {
   const auto folded_catalog = detail::FoldAscii(catalog);
@@ -4414,7 +4473,6 @@ DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string&
 
 // --- INSERT ---------------------------------------------------------------
 
-// A SQL CAST of `value` to a column's type, so INSERT converts values exactly as CAST does.
 ExprAst CastTo(ExprAst value, const Type& type, Position pos) {
   ExprAst cast;
   cast.kind = ExprKind::Cast;
@@ -4523,15 +4581,6 @@ Table WithSchema(const Table& table, const Schema& schema) {
   return Table::FromBatches(schema, std::move(batches));
 }
 
-struct StoredTable {
-  DdlTarget target;
-  Table table;           // the version this statement reads
-  uint64_t version = 0;  // its catalog version, checked when a rewrite publishes
-};
-
-// The stored table an INSERT, UPDATE or DELETE names. Unqualified names resolve as
-// queries do: a temporary table shadows a main one. It is the one in the snapshot of the statement, which
-// its subqueries read too.
 StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
                                const std::string& catalog, const std::string& schema, const std::string& name,
                                std::string_view verb, Position pos) {
@@ -4542,6 +4591,28 @@ StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::
   const auto* stored = std::get_if<detail::TableCatalogEntry>(&object->payload);
   if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
   return {std::move(target), stored->table, object->version};
+}
+
+void PublishRewrite(detail::SessionCatalog& cat, const StoredTable& stored, const std::string& name, Table rows,
+                    const std::function<bool()>& cancelled, Position pos) {
+  using Status = detail::DatabaseCatalog::RewriteStatus;
+  switch (cat.Rewrite(*stored.target.db, stored.target.schema, name, stored.version, std::move(rows), cancelled)) {
+    case Status::Ok: return;
+    case Status::Cancelled: detail::ThrowCancelled();
+    case Status::Changed: Fail(pos, "table " + name + " changed while it was being rewritten; run the statement again");
+  }
+}
+
+size_t StoredColumn(const Schema& schema, const std::string& name, std::vector<bool>& taken, std::string_view verb,
+                    Position pos) {
+  const auto folded = detail::FoldAscii(name);
+  const auto field = std::ranges::find(schema.fields, folded, [](const Field& f) { return detail::FoldAscii(f.name); });
+  const auto place = static_cast<size_t>(field - schema.fields.begin());
+  if (field == schema.fields.end()) Fail(pos, "unknown column in " + std::string(verb) + ": " + name);
+  if (taken[place])
+    Fail(pos, std::string("column ") + (verb == "UPDATE" ? "assigned" : "listed") + " twice in " + std::string(verb) + ": " + name);
+  taken[place] = true;
+  return place;
 }
 
 ExprAst ColumnRef(const std::string& name, Position pos) {
@@ -4661,12 +4732,9 @@ PreparedRewrite PrepareRewrite(const detail::SessionCatalog& cat, const detail::
     return out;
   }
   std::vector<const ExprAst*> value_of(schema.fields.size(), nullptr);
+  std::vector<bool> assigned(schema.fields.size());
   for (const auto& [column, value] : up->assignments) {
-    const auto folded = detail::FoldAscii(column);
-    size_t i = 0;
-    while (i < schema.fields.size() && detail::FoldAscii(schema.fields[i].name) != folded) ++i;
-    if (i == schema.fields.size()) Fail(pos, "unknown column in UPDATE: " + column);
-    if (value_of[i]) Fail(pos, "column assigned twice in UPDATE: " + column);
+    const auto i = StoredColumn(schema, column, assigned, "UPDATE", pos);
     // An aggregate or window would change how many rows the rewrite produces.
     if (ContainsAggregate(value) || ContainsWindow(value))
       Fail(value.pos, "UPDATE values cannot use aggregate or window functions; use a scalar subquery");
@@ -4768,14 +4836,9 @@ PreparedInsert PrepareInsert(const detail::SessionCatalog& cat, PlannerState& st
     for (size_t i = 0; i < source_of.size(); ++i) source_of[i] = i;
   } else {
     source_count = ins.columns.size();
-    for (size_t j = 0; j < ins.columns.size(); ++j) {
-      const auto folded = detail::FoldAscii(ins.columns[j]);
-      size_t i = 0;
-      while (i < schema.fields.size() && detail::FoldAscii(schema.fields[i].name) != folded) ++i;
-      if (i == schema.fields.size()) Fail(ins.pos, "unknown column in INSERT: " + ins.columns[j]);
-      if (source_of[i]) Fail(ins.pos, "column listed twice in INSERT: " + ins.columns[j]);
-      source_of[i] = j;
-    }
+    std::vector<bool> listed(schema.fields.size());
+    for (size_t j = 0; j < ins.columns.size(); ++j)
+      source_of[StoredColumn(schema, ins.columns[j], listed, "INSERT", ins.pos)] = j;
   }
   // Checked first so a count mismatch is reported as such, not as an alias error. VALUES
   // rows and star-free select lists give their width without planning, so their values
@@ -4951,6 +5014,52 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     query_runs = false;
     return table;
   };
+  const auto build = [&](size_t count, StatementRunner::MakeBatch make, uint64_t taken) -> std::vector<Batch> {
+    check_cancelled();
+    const auto binding = detail::RuntimeAccess::Bind(session);
+    detail::RuntimeAccess::CheckExternal(binding);  // or nothing here could wait for the job
+    if (!count) return {};
+    struct Job {
+      StatementRunner::MakeBatch make;
+      std::vector<std::optional<Batch>> batches;
+      std::atomic<size_t> next{0}, made{0};
+    };
+    const auto job = std::make_shared<Job>();
+    job->make = std::move(make);
+    job->batches.resize(count);
+    const auto threads = detail::RuntimeAccess::CpuCapacity(binding);
+    const auto limit = detail::RuntimeAccess::MemoryLimit(binding, options.memory_limit);
+    const auto running = detail::RuntimeAccess::Start(
+        binding, [job](detail::QueryState& query, size_t) {
+          const auto i = job->next.fetch_add(1);
+          if (i >= job->batches.size()) return detail::InvokeResult::Finished;
+          job->batches[i] = job->make(query.budget(), i);
+          // All of them count in the memory limit until the last one is there, as in a query that collects.
+          if (job->made.fetch_add(1) + 1 == job->batches.size())
+            for (const auto& batch : job->batches) query.TransferOutput(*batch);
+          return detail::InvokeResult::Ready;
+        }, limit - std::min(taken, limit - 1), {},
+        std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})));
+    // `make` can use what is on the stack of the caller, so nothing may still run after an exception.
+    struct Drain {
+      detail::QueryState& query;
+      ~Drain() {
+        query.Cancel();
+        try { query.Wait(); } catch (...) {}
+      }
+    };
+    {
+      const Drain drain{*running};
+      query_runs = true;
+      const auto on_cancel = active.token().OnCancel([running] { running->Cancel(); });
+      if (cancelled()) running->Cancel();
+      running->Wait();
+      query_runs = false;
+    }
+    std::vector<Batch> made;
+    for (auto& batch : job->batches) made.push_back(std::move(*batch));
+    return made;
+  };
   check_cancelled();
   if (std::holds_alternative<QueryAst>(stmt.body) ||
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
@@ -5085,14 +5194,35 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     } else if (rows->num_rows() != read.num_rows()) {
       throw EngineError(ErrorCode::Internal, "UPDATE changed the number of rows in " + table_name);
     }
-    using Status = detail::DatabaseCatalog::RewriteStatus;
-    switch (cat->Rewrite(*prepared.stored.target.db, prepared.stored.target.schema, table_name, prepared.stored.version,
-                         std::move(*rows), cancelled)) {
-      case Status::Ok: break;
-      case Status::Cancelled: detail::ThrowCancelled();
-      case Status::Changed:
-        Fail(pos, "table " + table_name + " changed while it was being rewritten; run the statement again");
+    PublishRewrite(*cat, prepared.stored, table_name, std::move(*rows), cancelled, pos);
+    return {std::nullopt, affected};
+  }
+
+  if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) {
+    auto statement = std::make_optional<StatementState>(active, statement_time_us);
+    const PreparedMerge prepared = PrepareMerge(*cat, statement->catalog, *merge);
+    const StatementRunner run{[&](const Query& q) { return collect(q, options); }, build};
+    const Table& read = prepared.stored.table;
+    std::optional<Table> rows;
+    int64_t affected = 0;
+    auto planned = [&] {
+      PlannerState st{session, *statement, tables, params};
+      st.table_resolver = active_resolver;
+      st.rewrite_source = session.FromTable(prepared.places ? WithPlaces(read, run) : read);
+      return PlanMerge(st, *merge, prepared);
+    }();
+    statement.reset();
+    if (!planned) return {std::nullopt, 0};
+    try {
+      const TableChanges changes{run.collect(*planned), prepared.columns, prepared.updated};
+      planned.reset();  // it has the places of all rows
+      affected = static_cast<int64_t>(changes.rows.num_rows());
+      rows = ApplyChanges(read, changes, run);
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Cancelled) throw;
+      throw EngineError(e.code(), "MERGE INTO " + merge->name + ": " + e.what());
     }
+    PublishRewrite(*cat, prepared.stored, merge->name, std::move(*rows), cancelled, merge->pos);
     return {std::nullopt, affected};
   }
 
@@ -5284,10 +5414,13 @@ void CollectUnboundTableConstraints(PlannerState& st, const TableRefAst& ref) {
     case TableRefKind::TableFunc: {
       CheckTableFunctionSchema(st, ref);
       const auto fn = detail::FoldAscii(ref.name);
+      if (const auto host = FindTableFunction(st, fn)) {
+        (void)ArgumentsOfCall(st, host->name, host->function, ref);
+        break;
+      }
+      RefuseArgumentNames(st, ref);
       if (fn.starts_with("read_") && KnownFileFormat(fn.substr(5))) {
         for (const auto& arg : ref.func_args) RecordParquetParamExpr(st, arg);
-      } else if (const auto host = FindTableFunction(st, fn)) {
-        (void)TableFunctionArguments(st, host->name, host->function, ref);
       } else {
         (void)PlanSeries(st, ref);  // Needs no other table, and gives its parameters their types.
       }
@@ -5356,6 +5489,17 @@ void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& st
   } else if (const auto* up = std::get_if<UpdateAst>(&stmt.body)) {
     for (const auto& a : up->assignments) CollectUnboundExprConstraints(st, a.second);
     if (up->where) CollectUnboundExprConstraints(st, *up->where, Type::Boolean);
+  } else if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) {
+    CollectUnboundTableConstraints(st, *merge->source);
+    CollectUnboundExprConstraints(st, merge->on, Type::Boolean);
+    const auto prepared = PrepareMerge(*detail::CatalogAccess::Get(st.session), st.statement.catalog, *merge);
+    const auto& schema = prepared.stored.table.schema();
+    for (const auto& c : merge->clauses) {
+      if (c.condition) CollectUnboundExprConstraints(st, *c.condition, Type::Boolean);
+      const auto values = ValuesOf(c, schema);
+      for (size_t i = 0; i < values.size(); ++i)
+        if (values[i]) CollectUnboundExprConstraints(st, *values[i], schema.fields[i].type);
+    }
   } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
     if (cp->query) CollectUnboundQueryConstraints(st, *cp->query);
   } else if (const auto* desc = std::get_if<DescribeAst>(&stmt.body)) {
@@ -5405,6 +5549,11 @@ InferencePassResult RunInferencePass(StatementState& statement, const Session& s
       number_state.rewrite_source = session.FromTable(prepared.stored.table);
       st.rewrite_source = PlanQuery(number_state, prepared.numbered).query;  // planned, not run
       (void)PlanQuery(st, prepared.rows);
+    } else if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) {
+      const auto prepared = PrepareMerge(*detail::CatalogAccess::Get(session), statement.catalog, *merge);
+      const auto& schema = prepared.stored.table.schema();
+      st.rewrite_source = session.FromTable(Table::FromBatches(prepared.places ? SchemaWithPlaces(schema) : schema, {}));
+      (void)PlanMerge(st, *merge, prepared);
     } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
       (void)PlanQuery(st, *cp->query);
     } else if (const auto* desc = std::get_if<DescribeAst>(&stmt.body)) {
