@@ -5007,7 +5007,7 @@ static SqlExecutionResult ExecuteOne(const detail::ActiveStatement* script, Sess
   }, [&] {
     // A query says itself whether it was cancelled before it failed. Any other error can have come from the
     // cancel, for example because Close() has dropped a catalog.
-    if (!query_runs) statement.Check();
+    if (!query_runs) statement.Finish();
   });
 }
 
