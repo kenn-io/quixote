@@ -5,8 +5,9 @@
 #include "stack_guard.h"
 #include "window.h"
 #include <algorithm>
-#include <map>
 #include <optional>
+#include <ranges>
+#include <unordered_map>
 #include <utility>
 
 namespace quixote::detail {
@@ -51,64 +52,77 @@ class Pusher {
   JoinChild Run(const JoinChild& part) { return Place(part, {}).part; }
 
  private:
+  // What a stage does with the conditions from above.
+  struct Step {
+    std::shared_ptr<const BoundPlan> stage;
+    std::vector<size_t> place;  // Where each of them is in `below`, or SIZE_MAX if it stops here.
+    Conditions below;           // Those that hold for the rows that the stage reads, and then its own.
+    size_t from_above;
+  };
+
   // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
   // make fail may be skipped, so that a query fails with and without the copies.
-  Placed Place(const JoinChild& part, const Conditions& conditions) {
+  Placed Place(const JoinChild& part, Conditions conditions) {
     CheckStack();
-    if (!conditions.empty()) return PlaceNew(part, conditions);
-    // Parts that several readers compute again are one part here.
-    const auto key = std::pair<const void*, const void*>{part.input.get(), part.plan.get()};
-    if (const auto known = done_.find(key); known != done_.end()) return {known->second.second, {}};
-    auto placed = PlaceNew(part, conditions);
-    done_.emplace(key, std::pair{part, placed.part});  // The part keeps its addresses from being used again.
+    std::vector<Step> steps;
+    for (auto stage = part.plan; stage; stage = stage->upstream) {
+      Step step{stage, std::vector<size_t>(conditions.size(), SIZE_MAX), {}, 0};
+      for (size_t i = 0; i < conditions.size() && (i || LetsThrough(*stage)); ++i) {
+        if (auto condition = Below(*stage, conditions[i])) {
+          step.place[i] = step.below.size();
+          step.below.push_back(std::move(*condition));
+        }
+      }
+      step.from_above = step.below.size();
+      // One that runs further down runs before the conditions here.
+      const bool deeper = CanSkip(stage->predicates);
+      if (deeper && Computes(*stage))
+        for (const auto& predicate : stage->predicates) AddConjuncts(predicate, step.below);
+      conditions = deeper ? step.below : Conditions{};
+      steps.push_back(std::move(step));
+    }
+    auto placed = PlaceInInput(part.input, conditions);
+    for (const auto& step : std::views::reverse(steps)) AddCopies(step, placed);
     return placed;
   }
 
-  Placed PlaceNew(const JoinChild& part, const Conditions& conditions) {
-    const auto& stage = *part.plan;
-    Conditions below;
-    std::vector<size_t> place(conditions.size(), SIZE_MAX);  // Where each one is in `below`.
-    for (size_t i = 0; i < conditions.size(); ++i) {
-      if (auto condition = Below(stage, conditions[i])) {
-        place[i] = below.size();
-        below.push_back(std::move(*condition));
-      }
-    }
-    const size_t from_above = below.size();
-    const bool computes = !stage.ExtendsRows() && !stage.single_row && !stage.row_limit && stage.order.empty();
-    // One that runs further down runs before these.
-    const bool deeper = CanSkip(stage.predicates);
-    if (computes && deeper)
-      for (const auto& predicate : stage.predicates) AddConjuncts(predicate, below);
-    Placed under;
-    if (stage.upstream) under = Place({part.input, stage.upstream}, deeper ? below : Conditions{});
-    else under = PlaceInInput(part.input, deeper ? below : Conditions{});
-    under.taken.resize(below.size());
-
-    auto predicates = stage.predicates;
-    for (size_t i = 0; i < from_above; ++i) {
-      if (!below[i].below_grouping || under.taken[i] || !computes) continue;
-      under.taken[i] = true;
+  // Adds the copies that did not get any further than this stage. `placed` is the part below it, and with it after.
+  static void AddCopies(const Step& step, Placed& placed) {
+    auto taken = std::move(placed.taken);
+    taken.resize(step.below.size());
+    auto predicates = step.stage->predicates;
+    for (size_t i = 0; i < step.from_above; ++i) {
+      if (!step.below[i].below_grouping || taken[i] || !Computes(*step.stage)) continue;
+      taken[i] = true;
       // The query can say it of both sides of a join, and then it comes twice.
-      const auto& expr = below[i].expr;
+      const auto& expr = step.below[i].expr;
       if (std::ranges::none_of(predicates, [&](const auto& p) { return BoundExprEqual(p, expr); })) predicates.push_back(expr);
     }
-    Placed out{{under.part.input, part.plan}, std::vector<bool>(conditions.size())};
-    for (size_t i = 0; i < conditions.size(); ++i) out.taken[i] = place[i] != SIZE_MAX && under.taken[place[i]];
-    if (predicates.size() == stage.predicates.size() && (!stage.upstream || under.part.plan == stage.upstream)) return out;
-    auto plan = std::make_shared<BoundPlan>(stage);
+    placed.taken.assign(step.place.size(), false);
+    for (size_t i = 0; i < step.place.size(); ++i) placed.taken[i] = step.place[i] != SIZE_MAX && taken[step.place[i]];
+    const auto below = std::exchange(placed.part.plan, step.stage);
+    if (predicates.size() == step.stage->predicates.size() && below == step.stage->upstream) return;
+    auto plan = std::make_shared<BoundPlan>(*step.stage);
     plan->predicates = std::move(predicates);
-    if (stage.upstream) plan->upstream = under.part.plan;
-    out.part.plan = std::move(plan);
-    return out;
+    plan->upstream = below;
+    placed.part.plan = std::move(plan);
+  }
+
+  // Whether the stage tests its conditions on the rows that it reads, and computes with those that pass.
+  static bool Computes(const BoundPlan& stage) {
+    return !stage.ExtendsRows() && !stage.single_row && !stage.row_limit && stage.order.empty();
+  }
+
+  // Whether the stage gives the same for the rows that stay if others are missing, and cannot fail for these.
+  static bool LetsThrough(const BoundPlan& stage) {
+    if (stage.ExtendsRows() || stage.single_row || stage.row_limit) return false;
+    return !stage.order.empty() || (stage.aggregate ? !GroupingCanFail(stage) : CanSkip(stage.values));
   }
 
   // The condition on the rows that the stage reads. None if it says something else there.
   static std::optional<Condition> Below(const BoundPlan& stage, const Condition& condition) {
-    if (stage.ExtendsRows() || stage.single_row || stage.row_limit) return {};
     if (!stage.order.empty()) return condition;
     const bool groups = stage.aggregate || stage.distinct != BoundPlan::Distinct::None;
-    if (stage.aggregate ? GroupingCanFail(stage) : !CanSkip(stage.values)) return {};
     const auto& columns = stage.aggregate ? stage.keys : stage.values;
     auto expr = Over(condition.expr, [&](size_t c) -> std::optional<size_t> {
       // Only a column costs nothing to look at twice. A group of floating-point numbers can have both zeros,
@@ -122,9 +136,13 @@ class Pusher {
   }
 
   Placed PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
+    // Readers that compute a part again, each for itself, have it as one input here.
+    const auto known = conditions.empty() ? done_.find(input.get()) : done_.end();
+    if (known != done_.end()) return {{known->second.second, nullptr}, {}};
     Placed out{{input, nullptr}, std::vector<bool>(conditions.size())};
     if (input->join) PlaceInJoin(*input->join, conditions, out);
     else if (input->set_op) PlaceInSetOperation(*input->set_op, conditions, out);
+    if (conditions.empty()) done_.emplace(input.get(), std::pair{input, out.part.input});  // Keeps the address in use.
     return out;
   }
 
@@ -187,13 +205,15 @@ class Pusher {
 
   // Conditions that hold for every row that a plan gives: those of its stages, and `later` ones for all that matter.
   static std::vector<ExprPtr> Known(const BoundPlan& plan, const Conditions& later) {
+    std::vector<const BoundPlan*> stages;
+    for (const auto* stage = &plan; stage && !stage->ExtendsRows(); stage = stage->upstream.get()) stages.push_back(stage);
     std::vector<ExprPtr> known;
-    if (plan.upstream && !plan.ExtendsRows()) known = Known(*plan.upstream, {});
-    if (plan.order.empty() && !plan.row_limit && !plan.single_row && !plan.ExtendsRows()) {
+    for (const auto* stage : std::views::reverse(stages)) {
+      if (!Computes(*stage)) continue;  // It passes the columns on.
       Conditions own;
-      for (const auto& predicate : plan.predicates) AddConjuncts(predicate, own);
+      for (const auto& predicate : stage->predicates) AddConjuncts(predicate, own);
       for (auto& condition : own) known.push_back(std::move(condition.expr));
-      const auto& columns = plan.aggregate ? plan.keys : plan.values;
+      const auto& columns = stage->aggregate ? stage->keys : stage->values;
       std::vector<ExprPtr> out;
       for (const auto& condition : known) {
         const auto moved = Over(condition, [&](size_t c) -> std::optional<size_t> {
@@ -227,7 +247,7 @@ class Pusher {
 
   static bool Same(const JoinChild& a, const JoinChild& b) { return a.input == b.input && a.plan == b.plan; }
 
-  std::map<std::pair<const void*, const void*>, std::pair<JoinChild, JoinChild>> done_;
+  std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
 };
 }  // namespace
 
