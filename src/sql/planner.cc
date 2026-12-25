@@ -4514,7 +4514,8 @@ Query PlanText(const Session& session, std::string_view text, const std::map<std
 }
 
 [[noreturn]] void RefuseWrite(const detail::SessionCatalog& cat, const std::string& catalog, Position pos) {
-  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "catalog is read-only: " : "unknown catalog: ") + catalog);
+  Fail(pos, (cat.Snapshot().FindHost(catalog) ? "only INSERT can write to a catalog of the application: "
+                                              : "unknown catalog: ") + catalog);
 }
 
 // Resolves a DDL target to (catalog, schema). Unknown catalogs and schemas fail

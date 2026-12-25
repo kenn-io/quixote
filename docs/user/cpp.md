@@ -340,8 +340,8 @@ The program prints `copied=2` and `refused, orders=4`.
   `ResolveTable` with the table as it was at `Begin`, without the new rows.
 - **Cancelling.** `WriteRequest::cancel` also says that the query has failed. An `Insert` that
   waits should then return or throw.
-- **What is missing.** `RETURNING`, `UPDATE`, `DELETE` and `CREATE TABLE` do not work with your
-  tables yet.
+- **What is missing.** `RETURNING`, `UPDATE`, `DELETE`, `MERGE` and `CREATE TABLE` do not work with
+  your tables yet.
 
 ### Cancel a lookup that waits
 
