@@ -203,6 +203,13 @@ void SameAsSum() {
       {"SELECT DISTINCT @(x) > 0 FROM t GROUP BY g"},
       {"SELECT g, rank() OVER (ORDER BY @(x)) FROM t GROUP BY g"},
       {"SELECT @(DISTINCT_X.x) FROM (SELECT DISTINCT x FROM t) DISTINCT_X"},
+      // Without GROUP BY and rows, every other aggregate but count() is null, also for a column that never is.
+      {"SELECT @(x), min(id), any_value(id), any_value(7) IS NULL, first(id ORDER BY g) FROM none"},
+      {"SELECT @(x) FROM t WHERE false HAVING any_value(id) IS NULL"},
+      // The modulo fails for one row, which nothing here looks at.
+      {"SELECT @(r) FILTER (WHERE id > 17), max(CASE WHEN id > 17 THEN r END) FROM (SELECT id, 100 % (id - 17) AS r FROM t)"},
+      {"SELECT CASE WHEN id > 17 THEN r END, @(id) FROM (SELECT id, 100 % (id - 17) AS r FROM t) GROUP BY 1"},
+      {"SELECT @(id), length(list(r) FILTER (WHERE id > 17)) FROM (SELECT id, 100 % (id - 17) AS r FROM t)"},
   };
   for (const auto& [sql, ordered] : statements) {
     const auto expected = Read(f.Run(With(sql, "sum")), ordered);
@@ -343,7 +350,7 @@ void MemoryLimit() {
   // Ten groups fit, and six thousand do not.
   CHECK(f.Run("SELECT id % 10, acme_big(x) FROM t GROUP BY 1").num_rows() == 10);
   const auto error = ErrorOf([&] { (void)f.Run("SELECT id, acme_big(x) FROM t GROUP BY id"); }, ErrorCode::ResourceLimit);
-  CHECK(Has(error, "the states of aggregate function 'acme_big' stay in memory"));
+  CHECK(Has(error, "an aggregate function of the host, here 'acme_big', cannot use temporary files"));
   CHECK(f.runtime->stats().working_live_bytes == 0);
 }
 

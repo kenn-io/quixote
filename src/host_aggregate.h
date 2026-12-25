@@ -18,7 +18,7 @@ struct HostAggregate {
 // have to know about states that only the host can read. This one has a single way.
 struct HostGroupPlan {
   // The keys and the built-in aggregates, over the rows of the step's input. Without GROUP BY there is one
-  // key, a constant.
+  // key, a constant, which is not a column of the result.
   BoundPlan groups;
   bool has_keys = true;
   struct Call {

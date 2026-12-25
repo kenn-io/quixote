@@ -2703,86 +2703,104 @@ Expr ExprAccess::CallAggregate(std::shared_ptr<const HostAggregate> aggregate, s
 
 BoundPlan BindHostGroups(const BoundPlan& input, const std::vector<Expr>& keys, const std::vector<Expr>& aggregates) {
   if (NeedsStage(input)) return BindHostGroups(StageInput(input), keys, aggregates);
-  // The step reads columns alone. A projection in front of it computes them, on all threads. No expression
-  // finds the ones that are added here by a name.
-  auto prepared = input;
-  const auto add = [&](const Expr& expr) {
-    auto binding = Bind(ExprAccess::Get(expr), input, false);
-    std::string name = "_host_" + std::to_string(prepared.values.size());
-    while (std::ranges::find(prepared.schema.fields, name, &Field::name) != prepared.schema.fields.end()) name += "_";
-    prepared.schema.fields.push_back({std::move(name), binding.field.type, binding.field.nullable, {}});
-    prepared.values.push_back(std::move(binding.expr));
-    ++prepared.hidden;
-    return prepared.values.size() - 1;
-  };
-  struct Call {
-    const ExprNode* node;
-    std::vector<size_t> arguments;
-    std::optional<size_t> condition;
-  };
-  std::vector<Call> calls;
+  {
+    auto columns = keys;
+    NestedKeys types;
+    const auto keyed = AddNestedKeys(input, columns, types);
+    if (!types.empty()) return BindNestedValues(BindHostGroups(keyed, columns, aggregates), types);
+  }
   std::vector<Expr> built_in;
   for (const auto& expr : aggregates) {
-    if (!CallsHost(expr)) {
-      if (ContainsDistinct(ExprAccess::Get(expr)))
-        throw EngineError(ErrorCode::NotImplemented,
-                          "an aggregate with DISTINCT is not supported beside a host aggregate function; compute one of "
-                          "them in a subquery");
-      built_in.push_back(expr);
-      continue;
-    }
-    calls.push_back({&ExprAccess::Get(expr), {}, {}});
-    auto& call = calls.back();
-    while (call.node->op == Op::Alias) call.node = call.node->left.get();
-    std::optional<Expr> condition;
-    if (call.node->otherwise) {
-      condition = ExprAccess::Share(call.node->otherwise);
-      call.condition = add(*condition);
-    }
-    for (size_t i = 0; i < call.node->fields.size(); ++i) {
-      auto argument = ExprAccess::Share(call.node->fields[i].second);
-      // An expression that fails for a row outside the FILTER does no harm.
-      if (condition) argument = IfElse(*condition, argument, LitNull(call.node->host->function.arguments[i]));
-      call.arguments.push_back(add(argument));
-    }
+    if (CallsHost(expr)) continue;
+    if (ContainsDistinct(ExprAccess::Get(expr)))
+      throw EngineError(ErrorCode::NotImplemented,
+                        "an aggregate with DISTINCT is not supported beside a host aggregate function; compute one of "
+                        "them in a subquery");
+    built_in.push_back(expr);
   }
-  auto group_keys = keys;
-  if (keys.empty()) group_keys.push_back(ExprAccess::ColumnAt(add(Lit(int64_t{0}))).Alias("_group"));
-  auto source = StageInput(prepared);
-  source.hidden = prepared.hidden;
-  const auto grouped = BindGroupBy(source, group_keys, built_in);
-  // Nested keys and collected values are read by projections above the grouping.
+  // The keys and the built-in aggregates are bound as if they were alone.
+  BoundPlan grouped{{{}, input.schema.metadata}, {}, input.predicates, true};
+  grouped.upstream = input.upstream;
+  if (!keys.empty()) grouped = BindGroupBy(input, keys, built_in);
+  else if (!built_in.empty()) grouped = BindSelect(input, built_in);
+  // Collected values are read by a projection above the grouping.
   std::vector<const BoundPlan*> readers;
   const BoundPlan* groups = &grouped;
   for (; !groups->aggregate; groups = groups->upstream.get()) readers.push_back(groups);
+  if (groups->upstream != input.upstream)
+    throw EngineError(ErrorCode::Internal, "a host grouping reads another input than its built-in aggregates");
 
+  // The step reads columns alone. The projection in front of it computes them, on all threads. It has only what
+  // the step reads: another column of the input may fail for a row that no aggregate looks at.
+  auto source = input;
+  source.values.clear();
+  source.schema.fields.clear();
+  source.hidden = 0;
+  const auto column = [&](const std::shared_ptr<const BoundExpr>& expr) {
+    const auto known = std::ranges::find_if(source.values, [&](const auto& value) { return BoundExprEqual(value, expr); });
+    const auto at = static_cast<size_t>(known - source.values.begin());
+    if (known == source.values.end()) {
+      source.schema.fields.push_back({"_host_" + std::to_string(at), expr->type, expr->nullable, {}});
+      source.values.push_back(expr);
+    }
+    return std::make_shared<const BoundExpr>(BoundExpr{Op::Column, expr->type, expr->nullable, at});
+  };
+  // An operand of a built-in aggregate. The parts of a struct stay apart, as some aggregates read them one by one.
+  const auto operand = [&](const std::shared_ptr<const BoundExpr>& expr) -> std::shared_ptr<const BoundExpr> {
+    if (!expr || expr->op == Op::Literal || expr->op == Op::TypedNull) return expr;
+    if (expr->op != Op::StructPack) return column(expr);
+    auto parts = std::make_shared<BoundExpr>(*expr);
+    for (auto& part : parts->fields) part = column(part);
+    return parts;
+  };
   auto step = std::make_shared<HostGroupPlan>();
   step->has_keys = !keys.empty();
   step->groups = *groups;
   step->groups.upstream = nullptr;
-  auto plan = BindInput(groups->schema);
-  plan.upstream = groups->upstream;
-  const auto append = [](BoundPlan& to, Field field, size_t column) {
-    to.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, column}));
-    to.schema.fields.push_back(std::move(field));
-  };
+  step->groups.predicates.clear();
+  for (auto& key : step->groups.keys) key = column(key);
+  for (auto& value : step->groups.values) {
+    auto reduction = std::make_shared<BoundExpr>(*value);
+    reduction->left = operand(reduction->left);
+    reduction->right = operand(reduction->right);
+    reduction->otherwise = operand(reduction->otherwise);
+    for (auto& field : reduction->fields) field = operand(field);
+    value = std::move(reduction);
+  }
+  if (keys.empty()) {
+    step->groups.keys.push_back(column(Bind(ExprAccess::Get(Lit(int64_t{0})), input, false).expr));
+    step->groups.schema.fields.insert(step->groups.schema.fields.begin(), Field{"_group", Type::Int64, false, {}});
+  }
   std::vector<Field> results;
-  for (const auto& [node, arguments, condition] : calls) {
+  for (const auto& expr : aggregates) {
+    if (!CallsHost(expr)) continue;
+    const auto* node = &ExprAccess::Get(expr);
+    while (node->op == Op::Alias) node = node->left.get();
     step->calls.push_back({node->host, {}});
     auto& call = step->calls.back();
-    const auto column = [&](size_t i) {
-      const auto& field = source.schema.fields[i];
-      return std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, i});
-    };
-    for (const auto i : arguments) {
-      call.arguments.schema.fields.push_back({"arg" + std::to_string(call.arguments.values.size()),
-                                              source.schema.fields[i].type, true, {}});
-      call.arguments.values.push_back(column(i));
+    std::optional<Expr> condition;
+    if (node->otherwise) {
+      condition = ExprAccess::Share(node->otherwise);
+      call.arguments.predicates.push_back(column(Bind(*node->otherwise, input, false).expr));
     }
-    if (condition) call.arguments.predicates.push_back(column(*condition));
+    for (size_t i = 0; i < node->fields.size(); ++i) {
+      const auto& type = node->host->function.arguments[i];
+      auto argument = ExprAccess::Share(node->fields[i].second);
+      // An expression that fails for a row outside the FILTER does no harm.
+      if (condition) argument = IfElse(*condition, argument, LitNull(type));
+      call.arguments.values.push_back(column(Bind(ExprAccess::Get(argument), input, false).expr));
+      call.arguments.schema.fields.push_back({"arg" + std::to_string(i), type, true, {}});
+    }
     results.push_back({"_result_" + std::to_string(results.size()), node->host->function.result, true, {}});
-    append(plan, results.back(), plan.values.size());
   }
+
+  const auto append = [](BoundPlan& to, const Field& field, size_t at) {
+    to.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, at}));
+    to.schema.fields.push_back(field);
+  };
+  auto plan = BindInput(groups->schema);
+  plan.upstream = std::make_shared<BoundPlan>(std::move(source));
+  for (const auto& result : results) append(plan, result, plan.values.size());
   plan.host_groups = std::move(step);
   for (auto reader = readers.rbegin(); reader != readers.rend(); ++reader) {
     auto next = **reader;
@@ -2796,16 +2814,16 @@ BoundPlan BindHostGroups(const BoundPlan& input, const std::vector<Expr>& keys, 
   auto ordered = all;
   ordered.values.clear();
   ordered.schema.fields.clear();
-  const auto take = [&](size_t column, const std::string& name) {
-    ordered.values.push_back(all.values[column]);
-    ordered.schema.fields.push_back(all.schema.fields[column]);
+  const auto take = [&](size_t at, const std::string& name) {
+    ordered.values.push_back(all.values[at]);
+    ordered.schema.fields.push_back(all.schema.fields[at]);
     if (!name.empty()) ordered.schema.fields.back().name = name;
   };
   for (size_t k = 0; k < keys.size(); ++k) take(k, {});
-  size_t next_built_in = group_keys.size(), next_result = all.values.size() - results.size();
+  size_t next_built_in = keys.size(), next_result = all.values.size() - results.size();
   for (const auto& expr : aggregates) {
     const auto& node = ExprAccess::Get(expr);
-    if (CallsHost(expr)) take(next_result++, node.op == Op::Alias ? node.name : ExprAccess::Get(expr).host->name);
+    if (CallsHost(expr)) take(next_result++, node.op == Op::Alias ? node.name : node.host->name);
     else take(next_built_in++, {});
   }
   CheckNames(ordered.schema);

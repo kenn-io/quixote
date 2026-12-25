@@ -30,8 +30,8 @@ class StateMemory final : public std::pmr::memory_resource {
       return resource_.allocate(bytes, alignment);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
-      throw EngineError(error.code(), std::string(error.what()) + "; the states of aggregate function '" + aggregate_ +
-                                          "' stay in memory, so this GROUP BY cannot use temporary files");
+      throw EngineError(error.code(), std::string(error.what()) + "; a GROUP BY with an aggregate function of the host, here '" +
+                                          aggregate_ + "', cannot use temporary files");
     }
   }
   void do_deallocate(void* p, size_t bytes, size_t alignment) override { resource_.deallocate(p, bytes, alignment); }
@@ -137,7 +137,7 @@ class HostGroupStep {
       context.groups.reset();
     }
     for (size_t p = 0; p < piles_.size(); ++p)
-      for (void* state : piles_[p].states) Destroy(piles_, p, state);
+      for (void* state : std::span(piles_[p].states).subspan(piles_[p].next)) Destroy(piles_, p, state);
     whole_.reset();
     sources_.clear();
   }
@@ -195,8 +195,11 @@ class HostGroupStep {
   struct Pile {
     const AnyAggregate* function;
     void** result;    // where the last one goes
-    std::deque<void*> states;
+    // There is room for all states that ever come here, so that putting one back cannot fail.
+    States states;
+    size_t next = 0;  // the first that is still here
     size_t left = 0;  // how many there are, with those that are being merged
+    size_t Waiting() const { return states.size() - next; }
   };
 
   static void Destroy(const std::vector<Pile>& piles, size_t pile, void* state) noexcept {
@@ -327,8 +330,9 @@ class HostGroupStep {
     for (size_t c = 0; c < calls; ++c) {
       whole_->states[c].resize(groups);
       for (size_t g = 0; g < groups; ++g) {
-        piles_.push_back({&whole_->Function(c), &whole_->states[c][g], {}, 0});
+        piles_.push_back({&whole_->Function(c), &whole_->states[c][g], States(&*memory_)});
         auto& pile = piles_.back();
+        pile.states.reserve(2 * sources_.size());
         if (void* first = std::exchange(*pile.result, nullptr)) pile.states.push_back(first);
       }
     }
@@ -348,8 +352,7 @@ class HostGroupStep {
   }
 
   static void TakeResult(Pile& pile) {
-    *pile.result = pile.states.front();
-    pile.states.clear();
+    *pile.result = pile.states[pile.next++];
   }
 
   // Finds out which groups of a source go to each part.
@@ -375,13 +378,10 @@ class HostGroupStep {
         if (parts_claimed_ == parts_) return InvokeResult::Waiting;
         context.number = parts_claimed_++;
       } else {
-        const auto found = std::ranges::find_if(piles_, [](const auto& pile) { return pile.states.size() > 1; });
+        const auto found = std::ranges::find_if(piles_, [](const auto& pile) { return pile.Waiting() > 1; });
         if (found == piles_.end()) return InvokeResult::Waiting;
         context.pile = size_t(found - piles_.begin());
-        for (void*& state : context.pair) {
-          state = found->states.front();
-          found->states.pop_front();
-        }
+        for (void*& state : context.pair) state = found->states[found->next++];
       }
     }
     if (!context.pair[0]) {
@@ -517,7 +517,7 @@ class HostGroupStep {
     const auto budget = query.budget();
     BudgetResource resource(budget);
     const auto own = ReduceGroups(budget, &resource, step_.groups, part.groups, begin, count);
-    std::pmr::vector<Column> columns(Columns(own).begin(), Columns(own).end(), &resource);
+    std::pmr::vector<Column> columns(Columns(own).begin() + (step_.has_keys ? 0 : 1), Columns(own).end(), &resource);
     std::pmr::vector<uint32_t> rows(count, &resource);
     std::iota(rows.begin(), rows.end(), 0U);
     for (size_t c = 0; c < step_.calls.size(); ++c) {
