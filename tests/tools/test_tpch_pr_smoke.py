@@ -2558,6 +2558,23 @@ def test_other_benchmarks_are_asked_to_wait_while_a_pr_waits(tmp_path: Path) -> 
     assert float(go_first.read_text()) <= 12_000, "a dry run asks for nothing"
 
 
+def test_a_poll_that_fails_lets_other_benchmarks_go_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    go_first = tmp_path / "go-first"
+    go_first.write_text(f"{int(time.time()) + 3600}\n")
+
+    class Client:
+        def list_open_prs(self, repo: str) -> list[pr_smoke.PullRequest]:
+            raise pr_smoke.GitHubAPIError(503, "unavailable")
+
+    monkeypatch.setattr(pr_smoke, "_build_github_client", lambda args: Client())
+    with pytest.raises(pr_smoke.GitHubAPIError):
+        pr_smoke.main([
+            "poll", "--repo", "acme/quixote", "--data-dir", str(tmp_path), "--work-dir", str(tmp_path / "work"),
+            "--go-first-file", str(go_first),
+        ])
+    assert float(go_first.read_text()) <= time.time()
+
+
 def test_sandboxed_env_strips_secrets_and_outer_venv(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
     monkeypatch.setenv("QUIXOTE_BENCH_GITHUB_APP_PRIVATE_KEY_FILE", "/secret/key.pem")

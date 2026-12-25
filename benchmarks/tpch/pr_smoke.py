@@ -65,8 +65,9 @@ DEFAULT_COOLDOWN_SECONDS = 1800
 # After a noisy run a PR waits this long at most before its next one.
 MAX_COOLDOWN_SECONDS = 7200
 DEFAULT_PRUNE_CLOSED_SECONDS = 7 * 86400
-# Longer than one run with its wait for the machine. Each tick asks again, so this only ends the request of a dead bot.
-GO_FIRST_SECONDS = 5400
+# Longer than one run with its wait for the machine. The bot asks again before each run, so this only ends the request
+# of a bot that died.
+GO_FIRST_SECONDS = 7200
 DEFAULT_MAX_INFRA_FAILURES = 3
 
 DEFAULT_TOTAL_REGRESSION_PCT = 3.0
@@ -3615,6 +3616,11 @@ def main(argv: list[str] | None = None) -> int:
                 clickbench_query_memory_limit=args.clickbench_query_memory_limit,
                 clickbench_max_spill_bytes=args.clickbench_max_spill_bytes,
             )
+    except BaseException:
+        if args.command == "poll" and not args.dry_run:
+            # No PR can run now. The next tick asks again if one waits.
+            _ask_to_go_first(args.go_first_file, 0)
+        raise
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
     return 0
