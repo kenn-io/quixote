@@ -143,6 +143,24 @@ void RandomChanges() {
   sql::rewrite_piece_rows = 65536;
 }
 
+// One batch in two pieces: a row of the first goes away, and one of the second gets another value.
+void PiecesShareColumns() {
+  sql::rewrite_piece_rows = 3;
+  const Schema schema{{{"place", Type::Int64, true, {}}, {"removed", Type::Boolean, false, {}}, {"v", Type::Int64, true, {}}}, {}};
+  const auto batch = BatchOf(kSchema, {{0, 10, 20}, {1, 11, 21}, {2, 12, 22}, {3, 13, 23}, {4, 14, 24}, {5, 15, 25}, {6, 16, 26}}, 5);
+  const auto table = Table::FromBatches(kSchema, {batch});
+  const sql::TableChanges changes{Table::FromBatches(schema, {BatchOf(schema, {{1, 1, {}}, {4, 0, -1}}, 2)}), {1}, {false, true, false}};
+  const auto next = ApplyChanges(table, changes, OnThisThread());
+  CHECK((RowsOf(next) == std::vector<Row>{{0, 10, 20}, {2, 12, 22}, {3, 13, 23}, {4, -1, 24}, {5, 15, 25}, {6, 16, 26}}));
+  CHECK(next.batches().size() == 3);
+  for (const size_t c : {0, 2}) {
+    CHECK(Storage(next.batches()[1], c) == Storage(batch, c) + 3 * 8);
+    CHECK(Storage(next.batches()[2], c) == Storage(batch, c) + 6 * 8);
+  }
+  CHECK(Storage(next.batches()[2], 1) == Storage(batch, 1) + 6 * 8);
+  sql::rewrite_piece_rows = 65536;
+}
+
 void ChangesThatDoNotFit() {
   sql::TableChanges changes{Table::FromBatches(kSchema, {BatchOf(kSchema, {{1, 1, 1}, {2, 2, 2}})}), {0, 1, 2}, {true, true, true}};
   const auto table = changes.rows;
@@ -267,25 +285,61 @@ void AnEarlyEndChangesNothing() {
   const std::string statement = "MERGE INTO t USING (SELECT k + 2000 AS k FROM t) s ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 0, w = NULL "
                                 "WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1, 1)";
   size_t failures = 0;
-  for (uint64_t limit = 4096; version() == before; limit += limit / 4) {
+  for (uint64_t limit = 4096;; limit += limit / 4) {
     CHECK(limit < uint64_t{1} << 30);
     ExecutionOptions options;
     options.memory_limit = limit;
+    bool done = false;
     const auto result = code([&] {
       CHECK(session.Execute(statement, {}, options).rows_affected == 4000);
+      done = true;
     });
-    if (version() != before) break;
+    if (done) break;
     CHECK(result == ErrorCode::ResourceLimit);
+    CHECK(version() == before);
     ++failures;
   }
   CHECK(failures > 3);
+  CHECK(version() != before);
   CHECK(Stored(session).num_rows() == 6000);
+}
+
+// A source that runs a statement itself, on a thread of the runtime. That is refused before anything starts, since
+// this thread could not wait for it.
+struct Asking final : BatchSource {
+  explicit Asking(Session& session) : session(session) {}
+  const Schema& schema() const override { return schema_; }
+  std::optional<Batch> Next() override {
+    if (!std::exchange(first, false)) return std::nullopt;
+    try {
+      session.Execute("MERGE INTO t USING (VALUES (1)) s(k) ON t.k = s.k WHEN MATCHED THEN DELETE");
+    } catch (const EngineError& error) {
+      refused = std::string(error.what()).find("external thread") != std::string::npos;
+    }
+    return BatchOf(schema_, {{1}});
+  }
+  void RequestCancel() noexcept override {}
+  Session& session;
+  const Schema schema_{{{"k", Type::Int64, false, {}}}, {}};
+  bool first = true, refused = false;
+};
+
+void ASourceCannotRunOne() {
+  auto runtime = MakeTestRuntime({.cpu_threads = 2, .io_threads = 1});
+  Session session(runtime);
+  Store(session, Numbers(4000, 100));
+  const auto source = std::make_shared<Asking>(session);
+  CHECK(session.FromSource(source).Collect().num_rows() == 1);
+  CHECK(source->refused);
+  CHECK(Stored(session).num_rows() == 4000);
 }
 }  // namespace
 
 int main() {
   RandomChanges();
+  PiecesShareColumns();
   ChangesThatDoNotFit();
   StatementsShareStorage();
   AnEarlyEndChangesNothing();
+  ASourceCannotRunOne();
 }

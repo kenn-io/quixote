@@ -201,7 +201,9 @@ clauses:
 - A NULL key matches nothing under `=`, so `WHEN NOT MATCHED` takes its row. Use
   `ON t.id IS NOT DISTINCT FROM s.id` if NULL should match NULL.
 - Conditions and values are only computed for the rows that reach their clause, so
-  a failed cast in another row does not matter.
+  a failed cast in another row does not matter. Subqueries are an exception: one in a
+  condition is computed for all rows, and one that uses no column of the row always
+  runs, as in `UPDATE`.
 - All expressions see the table as it was before the statement, also if the source
   reads the same table.
 

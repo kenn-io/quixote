@@ -4936,23 +4936,26 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   };
   const auto build = [&](size_t count, StatementRunner::MakeBatch make) -> std::vector<Batch> {
     check_cancelled();
+    const auto binding = detail::RuntimeAccess::Bind(session);
+    detail::RuntimeAccess::CheckExternal(binding);  // or nothing here could wait for the job
     if (!count) return {};
     struct Job {
       StatementRunner::MakeBatch make;
       std::vector<std::optional<Batch>> batches;
-      std::atomic<size_t> next{0};
+      std::atomic<size_t> next{0}, made{0};
     };
     const auto job = std::make_shared<Job>();
     job->make = std::move(make);
     job->batches.resize(count);
-    const auto binding = detail::RuntimeAccess::Bind(session);
     const auto threads = detail::RuntimeAccess::CpuCapacity(binding);
     const auto running = detail::RuntimeAccess::Start(
         binding, [job](detail::QueryState& query, size_t) {
           const auto i = job->next.fetch_add(1);
           if (i >= job->batches.size()) return detail::InvokeResult::Finished;
           job->batches[i] = job->make(query.budget(), i);
-          query.TransferOutput(*job->batches[i]);
+          // All of them count in the memory limit until the last one is there, as in a query that collects.
+          if (job->made.fetch_add(1) + 1 == job->batches.size())
+            for (const auto& batch : job->batches) query.TransferOutput(*batch);
           return detail::InvokeResult::Ready;
         }, detail::RuntimeAccess::MemoryLimit(binding, options.memory_limit), {},
         std::max<size_t>(1, std::min({count, threads, options.max_contexts.value_or(threads)})));
@@ -5121,7 +5124,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     const Table& read = prepared.stored.table;
     std::optional<Table> rows;
     int64_t affected = 0;
-    const auto planned = [&] {
+    auto planned = [&] {
       PlannerState st{session, *statement, tables, params};
       st.table_resolver = active_resolver;
       st.rewrite_source = session.FromTable(prepared.places ? WithPlaces(read, run) : read);
@@ -5131,6 +5134,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     if (!planned) return {std::nullopt, 0};
     try {
       const TableChanges changes{run.collect(*planned), prepared.columns, prepared.updated};
+      planned.reset();  // it has the places of all rows
       affected = static_cast<int64_t>(changes.rows.num_rows());
       rows = ApplyChanges(read, changes, run);
     } catch (const EngineError& e) {
@@ -5404,10 +5408,13 @@ void CollectUnboundStatementConstraints(PlannerState& st, const StatementAst& st
   } else if (const auto* merge = std::get_if<MergeAst>(&stmt.body)) {
     CollectUnboundTableConstraints(st, *merge->source);
     CollectUnboundExprConstraints(st, merge->on, Type::Boolean);
+    const auto prepared = PrepareMerge(*detail::CatalogAccess::Get(st.session), st.statement.catalog, *merge);
+    const auto& schema = prepared.stored.table.schema();
     for (const auto& c : merge->clauses) {
       if (c.condition) CollectUnboundExprConstraints(st, *c.condition, Type::Boolean);
-      for (const auto& a : c.assignments) CollectUnboundExprConstraints(st, a.second);
-      for (const auto& v : c.values) CollectUnboundExprConstraints(st, v);
+      const auto values = ValuesOf(c, schema);
+      for (size_t i = 0; i < values.size(); ++i)
+        if (values[i]) CollectUnboundExprConstraints(st, *values[i], schema.fields[i].type);
     }
   } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
     if (cp->query) CollectUnboundQueryConstraints(st, *cp->query);

@@ -85,6 +85,8 @@ struct PreparedMerge {
 };
 PreparedMerge PrepareMerge(const detail::SessionCatalog& cat, const detail::CatalogSnapshot& snapshot,
                            const MergeAst& merge);
+// For each column of the table, the value that a clause gives it, or null.
+std::vector<const ExprAst*> ValuesOf(const MergeClauseAst& clause, const Schema& schema);
 // The rows of TableChanges. PlannerState::rewrite_source is the table, with places if it needs them. Nothing if no
 // clause changes anything.
 std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const PreparedMerge& prepared);

@@ -177,6 +177,12 @@ def test_equal_new_rows_are_all_inserted(cur):
         (JOIN + "WHEN MATCHED THEN UPDATE SET v = sum(s.v)", "aggregate or window"),
         (JOIN + "WHEN MATCHED AND count(*) > 1 THEN DELETE", "aggregate or window"),
         (JOIN + "WHEN NOT MATCHED THEN INSERT (k) VALUES (row_number() OVER ())", "aggregate or window"),
+        # Names of our own are none of the user's.
+        (JOIN + "WHEN MATCHED THEN UPDATE SET v = __qx_place", "__qx_place"),
+        (JOIN + "WHEN MATCHED THEN UPDATE SET k = 9, v = __qx_value0", "__qx_value0"),
+        # With one name for both, a condition could mean either.
+        ("MERGE INTO t USING t ON true WHEN MATCHED THEN DELETE", "alias"),
+        ("MERGE INTO t AS x USING (s AS y JOIN s AS X ON x.k = y.k) ON true WHEN MATCHED THEN DELETE", "alias"),
         ("MERGE INTO nope USING s ON true WHEN MATCHED THEN DELETE", "does not exist: nope"),
         ("MERGE INTO seen USING s ON true WHEN MATCHED THEN DELETE", "not a stored table"),
     ],
@@ -231,6 +237,24 @@ def test_subqueries(cur):
     assert table(cur) == [A, (2, 40, "two"), (None, 30, None), C, (5, 3, "five")]
 
 
+def test_names_like_our_own_and_like_functions(cur):
+    cur.execute("CREATE TABLE odd (__qx_place INTEGER, __qx_value0 INTEGER, \"current_date\" DATE)")
+    cur.execute("INSERT INTO odd VALUES (2, 7, NULL)")
+    cur.execute("MERGE INTO odd USING s ON odd.__qx_place = s.k WHEN MATCHED THEN UPDATE SET __qx_value0 = __qx_value0 + __qx_place "
+                "WHEN NOT MATCHED AND s.k = 5 THEN INSERT VALUES (s.k, 0, current_date)")
+    assert table(cur, "SELECT __qx_place, __qx_value0, \"current_date\" IS NULL FROM odd") == [(2, 9, True), (5, 0, False)]
+
+
+def test_types_of_parameters_beside_an_unknown_file(cur):
+    cur.execute("CREATE TABLE typed (k INTEGER, v BIGINT, d DATE)")
+    cur.adbc_statement.set_sql_query(
+        "MERGE INTO typed t USING read_parquet(?) s ON t.k = s.k WHEN MATCHED AND ? THEN UPDATE SET v = ? "
+        "WHEN NOT MATCHED THEN INSERT (d, k) VALUES (?, ?)")
+    cur.adbc_statement.prepare()
+    handle = cur.adbc_statement.get_parameter_schema()
+    assert pa.Schema._import_from_c(handle.address).types == [pa.string(), pa.bool_(), pa.int64(), pa.date32(), pa.int32()]
+
+
 def test_parameters(cur):
     statement = ("MERGE INTO t USING (SELECT CAST(? AS INTEGER) AS k, CAST(? AS INTEGER) AS v) s ON t.k = s.k AND t.k > ? "
                  "WHEN MATCHED AND t.v <> ? THEN UPDATE SET v = s.v, note = ? "
@@ -273,6 +297,19 @@ def test_a_stream_is_read_once(session):
     session.execute(JOIN + "WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.v) "
                            "WHEN NOT MATCHED BY SOURCE THEN DELETE", tables={"s": source})
     assert sorted(rows_of(session)) == [(3, 30), (4, 31), (5, 50), (6, 51)]
+
+
+# All of the new version counts, although it is made piece by piece.
+def test_the_new_version_has_to_fit_the_memory_limit(session):
+    rows = pa.table({"k": range(4096), "v": ["a" * 256] * 4096})
+    batches = pa.RecordBatchReader.from_batches(rows.schema, rows.to_batches(max_chunksize=512))
+    session.execute("CREATE TABLE t AS SELECT * FROM s", tables={"s": batches})
+    statement = "MERGE INTO t USING (SELECT 1 AS k) s ON t.k % 512 = s.k WHEN MATCHED THEN UPDATE SET v = 'b'"
+    with pytest.raises(qe.ResourceLimitError):
+        session.execute(statement, memory_limit=700_000)
+    assert rows_of(session, "SELECT count(*), count(*) FILTER (WHERE v = 'b') FROM t") == [(4096, 0)]
+    session.execute(statement, memory_limit=4 << 20)
+    assert rows_of(session, "SELECT count(*), count(*) FILTER (WHERE v = 'b') FROM t") == [(4096, 8)]
 
 
 # Even new rows depend on the keys that the table had.

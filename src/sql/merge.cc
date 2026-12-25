@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <ranges>
+#include <utility>
 
 #include "batch.h"
 #include "expression.h"
@@ -93,6 +94,22 @@ class TakenRows {
     items.insert(items.begin(), {{PlaceOf(c), kPlace}, {BooleanLiteral(c.action == Action::Delete, c.pos), "__qx_removed"}});
     return PlanQuery(st_, SelectFrom(PlannedTable(std::move(rows), c.pos), std::move(items), std::nullopt, c.pos)).query;
   }
+  // An expression of a clause with its names settled: each is a column that the clause can see, and none can mean
+  // an output of the SELECT that the expression becomes a part of.
+  ExprAst Settled(const Clause& clause, ExprAst expr) const {
+    if (clause.rows != Rows::Matched) {
+      const auto& seen = clause.rows == Rows::NotMatched ? source_ : target_;
+      const auto& other = clause.rows == Rows::NotMatched ? target_ : source_;
+      ForEachColumn(std::as_const(expr), [&](const ExprAst& column) {
+        if (ScopeHas(seen, column) || !ScopeHas(other, column) || IsCurrentDateOrTimestamp(column)) return;
+        Fail(column.pos, (column.qualifier.empty() ? "" : column.qualifier + ".") + column.text + " has no value in " +
+                             std::string(Written(clause.rows)) + ", where a row of the " +
+                             (clause.rows == Rows::NotMatched ? "source" : "table") + " stands alone");
+      });
+    }
+    SettleOnNames(st_, expr, {{rel_.query, Visible(clause.rows)}}, {0});
+    return expr;
+  }
   // A column of the row in the target.
   ExprAst Old(size_t column, Position pos) const { return PhysicalColumn(target_.at(column).physical, pos); }
 
@@ -118,6 +135,8 @@ class TakenRows {
     Relation source = PlanFromClause(st_, merge_.source.get());
     target_ = target.columns;
     source_ = source.columns;
+    if (std::ranges::find(source_, detail::FoldAscii(merge_.alias), &ColumnRef::folded_qualifier) != source_.end())
+      Fail(merge_.pos, "the table and a table in the source are both called " + merge_.alias + "; give one of them an alias");
 
     TableRefAst join;
     join.kind = TableRefKind::Join;
@@ -157,34 +176,15 @@ class TakenRows {
     return out;
   }
 
-  // Fails for a column of the side that a clause has no row of.
-  void CheckNames(const Clause& clause, const ExprAst& expr) const {
-    if (clause.rows == Rows::Matched) return;
-    const auto& seen = clause.rows == Rows::NotMatched ? source_ : target_;
-    const auto& other = clause.rows == Rows::NotMatched ? target_ : source_;
-    ForEachColumn(expr, [&](const ExprAst& column) {
-      if (ScopeHas(seen, column) || !ScopeHas(other, column)) return;
-      Fail(column.pos, (column.qualifier.empty() ? "" : column.qualifier + ".") + column.text + " has no value in " +
-                           std::string(Written(clause.rows)) + ", where a row of the " +
-                           (clause.rows == Rows::NotMatched ? "source" : "table") + " stands alone");
-    });
-  }
-
   void AddClauses() {
     std::vector<std::vector<std::pair<std::optional<Expr>, Expr>>> choices(3);  // for each kind of rows
     const auto none = LitNull(Type::Int64);
     for (size_t i = 0; i < merge_.clauses.size(); ++i) {
       const auto& clause = merge_.clauses[i];
-      for (const auto& a : clause.assignments) CheckNames(clause, a.second);
-      for (const auto& v : clause.values) CheckNames(clause, v);
       std::optional<Expr> condition;
       if (clause.condition) {
-        CheckNames(clause, *clause.condition);
         RefuseHostCalls(st_, *clause.condition, "the condition of a WHEN clause");
-        // Settle the names first. Later ones can only be those of subqueries.
-        ExprAst settled = *clause.condition;
-        SettleOnNames(st_, settled, {{rel_.query, Visible(clause.rows)}}, {0});
-        settled = DecorrelateScalarSubqueries(st_, rel_, settled);
+        const auto settled = DecorrelateScalarSubqueries(st_, rel_, Settled(clause, *clause.condition));
         auto bound = BindExpr(st_, settled, rel_.columns, nullptr, nullptr, Type::Boolean);
         condition = CoerceTo(st_, std::move(bound), Type::Boolean, settled.pos).expr;
       }
@@ -266,6 +266,16 @@ PreparedMerge PrepareMerge(const detail::SessionCatalog& cat, const detail::Cata
   return out;
 }
 
+std::vector<const ExprAst*> ValuesOf(const Clause& clause, const Schema& schema) {
+  std::vector<const ExprAst*> out(schema.fields.size(), nullptr);
+  std::vector<bool> taken(schema.fields.size());
+  for (const auto& [column, value] : clause.assignments)
+    out[StoredColumn(schema, column, taken, "UPDATE", clause.pos)] = &value;
+  for (size_t v = 0; v < clause.values.size(); ++v)
+    out[clause.columns.empty() ? v : StoredColumn(schema, clause.columns[v], taken, "INSERT", clause.pos)] = &clause.values[v];
+  return out;
+}
+
 std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const PreparedMerge& prepared) {
   const Schema& schema = prepared.stored.table.schema();
   const TakenRows rows(st, merge, prepared.places);
@@ -273,17 +283,12 @@ std::optional<Query> PlanMerge(PlannerState& st, const MergeAst& merge, const Pr
   for (size_t i = 0; i < merge.clauses.size(); ++i) {
     const auto& clause = merge.clauses[i];
     if (clause.action == Action::Nothing) continue;
-    std::vector<const ExprAst*> value_of(schema.fields.size(), nullptr);
-    std::vector<bool> taken(schema.fields.size());
-    for (const auto& [column, value] : clause.assignments)
-      value_of[StoredColumn(schema, column, taken, "UPDATE", clause.pos)] = &value;
-    for (size_t v = 0; v < clause.values.size(); ++v)
-      value_of[clause.columns.empty() ? v : StoredColumn(schema, clause.columns[v], taken, "INSERT", clause.pos)] = &clause.values[v];
+    const auto value_of = ValuesOf(clause, schema);
     std::vector<SelectItemAst> items;
     for (const auto column : prepared.columns) {
       ExprAst value;  // NULL
       value.pos = clause.pos;
-      if (value_of[column]) value = *value_of[column];
+      if (value_of[column]) value = rows.Settled(clause, *value_of[column]);
       else if (clause.action == Action::Update && prepared.updated[column]) value = rows.Old(column, clause.pos);
       items.push_back({CastTo(std::move(value), schema.fields[column].type, clause.pos), ValueName(column)});
     }
