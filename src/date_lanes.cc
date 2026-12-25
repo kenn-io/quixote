@@ -32,7 +32,7 @@ void DaysInMonths(const Days& months, const Days& numbers, uint64_t count, Days&
   DateSteps<Baseline>::InMonths(months, numbers, count, to);
 }
 
-void DaySplitter::Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight, Outside& outside, uint32_t end) const {
+void DaySplitter::Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight, Outside& outside) const {
   uint32_t last = 0;
   if (from.kind == Vector::Integers32) {
     const auto add = [&](uint64_t i, uint64_t row) {
@@ -49,11 +49,11 @@ void DaySplitter::Load(const Vector& from, const LaneRows& rows, Days& days, Lan
       // No day of a type is so far from 1970 that these overflow. The first midnight can be out of range, but not the
       // distance to it.
       const auto day = since_1970 - static_cast<uint64_t>(kLaneDay);
-      days[i] = day < end ? static_cast<uint32_t>(day) : UINT32_MAX;
+      days[i] = day < kLaneDays ? static_cast<uint32_t>(day) : UINT32_MAX;
       last = std::max(last, days[i]);
       ticks[i] = static_cast<int64_t>(static_cast<uint64_t>(ticks[i]) - since_1970 * static_cast<uint64_t>(ticks_));
     }
   }
-  if (last >= end) outside.Collect(days, rows.count, end);
+  if (last >= kLaneDays) outside.Collect(days, rows.count, kLaneDays);
 }
 }  // namespace quixote::detail

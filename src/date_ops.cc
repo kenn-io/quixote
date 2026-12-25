@@ -243,8 +243,7 @@ class DateBlocks {
       case Op::DateDiff: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Day ? DiffDates(rows, to, outside) : DiffTicks(rows, to);
       default: break;
     }
-    // The steps give the right year for the days of 2100, too.
-    left_days_.Load(left_, rows, days_, a_, outside, expr_.op == Op::Year ? kLaneDays + 365 : kLaneDays);
+    left_days_.Load(left_, rows, days_, a_, outside);
     if (outside.All(rows.count)) return true;
     DateParts(Part(), days_, rows.count, others_);
     if (expr_.op == Op::DateTrunc || expr_.op == Op::LastDay) ForAll(rows.count, [&, ticks = left_days_.ticks_per_day()](uint64_t i) { to[i] = (others_[i] + kLaneDay) * ticks; });
@@ -377,6 +376,39 @@ class DateBlocks {
   Days days_, others_, more_;
 };
 
+// From January 1901 through December 2100 the starts of successive years follow a four-year cycle. The omitted leap day
+// in 2100 changes the start of 2101, which is outside this interval.
+constexpr uint32_t kFirstCycleDay = static_cast<uint32_t>(-25202);  // 1901-01-01
+constexpr uint32_t kCycleDays = 47847 + 25202;  // Ends at 2101-01-01, exclusive.
+
+uint32_t CycleYear(uint32_t offset) { return 1901 + (4 * offset + 3) / 1461; }
+
+int64_t YearOf(int64_t days) {
+  if (days >= -25202 && days < 47847) return CycleYear(static_cast<uint32_t>(days) - kFirstCycleDay);
+  return GregorianDate(days).year;
+}
+
+// The years of a DATE column without nulls. This takes less time than the blocks do, also with a few dates far away.
+void YearsOfColumn(const Vector& dates, std::span<int64_t> years) {
+  constexpr size_t kWidth = 16;
+  size_t row = 0;
+  for (; years.size() - row >= kWidth; row += kWidth) {
+    std::array<uint32_t, kWidth> offsets;
+    std::memcpy(offsets.data(), dates.values + (dates.offset + row) * sizeof(uint32_t), sizeof(offsets));
+    uint32_t largest = 0;
+    for (auto& offset : offsets) {
+      offset -= kFirstCycleDay;
+      largest = std::max(largest, offset);
+    }
+    if (largest < kCycleDays) {
+      for (size_t i = 0; i < kWidth; ++i) years[row + i] = CycleYear(offsets[i]);
+    } else {
+      for (size_t i = 0; i < kWidth; ++i) years[row + i] = YearOf(LoadLane<int32_t>(dates, row + i));
+    }
+  }
+  for (; row < years.size(); ++row) years[row] = YearOf(LoadLane<int32_t>(dates, row));
+}
+
 void EvaluateRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t row, LaneStatus& status, int64_t& to) {
   to = 0;
   if (!status.Needs(row)) return;
@@ -397,6 +429,12 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
       return false;
     default: return false;
   }
+  if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity && !left.errors && !selection) {
+    out.values.resize(count);
+    result = {.kind = Vector::Integers, .values = reinterpret_cast<const std::byte*>(out.values.data())};
+    YearsOfColumn(left, out.values);
+    return true;
+  }
   LaneStatus status(left, right, count, expr.op == Op::DateTrunc || expr.op == Op::LastDay || expr.op == Op::DateAddInterval || expr.op == Op::DateDiff, out, result);
   out.values.resize(count);
   result.kind = Vector::Integers;
@@ -411,7 +449,7 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
     auto* const to = rows.selected ? values.data() : out.values.data() + at;
     outside.Clear();
     if (!evaluate(rows, to, outside)) ForAll(rows.count, [&](uint64_t i) { EvaluateRow(expr, left, right, rows[i], status, to[i]); });
-    else if (expr.op == Op::Year && left.kind == Vector::Integers32) for (const auto i : outside.places()) to[i] = GregorianDate(LoadLane<int32_t>(left, rows[i])).year;
+    else if (expr.op == Op::Year && left.kind == Vector::Integers32) for (const auto i : outside.places()) to[i] = YearOf(LoadLane<int32_t>(left, rows[i]));
     else for (const auto i : outside.places()) EvaluateRow(expr, left, right, rows[i], status, to[i]);
     if (rows.selected) ForAll(rows.count, [&](uint64_t i) { out.values[rows.selected[i]] = to[i]; });
   }

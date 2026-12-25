@@ -158,7 +158,7 @@ class DaySplitter {
   int64_t DayOf(int64_t ticks) const { return ticks_ == 1 ? ticks : day_.Floor(ticks); }
   // Loads a block. The places of days before 1900, or from `end` on, are added to `outside`, and the first day stands in
   // for them. A type with more than one tick a day also gets the ticks since midnight, for all days.
-  void Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight, Outside& outside, uint32_t end = kLaneDays) const;
+  void Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight, Outside& outside) const;
 
  private:
   int64_t ticks_;
