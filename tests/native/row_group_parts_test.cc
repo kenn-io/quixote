@@ -37,8 +37,8 @@ enum class Other {
   HoldsThread,  // It keeps one thread, and nothing of it waits.
 };
 
-// Reads the file in order with four contexts that may each read `ahead` bytes ahead.
-Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other kind) {
+// Reads the file in order with contexts that may each read `ahead` bytes ahead.
+Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other kind, size_t contexts) {
   ReadAheadSettings().ahead_bytes = ahead;
   std::atomic<bool> started{false}, done{false};  // Outlive the session, which waits for the other query.
   auto runtime = MakeTestRuntime({threads, 1, 2 * kLimit});
@@ -63,7 +63,7 @@ Outcome Read(const std::string& path, uint64_t ahead, unsigned threads, Other ki
   }
   const auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path),
       RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {}, 10);
-  const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Collect({.max_contexts = 4, .profile = true});
+  const auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Collect({.max_contexts = contexts, .profile = true});
   release.reset();
   if (other) other->Wait();
   const auto profile = result.profile();
@@ -210,19 +210,21 @@ int main() {
                    {.row_group_rows = group_rows, .page_rows = page_rows});
   }
   ReadAheadSettings().query_bytes = 1 << 20;
-  struct Case { uint64_t ahead; unsigned threads; Other other; int64_t parts; std::string file; };
-  for (const auto& [ahead, threads, other, parts, file] : {
+  struct Case { uint64_t ahead; unsigned threads; Other other; int64_t parts; std::string file; size_t contexts = 4; };
+  for (const auto& [ahead, threads, other, parts, file, contexts] : {
            Case{kGroupBytes, 1, Other::None, 0, path},  // One context can hold a row group.
            Case{kGroupBytes - 1, 1, Other::None, 2 * kGroups, path},
            Case{kGroupBytes / 5, 1, Other::None, 5 * kGroups, path},
            Case{1, 1, Other::None, 10 * kGroups, path},  // Not below 10 rows.
            Case{1, 1, Other::None, 0, one_page},         // Each part would read all of it.
+           Case{kGroupBytes / 5, 1, Other::None, 5 * kGroups, path, 3},
+           Case{kGroupBytes / 5, 1, Other::None, 0, path, 2},  // The caller needs the core of the second one.
            Case{kGroupBytes / 5, 1, Other::Waits, 0, path},
            Case{kGroupBytes / 5, 2, Other::HoldsThread, 0, path},
            // The four contexts share a single row group in any case. Else three of them would have no work.
            Case{kGroups * kGroupBytes, 1, Other::None, 4, one_group},
            Case{kGroups * kGroupBytes, 1, Other::Waits, 4, one_group}}) {
-    const auto [read, found] = Read(file, ahead, threads, other);
+    const auto [read, found] = Read(file, ahead, threads, other, contexts);
     CHECK(read == values);
     CHECK(found == parts);
   }

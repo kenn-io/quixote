@@ -811,8 +811,9 @@ class Plan final : public ScanPlan {
   // together may take a third of what the row group takes, if pages are of average size. So one with a page or
   // two for each column stays whole, and so does one that does not tell how many it has. Half would cost a text
   // column with two pages 1.6 times the CPU time for nothing, and a quarter gains less with pages of 1 MiB.
-  uint64_t PartsAhead(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes) const {
-    if (group.rows <= range_rows) return 1;
+  // With two contexts, one reads and the caller keeps the other core busy. Parts were 3 % to 7 % slower then.
+  uint64_t PartsAhead(const RowGroup& group, std::span<const size_t> columns, uint64_t part_bytes, size_t contexts) const {
+    if (group.rows <= range_rows || contexts <= 2) return 1;
     const auto by_bytes = 1 + (DecodedBytes(group, columns) - 1) / part_bytes;
     if (by_bytes == 1) return 1;
     const auto [pages, indexed] = PagingOf(group, columns);
@@ -827,7 +828,7 @@ class Plan final : public ScanPlan {
     // The same choice as in State::PlanRanges.
     const bool few = metadata.groups.size() <= contexts / 2;
     const bool may_split = std::ranges::any_of(metadata.groups, [&](const auto& g) {
-      return few ? g.rows > range_rows : g.rows && PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes) > 1;
+      return few ? g.rows > range_rows : g.rows && PartsAhead(g, projection.outputs, ReadAheadSettings().ahead_bytes, contexts) > 1;
     });
     WorkingBound variable(cap);
     for (const auto& group : metadata.groups) {
@@ -1465,7 +1466,7 @@ void State::PlanRanges(size_t contexts, std::span<const ScanKeyFilter> keys, uin
     // All contexts have a row group to read, but few of these fit in memory at once.
     for (size_t g = 0; g < groups.size(); ++g) {
       const auto& group = groups[GroupAt(g)];
-      if (group.ordinal < end_row_) split(g, plan_.PartsAhead(group, selected_, part_bytes));
+      if (group.ordinal < end_row_) split(g, plan_.PartsAhead(group, selected_, part_bytes, contexts));
     }
     return;
   }
