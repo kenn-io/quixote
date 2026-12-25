@@ -220,6 +220,7 @@ std::atomic<uint64_t>& RowsPerContext() {
 // What the input asks for, or more if the application reads files of the query.
 std::size_t QueryContexts(const QueryData& data, ExecutionOptions options) {
   const auto contexts = InputContexts(data, options);
+  if (!host_files_seen.load(std::memory_order_relaxed)) return contexts;
   // A context that waits for the application holds no thread. With one for each thread, a slow store would mostly
   // have nothing to do. But each needs memory for what it decodes and for its part of the result.
   constexpr uint64_t kMostReads = 32, kContextBytes = 32 << 20;

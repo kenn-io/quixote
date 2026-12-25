@@ -3,6 +3,7 @@
 #include "runtime.h"
 #include "expression.h"
 #include "batch.h"
+#include <atomic>
 #include <optional>
 
 namespace quixote::detail {
@@ -150,6 +151,9 @@ struct ScanCosts {
   double row_bytes = 0, most_row_bytes = 0;
   std::vector<Column> columns;
 };
+
+// Set as soon as a scan reads a file of the application. Before that, no query has to look for one in its plan.
+inline std::atomic<bool> host_files_seen{false};
 
 class ScanPlan {
  public:

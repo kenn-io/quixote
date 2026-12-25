@@ -1380,8 +1380,12 @@ class Plan final : public ScanPlan {
   std::string path;  // Of `file`, for a look at it when the scan runs, perhaps from another folder.
   uint32_t range_rows = kRangeRows;
   std::shared_ptr<const BoundMetadata> bound;
-  bool reads_host_files = std::ranges::any_of(bound->parts, [](const auto& part) { return IsHostFile(part->file.get()); }) ||
-                          IsHostFile(file.get());
+  bool reads_host_files = Note(std::ranges::any_of(bound->parts, [](const auto& part) { return IsHostFile(part->file.get()); }) ||
+                               IsHostFile(file.get()));
+  static bool Note(bool reads) {
+    if (reads) host_files_seen.store(true, std::memory_order_relaxed);
+    return reads;
+  }
   // Its row counts and statistics include hidden rows. They can rule rows out, but they can answer a
   // question only for a row group without hidden rows, where VisibleRows(group) == group.rows.
   const FileMetadata& metadata;
