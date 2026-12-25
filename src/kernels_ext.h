@@ -130,6 +130,14 @@ using LaneBlock = std::array<int64_t, kLaneBlock>;
 // Loads what ReadLane has for each row, for a vector of any type but Boolean, DECIMAL, text and nested ones.
 // A lane of a UInt64 has its bits.
 void LoadLanes(const Vector&, const LaneRows&, LaneBlock& to);
+// The same lanes, where they are in memory if possible, and otherwise in `space`.
+inline const int64_t* LanesOf(const Vector& from, const LaneRows& rows, LaneBlock& space) {
+  const auto* values = from.values + (from.offset + rows.begin) * sizeof(int64_t);
+  if (from.kind == Vector::Integers && !rows.selected && reinterpret_cast<uintptr_t>(values) % alignof(int64_t) == 0)
+    return reinterpret_cast<const int64_t*>(values);
+  LoadLanes(from, rows, space);
+  return space.data();
+}
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
