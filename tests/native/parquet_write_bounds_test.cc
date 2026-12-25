@@ -93,7 +93,8 @@ void BoundsOutliveTheirGroups() {
       const std::string first(1, char('A' + group)), next(1, char('B' + group));
       for (const char* column : {"a", "b"}) {
         auto result = scan.Filter(Col(column).GreaterEqual(LitUtf8(first)).And(Col(column).Less(LitUtf8(next))))
-            .Select({Col("id").Min(), Col("id").Max()}).Collect({.profile = true});
+            // The bounds could answer the first two for the whole group. The sum needs its rows.
+            .Select({Col("id").Min(), Col("id").Max(), Col("id").Sum()}).Collect({.profile = true});
         CHECK(Values(result) == (std::vector<Cell>{group * 128}) && Values(result, 1) == (std::vector<Cell>{group * 128 + 127}));
         const auto profile = result.profile();
         const auto op = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
