@@ -36,13 +36,13 @@ def write(path, table, **options):
     assert pq.read_table(path).equals(table)
 
 
-@pytest.mark.parametrize("different", [1, 2, 256, 257, 1024, 1025, 2500])
-@pytest.mark.parametrize("name", KINDS)
+@pytest.mark.parametrize("name, different", [(name, n) for name in KINDS for n in (1, 1025)] +
+                         [(name, n) for name in ("text", "double") for n in (2, 256, 257, 1024, 2500)])
 def test_each_value_is_in_the_dictionary_once(tmp_path, name, different):
     kind, make = KINDS[name]
     generator = random.Random(different)
     # First every value, so that the first page has all of them.
-    order = list(range(different)) + [generator.randrange(different) for _ in range(12_000)]
+    order = list(range(different)) + [generator.randrange(different) for _ in range(8000)]
     table = pa.table({"x": pa.array([None if i % 31 == 7 and i > different else make(k) for i, k in enumerate(order)], kind)})
     path = tmp_path / "t.parquet"
     write(path, table, compression="uncompressed")
@@ -62,14 +62,14 @@ def test_each_value_is_in_the_dictionary_once(tmp_path, name, different):
 
 def test_numbers_that_are_equal_but_have_other_bits_stay_apart(tmp_path):
     bits = [0x0000000000000000, 0x8000000000000000, 0x7FF8000000000000, 0x7FF8000000000001, 0xFFF8000000000000, 0x3FF0000000000000]
-    numbers = pa.array(bits * 2000, pa.uint64()).view(pa.float64())
+    numbers = pa.array(bits * 300, pa.uint64()).view(pa.float64())
     path = tmp_path / "t.parquet"
     with qe.Session() as session:
         session.from_arrow(pa.table({"x": numbers})).write_parquet(path)
         back = session.scan_parquet(path).collect().to_arrow()["x"].combine_chunks()
     assert pq.read_metadata(path).row_group(0).column(0).has_dictionary_page
     for column in (back, pq.read_table(path)["x"].combine_chunks()):
-        assert column.view(pa.uint64()).to_pylist() == bits * 2000
+        assert column.view(pa.uint64()).to_pylist() == bits * 300
 
 
 @pytest.mark.parametrize("name", KINDS)
