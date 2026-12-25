@@ -12,13 +12,14 @@ namespace {
 using Bytes = std::pmr::vector<std::byte>;
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
 
-// The fast loop for Snappy takes whole tags with their data, one after the other, by these rules:
+// The fast loops for Snappy and LZ4 take whole tags, or sequences, with their data, by these rules:
 //
-// - It runs only while the input has kMostRead bytes left, and the output kMostWritten. No step reads or
-//   writes more than that, also where it copies more bytes than the tag says.
-// - It checks the distance of a copy against what is written so far before it copies anything.
-// - It copies 16 bytes at a time. A copy from less than 16 bytes back overlaps itself and has a path of its own.
-// - It takes no tag that is invalid, long, or that it cannot decide on. It stops before such a tag, and
+// - They run only while the input has kMostRead bytes left, and the output kMostWritten. No step reads or
+//   writes more than that, also where it copies more bytes than the tag says. LZ4 has longer steps too, and
+//   checks the room for each of them before it takes it.
+// - They check the distance of a copy against what is written so far before they copy from there.
+// - They copy 16 bytes at a time. A copy from less than 16 bytes back overlaps itself and has a path of its own.
+// - They take nothing that is invalid, very long, or that they cannot decide on. They stop before it, and
 //   Advance, which goes step by step, copies it or says what is wrong. So all errors come from there.
 constexpr size_t kMostLength = 64;
 constexpr size_t kMostRead = 1 + kMostLength;
@@ -46,6 +47,10 @@ inline void Copy16(std::byte* to, const std::byte* from) {
   std::array<std::byte, 16> block;
   std::memcpy(block.data(), from, 16);
   std::memcpy(to, block.data(), 16);
+}
+// Writes up to 15 bytes more.
+inline void CopyLong(std::byte* to, const std::byte* from, size_t length) {
+  for (size_t done = 0; done < length; done += 16) Copy16(to + done, from + done);
 }
 
 // Repeats the last `distance` bytes, 1 to 15 of them, before `to`. Writes in steps of 8 bytes.
@@ -199,10 +204,72 @@ void Decoder::SnappyTags(size_t& quantum) {
   quantum -= count;
 }
 
+void Decoder::Lz4Sequences(size_t& quantum) {
+  // Inside a sequence, Lz4Sequence takes the match.
+  const size_t room = std::min(quantum, output_.size() - produced_);
+  if (match_nibble_ >= 0 || input_.size() < kMostRead || room < kMostWritten) return;
+  const auto* in = input_.data();
+  const auto* const in_end = in + input_.size();
+  auto* const begin = output_.data();
+  auto* out = begin + produced_;
+  auto* const out_end = out + room;
+  // The last places where a step may begin.
+  const auto* const last_in = in_end - kMostRead;
+  auto* const last_out = out_end - kMostWritten;
+  while (in <= last_in && out <= last_out) {
+    // A short step reads the token, 16 bytes of literals and, behind up to 14 of them, 2 or 3 more. It writes up
+    // to 14 literals and 32 bytes of the match. So at least 12 bytes of the output follow the literals, and 5 the
+    // match, as the format wants it.
+    const auto token = uint8_t(*in);
+    size_t literals = token >> 4, length = (token & 15) + 4;
+    const auto* next = in + 1;
+    if (literals < 15) {
+      Copy16(out, next);
+    } else {
+      const auto more = uint8_t(*next++);
+      literals += more;
+      // What is left must do for a short step as well.
+      if (more == 255 || size_t(in_end - next) < literals + kMostRead || size_t(out_end - out) < literals + kMostWritten) break;
+      CopyLong(out, next, literals);
+    }
+    auto* const match = out + literals;
+    next += literals;
+    const size_t distance = uint8_t(next[0]) | size_t{uint8_t(next[1])} << 8;
+    next += 2;
+    if (length == 19) {
+      const auto more = uint8_t(*next);
+      length += more;
+      if (more == 255 || size_t(out_end - match) < length + kMostWritten) {
+        // The literals are done, and Lz4Sequence goes on with the match.
+        in = next - 2;
+        out = match;
+        match_nibble_ = 15;
+        break;
+      }
+      ++next;
+    }
+    if (distance < 16 || distance > size_t(match - begin)) {
+      if (!distance || distance > size_t(match - begin)) break;
+      CopyPattern(match, distance, length);
+    } else {
+      Copy16(match, match - distance);
+      Copy16(match + 16, match + 16 - distance);
+      if (length > 32) CopyLong(match + 32, match + 32 - distance, length - 32);
+    }
+    in = next;
+    out = match + length;
+  }
+  const size_t count = out - (begin + produced_);
+  input_ = input_.subspan(in - input_.data());
+  produced_ += count;
+  quantum -= count;
+}
+
 bool Decoder::Advance(size_t& quantum) {
   for (;;) {
     if (!remaining_) {
       if (codec_ == ParquetCompression::Snappy) SnappyTags(quantum);
+      else Lz4Sequences(quantum);
       if (input_.empty()) {
         if (produced_ != output_.size() ||
             (codec_ == ParquetCompression::Lz4Raw && match_nibble_ < 0))

@@ -72,8 +72,15 @@ CONFIGURATIONS = {
     # ClickHouse can keep which row groups passed a filter. That is a part of a result, so it is off.
     #
     # It also remembers how large the hash tables of a join were, and orders the joins of
-    # the next run accordingly. Over TPC-H SF 100 at 64 threads that makes ClickHouse 26.12.2
-    # faster (30.1 s, from 31.5 s), and chDB 4.5.1 as well (53.1 s, from 56.0 s). So both keep it.
+    # the next run accordingly. That is the default, and both keep it. Two rounds each, with it and without:
+    #
+    #   TPC-H SF 100, 64 threads   ClickHouse 26.12.7   33.6, 29.9 s   31.4, 31.4 s
+    #                              chDB 4.6.0           32.0, 31.5 s   33.7, 33.5 s
+    #   TPC-H SF 10, 12 threads    ClickHouse 26.12.7   10.4, 10.3 s   10.8, 10.8 s
+    #                              chDB 4.6.0           10.3, 10.3 s   11.1, 11.1 s
+    #
+    # The 33.6 s come from Q09 alone. In some sessions it gets a slower plan with what it remembers,
+    # 5.7 s and not 1.9 s, which 26.12.2 did as well.
     "chdb": Configuration(
         "chdb",
         "chDB",

@@ -54,7 +54,8 @@ class ByteBuffer {
   std::byte* data_ = nullptr;
   std::size_t size_ = 0, capacity_ = 0;
 };
-enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16, ByteStreamSplit = 32 };
+enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16, ByteStreamSplit = 32,
+    RunLength = 64 };  // Of booleans. The writer does not use it.
 struct PageSummary {
   int64_t first_row;
   int32_t size = 0, nulls = 0;
