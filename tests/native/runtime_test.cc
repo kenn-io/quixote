@@ -1391,6 +1391,43 @@ void OwnReadyContextsDoNotCompete() {
   CHECK(!observations[0] && !observations[1]);
 }
 
+void AnotherQueryWorksWhileItHoldsAThread() {
+  auto runtime = MakeTestRuntime({3, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  const auto others = [&] {
+    bool observed = false;
+    RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
+      observed = query.OthersWork();
+      return InvokeResult::Finished;
+    })->Wait();
+    return observed;
+  };
+  ControlledCall held;
+  const bool before = others();
+  auto other = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    held();
+    return InvokeResult::Finished;
+  });
+  held.entered.wait();
+  const bool beside = others();
+  held.release.count_down();
+  other->Wait();
+  CHECK(!before && beside && !others());
+}
+
+// The contexts of one query begin and end all the time. None may take another one for a different query.
+void AQueryAloneSeesNoOthers() {
+  auto runtime = MakeTestRuntime({4, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  std::array<int, 16> turns{};
+  std::atomic<int> mistakes{0};
+  RuntimeAccess::Start(session, [&](QueryState& query, std::size_t index) {
+    mistakes += query.OthersWork();
+    return ++turns[index] == 500 ? InvokeResult::Finished : InvokeResult::Ready;
+  }, {}, {}, turns.size())->Wait();
+  CHECK(mistakes == 0);
+}
+
 void AssignedQueryWithReadyContextCompetes() {
   auto runtime = MakeTestRuntime({2, 1, 8 * MiB});
   Session session(runtime, MiB);
@@ -1840,6 +1877,8 @@ int main() {
     const GiveWayAtOnce at_once;
     CompetingCPUReadiness();
     OwnReadyContextsDoNotCompete();
+    AnotherQueryWorksWhileItHoldsAThread();
+    AQueryAloneSeesNoOthers();
     AssignedQueryWithReadyContextCompetes();
     HeldResultsAndRetry();
     OldestFittingAdmission();
