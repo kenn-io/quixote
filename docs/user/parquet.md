@@ -39,10 +39,17 @@ if a file it needs was rewritten, replaced or deleted after you built the query,
 or if a file is rewritten in place while the query reads it. To update a file
 that others may be reading, write a new one and rename it over the old one. A
 running query then finishes with the old rows or raises the error, but it never
-mixes the two. One change can go unnoticed: a file without rows that got some, if a
-`LIMIT` ends the query before it looks at that file again. To read the new file,
-build the query again. A name registered with a path does that for every statement.
-One registered with `scan_parquet(...)` keeps the files it was built with.
+mixes the two. To read the new file, build the query again. A name registered with a
+path does that for every statement. One registered with `scan_parquet(...)` keeps the
+files it was built with. A new hard link to a file or other permissions do no harm.
+
+Two changes can go unnoticed:
+
+- A file without rows got some, and a `LIMIT` ends the query before it looks at that
+  file again.
+- Somebody wrote other values into a file and then set its old time of writing back. If
+  its size and its footer are the same as before, the query reads the new values, or
+  some old and some new ones.
 
 Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if
@@ -72,6 +79,51 @@ The second argument of `MemoryFile` owns the bytes, and each query made from the
 it alive. The bytes do not count toward `memory_limit` and appear in
 `MemoryStats::imported_logical_bytes`. The third argument is a name for error messages. A path in this list is one file, taken as
 it is written: no directory and no pattern.
+
+If a file is in an object store, your program can read only the parts that a query needs. Derive a
+class from `RandomAccessFile` and pass an object of it as `.file`:
+
+```cpp
+class StoredObject final : public quixote::RandomAccessFile {
+ public:
+  explicit StoredObject(Version version) : version_(std::move(version)) {}
+  uint64_t size() const override { return version_.size; }
+  std::string name() const override { return version_.url; }  // For error messages.
+  std::size_t ReadAt(uint64_t offset, std::span<std::byte> to, const quixote::CancelToken& cancel) override {
+    auto request = Get(version_, offset, to);  // Of your client for the store.
+    const auto stop = cancel.OnCancel([&] { request.Abort(); });
+    return request.Wait();  // How many bytes it got.
+  }
+
+ private:
+  const Version version_;
+};
+```
+
+- **One version.** The bytes must never change. If the store can replace the object, ask for the
+  version that you opened, and throw if the store has another one.
+- **Threads.** Quixote calls `ReadAt` on several threads at once: up to 32 for each scan, or one for
+  each context of the query if that is more. By default a query has one context for each CPU thread.
+  `ReadAt` can take as long as it needs, and other queries go on meanwhile. `size()` and `name()`
+  must not wait.
+- **Errors.** Throw any exception. The query fails with it as it is. Fewer bytes than asked are an
+  error too.
+- **Cancelling.** `cancel` tells when nobody needs the bytes any more, also because a `LIMIT` has
+  enough rows. Return or throw soon, because the query waits for that. See
+  [Cancel a lookup that waits](cpp.md#cancel-a-lookup-that-waits) for the callback.
+- **Footers.** `ScanParquet` reads the footers of all files before it returns, up to 16 at the same
+  time. Mostly the last 64 KiB of a file are enough for that. Quixote does not look at the start of a
+  longer file, so damage there can stay unnoticed. `Session::Cancel()` and `Session::Close()` end
+  these reads as well.
+- **Large requests.** Quixote asks for all that a query needs of a row group in few requests of up to
+  8 MiB, or of one page if that is longer. Columns that lie close to each other share a request, which then also brings what is between
+  them: at most 1 MiB, and in requests of more than 128 KiB never more than what is needed. A column
+  that is only needed for rows that pass a filter comes later, unless it is small and lies close by.
+- **Memory.** What was read ahead counts toward the memory limit of the query. It takes at most
+  16 MiB for each context, and all contexts together take at most a quarter of the memory that the
+  query has left at that time. The query gives it up when it needs the memory for something else,
+  except for a call of `ReadAt` that still runs. With too little memory, Quixote asks for one page at
+  a time.
 
 An entry can also hide rows of its file. Table formats such as Iceberg and Delta Lake do not
 write a file again when they delete a few of its rows. They keep the positions of these rows:
@@ -176,12 +228,12 @@ query memory limit. Reduce the row group size when writing very large values.
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | TIMESTAMP(MICROS), preserving the UTC flag. Cast other units first: `CAST(t AS TIMESTAMP)` drops the digits after microseconds. |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
 | BYTE_STREAM_SPLIT | FLOAT, DOUBLE, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
-| DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
+| DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta when that is smaller than PLAIN: integers, Date32, Date64 and Timestamp, also inside lists, structs and maps, and top-level decimals with up to 18 digits. With little memory left, a page can stay PLAIN |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip, Brotli | The same codecs except Brotli |

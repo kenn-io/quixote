@@ -19,6 +19,7 @@
 
 namespace quixote::detail {
 class ActiveStatement;
+struct HostAggregate;
 struct HostFunction;
 struct HostTableFunction;
 
@@ -177,6 +178,7 @@ using HostCatalogs = std::map<std::string, std::shared_ptr<Catalog>>;
 // By case-folded name. Null stands for none.
 using HostFunctions = std::map<std::string, std::shared_ptr<const HostFunction>>;
 using HostTableFunctions = std::map<std::string, std::shared_ptr<const HostTableFunction>>;
+using HostAggregates = std::map<std::string, std::shared_ptr<const HostAggregate>>;
 
 // What the host has answered to one statement: a table of a host catalog, by case-folded catalog, schema
 // and table, or a call of a table function, by "", "" and its case-folded name and by its arguments.
@@ -198,6 +200,7 @@ struct CatalogSnapshot {
   std::shared_ptr<const HostCatalogs> hosts;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
+  std::shared_ptr<const HostAggregates> aggregates;
   std::shared_ptr<Catalog> FindHost(std::string_view catalog) const;
   std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
   std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
@@ -250,6 +253,10 @@ class SessionCatalog {
   bool UnregisterHost(std::string_view name);
   void RegisterFunction(HostFunction function);
   bool UnregisterFunction(std::string_view name);
+  // A name cannot stand for a scalar and an aggregate function at once.
+  void RegisterAggregate(HostAggregate aggregate);
+  bool UnregisterAggregate(std::string_view name);
+  std::shared_ptr<const HostAggregates> Aggregates() const;
   void RegisterTableFunction(HostTableFunction function);
   bool UnregisterTableFunction(std::string_view name);
   CatalogSnapshot Snapshot() const;
@@ -271,7 +278,8 @@ class SessionCatalog {
  private:
   // Set or remove one name of what the host has registered.
   template <class Map>
-  void Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value);
+  void Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value,
+           const std::function<void(const std::string& key)>& check = {});
   template <class Map>
   bool Remove(std::shared_ptr<const Map>& entries, std::string_view name);
   bool owns_database_;
@@ -281,6 +289,7 @@ class SessionCatalog {
   std::shared_ptr<const HostCatalogs> hosts_;
   std::shared_ptr<const HostFunctions> functions_;
   std::shared_ptr<const HostTableFunctions> table_functions_;
+  std::shared_ptr<const HostAggregates> aggregates_;
   std::mutex hooks_mutex_;
   std::map<std::string, FileFormatSqlHooks, std::less<>> format_hooks_;
   std::mutex opened_mutex_;

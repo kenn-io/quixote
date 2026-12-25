@@ -35,6 +35,7 @@ struct CancelTarget {
 };
 
 struct StreamData {
+  uint64_t handed_over = 0;
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<ProfileCompletion> completion;
   void StartProfile(const SessionBinding& binding) {
@@ -139,7 +140,7 @@ class RowLimits {
     uint64_t above = UINT64_MAX;
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
-      if (stage->call) return {};
+      if (stage->call || stage->host_groups) return {};
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
@@ -577,6 +578,12 @@ void PlanText::Write(const Part& part) {
       text_ += " -> call " + stage.call->function->name;
       continue;
     }
+    if (stage.host_groups) {
+      text_ += " -> group by host [";
+      for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) text_ += (i ? ", " : "") + stage.schema.fields[i].name;
+      text_ += "]";
+      continue;
+    }
     if (stage.single_row) {
       text_ += " -> single row";
       continue;
@@ -823,6 +830,7 @@ bool Collection::WaitFor(std::chrono::milliseconds duration) {
   const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
   return data_->query->WaitFor(std::max(remaining, std::chrono::milliseconds{0}));
 }
+uint64_t Collection::HandedOver() const { return data_ ? data_->handed_over : 0; }
 Table Collection::Finish() {
   if (!data_ || data_->closed || data_->eof) throw EngineError(ErrorCode::Invalid, "collection is closed or consumed");
   (void)data_->query->WaitFor(std::chrono::milliseconds{0});
@@ -835,7 +843,7 @@ Table Collection::Finish() {
       output.changed.wait(lock, [&] { return output.failed || output.table.has_value(); });
       QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::output_wait_ready, data_->query.get());)
       if (!output.failed) {
-        data_->query->TransferOutput(*output.table);
+        data_->handed_over = data_->query->TransferOutput(*output.table);
         result = std::move(output.table);
         output.table.reset();
       }

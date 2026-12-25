@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include "cancel_token.h"
+#include "host_aggregate.h"
 #include "host_function.h"
 #include "table_function.h"
 #include "nested.h"
@@ -326,7 +327,7 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database,
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_, aggregates_};
 }
 
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const {
@@ -461,11 +462,22 @@ static std::shared_ptr<const Map> Publish(std::shared_ptr<const Map>& entries, s
 }
 
 template <class Map>
-void SessionCatalog::Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value) {
+void SessionCatalog::Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value,
+                         const std::function<void(const std::string& key)>& check) {
   std::shared_ptr<const Map> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (check) check(FoldAscii(name));
   previous = Publish(entries, FoldAscii(name), value);
+}
+
+// Fails if the host has a function of another kind by this name.
+template <class Map>
+static void RefuseTaken(const std::shared_ptr<const Map>& others, const std::string& key, std::string_view name,
+                        std::string_view kind) {
+  if (others && others->contains(key))
+    throw EngineError(ErrorCode::Invalid, "cannot register function '" + std::string(name) + "': there is " +
+                                              std::string(kind) + " function with that name");
 }
 
 template <class Map>
@@ -486,9 +498,21 @@ bool SessionCatalog::UnregisterHost(std::string_view name) { return Remove(hosts
 
 void SessionCatalog::RegisterFunction(HostFunction function) {
   const auto shared = std::make_shared<const HostFunction>(std::move(function));
-  Put(functions_, shared->name, shared);
+  Put(functions_, shared->name, shared,
+      [&](const std::string& key) { RefuseTaken(aggregates_, key, shared->name, "an aggregate"); });
 }
 bool SessionCatalog::UnregisterFunction(std::string_view name) { return Remove(functions_, name); }
+
+void SessionCatalog::RegisterAggregate(HostAggregate aggregate) {
+  const auto shared = std::make_shared<const HostAggregate>(std::move(aggregate));
+  Put(aggregates_, shared->name, shared,
+      [&](const std::string& key) { RefuseTaken(functions_, key, shared->name, "a scalar"); });
+}
+bool SessionCatalog::UnregisterAggregate(std::string_view name) { return Remove(aggregates_, name); }
+std::shared_ptr<const HostAggregates> SessionCatalog::Aggregates() const {
+  std::lock_guard lock(admission_);
+  return aggregates_;
+}
 
 void SessionCatalog::RegisterTableFunction(HostTableFunction function) {
   const auto shared = std::make_shared<const HostTableFunction>(std::move(function));
@@ -502,12 +526,14 @@ void SessionCatalog::Close() noexcept {
   std::unique_ptr<OpenedFilesMap> opened;
   std::shared_ptr<const HostFunctions> functions;
   std::shared_ptr<const HostTableFunctions> table_functions;
+  std::shared_ptr<const HostAggregates> aggregates;
   std::lock_guard lock(admission_);
   closed_ = true;
   opened = TakeOpened();
   hosts.swap(hosts_);
   functions.swap(functions_);
   table_functions.swap(table_functions_);
+  aggregates.swap(aggregates_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }

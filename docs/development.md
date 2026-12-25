@@ -64,6 +64,10 @@ library/package builds keep the consumer's toolchain. Research configurations
 must select mold explicitly and record the link flags; preserve qualified
 control images before relinking. A linker change does not establish query speed.
 
+On Linux the `dev` preset links programs without debug sections, or the test
+programs together take 13 GB. For a debugger configure with
+`-DQUIXOTE_LINK_DEBUG_INFO=ON`; only the programs link again.
+
 ```sh
 uv python install --install-dir prefix/python --no-bin 3.14.4
 UV_PYTHON_INSTALL_DIR="$PWD/prefix/python" uv sync --managed-python --locked --no-install-project --group dev --group interop
@@ -131,8 +135,8 @@ The `cancellation` and `cancellation_parallel` tests check queued admission,
 retained output and accepted source I/O with one and four CPU workers. TBB builds
 register the corresponding `cancellation_tbb` cases. They reject early drain,
 check exact retained values and verify that the session still accepts queries.
-These diagnostic targets omit linked debug sections, except in Debug builds, so
-each executable does not copy the dependencies' large debug data.
+On macOS too these diagnostic targets omit linked debug sections, so each
+executable does not copy the dependencies' large debug data.
 
 For native cancellation diagnostics, `build/dev/cancellation_test 128 4 2`
 emits JSON samples. Arguments are repetitions, CPU workers and the source's
@@ -327,8 +331,7 @@ manifest also hashes every file in the relocated Development prefixes.
 Sanitizer coverage of the optional adapter uses a separate local build with the
 same ASan/UBSan flags as `asan` and `QUIXOTE_BUILD_ARROW_ADAPTER=ON`. It instruments
 Quixote and the adapter; the supplied Arrow SDK is not rebuilt with sanitizers.
-Native Apple qualification uses Apple Clang/libc++ and separate artifacts; see
-the development ledger for the observed platform and test results.
+Native Apple qualification uses Apple Clang/libc++ and separate artifacts.
 
 ## Optional oneTBB executor
 
@@ -545,8 +548,7 @@ wheel in a fresh uv environment. It reuses one cache under
 `build/release/native/source/`; the source archive must match those staged files
 on subsequent invocations. Output includes JUnit results and explicit CMake/Ninja
 flags. Temporary test environments are removed; required wheels and evidence
-stay available for freezing. Current qualification scope is in
-[the status ledger](development-progress.md).
+stay available for freezing.
 
 The supported Apple floor is 15.0. The engine imports libc++ PMR runtime symbols;
 libc++ deliberately omits their availability annotations, so a successful link
@@ -582,17 +584,16 @@ artifacts are retained for seven days. There is no PyPI upload step. Both
 `wheels.yml` and the [Windows workflow](../.github/workflows/windows.yml) run
 automatically on pushes to `main` and manual dispatch; on pull requests they are
 opt-in via the `run-wheels` and `run-windows` labels (`run-wheels` enables both).
-Current execution status is in [the development ledger](development-progress.md).
 
 Disposable GitHub Actions jobs select an 8 GiB build budget, 4 GiB minimum free
 space and 2 GiB ccache through `GITHUB_ACTIONS=true`, including inside the Linux
 build container. These limits fit the smaller hosted disks. Developer/research
 hosts keep the 80/50/8 GiB policy below; do not enable CI mode for local research.
 
-Keep current rules in `AGENTS.md`, contracts in the component documentation and
-current results/open issues in `docs/development-progress.md`. Detailed run
-history and frozen evidence belong in the sibling research workspace, with links
-from the status page. Keep failed and adverse measurements as well as successes.
+Keep current rules in `AGENTS.md`, contracts in the component documentation,
+results in the text of the pull request and open work in GitHub issues. Detailed
+run history and frozen evidence belong in the sibling research workspace. Keep
+failed and adverse measurements as well as successes.
 
 Build output has an 80 GiB budget. Keep at least 50 GiB free on its filesystem.
 Run `uv run --no-sync python scripts/workspace.py status` to inspect usage and

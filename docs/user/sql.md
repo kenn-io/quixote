@@ -2,7 +2,7 @@
 type: Guide
 title: "SQL"
 description: "Run lazy SQL queries through the Python API."
-generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T12:37:52Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-25T17:01:05Z" }
 ---
 
 # SQL
@@ -146,7 +146,8 @@ from a `NOT NULL` column.
 
 `UPDATE` expressions cannot use aggregate or window functions directly; use a
 scalar subquery instead. `UPDATE`, `DELETE` and `MERGE` make a new version of the
-table and fail if another statement modified it meanwhile.
+table, which shares what does not change with the old one. They fail if another
+statement modified the table meanwhile.
 
 `TIMESTAMP(p)` and `TIME(p)` store seconds, milliseconds, microseconds or
 nanoseconds for precision 0, 1 to 3, 4 to 6 or 7 to 9. They keep that unit's
@@ -319,6 +320,8 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
   looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
   `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- A whole number that needs more than 64 bits is an exact `DECIMAL` with up to 38
+  digits. Beside a `UBIGINT` column it is a `UBIGINT` if it fits.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
   `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
@@ -365,11 +368,11 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   or alias of that name when one is in scope, matching DuckDB.
 - `extract(...)`, `date_part(...)`, and the scalar functions `dayofweek`
   (`weekday`), `isodow`, `dayofyear`, `week` (`weekofyear`, ISO 8601),
-  `quarter`, and `epoch` work on dates and timestamps (`epoch` also works on
-  `TIME`). `date_trunc` supports `'week'` (Monday) and `'quarter'` in addition
-  to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`, and `'second'`; SQL
-  `extract`, `date_part`, and `date_trunc` accept plural unit names, and
-  `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
+  `quarter`, and `epoch` work on dates and timestamps. `hour`, `minute`, `second`
+  and `epoch` also work on `TIME`. `date_trunc` supports `'week'` (Monday) and
+  `'quarter'` in addition to `'year'`, `'month'`, `'day'`, `'hour'`, `'minute'`,
+  and `'second'`; SQL `extract`, `date_part`, and `date_trunc` accept plural unit
+  names, and `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.

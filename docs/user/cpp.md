@@ -76,6 +76,7 @@ the query uses them.
   instead: `trades.AsofJoin(quotes, {"sym"}, {"sym"}, "ts", "ts", {.within = {5, "second"}})`.
   See [The latest row at a time](semantics.md#the-latest-row-at-a-time).
   `Query::WindowJoin` aggregates all rows of a series in a range of time around each row.
+  In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
   cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
@@ -149,25 +150,37 @@ you already have an Arrow C Stream of the requested columns, return
   key itself. If the source asks a server, the server sees them. So the application
   should decide about it. A library that provides the source should ask and not turn it
   on by itself.
-- **Waiting.** `open` and `Next()` run on an I/O thread, so a slow source does
-  not stop computation. It does keep that thread from reading Parquet files and from
-  calling [your functions](#call-your-own-function). Raise `RuntimeOptions::io_threads`
-  if sources wait often.
+- **Waiting.** `open` and `Next()` may wait for a server as long as they like. Each
+  call runs on a thread that has nothing else to do, so other queries, files and
+  [your functions](#call-your-own-function) go on meanwhile. Quixote starts such a thread
+  when it needs one, and it ends after about two seconds without work. If the system
+  gives no more threads, calls take turns on those that are there. One that waits for long
+  then holds up the others, even in the same query. Only if there is no such thread at all
+  does the query fail with `ErrorCode::ResourceLimit`. A query keeps its
+  [memory budget](semantics.md#memory-budgets) while its source waits. Give sessions small
+  budgets if many of them wait, or the next query has to wait for memory.
+- **Limits of a server.** Sources wait at the same time, however many there are.
+  `RuntimeOptions::io_threads` limits only local files. If a server allows a certain number of
+  requests, count them in your code, for example with a semaphore. The wait for it must
+  end when the query is cancelled.
 - **Connection pools.** `open` and `Next()` may wait for a server, but not for
   something that another source keeps between its calls, such as the last connection
-  of a pool. The waiting call holds an I/O thread, and the other source may need that
-  thread before it can finish. C++ uses one I/O thread by default, so two queries at
-  the same time are enough to hang both. More threads only make it less likely. Borrow
-  a connection at the start of each `Next()` and give it back at the end. If a source
-  has to keep its connection, for example for an open cursor, throw an error when the
-  pool is empty instead of waiting.
+  of a pool. Quixote calls the other source again only when its query needs more rows,
+  and that can be after yours. Borrow a connection at the start of each `Next()` and
+  give it back at the end. If a source has to keep its connection, for example for an
+  open cursor, throw an error when the pool is empty instead of waiting.
 - **Cancelling.** When a query is cancelled or a `LIMIT` has enough rows, Quixote
   calls `RequestCancel()` at most once, usually while `Next()` still waits on
   another thread. Make `Next()` return soon, with `std::nullopt` or an
   `EngineError` of `ErrorCode::Cancelled`. Quixote cannot interrupt it.
   `Session::Cancel()` can return while `Next()` still runs, but the query does not
-  end before `Next()` returns. `open` cannot be cancelled, so connect in `Next()`
-  instead.
+  end before `Next()` returns. If it never returns, `Close()` of its session or runtime
+  never does either, as in earlier versions, but other sessions now go on.
+- **Cancelling `open`.** `open` can connect to a server too. There is no source yet
+  that Quixote could call, so `open` gets a `CancelToken` in `ScanRequest::cancel`. Its
+  rules are those for [a lookup that waits](#cancel-a-lookup-that-waits). You can keep
+  the token and use it in `Next()` as well. It is cancelled just before
+  `RequestCancel()`, so you need only one of the two. This part is experimental.
 - **Lifetime.** `open` lives as long as any query made from it. Let it own what
   it uses. The source is destroyed after its last batch, on an error, or when the
   query ends, on any thread. A batch can outlive the source, the session and the
@@ -275,7 +288,10 @@ The program prints `cancelled`.
   `Cancel()`. If the statement was cancelled before, it runs at once on your own
   thread. Several callbacks run in no particular order.
 - **What it must not do.** It must not wait, use the session, or take a lock that you
-  hold while you call the session. Quixote drops an exception from it.
+  hold while you call the session. Above all, it must not wait until the call that it is
+  to end has returned, such as a lookup or `Next()`. That call waits for the callback in
+  turn, when it destroys the object that `OnCancel` returned. Quixote drops an exception
+  from it.
 - **How long it stays.** Keep the object that `OnCancel` returns. Its destructor takes
   the callback back, and waits if the callback runs at that moment. After that you can
   free what the callback uses. Do not destroy it under a lock that the callback takes.
@@ -391,9 +407,9 @@ The details:
 This feature is experimental and can still change.
 
 `Session::RegisterFunction` lets SQL call a function that your application computes,
-for example by asking a remote service. You give its name, the types of its arguments
-and of its result, and a function that makes a `FunctionEvaluator`. Quixote passes the
-arguments to it in batches.
+for example by asking a remote service. You give its name and a `ScalarFunction`: the
+types of its arguments and of its result, and `open`, which makes a `FunctionEvaluator`.
+Quixote passes the arguments to that in batches.
 
 ```cpp
 --8<-- "examples/cpp/scalar_function.cc"
@@ -430,18 +446,20 @@ The program prints `most=2`.
   query.
 - **Threads.** Each run of a query makes its own evaluators and calls each of them from
   one thread at a time. Runs can overlap.
-- **Waiting.** `Evaluate` runs on an I/O thread. As with a data source above, it may
-  wait for a server, but not for something that another evaluator or source keeps
-  between its calls. Borrow a connection for each call.
-- **I/O threads.** C++ uses one by default, and a call that waits holds it, so no query
-  of that runtime can read a file meanwhile. If your function waits, set
-  `RuntimeOptions::io_threads` higher than the number of calls that can wait at the
-  same time. Each call in the SQL of a running query takes one thread at most.
+- **Waiting.** As with a data source above, `open` and `Evaluate` may wait for a server as
+  long as they like, and nothing else waits for them. They must not wait for something that
+  another evaluator or source keeps between its calls. Borrow a connection for each call.
+- **Limits.** Each call in the SQL of a running query is made for one batch at a time.
+  Different calls and queries run at the same time, however many there are. If a server
+  allows only a certain number of requests, count them in your code. A function that
+  computes instead of waiting takes a core beside the CPU threads of the runtime.
 - **Cancelling.** Quixote calls `RequestCancel()` when the query is cancelled or needs
   no more rows. The call comes at most once, on any thread, and can come just before
   `Evaluate` starts, so remember it. Make `Evaluate` return soon, with any batch or by
   throwing an `EngineError` of `ErrorCode::Cancelled`. Any other exception fails the
-  query. The query ends only after `Evaluate` returns. Set your own timeouts.
+  query. The query ends only after `Evaluate` returns. Set your own timeouts. For the
+  time before there is an evaluator, `open` gets a `CancelToken` in
+  `CallRequest::cancel`. It works as for a [data source](#read-your-own-data-source).
 - **Errors.** An exception ends the query and reaches the caller unchanged. Return null
   for a row that has no answer.
 - **Memory.** Quixote borrows your result, as with a data source.
@@ -450,11 +468,15 @@ The program prints `most=2`.
   belong to the session. `UnregisterFunction(name)` removes one, and queries that are
   already planned keep it.
 
-### Combine the values of a group
+### Register your own aggregate
 
-If SQL cannot combine your values, such as sketches of distinct users, collect them with
-`list()` and give the list to your own function. This works for small groups. A way to
-register your own aggregate is planned.
+This feature is experimental and can still change.
+
+`Session::RegisterAggregate` lets SQL call an aggregate function that your application
+defines, for values that SQL cannot combine, such as sketches of distinct users. You name
+a type for what the function keeps for one group, its state, and give four functions that
+make a state, add rows, merge two states and return results. Quixote finds the groups,
+stores the states and calls you with whole batches.
 
 ```cpp
 --8<-- "examples/cpp/merge_sets.cc"
@@ -462,18 +484,38 @@ register your own aggregate is planned.
 
 The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
 
-- **Subquery.** Compute the list in a subquery, as here. `acme_merge_sets(list(users))` in one
-  `SELECT` is an error.
-- **Order.** The values come in any order, and it can change from run to run. If your result
-  depends on it, use `list(users ORDER BY ...)` with keys that no two rows share.
-- **Nulls.** `list()` keeps them. Without `GROUP BY`, a query of no rows gives one list that is
-  null itself. The function here returns null if it finds no set, as `sum()` does.
-- **Memory.** All values of a group are in memory at once, and the query needs room to work
-  beside them. For its memory limit, allow ten times the size of the largest group and 100
-  bytes for each of its values. Set `RuntimeOptions::spill_directory`, so that the values
-  of other groups can go to disk. One group can have 2 GiB at most.
-- **Speed.** A query calls your function on one I/O thread, one batch after the other. The
-  other cores do not help with the merge.
+- **Where you can call it.** Wherever SQL allows an aggregate, also beside built-in ones,
+  with `FILTER`, in `HAVING` and `ORDER BY`, with `ROLLUP`, and without `GROUP BY`.
+- **Where you cannot.** `DISTINCT` or `ORDER BY` inside the call, `OVER`, a stored view, a
+  subquery without `GROUP BY` that reads columns of the outer query, and a `SELECT` that also
+  has `count`, `sum` or `avg` with `DISTINCT` report an error. To call one of your scalar
+  functions on the result, group in a subquery first.
+- **Order.** Threads group their rows independently of each other and merge their states at
+  the end. Rows and merges come in an order that changes from run to run, so the result
+  should not depend on it.
+- **States.** A state never moves in memory. No two threads use it at the same time, but the
+  thread can change. Calls with other states can run meanwhile, so guard what your functions
+  share. After `merge`, the states in `from` are destroyed, so you can move their contents.
+- **Waiting.** The functions run on the threads that do the query's work. They must not wait
+  for a server, a lock that is held for long, or another query.
+- **Nulls and empty groups.** Null arguments are passed on. A group whose rows a `FILTER`
+  drops has a state that has seen no row. So has a query without `GROUP BY` that reads no
+  rows.
+- **Constant arguments.** The precision in `acme_sketch(12, users)` arrives as a column with
+  the same value in each row.
+- **Memory.** What you allocate from `AggregateRequest::memory` counts against the query's
+  limit, and memory from elsewhere does not. Keep the pointer only in the state, because it
+  is valid as long as the state. Each thread has states of its own for the
+  groups it sees, so with many groups there can be several states for each. A query that
+  exceeds its limit ends with an error, because states cannot go to temporary files.
+  `list(x)` in a subquery and a scalar function that takes the list can use them.
+- **Results.** Return one column with a row for each state. `finish` can be called again for
+  the same states, so do not change them. Quixote copies your result.
+- **Errors and cancelling.** An exception in any function ends the query and reaches the
+  caller unchanged. Quixote looks for a cancel between two calls, but `create` can run up to
+  256 times before that.
+- **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
+  function and an aggregate.
 
 ## Profile and memory stats
 

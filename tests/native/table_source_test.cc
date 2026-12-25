@@ -540,7 +540,7 @@ void CancelStopsABlockedRead() {
     return source;
   }).Stream();
   entered->wait();
-  // The blocked read holds the only I/O worker and no CPU worker.
+  // The blocked read holds no CPU worker.
   auto table = Table::FromBatches(kEvents, {HostBatch(Rows(0, 3), {0, 1, 2, 3})});
   CHECK(Values(other.FromTable(table).Select({Col("id").Sum()}).Collect()) == std::vector<Cell>{3});
   session.Cancel();
@@ -744,7 +744,7 @@ void ALateCancelPreventsTheFirstRead() {
   std::optional<ErrorCode> code;
   auto query = detail::RuntimeAccess::Start(session, [&, begun = false](detail::QueryState& state, std::size_t) mutable {
     if (!std::exchange(begun, true))
-      state.StartStreamRead([&] {
+      state.StartHostCall([&] {
         try { (void)detail::ReadSource(*source, state); }
         catch (const EngineError& error) { code = error.code(); }
         done.count_down();

@@ -563,7 +563,7 @@ class IndexProtocol : public TCompactProtocolT<Transport> {
 // An unusable optional block leaves the ordinary column reader in charge.
 template<class Parse>
 bool ReadIndex(const File& file, IndexBlock block, int64_t end, WireBytes& bytes, Parse parse) {
-  if (!block.valid(end) || block.length > (16 << 20)) return false;
+  if (!block.valid(end) || block.length > kLargestIndex) return false;
   bytes.resize(block.length);
   file.Read(block.offset, std::as_writable_bytes(std::span(bytes)));
   try {
@@ -720,7 +720,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
-                 const HiddenRows* hidden) {
+                 const HiddenRows* hidden, const std::function<void()>& before_rest) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -793,6 +793,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
     out.locations.clear();
     return;
   }
+  if (before_rest && !out.ranges.empty()) before_rest();
   for (size_t i = 0; i < selected.size(); ++i)
     if (!out.ranges.empty() && out.locations[i].empty())
       ReadLocations(file, group.Column(selected[i]), group.Indexes(selected[i]), layout.footer_start, group.rows, out.locations[i]);
@@ -856,8 +857,8 @@ bool ContradictoryRanges(const ScanProjection& projection) {
 }
 
 const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-                           std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  const auto stats_at = [&](size_t slot) { return group.Column(filters[slot]); };
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  const auto stats_at = [&](size_t slot) { return kept ? kept->Column(filters[slot]) : group.Column(filters[slot]); };
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
@@ -867,8 +868,8 @@ const BoundExpr* Excluding(const FileLayout& file, const RowGroup& group, std::s
 }
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
-  return !Excluding(file, group, filters, predicates);
+              std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept) {
+  return !Excluding(file, group, filters, predicates, kept);
 }
 
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr) {
@@ -926,13 +927,15 @@ static bool BoundsFit(const ColumnRange& stats, ValueEncoding encoding, Type typ
   return true;
 }
 
-bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr) {
+bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const size_t> columns, const BoundExpr& expr,
+                 GroupStats* kept) {
+  const auto stats_of = [&](size_t c) { return kept ? kept->Column(c) : group.Column(c); };
   // A NULL from a column, a bound or a list can make the condition NULL, and that is not false.
   const auto unsure = [&](const auto& self, const BoundExpr& e) -> bool {
     CheckStack();
     if (e.op == Op::Column) {
       const auto c = columns[e.column];
-      const auto stats = group.Column(c);
+      const auto stats = stats_of(c);
       return stats.null_count > 0 || (stats.null_count < 0 && file.schema.fields[c].nullable) ||
              !BoundsFit(stats, file.encodings[c], file.schema.fields[c].type);
     }
@@ -940,7 +943,7 @@ bool NoneMatches(const FileLayout& file, const RowGroup& group, std::span<const 
            (e.right && self(self, *e.right)) || (e.otherwise && self(self, *e.otherwise));
   };
   if (unsure(unsure, expr)) return false;
-  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return group.Column(columns[slot]); });
+  const auto possible = Matches(expr, file, group.rows, columns, [&](size_t slot) { return stats_of(columns[slot]); });
   return possible && !*possible;
 }
 
@@ -2024,20 +2027,8 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
 }
 }  // namespace
 
-Footer FooterReader::Read(const File& file) {
-  const auto size = file.size();
-  if (size < 12) Invalid("Parquet file is too short");
-  std::array<std::byte, 4> header;
-  std::array<std::byte, 8> trailer;
-  file.Read(0, header); file.Read(size - 8, trailer);
-  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
-  if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
-    Invalid("invalid Parquet magic");
-  uint32_t length = 0;
-  for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
-  if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
-    Invalid("invalid Parquet footer length");
-  const auto bytes = size_t{length} + CompactReader::kPadding;
+// Room for `bytes`, in the block of the footers before it if that has some left.
+uint8_t* FooterReader::Place(size_t bytes) {
   if (bytes > size_ - used_) {
     // The files of a data set mostly have footers of one size. Leave room for the next ones,
     // up to a few megabytes. The kernel provides only the pages that are used.
@@ -2048,10 +2039,40 @@ Footer FooterReader::Read(const File& file) {
     used_ = 0;
   }
   files_ -= files_ != 0;
-  auto* begin = block_.get() + used_;
   used_ += bytes;
+  return block_.get() + used_ - bytes;
+}
+
+Footer FooterReader::Read(const File& file) {
+  const auto size = file.size();
+  if (size < 12) Invalid("Parquet file is too short");
+  std::array<std::byte, 4> header;
+  std::array<std::byte, 8> trailer;
+  std::vector<std::byte> end;
+  if (file.IsSlow()) {
+    // Has the whole footer of most files.
+    end.resize(std::min<int64_t>(size, 64 << 10));
+    file.Read(size - end.size(), end);
+    // The start of a longer file would need a request of its own. Other readers do not look at it either.
+    std::memcpy(header.data(), std::ssize(end) == size ? static_cast<const void*>(end.data()) : "PAR1", 4);
+    std::memcpy(trailer.data(), end.data() + end.size() - 8, 8);
+    end.resize(end.size() - 8);
+  } else {
+    file.Read(0, header);
+    file.Read(size - 8, trailer);
+  }
+  if (!std::memcmp(trailer.data() + 4, "PARE", 4)) Unsupported("encrypted Parquet is unsupported");
+  if (std::memcmp(header.data(), "PAR1", 4) || std::memcmp(trailer.data() + 4, "PAR1", 4))
+    Invalid("invalid Parquet magic");
+  uint32_t length = 0;
+  for (int i = 0; i < 4; ++i) length |= uint32_t(trailer[i]) << (8 * i);
+  if (!length || length > size - 12 || length > SIZE_MAX - CompactReader::kPadding)
+    Invalid("invalid Parquet footer length");
+  auto* const begin = Place(size_t{length} + CompactReader::kPadding);
   const auto start = size - 8 - length;
-  file.Read(start, std::as_writable_bytes(std::span(begin, length)));
+  const auto known = std::min<size_t>(length, end.size());
+  if (known) std::memcpy(begin + length - known, end.data() + end.size() - known, known);
+  if (known < length) file.Read(start, std::as_writable_bytes(std::span(begin, length - known)));
   std::memset(begin + length, 0, CompactReader::kPadding);
   return {std::shared_ptr<const uint8_t[]>(block_, begin), length, start};
 }
@@ -2143,6 +2164,28 @@ FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t foo
                                             positions_.capacity() * sizeof(uint32_t) +
                                             constants_.capacity() * sizeof(constants_[0]) +
                                             wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
+}
+
+bool FooterColumns::IsFooterOf(const File& file) const {
+  // Behind it come its length and the magic number.
+  std::array<uint8_t, 8> trailer{0, 0, 0, 0, 'P', 'A', 'R', '1'};
+  for (int i = 0; i < 4; ++i) trailer[i] = static_cast<uint8_t>(footer_bytes_ >> (8 * i));
+  const auto size = footer_bytes_ + trailer.size();
+  if (static_cast<uint64_t>(file.size()) < size) return false;
+  auto at = file.size() - static_cast<int64_t>(size);
+  // In pieces, because a footer can be large and this memory has no budget.
+  std::array<uint8_t, 16 << 10> piece;
+  const auto follows = [&](std::span<const uint8_t> expected) {
+    while (!expected.empty()) {
+      const auto bytes = std::span(piece).first(std::min(piece.size(), expected.size()));
+      file.Read(at, std::as_writable_bytes(bytes));
+      if (std::memcmp(bytes.data(), expected.data(), bytes.size())) return false;
+      at += static_cast<int64_t>(bytes.size());
+      expected = expected.subspan(bytes.size());
+    }
+    return true;
+  };
+  return follows({footer_.get(), footer_bytes_}) && follows(trailer);
 }
 
 FooterColumns::~FooterColumns() {

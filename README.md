@@ -134,7 +134,6 @@ and the C++20 SDK.
 - Documentation: [quixote.sh](https://quixote.sh/)
 - Benchmarks: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
 - For collaborators: [contributor guide](docs/contributor-guide.md) · [open `agent-ready` issues](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-- Status notes: [docs/development-progress.md](docs/development-progress.md)
 - Agent exports: [llms.txt](https://quixote.sh/llms.txt) · [llms-full.txt](https://quixote.sh/llms-full.txt)
 - Examples: `examples/` and `benchmarks/tpch/`
 

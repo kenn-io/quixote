@@ -35,6 +35,11 @@ alignas(16) inline constexpr uint8_t second_high[16] = {
 alignas(32) inline constexpr uint8_t keep[64] = {
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+// Bytes from 32 - n on clear them.
+alignas(32) inline constexpr uint8_t clear[64] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
 inline constexpr size_t block = 64;
 
 template <class V>
@@ -95,6 +100,36 @@ bool Valid(const uint8_t* data, size_t size, size_t readable) noexcept {
       input[k / V::size] = in_place ? V::And(V::Load(data + i + k), V::Load(keep + 32 - (left > k ? std::min(left - k, V::size) : 0)))
                                     : V::Load(tail + k);
     checker.Add(input);
+  }
+  return checker.Valid();
+}
+
+// The last block ends where the text does. So only the first one can have bytes that do not count.
+template <class V>
+bool ValidWithout(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept {
+  Checker<V> checker;
+  auto found = V::Zero();
+  typename V::Vec input[block / V::size];
+  // Looks at each block at once: a text can go on for long after the first byte that decides.
+  const auto fails = [&] {
+    for (const auto& v : input) found = V::Or(found, V::Equal(v, excluded));
+    checker.Add(input);
+    return V::Any(V::Or(found, checker.error));
+  };
+  if (const auto left = (size - begin) % block) {
+    alignas(V::size) uint8_t copy[block] = {};
+    const auto* from = copy;
+    if (begin + left >= block) from = data + begin + left - block;
+    else std::memcpy(copy + block - left, data + begin, left);
+    const size_t before = block - left;
+    for (size_t k = 0; k < block; k += V::size)
+      input[k / V::size] = V::And(V::Load(from + k), V::Load(clear + 32 - (before > k ? std::min(before - k, V::size) : 0)));
+    if (fails()) return false;
+    begin += left;
+  }
+  for (; begin < size; begin += block) {
+    for (size_t k = 0; k < block; k += V::size) input[k / V::size] = V::Load(data + begin + k);
+    if (fails()) return false;
   }
   return checker.Valid();
 }

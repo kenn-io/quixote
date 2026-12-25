@@ -25,6 +25,7 @@ struct ValueEncoding {
 };
 // Turns INT32 into INT64, or FLOAT into DOUBLE, for a column of the wide type.
 void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to);
+constexpr int32_t kLargestIndex = 16 << 20;  // Nobody reads a longer block.
 struct IndexBlock {
   int64_t offset = 0;
   int32_t length = 0;
@@ -87,6 +88,8 @@ class FooterColumns {
   FooterColumns& operator=(const FooterColumns&) = delete;
   void Keep(size_t column) const;
   size_t footer_bytes() const { return footer_bytes_; }
+  // Whether the file ends with this footer, byte for byte.
+  bool IsFooterOf(const File&) const;
   const ConstantColumn* Constant(size_t column) const { return constants_.empty() ? nullptr : constants_[column].get(); }
   // Blank for a nested column, which has no chunk of its own.
   ColumnRange Range(size_t column, size_t group) const {
@@ -169,6 +172,7 @@ class FooterReader {
   explicit FooterReader(size_t files) : files_(files) {}
   Footer Read(const File&);
  private:
+  uint8_t* Place(size_t bytes);
   size_t files_;  // Left to read.
   std::shared_ptr<uint8_t[]> block_;
   size_t used_ = 0, size_ = 0;
@@ -192,25 +196,44 @@ struct PageSelection {
 };
 bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
                    int64_t rows, std::pmr::vector<PageLocation>&);
+// `before_rest` runs if rows are left, before the pages of the columns behind the first `eager` ones are read.
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter>, PageSelection&, int64_t begin, int64_t end,
-                 const HiddenRows* hidden = nullptr);
+                 const HiddenRows* hidden = nullptr,
+                 const std::function<void()>& before_rest = {});
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 // The least and the greatest number of a chunk, if the statistics are sure to name them and not only limits.
 std::optional<std::pair<Int128, Int128>> ExtremeNumbers(const ColumnRange&, ValueEncoding, Type);
 // The same for text and binary values.
 std::optional<std::pair<std::string_view, std::string_view>> ExtremeStrings(const ColumnRange&, Type);
+// The statistics of one row group. Each look at them decodes a part of the footer, so this keeps the first few.
+class GroupStats {
+ public:
+  void Begin(const RowGroup& group) { group_ = &group; count_ = 0; }
+  ColumnRange Column(size_t c) {
+    for (size_t i = 0; i < count_; ++i) if (kept_[i].first == c) return kept_[i].second;
+    const auto range = group_->Column(c);
+    if (count_ < kept_.size()) kept_[count_++] = {c, range};
+    return range;
+  }
+ private:
+  const RowGroup* group_ = nullptr;
+  size_t count_ = 0;
+  std::array<std::pair<size_t, ColumnRange>, 4> kept_;
+};
+// These may take the statistics from `kept`, which has begun with the group.
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
-              std::span<const std::shared_ptr<const BoundExpr>> predicates);
+              std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);
 // A condition that is true for exactly the rows for which `expr` is false. Nothing if statistics cannot decide it.
 std::shared_ptr<const BoundExpr> Negation(const std::shared_ptr<const BoundExpr>& expr);
 // Whether the statistics prove that a condition is false for every row, and null for none.
-bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr);
+bool NoneMatches(const FileLayout&, const RowGroup&, std::span<const size_t> columns, const BoundExpr& expr,
+                 GroupStats* kept = nullptr);
 // The first condition that excludes every row, according to the statistics.
 const BoundExpr* Excluding(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
-                           std::span<const std::shared_ptr<const BoundExpr>> predicates);
+                           std::span<const std::shared_ptr<const BoundExpr>> predicates, GroupStats* kept = nullptr);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
                           const std::shared_ptr<MemoryLedger>& = nullptr, const Share& = {});
 }  // namespace quixote::detail::parquet_scan
