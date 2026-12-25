@@ -4736,7 +4736,6 @@ bool KeepsBuildOrder(const JoinPlan& plan) {
   }
 }
 
-namespace {
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
       plan.row_limit || plan.single_row || plan.schema != schema) return false;
@@ -4745,6 +4744,7 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   return true;
 }
 
+namespace {
 // One output row for each input row, in the same order.
 bool IsProjection(const BoundPlan& plan) {
   return !plan.upstream && !plan.aggregate && plan.predicates.empty() && plan.order.empty() &&
