@@ -7,6 +7,7 @@
 #include "collected.h"
 #include "kernels_ext.h"
 #include "nested_key.h"
+#include "sort.h"
 #include "string_search_block.h"
 
 #include <algorithm>
@@ -2161,13 +2162,13 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
 }  // namespace
 
 namespace {
-std::optional<BoundPlan> AddExtremeKeys(const BoundPlan& input, std::vector<Expr>& expressions);
+std::optional<std::pair<BoundPlan, std::vector<Expr>>> AddExtremeKeys(const BoundPlan& input, const std::vector<Expr>& expressions);
 }  // namespace
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   if (std::ranges::any_of(expressions, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, {}, expressions);
   if (NeedsStage(input)) return BindSelect(StageInput(input), expressions);
-  if (auto rewritten = expressions; const auto keyed = AddExtremeKeys(input, rewritten)) return BindSelect(*keyed, rewritten);
+  if (const auto keyed = AddExtremeKeys(input, expressions)) return BindSelect(keyed->first, keyed->second);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
   plan.upstream = input.upstream;
   bool first = true;
@@ -2337,11 +2338,23 @@ bool ContainsDistinct(const ExprNode& node) {
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
 }
 
-// Finds each MIN and MAX of lists, structs or maps.
+// Whether an expression makes a list, struct or map of values that are none.
+bool MakesNested(const ExprNode& node) {
+  CheckStack();
+  if (node.op == Op::StructPack || node.type.is_nested()) return true;
+  for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+    if (child && MakesNested(*child)) return true;
+  return std::ranges::any_of(node.fields, [](const auto& field) { return MakesNested(*field.second); });
+}
+
+// Finds each MIN and MAX of lists, structs or maps. Only those that can be one are bound for their type, because
+// this can take long, as for a regular expression.
 void FindNestedExtremes(const ExprNode& node, const BoundPlan& input, std::vector<const ExprNode*>& found) {
   CheckStack();
   if (KeepsKey(node.op)) {
-    if (!node.type.is_nested() && Bind(*node.left, input, false).field.type.is_nested()) found.push_back(&node);
+    const auto nested = [](const Field& field) { return field.type.is_nested(); };
+    if (!node.type.is_nested() && (MakesNested(*node.left) || std::ranges::any_of(input.schema.fields, nested)) &&
+        Bind(*node.left, input, false).field.type.is_nested()) found.push_back(&node);
     return;
   }
   for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
@@ -2372,17 +2385,23 @@ TreePtr<const ExprNode> Replace(const TreePtr<const ExprNode>& node, const std::
 
 // Such aggregates read a column with the keys of the values, which the input gets, and know the type to return.
 // Nothing if there are none.
-std::optional<BoundPlan> AddExtremeKeys(const BoundPlan& input, std::vector<Expr>& expressions) {
+std::optional<std::pair<BoundPlan, std::vector<Expr>>> AddExtremeKeys(const BoundPlan& input, const std::vector<Expr>& expressions) {
   std::vector<const ExprNode*> found;
-  for (const auto& expr : expressions) FindNestedExtremes(ExprAccess::Get(expr), input, found);
+  for (const auto& expr : expressions) {
+    // Most are columns.
+    const auto& node = ExprAccess::Get(expr);
+    const auto& named = node.op == Op::Alias ? *node.left : node;
+    if (named.op != Op::Column) FindNestedExtremes(named, input, found);
+  }
   if (found.empty()) return {};
   std::vector<Expr> keys;
   for (const auto* node : found) keys.push_back(ExprAccess::Make(*node->left));
   NestedKeys types;
   auto keyed = AddNestedKeys(input, keys, types);
   for (size_t i = 0; i < found.size(); ++i) keys[i] = ExprAccess::Make({found[i]->op, {}, 0, *types[i], ExprAccess::Node(keys[i])});
-  for (auto& expr : expressions) expr = ExprAccess::Share(Replace(ExprAccess::Node(expr), found, keys));
-  return keyed;
+  auto rewritten = expressions;
+  for (auto& expr : rewritten) expr = ExprAccess::Share(Replace(ExprAccess::Node(expr), found, keys));
+  return std::pair{std::move(keyed), std::move(rewritten)};
 }
 
 void FindDistinct(const ExprNode& node, std::vector<const ExprNode*>& found) {
@@ -2551,7 +2570,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (std::ranges::any_of(aggregates, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, keys, aggregates);
   if (NeedsStage(input)) return BindGroupBy(StageInput(input), keys, aggregates);
-  if (auto rewritten = aggregates; const auto keyed = AddExtremeKeys(input, rewritten)) return BindGroupBy(*keyed, keys, rewritten);
+  if (const auto keyed = AddExtremeKeys(input, aggregates)) return BindGroupBy(keyed->first, keys, keyed->second);
   {
     auto columns = keys;
     NestedKeys types;
@@ -2583,10 +2602,18 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   return plan;
 }
 
+// Whether a stage sorts by a column that the stage before made for this, the key of a list, struct or map.
+static bool SortsByNestedKeys(const BoundPlan& sort) {
+  return sort.upstream && std::ranges::any_of(sort.order, [&](const auto& key) {
+    return key.column < sort.upstream->values.size() && sort.upstream->values[key.column]->op == Op::EncodeKey;
+  });
+}
+
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
   // A sort by the keys of lists ends with a projection that drops them. The limit goes below it, next to the sort,
-  // which then keeps only the first rows.
-  if (input.upstream && !input.upstream->order.empty() && !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
+  // which then keeps only the first rows. That pays as long as they are few: beyond that a sort of all rows is faster.
+  if (input.upstream && SortsByNestedKeys(*input.upstream) && rows <= RowOrder::run_rows && offset <= RowOrder::run_rows - rows &&
+      !NeedsStage(input) && !input.ExtendsRows() && input.predicates.empty() &&
       input.distinct == BoundPlan::Distinct::None && std::ranges::all_of(input.values, [](const auto& v) { return v->op == Op::Column; })) {
     auto plan = input;
     plan.upstream = std::make_shared<BoundPlan>(BindLimit(*input.upstream, rows, offset));
@@ -2933,12 +2960,12 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "sort requires at least one key");
   auto projected = StageInput(input);
-  auto result = BindInput(input.schema);
-  auto order = SortColumns(projected, result, keys);
-  if (projected.values.size() == result.values.size()) {
-    projected.order = std::move(order);
+  if (std::ranges::none_of(keys, [&](const SortKey& key) { return input.schema.fields[SortColumn(input.schema, key.name)].type.is_nested(); })) {
+    for (const auto& key : keys) projected.order.push_back({SortColumn(input.schema, key.name), key.descending, key.nulls_first});
     return projected;
   }
+  auto result = BindInput(input.schema);
+  auto order = SortColumns(projected, result, keys);
   auto sorted = StageInput(projected);
   sorted.order = std::move(order);
   result.upstream = std::make_shared<BoundPlan>(std::move(sorted));
