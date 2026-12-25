@@ -691,13 +691,20 @@ void ColumnReader::FinishPage(Page page) {
     // From here on, this is a page of the wide type in PLAIN encoding.
     const auto present = CountPresent(page_left_);
     const auto narrow = size_t{present} * width;
+    if (delta_active_ && delta_.remaining() != present) Invalid("Parquet delta count disagrees with definition levels");
     if (!present) {
       plain_ = data + levels_bytes;
       plain_bytes_ = 0;
     } else if (delta_active_) {
-      auto numbers = MutableBuffer::Allocate(budget_, narrow);
-      delta_.Read({reinterpret_cast<int32_t*>(numbers.data()), present});
-      replace(present, encoding_.bytes, [&](std::byte* dest) { WidenNumbers(type_, {numbers.data(), narrow}, dest); });
+      replace(present, encoding_.bytes, [&](std::byte* dest) {
+        std::array<int32_t, 1024> numbers;
+        for (uint32_t done = 0; done < present;) {
+          const auto part = std::span(numbers).first(std::min<size_t>(numbers.size(), present - done));
+          delta_.Read(part);
+          WidenNumbers(type_, std::as_bytes(part), dest + size_t{done} * encoding_.bytes);
+          done += static_cast<uint32_t>(part.size());
+        }
+      });
     } else {
       if (narrow > uint64_t(plain_bytes_)) Invalid("truncated Parquet PLAIN values");
       replace(present, encoding_.bytes, [&](std::byte* dest) {

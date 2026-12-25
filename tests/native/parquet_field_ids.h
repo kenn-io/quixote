@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// Puts field IDs into a Parquet file, which our writer cannot do yet.
+// Changes the footer of a Parquet file, for example to put field IDs there, which our writer cannot do yet.
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,10 +15,9 @@
 #include "vendor/thrift/transport/TBufferTransports.h"
 
 namespace quixote::test {
-using Ids = std::map<std::string, int32_t>;  // By the path of a field, such as "st.x" or "l.list.element".
-
-// The same file with these field IDs and no others.
-inline std::shared_ptr<const Bytes> WithIds(const Bytes& file, const Ids& ids) {
+// The same file with what `edit` makes of its footer.
+template <class Edit>
+std::shared_ptr<const Bytes> WithFooter(const Bytes& file, const Edit& edit) {
   namespace format = quixote::detail::parquet_format;
   using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
   using Protocol = quixote_thrift::thrift::protocol::TCompactProtocolT<Transport>;
@@ -29,21 +28,7 @@ inline std::shared_ptr<const Bytes> WithIds(const Bytes& file, const Ids& ids) {
   format::FileMetaData footer;
   Protocol in(std::make_shared<Transport>(bytes, length, Transport::OBSERVE));
   footer.read(&in);
-  size_t used = 0;
-  const auto visit = [&](auto& self, size_t& at, const std::string& parent) -> void {
-    auto& field = footer.schema[at++];
-    const auto path = at == 1 ? std::string() : parent.empty() ? field.name : parent + "." + field.name;
-    field.__isset.field_id = false;
-    if (const auto id = ids.find(path); id != ids.end()) {
-      field.__set_field_id(id->second);
-      ++used;
-    }
-    const int children = field.__isset.num_children ? field.num_children : 0;
-    for (int i = 0; i < children; ++i) self(self, at, path);
-  };
-  size_t at = 0;
-  visit(visit, at, "");
-  CHECK(used == ids.size());
+  edit(footer);
   const auto encoded = std::make_shared<Transport>();
   Protocol out(encoded);
   footer.write(&out);
@@ -58,5 +43,28 @@ inline std::shared_ptr<const Bytes> WithIds(const Bytes& file, const Ids& ids) {
   add(&size, 4);
   add("PAR1", 4);
   return result;
+}
+
+using Ids = std::map<std::string, int32_t>;  // By the path of a field, such as "st.x" or "l.list.element".
+
+// The same file with these field IDs and no others.
+inline std::shared_ptr<const Bytes> WithIds(const Bytes& file, const Ids& ids) {
+  return WithFooter(file, [&](quixote::detail::parquet_format::FileMetaData& footer) {
+    size_t used = 0;
+    const auto visit = [&](auto& self, size_t& at, const std::string& parent) -> void {
+      auto& field = footer.schema[at++];
+      const auto path = at == 1 ? std::string() : parent.empty() ? field.name : parent + "." + field.name;
+      field.__isset.field_id = false;
+      if (const auto id = ids.find(path); id != ids.end()) {
+        field.__set_field_id(id->second);
+        ++used;
+      }
+      const int children = field.__isset.num_children ? field.num_children : 0;
+      for (int i = 0; i < children; ++i) self(self, at, path);
+    };
+    size_t at = 0;
+    visit(visit, at, "");
+    CHECK(used == ids.size());
+  });
 }
 }  // namespace quixote::test
