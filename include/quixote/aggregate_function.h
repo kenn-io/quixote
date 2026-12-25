@@ -33,9 +33,9 @@ struct AnyAggregate {
 // EXPERIMENTAL: everything in this file can still change.
 
 struct AggregateRequest {
-  // Memory that counts against the query's limit. It lives longer than all states of the query and can be used
-  // from several threads. An allocation beyond the limit throws an EngineError of ErrorCode::ResourceLimit.
-  // Memory from elsewhere is not counted.
+  // Memory that counts against the query's limit. It lives as long as the states that are made with it, so keep it
+  // nowhere else: another GROUP BY of the same query has its own. Several threads can use it at once. An allocation
+  // beyond the limit throws an EngineError of ErrorCode::ResourceLimit. Memory from elsewhere is not counted.
   std::pmr::memory_resource* memory = nullptr;
 };
 

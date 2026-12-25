@@ -456,9 +456,9 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
 - **Where you can call it.** Wherever SQL allows an aggregate, also beside built-in ones,
   with `FILTER`, in `HAVING` and `ORDER BY`, with `ROLLUP`, and without `GROUP BY`.
 - **Where you cannot.** `DISTINCT` or `ORDER BY` inside the call, `OVER`, a stored view, a
-  subquery that reads columns of the outer query, and a `SELECT` that also has a built-in
-  aggregate with `DISTINCT` report an error. To call one of your scalar functions on the
-  result, group in a subquery first.
+  subquery without `GROUP BY` that reads columns of the outer query, and a `SELECT` that also
+  has `count`, `sum` or `avg` with `DISTINCT` report an error. To call one of your scalar
+  functions on the result, group in a subquery first.
 - **Order.** Threads group their rows independently of each other and merge their states at
   the end. Rows and merges come in an order that changes from run to run, so the result
   should not depend on it.
@@ -473,14 +473,16 @@ The program prints `home: visits=12, users=4` and `shop: visits=2, users=1`.
 - **Constant arguments.** The precision in `acme_sketch(12, users)` arrives as a column with
   the same value in each row.
 - **Memory.** What you allocate from `AggregateRequest::memory` counts against the query's
-  limit, and memory from elsewhere does not. Each thread has states of its own for the
+  limit, and memory from elsewhere does not. Keep the pointer only in the state, because it
+  is valid as long as the state. Each thread has states of its own for the
   groups it sees, so with many groups there can be several states for each. A query that
   exceeds its limit ends with an error, because states cannot go to temporary files.
   `list(x)` in a subquery and a scalar function that takes the list can use them.
 - **Results.** Return one column with a row for each state. `finish` can be called again for
   the same states, so do not change them. Quixote copies your result.
 - **Errors and cancelling.** An exception in any function ends the query and reaches the
-  caller unchanged. Quixote looks for a cancel between two calls.
+  caller unchanged. Quixote looks for a cancel between two calls, but `create` can run up to
+  256 times before that.
 - **Names.** The rules are those of `RegisterFunction`. One name cannot stand for a scalar
   function and an aggregate.
 

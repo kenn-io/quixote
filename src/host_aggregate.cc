@@ -21,8 +21,7 @@ using States = std::pmr::vector<void*>;
 // why this query did not go on with temporary files.
 class StateMemory final : public std::pmr::memory_resource {
  public:
-  StateMemory(const std::shared_ptr<QueryBudget>& budget, const std::string& aggregate)
-      : resource_(budget), aggregate_(aggregate) {}
+  StateMemory(const std::shared_ptr<QueryBudget>& budget, const HostGroupPlan& step) : resource_(budget), step_(step) {}
 
  private:
   void* do_allocate(size_t bytes, size_t alignment) override {
@@ -30,14 +29,19 @@ class StateMemory final : public std::pmr::memory_resource {
       return resource_.allocate(bytes, alignment);
     } catch (const EngineError& error) {
       if (error.code() != ErrorCode::ResourceLimit) throw;
-      throw EngineError(error.code(), std::string(error.what()) + "; a GROUP BY with an aggregate function of the host, here '" +
-                                          aggregate_ + "', cannot use temporary files");
+      std::string names;
+      for (const auto& call : step_.calls) {
+        const auto name = "'" + call.aggregate->name + "'";
+        if (names.find(name) == std::string::npos) names += (names.empty() ? "" : ", ") + name;
+      }
+      throw EngineError(error.code(), std::string(error.what()) + "; a GROUP BY with an aggregate function of the host (" +
+                                          names + ") cannot use temporary files");
     }
   }
   void do_deallocate(void* p, size_t bytes, size_t alignment) override { resource_.deallocate(p, bytes, alignment); }
   bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
   BudgetResource resource_;
-  const std::string& aggregate_;
+  const HostGroupPlan& step_;
 };
 
 // The places where one context makes the states of one call. The states can go to other contexts, so the
@@ -46,20 +50,19 @@ class StatePlaces {
  public:
   StatePlaces(std::pmr::memory_resource* memory, const AnyAggregate& function)
       : function_(function), blocks_(memory) {}
-  StatePlaces(const StatePlaces&) = delete;
-  StatePlaces& operator=(const StatePlaces&) = delete;
+  StatePlaces(StatePlaces&&) = default;
   ~StatePlaces() {
     for (const auto& block : blocks_)
       blocks_.get_allocator().resource()->deallocate(block.data(), block.size(), function_.state_alignment);
   }
-  // Adds this many new states.
-  void Make(size_t count, States& states) {
+  // Adds this many new states, or fewer if the query ends meanwhile.
+  void Make(QueryState& query, size_t count, States& states) {
     auto* memory = blocks_.get_allocator().resource();
     const auto size = function_.state_size;
     if (states.capacity() < states.size() + count) states.reserve(std::max(2 * states.capacity(), states.size() + count));
-    while (count) {
+    while (count && !query.IsTerminal()) {
       if (blocks_.empty() || used_ == blocks_.back().size()) {
-        const auto fit = blocks_.empty() ? 8 : std::min(2 * blocks_.back().size(), kBlockBytes) / size;
+        const auto fit = std::min(blocks_.empty() ? 8 * size : 2 * blocks_.back().size(), kBlockBytes) / size;
         const auto bytes = CheckedSize(std::max<size_t>(fit, 1), size);
         blocks_.emplace_back();  // So that nothing can fail once there is a block.
         try {
@@ -71,7 +74,7 @@ class StatePlaces {
         used_ = 0;
       }
       auto* place = blocks_.back().data() + used_;
-      const auto made = std::min(count, (blocks_.back().size() - used_) / size);
+      const auto made = std::min({count, (blocks_.back().size() - used_) / size, kAtOnce});
       function_.create({.memory = memory}, place, made);
       used_ += made * size;
       count -= made;
@@ -80,7 +83,7 @@ class StatePlaces {
   }
 
  private:
-  static constexpr size_t kBlockBytes = 256 << 10;
+  static constexpr size_t kBlockBytes = 256 << 10, kAtOnce = 256;
   const AnyAggregate& function_;
   std::pmr::vector<std::span<std::byte>> blocks_;
   size_t used_ = 0;  // bytes of the last block
@@ -132,12 +135,14 @@ class HostGroupStep {
   // A state can be in a place of any context, so all of them go before the first context does.
   ~HostGroupStep() {
     for (auto& context : contexts_) {
-      for (void* state : context.pair) Destroy(piles_, context.pile, state);
+      for (void* state : context.pair)
+        if (state) Destroy((*piles_)[context.pile], state);
       context.part.reset();
       context.groups.reset();
     }
-    for (size_t p = 0; p < piles_.size(); ++p)
-      for (void* state : std::span(piles_[p].states).subspan(piles_[p].next)) Destroy(piles_, p, state);
+    if (piles_)
+      for (const auto& pile : *piles_)
+        for (void* state : std::span(pile.states).subspan(pile.next)) Destroy(pile, state);
     whole_.reset();
     sources_.clear();
   }
@@ -145,7 +150,7 @@ class HostGroupStep {
   InvokeResult Invoke(QueryState& query, size_t index) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (output_->stopped || output_->finished) return InvokeResult::Finished;
-    std::call_once(started_, [&] { memory_.emplace(query.budget(), step_.calls.front().aggregate->name); });
+    std::call_once(started_, [&] { memory_.emplace(query.budget(), step_); });
     auto& context = contexts_[index];
     switch (phase_.load(std::memory_order_acquire)) {
       case Phase::Read: return Read(query, context);
@@ -170,8 +175,8 @@ class HostGroupStep {
 
   // Only the thread that runs the context uses this.
   struct Context {
-    std::optional<Reader> reader;
-    std::deque<StatePlaces> places;  // for each call
+    std::unique_ptr<Reader> reader;  // once it has rows
+    std::optional<std::pmr::vector<StatePlaces>> places;  // for each call
     std::unique_ptr<Groups> groups;  // that it finds while it reads
     // Two states from a pile that it merges, the first into the second.
     std::array<void*, 2> pair{};
@@ -202,8 +207,8 @@ class HostGroupStep {
     size_t Waiting() const { return states.size() - next; }
   };
 
-  static void Destroy(const std::vector<Pile>& piles, size_t pile, void* state) noexcept {
-    if (state && piles[pile].function->destroy) piles[pile].function->destroy(state);
+  static void Destroy(const Pile& pile, void* state) noexcept {
+    if (state && pile.function->destroy) pile.function->destroy(state);
   }
 
   [[noreturn]] static void Reject(const HostGroupPlan::Call& call, ErrorCode code, const std::string& what) {
@@ -222,7 +227,7 @@ class HostGroupStep {
     }
     if (wake) query.Wake();
     if (all_read) {
-      PlanMerge();
+      PlanMerge(query);
       query.Wake();
       return InvokeResult::Ready;
     }
@@ -238,18 +243,21 @@ class HostGroupStep {
   std::unique_ptr<Groups> MakeGroups() { return std::make_unique<Groups>(*memory_, step_); }
 
   // Makes the states of new groups.
-  void AddStates(Context& context) {
+  void AddStates(QueryState& query, Context& context) {
     auto& found = *context.groups;
-    if (context.places.empty())
-      for (const auto& call : step_.calls) context.places.emplace_back(&*memory_, call.aggregate->function);
+    if (!context.places) {
+      context.places.emplace(&*memory_);
+      context.places->reserve(step_.calls.size());
+      for (const auto& call : step_.calls) context.places->emplace_back(&*memory_, call.aggregate->function);
+    }
     for (size_t c = 0; c < step_.calls.size(); ++c)
-      context.places[c].Make(found.size() - found.states[c].size(), found.states[c]);
+      (*context.places)[c].Make(query, found.size() - found.states[c].size(), found.states[c]);
   }
 
   void Update(QueryState& query, Context& context, const Batch& batch) {
     const auto budget = query.budget();
     if (!context.groups) {
-      context.reader.emplace(budget);
+      context.reader = std::make_unique<Reader>(budget);
       context.groups = MakeGroups();
     }
     auto& found = *context.groups;
@@ -259,7 +267,7 @@ class HostGroupStep {
     for (uint64_t begin = 0; begin < batch.num_rows(); begin += most) {
       const auto count = std::min(most, batch.num_rows() - begin);
       AccumulateGroups(reader.scratch, step_.groups, columns, begin, count, {}, found.groups);
-      AddStates(context);
+      AddStates(query, context);
       const auto& ids = found.groups.scratch.ids;
       for (size_t c = 0; c < step_.calls.size(); ++c) {
         if (query.IsTerminal()) return;
@@ -284,7 +292,7 @@ class HostGroupStep {
   // Runs once, while all other contexts wait. With many groups, each context then puts a part of them together
   // from all sources. With a few, a part could be a single group, and one thread would merge one state after
   // the other. So the states of each group go on a pile, and any thread takes two of them at a time.
-  void PlanMerge() {
+  void PlanMerge(QueryState& query) {
     size_t most = 0;
     for (auto& context : contexts_) {
       context.reader.reset();
@@ -296,7 +304,7 @@ class HostGroupStep {
       auto& context = contexts_.front();
       context.groups = MakeGroups();
       context.groups->groups.FindOne(0, 1);
-      AddStates(context);
+      AddStates(query, context);
       sources_.emplace_back().groups = std::move(context.groups);
     }
     if (sources_.size() > 1 && (settings_.merge_in_pairs ? settings_.merge_in_pairs < 0 : most > contexts_.size())) {
@@ -316,7 +324,7 @@ class HostGroupStep {
     if (sources_.size() == 1) return;
     std::pmr::vector<uint32_t> rows(&*memory_), ids(&*memory_);
     // First all groups, so that their number is known, and then what belongs to each.
-    std::vector<std::vector<uint32_t>> places(sources_.size());
+    std::pmr::vector<std::pmr::vector<uint32_t>> places(sources_.size(), &*memory_);
     for (size_t s = 1; s < sources_.size(); ++s) {
       const auto& from = *sources_[s].groups;
       rows.resize(from.size());
@@ -327,11 +335,13 @@ class HostGroupStep {
       places[s].assign(ids.begin(), ids.end());
     }
     const auto groups = whole_->size(), calls = step_.calls.size();
+    piles_.emplace(&*memory_);
+    piles_->reserve(CheckedSize(groups, calls));
     for (size_t c = 0; c < calls; ++c) {
       whole_->states[c].resize(groups);
       for (size_t g = 0; g < groups; ++g) {
-        piles_.push_back({&whole_->Function(c), &whole_->states[c][g], States(&*memory_)});
-        auto& pile = piles_.back();
+        piles_->push_back({&whole_->Function(c), &whole_->states[c][g], States(&*memory_)});
+        auto& pile = piles_->back();
         pile.states.reserve(2 * sources_.size());
         if (void* first = std::exchange(*pile.result, nullptr)) pile.states.push_back(first);
       }
@@ -340,11 +350,11 @@ class HostGroupStep {
       auto& from = *sources_[s].groups;
       for (size_t c = 0; c < calls; ++c)
         for (size_t g = 0; g < from.size(); ++g) {
-          piles_[c * groups + places[s][g]].states.push_back(from.states[c][g]);
+          (*piles_)[c * groups + places[s][g]].states.push_back(from.states[c][g]);
           from.states[c][g] = nullptr;
         }
     }
-    for (auto& pile : piles_) {
+    for (auto& pile : *piles_) {
       pile.left = pile.states.size();
       if (pile.left > 1) ++piles_left_;
       else TakeResult(pile);
@@ -377,9 +387,9 @@ class HostGroupStep {
         if (parts_claimed_ == parts_) return InvokeResult::Waiting;
         context.number = parts_claimed_++;
       } else {
-        const auto found = std::ranges::find_if(piles_, [](const auto& pile) { return pile.Waiting() > 1; });
-        if (found == piles_.end()) return InvokeResult::Waiting;
-        context.pile = size_t(found - piles_.begin());
+        const auto found = std::ranges::find_if(*piles_, [](const auto& pile) { return pile.Waiting() > 1; });
+        if (found == piles_->end()) return InvokeResult::Waiting;
+        context.pile = size_t(found - piles_->begin());
         for (void*& state : context.pair) state = found->states[found->next++];
       }
     }
@@ -389,11 +399,11 @@ class HostGroupStep {
       context.sources = whole ? 0 : sources_.size();
       return {};
     }
-    auto& pile = piles_[context.pile];
+    auto& pile = (*piles_)[context.pile];
     {
       ProfileScope merge(output_->op, "GroupBy.Merge");
       pile.function->merge({&context.pair[0], 1}, {&context.pair[1], 1});
-      Destroy(piles_, context.pile, std::exchange(context.pair[0], nullptr));
+      Destroy(pile, std::exchange(context.pair[0], nullptr));
     }
     {
       std::lock_guard lock(mutex_);
@@ -470,7 +480,7 @@ class HostGroupStep {
     }
     if (context.published < context.part->size()) {
       context.ready = FinishRange(query, context);
-      return InvokeResult::Ready;
+      return context.ready ? InvokeResult::Ready : InvokeResult::Cancelled;
     }
     context.part.reset();
     context.published = context.next_source = context.sources = 0;
@@ -479,7 +489,11 @@ class HostGroupStep {
       std::lock_guard lock(mutex_);
       last = ++parts_done_ == parts_;
     }
-    if (last) FinishOutput();
+    if (last) {
+      // No state is left. The query can go on for long, so do not keep their places until it ends.
+      for (auto& other : contexts_) other.places.reset();
+      FinishOutput();
+    }
     query.Wake();
     return last ? InvokeResult::Finished : InvokeResult::Ready;
   }
@@ -491,8 +505,8 @@ class HostGroupStep {
   }
 
   // Nobody knows the size of a result before, so the first range is small, and the size of the last result
-  // decides about the next. If there is no memory for it, half of the groups may still fit.
-  Batch FinishRange(QueryState& query, Context& context) {
+  // decides about the next. If there is no memory for it, half of the groups may still fit. Nothing if the query ends.
+  std::optional<Batch> FinishRange(QueryState& query, Context& context) {
     const auto begin = context.published;
     auto count = std::min(context.range, context.part->size() - begin);
     for (;; count = (count + 1) / 2) {
@@ -500,6 +514,7 @@ class HostGroupStep {
       try {
         uint64_t bytes = 0;
         auto batch = Results(query, *context.part, begin, count, bytes, in_host);
+        if (!batch) return {};
         const uint64_t wanted = settings_.result_bytes ? settings_.result_bytes : 1 << 20;
         const auto next = std::max<uint64_t>(1, wanted * count / std::max<uint64_t>(bytes, 1));
         context.range = std::min({next, uint64_t{4} * count, uint64_t{32768}});
@@ -512,7 +527,8 @@ class HostGroupStep {
     }
   }
 
-  Batch Results(QueryState& query, const Groups& part, size_t begin, size_t count, uint64_t& bytes, bool& in_host) const {
+  std::optional<Batch> Results(QueryState& query, const Groups& part, size_t begin, size_t count, uint64_t& bytes,
+                               bool& in_host) const {
     const auto budget = query.budget();
     BudgetResource resource(budget);
     const auto own = ReduceGroups(budget, &resource, step_.groups, part.groups, begin, count);
@@ -520,6 +536,7 @@ class HostGroupStep {
     std::pmr::vector<uint32_t> rows(count, &resource);
     std::iota(rows.begin(), rows.end(), 0U);
     for (size_t c = 0; c < step_.calls.size(); ++c) {
+      if (query.IsTerminal()) return {};
       const auto& call = step_.calls[c];
       const auto& type = call.aggregate->function.result;
       in_host = true;
@@ -559,7 +576,7 @@ class HostGroupStep {
   std::unique_ptr<Groups> whole_;  // All groups, if there are no parts.
   std::atomic<size_t> divided_{0}, divided_done_{0};
   std::mutex mutex_;  // For what follows.
-  std::vector<Pile> piles_;
+  std::optional<std::pmr::vector<Pile>> piles_;
   size_t piles_left_ = 0, parts_claimed_ = 0, parts_done_ = 0;
 };
 }  // namespace

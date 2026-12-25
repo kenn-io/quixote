@@ -2116,6 +2116,17 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
   outer.values = std::move(values);
   return outer;
 }
+
+// For a plan whose expressions repeat what `input` computes too often, the input with a stage that computes it.
+std::optional<BoundPlan> StageRepeated(const BoundPlan& input, const BoundPlan& plan) {
+  const auto repeated = MostRepeated(plan);
+  if (repeated <= kRepeatedNodes) return {};
+  if (auto staged = StageComputed(input)) return staged;
+  if (repeated > kMostRepeated)
+    throw EngineError(ErrorCode::ResourceLimit,
+        "nested subqueries repeat a computed column too often; store the result of an inner one in a table first");
+  return {};
+}
 }  // namespace
 
 // Whether this is a call of an aggregate function of the host.
@@ -2168,12 +2179,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   };
   if (std::ranges::any_of(input.values, [](const auto& value) { return IsComputed(*value); }) &&
       std::ranges::any_of(expressions, repeats)) {
-    if (const auto repeated = MostRepeated(plan); repeated > kRepeatedNodes) {
-      if (const auto staged = StageComputed(input)) return BindSelect(*staged, expressions);
-      if (repeated > kMostRepeated)
-        throw EngineError(ErrorCode::ResourceLimit,
-            "nested subqueries repeat a computed column too often; store the result of an inner one in a table first");
-    }
+    if (const auto staged = StageRepeated(input, plan)) return BindSelect(*staged, expressions);
   }
   return plan;
 }
@@ -2727,8 +2733,11 @@ BoundPlan BindHostGroups(const BoundPlan& input, const std::vector<Expr>& keys, 
   std::vector<const BoundPlan*> readers;
   const BoundPlan* groups = &grouped;
   for (; !groups->aggregate; groups = groups->upstream.get()) readers.push_back(groups);
-  if (groups->upstream != input.upstream)
+  if (groups->upstream != input.upstream) {
+    // BindSelect has put what the input computes into a stage, see StageRepeated. All aggregates have to read that.
+    if (const auto staged = StageComputed(input)) return BindHostGroups(*staged, keys, aggregates);
     throw EngineError(ErrorCode::Internal, "a host grouping reads another input than its built-in aggregates");
+  }
 
   // The step reads columns alone. The projection in front of it computes them, on all threads. It has only what
   // the step reads: another column of the input may fail for a row that no aggregate looks at.
@@ -2792,6 +2801,10 @@ BoundPlan BindHostGroups(const BoundPlan& input, const std::vector<Expr>& keys, 
       call.arguments.schema.fields.push_back({"arg" + std::to_string(i), type, true, {}});
     }
     results.push_back({"_result_" + std::to_string(results.size()), node->host->function.result, true, {}});
+  }
+
+  if (std::ranges::any_of(input.values, [](const auto& value) { return IsComputed(*value); })) {
+    if (const auto staged = StageRepeated(input, source)) return BindHostGroups(*staged, keys, aggregates);
   }
 
   const auto append = [](BoundPlan& to, const Field& field, size_t at) {

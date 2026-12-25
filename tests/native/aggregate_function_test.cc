@@ -176,8 +176,8 @@ bool Has(const std::string& text, std::string_view part) { return text.find(part
 
 void SameAsSum() {
   Fixture f;
-  struct Statement { const char* sql; bool ordered = false; };
-  const std::vector<Statement> statements{
+  struct Statement { std::string sql; bool ordered = false; };
+  std::vector<Statement> statements{
       {"SELECT g, @(x) FROM t GROUP BY g"},
       {"SELECT @(x), g, count(*), count(x), min(x), @(id) FROM t GROUP BY g"},
       {"SELECT g % 3, id % 2, @(x), avg(x) FROM t GROUP BY 1, 2"},
@@ -211,6 +211,15 @@ void SameAsSum() {
       {"SELECT CASE WHEN id > 17 THEN r END, @(id) FROM (SELECT id, 100 % (id - 17) AS r FROM t) GROUP BY 1"},
       {"SELECT @(id), length(list(r) FILTER (WHERE id > 17)) FROM (SELECT id, 100 % (id - 17) AS r FROM t)"},
   };
+  // Each subquery doubles a column. From some depth on, the planner computes it in a step of its own, because an
+  // expression that is written out would repeat the innermost column too often.
+  std::string doubled = "t";
+  for (int depth = 1; depth < 12; ++depth) {
+    doubled = "(SELECT g, x + x AS x FROM " + doubled + ") s";
+    if (depth < 5) continue;
+    statements.push_back({"SELECT @(x), sum(x + x), median(x + x) FROM " + doubled});
+    statements.push_back({"SELECT g, @(x + x), sum(x) FROM " + doubled + " GROUP BY g"});
+  }
   for (const auto& [sql, ordered] : statements) {
     const auto expected = Read(f.Run(With(sql, "sum")), ordered);
     for (const size_t contexts : {1, 4}) {
@@ -219,7 +228,7 @@ void SameAsSum() {
           detail::host_group_settings = {.batch_rows = rows, .result_bytes = rows, .merge_in_pairs = pairs};
           const auto found = Read(f.Run(With(sql, "acme_sum"), contexts), ordered);
           if (found != expected)
-            throw std::runtime_error(std::string("other rows: ") + sql + ", contexts " + std::to_string(contexts) +
+            throw std::runtime_error("other rows: " + sql + ", contexts " + std::to_string(contexts) +
                                      ", pairs " + std::to_string(pairs));
         }
       }
@@ -335,6 +344,44 @@ void StopsEarly() {
   CHECK(f.host.finishes < 6000);
 }
 
+// After a cancel, the host is not asked for the results of the next aggregate, nor for thousands of states.
+void CancelStopsTheCalls() {
+  for (const std::string where : {"create", "finish"}) {
+    Fixture f;
+    int after = -1;
+    f.host.on_call = [&](const std::string& name) {
+      if (after >= 0) ++after;
+      else if (name == where) after = 0, f.session.Cancel();
+    };
+    (void)ErrorOf([&] { (void)f.Run("SELECT id, acme_sum(x), acme_sum(g) FROM t GROUP BY id", 1); }, ErrorCode::Cancelled);
+    CHECK(after < (where == "create" ? 256 : 1));
+    f.CheckEmpty();
+  }
+}
+
+// A state of this size is stored in the engine's blocks.
+struct Block { char bytes[1024]; };
+Aggregate<Block> Counting(std::function<void()> on_create) {
+  return {
+      .arguments = {Type::Int64},
+      .result = Type::Int64,
+      .create = [on_create = std::move(on_create)](const AggregateRequest&) { on_create(); return Block{}; },
+      .update = [](const Batch&, AggregateStates<Block>) {},
+      .merge = [](auto, auto) {},
+      .finish = [](AggregateStates<const Block> states) { return FixtureBatch(kResult, {Cells(states.size(), 1)}); },
+  };
+}
+
+// The sort ends before the second grouping begins, and nothing of the first is left then.
+void GivesBackItsBlocks() {
+  Fixture f;
+  uint64_t held = 0;
+  f.session.RegisterAggregate("acme_first", Counting([] {}));
+  f.session.RegisterAggregate("acme_second", Counting([&] { if (!held) held = f.runtime->stats().working_live_bytes; }));
+  (void)f.Run("SELECT acme_second(n) FROM (SELECT id, acme_first(x) AS n FROM t GROUP BY id ORDER BY n, id) GROUP BY n", 1);
+  CHECK(held > 0 && held < 6000 * sizeof(Block) / 2);
+}
+
 void MemoryLimit() {
   Fixture f(1 << 20);
   f.session.RegisterAggregate("acme_big", Aggregate<std::pmr::vector<char>>{
@@ -347,10 +394,21 @@ void MemoryLimit() {
         return FixtureBatch(kResult, {Cells(states.size(), 1)});
       },
   });
+  // There is room for one state of this size, but not for a few.
+  struct Large { char bytes[300000]; };
+  f.session.RegisterAggregate("acme_large", Aggregate<Large>{
+      .arguments = {Type::Int64},
+      .result = Type::Int64,
+      .create = [](const AggregateRequest&) { return Large{}; },
+      .update = [](const Batch&, AggregateStates<Large>) {},
+      .merge = [](auto, auto) {},
+      .finish = [](AggregateStates<const Large> states) { return FixtureBatch(kResult, {Cells(states.size(), 1)}); },
+  });
+  CHECK(f.Run("SELECT acme_large(x) FROM t", 1).num_rows() == 1);
   // Ten groups fit, and six thousand do not.
   CHECK(f.Run("SELECT id % 10, acme_big(x) FROM t GROUP BY 1").num_rows() == 10);
   const auto error = ErrorOf([&] { (void)f.Run("SELECT id, acme_big(x) FROM t GROUP BY id"); }, ErrorCode::ResourceLimit);
-  CHECK(Has(error, "an aggregate function of the host, here 'acme_big', cannot use temporary files"));
+  CHECK(Has(error, "an aggregate function of the host ('acme_big') cannot use temporary files"));
   CHECK(f.runtime->stats().working_live_bytes == 0);
 }
 
@@ -500,7 +558,8 @@ void Refusals() {
 int main(int argc, char** argv) {
   const std::pair<const char*, void (*)()> tests[]{
       {"SameAsSum", SameAsSum}, {"StatesAreMerged", StatesAreMerged}, {"ErrorsOfTheHost", ErrorsOfTheHost},
-      {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall}, {"StopsEarly", StopsEarly},
+      {"LateErrorInAStream", LateErrorInAStream}, {"CancelInEachCall", CancelInEachCall},
+      {"CancelStopsTheCalls", CancelStopsTheCalls}, {"GivesBackItsBlocks", GivesBackItsBlocks}, {"StopsEarly", StopsEarly},
       {"MemoryLimit", MemoryLimit}, {"ResultsAreAskedForAgain", ResultsAreAskedForAgain},
       {"WrongResults", WrongResults}, {"Names", Names}, {"Refusals", Refusals}};
   int failed = 0;
