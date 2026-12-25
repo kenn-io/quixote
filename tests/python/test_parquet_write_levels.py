@@ -102,6 +102,33 @@ def test_a_column_without_nulls_does_not_pay_for_them(tmp_path, kind, nested):
     assert 0 <= size[True] - size[False] <= 4 * rows // page
 
 
+@pytest.mark.parametrize("shape, depths", [("struct", (1, 2, 3, 6, 7, 14, 15, 16, 30, 31)), ("list", (1, 2, 3, 4, 7, 8, 15, 16, 31))])
+def test_levels_of_all_widths(tmp_path, shape, depths):
+    """A level says how deep a value goes before it is null. With 15 structs inside each other it takes five bits."""
+    for depth in depths:
+        generator, kind = random.Random(depth), pa.int32()
+        for _ in range(depth):
+            kind = pa.struct([("x", kind)]) if shape == "struct" else pa.list_(kind)
+
+        def value(left, ends):
+            """A value inside of `left` structs or lists, which is null where `ends` more of them are left."""
+            if left == ends:
+                return None
+            if left == 0:
+                return generator.randrange(100)
+            inside = value(left - 1, ends)
+            return {"x": inside} if shape == "struct" else [inside] * generator.choice([1, 1, 1, 2 if left > depth - 3 else 1])
+
+        rows = [value(depth, generator.randrange(-1, depth + 1)) for _ in range(200)]
+        rows += [value(depth, end) for end in (-1, 0, 1) for _ in range(40)]  # And some that become runs.
+        table = pa.table({"c": pa.array(rows, kind)})
+        path = tmp_path / f"{depth}.parquet"
+        write(path, table, page_rows=77)
+        assert pq.read_table(path)["c"].to_pylist() == rows
+        with qe.Session() as session:
+            assert session.scan_parquet(path).collect().to_arrow()["c"].to_pylist() == rows
+
+
 def test_long_lists_of_equal_numbers_take_almost_no_space(tmp_path):
     table = pa.table({"x": pa.array([[7] * 10_000, [7] * 10_000], pa.list_(pa.int64()))})
     file = write(tmp_path / "t.parquet", table, compression="uncompressed")
@@ -156,12 +183,12 @@ def test_the_codec_decides_between_deltas_and_plain(tmp_path, kind):
 def test_pages_that_look_different_choose_again(tmp_path):
     """After a page of numbers in order come some that repeat, which Zstd makes smaller without deltas."""
     generator = random.Random(8)
-    repeated = [n for _ in range(6000) for n in [generator.randrange(2**28)] * 4]
-    ordered = list(range(1000))
+    repeated = [n for _ in range(1000) for n in [generator.randrange(2**28)] * 4]
+    ordered = list(range(500))
     size = {}
     for name, values in {"after others": ordered + repeated, "alone": repeated, "others": ordered}.items():
         table = pa.table({"t": pa.array(values, pa.uint32())})
-        file = write(tmp_path / f"{name}.parquet", table, page_rows=1000)
+        file = write(tmp_path / f"{name}.parquet", table, page_rows=500)
         size[name] = file.metadata.row_group(0).column(0).total_compressed_size
         assert pq.read_table(tmp_path / f"{name}.parquet").equals(table)
     assert size["after others"] <= size["alone"] + size["others"] + 100

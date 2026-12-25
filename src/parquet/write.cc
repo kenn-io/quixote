@@ -242,7 +242,7 @@ constexpr uint64_t Blocks(unsigned bits, unsigned space) {
 void EncodeLevels(Bytes& out, std::span<const uint8_t> values, unsigned maximum) {
   if (!maximum) return;
   const unsigned width = std::bit_width(maximum);
-  const auto pairs = Blocks(2 * width, 16), fours = Blocks(4 * width, 32), eights = Blocks(8 * width, 64);
+  const auto ones = Blocks(width, 16), twos = Blocks(2 * width, 32), fours = Blocks(4 * width, 64);
   size_t begin = 0;  // Of the values that are not written yet.
   const auto pack = [&](size_t end) {
     if (begin == end) return;
@@ -251,13 +251,14 @@ void EncodeLevels(Bytes& out, std::span<const uint8_t> values, unsigned maximum)
     auto at = out.size();
     out.resize(at + groups * width);
     for (; begin < end; begin += 8) {
-      // Eight levels, one in each byte. Three times, neighbors move together until no bits are between them.
+      // Eight levels, one in each byte. Three times, every second part moves next to the one before it, until no bits
+      // are between them.
       uint64_t word = 0;
       std::memcpy(&word, values.data() + begin, std::min<size_t>(end - begin, 8));
       if constexpr (std::endian::native == std::endian::big) word = __builtin_bswap64(word);
-      word = (word | word >> (8 - width)) & pairs;
-      word = (word | word >> (16 - 2 * width)) & fours;
-      word = (word | word >> (32 - 4 * width)) & eights;
+      word = (word & ones) | (word >> (8 - width) & ones << width);
+      word = (word & twos) | (word >> (16 - 2 * width) & twos << 2 * width);
+      word = (word & fours) | (word >> (32 - 4 * width) & fours << 4 * width);
       for (unsigned i = 0; i < width; ++i) out[at++] = std::byte(word >> (8 * i));
     }
   };
