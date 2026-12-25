@@ -141,11 +141,11 @@ work that ends, and `QueryState::StartHostCall` gives the rest to
   time can then wait until it is cancelled, if there is only one thread, as on a single I/O
   thread. A cancelled query waits until its call has had its turn. Only without any thread
   does a query fail, with `ResourceLimit`.
-- **Which thread.** One that has finished its last call less than 20 µs ago need not go
-  to sleep in between, so it comes first. Then comes the one that went to sleep last. If
-  all took turns, a burst of 100 calls and then one now and then would keep 100 threads.
+- **Which thread.** One that has finished a call looks for the next one for 20 µs before it
+  goes to sleep, so it comes first. Then comes the one that went to sleep last. If all took
+  turns, a burst of 100 calls and then one now and then would keep 100 threads.
 - **Another thread may take the call first.** On a busy machine, the chosen one can stand
-  in line for a core. A thread that has just finished its own call then takes that one.
+  in line for a core. Any thread without a call then takes that one before it sleeps.
   Without this, sources that answer at once took up to five times as long there.
 - **No thread before the first call.** One ends after two seconds without work and joins
   those that have ended before. It leaves out a thread that is still in the destructor of

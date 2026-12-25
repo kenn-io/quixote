@@ -19,10 +19,11 @@ namespace {
 using Task = std::function<void()>;
 
 // Each task is given to a thread that has none, or to a new one. So none waits behind another. It stays there until that
-// thread looks, and any other that finishes its own task before may take it.
-// The best one is a thread that has only just finished, since it need not go to sleep. But on a busy machine it can stand in
-// line for a core for long, so soon after that a sleeping one is better. Of these, the one that went to sleep last comes
-// first. If they took turns, a burst of 100 tasks and then one now and then would keep all 100 awake.
+// thread looks, and any other that has none by then may take it.
+// The best one is a thread that has only just finished. It looks for its next task for a moment and need not go to sleep.
+// But on a busy machine it can stand in line for a core for long, so soon after that a sleeping one is better. Of these,
+// the one that went to sleep last comes first. If they took turns, a burst of 100 tasks and then one now and then would
+// keep all 100 awake.
 // Only if the system gives no more threads, a task stands in line until one of those that are there has finished its own.
 class WaitingThreads final : public Executor {
  public:
@@ -99,8 +100,9 @@ class WaitingThreads final : public Executor {
   }
 
  private:
-  // Chosen by measurement: with 5 us, eight sources that answer at once took longer on a quiet machine. With 100 us they
-  // took the same.
+  // How long a thread looks for its next task, and is the first to get one. Chosen by measurement: on a quiet machine, a
+  // source that answers at once took half as long as with threads that look once. On a busy one, 100 us
+  // gained nothing more.
   static constexpr std::chrono::microseconds kJustFinished{20};
 
   struct Thread {
@@ -164,6 +166,7 @@ class WaitingThreads final : public Executor {
     working_.Add(thread);
     thread.task.swap(task);
     given_.Add(thread);
+    gives_.fetch_add(1, std::memory_order_relaxed);
     thread.called = true;
     thread.ready.notify_one();  // Under the lock: the thread can end soon after it has the task.
   }
@@ -222,15 +225,22 @@ class WaitingThreads final : public Executor {
       if (closed_) return false;
       working_.Remove(self);
       if (!std::exchange(looked, true)) {
-        // A source with small batches has the next task already. Then this thread need not go to sleep.
+        // A source with small batches has the next task soon. Then this thread need not go to sleep.
         self.finished = std::chrono::steady_clock::now();
         looking_.Add(self);
+        const auto gives = gives_.load(std::memory_order_relaxed);
         lock.unlock();
-        std::this_thread::yield();
+        do std::this_thread::yield();
+        while (gives_.load(std::memory_order_relaxed) == gives && std::chrono::steady_clock::now() - self.finished < kJustFinished);
         lock.lock();
         if (!self.called) {
           if (closed_) return false;
           looking_.Remove(self);
+          // On a busy machine this thread can be back before the one that was given a task.
+          if (given_.first) {
+            working_.Add(self);
+            continue;
+          }
         }
       }
       if (!self.called) {
@@ -272,6 +282,7 @@ class WaitingThreads final : public Executor {
   // Those with a task or called for one, those that have just finished one, those asleep, and those that have ended. The
   // first one is the last that came.
   List working_, looking_, idle_, ended_;
+  std::atomic<std::size_t> gives_{0};  // How many tasks were given to a thread so far. Read without the lock.
   std::size_t count_ = 0;   // Of all but the last of these.
   std::size_t making_ = 0;  // Those of `working_` that the system has not given yet.
   std::size_t ends_ = 0;    // How many have ended so far.
