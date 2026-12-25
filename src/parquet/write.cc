@@ -299,6 +299,8 @@ void AppendBitRuns(Bytes& out, std::span<const std::byte> bits, size_t count) {
 // that needs a single row has to read it first, and that should not take much longer than reading one page. A limit in
 // bytes would not do: long texts gain most from a dictionary, and their pages are large as well.
 constexpr size_t kMostDictionaryPages = 2;
+// With so few rows, the first page decides without a trial of the codec, which would take longer than the rest.
+constexpr size_t kFewRows = 1000;
 // So many values get a number. Later pages of a larger row group can use the dictionary, but add nothing to it.
 constexpr size_t kMostNumbers = 1 << 20;
 
@@ -326,12 +328,14 @@ class ColumnEncoder {
     numbers_.clear();
     next_number_ = plain_bytes_ = 0;
     other_share_.reset();
+    other_cost_.reset();
+    first_compared_ = 0;
     prepared_ = false;
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
     source_index_ = leaf.root;
     if (!prepared_) {
-      prepared_ = !leaf.children.empty() || !HasDictionary(leaf.type) ||
+      prepared_ = !leaf.children.empty() || !HasDictionary(leaf.type) || rows <= kFewRows ||
                   NumberPage(slices, rows, schema.fields[source_index_], options);
       if (!prepared_) return false;
     }
@@ -612,18 +616,13 @@ class ColumnEncoder {
   }
 
   template <class Float>
-  void PackFloats(std::span<const std::string_view> values) {
-    if (values.size() > INT32_MAX / sizeof(Float))
-      throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
-    raw_.resize(values.size() * sizeof(Float));
+  void FloatBounds() {
     Float low = std::numeric_limits<Float>::infinity(), high = -low;
-    for (size_t i = 0; i < values.size(); ++i) {
-      Float x;
-      std::memcpy(&x, values[i].data(), sizeof(Float));
-      // Keep the original IEEE bits, including NaN payloads and signed zero.
-      auto* dst = raw_.data() + i * sizeof(Float);
-      std::memcpy(dst, values[i].data(), sizeof(Float));
-      if constexpr (std::endian::native == std::endian::big) std::reverse(dst, dst + sizeof(Float));
+    for (size_t i = 0; i < raw_.size(); i += sizeof(Float)) {
+      std::array<std::byte, sizeof(Float)> bytes;
+      std::memcpy(bytes.data(), raw_.data() + i, sizeof(Float));
+      if constexpr (std::endian::native == std::endian::big) std::ranges::reverse(bytes);
+      const auto x = std::bit_cast<Float>(bytes);
       if (std::isnan(x)) { ++nan_count; continue; }
       low = std::min(low, x);
       high = std::max(high, x);
@@ -639,12 +638,18 @@ class ColumnEncoder {
                     const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
     auto* resource = raw_.get_allocator().resource();
     std::pmr::vector<uint8_t> defs(resource), reps(resource);
-    std::pmr::vector<std::string_view> values(resource);
+    std::pmr::vector<std::string_view> texts(resource);
     const auto& type = leaf.type;
     const int decimal_width = type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
     Int128 low = 0, high = 0;
     size_t present = 0;
     raw_.clear();
+    // Values that are next to each other in the same column are added together.
+    const Column* from = nullptr;
+    uint64_t first = 0, together = 0;
+    const auto append = [&] {
+      if (together) AppendWords(type, from->values.data(), nullptr, from->offset + first, together, raw_);
+    };
     auto emit = [&](int def, int rep, const Column* col, uint64_t row) {
       if (defs.size() >= INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet page levels");
       defs.push_back(def);
@@ -663,10 +668,11 @@ class ColumnEncoder {
           const int byte = decimal_width == 16 ? 15 - j : j;
           raw_.push_back(std::byte(number >> (8 * byte)));
         }
-      } else if (type.has_byte_offsets()) values.push_back(*StringAt(*col, row));
+      } else if (type.has_byte_offsets()) texts.push_back(*StringAt(*col, row));
+      else if (col == from && row == first + together) ++together;
       else {
-        const auto width = ValueBitWidth(type) / 8;
-        values.emplace_back(reinterpret_cast<const char*>(col->values.data()) + (col->offset + row) * width, width);
+        append();
+        from = col; first = row; together = 1;
       }
       ++present;
     };
@@ -676,6 +682,7 @@ class ColumnEncoder {
       Shred(root, Columns(slice.batch)[leaf.root], slice.begin + slice_offset_, leaf.children, 0, 0, 0, emit);
       if (++slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
     }
+    append();
     levels_.clear();
     EncodeLevels(levels_, reps, leaf.repetition);
     const auto rep_bytes = levels_.size();
@@ -689,7 +696,7 @@ class ColumnEncoder {
         IntegerBound(upper_, high, decimal_width);
       }
     } else {
-      encoding = EncodeDictionaryPage(type, values, options);
+      encoding = EncodeDictionaryPage(type, texts, options);
     }
     if (defs.size() > static_cast<uint64_t>(INT64_MAX - level_count))
       throw EngineError(ErrorCode::ResourceLimit, "Parquet leaf count exceeds format limit");
@@ -703,11 +710,10 @@ class ColumnEncoder {
            type == Type::Date64() || type.id() == TypeId::Timestamp;
   }
 
-  // Moves on by `count` rows and collects their values, without the nulls. `levels` gets a bit for each row, if any.
+  // Moves on by `count` rows and collects their values without the nulls: texts in `texts`, and all others in raw_ as the
+  // words of a PLAIN page. `levels` gets a bit for each row, if any.
   void Gather(std::span<const Slice> slices, uint64_t count, const Field& field, uint8_t* levels,
-              std::pmr::vector<std::string_view>& values) {
-    const bool strings = field.type.has_byte_offsets();
-    const size_t width = strings ? 0 : ValueBitWidth(field.type) / 8;
+              std::pmr::vector<std::string_view>& texts) {
     uint64_t row = 0;
     while (row < count) {
       const auto& slice = slices[slice_index_];
@@ -717,35 +723,21 @@ class ColumnEncoder {
       const auto* valid = field.nullable && column.validity.size() ?
           reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
       if (levels) CopyLevels(valid, index, length, levels, row);
-      if (length == count && !valid) values.reserve(values.size() + length);
-      const auto* data = reinterpret_cast<const char*>(column.values.data());
-      const auto* offsets = strings ? column.offsets.data() : nullptr;
-      for (uint64_t i = 0; i < length; ++i) {
-        if (valid && !bits::GetBit(valid, index + i)) continue;
-        if (strings) {
+      if (!field.type.has_byte_offsets()) AppendWords(field.type, column.values.data(), valid, index, length, raw_);
+      else {
+        if (length == count && !valid) texts.reserve(texts.size() + length);
+        const auto* data = reinterpret_cast<const char*>(column.values.data());
+        const auto* offsets = column.offsets.data();
+        for (uint64_t i = 0; i < length; ++i) {
+          if (valid && !bits::GetBit(valid, index + i)) continue;
           const auto start = StringOffset(offsets, index + i, column.offset_width);
           const auto end = StringOffset(offsets, index + i + 1, column.offset_width);
-          values.emplace_back(end == start ? "" : data + start, end - start);
-        } else {
-          values.emplace_back(data + (index + i) * width, width);
+          texts.emplace_back(end == start ? "" : data + start, end - start);
         }
       }
       row += length;
       slice_offset_ += length;
       if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
-    }
-  }
-
-  // The values of a page as PLAIN words in raw_, with their bounds. Texts stay where they are.
-  void Pack(Type type, std::span<const std::string_view> values) {
-    raw_.clear();
-    if (type == Type::Float32) PackFloats<float>(values);
-    else if (type == Type::Float64) PackFloats<double>(values);
-    else if (!values.empty() && !type.has_byte_offsets()) {
-      const auto [low, high] = PackIntegers(type, values, raw_);
-      const size_t width = raw_.size() / values.size();
-      IntegerBound(lower_, low, width);
-      IntegerBound(upper_, high, width);
     }
   }
 
@@ -758,13 +750,14 @@ class ColumnEncoder {
         dictionary_ = std::allocate_shared<WriteDictionary>(raw_.get_allocator(), raw_.get_allocator().resource());
         numbers_.reserve(std::min<uint64_t>(rows, kMostNumbers));
       }
-      std::pmr::vector<std::string_view> values(raw_.get_allocator().resource());
+      std::pmr::vector<std::string_view> texts(raw_.get_allocator().resource());
       const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
-      Gather(slices, count, field, nullptr, values);
-      Pack(field.type, values);
+      raw_.clear();
+      Gather(slices, count, field, nullptr, texts);
+      const PageValues values{texts, raw_, WordSize(field.type)};
       column_rows_ += count;
       if (numbers_.size() + values.size() <= kMostNumbers) {
-        if (!AddValues(field.type, values, double(rows) / column_rows_, options.page_rows)) dictionary_.reset();
+        if (!AddValues(field.type, values, double(rows) / column_rows_, options.page_rows, options.compression)) dictionary_.reset();
         more = dictionary_ && column_rows_ < rows;
       }
       if (!more && dictionary_ && !ChooseDictionary(slices, rows, field, options)) dictionary_.reset();
@@ -777,45 +770,85 @@ class ColumnEncoder {
     if (more) return false;
     // Not only cleared: with a small limit, the pages need this memory now.
     if (!dictionary_) std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_);
-    column_rows_ = slice_index_ = slice_offset_ = nan_count = 0;
+    column_rows_ = slice_index_ = slice_offset_ = 0;
     return true;
   }
 
   // Numbers the values of a page and adds the new ones to the dictionary. The answer is false if the dictionary gets too
   // large, or if the column will probably be smaller without it: `scale` is how many times as many rows it has in all.
-  bool AddValues(Type type, std::span<const std::string_view> values, double scale, size_t page_rows) {
+  bool AddValues(Type type, const PageValues& values, double scale, size_t page_rows, ParquetCompression compression) {
     if (values.empty()) return true;
-    const size_t lane = raw_.size() / values.size();
+    const auto lane = values.lane;
     const auto before = numbers_.size();
     numbers_.resize(before + values.size());
-    // How many of the last values are new tells how many different ones may follow.
-    const auto tail = std::min((values.size() + 1) / 2, WriteDictionary::kBatch), head = values.size() - tail;
     const auto numbers = std::span(numbers_).subspan(before);
-    const std::span<const std::byte> plain = raw_;
-    NumberValues(values.first(head), plain.first(head * lane), true, *dictionary_, numbers.first(head));
-    const auto known = dictionary_->size();
-    NumberValues(values.subspan(head), plain.subspan(head * lane), true, *dictionary_, numbers.subspan(head));
-
-    const auto entries = dictionary_->size(), bytes = dictionary_->bytes(lane);
-    if (lane) plain_bytes_ += raw_.size();
-    else for (const auto value : values) plain_bytes_ += value.size() + 4;
-    const auto most_entries = kMostDictionaryPages * page_rows;
-    const auto most_bytes = double(plain_bytes_) / numbers_.size() * most_entries;
-    if (entries > most_entries || bytes > most_bytes) return false;
-    if (scale > 1 && (numbers_.size() < 4096 || tail < 256)) return true;  // Too few to judge by.
-    const auto fresh = double(entries - known) / tail, now = double(numbers_.size());
-    const auto at_the_end = std::min(entries + now * (scale - 1) * fresh, fresh < 1 ? entries / (1 - fresh) : INFINITY);
-    // This is an estimate, so it has to be clearly too much.
-    if (at_the_end * bytes / entries > 1.5 * most_bytes) return false;
-    const auto numbers_size = now * scale * std::bit_width(static_cast<uint64_t>(at_the_end) - 1) / 8;
-    if (!other_share_) {  // How much of PLAIN the other encoding takes. For texts and floats that is not known yet.
+    if (lane) plain_bytes_ += values.words.size();
+    else for (const auto value : values.texts) plain_bytes_ += value.size() + 4;
+    const bool enough = scale <= 1 || (numbers_.size() >= 4096 && values.size() >= 512);  // To judge by.
+    if (!other_share_ && enough) {  // How much of PLAIN deltas take. For texts and floats that is not known yet.
       other_share_ = 1;
       Bytes deltas(raw_.get_allocator());
-      if (fresh < 1 && std::endian::native == std::endian::little && lane && !type.is_floating() &&
-          TryEncodeDelta(raw_, 8 * lane, deltas))
+      if (std::endian::native == std::endian::little && lane && !type.is_floating() && TryEncodeDelta(raw_, 8 * lane, deltas))
         other_share_ = double(deltas.size()) / raw_.size();
     }
-    return at_the_end * bytes / entries + numbers_size < plain_bytes_ * scale * *other_share_;
+    const auto now = double(numbers_.size());
+    const auto loses = [&](double entries, double bytes) {
+      return bytes + now * scale * std::bit_width(static_cast<uint64_t>(entries) - 1) / 8 >= plain_bytes_ * scale * other_share_.value_or(1);
+    };
+    const auto most_entries = kMostDictionaryPages * page_rows;
+    const auto most_bytes = plain_bytes_ / now * most_entries;
+
+    // Many dictionaries lose with their first few values, so the first batches are small. How many of the last ones are
+    // new tells how many different ones may follow.
+    const auto tail = std::min((values.size() + 1) / 2, WriteDictionary::kBatch), head = values.size() - tail;
+    size_t known = 0;
+    for (size_t begin = 0, count, step = before ? head : 16; begin < values.size(); begin += count, step *= 4) {
+      if (begin == head) known = dictionary_->size();
+      count = begin < head ? std::min(step, head - begin) : tail;
+      NumberValues(values.Part(begin, count), true, *dictionary_, numbers.subspan(begin, count));
+      const auto entries = dictionary_->size(), bytes = dictionary_->bytes(lane);
+      if (entries > most_entries || bytes > most_bytes || loses(entries, bytes)) return false;
+    }
+
+    if (!enough) return true;
+    const auto entries = double(dictionary_->size()), bytes = double(dictionary_->bytes(lane));
+    // If new ones come more and more seldom, there is an end to them. In a sorted column they keep coming.
+    const auto fresh = (entries - known) / tail;
+    auto at_the_end = entries + now * (scale - 1) * fresh;
+    if (entries > 1.3 * fresh * now) at_the_end = std::min(at_the_end, entries / (1 - fresh));
+    // This is an estimate, so it has to be clearly too much.
+    if (at_the_end * bytes / entries > 1.5 * most_bytes || loses(at_the_end, at_the_end * bytes / entries)) return false;
+    if (scale <= 1 || other_cost_) return true;
+    // Compare this page after compression as well. That saves the work for the others if the dictionary will lose.
+    first_compared_ = before;
+    compared_ = values.size();
+    other_cost_ = OtherCost(type, values, compression);
+    return NumbersCost(compression) * now * scale / compared_ + EntriesCost(lane, compression) * at_the_end / entries <
+           1.2 * *other_cost_ * now * scale / compared_;
+  }
+
+  // What a page costs with the best other encoding. Values that are words have to be in raw_, which changes.
+  double OtherCost(Type type, const PageValues& values, ParquetCompression compression) {
+    Bytes page(raw_.get_allocator());
+    std::shared_ptr<WriteDictionary> none;
+    int64_t ignored = 0;
+    if (EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain)
+      TryDeltas(type, values.size(), compression);
+    const auto cost = PageCost(raw_, compression);
+    if (!type.is_floating() || compression == ParquetCompression::Uncompressed) return cost;
+    SplitStreams(raw_, values.lane, page);
+    return std::min(cost, PageCost(page, compression));
+  }
+  // What the numbers of the same page cost, and the dictionary.
+  double NumbersCost(ParquetCompression compression) {
+    Bytes page(raw_.get_allocator());
+    EncodeNumbers(std::span(numbers_).subspan(first_compared_, compared_), dictionary_->size(), page);
+    return PageCost(page, compression);
+  }
+  double EntriesCost(size_t lane, ParquetCompression compression) {
+    Bytes page(raw_.get_allocator());
+    AppendEntries(*dictionary_, lane, page);
+    return PageCost(page, compression);
   }
 
   // What a page costs its readers: the bytes in the file, and a little for each byte that they have to unpack. So a few
@@ -828,39 +861,34 @@ class ColumnEncoder {
   bool ChooseDictionary(std::span<const Slice> slices, uint64_t rows, const Field& field, const ParquetWriteOptions& options) {
     if (numbers_.empty()) return false;
     const auto type = field.type;
+    const auto lane = WordSize(type);
     const auto compression = options.compression;
-    auto* resource = raw_.get_allocator().resource();
     const auto count = std::min<size_t>(numbers_.size(), options.page_rows);
-    std::pmr::vector<std::string_view> values(resource);
-    slice_index_ = slice_offset_ = 0;
-    for (uint64_t row = 0; values.size() < count;) {
-      const auto step = std::min<uint64_t>(options.page_rows, rows - row);
-      Gather(slices, step, field, nullptr, values);
-      row += step;
+    // With the dictionary in memory, there must still be room to write the pages: for the values of one and all numbers.
+    Bytes room(raw_.get_allocator());
+    room.reserve(2 * sizeof(std::string_view) * count + MostNumbersSize(numbers_.size(), dictionary_->size()));
+    if (!other_cost_) {
+      compared_ = count;
+      std::pmr::vector<std::string_view> texts(raw_.get_allocator().resource());
+      raw_.clear();
+      slice_index_ = slice_offset_ = 0;
+      for (uint64_t row = 0; PageValues{texts, raw_, lane}.size() < compared_;) {
+        const auto step = std::min<uint64_t>(options.page_rows, rows - row);
+        Gather(slices, step, field, nullptr, texts);
+        row += step;
+      }
+      raw_.resize(compared_ * lane);
+      other_cost_ = OtherCost(type, PageValues{texts, raw_, lane}.Part(0, compared_), compression);
     }
-    values.resize(count);
-    Pack(type, values);
-    const size_t lane = raw_.size() / count;
+    const auto saved = *other_cost_ - NumbersCost(compression);
+    if (saved <= 0) return false;
 
-    Bytes page(resource);
-    std::shared_ptr<WriteDictionary> none;
-    int64_t ignored = 0;
-    if (EncodePageValues(type, values, false, none, page, raw_, ignored, false) == Plain) TryDeltas(type, count, compression);
-    auto other = PageCost(raw_, compression);
-    if (type.is_floating() && compression != ParquetCompression::Uncompressed) {
-      SplitStreams(raw_, lane, page);
-      other = std::min(other, PageCost(page, compression));
-    }
-    EncodeNumbers(std::span(numbers_).first(count), dictionary_->size(), page);
-    const auto coded = PageCost(page, compression);
-    if (coded >= other) return false;
-
-    page.clear();
+    Bytes page(raw_.get_allocator());
     page.reserve(dictionary_->bytes(lane));
     AppendEntries(*dictionary_, lane, page);
     std::span<const std::byte> payload = page;
     if (compression != ParquetCompression::Uncompressed) payload = compressor_.Encode(compression, page, encoded_);
-    if (PageCost(payload.size(), page.size()) >= (other - coded) * numbers_.size() / count) return false;
+    if (PageCost(payload.size(), page.size()) >= saved * numbers_.size() / compared_) return false;
     WriteDictionaryPage(dictionary_->size(), page.size(), payload);
     return true;
   }
@@ -880,24 +908,27 @@ class ColumnEncoder {
                                const ParquetWriteOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
     const auto level_prefix = StartLevels(count, field.nullable);
-    std::pmr::vector<std::string_view> values(raw_.get_allocator().resource());
-    Gather(slices, count, field, field.nullable ? reinterpret_cast<uint8_t*>(levels_.data()) + level_prefix : nullptr, values);
+    std::pmr::vector<std::string_view> texts(raw_.get_allocator().resource());
+    raw_.clear();
+    Gather(slices, count, field, field.nullable ? reinterpret_cast<uint8_t*>(levels_.data()) + level_prefix : nullptr, texts);
     const auto type = field.type;
-    BoundPage(type, values);
+    const PageValues values{texts, raw_, WordSize(type)};
     auto encoding = Dictionary;
-    if (!UseNumbers(values)) {
-      Bytes none(raw_.get_allocator());
-      encoding = EncodePageValues(type, values, false, dictionary_, none, raw_, byte_array_data_bytes, false);
-      if (encoding == Plain && TryDeltas(type, values.size(), options.compression)) encoding = Delta;
-    } else if (type.has_byte_offsets()) {
-      for (const auto value : values) byte_array_data_bytes += value.size();
+    if (rows <= kFewRows) encoding = EncodeDictionaryPage(type, texts, options);
+    else {
+      BoundPage(type, values);
+      if (!UseNumbers(values)) {
+        Bytes none(raw_.get_allocator());
+        encoding = EncodePageValues(type, values, false, dictionary_, none, raw_, byte_array_data_bytes, false);
+        if (encoding == Plain && TryDeltas(type, values.size(), options.compression)) encoding = Delta;
+      } else for (const auto value : texts) byte_array_data_bytes += value.size();
     }
     return FinishPage(rows, count, values.size(), encoding, raw_, options.compression, encoded_,
                       type.is_floating() && encoding == Plain ? ValueBitWidth(type) / 8 : 0);
   }
 
   // Replaces a page by the numbers of its values, if the column has a dictionary and all of them are in it.
-  bool UseNumbers(std::span<const std::string_view> values) {
+  bool UseNumbers(const PageValues& values) {
     if (!dictionary_ || values.empty()) return false;
     std::pmr::vector<uint32_t> found(raw_.get_allocator().resource());
     std::span<const uint32_t> numbers;
@@ -907,7 +938,7 @@ class ColumnEncoder {
     } else {  // Of a very large row group.
       next_number_ = numbers_.size();
       found.resize(values.size());
-      if (!NumberValues(values, raw_, false, *dictionary_, found)) return false;
+      if (!NumberValues(values, false, *dictionary_, found)) return false;
       numbers = found;
     }
     EncodeNumbers(numbers, dictionary_->size(), encoded_);
@@ -915,10 +946,17 @@ class ColumnEncoder {
     return true;
   }
 
-  void BoundPage(Type type, std::span<const std::string_view> values) {
-    Pack(type, values);
-    if (values.empty() || !type.has_byte_offsets()) return;
-    const auto [lo, hi] = std::ranges::minmax_element(values);
+  void BoundPage(Type type, const PageValues& values) {
+    if (values.empty()) return;
+    if (type == Type::Float32) return FloatBounds<float>();
+    if (type == Type::Float64) return FloatBounds<double>();
+    if (values.lane) {
+      const auto [low, high] = WordBounds(type, values.words);
+      IntegerBound(lower_, low, values.lane);
+      IntegerBound(upper_, high, values.lane);
+      return;
+    }
+    const auto [lo, hi] = std::ranges::minmax_element(values.texts);
     if (!low_bytes_ || *lo < *low_bytes_) low_bytes_ = *lo;
     if (!high_bytes_ || *hi > *high_bytes_) high_bytes_ = *hi;
     // The index has no way to leave out the upper bound of a single page.
@@ -928,9 +966,10 @@ class ColumnEncoder {
     lower_.resize(cut.lower_size);
   }
 
-  // A page of a nested column. Its dictionary has the values of the first page.
-  ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> values,
+  // A page of a nested or a very small column. Its dictionary has the values of the first page.
+  ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> texts,
                                      const ParquetWriteOptions& options) {
+    const PageValues values{texts, raw_, WordSize(type)};
     BoundPage(type, values);
     Bytes dictionary(raw_.get_allocator().resource());
     auto encoding = EncodePageValues(type, values, !column_rows_, dictionary_, dictionary, raw_,
@@ -1068,6 +1107,8 @@ class ColumnEncoder {
   size_t next_number_ = 0;
   uint64_t plain_bytes_ = 0;  // Of the values that have a number.
   std::optional<double> other_share_;
+  std::optional<double> other_cost_;  // Of the page that is compared.
+  size_t first_compared_ = 0, compared_ = 0;  // Its first number, and how many it has.
   bool prepared_ = false;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;

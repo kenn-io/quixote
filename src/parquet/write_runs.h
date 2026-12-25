@@ -31,17 +31,26 @@ void AppendRuns(std::pmr::vector<std::byte>& out, std::span<const T> values, uns
     out.resize(at + groups * width, std::byte{});
     pack(values.subspan(begin, end - begin), std::span(out).subspan(at));
   };
-  for (size_t i = 0, end; i < values.size(); i = end) {
-    for (end = i + 1; end < values.size() && values[end] == values[i];) ++end;
-    // Packed values come in groups of eight, so the first ones of the run can belong to those before it.
-    const auto from = begin + (i - begin + 7) / 8 * 8;
-    if (end > from && ((end - from >= 8 && (end - from) * width >= kLeastRunBits) || (!i && end == values.size()))) {
-      packed(from);
-      Varint(out, (end - from) * 2);
-      for (unsigned shift = 0; shift < width; shift += 8) out.push_back(std::byte(uint32_t{values[i]} >> shift));
-      begin = end;
-    }
+  const auto equal_to = [&](size_t at) {  // Where the values stop to be equal to this one.
+    auto end = at + 1;
+    while (end < values.size() && values[end] == values[at]) ++end;
+    return end;
+  };
+  const auto run = [&](size_t at, size_t end) {
+    packed(at);
+    Varint(out, (end - at) * 2);
+    for (unsigned shift = 0; shift < width; shift += 8) out.push_back(std::byte(uint32_t{values[at]} >> shift));
+    begin = end;
+  };
+  // As packed values come in groups of eight, a run starts with the first group that has only equal ones.
+  for (size_t at = 0; at + 8 <= values.size();) {
+    const auto end = values[at] == values[at + 7] ? equal_to(at) : at;
+    if (end >= at + 8 && ((end - at) * width >= kLeastRunBits || end - at == values.size())) {
+      run(at, end);
+      at = end;
+    } else at += std::max<size_t>((end - at) / 8, 1) * 8;
   }
+  if (!values.empty() && values.size() < 8 && equal_to(0) == values.size()) run(0, values.size());
   packed(values.size());
 }
 }  // namespace quixote::detail::parquet_write

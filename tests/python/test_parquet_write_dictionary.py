@@ -60,6 +60,26 @@ def test_each_value_is_in_the_dictionary_once(tmp_path, name, different):
     assert ours == theirs
 
 
+@pytest.mark.parametrize("name", [*KINDS, "tinyint", "date64"])
+def test_values_between_nulls(tmp_path, name):
+    """The writer looks at up to 64 rows at a time, and a column can start within a byte of its validity bits."""
+    kind, make = {"tinyint": (pa.int8(), lambda i: i % 256 - 128),
+                  "date64": (pa.date64(), lambda i: datetime.date(1960, 1, 1) + datetime.timedelta(days=i))}.get(name) or KINDS[name]
+    generator = random.Random(name)
+    valid = [False] * 70 + [True] * 200 + [i % 2 == 0 for i in range(130)] + [i % 64 == 63 for i in range(300)]
+    valid += [generator.random() < share for share in (0.02, 0.5, 0.98) for _ in range(500)]
+    values = pa.array([make(generator.randrange(200)) if there else None for there in valid], kind)
+    for offset in (0, 1, 7, 8, 63):
+        for rows in (1, 65, 1500, len(values) - offset):
+            part = values.slice(offset, rows)
+            table = pa.table({"flat": part, "struct": pa.StructArray.from_arrays([part], ["x"]),
+                              "two batches": pa.chunked_array([part.slice(0, rows // 3), part.slice(rows // 3)])})
+            path = tmp_path / "t.parquet"
+            with qe.Session() as session:
+                session.from_arrow(table).write_parquet(path, page_rows=450, overwrite=True)
+            assert pq.read_table(path).cast(table.schema).to_pydict() == table.to_pydict()
+
+
 def test_numbers_that_are_equal_but_have_other_bits_stay_apart(tmp_path):
     bits = [0x0000000000000000, 0x8000000000000000, 0x7FF8000000000000, 0x7FF8000000000001, 0xFFF8000000000000, 0x3FF0000000000000]
     order = random.Random(3).choices(bits, k=1800)

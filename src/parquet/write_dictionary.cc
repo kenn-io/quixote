@@ -11,6 +11,9 @@ constexpr auto kPresent = [] {
   return present;
 }();
 
+// The table of so many values is in the cache.
+constexpr size_t kCached = 4096;
+
 // The table takes the block from the highest bits and seven more after them.
 uint32_t HashWord(int64_t word) {
   const auto bits = static_cast<uint64_t>(word);
@@ -47,7 +50,7 @@ bool WriteDictionary::Number(std::span<const int64_t> words, bool add, uint32_t*
   std::array<uint16_t, kBatch> missing;
   for (size_t i = 0; i < words.size(); ++i) hashes[i] = HashWord(words[i]);
   const int count = static_cast<int>(words.size());
-  table_.prefetch_blocks(count, hashes.data());
+  if (size() > kCached) table_.prefetch_blocks(count, hashes.data());
   const auto unknown = table_.find_one_batch(count, hashes.data(), words.data(), kPresent.data(), words_.data(),
                                              present_.data(), numbers, missing.data());
   if (!unknown) return true;
@@ -65,7 +68,7 @@ bool WriteDictionary::Number(std::span<const std::string_view> texts, bool add, 
   std::array<uint8_t, kBatch> slots;
   for (size_t i = 0; i < texts.size(); ++i) hashes[i] = static_cast<uint32_t>(HashText64(texts[i]));
   const int count = static_cast<int>(texts.size());
-  table_.prefetch_blocks(count, hashes.data());
+  if (size() > kCached) table_.prefetch_blocks(count, hashes.data());
   Input<std::string_view> input{texts, texts_};
   table_.early_filter(count, hashes.data(), matches.data(), slots.data());
   table_.find(count, hashes.data(), matches.data(), slots.data(), numbers, &temporary_, kCompare<std::string_view>, &input);
