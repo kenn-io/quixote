@@ -312,6 +312,7 @@ struct ExprAccess {
   // The column in this place of the input, also one that is hidden. A column by name has the value 0.
   static Expr ColumnAt(size_t place) { return Make({Op::Column, {}, static_cast<int64_t>(place) + 1}); }
   static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
+  static Expr In(Expr probe, std::shared_ptr<const InList> list);  // Its values are sorted.
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);

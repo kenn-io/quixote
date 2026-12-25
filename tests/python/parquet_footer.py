@@ -58,6 +58,22 @@ def declare_precision(path, column, precision):
     _replace(path, data[:end], footer)
 
 
+def annotate_time(path, column, converted=None, unit=None, utc=True):
+    """Declare an INT64 column to be a timestamp: with the old annotation, a unit in the new one, or both."""
+    data = path.read_bytes()
+    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    footer = _read_struct(io.BytesIO(data[end:-8]))
+    for element in footer[2][1][1]:
+        if element.get(4) == (8, column.encode()):
+            if converted:
+                element[6] = (5, {"ms": 9, "us": 10}[converted])
+            if unit:
+                timestamp = {1: _field(utc), 2: (12, {{"ms": 1, "us": 2, "ns": 3}[unit]: (12, {})})}
+                element[10] = (12, {8: (12, timestamp)})
+    footer.pop(5, None)  # The metadata, where Arrow keeps its own schema.
+    _replace(path, data[:end], footer)
+
+
 def _replace(path, pages, footer):
     out = io.BytesIO()
     _write_struct(out, footer)
