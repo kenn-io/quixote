@@ -208,18 +208,28 @@ void RowsOfAHostFunctionCount() {
   CHECK(runtime->stats().total_spilled_bytes > kRows * 8 / 2);
 }
 
-// Readers that only count the rows need no column. Nothing of such a batch can go to disk, and each one takes 32
-// bytes. Here they would be more than the limit.
-void ManyBatchesWithoutColumns() {
-  constexpr int64_t kBatches = 40'000;
-  std::vector<Batch> batches(kBatches, FixtureBatch(schema, {{1}}));
+// A batch takes some memory for itself, however few rows it has. Here that is more than the limit, while the values
+// take 40 kB, or nothing if the readers only count the rows.
+void ManySmallBatches() {
+  constexpr int64_t kBatches = 20'000;
+  const Schema flags{{{"flag", Type::Boolean, false}}};
+  std::vector<Batch> batches;
+  for (int64_t i = 0; i < kBatches; ++i) batches.push_back(FixtureBatch(flags, {{i % 4 == 0}}));
   const Directory directory;
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
-  Session session(runtime, 900 << 10);
-  const auto part = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, batches))).Limit(kBatches);
-  const auto count = [&](const char* name) { return part.Select({CountRows().Alias(name)}); };
-  const auto rows = count("a").Join(count("b"), {}, {}, JoinType::Cross).Collect();
-  CHECK(Values(rows, 0) == std::vector<Cell>{kBatches} && Values(rows, 1) == std::vector<Cell>{kBatches});
+  Session session(runtime, 450 << 10);
+  const auto rows = Table::FromBatches(flags, batches);
+  const auto part = [&] { return session.FromSource(std::make_shared<BatchesSource>(rows)).Limit(kBatches); };
+  const auto counts = [](const Query& a, const Query& b) {
+    const auto both = a.Select({CountRows().Alias("a")}).Join(b.Select({CountRows().Alias("b")}), {}, {}, JoinType::Cross).Collect();
+    return std::pair{Values(both, 0), Values(both, 1)};
+  };
+  using Counts = std::pair<std::vector<Cell>, std::vector<Cell>>;
+  const auto whole = part();  // no reader needs its column
+  CHECK(counts(whole, whole) == Counts({kBatches}, {kBatches}));
+  const auto flag = part();
+  CHECK(counts(flag.Filter(Col("flag")), flag.Filter(Col("flag").Not())) == Counts({kBatches / 4}, {kBatches - kBatches / 4}));
+  CHECK(runtime->stats().total_spilled_bytes > 0);
 }
 
 // The readers are done once their sums are there, while the query goes on. A sort in the rest of it may need the room.
@@ -243,7 +253,7 @@ int main() {
   HalfOfTheRoomIsForOthers();
   RowsOfAHostFunctionCount();
   TheLastReaderFreesTheRows();
-  ManyBatchesWithoutColumns();
+  ManySmallBatches();
   CancelledWhileTheRowsAreOnDisk();
   AReaderCanStopEarly();
 }

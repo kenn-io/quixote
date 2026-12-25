@@ -18,6 +18,15 @@ uint64_t RangeBytes(const Batch& batch, uint64_t first, uint64_t rows) {
   return bytes;
 }
 
+uint64_t HeaderBytes(std::span<const Column> columns) {
+  uint64_t bytes = columns.size_bytes();
+  for (const auto& column : columns)
+    if (column.children) bytes += HeaderBytes(column.children->columns);
+  return bytes;
+}
+// What a batch takes besides its values. If it has only a few rows, that is most of it.
+uint64_t HeaderBytes(const Batch& batch) { return sizeof(Batch) + HeaderBytes(Columns(batch)); }
+
 bool Charged(const Batch& batch, const QueryBudget& budget) {
   return std::ranges::all_of(Columns(batch), [&](const Column& column) { return column.ChargedTo(budget); });
 }
@@ -61,13 +70,8 @@ class RowStore {
       took = true;
       if (source_->num_rows()) {
         auto piece = OwnPiece(budget, frame_bytes);
-        const auto rows = piece.num_rows();
-        waiting_bytes_ += RangeBytes(piece, 0, rows);
-        // Rows without columns have nothing to write, but each small batch of them takes some bytes.
-        if (Columns(piece).empty() && !batches_->empty() && batches_->back().num_rows() + rows <= kFrameRows)
-          batches_->back() = MakeSinkBatch(budget, piece.schema(), batches_->back().num_rows() + rows, {});
-        else
-          batches_->push_back(std::move(piece));
+        waiting_bytes_ += RangeBytes(piece, 0, piece.num_rows()) + HeaderBytes(piece);
+        batches_->push_back(std::move(piece));
       }
       if (source_row_ == source_->num_rows()) {
         copied.swap(source_);
@@ -158,13 +162,14 @@ class RowStore {
       if (!room) break;
       std::optional<Batch> written;  // freed after the lock
       std::lock_guard lock(mutex_);
-      waiting_bytes_ -= std::min(waiting_bytes_, bytes);
       first_ += frame->num_rows();
       if (first_ == batches_->front().num_rows()) {
+        bytes += HeaderBytes(batches_->front());
         written = std::move(batches_->front());
         batches_->pop_front();
         first_ = 0;
       }
+      waiting_bytes_ -= std::min(waiting_bytes_, bytes);
     }
     if (file.size() > begin) stored_->pieces.push_back({begin, file.size() - begin, first_row});
     return room;
@@ -203,7 +208,7 @@ class RowStore {
   std::shared_ptr<StoredRows> stored_;            // once a row goes to disk
   std::optional<std::pmr::deque<Batch>> batches_;  // the rows that are not there
   uint64_t first_ = 0;                             // of the first batch that is not on disk
-  uint64_t waiting_bytes_ = 0;                     // of the rows in `batches_` that are not on disk
+  uint64_t waiting_bytes_ = 0;                     // of the rows in `batches_` that are not on disk, with headers
   std::optional<Batch> source_;                    // the last batch, until all of its rows are in `batches_`
   uint64_t source_row_ = 0;                        // the first one that is not
   MutableBuffer reserve_;
