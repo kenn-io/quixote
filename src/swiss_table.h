@@ -53,6 +53,13 @@ class SwissTable {
 
   void cleanup();
 
+  // So many tables like this one share the free memory. A full table then grows to four times its size instead of twice,
+  // which moves its groups half as often but can leave more of it empty. It does so only while tables of the new size
+  // take at most an eighth of that memory together.
+  void share(uint64_t free_bytes, size_t tables) { spare_bytes_ = free_bytes / 8 / tables; }
+  // Makes room for so many groups at once, if the same limit allows it.
+  void reserve(size_t groups);
+
   void prefetch_blocks(int count, const uint32_t* hashes) const;
 
   void early_filter(const int num_keys, const uint32_t* hashes,
@@ -70,6 +77,16 @@ class SwissTable {
                       uint32_t* group_ids, swiss_util::TempVectorStack* temp_stack,
                       const EqualImpl& equal_impl, const AppendImpl& append_impl,
                       void* callback_ctx);
+
+  // Several threads can fill one table. Each of them first makes a table of its own for the keys whose hashes
+  // begin with the same `bits` bits, the number of the part. There, a key has its hash without these bits. Then
+  // this table is made with room for all groups, and each part goes into the range of blocks that belongs to
+  // it. What does not fit there is left for one thread to insert at the end. Such a table cannot grow.
+  struct Overflow { uint32_t group, hash; };
+  void init_for_merge(uint32_t groups, int bits);
+  void merge_part(const SwissTable& source, uint32_t part, int bits, uint32_t first_group,
+                  std::pmr::vector<Overflow>& overflow);
+  void insert_overflow(const std::pmr::vector<Overflow>& overflow);
 
   static constexpr int kMiniBatchLength = 1024;
 
@@ -186,6 +203,9 @@ class SwissTable {
   }
 
   static int64_t num_groups_for_resize(int log_blocks);
+  static uint64_t bytes_for(int log_blocks) {
+    return num_bytes_total_blocks(num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks)), log_blocks);
+  }
 
   inline uint32_t wrap_global_slot_id(uint32_t global_slot_id) const;
 
@@ -226,7 +246,11 @@ class SwissTable {
                              const EqualImpl& equal_impl, const AppendImpl& append_impl,
                              void* callback_ctx);
 
-  void grow_double();
+  void grow_when_full();
+  void grow(int log_blocks);
+  // False if there is no empty slot from the block of the hash up to `last_block`. With the number of blocks as
+  // `last_block`, the search goes on at the first one.
+  bool insert_new_group(uint32_t group, uint32_t hash, uint32_t last_block);
 
   // When log_blocks is greater than 25, there will be overlapping bits between block id
   // and stamp within a 32-bit hash value. So we must check if this is the case when
@@ -262,6 +286,7 @@ class SwissTable {
   // branching on whether log_blocks_ + bits_stamp_ > bits_hash_).
   int bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(log_blocks_);
   int bits_shift_for_block_ = ComputeBitsShiftForBlock(log_blocks_);
+  uint64_t spare_bytes_ = 0;  // See share().
   // Number of keys inserted into hash table
   uint32_t num_inserted_ = 0;
 

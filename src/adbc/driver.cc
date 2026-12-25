@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <unordered_map>
 
 #include "batch.h"
 #include "decimal.h"
@@ -309,6 +310,18 @@ struct StatementState {
     }
     if (previous) previous->Invalidate();
   }
+};
+
+// Counts as work of a connection that ConnectionCancel can stop. As in Operation, a cancel that sees it
+// also advances the epoch past it, even if the session has no statement to cancel yet.
+struct Busy {
+  explicit Busy(ConnectionState& conn) : conn(conn), epoch(conn.cancel_epoch->load()) { ++*conn.busy; }
+  ~Busy() { --*conn.busy; }
+  Busy(const Busy&) = delete;
+  Busy& operator=(const Busy&) = delete;
+  bool Cancelled() const { return conn.cancel_epoch->load() != epoch; }
+  ConnectionState& conn;
+  const uint64_t epoch;
 };
 
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
@@ -858,16 +871,30 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
   return rows;
 }
 
-// Bytes referenced by an array's buffers, children and dictionary, computed with unaligned-safe reads.
-uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
-  auto add_capped = [](uint64_t a, uint64_t b) {
-    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
-  };
-  uint64_t bytes = 0;
-  for (int i = 0; i < 2; ++i) {
-    if (view.buffer_views[i].size_bytes > 0)
-      bytes = add_capped(bytes, static_cast<uint64_t>(view.buffer_views[i].size_bytes));
+// The bytes that arrays reference in their buffers, children and dictionaries, computed with unaligned-safe reads. All
+// arrays must stay alive meanwhile. A buffer counts once, up to the furthest byte: the slices of a table share theirs,
+// and each gives the start of a buffer and its own end.
+class ReferencedBytes {
+ public:
+  uint64_t total() const noexcept { return total_; }
+  void Add(const ArrowArrayView& view, const ArrowArray& array);
+
+ private:
+  void Add(const void* buffer, int64_t size) {
+    if (!buffer || size <= 0) return;
+    auto& counted = counted_[buffer];
+    if (static_cast<uint64_t>(size) <= counted) return;
+    const auto more = static_cast<uint64_t>(size) - counted;
+    counted = static_cast<uint64_t>(size);
+    total_ = more > std::numeric_limits<uint64_t>::max() - total_ ? std::numeric_limits<uint64_t>::max() : total_ + more;
   }
+  std::unordered_map<const void*, uint64_t> counted_;
+  uint64_t total_ = 0;
+};
+
+void ReferencedBytes::Add(const ArrowArrayView& view, const ArrowArray& array) {
+  for (int i = 0; i < 2; ++i)
+    if (view.buffer_views[i].size_bytes > 0) Add(view.buffer_views[i].data.data, view.buffer_views[i].size_bytes);
   if (array.offset < 0 || array.length < 0 || array.length > INT64_MAX - array.offset)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid bound array range");
   if (array.length > 0 && array.buffers && array.n_buffers >= 2 && array.buffers[1]) {
@@ -875,11 +902,11 @@ uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
     if (view.storage_type == NANOARROW_TYPE_STRING || view.storage_type == NANOARROW_TYPE_BINARY) {
       const int64_t last = LoadUnaligned<int32_t>(array.buffers[1], end);
       if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+      if (array.n_buffers > 2) Add(array.buffers[2], last);
     } else if (view.storage_type == NANOARROW_TYPE_LARGE_STRING || view.storage_type == NANOARROW_TYPE_LARGE_BINARY) {
       const int64_t last = LoadUnaligned<int64_t>(array.buffers[1], end);
       if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+      if (array.n_buffers > 2) Add(array.buffers[2], last);
     }
   }
   if ((view.storage_type == NANOARROW_TYPE_STRING_VIEW || view.storage_type == NANOARROW_TYPE_BINARY_VIEW) &&
@@ -890,17 +917,15 @@ uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
     for (int32_t i = 0; i < view.n_variadic_buffers; ++i) {
       const int64_t sz = LoadUnaligned<int64_t>(sizes, i);
       if (sz < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative variadic buffer size in bound array");
-      bytes = add_capped(bytes, static_cast<uint64_t>(sz));
+      Add(array.buffers[NANOARROW_BINARY_VIEW_FIXED_BUFFERS + i], sz);
     }
   }
   for (int64_t i = 0; i < view.n_children; ++i) {
     if (!array.children || !array.children[i])
       Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing child in bound array");
-    bytes = add_capped(bytes, BufferBytes(*view.children[i], *array.children[i]));
+    Add(*view.children[i], *array.children[i]);
   }
-  if (view.dictionary && array.dictionary)
-    bytes = add_capped(bytes, BufferBytes(*view.dictionary, *array.dictionary));
-  return bytes;
+  if (view.dictionary && array.dictionary) Add(*view.dictionary, *array.dictionary);
 }
 
 bool ProducesRows(const sql::StatementAst& stmt) {
@@ -985,7 +1010,8 @@ const std::vector<sql::StatementAst>& Parsed(StatementState& st) {
 
 // Parameter rows for one execution: exactly one positional value per placeholder.
 // An empty result means bound data with zero rows, which runs nothing.
-std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt) {
+std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, const sql::StatementAst& stmt,
+                                                         const std::function<bool()>& cancelled = {}) {
   if (!st.bound) {
     if (stmt.param_count > 0)
       Fail(ADBC_STATUS_INVALID_STATE, "statement has " + std::to_string(stmt.param_count) + " parameters but none are bound");
@@ -1011,6 +1037,8 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   auto rows = ParamRows(*st.bound, {});
   if (!any_na) return rows;
   for (auto& row : rows) {
+    // Each row plans the statement, and the bound data can have many.
+    if (cancelled && cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     std::vector<std::optional<sql::BoundParam>> known(columns);
     for (size_t c = 0; c < columns; ++c) {
       if (!is_na[c]) known[c] = row[c];
@@ -1018,7 +1046,8 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
     std::vector<std::optional<Type>> inferred;
     try {
       inferred = sql::InferParameterTypes(*st.connection->session, stmt, {}, &known);
-    } catch (const EngineError&) {
+    } catch (const EngineError& e) {
+      if (e.code() == ErrorCode::Cancelled) throw;
     }
     for (size_t c = 0; c < columns; ++c) {
       if (is_na[c] && c < inferred.size() && inferred[c]) row[c].type = *inferred[c];
@@ -1052,7 +1081,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     const auto& statements = Parsed(st);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-    const auto param_rows = BoundParamRows(st, statements.back());
+    const auto param_rows = BoundParamRows(st, statements.back(), cancelled);
     if (cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
     param_row_count = param_rows.size();
     if (param_rows.empty()) {
@@ -1436,7 +1465,9 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
+    const Busy busy(*conn);
     const auto found = detail::ActiveStatement::Plan(*conn->session, [&](const detail::ActiveStatement& statement) {
+      if (busy.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "table lookup was cancelled");
       const auto snapshot = detail::CatalogAccess::Get(*conn->session)->Snapshot();
       const auto folded_name = detail::FoldAscii(name);
       const auto folded_catalog = catalog ? detail::FoldAscii(catalog) : std::string{};
@@ -1626,7 +1657,7 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
     auto data = std::make_unique<BoundData>();
     ArrowError view_error;
     ArrayViewOwner view;
-    uint64_t bytes = 0;
+    ReferencedBytes referenced;
     auto check = [&](int code) {
       if (code == 0) return;
       const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
@@ -1654,13 +1685,12 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
       // Buffered input counts against the query memory limit, as a query's would.
       if (ArrowArrayViewSetArrayMinimal(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
         Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound array: ") + view_error.message);
-      const uint64_t batch_bytes = BufferBytes(view.value, data->batches.back());
-      if (batch_bytes > st->connection->query_memory_limit ||
-          bytes > st->connection->query_memory_limit - batch_bytes)
+      referenced.Add(view.value, data->batches.back());
+      if (referenced.total() > st->connection->query_memory_limit)
         Fail(ADBC_STATUS_INTERNAL, "bound stream exceeds the query memory limit of " +
                                        std::to_string(st->connection->query_memory_limit) + " bytes");
-      bytes += batch_bytes;
     }
+    uint64_t bytes = referenced.total();
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     if (detail::interop::NeedsNormalize(&data->schema)) {
       // Converted storage counts against the same limit as the buffered input it expands.

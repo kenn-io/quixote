@@ -16,6 +16,8 @@ FlatBuffers copyright 2014 Google Inc.
 This product includes software developed at The Apache Software Foundation
 (http://www.apache.org/). The original Arrow notice is included in
 third_party/licenses/arrow-NOTICE.txt (installed under licenses/).
+The hash of texts in src/text_hash.h follows wyhash by Wang Yi, which is in the
+public domain.
 The regular expression case-fold table uses Unicode 15.0 data. Its license is
 included in third_party/licenses/unicode-LICENSE.txt (installed under licenses/).
 The Parquet component includes Apache Thrift's compact protocol and memory

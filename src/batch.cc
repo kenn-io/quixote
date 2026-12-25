@@ -334,6 +334,13 @@ std::shared_ptr<const NestedColumns> NestedColumns::Make(const std::shared_ptr<Q
   return children;
 }
 
+std::shared_ptr<const NestedColumns> NestedColumns::MakeDictionary(const std::shared_ptr<QueryBudget>& budget,
+    const Type& text, uint64_t entries, Column texts) {
+  auto dictionary = AllocateChildren(budget, text, entries);
+  dictionary->columns.push_back(std::move(texts));
+  return dictionary;
+}
+
 struct BatchData {
   BatchData(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
             uint64_t rows, std::span<const Column> source)

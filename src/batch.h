@@ -20,6 +20,8 @@ struct Column {
   uint8_t value_width = 0;
   uint8_t offset_width = 4;
   Buffer offsets{};
+  // Of a nested type. A text column has one in a slot that ScanProjection::coded_text names, and only there:
+  // see Dictionary.
   std::shared_ptr<const NestedColumns> children;
   bool ChargedTo(const QueryBudget&) const;
 };
@@ -30,6 +32,9 @@ struct NestedColumns {
   // Child layouts are checked once before sharing this storage with parent slices.
   static std::shared_ptr<const NestedColumns> Make(const std::shared_ptr<QueryBudget>&,
       const Type&, uint64_t length, const std::function<Column(size_t)>& make_child);
+  // The entries of a dictionary, for the columns whose rows are numbers of them.
+  static std::shared_ptr<const NestedColumns> MakeDictionary(const std::shared_ptr<QueryBudget>&, const Type& text,
+                                                             uint64_t entries, Column texts);
   NestedColumns(std::shared_ptr<BudgetResource> r, const Type& type, uint64_t length)
       : resource(std::move(r)), columns(resource.get()), type(type), length(length) {}
   std::shared_ptr<BudgetResource> resource;

@@ -60,6 +60,9 @@ struct RadixGroupLayout {
   // Whether a staged row can stand for several input rows with its key: see
   // RadixGroupState::ScatterBatch. `checked_sums`: a sum can overflow.
   bool mergeable = false, has_sums = false, checked_sums = false;
+  // The inputs of MIN and MAX that are texts: the place among the texts of a row, and the validity bit.
+  struct ExtremeText { size_t text, bit; bool largest; };
+  std::vector<ExtremeText> extreme_texts;
   size_t key_words = 0;
 
   static bool Supports(const BoundPlan& plan);
@@ -295,6 +298,9 @@ class RadixGroupState {
     // row in the partition's chunk, from one. The row itself decides whether
     // the entry is still good.
     std::pmr::vector<uint32_t> recent;
+    // Beside MIN or MAX of a text, few rows may join although keys repeat. After such a tile, the next ones do not
+    // look for a row to join, up to 64 of them.
+    uint32_t tiles_without_look = 0, look_backoff = 0;
     std::pmr::vector<std::byte> tile_rows;
     std::pmr::vector<uint64_t> tile_h64;
     std::pmr::vector<uint8_t> tile_part;
@@ -397,6 +403,8 @@ class RadixGroupState {
   std::atomic<size_t> partial_bytes_{0};
   std::atomic<bool> deferring_{false};
   size_t block_bytes_ = 0;
+  // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
+  // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};
   // The rows of the current sample, and the groups before it. Only the context
   // that drains the sampled partition uses them.
