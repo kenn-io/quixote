@@ -97,6 +97,19 @@ def test_lists_without_any_element(session):
     assert read(session, "v[1].x", pa.array([[], None], pa.list_(pa.struct([("x", pa.int64())])))) == [None] * 2
 
 
+@pytest.mark.parametrize("nulls", ["struct", "list"])
+def test_a_cast_leaves_out_what_a_null_hides(session, nulls):
+    # The null has many elements in storage, which take more than the limit once they are cast.
+    hidden = 400_000
+    values, ends = pa.nulls(hidden + 2, pa.int32()).fill_null(5), pa.array([0, hidden, hidden + 2], pa.int32())
+    gone = pa.array([True, False])
+    lists = pa.ListArray.from_arrays(ends, values, mask=gone if nulls == "list" else None)
+    structs = pa.StructArray.from_arrays([lists], ["l"], mask=gone if nulls == "struct" else None)
+    session.register("t", pa.table({"s": structs}))
+    rows = session.sql("SELECT CAST(s.l AS BIGINT[]) AS x FROM t").to_arrow(memory_limit="2 MiB")
+    assert rows["x"].to_pylist() == [None, [5, 5]]
+
+
 def test_a_missing_element_shows_no_other_row(session):
     session.register("t", pa.table({"l": pa.array([[41], []], pa.list_(pa.int64())), "i": [0, 1]}))
     result = session.sql("SELECT l[1] AS x FROM t WHERE i = 1").to_arrow()["x"].combine_chunks()

@@ -377,15 +377,17 @@ Vector CastNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr, co
   if (lists) {
     const auto& item = from.fields().front().type;
     Vector items;
-    // The elements of a column are read where they are. But if a filter left few of them, these are
-    // collected first, so that the others cost neither time nor memory. A column without rows may have no offsets.
+    // The elements of a column are read where they are. But if a filter left few of them, or most lie under a
+    // NULL, these are collected first, so that the others cost neither time nor memory. A column without rows may
+    // have no offsets.
     const auto* column = count ? value.nested_column : nullptr;
     const auto first = column ? StringOffset(*column, value.offset) : 0;
     if (column) {
       elements = StringOffset(*column, value.offset + count) - first;
       uint64_t wanted = 0;
-      if (selection) each_row([&](uint64_t row) { wanted += ListSize(CellAt(from, value, row).nested); });
-      if (selection && wanted < elements / 2) column = nullptr;
+      const bool all = !selection && !value.validity;
+      if (!all) each_row([&](uint64_t row) { wanted += ListSize(CellAt(from, value, row).nested); });
+      if (!all && wanted < elements / 2) column = nullptr;
     }
     if (column) {
       items = ColumnVector(item, column->children->columns[0], first);
