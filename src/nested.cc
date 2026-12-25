@@ -327,12 +327,21 @@ bool ReadsPart(const BoundExpr& cast, size_t part) {
   return cast.op == Op::CastPart ? cast.column == part : cast.left && ReadsPart(*cast.left, part);
 }
 
+// The column of a field, seen from a column of structs. A row has the same number in both. The nulls of the structs
+// come with it if the field has none of its own, so that nobody works on what they hide.
+Vector FieldView(const Type& type, const Vector& structs, size_t field) {
+  auto view = ColumnVector(type, structs.nested_column->children->columns[field], structs.offset);
+  // A reader of texts looks at the nulls of the column itself.
+  if (!view.validity && view.offset == structs.offset && !type.has_byte_offsets()) view.validity = structs.validity;
+  return view;
+}
+
 // A field of `count` structs, row for row.
 Vector FieldVector(KernelScratch& scratch, const Type& type, const Vector& structs, size_t field,
                    uint64_t count, Selection selection) {
   const auto& part = type.fields()[field].type;
   if (structs.packed_fields) return structs.packed_fields[field];
-  if (structs.nested_column) return ColumnVector(part, structs.nested_column->children->columns[field], structs.offset);
+  if (structs.nested_column) return FieldView(part, structs, field);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   CellVector cells(scratch, slot, part, count);
@@ -574,18 +583,12 @@ Vector TakeValues(const Type& type, const Column& column, uint64_t count, const 
   return result;
 }
 
-// A field of a column of structs. Its values lie in a column already. Only nulls of the struct can need a new bitmap.
+// A field of a column of structs, for a reader that sees only the field. So it needs all nulls of the structs.
 Vector FieldOfColumn(const BoundExpr& expr, const Vector& structs, uint64_t count, const Selection& selection,
                      KernelScratch::Slot& out, NestedScratch& nested) {
+  const auto field = FieldView(expr.type, structs, expr.column);
+  if (!structs.validity || field.validity == structs.validity) return field;
   const auto& column = structs.nested_column->children->columns[expr.column];
-  // A row of the struct has the same number in each field.
-  auto field = ColumnVector(expr.type, column, structs.offset);
-  if (!structs.validity) return field;
-  // A reader of texts looks at the nulls of the column itself.
-  if (!field.validity && field.offset == structs.offset && !expr.type.has_byte_offsets()) {
-    field.validity = structs.validity;
-    return field;
-  }
   const auto* validity = StoreValid(count, selection, out.validity, [&](uint64_t row) { return IsValid(structs, row) && IsValid(field, row); });
   auto result = TakeValues(expr.type, column, count, selection, out, nested, [first = structs.offset](uint64_t row) { return static_cast<int64_t>(first + row); });
   result.validity = validity;
