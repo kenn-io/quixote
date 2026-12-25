@@ -776,6 +776,10 @@ void NestedListSlices() {
         .Select({Col("s").StructField("last"), Col("s").StructField("items").ListLength()}).Collect();
     CHECK(Values(output, 0) == (std::vector<Cell>{30}));
     CHECK(Values(output, 1) == (std::vector<Cell>{1}));
+    auto contains = q.Select({Col("xs").ListContains(Lit(int64_t{30})).Alias("a"), Col("xs").ListContains(Col("xs").ListElement(0)).Alias("b"),
+                              Col("xs").ListContains(LitNull(Type::Int64)).Alias("c")}).Collect();
+    CHECK(Values(contains, 0) == (std::vector<Cell>{0, 1}) && Values(contains, 1) == (std::vector<Cell>{1, 1}));
+    CHECK(Values(contains, 2) == (std::vector<Cell>{{}, {}}));
     CHECK(rt->stats().working_live_bytes == 0 && rt->stats().active_reserved_bytes == 0);
   }
   out_schema.release(&out_schema);
@@ -816,6 +820,12 @@ void MapSlice() {
   CHECK(Values(found, 1) == (std::vector<Cell>{9}));
   CHECK(Values(found, 2) == (std::vector<Cell>{30}));
   CHECK(Values(found, 3) == (std::vector<Cell>{2}));
+  // The keys 42 and 7 lie before this row.
+  found = q.Select({map.MapGet(Lit(int64_t{9})).Alias("a"), map.MapGet(Lit(int64_t{42})).Alias("b"), map.MapGet(Lit(int64_t{7})).Alias("c"),
+                    map.MapGet(LitInt8(8)).Alias("d"), map.MapGet(LitNull(Type::Int64)).Alias("e")}).Collect();
+  CHECK(Values(found, 0) == (std::vector<Cell>{30}) && Values(found, 1) == (std::vector<Cell>{{}}));
+  CHECK(Values(found, 2) == (std::vector<Cell>{{}}) && Values(found, 3) == (std::vector<Cell>{20}));
+  CHECK(Values(found, 4) == (std::vector<Cell>{{}}));
   ArrowSchema exported{}; ArrowArray out{};
   ExportArray(batch, &exported, &out);
   CHECK(exported.children[0]->flags & ARROW_FLAG_MAP_KEYS_SORTED);

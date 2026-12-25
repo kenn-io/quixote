@@ -326,6 +326,9 @@ struct ExprAccess {
   static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
   static Expr RoundingCast(Expr expr, Type type, bool try_cast = false);
   static Expr TimeBucket(Expr value, int64_t width);
+  // Expr::ListContains and Expr::MapGet for a number, or a point in time, of another type than the elements or the keys.
+  // One that has no equal of their type, such as 2.5 among integers, is not found.
+  static Expr FindValue(Op list_contains_or_map_get, Expr in, Expr value);
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
@@ -475,6 +478,9 @@ bool CanFailOnAnyRow(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
+// Whether the operator can fail on a row although its operands did not, or could if its result
+// were stored: text can outgrow the offsets of a batch.
+bool OperatorCanFail(const BoundExpr& expr);
 class TopKCutoff;
 // What an aggregate without groups needs to know of a column.
 struct SummaryNeed {
