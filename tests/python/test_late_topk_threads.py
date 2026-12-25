@@ -48,10 +48,12 @@ def table():
 @pytest.mark.parametrize("codec, dictionary", [("snappy", True), ("zstd", False)])
 def test_threads_share_the_rows_of_a_group(tmp_path, table, index, group, codec, dictionary):
     path = tmp_path / "t.parquet"
-    pq.write_table(table, path, row_group_size=group, data_page_size=20_000, write_page_index=index, compression=codec,
+    pq.write_table(table, path, row_group_size=group, data_page_size=2000, write_batch_size=128, write_page_index=index, compression=codec,
                    use_dictionary=dictionary)
     queries = [f"SELECT * FROM {{t}} ORDER BY {order} LIMIT {limit}" for order in ("k DESC", "ties, text DESC", "edge, id DESC")
-               for limit in (1, 150, 4000)]
+               for limit in (1, 150)]
+    # So many rows are only worth a second pass if the scan cannot leave out rows in the first.
+    queries += [f"SELECT * FROM {{t}} ORDER BY {order} LIMIT 1500" for order in ("k + 1 DESC", "ties + 1, word, id DESC", "edge + 1, id DESC")]
     queries += ["SELECT * FROM {t} WHERE id > 279000 ORDER BY k LIMIT 20", "SELECT * FROM {t} WHERE word = 'w3' ORDER BY k LIMIT 20 OFFSET 30"]
     with make_runtime(cpu_threads=5, io_threads=2) as runtime, qe.Session(runtime) as session:
         session.register("memory", table)

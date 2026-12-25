@@ -170,6 +170,7 @@ enum class Op {
   QuantileDisc,
   StringAgg,
   ListAgg,
+  CallAggregate,  // of a function of the host. Only as a whole value of a grouping.
   RowNumber,
   Rank,
   DenseRank,
@@ -196,6 +197,8 @@ enum class Op {
 inline bool IsDistinctAggregate(Op op) {
   return op == Op::CountDistinct || op == Op::SumDistinct || op == Op::AvgDistinct;
 }
+// Whether the result of a window function comes from the rows of its frame alone, whatever row it is for.
+bool ReadsFrame(Op op);
 // The reduction that a distinct aggregate applies to each distinct value.
 inline Op BaseAggregateOp(Op op) {
   switch (op) {
@@ -289,6 +292,7 @@ struct InList {
   bool has_null = false;
   bool operator==(const InList&) const = default;
 };
+struct HostAggregate;
 struct ExprNode {
   Op op;
   std::string name;
@@ -300,6 +304,7 @@ struct ExprNode {
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
   std::vector<std::pair<std::string, TreePtr<const ExprNode>>> fields;
+  std::shared_ptr<const HostAggregate> host;
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
@@ -336,6 +341,9 @@ struct ExprAccess {
                          std::vector<OrderKey> ties = {});
   // A statistic of the rows where `y`, `x` and any condition are present and true.
   static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
+  // A call of an aggregate function of the host, over the rows where `condition`, if any, is true.
+  static Expr CallAggregate(std::shared_ptr<const HostAggregate> aggregate, std::vector<Expr> arguments,
+                            std::optional<Expr> condition = {});
 };
 struct RegexProgram;
 class TimeFormat;
@@ -371,6 +379,7 @@ void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
 // What a column of a subquery is computed from can occur many times in an expression that uses the
 // column. These are one node, and stay one in the copy: `copies` has those that anybody else holds.
 using ExprCopies = std::unordered_map<const BoundExpr*, std::shared_ptr<const BoundExpr>>;
+// `map` gets the number of a column, or the whole node if it takes that, and returns the new number.
 template <typename Map>
 std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundExpr>& expr, const Map& map,
                                               ExprCopies& copies) {
@@ -379,7 +388,10 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   const bool shared = expr.use_count() > 1;
   if (shared) if (const auto known = copies.find(expr.get()); known != copies.end()) return known->second;
   auto copy = std::make_shared<BoundExpr>(*expr);
-  if (expr->op == Op::Column) copy->column = map(expr->column);
+  if (expr->op == Op::Column) {
+    if constexpr (std::is_invocable_v<const Map&, decltype(expr)>) copy->column = map(expr);
+    else copy->column = map(expr->column);
+  }
   copy->left = RemapColumns(expr->left, map, copies);
   copy->right = RemapColumns(expr->right, map, copies);
   copy->otherwise = RemapColumns(expr->otherwise, map, copies);
@@ -399,6 +411,7 @@ inline Int128 LiteralNumber(const BoundExpr& literal) {
 }
 struct WindowPlan;
 struct CallPlan;
+struct HostGroupPlan;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -414,9 +427,10 @@ struct BoundPlan {
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
   std::shared_ptr<const CallPlan> call;
-  // Whether the stage adds columns that depend on more than an expression: on the other rows,
+  std::shared_ptr<const HostGroupPlan> host_groups;  // The stage groups its rows, but `aggregate` is not set.
+  // Whether the stage computes columns that depend on more than an expression: on the other rows,
   // or on the host. Nothing may move across it, and running it twice is not the same as once.
-  bool ExtendsRows() const { return window || call; }
+  bool ExtendsRows() const { return window || call || host_groups; }
   // Append a trailing UInt64 source-position column to each projected scan batch.
   bool emit_row_position = false;
   // How many of the last columns no expression finds by their name.
@@ -455,6 +469,8 @@ BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partition
                      const std::vector<SortKey>& order, std::span<const FramedExpressions> calls);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
+// Whether computing the expression can fail on a row.
+bool CanFailOnAnyRow(const BoundExpr&);
 // Whether the value of one row can fail a grouping, as in SUM(CAST(x AS TINYINT)). A result that is too large
 // for its type does not count.
 bool GroupingCanFail(const BoundPlan& grouping);
@@ -481,13 +497,12 @@ struct ScanProjection {
   // Physical text columns whose output slots may have the numbers of dictionary entries: see Dictionary in
   // utf8.h. A scan decides that for each batch.
   std::vector<size_t> coded_text;
-  // Not for a dictionary of single bytes: a grouping by two such texts looks up the pair of bytes.
-  bool single_bytes_as_text = false;
   // Set when a top-K consumes this scan directly. The scan may drop rows that
   // sort after its bound and visit its ranges in any order.
   const TopKCutoff* cutoff = nullptr;
-  // One for each output if nothing else is needed of any. The scan may then skip rows and say this about them instead.
-  std::vector<SummaryNeed> summaries;
+  // One for each output if nothing else is needed of any. The scan may then skip rows that pass all predicates and say
+  // this about them instead.
+  std::optional<std::vector<SummaryNeed>> summaries;
 };
 // Predicates and values are remapped to their respective input column lists.
 // A column named as `first_filter` takes the first filter slot if a predicate reads it.

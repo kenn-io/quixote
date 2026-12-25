@@ -8,7 +8,8 @@ Two subcommands:
   compare  Build and run paired interleaved TPC-H measurements for base vs head.
   poll     Poll GitHub for settled trusted PRs (same-repo PRs from users with
            live write, maintain, or admin permission by default), run compare,
-           and post a fresh PR comment for each benchmarked commit.
+           and post a fresh PR comment for each benchmarked commit. PRs with
+           the label `smoke-first` go before the others.
 
 Run via `uv run benchmarks/tpch/pr_smoke.py ...`. Inline script metadata keeps
 the poller isolated from the project environment while child worktrees use `uv`
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
@@ -48,6 +50,7 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.tpch import cpus as tpch_cpus
 
 COMMENT_MARKER = "<!-- quixote-tpch-smoke -->"
+FIRST_LABEL = "smoke-first"
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 DEFAULT_THREADS = 16
@@ -147,7 +150,7 @@ class GitHubAPIError(RuntimeError):
 
 
 class HeadMovedError(RuntimeError):
-    """Raised when a PR's fetched head commit no longer matches the polled SHA."""
+    """Raised when a PR's head commit, or the branch that it targets, is no longer the one that was polled."""
 
 
 class MergeConflictError(RuntimeError):
@@ -179,11 +182,13 @@ class PullRequest:
     base_repo: str | None = None
     head_repo_owner: str | None = None
     head_repo_owner_type: str | None = None
+    goes_first: bool = False
 
 
 class GitHubAPI(Protocol):
     def get_token(self, repo: str) -> str: ...
     def list_open_prs(self, repo: str) -> list[PullRequest]: ...
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]: ...
     def list_pr_files(self, repo: str, number: int) -> list[str]: ...
     def get_branch_sha(self, repo: str, branch: str) -> str | None: ...
     def get_collaborator_permission(self, repo: str, username: str) -> str | None: ...
@@ -349,9 +354,16 @@ class GitHubClient:
                     base_repo=str(base_repo) if base_repo else None,
                     head_repo_owner=str(head_repo_owner) if head_repo_owner else None,
                     head_repo_owner_type=str(head_repo_owner_type) if head_repo_owner_type else None,
+                    goes_first=any(label.get("name") == FIRST_LABEL for label in raw.get("labels") or []),
                 )
             )
         return result
+
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]:
+        """The head commit of a PR and the branch that it targets."""
+        owner, repo_name = _split_repo(repo)
+        raw, _ = self._raw_request("GET", f"{self.api_base}/repos/{owner}/{repo_name}/pulls/{number}", bearer=self.get_token(repo))
+        return str(raw["head"]["sha"]), str(raw["base"]["ref"])
 
     def list_pr_files(self, repo: str, number: int) -> list[str]:
         owner, repo_name = _split_repo(repo)
@@ -2154,6 +2166,7 @@ def _judge_by_more_builds(
     suites: list[_Suite],
     *,
     build: Any,
+    before_step: Callable[[], None] = lambda: None,
     rounds: int,
     preheat: bool,
     max_other_cpus: float | None,
@@ -2198,6 +2211,7 @@ def _judge_by_more_builds(
         what = " and ".join(f"{suites[i].name} (total {_fmt_change(suites[i].result.total_delta_pct or 0.0)})" for i in moved)
         print(f"{suites[0].result.head_sha[:8]}: {what} moved; pair of builds {number} of {1 + len(BUILD_SHIFTS)}", flush=True)
         for side in ("base", "head"):
+            before_step()
             try:
                 build(side, shift)
             except Exception as exc:
@@ -2212,6 +2226,7 @@ def _judge_by_more_builds(
                 reports.append([])
             for idx in range(-1 if preheat else 0, rounds):
                 for side in ("base",) if idx < 0 else ("base", "head") if idx % 2 == 0 else ("head", "base"):
+                    before_step()
                     try:
                         report, busy = suite.run_once(side, f"shift{shift}-r{idx}-{side}", queries)
                     except BuildPhaseError as exc:
@@ -2365,8 +2380,12 @@ def run_paired_comparison(
     clickbench_query_memory_limit: str = DEFAULT_CLICKBENCH_QUERY_MEMORY_LIMIT,
     clickbench_max_spill_bytes: str = DEFAULT_CLICKBENCH_MAX_SPILL_BYTES,
     clickbench_expected_queries: int | None = None,
+    before_step: Callable[[], None] = lambda: None,
 ) -> SmokeResult:
-    """Build base and head in worktrees and run interleaved TPC-H (and optional ClickBench) rounds."""
+    """Build base and head in worktrees and run interleaved TPC-H (and optional ClickBench) rounds.
+
+    `before_step` runs before each build and each round, outside of what is timed. What it raises ends the comparison.
+    """
     host = host_label or default_host_label()
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.exists():
@@ -2427,6 +2446,7 @@ def run_paired_comparison(
     trusted_eval = REPO_ROOT / "benchmarks" / "tpch" / "eval.py"
 
     for side_name, wt, bld, sha in (("base", wt_base, bld_base, base_sha), ("head", wt_head, bld_head, head_checkout_sha)):
+        before_step()
         try:
             prepare_worktree_and_build(
                 repo_dir, wt, bld, sha, build_jobs=build_jobs, prune_worktrees=prune_worktrees
@@ -2469,6 +2489,7 @@ def run_paired_comparison(
         tmp_path = Path(tmp)
         if preheat_queries:
             # Run a short untimed pass on base to settle Turbo Boost / CPU thermals before Round 0.
+            before_step()
             try:
                 _run_eval_once(
                     wt_base,
@@ -2522,6 +2543,7 @@ def run_paired_comparison(
             if idx % 2 == 1:
                 pair = (pair[1], pair[0])
             for side_name, wt, bld in pair:
+                before_step()
                 out_json = tmp_path / f"r{idx}-{side_name}.json"
                 try:
                     report, other_avg = _run_eval_once(
@@ -2639,6 +2661,7 @@ def run_paired_comparison(
         return _judge_by_more_builds(
             suites,
             build=build,
+            before_step=before_step,
             rounds=confirm_rounds,
             preheat=bool(preheat_queries),
             max_other_cpus=max_other_cpus,
@@ -2691,6 +2714,7 @@ def run_paired_comparison(
             elif idx % 2 == 1:
                 pair = (pair[1], pair[0])
             for side_name, wt in pair:
+                before_step()
                 out_json = cb_tmp_path / f"cb-r{idx}-{side_name}.json"
                 try:
                     report, other_avg = _run_clickbench_once(
@@ -3017,7 +3041,7 @@ def poll_once(
 
     state.save(state_path)
 
-    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, int, float, int]:
+    def _eligible_sort_key(pair: tuple[PullRequest, PRRecord]) -> tuple[int, int, int, int, float, int]:
         pr, rec = pair
         has_pending = bool(
             rec.pending_comment_file
@@ -3025,11 +3049,13 @@ def poll_once(
             and rec.pending_comment_base_ref == pr.base_ref
             and Path(rec.pending_comment_file).is_file()
         )
-        # Flush pending comments first. A head that never ran goes before one that a noisy host sent back, which
-        # would else take its place again and again. Then PRs targeting main go ahead of stacked feature-branch PRs.
-        # Among these, the PR goes first that has waited longest for a result, whatever was pushed to it meanwhile.
+        # Flush pending comments first, and then take the PRs that someone put first with a label. A head that never ran
+        # goes before one that a noisy host sent back, which would else take its place again and again. Then PRs
+        # targeting main go ahead of stacked feature-branch PRs. Among these, the PR goes first that has waited longest
+        # for a result, whatever was pushed to it meanwhile.
         return (
             0 if has_pending else 1,
+            0 if pr.goes_first else 1,
             0 if rec.last_attempt_at is None else 1,
             0 if pr.base_ref == "main" else 1,
             (rec.waiting_since or rec.sha_first_seen_at) if rec.last_attempt_at is None else rec.last_attempt_at,
@@ -3118,6 +3144,16 @@ def poll_once(
             rec.last_conflict_base_ref = None
             rec.last_conflict_base_sha = None
             print(f"PR #{pr.number} ({pr.head_sha[:8]}): benchmarking against {pr.base_ref} ({base_sha[:8]})", flush=True)
+
+            def stop_if_outdated(pr: PullRequest = pr) -> None:
+                # The next PR should not wait for a result that nobody needs. Without an answer the run goes on.
+                try:
+                    head_sha, base_ref = client.get_pr_head(repo, pr.number)
+                except (GitHubAPIError, OSError, http.client.HTTPException):
+                    return
+                if (head_sha, base_ref) != (pr.head_sha, pr.base_ref):
+                    raise HeadMovedError(f"{pr.head_sha[:8]} is outdated, now {head_sha[:8]} into {base_ref}")
+
             result = compare_fn(
                 repo_dir,
                 work_dir,
@@ -3151,7 +3187,9 @@ def poll_once(
                 clickbench_memory_limit=clickbench_memory_limit,
                 clickbench_query_memory_limit=clickbench_query_memory_limit,
                 clickbench_max_spill_bytes=clickbench_max_spill_bytes,
+                before_step=stop_if_outdated,
             )
+            stop_if_outdated()  # The push can come in the last round.
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
             if (
