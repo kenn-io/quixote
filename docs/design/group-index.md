@@ -2,7 +2,7 @@
 type: Explanation
 title: "Group lookup on x86 and Apple Silicon"
 description: "Evaluate group lookup algorithms for x86 and Apple Silicon."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T10:59:17Z" }
+generated: { by: claude-code/claude-opus-5-6, at: "2026-12-22T10:59:17Z" }
 ---
 
 # Group lookup on x86 and Apple Silicon
