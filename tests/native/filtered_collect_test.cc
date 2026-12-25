@@ -8,6 +8,7 @@
 #include "quixote/query.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
+#include "scan_predicate.h"
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -90,8 +91,38 @@ void OrderedNullableRanges(std::size_t workers, std::size_t contexts) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Cheap conditions go first, and none passes one that can fail.
+void CheapConditionsGoFirst() {
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"s", Type::Utf8, true, {}}}, {}};
+  const auto order = [&](const std::vector<Expr>& conditions, bool file) {
+    auto plan = BindInput(schema);
+    for (const auto& condition : conditions) plan = BindFilter(plan, condition);
+    OrderConditions(plan, file);
+    std::string result;
+    for (const auto& e : plan.predicates) {
+      if (e->op == Op::RegexpLike || e->op == Op::Contains) result += e->op == Op::RegexpLike ? 'R' : 'S';
+      else if (e->op == Op::Less) result += e->left->op == Op::Column ? 'X' : 'L';
+      else if (e->op == Op::Equal) result += e->left->op == Op::Column ? 'T' : e->left->op == Op::Modulo ? 'M' : 'C';
+      else result += '?';
+    }
+    return result;
+  };
+  const auto regex = Col("s").RegexpLike("a+b"), search = Col("s").Contains("ab"), text = Col("s").Equal(LitUtf8("ab"));
+  const auto number = [](int64_t value) { return Lit(value); };
+  const auto length = number(3).Less(Col("s").Length()), modulo = Col("x").Modulo(number(7)).Equal(number(1));
+  const auto range = Col("x").Less(number(5)), cast = Col("s").Cast(Type::Int64).Equal(number(1));
+  CHECK(order({regex, length, search, text, modulo, range}, false) == "XMTSLR");
+  // A scan tests the texts while they are still encoded.
+  CHECK(order({regex, length, search, text, modulo, range}, true) == "STXMLR");
+  CHECK(order({regex, range, cast, length, modulo}, false) == "XRCML");
+  CHECK(order({cast, range}, false) == "CX" && order({regex, cast, range}, true) == "RCX");
+  // An AND comes apart only if no part of it can fail.
+  CHECK(order({regex.And(range)}, false) == "XR" && order({regex.And(cast)}, false).size() == 1);
+}
+
 int main() {
   try {
+    CheapConditionsGoFirst();
     FailureAndCancellationStayBounded(false);
     FailureAndCancellationStayBounded(true);
     for (auto workers : {1U, 4U})

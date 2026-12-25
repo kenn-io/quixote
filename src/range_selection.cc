@@ -277,8 +277,57 @@ void SplitBooleanPredicates(BoundPlan& plan) {
 }
 }
 
+namespace {
+bool UsesRegex(const BoundExpr& e) {
+  CheckStack();
+  return e.regex || (e.left && UsesRegex(*e.left)) || (e.right && UsesRegex(*e.right)) ||
+         (e.otherwise && UsesRegex(*e.otherwise)) || std::ranges::any_of(e.fields, [](const auto& f) { return UsesRegex(*f); });
+}
+
+bool AllInBlocks(const BoundExpr& e) {
+  CheckStack();
+  return RunsInBlocks(e.op) && !(e.left && e.left->type.has_byte_offsets()) && (!e.left || AllInBlocks(*e.left)) &&
+         (!e.right || AllInBlocks(*e.right)) && (!e.otherwise || AllInBlocks(*e.otherwise)) &&
+         std::ranges::all_of(e.fields, [](const auto& f) { return AllInBlocks(*f); });
+}
+
+// A lower rank goes first.
+int RankOf(const BoundExpr& e, bool file) {
+  if (const auto text = StringPredicate::Bind(e)) return file ? 0 : text->search ? 4 : 3;
+  // BindScanRanges intersects comparisons of columns with constants at the front, without a list of rows.
+  const auto simple = [](const auto& side) { return !side || side->op == Op::Column || side->op == Op::Literal; };
+  if ((e.op == Op::Less || e.op == Op::LessEqual || e.op == Op::Equal || e.op == Op::Between) &&
+      simple(e.left) && simple(e.right) && simple(e.otherwise) && !e.left->type.has_byte_offsets()) return 1;
+  return AllInBlocks(e) ? 2 : UsesRegex(e) ? 6 : 5;
+}
+}  // namespace
+
+void OrderConditions(BoundPlan& plan, bool file) {
+  auto& terms = plan.predicates;
+  if (terms.empty() || (terms.size() == 1 && terms.front()->op != Op::And)) return;
+  std::vector<std::shared_ptr<const BoundExpr>> split;
+  const auto append = [&](const auto& self, const std::shared_ptr<const BoundExpr>& e) -> void {
+    CheckStack();
+    if (e->op != Op::And) return split.push_back(e);
+    self(self, e->left);
+    self(self, e->right);
+  };
+  for (const auto& term : terms) {
+    if (term->op == Op::And && !CanFailOnAnyRow(*term)) append(append, term);
+    else split.push_back(term);
+  }
+  terms = std::move(split);
+  // A condition that can fail stays where it is, and none passes it: each row that it sees has to stay the same.
+  for (auto begin = terms.begin(); begin != terms.end();) {
+    const auto end = std::find_if(begin, terms.end(), [](const auto& e) { return CanFailOnAnyRow(*e); });
+    std::stable_sort(begin, end, [&](const auto& a, const auto& b) { return RankOf(*a, file) < RankOf(*b, file); });
+    begin = end == terms.end() ? end : end + 1;
+  }
+}
+
 void SplitScanConjunctions(BoundPlan& plan) {
   SplitBooleanPredicates(plan);
+  OrderConditions(plan, true);
   // SQL can already have split the conjunction. Put a negated search last
   // before assigning filter slots so a positive search can exclude its pages.
   // Only reorder simple string terms that cannot raise evaluation errors.

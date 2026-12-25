@@ -4306,6 +4306,11 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, GroupOutput group_output = {},
     std::optional<SharedReader> reader = {}) {
   auto* op = output->op;
+  if (!input->scan && !plan->predicates.empty()) {
+    auto ordered = std::make_shared<BoundPlan>(*plan);
+    OrderConditions(*ordered, false);
+    plan = std::move(ordered);
+  }
   if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output, contexts), limit};
   if (plan->call) return MakeCallPipeline(std::move(input), std::move(plan), std::move(output), contexts, limit);

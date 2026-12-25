@@ -50,6 +50,8 @@ bool EvaluateChoice(const BoundExpr&, const Vector& left, const Vector& right, c
 // `otherwise` is the last operand of a CASE.
 Selection RowsThatNeed(KernelScratch&, Op, const BoundExpr& operand, bool otherwise, const Vector& decides, uint64_t begin,
                        uint64_t count, Selection, bool narrow_decimals);
+// Whether the operator computes many rows at once. All others go row by row.
+bool RunsInBlocks(Op);
 // Whether AND or OR should compute its second operand first, because only the first one is expensive.
 bool SecondGoesFirst(const KernelScratch&, const BoundExpr& expr, uint64_t begin, uint64_t count, Selection, bool narrow_decimals);
 // The rows where a simple condition is true, as bits. An unknown one is not. False if it is not that simple.

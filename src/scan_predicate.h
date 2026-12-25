@@ -18,6 +18,9 @@ struct StringPredicate {
 
 bool IsNonThrowingScanExpr(const BoundExpr&);
 void SplitScanConjunctions(BoundPlan&);
+// Puts cheap conditions before expensive ones, as far as no error can appear or vanish by that. A scan of a
+// file tests conditions on one text column before it decodes the text, so they stay at the front there.
+void OrderConditions(BoundPlan&, bool file);
 FilterRanges BindScanRanges(std::span<const std::shared_ptr<const BoundExpr>> predicates,
                            std::span<const Column> columns, uint64_t begin);
 }
