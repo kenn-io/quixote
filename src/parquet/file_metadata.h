@@ -97,6 +97,13 @@ class FooterColumns {
   ColumnIndexes Indexes(size_t column, size_t group) const;
   // The leaves of a nested column.
   std::vector<ColumnRange> Nested(size_t column, size_t group) const;
+  // The size of a column in a row group, with its leaves. The number of data pages is a guess from the size if the
+  // writer does not say.
+  struct Extent {
+    double compressed = 0, plain = 0, pages = 1;
+    double decoded = 0, most_decoded = 0;  // These differ if the size of the texts is not known.
+  };
+  Extent ExtentOf(size_t column, size_t group) const;
 
  private:
   struct Column {

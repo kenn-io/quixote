@@ -1158,6 +1158,34 @@ class Plan final : public ScanPlan {
     }
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
+    // A few row groups stand for all. A wide table has too many chunks to look at each.
+    constexpr size_t kSample = 4;
+    const auto& groups = metadata.groups;
+    const auto step = std::max<size_t>(1, groups.size() / kSample);
+    ScanCosts costs;
+    double sampled = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+      costs.rows += static_cast<double>(groups[g].rows);
+      if (g % step == 0) sampled += static_cast<double>(groups[g].rows);
+    }
+    if (!sampled) return {};
+    costs.parts = static_cast<double>(groups.size());
+    for (const auto c : columns) {
+      auto& column = costs.columns.emplace_back();
+      column.pages = 0;
+      for (size_t g = 0; g < groups.size(); g += step) {
+        if (!groups[g].rows) continue;
+        const auto extent = groups[g].footer->ExtentOf(c, groups[g].index);
+        column.bytes += (extent.compressed + extent.plain) * costs.rows / sampled;
+        column.plain += extent.plain * costs.rows / sampled;
+        costs.row_bytes += extent.decoded / sampled;
+        costs.most_row_bytes += extent.most_decoded / sampled;
+        column.pages += extent.pages * costs.rows / sampled;
+      }
+    }
+    return costs;
+  }
   void ProjectByteLengths(BoundPlan& plan, ScanProjection& projection) const override {
     detail::ProjectByteLengths(plan, projection);
   }
@@ -1182,6 +1210,7 @@ class Plan final : public ScanPlan {
     return hidden ? rows - hidden->Count(group.ordinal, group.ordinal + rows) : rows;
   }
   std::optional<uint64_t> EstimatedRows() const override { return AllRows() - (hidden ? hidden->total() : 0); }
+  bool HidesRows() const override { return hidden != nullptr; }
   std::optional<ScanFilterEstimate> EstimateScan(
       std::span<const std::shared_ptr<const BoundExpr>> predicates,
       const std::vector<bool>& wanted) const override {
