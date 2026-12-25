@@ -61,6 +61,29 @@ int main() {
   }
   CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
   {
+    // The level belongs to Zstd, which has 1 to 22.
+    const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+    std::vector<Cell> values;
+    for (int64_t i = 0; i < 5000; ++i) values.push_back(i * i % 1009);
+    auto runtime = Runtime::Make({1, 1, 32 << 20});
+    Session session(runtime);
+    const auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+    const auto levels = dir / "levels.parquet";
+    const auto fails = [&](ParquetCompression codec, int level) {
+      try { WriteParquet(query, levels.string(), {.compression = codec, .compression_level = level}); }
+      catch (const EngineError& e) { return e.code() == ErrorCode::Invalid && !std::filesystem::exists(levels); }
+      return false;
+    };
+    using enum ParquetCompression;
+    for (const auto codec : {Uncompressed, Snappy, Lz4Raw, Gzip}) CHECK(fails(codec, 1));
+    for (const int level : {-1, 0, 23}) CHECK(fails(Zstd, level));
+    for (const int level : {1, 22}) {
+      WriteParquet(query, levels.string(), {.overwrite = true, .compression_level = level});
+      CHECK(ScanParquet(session, levels.string()).Collect().num_rows() == 5000);
+    }
+    std::filesystem::remove(levels);
+  }
+  {
     // Slices start at different bit offsets; pages and groups end mid-byte.
     const Schema schema{{{"required", Type::Boolean, false, {}},
                          {"optional", Type::Boolean, true, {}}}, {}};
