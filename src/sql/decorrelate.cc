@@ -3264,10 +3264,10 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, untyped, nullptr, std::move(untyped_params)};
         }
         NarrowComparisonLiterals(a, {&b, 1});
-        if (DecimalCommonFits(a.type, b.type))
-          if (auto [au, bu] = UnifyPair(st, a, b, ast.pos); au.type == a.type) return {NullIf(std::move(au.expr), std::move(bu.expr)), a.type, false, nullptr};
         // Only the comparison takes another type. The result is the first argument as it was.
-        auto equal = CompareTicks(st, "=", a, b, ast.pos);
+        auto equal = a.type == b.type ? std::nullopt : CompareTicks(st, "=", a, b, ast.pos);
+        if (!equal && DecimalCommonFits(a.type, b.type))
+          if (auto [au, bu] = UnifyPair(st, a, b, ast.pos); au.type == a.type) return {NullIf(std::move(au.expr), std::move(bu.expr)), a.type, false, nullptr};
         if (!equal) {
           const auto [au, bu] = UnifyForCompare(st, a, std::move(b), ast.pos);
           equal = au.expr.Equal(bu.expr);

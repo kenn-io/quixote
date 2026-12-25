@@ -59,6 +59,11 @@ def test_nullif_of_literals_and_of_a_null(session):
     assert row.to_pylist() == [{"a": 10, "b": "10", "c": D("2.5"), "d": None, "e": None}]
 
 
+def test_nullif_with_a_day_that_nanoseconds_do_not_reach(session):
+    rows = pa.table(session.sql("SELECT nullif(ts::TIMESTAMP_NS, DATE '9999-12-31') = ts AS a, nullif(ts::TIMESTAMP_NS, DATE '2024-01-01') IS NULL AS b FROM t ORDER BY id").collect())
+    assert rows.to_pydict() == {"a": [True, True, None], "b": [True, False, True]}
+
+
 def test_nullif_in_other_clauses(session, duck):
     for sql in ("SELECT nullif(i, 1.0) AS k, count(*) AS n FROM t GROUP BY 1 ORDER BY 1 NULLS LAST", "SELECT id FROM t WHERE nullif(b, 10.0) > 3 ORDER BY id",
                 "SELECT max(nullif(day, ts)) AS v FROM t", "SELECT nullif(max(i), 10.0) AS v FROM t", "SELECT t.id FROM t JOIN t u ON nullif(t.i, 1.0) = u.i ORDER BY 1"):
