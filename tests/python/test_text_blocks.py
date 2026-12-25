@@ -132,6 +132,16 @@ def test_time_formats(session):
     check(session, "t", "z", "strftime(z, '%Z%z')", lambda m: "UTC+00")
 
 
+def test_short_texts_need_little_memory():
+    """The storage grows with the texts, and not with the longest that a DOUBLE could have."""
+    table = pa.table({"x": [float(k % 1000) for k in range(512)]})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        rows = session.sql("SELECT max(length(x::VARCHAR)) AS n, count(DISTINCT x::VARCHAR) AS c FROM t").to_arrow(memory_limit="256 KiB")
+        assert rows.to_pylist() == [{"n": 5, "c": 512}]
+        assert session.sql("SELECT max(length(x::VARCHAR)) AS n FROM t").to_arrow(memory_limit="40 KiB")["n"].to_pylist() == [5]
+
+
 def test_a_long_time_format_fits_a_tight_limit():
     """The fields leave no text, so the room for them must not count for all rows at once."""
     table = pa.table({"d": pa.array(range(1000), pa.int32()).cast(pa.date32())})

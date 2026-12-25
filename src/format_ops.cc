@@ -80,11 +80,12 @@ class Texts {
   // kDigitSlack more can change.
   template <class Put>
   void Write(const LaneRows& rows, size_t most, const Put& put) {
-    // Fewer rows at once for a time format that can be long, so that they reserve little more than they need.
-    constexpr size_t kMostRoom = 1 << 16;
-    const auto step = std::clamp<uint64_t>(kMostRoom / most, 1, kLaneBlock);
-    for (uint64_t from = 0; from < rows.count; from += step) {
-      const auto to = std::min(rows.count, from + step);
+    // As many rows at once as surely fit into what is left of the storage, if they are not very few. So it grows like the
+    // texts, and not like the longest that there could be.
+    for (uint64_t from = 0, to = 0; from < rows.count; from = to) {
+      const auto fit = [&](size_t room) { return room > kDigitSlack ? (room - kDigitSlack) / most : 0; };
+      const auto left = fit(out_.built.Room()), next = fit(out_.built.NextRoom());
+      to = std::min(rows.count, from + std::clamp<uint64_t>(left >= std::clamp<size_t>(next / 4, 1, 8) ? left : next, 1, kLaneBlock));
       if (status_.NeedsAll()) {
         WriteRows(rows, from, to, to - from, most, put, [](uint64_t) { return true; });
         continue;
@@ -145,29 +146,26 @@ class Texts {
         return PutFraction(PutTime(at, whole), nanos);
       });
     }
-    const bool in_lanes = splitter_.Load(from_, rows, days_, lanes_);
-    if (in_lanes) {
-      DateParts(DatePart::Year, days_, rows.count, years_);
-      DateParts(DatePart::Month, days_, rows.count, months_);
-      DateParts(DatePart::Day, days_, rows.count, numbers_);
-    } else {
-      LoadLanes(from_, rows, lanes_);
-    }
+    outside_.Clear();
+    splitter_.Load(from_, rows, days_, lanes_, outside_);
+    DateParts(DatePart::Year, days_, rows.count, years_);
+    DateParts(DatePart::Month, days_, rows.count, months_);
+    DateParts(DatePart::Day, days_, rows.count, numbers_);
+    // No year at a place says that the steps cannot do this date.
+    for (const auto i : outside_.places()) years_[i] = 0;
     if (expr_.op == Op::Strftime) {
       const auto& format = *expr_.time_format;
       const bool with_zone = !type_.timezone().empty();
       return Write(rows, format.most_bytes(), [&](char* at, uint64_t i) {
         Moment moment{};
         // A DATE has none, and leaves the lanes without values.
-        auto ticks = second ? static_cast<uint64_t>(lanes_[i]) : 0;
-        if (in_lanes) {
+        const auto ticks = second ? static_cast<uint64_t>(lanes_[i]) : 0;
+        if (years_[i]) {
           moment = {days_[i] + kLaneDay, years_[i], static_cast<int>(months_[i]), static_cast<int>(numbers_[i]), 0, 0};
         } else {
-          const auto days = splitter_.DayOf(lanes_[i]);
+          const auto days = splitter_.DayOf(static_cast<int64_t>(ReadLane(from_, rows[i])));
           const auto [year, month, day] = GregorianDate(days);
           moment = {days, year, static_cast<int>(month), static_cast<int>(day), 0, 0};
-          // The first midnight can be out of range, but not the distance to it.
-          ticks -= static_cast<uint64_t>(days) * static_cast<uint64_t>(splitter_.ticks_per_day());
         }
         if (second) {
           const auto [whole, nanos] = time_of(ticks);
@@ -177,10 +175,13 @@ class Texts {
         return format.Format(moment, with_zone, at);
       });
     }
-    if (!in_lanes) return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return at + FormatTemporal(lanes_[i], type_, at); });
-    if (date) return Write(rows, 10, [&](char* at, uint64_t i) { return PutDate(at, years_[i], months_[i], numbers_[i]); });
+    // The texts of other years can be longer.
+    const auto one_by_one = [&](char* at, uint64_t i) { return at + FormatTemporal(static_cast<int64_t>(ReadLane(from_, rows[i])), type_, at); };
+    if (date && outside_.empty()) return Write(rows, 10, [&](char* at, uint64_t i) { return PutDate(at, years_[i], months_[i], numbers_[i]); });
+    if (date) return Write(rows, kMostBytes, [&](char* at, uint64_t i) { return years_[i] ? PutDate(at, years_[i], months_[i], numbers_[i]) : one_by_one(at, i); });
     const bool zone = !type_.timezone().empty();
-    Write(rows, 32, [&](char* at, uint64_t i) {
+    Write(rows, outside_.empty() ? 32 : kMostBytes, [&](char* at, uint64_t i) {
+      if (!years_[i]) return one_by_one(at, i);
       const auto [whole, nanos] = time_of(static_cast<uint64_t>(lanes_[i]));
       at = PutDate(at, years_[i], months_[i], numbers_[i]);
       *at++ = ' ';
@@ -198,6 +199,7 @@ class Texts {
   const DaySplitter splitter_;
   LaneBlock lanes_;
   Days days_, years_, months_, numbers_;
+  Outside outside_;
 };
 }  // namespace
 

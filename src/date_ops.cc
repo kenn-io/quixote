@@ -231,19 +231,21 @@ class DateBlocks {
   DateBlocks(const BoundExpr& expr, const Vector& left, const Vector& right)
       : expr_(expr), left_(left), right_(right), left_days_(expr.left->type), right_days_(expr.right ? expr.right->type : Type::Date32) {}
 
-  // False for a block that this cannot do.
-  bool operator()(const LaneRows& rows, int64_t* to) {
+  // False for a block that this cannot do. The rows in `outside` have no result yet.
+  bool operator()(const LaneRows& rows, int64_t* to, Outside& outside) {
     switch (expr_.op) {
       case Op::Hour: case Op::Minute: case Op::Second: Clock(rows, to); return true;
       case Op::Epoch:
         LoadLanes(left_, rows, a_);
         ForAll(rows.count, [&, seconds = EpochOf(expr_.left->type)](uint64_t i) { to[i] = std::bit_cast<int64_t>(seconds(a_[i])); });
         return true;
-      case Op::DateAddInterval: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Month ? AddMonths(rows, to) : AddTicks(rows, to);
-      case Op::DateDiff: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Day ? DiffDates(rows, to) : DiffTicks(rows, to);
+      case Op::DateAddInterval: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Month ? AddMonths(rows, to, outside) : AddTicks(rows, to);
+      case Op::DateDiff: return static_cast<IntervalUnit>(expr_.value) <= IntervalUnit::Day ? DiffDates(rows, to, outside) : DiffTicks(rows, to);
       default: break;
     }
-    if (!left_days_.Load(left_, rows, days_, a_)) return false;
+    // The steps give the right year for the days of 2100, too.
+    left_days_.Load(left_, rows, days_, a_, outside, expr_.op == Op::Year ? kLaneDays + 365 : kLaneDays);
+    if (outside.All(rows.count)) return true;
     DateParts(Part(), days_, rows.count, others_);
     if (expr_.op == Op::DateTrunc || expr_.op == Op::LastDay) ForAll(rows.count, [&, ticks = left_days_.ticks_per_day()](uint64_t i) { to[i] = (others_[i] + kLaneDay) * ticks; });
     else ForAll(rows.count, [&](uint64_t i) { to[i] = others_[i]; });
@@ -285,19 +287,20 @@ class DateBlocks {
     ForAll(rows.count, [&](uint64_t i) { to[i] = static_cast<int64_t>(unit.Quotient(since(ticks[i]))); });
   }
 
-  bool AddMonths(const LaneRows& rows, int64_t* to) {
-    if (!left_days_.Load(left_, rows, days_, a_)) return false;
+  bool AddMonths(const LaneRows& rows, int64_t* to, Outside& outside) {
+    left_days_.Load(left_, rows, days_, a_, outside);
+    if (outside.All(rows.count)) return true;
     LoadLanes(right_, rows, b_);
     DateParts(DatePart::MonthNumber, days_, rows.count, others_);
-    uint64_t outside = 0;
+    uint32_t last = 0;
     ForAll(rows.count, [&, length = Months()](uint64_t i) {
       // A number that is too large for the range must not come back into it by overflow.
-      outside |= static_cast<uint64_t>(b_[i]) + kLaneMonths > 2 * kLaneMonths;
+      const bool near = static_cast<uint64_t>(b_[i]) + kLaneMonths <= 2 * kLaneMonths;
       const auto later = others_[i] + static_cast<uint64_t>(b_[i]) * length;
-      outside |= later >= kLaneMonths;
-      others_[i] = static_cast<uint32_t>(later);
+      others_[i] = near & (later < kLaneMonths) ? static_cast<uint32_t>(later) : UINT32_MAX;
+      last = std::max(last, others_[i]);
     });
-    if (outside) return false;
+    if (last >= kLaneMonths) outside.Collect(others_, rows.count, kLaneMonths);
     DateParts(DatePart::Day, days_, rows.count, more_);
     DaysInMonths(others_, more_, rows.count, days_);
     const auto into = TicksPerDay(expr_.type);
@@ -322,7 +325,7 @@ class DateBlocks {
     return !outside;
   }
 
-  bool DiffDates(const LaneRows& rows, int64_t* to) {
+  bool DiffDates(const LaneRows& rows, int64_t* to, Outside& outside) {
     const auto unit = static_cast<IntervalUnit>(expr_.value);
     if (unit == IntervalUnit::Day || unit == IntervalUnit::Week) {
       LoadLanes(left_, rows, a_);
@@ -334,9 +337,9 @@ class DateBlocks {
       if (unit == IntervalUnit::Week) ForAll(rows.count, [&](uint64_t i) { to[i] /= 7; });
       return true;
     }
-    if (!left_days_.Load(left_, rows, days_, a_)) return false;
+    left_days_.Load(left_, rows, days_, a_, outside);
     DateParts(DatePart::MonthNumber, days_, rows.count, others_);
-    if (!right_days_.Load(right_, rows, days_, a_)) return false;
+    right_days_.Load(right_, rows, days_, a_, outside);
     DateParts(DatePart::MonthNumber, days_, rows.count, more_);
     ForAll(rows.count, [&, length = Months()](uint64_t i) {
       to[i] = static_cast<int32_t>(others_[i] / length - more_[i] / length);
@@ -374,14 +377,11 @@ class DateBlocks {
   Days days_, others_, more_;
 };
 
-void EvaluateRows(const BoundExpr& expr, const Vector& left, const Vector& right, const LaneRows& rows, LaneStatus& status, int64_t* to) {
-  ForAll(rows.count, [&](uint64_t i) {
-    const auto row = rows[i];
-    to[i] = 0;
-    if (!status.Needs(row)) return;
-    const auto value = static_cast<int64_t>(ReadLane(left, row)), other = expr.right ? static_cast<int64_t>(ReadLane(right, row)) : 0;
-    if (!DateValue(expr, value, other, to[i])) status.Fail(row);
-  });
+void EvaluateRow(const BoundExpr& expr, const Vector& left, const Vector& right, uint64_t row, LaneStatus& status, int64_t& to) {
+  to = 0;
+  if (!status.Needs(row)) return;
+  const auto value = static_cast<int64_t>(ReadLane(left, row)), other = expr.right ? static_cast<int64_t>(ReadLane(right, row)) : 0;
+  if (!DateValue(expr, value, other, to)) status.Fail(row);
 }
 }  // namespace
 
@@ -403,12 +403,16 @@ bool EvaluateDates(const BoundExpr& expr, const Vector& left, const Vector& righ
   result.values = reinterpret_cast<const std::byte*>(out.values.data());
   DateBlocks evaluate(expr, left, right);
   LaneBlock values;
+  Outside outside;
   const auto total = selection ? selection->size() : count;
   for (uint64_t at = 0; at < total; at += kLaneBlock) {
     const LaneRows rows{at, std::min(kLaneBlock, total - at), selection ? selection->data() + at : nullptr};
     status.Begin(rows);
     auto* const to = rows.selected ? values.data() : out.values.data() + at;
-    if (!evaluate(rows, to)) EvaluateRows(expr, left, right, rows, status, to);
+    outside.Clear();
+    if (!evaluate(rows, to, outside)) ForAll(rows.count, [&](uint64_t i) { EvaluateRow(expr, left, right, rows[i], status, to[i]); });
+    else if (expr.op == Op::Year && left.kind == Vector::Integers32) for (const auto i : outside.places()) to[i] = GregorianDate(LoadLane<int32_t>(left, rows[i])).year;
+    else for (const auto i : outside.places()) EvaluateRow(expr, left, right, rows[i], status, to[i]);
     if (rows.selected) ForAll(rows.count, [&](uint64_t i) { out.values[rows.selected[i]] = to[i]; });
   }
   return true;

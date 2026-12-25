@@ -21,7 +21,7 @@ date = datetime.date
 EPOCH = date(1970, 1, 1)
 # Around the ends of a month, a year, a leap year, and of the two centuries with a shorter way.
 EDGES = [date(1900, 1, 1), date(2099, 12, 31), date(1900, 2, 28), date(1900, 3, 1), date(2000, 2, 29), date(2000, 12, 31), date(2004, 12, 31), date(2021, 1, 3), date(2024, 1, 31), date(1970, 1, 1), date(1969, 12, 31), date(1999, 12, 31)]
-OUTSIDE = [date(1899, 12, 31), date(2100, 1, 1), date(2100, 2, 28), date(1700, 3, 1), date(2250, 6, 30)]
+OUTSIDE = [date(1899, 12, 31), date(2100, 1, 1), date(2100, 2, 28), date(2100, 12, 31), date(2101, 1, 1), date(1700, 3, 1), date(2250, 6, 30)]
 
 
 def day(k):
@@ -116,6 +116,29 @@ def test_starts_of_months_and_later_ones(query):
             check(query, qe.col(name).date_add_interval(unit, qe.col("m") % 7), lambda x, m: later(x, width, (abs(m) % 7 * (1 if m > 0 else -1)) * length), name, "m")
         if width != 86400 * 10**9:
             check(query, qe.col(name).date_add_interval("month", 2399), lambda x: later(x, width, 2399), name)
+
+
+def test_a_few_dates_far_away_between_recent_ones():
+    """A date for "no end" and a number without meaning under a NULL, in blocks of recent dates."""
+    days = [date(2020, 1, 31) + datetime.timedelta(k % 900) for k in range(600)]
+    for k in (0, 31, 32, 255, 300, 301, 599):
+        days[k] = date(9999, 12, 31) if k % 2 else date(1, 1, 1)
+    numbers = pa.array([2**31 - 1 if k % 100 == 50 else (day - EPOCH).days for k, day in enumerate(days)], pa.int32())
+    shown = pa.array([k % 100 != 50 for k in range(600)])
+    table = pa.table({"k": range(600), "d": pa.Array.from_buffers(pa.date32(), 600, [shown.buffers()[1], numbers.buffers()[1]])})
+    days = [None if k % 100 == 50 else day for k, day in enumerate(days)]
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        rows = pa.table(session.sql("""SELECT year(d) AS y, month(d) AS m, day(d) AS day, dayofyear(d) AS n, d::VARCHAR AS s, strftime(d, '%d.%m.%Y') AS f, strftime(d::TIMESTAMP, '%Y %H') AS h,
+                                       d - INTERVAL 1 MONTH AS b, date_diff('month', DATE '2020-01-01', d) AS c, date_trunc('month', d) AS t FROM t WHERE d <> DATE '0001-01-01' OR d IS NULL ORDER BY k""").collect()).to_pylist()
+    days = [day for day in days if day != date(1, 1, 1)]
+    def before(day):
+        year, month = (day.year, day.month - 1) if day.month > 1 else (day.year - 1, 12)
+        return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+    for row, day in zip(rows, days, strict=True):
+        assert [str(x)[:10] if isinstance(x, datetime.date) else x for x in row.values()] == ([None] * 10 if day is None else [
+            day.year, day.month, day.day, day.timetuple().tm_yday, day.isoformat(), f"{day.day:02}.{day.month:02}.{day.year:04}", f"{day.year:04} 00",
+            before(day).isoformat(), 12 * (day.year - 2020) + day.month - 1, day.replace(day=1).isoformat()])
 
 
 def test_last_days_of_months():

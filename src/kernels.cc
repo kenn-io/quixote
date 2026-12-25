@@ -125,8 +125,8 @@ void StringPool::Grow() {
 
 char* BuiltText::Allocate(size_t size) {
   if (blocks_.empty() || blocks_.back().capacity() - blocks_.back().size() < size) {
-    const auto doubled = blocks_.empty() ? kFirstBlock : std::min(kLastBlock, 2 * blocks_.back().capacity());
-    blocks_.emplace_back().reserve(std::max(doubled, size));
+    const auto next = NextRoom();
+    blocks_.emplace_back().reserve(std::max(next, size));
   }
   // The block has room, so growing it does not move it.
   auto& block = blocks_.back();

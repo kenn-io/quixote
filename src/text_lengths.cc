@@ -17,7 +17,8 @@ uint64_t LoadWord(const char* at) {
   return word;
 }
 
-bool IsAscii(const char* bytes, size_t size) {
+// How many bytes at the beginning are surely ASCII characters. All of them if there is nothing else.
+size_t AsciiBytes(const char* bytes, size_t size) {
   using Pair = uint64_t __attribute__((vector_size(16)));
   constexpr uint64_t kHighBits = 0x8080'8080'8080'8080;
   size_t i = 0;
@@ -25,12 +26,13 @@ bool IsAscii(const char* bytes, size_t size) {
     Pair at[4];
     std::memcpy(at, bytes + i, sizeof(at));
     const Pair any = at[0] | at[1] | at[2] | at[3];
-    if ((any[0] | any[1]) & kHighBits) return false;
+    if ((any[0] | any[1]) & kHighBits) return i;
   }
+  const auto rest = i;
   uint64_t any = 0;
   for (; i + 8 <= size; i += 8) any |= LoadWord(bytes + i);
   for (; i < size; ++i) any |= static_cast<unsigned char>(bytes[i]) & 0x80;
-  return !(any & kHighBits);
+  return any & kHighBits ? rest : size;
 }
 
 // Up to eight bytes, with zeros behind them.
@@ -97,11 +99,16 @@ class Lengths {
       status_.ForNulls(rows, [&](uint64_t i) { wanted -= to[i]; });
     }
     if (bytes_only_) return;
-    // The other texts in between are worth a look only if they do not have more bytes than those.
-    const auto span = start(last + 1) - start(first);
-    if (span <= 2 * wanted && IsAscii(bytes + start(first), static_cast<size_t>(span))) return;
+    // The other texts in between are worth a look only if they do not have more bytes than those, and if the texts are
+    // short: long ones are counted one by one just as fast.
+    constexpr int64_t kLong = 64;
+    const auto from = start(first), span = start(last + 1) - from;
+    const bool look = span == wanted || (span <= 2 * wanted && wanted <= kLong * static_cast<int64_t>(rows.count));
+    const auto known = from + (look ? static_cast<int64_t>(AsciiBytes(bytes + from, static_cast<size_t>(span))) : 0);
+    if (known == from + span) return;
+    // Texts that end before the first other character have as many characters as bytes.
     for (uint64_t i = 0; i < rows.count; ++i)
-      if (status_.Needs(rows[i])) to[i] = Length({bytes + start(rows[i]), static_cast<size_t>(to[i])});
+      if (const auto at = start(rows[i]); at + to[i] > known && status_.Needs(rows[i])) to[i] = Length({bytes + at, static_cast<size_t>(to[i])});
   }
 
   const bool bytes_only_;

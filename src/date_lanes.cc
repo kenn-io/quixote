@@ -32,31 +32,28 @@ void DaysInMonths(const Days& months, const Days& numbers, uint64_t count, Days&
   DateSteps<Baseline>::InMonths(months, numbers, count, to);
 }
 
-bool DaySplitter::Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight) const {
-  // A difference that is negative, as a signed number, shows a day outside.
+void DaySplitter::Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight, Outside& outside, uint32_t end) const {
+  uint32_t last = 0;
   if (from.kind == Vector::Integers32) {
-    uint32_t outside = 0;
     const auto add = [&](uint64_t i, uint64_t row) {
-      const auto day = static_cast<uint32_t>(LoadLane<int32_t>(from, row)) - static_cast<uint32_t>(kLaneDay);
-      outside |= day | (kLaneDays - 1 - day);
-      days[i] = day;
+      days[i] = static_cast<uint32_t>(LoadLane<int32_t>(from, row)) - static_cast<uint32_t>(kLaneDay);
+      last = std::max(last, days[i]);
     };
     if (rows.selected) for (uint64_t i = 0; i < rows.count; ++i) add(i, rows.selected[i]);
     else for (uint64_t i = 0; i < rows.count; ++i) add(i, rows.begin + i);
-    return !(outside >> 31);
+  } else {
+    auto& ticks = since_midnight;
+    LoadLanes(from, rows, ticks);
+    for (uint64_t i = 0; i < rows.count; ++i) {
+      const auto since_1970 = static_cast<uint64_t>(DayOf(ticks[i]));
+      // No day of a type is so far from 1970 that these overflow. The first midnight can be out of range, but not the
+      // distance to it.
+      const auto day = since_1970 - static_cast<uint64_t>(kLaneDay);
+      days[i] = day < end ? static_cast<uint32_t>(day) : UINT32_MAX;
+      last = std::max(last, days[i]);
+      ticks[i] = static_cast<int64_t>(static_cast<uint64_t>(ticks[i]) - since_1970 * static_cast<uint64_t>(ticks_));
+    }
   }
-  auto& ticks = since_midnight;
-  LoadLanes(from, rows, ticks);
-  uint64_t outside = 0;
-  for (uint64_t i = 0; i < rows.count; ++i) {
-    const auto since_1970 = static_cast<uint64_t>(DayOf(ticks[i]));
-    // No day of a type is so far from 1970 that these overflow. The first midnight can be out of range, but not the
-    // distance to it.
-    const auto day = since_1970 - static_cast<uint64_t>(kLaneDay);
-    outside |= day | (kLaneDays - 1 - day);
-    days[i] = static_cast<uint32_t>(day);
-    ticks[i] = static_cast<int64_t>(static_cast<uint64_t>(ticks[i]) - since_1970 * static_cast<uint64_t>(ticks_));
-  }
-  return !(outside >> 63);
+  if (last >= end) outside.Collect(days, rows.count, end);
 }
 }  // namespace quixote::detail

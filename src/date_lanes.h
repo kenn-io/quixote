@@ -3,8 +3,10 @@
 // Dates from 1900 to 2099 in blocks, in steps of 32 bits without a branch or a table.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 #include "kernels_ext.h"
 #include "lane_status.h"
@@ -112,6 +114,41 @@ struct DateSteps {
   }
 };
 
+// The rows of a block that these steps cannot do, by their places. They go one by one, so that a date such as 9999-12-31
+// for "no end" does not slow down the rows beside it.
+class Outside {
+ public:
+  void Clear() { count_ = 0; }
+  bool empty() const { return !count_; }
+  bool All(uint64_t rows) const { return count_ == rows; }
+  // Adds the places whose number is not below `end`, and puts zero there.
+  void Collect(Days& numbers, uint64_t count, uint32_t end) {
+    // Usually there are few, so most groups of rows are done after one look.
+    constexpr uint64_t kGroup = 32;
+    for (uint64_t at = 0; at < count; at += kGroup) {
+      const auto rows = std::min(kGroup, count - at);
+      auto* const group = numbers.data() + at;
+      uint32_t last = 0;
+      for (uint64_t i = 0; i < rows; ++i) last = std::max(last, group[i]);
+      if (last < end) continue;
+      std::array<uint8_t, kGroup> flags{};
+      for (uint64_t i = 0; i < rows; ++i) flags[i] = group[i] >= end;
+      for (uint64_t i = 0; i < rows; ++i) group[i] = group[i] >= end ? 0 : group[i];
+      for (uint64_t i = 0; i < kGroup; i += 8) {
+        uint64_t bits;
+        std::memcpy(&bits, flags.data() + i, sizeof(bits));
+        for (; bits; bits &= bits - 1) places_[count_++] = static_cast<uint16_t>(at + i + static_cast<uint64_t>(std::countr_zero(bits)) / 8);
+      }
+    }
+  }
+  std::span<const uint16_t> places() const { return std::span(places_).first(count_); }
+
+ private:
+  // An operation has up to three blocks that can be out of range.
+  std::array<uint16_t, 3 * kLaneBlock> places_;
+  size_t count_ = 0;
+};
+
 // Splits dates and timestamps into days and the time of day.
 class DaySplitter {
  public:
@@ -119,9 +156,9 @@ class DaySplitter {
   int64_t ticks_per_day() const { return ticks_; }
   // Days since 1970.
   int64_t DayOf(int64_t ticks) const { return ticks_ == 1 ? ticks : day_.Floor(ticks); }
-  // Loads a block, and says whether all its days are from 1900 to 2099. If not, the results have no use. A type with
-  // more than one tick a day also gets the ticks since midnight.
-  bool Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight) const;
+  // Loads a block. The places of days before 1900, or from `end` on, are added to `outside`, and the first day stands in
+  // for them. A type with more than one tick a day also gets the ticks since midnight, for all days.
+  void Load(const Vector& from, const LaneRows& rows, Days& days, LaneBlock& since_midnight, Outside& outside, uint32_t end = kLaneDays) const;
 
  private:
   int64_t ticks_;
