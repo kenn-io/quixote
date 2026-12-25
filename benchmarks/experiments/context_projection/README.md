@@ -211,7 +211,6 @@ Tests exercise offsets, unaligned input, irregular/empty batches, sparse and
 empty selections, wrapping arithmetic, multiple windows, budget failure,
 cancellation/drain and the unchanged retained-stream path. This screen does
 not qualify package installation, mixed-query fairness or Acero acceptance.
-See the development ledger for measured results and remaining gates.
 
 ## Installed qualification
 

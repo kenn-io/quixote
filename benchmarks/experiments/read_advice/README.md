@@ -21,7 +21,6 @@ this target. Keep new default versus protected original measurements to
 identify unrelated binary-layout or harness changes. Disabled-advice results
 are diagnostics and must never replace the original performance controls.
 
-The research note and recipes are indexed from the owning development ledger.
 Use the shared experiment runner and the existing helper slot, ccache and
 native toolchain. Preserve exact images, flags and raw data; do not archive a
 build tree or Python environment.

@@ -158,6 +158,7 @@ def test_a_shared_run_counts_only_its_own_turns(tmp_path: Path, monkeypatch):
     machine, own = iter((100.0, 107.0, 900.0, 910.0)), iter((10.0, 15.0, 15.0, 24.0))
     monkeypatch.setattr(cpus, "busy_cpu_seconds", lambda _cpus: next(machine))
     monkeypatch.setattr(cpus.time, "process_time", lambda: next(own))
+    monkeypatch.setattr(cpus.sys, "platform", "linux")  # On macOS the load of others comes from their processes.
     with cpus.shared_machine(lock, None, 5.0) as (env, _files):
         for name, value in env.items():
             monkeypatch.setenv(name, value)

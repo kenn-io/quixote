@@ -1,4 +1,5 @@
 """INTERSECT and EXCEPT between a small and a large table, where one side only has to look for the rows of the other."""
+import collections
 import random
 from decimal import Decimal
 
@@ -103,6 +104,45 @@ def test_only_one_side_is_made_distinct():
         # Texts have no short way through a join, so it does not pay for sides of about the same size.
         assert "join" not in plan("SELECT x FROM texts INTERSECT SELECT x FROM many_texts")
         assert "join" not in plan("SELECT x FROM large INTERSECT ALL SELECT x FROM small")
+
+
+# How often each statement removes duplicates. Only a UNION that reads another one can do its work too, and only
+# if the rows need no conversion in between: `d` has another type than the others.
+CHAINS = {
+    "{a} UNION {b} UNION {c}": 1,
+    "{a} UNION ALL {b} UNION {c}": 1,
+    "{a} UNION ({b} UNION {c})": 1,
+    "(({a} UNION {b}) UNION ALL {c}) UNION {a}": 1,
+    "SELECT * FROM ({a} UNION {b} UNION {c}) v WHERE x > 1": 1,
+    "({a} UNION {b}) UNION ALL {c}": 1,
+    "({a} UNION {b} ORDER BY x LIMIT 2) UNION {c}": 2,
+    "{a} UNION {b} UNION BY NAME SELECT 7 AS y, x FROM c": 1,
+    "{a} UNION {b} UNION {d}": 2,
+    "{d} UNION {a} UNION {b}": 1,
+    "{d} UNION ({a} UNION {b})": 2,
+    "{a} UNION {b} UNION {d} UNION {c} UNION {d}": 2,
+}
+
+
+@pytest.mark.parametrize("statement", CHAINS)
+def test_a_chain_of_unions_removes_duplicates_once(statement):
+    tables = {"a": pa.table({"x": [1, 2, 2, None]}), "b": pa.table({"x": [2, 3, 3, None]}), "c": pa.table({"x": [3, 5, 4, 4]}),
+              "d": pa.table({"x": [3.0, 1.5, 4.0, 4.0]})}
+    session, duck = qe.Session(), duckdb.connect()
+    for name, table in tables.items():
+        session.register(name, table)
+        duck.register(name, table)
+    sql = statement.format(**{name: f"SELECT x FROM {name}" for name in tables})
+    assert session.sql(sql).explain().count("-> distinct") == CHAINS[statement]
+    rows = zip(*session.sql(sql).to_arrow().to_pydict().values())
+    assert collections.Counter(rows) == collections.Counter(duck.execute(sql).fetchall())
+
+
+def test_a_cast_between_two_unions_stays():
+    # 0.1 and 0.10000000149 are equal as FLOAT, the type of the first two parts.
+    sql = "SELECT 0.1::FLOAT AS x UNION SELECT 0.10000000149::FLOAT UNION SELECT 0.5::DOUBLE"
+    rows = qe.Session().sql(sql).to_arrow()["x"].to_pylist()
+    assert sorted(rows) == [0.10000000149011612, 0.5]
 
 
 @pytest.mark.parametrize("nullable", [(False, False), (True, False), (False, True), (True, True)])

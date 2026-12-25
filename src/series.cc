@@ -68,6 +68,13 @@ class State final : public ScanState {
     return {ScanStatus::Ready, std::span(c.columns).first(first_), rows, begin};
   }
 
+  std::optional<uint64_t> NextOrdinal(size_t index) const override {
+    const auto& c = contexts_[index];
+    if (c.next != c.end) return c.next;
+    const uint64_t begin = next_part_.load(std::memory_order_relaxed) * kPartRows;
+    return begin < bounds_.rows ? begin : no_more_rows;
+  }
+
   std::optional<std::span<const Column>> BorrowOutput(size_t index, uint32_t) override { return Outputs(index); }
   ScanOutput Hydrate(size_t index, uint32_t rows, std::span<const uint32_t> selection) override {
     return {Outputs(index), selection.size() == rows};

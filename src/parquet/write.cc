@@ -957,7 +957,8 @@ class Writer final : public QuerySink {
         }
       } else return InvokeResult::Waiting;
     }
-    query.StartIO(index, [this, chunk = std::move(chunk), &query]() mutable {
+    const bool last = chunk->final;
+    auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
       if (chunk->final) spool_.CopyTo(*file_);
       else spool_.Append(chunk->indexes.view());
@@ -976,7 +977,10 @@ class Writer final : public QuerySink {
         wait_for_chunk_ = false;
       }
       query.Wake();
-    });
+    };
+    // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
+    if (last) query.StartPublish(index, std::move(write));
+    else query.StartIO(index, std::move(write));
     query.Wake(); return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }

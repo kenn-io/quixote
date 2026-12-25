@@ -89,11 +89,31 @@ class KeptResults {
   // of the query.
   uint32_t Repeats(const BoundExpr& e, const Rows& rows) {
     if (!pool_.empty() && MemoryIsShort()) Release();
-    if (!reads_ || rows != rows_) return RepeatedParts::kNone;
+    if (!reads_) return RepeatedParts::kNone;
+    // Some of the rows can read what is there for all of them.
+    const bool some = rows != rows_;
+    if (some && (!some_ || rows.selected != some_ || rows.begin != rows_.begin || rows.count != rows_.count ||
+                 rows.narrow_decimals != rows_.narrow_decimals)) return RepeatedParts::kNone;
     const auto id = parts_.IdOf(e);
     if (id == RepeatedParts::kNone) return id;
+    if (some) return entries_[id].held ? id : RepeatedParts::kNone;
     return entries_[id].held || (entries_[id].left > 1 && HasRoom(rows.count)) ? id : RepeatedParts::kNone;
   }
+  bool IsHeld(uint32_t id) const { return entries_[id].held != nullptr; }
+  // While it lives, an operand is computed only for these of the rows. See RowsThatNeed.
+  class Some {
+   public:
+    Some(KernelScratch& scratch, const Selection& all, const Selection& some)
+        : reuse_(scratch.reuse && some && (!all || some->data() != all->data()) ? scratch.reuse.get() : nullptr),
+          before_(reuse_ ? std::exchange(reuse_->some_, some->data()) : nullptr) {}
+    ~Some() { if (reuse_) reuse_->some_ = before_; }
+    Some(const Some&) = delete;
+    Some& operator=(const Some&) = delete;
+
+   private:
+    KeptResults* const reuse_;
+    const uint32_t* const before_;
+  };
   // The kept result, or that of `compute`, which uses the scratch as any evaluation does.
   template <class Compute>
   Vector Get(KernelScratch& scratch, uint32_t id, Compute compute) {
@@ -151,6 +171,7 @@ class KeptResults {
   std::pmr::vector<std::shared_ptr<Held>> pool_;
   const RepeatedParts::Reads* reads_ = nullptr;  // Nothing outside a ReuseScope.
   Rows rows_{0, 0, {}, false};
+  const uint32_t* some_ = nullptr;
 };
 
 // Surrounds the evaluation of expressions for one set of rows. Without it nothing is kept.

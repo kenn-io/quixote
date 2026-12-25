@@ -18,6 +18,7 @@ namespace quixote {
 class Table;
 class Query;
 class BatchSource;
+class AggregateFunction;
 class FunctionEvaluator;
 class BindContext;
 class Catalog;
@@ -147,6 +148,15 @@ class QUIXOTE_EXPORT Session {
                         std::function<std::shared_ptr<FunctionEvaluator>()> open);
   // Returns whether there was such a function. Queries already planned keep working.
   bool UnregisterFunction(std::string_view name);
+  // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` as an aggregate, also beside built-in
+  // aggregates, with FILTER, in HAVING and in ORDER BY; include quixote/aggregate_function.h and pass an
+  // Aggregate<State>. Planning never calls its functions. DISTINCT, ORDER BY among the arguments and OVER are not
+  // supported yet, and a grouping with such a call cannot use temporary files. The rules for names are those of
+  // RegisterFunction, and a name cannot stand for a function of each kind. The session keeps `function`, so it
+  // must not own the session.
+  void RegisterAggregate(std::string name, AggregateFunction function);
+  // Returns whether there was such a function. Queries already planned keep working.
+  bool UnregisterAggregate(std::string_view name);
   // EXPERIMENTAL: this can still change. Lets SQL call `name(...)` in FROM; include
   // quixote/table_function.h. Planning a statement calls `function.bind` once for each call
   // with other arguments, on the thread that plans it and without a lock, and the returned

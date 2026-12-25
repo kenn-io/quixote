@@ -28,10 +28,12 @@ class PredicateMask {
     IntegerRange range;
     const Column* other;
     std::span<const Int128> members;
+    std::span<const std::string> texts;
     Op op;
     bool invert;
 
     uint64_t Mask(uint64_t begin, size_t row, unsigned count) const noexcept;
+    uint64_t Texts(uint64_t first, unsigned count) const noexcept;
   };
   // Postfix order lets evaluation combine words without revisiting the expression.
   static constexpr size_t kMaxLeaves = 8;

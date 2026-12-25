@@ -27,12 +27,15 @@ struct JoinChild {
   TreePtr<Input> input;
   std::shared_ptr<const BoundPlan> plan;
 };
+struct RangeAggregates;
 // Makes a left join take at most one right row for each left row: of those with equal keys, the one whose
 // time is nearest. The time is no equality key, so nothing may skip rows of either side by its range.
 struct AsofMatch {
   std::size_t left_time, right_time;
   bool forward, strict;
   std::optional<uint64_t> within;
+  // If set, a left row gets these instead, over all right rows in a range of time around its own.
+  std::shared_ptr<const RangeAggregates> aggregates{};
 };
 struct JoinPlan {
   JoinChild left, right;

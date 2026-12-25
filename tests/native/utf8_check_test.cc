@@ -40,6 +40,15 @@ bool Valid(std::string_view text) {
     longer.append(64, after);
     CHECK(ValidUtf8(reinterpret_cast<const uint8_t*>(longer.data()), text.size(), longer.size()) == scalar);
   }
+  // Without one ASCII character, and only from some byte on. Nothing before that byte may count.
+  for (const char excluded : {'\n', 'b'}) {
+    const bool without = scalar && text.find(excluded) == std::string_view::npos;
+    CHECK(ValidUtf8Without(static_cast<uint8_t>(excluded), data, 0, text.size()) == without);
+    const size_t begin = text.size() % 67;
+    longer.assign(begin, excluded == 'b' ? 'b' : '\xe2');
+    longer.append(text);
+    CHECK(ValidUtf8Without(static_cast<uint8_t>(excluded), reinterpret_cast<const uint8_t*>(longer.data()), begin, longer.size()) == without);
+  }
   return scalar;
 }
 

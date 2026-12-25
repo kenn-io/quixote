@@ -82,6 +82,9 @@ class DistinctTable {
   // Decodes a key-only binary spill frame and inserts its tuples into this table.
   void MergeKeyFrame(const Batch& frame);
 
+  // See SwissTable::share.
+  void ShareMemory(uint64_t free_bytes, size_t tables) { if (swiss_) swiss_->share(free_bytes, tables); }
+
   // Drops SwissTable + TempVectorStack index memory while keeping keys_/valid_/strings_.
   void DropLookup();
 

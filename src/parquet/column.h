@@ -86,6 +86,8 @@ class ColumnReader {
     return !prefix_ && page_left_;
   }
   void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
+  // The pages are not from the file, so a profile must not count them.
+  void SetMadeUp() { made_up_ = true; }
   bool decoding() const;
   // A suspended page that uses the context's Zstd state or holds a Brotli window.
   bool owns_decoder() const;
@@ -96,6 +98,9 @@ class ColumnReader {
   Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  // For text or binary data: as Read, but the rows that are not in `selection` have no bytes.
+  Column ReadSpread(uint32_t count, std::span<const uint32_t> selection,
+                    std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   // Set before Prepare. The terms belong to the scan and apply to this
   // column for the whole row group, including dictionary-to-PLAIN changes.
   // With entry_filters the caller tests more conditions on the dictionary's
@@ -227,7 +232,7 @@ class ColumnReader {
   std::shared_ptr<parquet_gzip::Decoder> gzip_;
   std::shared_ptr<parquet_brotli::Decoder> brotli_;
   DecodedPages* pages_;
-  bool save_pages_;
+  bool save_pages_, made_up_ = false;
   int64_t page_offset_ = 0;
   Page encoded_;
   MutableBuffer decoded_;

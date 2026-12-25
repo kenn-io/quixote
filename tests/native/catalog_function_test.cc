@@ -254,6 +254,61 @@ void ErrorsStayApart() {
   FAILS_WITH("does not belong to this session", f.session.Sql("SELECT 1 FROM feedback.public.foreign"));
 }
 
+// An error with more than a message, as a host can have it.
+struct Down : EngineError {
+  Down(ErrorCode code, int region) : EngineError(code, "storage went away"), region(region) {}
+  const int region;
+};
+template <class F>
+int DownIn(F run) {
+  try { run(); }
+  catch (const Down& error) { return error.region; }
+  return -1;
+}
+
+class Breaks : public BatchSource {
+ public:
+  explicit Breaks(ErrorCode code) : code_(code) {}
+  const Schema& schema() const override { return kReviews; }
+  std::optional<Batch> Next() override { throw Down(code_, 7); }
+  void RequestCancel() noexcept override {}
+
+ private:
+  const ErrorCode code_;
+};
+
+// The planner tries several types for a column that starts as NULL. An error of the host is no reason to try another.
+void AnErrorOfTheHostStaysAsItIs() {
+  for (const auto code : {ErrorCode::Type, ErrorCode::IO, ErrorCode::Invalid}) {
+    Fixture f;
+    bool down = true;
+    f.host.tables["public.now"] = [&]() -> std::optional<Query> {
+      if (std::exchange(down, false)) throw Down(code, 3);
+      return f.session.FromTable(Reviews({1}, {5}));
+    };
+    const std::string recursion = "WITH RECURSIVE r AS (SELECT NULL AS x UNION ALL SELECT t.id FROM r, feedback.public.now AS t WHERE r.x IS NULL)"
+                                  " SELECT count(*) FROM r";
+    const std::string nested = "WITH RECURSIVE o AS (SELECT NULL AS y UNION ALL SELECT n FROM (" + recursion + ") AS i(n), o WHERE o.y IS NULL)"
+                               " SELECT count(*) FROM o";
+    for (const auto& sql : {recursion, nested}) {
+      down = true;
+      CHECK(DownIn([&] { f.Run(sql); }) == 3);
+      CHECK(f.host.TakeCalls().size() == 1);
+      CHECK(f.Run(sql) == Cells{2});  // The next statement asks again.
+      f.host.TakeCalls();
+    }
+
+    // While a statement runs that changes a table.
+    (void)f.session.Execute("CREATE TABLE kept AS SELECT id, rating FROM feedback.public.reviews");
+    for (const auto* sql : {"INSERT INTO kept SELECT id, rating FROM broken", "DELETE FROM kept WHERE id IN (SELECT id FROM broken)",
+                            "UPDATE kept SET rating = (SELECT max(rating) FROM broken)", "CREATE TABLE other AS SELECT * FROM broken"}) {
+      f.session.RegisterQuery("broken", f.session.FromSource(std::make_shared<Breaks>(code)));
+      CHECK(DownIn([&] { (void)f.session.Execute(sql); }) == 7);
+    }
+    CHECK(f.Run("SELECT count(*) FROM kept") == Cells{3});
+  }
+}
+
 void ViewsLookNamesUpWhenRead() {
   Fixture f;
   f.session.Execute("CREATE TEMP VIEW totals AS SELECT sum(rating) AS total FROM feedback.public.reviews");
@@ -293,6 +348,7 @@ void WritesAreRefused() {
   for (const std::string sql : {
            "INSERT INTO feedback.public.reviews VALUES (1, 1)", "UPDATE feedback.public.reviews SET rating = 1",
            "DELETE FROM feedback.public.reviews", "CREATE TABLE feedback.public.x AS SELECT 1 AS a",
+           "MERGE INTO feedback.public.reviews r USING feedback.public.reviews s ON r.id = s.id WHEN MATCHED THEN DELETE",
            "CREATE TABLE IF NOT EXISTS feedback.temp.x AS SELECT 1 AS a", "CREATE VIEW feedback.public.v AS SELECT 1 AS a",
            "CREATE TEMP VIEW feedback.public.v AS SELECT 1 AS a", "DROP TABLE feedback.public.reviews",
            "DROP TABLE IF EXISTS FEEDBACK.public.reviews", "DROP VIEW IF EXISTS feedback.public.v",
@@ -1308,7 +1364,7 @@ int main() {
   const std::pair<const char*, void (*)()> tests[]{
       {"qualified names", QualifiedNamesReachTheCatalog}, {"other names", OtherNamesNeverReachIt},
       {"one lookup", AStatementLooksANameUpOnce},         {"any query", ReferencesShareAnyQuery},
-      {"errors", ErrorsStayApart},
+      {"errors", ErrorsStayApart},                        {"errors of the host", AnErrorOfTheHostStaysAsItIs},
       {"views", ViewsLookNamesUpWhenRead},                {"writes", WritesAreRefused},
       {"registration", RegistrationRules},                {"lifetime", FunctionsLiveInTheSessionAlone},
       {"no lock", LookupsHoldNoLock},                     {"cycles", CyclesAreReported},

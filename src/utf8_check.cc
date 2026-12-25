@@ -63,6 +63,16 @@ bool ValidUtf8(const uint8_t* data, size_t size, [[maybe_unused]] size_t readabl
   return ValidUtf8Scalar(data, size);
 }
 
+bool ValidUtf8Without(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept {
+#if defined(QUIXOTE_HAS_UTF8_AVX2)
+  static const bool avx2 = __builtin_cpu_supports("avx2");
+  if (avx2) return ValidUtf8WithoutAvx2(excluded, data, begin, size);
+#elif defined(__aarch64__)
+  return utf8_block::ValidWithout<Neon>(excluded, data, begin, size);
+#endif
+  return begin == size || (!std::memchr(data + begin, excluded, size - begin) && ValidUtf8Scalar(data + begin, size - begin));
+}
+
 bool ValidPlainStrings(const uint8_t* page, const uint32_t* offsets, size_t count, size_t end,
                        [[maybe_unused]] size_t limit) noexcept {
 #if defined(QUIXOTE_HAS_UTF8_AVX2)

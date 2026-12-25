@@ -16,7 +16,8 @@ from runtime_factory import make_runtime
 def test_union_types_schema_and_order(workers):
     types = [pa.int32(), pa.int64(), pa.float32(), pa.float64(), pa.bool_(), pa.binary(), pa.string(),
              pa.date32(), pa.timestamp("us"), pa.timestamp("us", tz="UTC"), pa.decimal128(9, 2)]
-    values = [1, -7, -0.25, 0.5, False, b"\x00", "雪", 100, 123, 456, Decimal("1.23")]
+    # Few rows would run on one thread, but such a long text is work for one in each part of the union.
+    values = [1, -7, -0.25, 0.5, False, b"\x00", "雪" * 22_000, 100, 123, 456, Decimal("1.23")]
     left = pa.schema([pa.field(str(i), t, nullable=False, metadata={"unit": "first"})
                       for i, t in enumerate(types)], metadata={"side": "first"})
     right = pa.schema([(f"r{i}", t) for i, t in enumerate(types)])
@@ -60,11 +61,12 @@ def test_union_bind_errors():
 
 def test_union_composes_and_replays_shared_source():
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
-        q = session.from_arrow(pa.table({"v": [3, 2, 1]}))
+        times = 20_000  # each value, so that several threads run the union
+        q = session.from_arrow(pa.table({"v": [3, 2, 1] * times}))
         both = q.filter(qe.col("v") > 1).union_all(q.filter(qe.col("v") < 3))
         out = both.group_by("v").agg(qe.count_rows().alias("n")).sort("v").window(
             qe.row_number().alias("r"), order_by="v")
-        assert pa.table(out.collect()).to_pydict() == {"v": [1, 2, 3], "n": [1, 2, 1], "r": [1, 2, 3]}
+        assert pa.table(out.collect()).to_pydict() == {"v": [1, 2, 3], "n": [times, 2 * times, times], "r": [1, 2, 3]}
         a = session.from_arrow(pa.record_batch({"v": [1, 2]}))
         b = a.union_all(a.limit(1))
         joined = b.join(b, "v").select("v_right").sort("v_right")

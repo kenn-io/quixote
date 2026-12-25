@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "runtime_factory.h"
 #include "array_fixture.h"
+#include "kernels_ext.h"
 #include "utf8.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
@@ -3248,10 +3249,42 @@ void Utf8ResultColumnFitsInt32Offsets() {
   CHECK(rejected);
 }
 
+// The rows of VALUES are one table, whose batches stay small in rows and in text.
+void LiteralRowsFillBatches() {
+  std::vector<std::vector<Expr>> rows;
+  for (int64_t k = 0; k < 7; ++k)
+    rows.push_back({Lit(k), k == 4 ? LitNull(Type::Utf8) : LitUtf8(std::string(k == 5 ? 20 : 1, 'a' + k))});
+  const Schema schema{{{"n", Type::Int64, false, {}}, {"s", Type::Utf8, false, {}}}, {}};
+  const auto sizes = [&](size_t batch_rows, size_t batch_text) {
+    std::vector<uint64_t> sizes;
+    const auto table = sql::TableOfLiterals(schema, rows, 1 << 20, batch_rows, batch_text);
+    CHECK(!table.schema().fields[0].nullable && table.schema().fields[1].nullable);
+    int64_t n = 0;
+    for (const auto& batch : table.batches()) {
+      sizes.push_back(batch.num_rows());
+      for (uint64_t r = 0; r < batch.num_rows(); ++r, ++n) {
+        const auto text = detail::StringAt(detail::Columns(batch)[1], r);
+        CHECK(n == 4 ? !text : text == std::string(n == 5 ? 20 : 1, 'a' + n));
+        CHECK(detail::ReadLane(detail::ColumnVector(Type::Int64, detail::Columns(batch)[0]), r) == n);
+      }
+    }
+    return sizes;
+  };
+  CHECK((sizes(100, 1000) == std::vector<uint64_t>{7}));
+  CHECK((sizes(3, 1000) == std::vector<uint64_t>{3, 3, 1}));
+  CHECK((sizes(100, 2) == std::vector<uint64_t>{2, 3, 1, 1}));  // The long text has a batch of its own.
+  bool refused = false;
+  try {
+    (void)sql::TableOfLiterals(schema, rows, 64);
+  } catch (const EngineError& error) { refused = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(refused);
+}
+
 }  // namespace
 
 int main() {
   Utf8ResultColumnFitsInt32Offsets();
+  LiteralRowsFillBatches();
   IntervalsAndDateDiffSqlTests();
   DeclaredPrimaryKeyTests();
   TemporalCastAndComparisonTests();

@@ -336,11 +336,12 @@ void FailsBeforeTheNameChanges() {
 }
 
 // Linux keeps a file in memory that was just written. The first one that is not there makes the
-// registration open the next ones ahead. macOS always does.
-void Forget([[maybe_unused]] const std::string& path) {
+// registration open the next ones ahead. macOS always does. Linux forgets only what is on the disk,
+// and writing it there can take long on a busy one, so the test does that once.
+void Forget([[maybe_unused]] const std::string& path, [[maybe_unused]] bool write) {
 #if defined(__linux__)
   const int file = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-  CHECK(file >= 0 && ::fsync(file) == 0);
+  CHECK(file >= 0 && (!write || ::fsync(file) == 0));
   CHECK(::posix_fadvise(file, 0, 0, POSIX_FADV_DONTNEED) == 0);
   ::close(file);
 #endif
@@ -354,7 +355,7 @@ void NoFileIsLeftOut() {
   bool short_of_memory = true;
   size_t succeeded = 0;
   for (int n = 0; short_of_memory && n < 5000; ++n) {
-    Forget(paths.front());
+    Forget(paths.front(), n == 0);
     const auto before = FailedNewCount();
     bool failed = false;
     FailOneNewAfter(n);

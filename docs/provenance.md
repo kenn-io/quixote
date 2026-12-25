@@ -9,7 +9,6 @@ generated: { by: human:wesm, at: "2026-11-11T15:12:29Z" }
 
 Quixote implements its own runtime, budgeted ownership, bound expressions and
 batch kernels. It does not fork Arrow's object model or link Arrow into the core.
-The development ledger records measured performance and qualification scope.
 
 The private bit utilities originate at Arrow commit
 `9b34c4a6a8856212b885f6a1e934795af04f3192`; license notices are retained. The
@@ -121,7 +120,7 @@ it is not evidence of compatibility with an actual older or newer ABI.
 Evidence is preserved in the shared research workspace, with per-task frozen
 source, logs and binary hashes. Qualification before the initial Git baseline
 uses those snapshots to identify tested revisions. Later work also records its
-commit. The development ledger records the checkpoints and limitations.
+commit.
 
 Budget counters cover engine execution allocations and distinguish caller-held
 output from working reservations. They do not cover total RSS, foreign producer

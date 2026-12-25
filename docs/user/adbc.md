@@ -122,6 +122,12 @@ tables with `CREATE TABLE ... AS`. A statement with no result rows reports a
   queries return results in row order, and other statements return the total
   affected row count. Zero rows run nothing. Multi-statement scripts and view
   definitions cannot use parameters.
+- `executemany` with an `INSERT ... VALUES` of one row, such as
+  `INSERT INTO t VALUES (?, ?)`, adds up to 128 rows at a time. Other
+  connections see these rows together. If a row fails, the rows before it stay
+  in the table and the ones after it are not added. If you cancel, the rows
+  that are already in the table stay. For large amounts of data, bulk ingest is
+  faster.
 - Running a statement again, cancelling it, or closing it ends the stream from
   its previous run. Batches you already received stay valid. Cancelling stops
   only that statement's query, except during DDL such as `CREATE TABLE AS`,

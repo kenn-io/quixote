@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <atomic>
 #include <deque>
 #include "join.h"
 
@@ -54,6 +55,17 @@ struct QueryData {
   bool IsRecursion() const { return left && !right && !bind; }
   static std::shared_ptr<QueryData> Derive(std::shared_ptr<const QueryData> parent, BindUnary bind);
 };
+
+// Fewer rows are not worth another thread, which has to be woken for them.
+inline constexpr uint64_t kRowsPerContext = 32768;
+// So many bytes of text are, also in few rows.
+inline constexpr uint64_t kTextPerContext = 64 << 10;
+// How many contexts run a query, unless `options` allow fewer: one for each `kRowsPerContext` rows that a step of it can
+// have at most, but no more than there are pieces of work. Batches with long texts count as well, in joins and unions.
+// All of them where that is not certain.
+std::size_t InputContexts(const QueryData& query, ExecutionOptions options);
+// The same number for joins and unions. The runtime of the native tests sets less, to have several contexts for few rows.
+std::atomic<uint64_t>& RowsPerContext();
 
 struct HostFunction;
 // A host function that some part of the step of a recursion calls, or null.

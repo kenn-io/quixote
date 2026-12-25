@@ -1106,6 +1106,48 @@ void FetchPositionsDirectAndMultiFile(const Session& session, const TempDir& dir
                    .Collect();
     CHECK(Int64s(cnt, 0) == (std::vector<Cell>{3}));
   }
+
+  // Contexts share long fetches. Every row arrives once and in order, also where
+  // the parts of two contexts meet and where a file ends.
+  const auto f3 = dir.File("fetch_3.vortex"), f4 = dir.File("fetch_4.vortex");
+  Write(Ids(session, 9000, 0).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f3);
+  Write(Ids(session, 3000, 9000).Select({Col("id"), Col("id").Cast(Type::Utf8).Alias("txt")}), f4);
+  auto long_plan = detail::vortex::MakeVortexScan({f3, f_empty, f4}, std::nullopt, 200);
+  for (const uint64_t count : {63, 64, 65, 128, 129, 255, 257, 2048, 2049, 5000}) {
+    auto requested = std::make_shared<std::pmr::vector<uint64_t>>();
+    std::vector<Cell> ids;
+    std::vector<std::optional<std::string>> texts;
+    for (uint64_t i = 0; i < count; ++i) {
+      const uint64_t position = i * 12000 / count;
+      requested->push_back(position);
+      ids.push_back(int64_t(position));
+      texts.push_back(std::to_string(position));
+    }
+    auto fetch = long_plan->FetchPositions(requested);
+    for (std::size_t ctx : {1, 2, 3, 4}) {
+      auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch)).Collect({.max_contexts = ctx});
+      CHECK(Int64s(tbl, 0) == ids);
+      CHECK(Strings(tbl, 1) == texts);
+    }
+  }
+
+  // No context reads more than its part, unless the parts would be too small.
+  auto many = std::make_shared<std::pmr::vector<uint64_t>>();
+  for (uint64_t i = 0; i < 1000; ++i) many->push_back(i * 7);
+  auto few = make_pos({1, 500, 8999});
+  const auto largest_read = [&](const auto& positions, std::size_t contexts) {
+    auto fetch = long_plan->FetchPositions(positions);
+    const auto tbl = detail::QueryAccess::Make(session, std::make_shared<detail::Input>(fetch))
+                         .Collect({.max_contexts = contexts, .profile = true});
+    const auto profile = tbl.profile();
+    uint64_t rows = 0;
+    for (const auto& span : profile->spans)
+      if (span.name == "VortexScan.Read") rows = std::max(rows, span.rows);
+    return rows;
+  };
+  CHECK(largest_read(many, 1) > 250);
+  CHECK(largest_read(many, 4) <= 250);
+  CHECK(largest_read(few, 4) == 3);
 }
 
 void LateMaterializedTopK(const Session& session, const TempDir& dir) {

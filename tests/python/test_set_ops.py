@@ -65,7 +65,7 @@ def test_set_ops_all_types(name, keep, workers):
 @pytest.mark.parametrize(("name", "keep"), MODES)
 def test_shared_empty_disjoint_and_zero_columns(name, keep):
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s, duckdb.connect() as db:
-        left = pa.record_batch({"v": [1, 1, 1, 2, None]})
+        left = pa.record_batch({"v": [1, 1, 1, 2, None] * 14_000})  # work for several threads
         def query(batch):
             return s.from_arrow(pa.RecordBatchReader.from_batches(batch.schema, [batch]))
 
@@ -80,7 +80,7 @@ def test_shared_empty_disjoint_and_zero_columns(name, keep):
         result = operation(shared, right, name, keep).limit(1).collect()
         assert result.num_rows == 1
         q = s.from_arrow(left).select()
-        expected = (2 if keep else 1) if name == "intersect" else (3 if keep else 0)
+        expected = (2 if keep else 1) if name == "intersect" else (left.num_rows - 2 if keep else 0)
         result = operation(q, q.limit(2), name, keep).collect()
         assert result.num_rows == expected
         assert len(result.schema.fields) == 0
@@ -177,9 +177,9 @@ def test_except_streams_interned_keys_within_budget(tmp_path, spill):
 
 def test_repetitions_across_batches_and_nested_plans():
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
-        left = s.from_arrow(pa.record_batch({"v": ["long" * 1000] * 10003}))
-        right = left.limit(7701)
-        for q, expected in [(left.intersect(right, all=True), 7701), (left.except_(right, all=True), 2302)]:
+        left = s.from_arrow(pa.record_batch({"v": ["long" * 100] * 70_003}))
+        right = left.limit(60_701)
+        for q, expected in [(left.intersect(right, all=True), 60_701), (left.except_(right, all=True), 9302)]:
             with q.stream(memory_limit="4 MiB") as stream:
                 sizes = [b.num_rows for b in stream]
             assert len(sizes) > 1 and sum(sizes) == expected

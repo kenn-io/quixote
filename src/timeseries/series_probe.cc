@@ -69,6 +69,7 @@ InvokeResult SeriesProbe::Advance(QueryState& query, OutputState& output, std::a
       preparing_ = true;
       tasks = PrepareTasks();
     }
+    if (!tasks) Prepared();
   }
   remaining_.store(tasks, std::memory_order_relaxed);
   available_.store(tasks, std::memory_order_release);
@@ -155,6 +156,7 @@ bool SeriesProbe::Publish(OutputState& output) {
 InvokeResult SeriesProbe::Finish(OutputState& output) {
   index_.reset();
   locals_.clear();
+  Release();
   // Not before: freeing rows can run host code or the cancel hook of a query, and the hook of this one
   // takes the lock.
   std::lock_guard out(output.mutex);

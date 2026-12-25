@@ -19,16 +19,13 @@ Linux and Apple Silicon.
 The user's November 10 direction makes product delivery the next priority. The
 [work plan](roadmap.md) defines the implementation sequence. The approved
 [engine design](design/engine.md) still owns existing semantics, lifetime, and
-resource contracts, and extensions require explicit contract updates. The
-[development ledger](development-progress.md) identifies qualified revisions.
+resource contracts, and extensions require explicit contract updates.
 
 ## Starting point and next action
 
 Supported numeric workflows include typed Python bindings, schema inspection,
 nullable expressions, scalar and grouped aggregation, downstream filter,
 project, and limit, Arrow interchange, and standalone Parquet read and write.
-The [ledger](development-progress.md) owns qualification details and source
-scopes.
 
 Recent qualification and release-candidate checkpoints:
 

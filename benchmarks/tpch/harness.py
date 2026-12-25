@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 
 from benchmarks import file_reads, first_run as first_runs
 from benchmarks.conditions import FIRST_RUN, WARM_SESSION
+from benchmarks.kept_queries import KeptQueries
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.cpus import Turns
 from benchmarks.tpch.spec import TPCH_SPECS, TPCH_TABLES
@@ -195,8 +196,12 @@ def time_queries(
     register = register or (lambda tables: None)
     if not first_run:
         register(TPCH_TABLES)
+    kept = KeptQueries.from_environment()
     for qid in selected:
         qname = f"Q{qid:02d}"
+        if qname in kept.records:
+            records.append(kept.records[qname])
+            continue
         golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
         with turns.query(last=qid == selected[-1]) as turn, naming_failure(qname):
             if not first_run:
@@ -213,6 +218,7 @@ def time_queries(
                 samples_ms = samples_ms or time_runs(lambda: execute(qid), runs, qname)
                 times = warm_times(samples_ms)
         records.append({"query": qname, "status": "pass", "rows": answer.num_rows, **times, **({"turn": turn} if turn else {})})
+        kept.add(records[-1])
         print(f"{qname}: median={times['median_ms']:9.1f} ms  rows={answer.num_rows}", flush=True)
     return records
 

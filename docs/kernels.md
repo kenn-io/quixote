@@ -25,7 +25,7 @@ The first int64 column/literal less-than or equality predicate has private SIMD
 selection paths: AVX2/POPCNT for non-null x86 input and baseline NEON for required
 or nullable AArch64 input. Nullable NEON intersects four-row comparison masks
 with validity after a bounded scalar prefix; tails need no padding. Other
-predicates use the portable evaluator. See the [current qualification](development-progress.md).
+predicates use the portable evaluator.
 Kernel inputs are spans of immutable column descriptors. Table inputs retain an
 owning batch during invocation; scheduled scans keep descriptors in their context.
 This avoids creating public batch/schema objects between filtering and hydration.

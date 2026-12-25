@@ -51,7 +51,7 @@ driver.
   joins, grouped aggregates and set operations that outgrow it can spill to
   disk. A query profile reports time, rows and memory per operator.
 
-## Built by coding agents, and open to yours
+## Built by coding agents
 
 Quixote is also a research project. AI coding agents wrote most of its code
 under the rules in [AGENTS.md](AGENTS.md). Every change starts with a failing
@@ -59,16 +59,14 @@ test, every benchmark answer is checked against a reference, every timing run
 happens on a quiet machine, and results that go badly stay in the record. A
 maintainer reviews and merges the work.
 
-The open question is how far that process can go. You can help answer it by
-pointing your own coding agent at one of the
+The open question is how far that process can go. The
 [open problems](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-and spending your tokens on it. Current priorities are closing the remaining
-1.25x gap between the SQL planner and hand-written TPC-H plans
+show what is left. Current priorities are closing the remaining 1.25x gap
+between the SQL planner and hand-written TPC-H plans
 ([#119](https://github.com/kenn-io/quixote/issues/119),
 [#148](https://github.com/kenn-io/quixote/issues/148)) and improving scaling
 above 32 cores ([#120](https://github.com/kenn-io/quixote/issues/120),
 [#121](https://github.com/kenn-io/quixote/issues/121)).
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how to get started.
 
 ## Benchmarks
 
@@ -135,13 +133,20 @@ and the C++20 SDK.
 
 - Documentation: [quixote.sh](https://quixote.sh/)
 - Benchmarks: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
-- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · [open `agent-ready` issues](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-- Status notes: [docs/development-progress.md](docs/development-progress.md)
+- For collaborators: [contributor guide](docs/contributor-guide.md) · [open `agent-ready` issues](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 - Agent exports: [llms.txt](https://quixote.sh/llms.txt) · [llms-full.txt](https://quixote.sh/llms-full.txt)
 - Examples: `examples/` and `benchmarks/tpch/`
+
+## Contributing
+
+We welcome bug reports and feature requests from everyone. To protect our users'
+security, we accept pull requests only from trusted collaborators, so please do
+not send unsolicited ones. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to
+report a problem, request a feature, or become a collaborator.
 
 ## License
 
 Quixote is released under the [MIT License](LICENSE). A few files adapted from
 Apache Arrow keep the Apache License 2.0, and the bundled libraries keep their
-own licenses. [NOTICE](NOTICE) lists them.
+own licenses. [NOTICE](NOTICE) lists them. Contributions are accepted under the
+MIT License.

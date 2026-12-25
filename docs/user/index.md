@@ -7,13 +7,13 @@ Quixote is a C++20 query engine for Arrow data and Parquet files. Call it from
 SQL, Python, ADBC, or C++. It includes a standalone Parquet reader and writer,
 a cost-based SQL optimizer, and AVX2 and NEON kernels, with no Arrow C++
 dependency. Coding agents wrote most of it under strict test and benchmark
-rules, and we want more people pointing their agents at the C++ problems left.
+rules, and a maintainer reviews every change.
 </p>
 
 <div class="qx-actions" markdown>
 [Install](installation.md){ .md-button .md-button--primary }
 [Benchmarks](benchmarks.md){ .md-button }
-[Contribute with your agent](#work-on-a-c20-query-engine-with-your-agent){ .md-button }
+[How it is built](#built-by-coding-agents){ .md-button }
 [GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
@@ -112,15 +112,13 @@ AI 9 HX 370 mini-PC with 28 GiB of RAM.
     --8<-- "examples/cpp/main.cc"
     ```
 
-## Work on a C++20 query engine with your agent
+## Built by coding agents
 
 Coding agents wrote the Parquet V1/V2 reader and writer, AVX2 and NEON
 operators, DPccp join ordering, hash-join spilling, and ADBC driver. A
 maintainer reviews and merges every change.
 
-If you use Claude Code, Codex, or another coding agent and want to work on a
-real C++20 query engine, point it at an open issue. The repo supplies the rules
-and the verification harness:
+The repository supplies the rules and the verification harness:
 
 - `AGENTS.md` (and `CLAUDE.md`) requires a failing test before each fix, a
   DuckDB reference check for every benchmark query, and a quiet-machine
@@ -136,18 +134,8 @@ past 32 cores. Open issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
 each give a baseline measurement and what counts as done.
 
-1. Pick an [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready)
-   issue and comment on it so nobody else starts the same work.
-2. Clone the repo and follow [Contribute with your agent](contribute.md) to set
-   up the C++20 toolchain.
-3. Start your agent in the checkout with a prompt like:
-
-```text
-Read AGENTS.md and GitHub issue #<N>. Reproduce the problem with a failing test
-or benchmarks/tpch/profile.py, fix it, run ctest and pytest (including
-ASan/UBSan on affected targets), and measure before and after on the same
-machine before opening a PR.
-```
+Bug reports and feature requests are welcome from everyone. Only collaborators
+can open pull requests. [Contribute to Quixote](contribute.md) explains both.
 
 ## What it does
 

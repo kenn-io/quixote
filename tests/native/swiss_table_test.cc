@@ -99,6 +99,97 @@ void MixedRetriesAcrossGrowth() {
   }
 }
 
+// A table can get its size at once or grow in larger steps. It must find all groups after that, and grow again.
+void LargerStepsKeepTheGroups() {
+  auto* resource = std::pmr::new_delete_resource();
+  swiss_util::TempVectorStack scratch(resource, 64 * 1024);
+  SwissTable table(resource);
+  Keys keys(resource);
+  std::vector<uint32_t> known;  // The group of each key.
+  // Maps the keys from zero on.
+  const auto map = [&](uint32_t count) {
+    std::vector<Key> values;
+    std::vector<uint32_t> hashes, groups(count);
+    for (uint32_t k = 0; k < count; ++k) {
+      values.push_back(k);
+      // Every fifth key starts in the last block, and overflows into the first.
+      hashes.push_back(k % 5 ? k * 2654435769u : UINT32_MAX);
+    }
+    keys.Map(table, scratch, values, hashes, groups);
+    for (uint32_t k = 0; k < count; ++k) {
+      CHECK(keys.stored.at(groups[k]) == values[k]);
+      if (k == known.size()) known.push_back(groups[k]);
+      CHECK(known[k] == groups[k]);
+    }
+    CHECK(keys.stored.size() == known.size());
+  };
+  // A table of 2^n blocks is full with 4 * 2^n groups while it is small.
+  map(40);
+  CHECK(table.log_blocks() == 4);
+  table.reserve(200);  // Without spare memory it stays as it is.
+  CHECK(table.log_blocks() == 4);
+  table.share(uint64_t{1} << 40, 16);
+  table.reserve(200);
+  CHECK(table.log_blocks() == 6);
+  map(200);
+  CHECK(table.log_blocks() == 6);
+  table.reserve(10);  // Never smaller.
+  // Full, it grows by two doublings, and by one when the memory has become scarce.
+  map(300);
+  CHECK(table.log_blocks() == 8);
+  table.share(0, 16);
+  map(1024);
+  CHECK(table.log_blocks() == 9);
+  // The numbers of the groups take three bytes from 2^14 blocks on.
+  table.share(uint64_t{1} << 40, 16);
+  table.reserve(200'000);
+  CHECK(table.log_blocks() == 15);
+  map(1024);
+}
+
+// The larger step is for tables that take at most an eighth of the free memory together, at their new size.
+void LargerStepsKeepToTheirShare() {
+  auto* resource = std::pmr::new_delete_resource();
+  swiss_util::TempVectorStack scratch(resource, 64 * 1024);
+  struct Case { uint64_t free; uint32_t groups; int size; };
+  // Four blocks of 16 bytes and 64 behind them are 128 bytes, 16 blocks are 320. One block is full with four groups,
+  // two with 8, four with 16. A single batch can need several steps.
+  for (const auto [free, groups, size] : {Case{8 * 16 * 128, 4, 2}, Case{8 * 16 * 128 - 1, 4, 1},
+                                          Case{8 * 16 * 320, 16, 4}, Case{8 * 16 * 320 - 1, 16, 3},
+                                          // 64 blocks take 24 bytes each, because their numbers have two bytes.
+                                          Case{8 * 16 * 1600, 64, 6}, Case{8 * 16 * 1600 - 1, 64, 5}}) {
+    SwissTable table(resource);
+    Keys keys(resource);
+    table.share(free, 16);
+    std::vector<Key> values;
+    std::vector<uint32_t> hashes, ids(groups);
+    for (uint32_t k = 0; k < groups; ++k) {
+      values.push_back(k);
+      hashes.push_back(k * 2654435769u);
+    }
+    keys.Map(table, scratch, values, hashes, ids);
+    CHECK(table.log_blocks() == size && keys.stored.size() == groups);
+  }
+}
+
+// The first of two equal new keys fills the table. The second must find it after the larger step.
+void EqualNewKeysAcrossALargerStep() {
+  auto* resource = std::pmr::new_delete_resource();
+  swiss_util::TempVectorStack scratch(resource, 8192);
+  SwissTable table(resource);
+  Keys keys(resource);
+  table.share(uint64_t{1} << 40, 1);
+  const std::array<Key, 8> values{0, 1, 2, 3, 3, 0, 4, 4};
+  const std::array<uint32_t, 8> hashes{1u << 30, 1u << 30, UINT32_MAX, UINT32_MAX, UINT32_MAX, 1u << 30, 7, 7};
+  std::array<uint32_t, 8> groups;
+  for (size_t first = 0; first < values.size(); first += first ? 5 : 3) {
+    const size_t n = first ? 5 : 3;
+    keys.Map(table, scratch, std::span(values).subspan(first, n), std::span(hashes).subspan(first, n), std::span(groups).subspan(first, n));
+  }
+  CHECK(table.log_blocks() == 2 && keys.stored.size() == 5);
+  for (size_t i = 0; i < values.size(); ++i) CHECK(keys.stored.at(groups[i]) == values[i]);
+}
+
 void MixedHomeBlocksAfterOverflow() {
   auto* resource = std::pmr::new_delete_resource();
   SwissTable table(resource);
@@ -235,6 +326,9 @@ int main() {
   EarlyFilterBitmapAndSlots();
   DuplicatesNullsAndStampCollisions();
   MixedRetriesAcrossGrowth();
+  LargerStepsKeepTheGroups();
+  LargerStepsKeepToTheirShare();
+  EqualNewKeysAcrossALargerStep();
   MixedHomeBlocksAfterOverflow();
   OverflowWrapAndCompactIdGrowth();
   AllocationAndCallbackFailuresUnwind();

@@ -521,13 +521,13 @@ def test_clickbench_43_queries_match_duckdb_on_synthetic_parquet(tmp_path: Path,
 
 
 def test_chdb_q03_and_q28_adaptations_match_duckdb(tmp_path: Path) -> None:
-    """Verify pinned chDB 4.5.1 matches DuckDB on Q03 64-bit sum overflow and Q28 URL extraction."""
+    """Verify pinned chDB 4.6.0 matches DuckDB on Q03 64-bit sum overflow and Q28 URL extraction."""
     import shutil
 
     duckdb = pytest.importorskip("duckdb")
     uv = shutil.which("uv")
     if uv is None:
-        pytest.skip("requires uv to run pinned chdb==4.5.1")
+        pytest.skip("requires uv to run pinned chdb==4.6.0")
 
     from benchmarks.clickbench.bench_chdb import chdb_query_sql
 
@@ -592,7 +592,7 @@ def test_chdb_q03_and_q28_adaptations_match_duckdb(tmp_path: Path) -> None:
     )
     subprocess.run(
         [
-            uv, "run", "--no-project", "--with", "chdb==4.5.1", "--with", "pyarrow==26.0.0",
+            uv, "run", "--no-project", "--with", "chdb==4.6.0", "--with", "pyarrow==26.0.0",
             "python", "-c", runner,
             parquet_path.as_posix().replace("'", "''"),
             q03_chdb, q03_duck, q28_chdb, q28_dotall,

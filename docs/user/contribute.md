@@ -1,16 +1,20 @@
 ---
 type: Guide
-title: "Contribute with your agent"
-description: "Pick an open issue and contribute code with a coding agent, tests, and measurements."
+title: "Contribute to Quixote"
+description: "Report a bug, request a feature, or see how collaborators contribute code."
 generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:42:53Z" }
 ---
 
-# Contribute with your agent
+# Contribute to Quixote
 
-Contribute to Quixote by pointing your coding agent at an open problem. You
-bring the agent and the tokens; the repository supplies the rules in
-[AGENTS.md](https://github.com/kenn-io/quixote/blob/main/AGENTS.md), the tests,
-and the benchmark harness.
+Bug reports and feature requests are welcome from everyone. Open a
+[GitHub issue](https://github.com/kenn-io/quixote/issues). For a query that
+fails, returns a wrong answer, or is slower than you expect, include the query,
+the Quixote version, and a small example of the data.
+
+Only collaborators can open pull requests. The
+[contribution policy](https://github.com/kenn-io/quixote/blob/main/CONTRIBUTING.md)
+explains why and how to become one.
 
 AI coding agents wrote most of Quixote, and a maintainer reviews and merges
 their work. The project tests how far agents can take a query engine when every
@@ -32,7 +36,7 @@ Two main tracks are open right now:
 - **Scaling past 32 cores.** High-cardinality ClickBench `GROUP BY` queries
   (`Q16` to `Q18`, `Q32` to `Q34`) still leave room to scale.
 
-## How to start
+## How collaborators work
 
 1. Pick an issue and comment on it so nobody else starts the same work.
 2. Clone the repository, start your agent in the checkout, and ask it to follow
@@ -41,5 +45,5 @@ Two main tracks are open right now:
    test, fix it, run the tests, measure any speed change before and after on the
    same machine, and open a pull request with the evidence.
 
-Read the full guide in
-[CONTRIBUTING.md](https://github.com/kenn-io/quixote/blob/main/CONTRIBUTING.md).
+The [contributor guide](https://github.com/kenn-io/quixote/blob/main/docs/contributor-guide.md)
+has the full steps.

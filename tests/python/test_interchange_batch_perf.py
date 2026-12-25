@@ -41,6 +41,38 @@ def test_descending_interior_offset_in_unaligned_slice(large, nested):
     assert runtime.stats()["working_live_bytes"] == 0
 
 
+@pytest.mark.parametrize("kind", ["text", "list", "struct"])
+@pytest.mark.parametrize("source", ["table", "reader"])
+def test_offsets_are_checked_in_columns_that_a_query_leaves_out(kind, source):
+    """A query takes the batches of a table without another check, so none with bad offsets may get into one."""
+    offsets = pa.py_buffer(struct.pack("=4i", 0, 3, 2, 4))
+    text = pa.Array.from_buffers(pa.string(), 3, [None, offsets, pa.py_buffer(b"abcd")])
+    column = {"text": lambda: text, "struct": lambda: pa.StructArray.from_arrays([text], ["s"]),
+              "list": lambda: pa.Array.from_buffers(pa.list_(pa.int32()), 3, [None, offsets], children=[pa.array([1, 2, 3, 4], pa.int32())])}[kind]()
+    good = pa.record_batch({"k": [1, 2, 3], "bad": pa.array([None] * 3, column.type)})
+    table = pa.Table.from_batches([good, pa.record_batch({"k": [4, 5, 6], "bad": column})])
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        with pytest.raises(ValueError, match="descending"):
+            query = session.from_arrow(table if source == "table" else table.to_reader())
+            query.select("k").collect()
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_queries_on_the_same_wide_table():
+    """Every query takes over all columns of a table, with slices, nulls and nested values, and leaves them as they are."""
+    rows = 1000
+    table = pa.table({"k": range(rows)} | {f"s{c}": [None if k % 7 == c % 7 else f"text {k * c}" for k in range(rows)] for c in range(40)}
+                     | {f"l{c}": [None if k % 5 == c else [str(k), None, "ä" * c] for k in range(rows)] for c in range(4)}
+                     | {"r": [{"a": k, "b": [k] * (k % 3)} for k in range(rows)]}).slice(3, 900)
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=170))
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        for _ in range(2):
+            assert pa.table(session.sql("SELECT sum(k) AS n FROM t").collect())["n"].to_pylist() == [sum(range(3, 903))]
+            assert pa.table(session.sql("SELECT * FROM t").collect()).sort_by("k").equals(table.combine_chunks().cast(table.schema), check_metadata=False)
+    assert runtime.stats()["working_live_bytes"] == 0
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_sliced_dictionary_values_and_indices(stream):
     strings = ["skip", "", None, "longer than twelve bytes", "π"]

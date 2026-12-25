@@ -1,105 +1,47 @@
----
-type: Guide
-title: "Contribute with your coding agent"
-description: "Set up Quixote and contribute changes using coding agents, tests, and measurements."
-generated: { by: antigravity/gemini-4-neon-high, at: "2026-12-22T09:44:21Z" }
----
+# Contributing
 
-# Contribute with your coding agent
+This policy covers every public repository in the
+[kenn-io](https://github.com/kenn-io) organization.
 
-Contribute to Quixote by pointing a coding agent at an open problem. You bring
-the agent and the tokens; this repository supplies the instructions, tests, and
-benchmark harness that keep the work honest.
+We welcome bug reports and feature requests from everyone, and we are grateful
+for them. We accept pull requests only from trusted collaborators. Please do not
+send unsolicited pull requests.
 
-Quixote is a research project as much as a query engine. It tests how far AI
-coding agents can take systems software when held to strict rules for testing
-and measurement. Coding agents wrote most of the code under
-[AGENTS.md](AGENTS.md), and a maintainer reviews and merges their work.
+## Report a bug or request a feature
 
-## Pick a problem
+Please open a GitHub issue in the project's repository, after checking that
+nobody has reported it already. If the repository has no Issues tab, tell us in
+the [Kenn Discord](https://discord.gg/nEB7VaAnU9).
 
-Open problems are GitHub issues labeled
-[`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
-Each issue states what is wrong, how it was measured, and what counts as done.
+- For a bug, tell us what happened, what you expected, and how to reproduce it.
+  Include the version and operating system when they matter. A small example
+  that shows the problem helps a lot.
+- For a feature, describe the problem you want to solve and any workaround you
+  use today.
 
-Two areas need the most work right now:
+We do not limit how many issues you can open. We close issues that we consider
+low value or that do not fit the project's goals.
 
-- **Closing the remaining SQL gap to hand-written plans.** Quixote runs
-  DuckDB's unmodified TPC-H SQL with correct answers. It finishes all 22 SF 100
-  queries inside the 8 GiB per-query budget in 13.01 s at 64 cores with 1.8 GiB
-  peak memory, compared with 10.71 s and 1.4 GiB peak for the hand-written plans
-  in `benchmarks/tpch/` (#119). The largest remaining gaps are Q18, Q21, Q07,
-  and Q20, along with multi-key `GROUP BY` performance (#148).
-- **Scaling past 32 cores.**
-  [docs/development-progress.md](docs/development-progress.md) and open issue
-  #151 list the queries and waits that still leave cores idle.
+## Report a security vulnerability
 
-Comment on an issue before you start so two agents do not spend tokens on the
-same work.
+Please do not report a security vulnerability in a public issue. On GitHub, open
+the repository's **Security and quality** tab and choose **Report a
+vulnerability** to send us a private report.
 
-## Set up
+## Why we limit pull requests
 
-You need [uv](https://docs.astral.sh/uv/), CMake 3.28 or later, Ninja, and a
-C++20 compiler. The development build also uses `ccache` and, on Linux, the
-`mold` linker. Put them on `PATH` or install them into `prefix/` inside the
-checkout by following [docs/development.md](docs/development.md).
+We want to protect our users' security by controlling how the code we ship is
+generated. Many of our projects run on your own computer and can read private
+data, such as email, documents, and coding agent sessions. We therefore accept
+pull requests only from people we know and trust.
 
-On Linux and macOS, once those tools are in place:
+Only people with write access to a repository can open a pull request there.
+This policy does not change any project's license. You can still fork our open
+source projects and change the code.
 
-```sh
-uv sync --managed-python --locked --no-install-project --group dev --group interop
-cmake --preset dev && cmake --build --preset dev && ctest --preset dev
-uv pip install --no-build-isolation --no-deps -e .
-QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
-```
+## Become a collaborator
 
-On Windows, follow the PowerShell and `clang-cl` setup in
-[docs/development.md#windows](docs/development.md#windows). Your agent can also
-run setup if you ask it to follow [docs/development.md](docs/development.md).
-
-## Point your agent at it
-
-Start your agent in the checkout. Codex and most other agents read
-[AGENTS.md](AGENTS.md); Claude Code reads it through [CLAUDE.md](CLAUDE.md).
-Give the agent the issue with a prompt like this:
-
-> Read AGENTS.md and issue #N. Reproduce the problem first and write a test
-> that fails because of it. Fix it, run the native and Python test suites, and
-> if the change is about speed, measure it before and after on the same
-> machine. Record the result in docs/development-progress.md and open a pull
-> request that shows the evidence.
-
-Let your agent read all of AGENTS.md. Most rules exist because an earlier agent
-made that mistake.
-
-## What a good pull request has
-
-- **One problem.** Put unrelated fixes in their own pull request.
-- **A test that failed before the change.** Speed changes must also keep
-  answers right. The TPC-H runners check every result against a reference.
-- **Measurements you can repeat.** Name the machine, core count, command, and
-  commit for both sides of a comparison. Numbers from a quick script are fine as
-  a diagnostic if you label them as one. Published charts come only from
-  `benchmarks/tpch/suite.py`. Never estimate or invent a number.
-- **The limits.** Say what you did not check and what got slower. Keep adverse
-  results; they are research findings too.
-- **Who wrote it.** Add a `Co-authored-by` trailer naming the agent and model so
-  the history records which agents did what.
-
-A maintainer reviews every pull request. Expect questions about evidence before
-questions about style.
-
-## Run the benchmark yourself
-
-```sh
-uv run benchmarks/tpch/run.py --scale 10
-```
-
-This command builds Quixote with release flags, generates the data, checks every
-answer, and times five engines by default: Quixote, Polars, DuckDB, Acero, and
-DataFusion. The [benchmarks page](https://quixote.sh/benchmarks/) explains how
-the published numbers were measured.
-
-## License
-
-Contributions are accepted under the [MIT License](LICENSE).
+If you would like to become a collaborator and submit pull requests, please
+contact us directly before you start work. Ask for a maintainer in the general
+channel of the [Kenn Discord](https://discord.gg/nEB7VaAnU9) and tell us which
+project interests you.

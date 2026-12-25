@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <future>
 #include <latch>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <random>
@@ -1301,6 +1302,124 @@ void WindowContextGoesOnBeforeEarlierRanges() {
     CHECK(Values(result, 3) == numbers);
   }
   invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// If the output needs no order, a range leaves as soon as it is done, whatever became of those before it. The output can
+// be full in between. It ends after all ranges, not after the last one.
+void WindowRangesLeaveInAnyOrder(bool partitioned, size_t room) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 192 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  auto input = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  constexpr int64_t kRows = 60, kBatch = 5;
+  input->internal_sink = true;
+  input->max_buffered = kRows / kBatch;
+  output->ordered_output = false;
+  output->max_buffered = room;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, v;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      k.push_back(i / 4);
+      v.push_back(i);
+    }
+    input->PushBatch(FixtureBatch(schema, {k, v}));
+  }
+  input->finished = true;
+  input->Notify();
+  auto plan = BindWindow(BindInput(schema), partitioned ? std::vector<std::string>{"k"} : std::vector<std::string>{}, {{"v"}},
+                         {Col("v").Lag().Alias("previous")}).upstream;
+  auto invoke = MakeWindowPipeline(std::make_shared<Input>(schema, input), plan, output, 3);
+  std::map<int64_t, Cell> previous;
+  const auto take = [&] {
+    while (auto batch = output->TakeBatch()) {
+      const auto table = Table::FromBatches(plan->schema, {*batch});
+      const auto values = Values(table, 1), results = Values(table, 2);
+      for (size_t i = 0; i < values.size(); ++i) CHECK(previous.emplace(*values[i], results[i]).second);
+    }
+  };
+  bool started = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t) {
+    if (!std::exchange(started, true)) {
+      while (input->Count() == kRows / kBatch) CHECK(invoke(state, 0) == InvokeResult::Ready);
+      for (size_t round = 0; round < 200; ++round) {
+        for (size_t context : {1, 2}) invoke(state, context);
+        take();
+      }
+      // Only the rows of the first range are missing. It has no more than one batch and the start of the next one.
+      CHECK(input->Count() == 0 && !output->finished);
+      CHECK(previous.size() >= kRows - 2 * kBatch && previous.size() < kRows && !previous.contains(0));
+    }
+    for (size_t round = 0; round < 200 && !output->finished; ++round) {
+      for (size_t context : {0, 1, 2}) invoke(state, context);
+      take();
+    }
+    CHECK(output->finished);
+    return InvokeResult::Finished;
+  });
+  query->Wait();
+  CHECK(previous.size() == kRows);
+  for (const auto& [row, result] : previous) CHECK(result == (row % (partitioned ? 4 : kRows) ? Cell{row - 1} : Cell{}));
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Eight threads, ranges of five rows, and totals that pass from range to range. The grouping needs no order. So ranges
+// finish far ahead of others that still wait for their totals.
+void RunningTotalsBelowAGrouping() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  auto runtime = MakeTestRuntime({8, 1, 1 << 30});
+  Session session(runtime, 1 << 30);
+  const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kRows = 2000;
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows; row += 50) {
+    std::vector<Cell> v;
+    for (int64_t i = row; i < row + 50; ++i) v.push_back(i);
+    batches.push_back(FixtureBatch(schema, {std::vector<Cell>(50, 1), v}));
+  }
+  const auto input = Table::FromBatches(schema, std::move(batches));
+  for (size_t round = 0; round < 20; ++round) {
+    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"v"}}, {Col("v").Sum().Alias("s"), DenseRank().Alias("r")})
+        .GroupBy({Col("one")}, {Col("s").Sum(), Col("r").Sum(), Col("r").CountDistinct()}).Collect();
+    CHECK(Values(result, 1) == (std::vector<Cell>{(kRows - 1) * kRows * (kRows + 1) / 6}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{kRows * (kRows + 1) / 2}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{kRows}));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Ranks, for the thread sanitizer. The first rows are equal, so they are one large range. Its context needs many steps to
+// look at them. Meanwhile many other ranges finish, or wait if the rank needs a running total, as a dense one does.
+void RanksBelowAGrouping(bool dense) {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.output = 5});
+  // The estimate for the large range counts 32 MiB for five rows. With less than this only one range could be open.
+  constexpr uint64_t kLimit = uint64_t{1} << 42;
+  auto runtime = MakeTestRuntime({8, 1, kLimit});
+  Session session(runtime, kLimit);
+  const Schema schema{{{"one", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t kEqual = 20'000, kPairs = 500;
+  std::vector<Cell> v(kEqual, 0);
+  int64_t sum = kEqual;  // Of the ranks. The first group has rank 1.
+  for (int64_t pair = 1; pair <= kPairs; ++pair) {
+    v.insert(v.end(), 2, pair);
+    sum += 2 * (dense ? pair + 1 : kEqual + 2 * pair - 1);
+  }
+  const auto rows = v.size();
+  const auto input = Table::FromBatches(schema, {FixtureBatch(schema, {std::vector<Cell>(rows, 1), std::move(v)})});
+  for (size_t round = 0; round < 20; ++round) {
+    auto result = session.FromSource(std::make_shared<BatchesSource>(input))
+        .Window({}, {{"v"}}, {(dense ? DenseRank() : Rank()).Alias("r"), Col("v").Lag().Alias("before")})
+        .GroupBy({Col("one")}, {Col("r").Sum(), Col("r").CountDistinct(), Col("before").Count()}).Collect();
+    CHECK(Values(result, 1) == (std::vector<Cell>{sum}));
+    CHECK(Values(result, 2) == (std::vector<Cell>{1 + kPairs}));
+    CHECK(Values(result, 3) == (std::vector<Cell>{int64_t(rows) - 1}));
+  }
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
@@ -3843,6 +3962,12 @@ int main() {
   WindowRangesFinishOutOfOrder(false);
   WindowRangesFinishOutOfOrder(true);
   WindowContextGoesOnBeforeEarlierRanges();
+  for (const bool partitioned : {false, true}) {
+    WindowRangesLeaveInAnyOrder(partitioned, 100);
+    WindowRangesLeaveInAnyOrder(partitioned, 1);
+  }
+  RunningTotalsBelowAGrouping();
+  for (const bool dense : {false, true}) RanksBelowAGrouping(dense);
   LargePartitionLeavesTheRestToOthers(false);
   LargePartitionLeavesTheRestToOthers(true);
   LargePartitionNeedsRoomForItsFunctions(true);

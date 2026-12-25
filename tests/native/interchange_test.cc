@@ -571,6 +571,12 @@ void PrivateSinkStorageDoesNotExport() {
     if (exported_schema.release) exported_schema.release(&exported_schema);
     if (exported_array.release) exported_array.release(&exported_array);
     CHECK(rejected && untouched);
+    // A query cannot take it over from another one, either.
+    rejected = false;
+    BudgetResource scratch(budget);
+    try { (void)ImportBatch(budget, &scratch, batch); }
+    catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
+    CHECK(rejected);
     CHECK(ledger->stats().held_bytes == 0);
   }
 }

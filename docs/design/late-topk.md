@@ -18,9 +18,8 @@ wasted.
 Late materialization splits the work in two. Phase 1 reads only the columns
 the sort and filters need, plus each row's position in the source, and finds
 the K winners. Phase 2 reads the payload columns for just those positions.
-The research experiment E3 (`docs/development-progress.md`, on the Vortex
-experiments branch) wrote both phases by hand over SF1 `lineitem` (6 M rows, 17
-columns):
+The research experiment E3, on the Vortex experiments branch, wrote both phases
+by hand over SF1 `lineitem` (6 M rows, 17 columns):
 
 - At K=10 it was 8–10× faster than eager top-K on both Parquet and Vortex, on
   Linux and Apple M4. On one thread, the Parquet late plan used about 7.7× less
@@ -129,8 +128,10 @@ hold:
   the query. Late evaluation would hide that error. Use the planner's existing
   check for expressions that cannot fail; plain columns always qualify.
   *(Builder-check call.)*
-- `K + OFFSET` is no greater than the measured threshold: at most 16,384 rows,
-  and at most 1/64 of the scan's row count when metadata provides it.
+- `K + OFFSET` is at most 16,384 rows.
+- The second pass pays, by an estimate from metadata (see "When a second pass
+  pays"). A scan without such an estimate, which today is Vortex, takes it up to
+  1/64 of its rows.
 - The query plan contains the fused top-K stage. Fusion does not happen for
   `LIMIT 0`, which stops its inputs instead, or for a positive offset with
   `K + OFFSET` above 2,048 rows. Those queries stay eager.
@@ -243,10 +244,13 @@ filter:
 The Vortex scan implements the same capability through the C interface's row
 selection (`vx_scan_options.selection`, which includes only the listed row
 indices). Global positions are split by file, translated to file-local
-positions, and grouped into granules of at most 2,048 positions, so several
-contexts can fetch at once. Files without positions are skipped. Vortex reads
-data itself, so unlike Parquet the I/O it skips is up to its own reader; E1
-found that a scattered fetch can read most of the file.
+positions, and cut into about one piece for each of up to 32 contexts, so that
+they fetch at the same time. A piece has 64 to 2,048 positions, or what is left
+of its file. Each piece starts a Vortex scan and can decode a chunk that another
+piece has decoded, so a fixed small size made a fetch on one thread slower. Files
+without positions are skipped. Vortex reads data itself, so unlike Parquet the I/O it
+skips is up to its own reader; E1 found that a scattered fetch can read most of
+the file.
 
 ### Profiles
 
@@ -324,6 +328,62 @@ skipping a row would hide it. While the worst row's key is null there is no
 bound. Floating-point keys never publish one. Scans that receive join filters or
 share pages with another scan ignore the bound, and so does the Vortex scan.
 
+## When a second pass pays
+
+Since the scan leaves out rows that cannot win, one pass is often enough. It
+reads the other columns only for rows that were among the best K at their time,
+about `K * (1 + ln(rows / K))` of them. The second pass reads them for K rows,
+but it reads the sort key again. `FetchPays` compares the two:
+
+- **Pages count, not rows.** Of a column with P pages, K rows at random places
+  touch a share of `1 - exp(-K / P)`. When K is larger than P, both ways read
+  nearly everything, and the second pass has only costs. Every writer that we
+  know states the number of pages in the footer: PyArrow and DuckDB in
+  `encoding_stats`, Quixote through the length of the offset index. It differs a
+  lot: 1, 16 and 53 pages for each column and row group.
+- **Cost of a column.** Its compressed size, which has to be decompressed, plus
+  its size without compression, which has to be decoded.
+- **Rows that the top-K gets.** Each costs about half of decoding it. That
+  matters if the scan cannot leave out rows, as with a computed sort key: then
+  one pass hands on all of them. A text key only excludes row groups.
+- **Filters.** Each is taken to keep a fifth of the rows. Only the logarithm of
+  that counts.
+- **1.2.** The second pass starts when the first has ended, and threads have
+  less of it to share.
+
+Four row groups stand for all, because a table can have 100 columns and
+hundreds of files.
+
+If memory may get short, the older rule decides: up to 1/64 of the rows. That is
+the case if one of the two ways may need more than a quarter of the query's limit
+(`ShortOfMemory`):
+
+- **The second pass** holds all K rows. Most of them come alone from their page,
+  and then each value has buffers of its own: about 160 bytes on top of its size.
+- **One pass** holds up to four batches of 32,768 rows in each context, and about
+  2 K rows. That is also so if it can write rows to disk.
+
+The size of a fixed-width value is known. For texts, PyArrow and Quixote state it
+in the footer. DuckDB does not for texts in a dictionary. For the second pass a text
+is then taken to be as long as all that is encoded in its chunk.
+
+The constants come from 240 cases on a 64-core Threadripper PRO 5995WX: TPC-H
+SF10 `lineitem` as written by Quixote, PyArrow and DuckDB, and 16 files of
+ClickBench, with K from 1 to 10,000, 18 combinations of keys, filters and
+columns, and 8 or 32 threads. Each was timed in both ways. Compared with always
+taking the better one, this rule loses 3.7 % on average and 1.9 s in total. The
+rule before it (up to 1/64 of the rows) lost 12.2 % and 16.2 s, and one pass
+always loses 60 %.
+
+| `lineitem` by `l_extendedprice`, 8 threads | K | One pass | Two passes |
+| --- | ---: | ---: | ---: |
+| All columns, Quixote | 1,000 | 968 ms | 323 ms |
+| All columns, Quixote | 10,000 | 998 ms | 1,098 ms |
+| Key and comment, DuckDB | 100 | 287 ms | 151 ms |
+| Key and comment, DuckDB | 1,000 | 504 ms | 678 ms |
+| Key and quantity, DuckDB | 1,000 | 105 ms | 217 ms |
+| All columns, by a product, DuckDB | 10,000 | 1,597 ms | 316 ms |
+
 ## Implementation choices and Linux measurements
 
 Implemented decisions for the items originally left to the builder:
@@ -331,8 +391,9 @@ Implemented decisions for the items originally left to the builder:
 - **Hidden position column:** Stage-filled via `BoundPlan::emit_row_position`
   and `Project(..., row_positions)`, with `ScanProjection::require_positions`
   set on the Phase 1 key scan.
-- **Eligibility threshold:** `kLateTopKMaxRows = 16384` and
-  `kLateTopKMaxRatio = 64` (1/64 of `ScanPlan::EstimatedRows()`). When
+- **Eligibility threshold:** `kLateTopKMaxRows = 16384`, and `FetchPays` below
+  that. For a scan without `ScanPlan::CostsOf`, `kLateTopKMaxRatio = 64` (1/64 of
+  `ScanPlan::EstimatedRows()`). When
   streaming with disk spilling enabled, only fixed-width projections whose
   fetched payload and gather state fit within `limit / 4` rewrite; otherwise
   the spill-capable `Sort`/`TopK` plan is retained.
@@ -357,6 +418,9 @@ Implemented decisions for the items originally left to the builder:
 - **Phase 2 sort-key re-evaluation:** Phase 2 re-evaluates the original scan
   stage's expressions on the K fetched rows; with K <= 16,384 this was under
   5 ms in profiles and avoids carrying key columns through `RankGather`.
+
+The measurements below are older than the skipping of rows that cannot win. Their
+control handed on every row, so they show more gain for large K than there is now.
 
 Linux x86-64 development-host measurements on SF1 `lineitem` (6,001,215 rows,
 16 columns, 5-run medians, `ORDER BY l_extendedprice DESC LIMIT K` vs eager

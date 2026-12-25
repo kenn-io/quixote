@@ -14,6 +14,10 @@ pytestmark = pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"),
                                 reason="requires the optional Parquet component")
 
 
+# A second pass for the rows of a top-K only pays if it can leave out most pages.
+MANY_PAGES = {"data_page_size": 32, "write_batch_size": 4}
+
+
 def _op_names(profile):
     assert profile is not None
     return [op["name"] for op in profile.operators]
@@ -87,7 +91,7 @@ def test_differential_all_scalar_types_and_modes(tmp_path, with_page_index, work
             table,
             path,
             row_group_size=256,
-            data_page_size=2048,
+            **MANY_PAGES,
             write_page_index=False,
             compression="zstd",
         )
@@ -149,7 +153,7 @@ def test_differential_all_scalar_types_and_modes(tmp_path, with_page_index, work
 def test_nested_payload_columns_and_nulls(tmp_path, with_page_index):
     table = _make_nested_table(2048)
     path = tmp_path / f"nested_{with_page_index}.parquet"
-    pq.write_table(table, path, row_group_size=256, data_page_size=2048, write_page_index=with_page_index)
+    pq.write_table(table, path, row_group_size=256, write_page_index=with_page_index, **MANY_PAGES)
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
         s.register("ref", table)
@@ -258,7 +262,7 @@ def test_multifile_parquet_ties_spanning_files(tmp_path):
     paths = []
     for idx in range(3):
         p = tmp_path / f"part_{idx}.parquet"
-        pq.write_table(table.slice(idx * 800, 800), p, row_group_size=200, data_page_size=2048, write_page_index=False)
+        pq.write_table(table.slice(idx * 800, 800), p, row_group_size=200, write_page_index=False, **MANY_PAGES)
         paths.append(str(p))
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
@@ -301,7 +305,7 @@ def test_eligibility_decline_rules_and_error_preservation(tmp_path):
     })
     dim = pa.table({"k": pa.array(list(range(0, n, 10)), pa.int64()), "d": pa.array(list(range(n // 10)), pa.int64())})
     path = tmp_path / "elig.parquet"
-    pq.write_table(table, path, row_group_size=300, write_page_index=False)
+    pq.write_table(table, path, row_group_size=300, write_page_index=False, **MANY_PAGES)
 
     with make_runtime(cpu_threads=4, io_threads=2) as rt, qe.Session(rt) as s:
         s.register("ref", table)
@@ -323,10 +327,10 @@ def test_eligibility_decline_rules_and_error_preservation(tmp_path):
         # 4. K = 0.
         t0 = assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 0")
         assert t0.num_rows == 0 and t0.column_names == ["k", "p", "txt"]
-        # 5. K larger than input / above 1/64 threshold (3000 / 64 = 46).
+        # 5. K larger than input, or so large that a second pass could leave out hardly a page.
         t_big = assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 5000")
         assert t_big.num_rows == n
-        assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 100")
+        assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 1500")
         # 6. Positive OFFSET with K + OFFSET > 2048 (does not fuse to TopK).
         assert_declined("SELECT * FROM pq ORDER BY k DESC LIMIT 10 OFFSET 2040")
         # 7. Join runtime filter on scan (not a direct scan->topK).
@@ -338,6 +342,46 @@ def test_eligibility_decline_rules_and_error_preservation(tmp_path):
         res_ok = s.sql("SELECT * FROM pq ORDER BY k DESC LIMIT 10").collect(max_contexts=4, profile=True)
         ops_ok = _op_names(res_ok.profile)
         assert "TopK" in ops_ok and "Fetch" in ops_ok and "RankGather" in ops_ok
+
+
+@pytest.mark.parametrize("writer", ["counts", "index", "own"])
+def test_a_second_pass_needs_pages_to_leave_out(tmp_path, writer):
+    # The footer says how many pages there are, in the page index or in counts for each encoding.
+    n = 40_000
+    table = pa.table({"k": pa.array([i * 7919 % n for i in range(n)], pa.int64()),
+                      **{f"c{c}": pa.array([i * (c + 3) % 9973 for i in range(n)], pa.int64()) for c in range(6)}})
+    with make_runtime(cpu_threads=2, io_threads=2) as rt, qe.Session(rt) as s:
+        s.register("ref", table)
+        for rows in (50, 10_000):
+            path = tmp_path / f"{rows}.parquet"
+            if writer == "own":
+                s.sql("SELECT * FROM ref").write_parquet(path, row_group_rows=10_000, page_rows=rows)
+            else:
+                pq.write_table(table, path, row_group_size=10_000, max_rows_per_page=rows, write_batch_size=rows,
+                               write_page_index=writer == "index")
+            s.register("pq", str(path))
+            for columns, limit, late in (("*", 30, rows == 50), ("*", 3000, False), ("k, c1", 30, rows == 50)):
+                sql = f"SELECT {columns} FROM {{t}} ORDER BY k LIMIT {limit}"
+                result = s.sql(sql.format(t="pq")).collect(profile=True)
+                assert pa.table(result).equals(pa.table(s.sql(sql.format(t="ref")).collect()))
+                assert ("Fetch" in _op_names(result.profile)) == late, (rows, columns, limit)
+
+
+@pytest.mark.parametrize("page_rows", [10, 20_000])
+def test_a_top_k_near_the_memory_limit_may_spill(tmp_path, page_rows):
+    # Five different values of 16 bytes take almost nothing in the file. In memory, 2,500 fetched rows with a page for
+    # each need about 18 MB. With one page for a row group, one pass holds whole columns, and that takes more.
+    n = 60_000
+    few = pa.array([i % 5 for i in range(n)], pa.int64()).cast(pa.decimal128(38, 0))
+    table = pa.table({"k": pa.array([i * 7919 % n for i in range(n)], pa.int64()), **{f"c{c}": few for c in range(40)}})
+    path, spill_dir = tmp_path / "t.parquet", tmp_path / "spill"
+    pq.write_table(table, path, row_group_size=20_000, max_rows_per_page=page_rows, write_batch_size=page_rows)
+    spill_dir.mkdir()
+    with make_runtime(cpu_threads=4, spill_directory=spill_dir) as rt, qe.Session(rt) as s:
+        s.register("pq", str(path))
+        limit = 2500 if page_rows == 10 else 900
+        result = s.sql(f"SELECT * FROM pq ORDER BY k LIMIT {limit}").collect(memory_limit="16 MiB", max_contexts=4)
+        assert pa.table(result).equals(table.sort_by("k").slice(0, limit))
 
 
 def test_streaming_sparse_winners_at_rg_ends_compacts_pages(tmp_path):
@@ -419,11 +463,13 @@ def test_parallel_multikey_large_k_late_topk(tmp_path):
     ) as s:
         s.register("ref", table)
         s.register("pq", str(path))
-        sql = "SELECT * FROM {t} ORDER BY k1 DESC NULLS LAST, k2 ASC NULLS FIRST LIMIT 1000"
-        expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
-        for workers in (1, 4, 8):
-            res = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
-            actual = pa.table(res)
-            ops = _op_names(res.profile)
-            assert actual.equals(expected)
-            assert "TopK" in ops and "Fetch" in ops and "RankGather" in ops
+        # The scan can use a column to leave out rows, but not a sum.
+        for key, late in (("k1", False), ("k1 + 1", True)):
+            sql = f"SELECT * FROM {{t}} ORDER BY {key} DESC NULLS LAST, k2 ASC NULLS FIRST LIMIT 1000"
+            expected = pa.table(s.sql(sql.format(t="ref")).collect(max_contexts=1))
+            for workers in (1, 4, 8):
+                res = s.sql(sql.format(t="pq")).collect(max_contexts=workers, profile=True)
+                actual = pa.table(res)
+                ops = _op_names(res.profile)
+                assert actual.equals(expected)
+                assert "TopK" in ops and ("Fetch" in ops) == ("RankGather" in ops) == late
