@@ -208,6 +208,9 @@ const std::vector<Accepted> kAccepted{
     {"SELECT g, @(min(x)) AS s FROM t GROUP BY g HAVING min(x) < -3 ORDER BY s", {-5}, true},
     {"SELECT g, @(min(x)) FROM t GROUP BY g ORDER BY @(min(x))", {-5, -2}, true},
     {"SELECT @(count(*)), rank() OVER (ORDER BY g) FROM t GROUP BY g", {3, 3}},
+    {"SELECT g, @(sum(x)) AS s FROM t GROUP BY g ORDER BY s + 1", {-2, 1}, true},
+    {"SELECT DISTINCT ON (s % 2) g, @(min(x)) AS s FROM t GROUP BY g ORDER BY s, g", {-5, -2}, true},
+    {"SELECT g, @(sum(x)) AS s, row_number() OVER (ORDER BY s) AS n FROM t GROUP BY g QUALIFY n = 2", {-2, 1}},
     {"SELECT DISTINCT @(count(*)) FROM t GROUP BY g", {3, 3}},
     {"SELECT g % 2, id % 2, @(sum(x)) FROM t GROUP BY ROLLUP (g % 2, id % 2)", {-5, -2, -2, -1, 1, 3, 3}},
     {"SELECT @(@(min(x)) - 4) FROM t GROUP BY g", {-5, -2, -2, 1}},
@@ -278,6 +281,11 @@ void APlainLimitSendsOnlyItsRows() {
   CHECK(f.host.TakeSeen().size() == 1);
   CHECK(f.Run("SELECT acme_abs(min(x)) FROM t GROUP BY g LIMIT 1").size() == 1);
   CHECK(f.host.TakeSeen().size() == 1);
+  // Nothing runs with LIMIT 0, also no subquery that would fail or call the host.
+  CHECK(f.Run("SELECT acme_abs(x), (SELECT id FROM t) FROM t LIMIT 0").empty());
+  CHECK(f.Run("SELECT acme_abs(min(x)), (SELECT id FROM t) FROM t GROUP BY g LIMIT 0").empty());
+  CHECK(f.Run("SELECT acme_abs(min(x)), (SELECT acme_abs(max(id)) FROM t) FROM t GROUP BY g LIMIT 0").empty());
+  CHECK(f.host.TakeSeen().empty());
   CHECK(f.Run("SELECT acme_abs(x) FROM t LIMIT 2 OFFSET 1") == f.Run("SELECT abs(x) FROM t LIMIT 2 OFFSET 1"));
   // DISTINCT needs more input than it returns, so the LIMIT must stay above it.
   CHECK(f.Run("SELECT DISTINCT acme_abs(x) FROM t LIMIT 5").size() == 5);
@@ -1194,6 +1202,7 @@ const std::vector<Refused> kRefused{
     {"SELECT count(*), max(@(x)) FROM t GROUP BY @(x) + 1", "GROUP BY"},
     {"SELECT g FROM t GROUP BY g HAVING max(@(x)) > 3", "HAVING"},
     {"SELECT g FROM t GROUP BY g HAVING @(max(x)) > 2", "HAVING"},
+    {"SELECT @(max(x)) AS s FROM t GROUP BY g HAVING s > 2", "HAVING"},
     {"SELECT g FROM t GROUP BY g ORDER BY @(max(x))", "ORDER BY"},
     {"SELECT rank() OVER (ORDER BY @(max(x))) FROM t GROUP BY g", "OVER"},
     {"SELECT id FROM t QUALIFY row_number() OVER (ORDER BY id) = @(x)", "QUALIFY"},
@@ -1251,6 +1260,21 @@ const std::vector<Refused> kRefused{
     {"CREATE VIEW v AS SELECT @(x) AS s FROM m", "persistent view"},
     {"CREATE VIEW v AS SELECT id FROM m a WHERE EXISTS (SELECT @(b.x) + (SELECT 1) FROM m b WHERE b.id = a.id)", "persistent view"},
 };
+// Statements that are wrong with any function fail for the same reason with one of the host.
+void MistakesAreNamed() {
+  struct Mistake { const char *sql, *reason; };
+  ForEach(std::vector<Mistake>{
+              {"SELECT g, @(sum(x) + x) FROM t GROUP BY g", "x"},
+              {"SELECT g AS x, @(min(x)) AS s FROM t GROUP BY g ORDER BY x + 1", "x"},
+              {"SELECT @(sum(x)) AS s FROM t GROUP BY s", "GROUP BY"},
+          }, [](const Mistake& c) {
+    Fixture f;
+    (void)Fails([&] { f.session.Execute(Builtin(c.sql)); });
+    const std::string message = Fails([&] { f.session.Execute(Hosted(c.sql)); }).what();
+    if (!Has(message, c.reason) || Has(message, "correlated")) throw std::runtime_error(message);
+  });
+}
+
 void OtherUsesAreRefusedWhilePlanning() {
   ForEach(kRefused, [](const Refused& c) {
     Fixture f;
@@ -1312,6 +1336,7 @@ int main() {
       {"accepted calls", AcceptedCallsSeeEachRowOnce},   {"plain limit", APlainLimitSendsOnlyItsRows},
       {"no rows", NoRowsMeansNoCall},                    {"planning", PlanningNeverCallsTheHost},
       {"writes", StatementsCanStoreResults},             {"refused calls", OtherUsesAreRefusedWhilePlanning},
+      {"mistakes", MistakesAreNamed},
       {"names", NamesAreChecked},                        {"sessions", FunctionsBelongToOneSession},
       {"parameters", AStatementCanHaveParameters},       {"conversions", ArgumentsConvertAsElsewhereInSql},
       {"lists", ListsOfAGroupReachTheHost},

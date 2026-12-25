@@ -2906,7 +2906,8 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     const auto one_for_each_row = [](const SelectItemAst& it) {
       return !ContainsAggregate(it.expr) && !ContainsWindow(it.expr) && !ContainsUnnest(it.expr);
     };
-    if (limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && sel.group_by.empty() &&
+    // LIMIT 0 stays above everything, because then nothing may run.
+    if (limit && *limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && sel.group_by.empty() &&
         !sel.group_by_all && sel.grouping_sets.empty() && !sel.having && !sel.qualify &&
         std::ranges::all_of(items, one_for_each_row)) {
       rel.query = rel.query.Limit(*limit);
@@ -3049,7 +3050,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       }
       return target;
     }
-    if (auto aliased = resolve_select_alias(g)) return *aliased;
+    if (auto aliased = resolve_select_alias(g)) {
+      RefuseHostCalls(st, *aliased, "GROUP BY");
+      return *aliased;
+    }
     return host_calls.GroupKey(g, items);
   };
   auto find_key_index = [](const std::vector<ExprAst>& keys, const std::vector<ColumnRef>& scope,
@@ -3109,7 +3113,10 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     // SELECT / HAVING / ORDER BY expressions (such as GROUP BY 1 or GROUP BY alias)
     // with the rewritten key so post-aggregate matching still finds them.
     std::optional<ExprAst> having_ast = sel.having;
-    if (having_ast) ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
+    if (having_ast) {
+      ResolveHavingAliases(*having_ast, items, rel.columns, resolved_group_by);
+      RefuseHostCalls(st, *having_ast, "HAVING");
+    }
     auto replace_subexpr = [](auto& self, ExprAst& ast, const ExprAst& from, const ExprAst& to) -> void {
       if (AstStructurallyEqual(ast, from)) {
         ast = to;
@@ -3597,7 +3604,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     HostCalls group_calls(st, rel, true);
     const bool calls_with_groups = group_calls.In(items);
     if (calls_with_groups) {
-      if (limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && !qualify_ast &&
+      if (limit && *limit && !offset && order_by.empty() && !sel.distinct && sel.distinct_on.empty() && !qualify_ast &&
           std::ranges::none_of(items, [](const auto& it) { return ContainsWindow(it.expr); })) {
         rel.query = rel.query.Limit(*limit);
         limit.reset();
@@ -3614,6 +3621,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
     }
     if (qualify_ast) {
       *qualify_ast = rewrite_post_agg(rewrite_post_agg, *qualify_ast);
+      if (calls_with_groups) group_calls.TakeFrom(*qualify_ast);
       check_no_ungrouped(check_no_ungrouped, *qualify_ast);
     }
     // An unqualified ORDER BY name refers to an output alias before an input column,
@@ -3629,7 +3637,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
                              o.expr.physical.empty() && aliases.count(detail::FoldAscii(o.expr.text));
       if (alias_ref) continue;
       o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
-      if (calls_with_groups) o.expr = group_calls.OrderKey(std::move(o.expr), items);
+      if (calls_with_groups) group_calls.TakeFrom(o.expr);
     }
     for (auto& d : eff_distinct_on) {
       const bool alias_ref = d.kind == ExprKind::Column && d.qualifier.empty() &&
@@ -3642,7 +3650,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
           d.kind == ExprKind::Decimal ||
           (d.kind == ExprKind::Unary && d.text == "-" && d.args.size() == 1 &&
            d.args[0].kind == ExprKind::Number && !d.args[0].flag);
-      if (!alias_ref && !literal) d = rewrite_post_agg(rewrite_post_agg, d);
+      if (alias_ref || literal) continue;
+      d = rewrite_post_agg(rewrite_post_agg, d);
+      if (calls_with_groups) group_calls.TakeFrom(d);
     }
   }
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Calls of functions that the host computes (Session::RegisterFunction). Each call in a SELECT
-// list becomes a plan step of its own, right after FROM and WHERE, that adds a column to the
-// rows. The SELECT list then reads that column, so nothing that moves, copies or folds an
-// expression ever meets the call. Calls anywhere else are refused.
+// list becomes a plan step of its own that adds a column to the rows, right after FROM and
+// WHERE, or after the grouping and HAVING if the call takes an aggregate. The SELECT list then
+// reads that column, so nothing that moves, copies or folds an expression ever meets the call.
+// Calls anywhere else are refused.
 #include <algorithm>
 #include <utility>
 
@@ -144,15 +145,16 @@ void RefuseHostCallsOutsideItems(const PlannerState& st, const SelectAst& sel) {
   for (const auto& item : sel.items) RefuseInWindows(st, item.expr);
 }
 
-bool HostCalls::In(const ExprAst& ast) const {
-  detail::CheckStack(ast.nesting);
-  bool found = FindHostFunction(st_, ast) != nullptr;
-  ForEachPart(ast, [&](const ExprAst& part) { found = found || In(part); });
+bool HasHostCall(const PlannerState& st, const ExprAst& expr) {
+  if (!st.catalog.functions) return false;
+  detail::CheckStack(expr.nesting);
+  bool found = FindHostFunction(st, expr) != nullptr;
+  ForEachPart(expr, [&](const ExprAst& part) { found = found || HasHostCall(st, part); });
   return found;
 }
 
 bool HostCalls::In(const std::vector<SelectItemAst>& items) const {
-  return st_.catalog.functions && std::ranges::any_of(items, [&](const auto& item) { return In(item.expr); });
+  return std::ranges::any_of(items, [&](const auto& item) { return HasHostCall(st_, item.expr); });
 }
 
 void HostCalls::Take(std::vector<SelectItemAst>& items) {
@@ -185,7 +187,7 @@ void HostCalls::Replace(ExprAst& ast, bool needed) {
     ast.window = std::move(window);
   }
   for (size_t i = 0; i < ast.args.size(); ++i) Replace(ast.args[i], needed && AlwaysEvaluates(ast, i));
-  if (ast.filter && In(*ast.filter)) {
+  if (ast.filter && HasHostCall(st_, *ast.filter)) {
     auto filter = std::make_shared<ExprAst>(*ast.filter);
     Replace(*filter, needed);
     ast.filter = std::move(filter);
@@ -259,8 +261,8 @@ ExprAst HostCalls::OrderKey(ExprAst expr, const std::vector<SelectItemAst>& item
     ResolveAliases(written, written_, rel_.columns);
     if (const auto* item = Repeated(written, items)) return *item;
   }
-  ResolveAliases(expr, items, rel_.columns);
   RefuseHostCalls(st_, expr, "ORDER BY");
+  ResolveAliases(expr, items, rel_.columns);  // An alias can stand for a call that waits for the grouping.
   return expr;
 }
 

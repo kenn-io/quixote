@@ -3005,7 +3005,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 }  // namespace
 
 void RefuseUnsupportedCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
-  if (ast.kind != ExprKind::Call) return;
+  // Calls of the host have their own checks. Binding one here would blame the wrong thing.
+  if (ast.kind != ExprKind::Call || HasHostCall(st, ast)) return;
   std::exception_ptr unsupported;  // thrown on after the handler, as in WithCleanup: calls nest
   try {
     std::vector<WindowBinding> windows;
