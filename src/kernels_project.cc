@@ -50,17 +50,15 @@ std::optional<size_t> SelectCompound(const BoundExpr& expr, std::span<const Colu
     return CompactMasks(count, reinterpret_cast<std::byte*>(rows.data()),
                         [&](size_t row, unsigned n) { return predicate.Mask(row, n); });
   }
-  // Visit only words containing survivors. Each test consumes its input
-  // position before the in-place write can reach it.
+  // Visit only words containing survivors. Each word is read before the in-place write can reach it.
   size_t selected = 0;
   for (size_t i = 0; i < rows.size();) {
     const uint64_t base = rows[i] & ~uint32_t{63};
-    auto mask = predicate.Mask(base, std::min<uint64_t>(64, count - base));
-    do {
-      const uint32_t row = rows[i++];
-      rows[selected] = row;
-      selected += (mask >> (row - base)) & 1;
-    } while (i < rows.size() && rows[i] < base + 64);
+    uint64_t open = 0;
+    do open |= uint64_t{1} << (rows[i++] - base);
+    while (i < rows.size() && rows[i] < base + 64);
+    for (auto mask = predicate.Mask(base, std::min<uint64_t>(64, count - base), open); mask; mask &= mask - 1)
+      rows[selected++] = static_cast<uint32_t>(base + std::countr_zero(mask));
   }
   return selected;
 }

@@ -74,6 +74,9 @@ class QueryState {
   // query runs or is ready to. So nothing can fail after it, and an error or a cancel before it keeps it from
   // running. No thread waits for that. Call it when all input of the last step has arrived.
   void StartPublish(std::size_t context, std::function<void()> body);
+  // Whether the task that asks is the last one of the query that runs or is ready to. It may then publish the result
+  // itself, without StartPublish.
+  bool IsLastTask() const noexcept;
   bool HasOutstandingIO(std::size_t context) const;
   std::size_t io_threads() const noexcept;
   bool IsForkedChild() const noexcept;
