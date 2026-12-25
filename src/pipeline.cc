@@ -633,7 +633,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         filtered_(input_->scan &&
-                  (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch())),
+                  (projection.filtering || !plan_->predicates.empty() || filters || input_->scan->IsPositionFetch() ||
+                   input_->scan->HidesRows())),
         scan_ahead_(contexts > 1 && input_->scan && !plan_->aggregate && !plan_->row_limit && output_->ordered_output &&
                     (MaxReadAhead(contexts, budget_->state()->limit) ||
                      (filtered_ && (output_->internal_sink || collect_ || budget_->state()->limit / contexts >= (4u << 20))))),
