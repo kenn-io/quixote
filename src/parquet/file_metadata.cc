@@ -1027,7 +1027,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   ids.Add(f, repeated_element);
   if (f.repetition_type == repeated && !repeated_element) {
     auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
-    return {f.name, Type::List(std::move(item)), false};
+    return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) : Type::List(std::move(item)), false};
   }
   const bool list = IsList(f), map = IsMap(f);
   if (list || map) {
