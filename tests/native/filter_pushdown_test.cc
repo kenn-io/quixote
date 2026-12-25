@@ -30,6 +30,7 @@ const std::string kSales =
     " ELSE CAST(1 AS DECIMAL(38, 0)) END AS amount FROM range(0, 200)";
 const std::string kDaily = "(SELECT day, sum(price) AS total, count(*) AS n FROM sales GROUP BY day)";
 constexpr int64_t kTotal5 = 740;  // Of day 5.
+const std::string kTwoDays = "WITH daily AS " + kDaily + " SELECT a.n, b.n FROM daily a, daily b WHERE a.day = 5";
 
 struct Found {
   Rows rows;                      // sorted
@@ -48,6 +49,17 @@ Found Run(Session& session, const std::string& sql) {
     if (op.name == "GroupBy" || op.name == "Distinct") found.grouped.push_back(op.rows_in);
   std::ranges::sort(found.grouped);
   return found;
+}
+
+// More than it is worth to test each row for.
+std::string NineReaders() {
+  std::string from, where;
+  for (int day = 0; day < 9; ++day) {
+    const auto name = "d" + std::to_string(day);
+    from += (day ? ", daily " : " FROM daily ") + name;
+    where += (day ? " AND " : " WHERE ") + name + ".day = " + std::to_string(day);
+  }
+  return " SELECT d0.n" + from + where;
 }
 
 struct Case {
@@ -73,6 +85,29 @@ const std::vector<Case> kCases = {
     // The days that are computed all stay.
     {"SELECT * FROM (SELECT day, count(*) FROM (SELECT day FROM sales UNION ALL SELECT day + 1 FROM days) GROUP BY day) WHERE day = 5",
      {{5, 9}}, {8 + 25}},
+
+    // Of a grouping with several readers, the rows stay that one of them wants.
+    {kTwoDays + " AND b.day = 6", {{8, 8}}, {16}},
+    {kTwoDays + " AND b.day = 5", {{8, 8}}, {8}},
+    {kTwoDays + " AND a.total > 0 AND ((b.day = 6 AND b.n > 0) OR b.day = 7)", {{8, 8}, {8, 8}}, {24}},
+    {"WITH daily AS " + kDaily + " SELECT a.day, b.n FROM (SELECT day, max(n) FROM daily WHERE day < 2 GROUP BY day) a, daily b WHERE b.day = 5",
+     {{0, 8}, {1, 8}}, {2, 24}},
+    {"WITH both AS (SELECT 's' AS kind, day, count(*) AS n FROM sales GROUP BY day UNION ALL SELECT 'd', day, count(*) FROM days GROUP BY day)"
+     " SELECT a.n, b.n, c.n FROM both a, both b, both c"
+     " WHERE a.kind = 's' AND a.day = 5 AND b.kind = 'd' AND b.day = 5 AND c.kind = 's' AND c.day = 6", {{8, 1, 8}}, {2, 16}},
+    // One of them needs all rows. That of day 7 is only known by its total, and a count needs each day.
+    {kTwoDays + " AND (b.day = 6 OR b.total = 756)", {{8, 8}, {8, 8}}, {kRows}},
+    {"WITH daily AS " + kDaily + " SELECT a.n, b.n FROM daily a, (SELECT count(*) AS n FROM daily) b WHERE a.day = 5", {{8, 25}}, {25, kRows}},
+    {"WITH daily AS " + kDaily + " SELECT count(*), count(b.n) FROM daily a LEFT JOIN daily b ON a.day = b.day + 1 AND b.day = 5",
+     {{25, 1}}, {25, kRows}},
+    // The weeks have two readers as well, and need all days.
+    {"WITH daily AS " + kDaily + ", weeks AS (SELECT day // 7 AS week, sum(n) AS n FROM daily GROUP BY day // 7)"
+     " SELECT a.n, b.n, c.n FROM daily a, weeks b, weeks c WHERE a.day = 5 AND b.week = 0 AND c.week = 1", {{8, 56, 56}}, {25, kRows}},
+    // The rounds start at day 3, which the join at the end does not want.
+    {"WITH RECURSIVE daily AS " + kDaily + ", steps AS (SELECT day, n FROM daily WHERE day = 3"
+     " UNION ALL SELECT d.day, d.n FROM steps s JOIN daily d ON d.day = s.day + 7)"
+     " SELECT s.day FROM steps s JOIN daily d ON d.day = s.day WHERE d.day IN (5, 10)", {{10}}, {kRows}},
+    {"WITH daily AS " + kDaily + NineReaders(), {{8}}, {kRows}},
 
     // To test each row would take time and drop few of them, or a search in a text would take longer than to group it.
     {"SELECT n FROM (SELECT tenant, count(*) AS n FROM sales GROUP BY tenant) WHERE tenant = 'only one'", {{200}}, {kRows}},

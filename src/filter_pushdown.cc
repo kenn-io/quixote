@@ -28,11 +28,26 @@ bool CanSkip(const std::vector<ExprPtr>& exprs) {
   return std::ranges::all_of(exprs, [](const auto& e) { return IsNonThrowingScanExpr(*e); });
 }
 
+ExprPtr Both(Op op, ExprPtr left, ExprPtr right) {
+  auto expr = std::make_shared<BoundExpr>(BoundExpr{op, Type::Boolean, left->nullable || right->nullable});
+  expr->left = std::move(left);
+  expr->right = std::move(right);
+  return expr;
+}
+
 // The condition over other columns, where `column` tells the new number of each, or none if it has no such column.
+// A part of the condition that has to go makes it weaker: it still holds for every row for which the whole one does.
 // A condition without any column stays where it is. It says nothing about a key, and an aggregate without keys gives
 // a row also for an input that has none.
 template <class F>
 std::optional<ExprPtr> Over(const ExprPtr& condition, const F& column) {
+  CheckStack();
+  if (condition->op == Op::And || condition->op == Op::Or) {
+    auto left = Over(condition->left, column), right = Over(condition->right, column);
+    if (left && right) return Both(condition->op, std::move(*left), std::move(*right));
+    if (condition->op == Op::Or) return {};
+    return left ? std::move(left) : std::move(right);
+  }
   bool any = false, all = true;
   VisitColumnRefs(*condition, [&](size_t c) {
     any = true;
@@ -107,7 +122,30 @@ class Pusher {
  public:
   JoinChild Run(const JoinChild& part) { return Place(part, {}, false); }
 
+  // The same for a part that several readers share, after all of them. A row has to stay if one of them needs it.
+  JoinChild RunShared(const JoinChild& part, const SharedResult* result) {
+    const auto found = wanted_.find(result);
+    if (recursion_ || found == wanted_.end() || !found->second.expr) return Run(part);
+    return Place(part, {{found->second.expr, false}}, false);
+  }
+
  private:
+  // The rows of a shared part that its readers want so far, or null if one of them wants all.
+  struct Wanted { ExprPtr expr; int parts; };
+
+  void AddReader(const SharedResult* result, const Conditions& conditions) {
+    // With more of them, each row takes longer to test, and hardly any row is of no use to all.
+    constexpr int kMostParts = 8;
+    ExprPtr mine;
+    for (const auto& condition : conditions) mine = mine ? Both(Op::And, std::move(mine), condition.expr) : condition.expr;
+    const auto [at, first] = wanted_.try_emplace(result, Wanted{mine, 1});
+    auto& [all, parts] = at->second;
+    if (first || !all) return;
+    if (!mine) all = nullptr;
+    else if (BoundExprEqual(all, mine)) return;
+    else all = ++parts > kMostParts ? nullptr : Both(Op::Or, std::move(all), std::move(mine));
+  }
+
   // Every row that a condition drops may be left out of this part. Nothing in the part that such a row could
   // make fail may be skipped, so that a query fails with and without the copies.
   JoinChild Place(const JoinChild& part, Conditions conditions, bool below_join) {
@@ -184,6 +222,8 @@ class Pusher {
   }
 
   TreePtr<Input> PlaceInInput(const TreePtr<Input>& input, const Conditions& conditions) {
+    if (input->shared) AddReader(input->shared.get(), conditions);
+    if (input->iterate) recursion_ = true;
     if (!input->join && !input->set_op) return input;
     // Readers that compute a part again, each for itself, have it as one input here.
     const auto known = conditions.empty() ? done_.find(input.get()) : done_.end();
@@ -289,6 +329,8 @@ class Pusher {
   static bool Same(const JoinChild& a, const JoinChild& b) { return a.input == b.input && a.plan == b.plan; }
 
   std::unordered_map<const Input*, std::pair<TreePtr<Input>, TreePtr<Input>>> done_;
+  std::unordered_map<const SharedResult*, Wanted> wanted_;
+  bool recursion_ = false;  // Its rounds can read any shared part, and nobody looks into them here.
 };
 
 bool Tests(const BoundPlan* stage) {
@@ -328,12 +370,14 @@ std::atomic<uint64_t>& RowsWorthFiltering() {
 }
 
 void PushFiltersBelowGroupings(JoinChild& root, std::vector<SharedProducer>& producers) {
+  // The readers of a shared part can have conditions on it.
   if (!GroupsBelowCondition(root, false) &&
-      std::ranges::none_of(producers, [](const auto& p) { return GroupsBelowCondition({p.input, p.plan}, false); })) return;
+      std::ranges::none_of(producers, [](const auto& p) { return GroupsBelowCondition({p.input, p.plan}, true); })) return;
   Pusher pusher;
   root = pusher.Run(root);
-  for (auto& producer : producers) {
-    auto part = pusher.Run({producer.input, producer.plan});
+  // A part comes before those that read it.
+  for (auto& producer : std::views::reverse(producers)) {
+    auto part = pusher.RunShared({producer.input, producer.plan}, producer.result.get());
     producer.input = std::move(part.input);
     producer.plan = std::move(part.plan);
   }
