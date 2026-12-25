@@ -3,10 +3,13 @@
 #include "file_metadata.h"
 #include "arrow_schema.h"
 #include "compact_reader.h"
+#include "constant_column.h"
+#include "hidden_rows.h"
 #include "integer.h"
 #include "kernels_ext.h"
 #include "file.h"
 #include "scan_predicate.h"
+#include "table_columns.h"
 #include "runtime_filter.h"
 #include "utf8_check.h"
 #include "quixote/error.h"
@@ -475,6 +478,22 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
 }
 }
 
+void WidenNumbers(Type wide, std::span<const std::byte> from, std::byte* to) {
+  const auto widen = [&]<class Narrow, class Wide>(Narrow, Wide) {
+    const auto* in = from.data();
+    const auto count = from.size() / sizeof(Narrow);
+    for (size_t i = 0; i < count; ++i) {
+      Narrow value;
+      std::memcpy(&value, in + i * sizeof(Narrow), sizeof(Narrow));
+      const Wide number = value;
+      std::memcpy(to + i * sizeof(Wide), &number, sizeof(Wide));
+    }
+  };
+  if (wide.is_floating()) widen(float{}, double{});
+  else if (wide.is_unsigned_integer()) widen(uint32_t{}, uint64_t{});
+  else widen(int32_t{}, int64_t{});
+}
+
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding) {
   if (!stats.lower || !stats.upper || stats.lower->size() != encoding.bytes ||
       stats.upper->size() != encoding.bytes) return {};
@@ -617,12 +636,18 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
 
 namespace {
 struct FilterIndex {
-  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), stats(resource) {}
+  explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), wide(resource), stats(resource) {}
   WireBytes bytes; // owns the strings referenced by stats
+  std::pmr::vector<int64_t> wide; // or these numbers, if the file has narrower ones
   std::pmr::vector<PageStats> stats;
   size_t page = 0;
   PageStats segment; // Bounds and null counts for the current row interval.
 };
+
+std::string_view WideBound(Type type, std::string_view bound, int64_t& to) {
+  WidenNumbers(type, std::as_bytes(std::span(bound)), reinterpret_cast<std::byte*>(&to));
+  return {reinterpret_cast<const char*>(&to), sizeof(to)};
+}
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
                 ValueEncoding encoding, std::span<const PageLocation> pages, FilterIndex& dest) {
@@ -662,6 +687,8 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
     return true;
   });
   if (!valid || (fields & 30) != 30) return false;
+  const size_t width = encoding.stored ? encoding.stored : encoding.bytes;
+  if (encoding.stored) dest.wide.resize(2 * pages.size());
   for (size_t i = 0; i < pages.size(); ++i) {
     auto& s = dest.stats[i];
     if (s.null_count > pages[i].rows ||
@@ -673,7 +700,11 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
     } else if (type.has_byte_offsets()) {
       if (*s.lower > *s.upper) return false;
     } else {
-      if (s.lower->size() != encoding.bytes || s.upper->size() != encoding.bytes) return false;
+      if (s.lower->size() != width || s.upper->size() != width) return false;
+      if (encoding.stored) {
+        s.lower = WideBound(type, *s.lower, dest.wide[2 * i]);
+        s.upper = WideBound(type, *s.upper, dest.wide[2 * i + 1]);
+      }
       if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
                                     *s.lower > *s.upper)) return false;
     }
@@ -688,7 +719,8 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
 void SelectPages(const File& file, const FileLayout& layout, const RowGroup& group,
                  std::span<const size_t> selected, size_t eager,
                  std::span<const std::shared_ptr<const BoundExpr>> predicates,
-                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit) {
+                 std::span<const ScanKeyFilter> keys, PageSelection& out, int64_t begin, int64_t limit,
+                 const HiddenRows* hidden) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
   filters.reserve(eager);
@@ -748,7 +780,8 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
       if (low <= high && !key.filter->MayMatchRange(low, high)) match = false;
     }
-    if (static_match && !match) runtime_pruned += rows;
+    if (static_match && !match)
+      runtime_pruned += rows - (hidden ? hidden->Count(group.ordinal + start, group.ordinal + end) : 0);
     if (match) {
       if (!out.ranges.empty() && out.ranges.back().second == start) out.ranges.back().second = end;
       else out.ranges.emplace_back(start, end);
@@ -958,13 +991,15 @@ WireNode ReadNode(std::span<const format::SchemaElement> schema, size_t& index,
   return node;
 }
 
+// Adds the ID of the field and of those inside it to `ids`, depth first, or -1 for one that has none.
 Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector<ValueEncoding>& encodings,
-                   bool repeated_element = false) {
+                   std::vector<int32_t>& ids, bool repeated_element = false) {
   const auto& f = node.field;
   const bool nullable = f.repetition_type == format::FieldRepetitionType::OPTIONAL;
   const auto repeated = format::FieldRepetitionType::REPEATED;
+  ids.push_back(f.__isset.field_id && f.field_id >= 0 ? f.field_id : -1);
   if (f.repetition_type == repeated && !repeated_element) {
-    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, true);
+    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, ids, true);
     return {f.name, Type::List(std::move(item)), false};
   }
   const bool list = f.logicalType.__isset.LIST || (f.__isset.converted_type && f.converted_type == format::ConvertedType::LIST);
@@ -978,8 +1013,8 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
     if (map) {
       if (wrapper.children.size() != 2 || wrapper.children[0].field.repetition_type != format::FieldRepetitionType::REQUIRED ||
           wrapper.children[1].field.repetition_type == repeated) Invalid("invalid Parquet map entries");
-      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings);
-      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings);
+      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings, ids);
+      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings, ids);
       if (item_hint && item_hint->Child(0)) key.name = item_hint->Child(0)->name;
       if (item_hint && item_hint->Child(1)) value.name = item_hint->Child(1)->name;
       return {f.name, Type::Map(std::move(key), std::move(value), hint && hint->sorted), nullable};
@@ -988,8 +1023,8 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
     const bool wrapped = wrapper.children.size() == 1 && wrapper.children[0].field.repetition_type != repeated &&
                          wrapper.field.name != "array" &&
                          wrapper.field.name != f.name + "_tuple";
-    auto item = wrapped ? ResolveField(wrapper.children[0], item_hint, encodings)
-                        : ResolveField(wrapper, item_hint, encodings, true);
+    auto item = wrapped ? ResolveField(wrapper.children[0], item_hint, encodings, ids)
+                        : ResolveField(wrapper, item_hint, encodings, ids, true);
     if (item_hint) item.name = item_hint->name;
     return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) :
                                                                Type::List(std::move(item)), nullable};
@@ -997,7 +1032,7 @@ Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector
   if (!node.children.empty()) {
     std::vector<Field> fields;
     for (size_t i = 0; i < node.children.size(); ++i)
-      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings));
+      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings, ids));
     return {f.name, Type::Struct(std::move(fields)), nullable};
   }
   ValueEncoding encoding{};
@@ -1023,8 +1058,51 @@ struct LeafPlan {
   std::vector<bool> whole;
 };
 
+// The places of the columns of a table among the fields of a file, or `absent` for one that the file surely
+// does not have.
+constexpr size_t absent = SIZE_MAX;
+std::vector<size_t> FindColumns(const LeafPlan& plan, const TableColumns& table) {
+  const auto missing = [](const ParquetColumn& column, const std::string& what) {
+    throw EngineError(ErrorCode::Invalid, "no column '" + column.name + "' of the table: " + what);
+  };
+  std::vector<size_t> found;
+  if (!table.by_id()) {
+    for (const auto& column : table.columns()) {
+      const auto root = plan.positions.find(column.name);
+      found.push_back(root == plan.positions.end() ? absent : root->second);
+    }
+    return found;
+  }
+  // The IDs of all fields, and the place of those that are not inside another one.
+  std::unordered_map<int32_t, std::optional<size_t>> ids;
+  bool unnamed = false;
+  const auto add = [&](auto&& self, const WireNode& node, std::optional<size_t> root) -> void {
+    CheckStack();
+    if (!node.field.__isset.field_id || node.field.field_id < 0) unnamed |= root.has_value();
+    else if (!ids.emplace(node.field.field_id, root).second)
+      throw EngineError(ErrorCode::Invalid, "two fields have the field ID " + std::to_string(node.field.field_id));
+    for (const auto& child : node.children) self(self, child, {});
+  };
+  for (size_t i = 0; i < plan.roots.size(); ++i) add(add, plan.roots[i], i);
+  for (const auto& column : table.columns()) {
+    const auto id = column.field_ids.front();
+    const auto field = ids.find(id);
+    if (field != ids.end() && field->second) {
+      found.push_back(*field->second);
+      continue;
+    }
+    const auto text = std::to_string(id);
+    if (field != ids.end()) missing(column, "its field ID " + text + " is that of a field inside another one");
+    if (ids.empty()) missing(column, "the file has no field IDs");
+    // One of these could be the column.
+    if (unnamed) missing(column, "no field has the ID " + text + ", and some have none");
+    found.push_back(absent);
+  }
+  return found;
+}
+
 std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema,
-    const std::optional<std::vector<std::string>>& columns, bool require_all) {
+    const std::optional<std::vector<std::string>>& columns, bool require_all, const TableColumns* table) {
   auto plan = std::make_unique<LeafPlan>();
   plan->schema = std::move(schema);
   if (plan->schema.empty()) Invalid("missing Parquet schema");
@@ -1042,7 +1120,9 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   }
   if (pos != plan->schema.size()) Invalid("Parquet schema child count disagrees");
   std::vector<bool> included(plan->roots.size());
-  if (columns) {
+  if (table) {
+    plan->selected = FindColumns(*plan, *table);
+  } else if (columns) {
     plan->selected.reserve(columns->size());
     for (const auto& name : *columns) {
       const auto found = plan->positions.find(name);
@@ -1063,6 +1143,7 @@ std::unique_ptr<LeafPlan> MakeLeafPlan(std::vector<format::SchemaElement> schema
   }
   plan->slots.assign(plan->leaves.size(), SIZE_MAX);
   for (auto index : plan->selected) {
+    if (index == absent) continue;
     const auto end = index + 1 < plan->roots.size() ? plan->roots[index + 1].first_leaf : plan->leaves.size();
     for (auto leaf = plan->roots[index].first_leaf; leaf < end; ++leaf) plan->slots[leaf] = plan->slot_count++;
   }
@@ -1518,9 +1599,62 @@ struct FooterSchema {
   }
 };
 
+// Whether each value of a file is one of the wider type of the table, without a decision about it. A date has no time
+// of day, and an integer has no scale, so these are no timestamps and decimals. For numbers that take four bytes in
+// the file and eight in the table, `encoding` says so then.
+bool IsWider(const Type& want, const Type& type, ValueEncoding& encoding) {
+  if (type.id() == TypeId::Decimal128) return want.id() == type.id() && want.scale() == type.scale() && want.precision() > type.precision();
+  const bool integers = type.integer_bits() && want.integer_bits() > type.integer_bits() &&
+                        type.is_unsigned_integer() == want.is_unsigned_integer();
+  if (!integers && !(type == Type::Float32 && want == Type::Float64)) return false;
+  if (!integers || want.integer_bits() == 64) encoding = {8, false, 4};
+  return true;
+}
+
+// Fails unless a file holds a column as the table has it, or with a narrower type. A file can give the items of a
+// list and the keys and values of a map any name, and it has no metadata for the fields inside a column.
+class ColumnCheck {
+ public:
+  // `encodings` are those of the leaves.
+  ColumnCheck(const ParquetColumn& column, const std::vector<int32_t>& ids, std::vector<ValueEncoding>& encodings)
+      : want_ids_(column.field_ids), ids_(ids), encodings_(encodings) {}
+  // The paths lead to the two fields. `next_` counts the fields depth first, as the lists of IDs do.
+  void Compare(const Field& want, const Field& field, const std::string& path, const std::string& path_in_file) {
+    CheckStack();
+    const auto at = next_++;
+    const auto fail = [&](const std::string& table, const std::string& file) {
+      throw EngineError(ErrorCode::Invalid, std::string(at ? "the field" : "the column") + " '" + path + "' of the table " + table +
+                                                ", and the field '" + path_in_file + "' " + file);
+    };
+    if (!want_ids_.empty() && ids_[at] != want_ids_[at])
+      fail("has the field ID " + std::to_string(want_ids_[at]), ids_[at] < 0 ? "has none" : "has " + std::to_string(ids_[at]));
+    // For a whole column, the scan takes what the files say. See ParquetScanOptions.
+    if (at && want.nullable != field.nullable) fail(want.nullable ? "is nullable" : "is not nullable", want.nullable ? "is not" : "is");
+    const auto wants = FieldsInside(want.type), has = FieldsInside(field.type);
+    const auto name = [](const Field* child) { return std::string_view(child->name); };
+    if (wants.empty() && has.empty()) {
+      if (want.type != field.type && !IsWider(want.type, field.type, encodings_[leaf_]))
+        fail("is " + want.type.ToString(), "is " + field.type.ToString());
+      ++leaf_;
+      return;
+    }
+    if (want.type.id() != field.type.id() ||
+        (want.type.id() == TypeId::kStruct && !std::ranges::equal(wants, has, {}, name, name)))
+      fail("is " + want.type.ToString(), "is " + field.type.ToString());
+    for (size_t i = 0; i < wants.size(); ++i)
+      Compare(*wants[i], *has[i], path + "." + wants[i]->name, path_in_file + "." + has[i]->name);
+  }
+
+ private:
+  const std::vector<int32_t>& want_ids_;
+  const std::vector<int32_t>& ids_;
+  std::vector<ValueEncoding>& encodings_;
+  size_t next_ = 0, leaf_ = 0;
+};
+
 GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
     const std::optional<std::vector<std::string>>& columns, bool require_all, FooterSchema& schema,
-    const Share& share) {
+    const Share& share, const TableColumns* table) {
   // Row groups are field 4 of FileMetaData and nearly all of a large footer.
   // The generated reader parses the footer with an empty row group list in
   // their place, and the row groups are decoded in place against the schema
@@ -1558,7 +1692,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
           head.push_back(CompactReader::Stop);
           auto parsed = ParseFileMetaData(head.data(), head.size());
           CheckVersion(parsed);
-          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all);
+          plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table);
           groups = ReadList(in, begin, *plan, share);
           groups_end = in.position();
           continue;
@@ -1604,7 +1738,7 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   if (parsed.__isset.encryption_algorithm) Unsupported("encrypted Parquet is unsupported");
   const bool ascending = plan != nullptr;
   if (!plan) {
-    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all);
+    plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all, table);
     CompactReader in(groups_begin, groups_end);
     groups = ReadList(in, begin, *plan, share);
     if (in.remaining()) Invalid("invalid Parquet row group metadata");
@@ -1614,17 +1748,34 @@ GroupList DecodeFooter(const uint8_t* begin, const uint8_t* end,
   const auto& leaves = plan->leaves;
   const auto& selected = plan->selected;
   std::vector<ArrowFieldHint> hints;
-  for (const auto& kv : parsed.key_value_metadata)
+  if (!table) for (const auto& kv : parsed.key_value_metadata)
     if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
   std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
   for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
   auto sources = std::make_shared<FooterColumns::Sources>();
   sources->reserve(selected.size());
   for (auto index : selected) {
+    if (index == absent) {
+      const auto& column = table->columns()[result.schema.fields.size()];
+      sources->emplace_back(column.type);
+      result.schema.fields.push_back({column.name, column.type});
+      result.encodings.emplace_back();  // Each file can have another value.
+      result.leaves.emplace_back();
+      continue;
+    }
     const auto hint = hints_by_name.find(roots[index].field.name);
     std::vector<ValueEncoding> encodings;
-    auto field = ResolveField(roots[index], hint == hints_by_name.end() ? nullptr : hint->second, encodings);
+    std::vector<int32_t> ids;
+    const auto column = result.schema.fields.size();
+    auto field = ResolveField(roots[index], table ? &table->hint(column) : hint == hints_by_name.end() ? nullptr : hint->second,
+                              encodings, ids);
+    if (table) {
+      const auto& wanted = table->columns()[column];
+      ColumnCheck(wanted, ids, encodings).Compare({wanted.name, wanted.type}, field, wanted.name, field.name);
+      field.type = wanted.type;
+    }
     auto& source = sources->emplace_back(field.type);
+    if (!field.type.is_nested()) source.stored = encodings.front().stored;
     result.schema.fields.push_back(field);
     result.encodings.push_back(encodings.front());
     auto& nested = result.leaves.emplace_back();
@@ -1718,8 +1869,19 @@ void ReadStatistics(const Chunk& chunk, int64_t rows, Type type, bool type_order
 }
 
 FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& schema, int64_t file_rows,
-                      const std::shared_ptr<MemoryLedger>& ledger) {
+                      const std::shared_ptr<MemoryLedger>& ledger, const TableColumns* table, const TableFile* file) {
   FileMetadata result{schema.layout, {}, footer.length};
+  FooterColumns::Constants constants;
+  if (table) {
+    const auto has = [&](size_t c) { return !(*schema.sources)[c].leaves.empty(); };
+    static const std::map<std::string, Value> none;
+    constants = table->Values(has, file ? *file->values : none);
+    for (size_t c = 0; c < constants.size(); ++c) {
+      if (!constants[c]) continue;
+      result.schema.fields[c].nullable = constants[c]->null();
+      result.encodings[c] = constants[c]->encoding();
+    }
+  }
   result.footer_start = footer.start;
   int64_t rows = 0;
   result.groups.reserve(decoded.rows.size());
@@ -1732,7 +1894,7 @@ FileMetadata Assemble(Footer footer, GroupList decoded, const FooterSchema& sche
   }
   if (rows != file_rows) Invalid("Parquet row counts disagree");
   result.columns = std::make_shared<const FooterColumns>(std::move(footer.bytes), footer.length, schema.sources,
-      std::move(decoded.rows), std::move(decoded.positions), ledger);
+      std::move(decoded.rows), std::move(decoded.positions), std::move(constants), ledger);
   for (auto& group : result.groups) group.footer = result.columns.get();
   return result;
 }
@@ -1771,17 +1933,31 @@ Footer FooterReader::Read(const File& file) {
 }
 
 std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::optional<std::vector<std::string>> columns,
-                                        const std::shared_ptr<MemoryLedger>& ledger, const Share& share) {
-  const bool require_all = !columns;
+                                        const std::shared_ptr<MemoryLedger>& ledger, const Share& share,
+                                        const TableColumns* table, std::span<const TableFile> table_files) {
+  const bool require_all = !columns && !table;
+  // Of the file that comes next.
+  const auto file_of = [&](size_t f) { return f < table_files.size() ? &table_files[f] : nullptr; };
+  const auto named = [&](size_t f, const auto& decode) {
+    try { return decode(); }
+    catch (const EngineError& error) {
+      const auto* file = file_of(f);
+      if (!file || file->name.empty()) throw;
+      throw EngineError(error.code(), std::string(error.what()) + " (Parquet file '" + std::string(file->name) + "')");
+    }
+  };
   std::vector<FileMetadata> files;
   files.reserve(footers.size());
   auto most = footers.size();
   while (files.size() < footers.size()) {
     auto& footer = footers[files.size()];
     FooterSchema schema;
-    auto groups = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share);
-    files.push_back(Assemble(std::move(footer), std::move(groups), schema, schema.rows, ledger));
-    if (!columns) {
+    files.push_back(named(files.size(), [&] {
+      auto decoded = DecodeFooter(footer.bytes.get(), footer.bytes.get() + footer.length, columns, require_all, schema, share, table);
+      return Assemble(std::move(footer), std::move(decoded), schema, schema.rows, ledger, table, file_of(files.size()));
+    }));
+    GroupList groups;
+    if (!columns && !table) {
       columns.emplace();
       for (const auto& field : files.front().schema.fields) columns->push_back(field.name);
     }
@@ -1806,7 +1982,9 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
       } catch (const EngineError&) { break; }
       // Fields between the row groups and the matching suffix may replace the schema.
       if (in.remaining() != schema.suffix) break;
-      files.push_back(Assemble(std::move(next), std::move(groups), schema, rows[i], ledger));
+      files.push_back(named(files.size(), [&] {
+        return Assemble(std::move(next), std::move(groups), schema, rows[i], ledger, table, file_of(files.size()));
+      }));
     }
     most = 2 * (files.size() - together) + 1;
   }
@@ -1815,12 +1993,29 @@ std::vector<FileMetadata> DecodeFooters(std::vector<Footer> footers, std::option
 
 FooterColumns::FooterColumns(std::shared_ptr<const uint8_t[]> footer, size_t footer_bytes,
                              std::shared_ptr<const Sources> sources, std::vector<int64_t> rows,
-                             std::vector<uint32_t> positions, std::shared_ptr<MemoryLedger> ledger)
+                             std::vector<uint32_t> positions, Constants constants, std::shared_ptr<MemoryLedger> ledger)
     : footer_(std::move(footer)), footer_bytes_(footer_bytes), sources_(std::move(sources)),
-      rows_(std::move(rows)), positions_(std::move(positions)), slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
+      rows_(std::move(rows)), positions_(std::move(positions)), constants_(std::move(constants)),
+      slots_(rows_.empty() ? 0 : positions_.size() / rows_.size()),
       ledger_(std::move(ledger)), columns_(std::make_unique<std::atomic<const Column*>[]>(sources_->size())) {
+  size_t wide_bytes = 0;
+  for (size_t c = 0; c < sources_->size(); ++c) {
+    const auto& source = (*sources_)[c];
+    if (!source.stored) continue;
+    wide_bounds_.resize(sources_->size());
+    auto& wide = wide_bounds_[c];
+    wide.resize(rows_.size());
+    wide_bytes += wide.capacity() * sizeof(wide[0]);
+    for (size_t group = 0; group < rows_.size(); ++group) {
+      const auto range = ReadStoredRange(source, group);
+      if (range.lower && range.lower->size() == source.stored) WideBound(source.type, *range.lower, wide[group][0]);
+      if (range.upper && range.upper->size() == source.stored) WideBound(source.type, *range.upper, wide[group][1]);
+    }
+  }
   if (ledger_) charge_.emplace(ledger_, footer_bytes_ + rows_.capacity() * sizeof(int64_t) +
-                                            positions_.capacity() * sizeof(uint32_t));
+                                            positions_.capacity() * sizeof(uint32_t) +
+                                            constants_.capacity() * sizeof(constants_[0]) +
+                                            wide_bounds_.capacity() * sizeof(wide_bounds_[0]) + wide_bytes);
 }
 
 bool FooterColumns::IsFooterOf(const File& file) const {
@@ -1850,8 +2045,24 @@ FooterColumns::~FooterColumns() {
 }
 
 ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
+  if (const auto* constant = Constant(c)) return constant->Range(rows_[group]);
   const auto& source = (*sources_)[c];
   if (source.type.is_nested()) return {};
+  auto range = ReadStoredRange(source, group);
+  if (source.stored) {
+    const auto& wide = wide_bounds_[c][group];
+    // A bound of another size says nothing. It must not pass for one that was widened.
+    const auto bound = [&](auto& stored, const int64_t& number) {
+      if (stored && stored->size() == source.stored) stored = {reinterpret_cast<const char*>(&number), sizeof(number)};
+      else stored.reset(), range.exact_bounds = range.extremes = false;
+    };
+    bound(range.lower, wide[0]);
+    bound(range.upper, wide[1]);
+  }
+  return range;
+}
+
+ColumnRange FooterColumns::ReadStoredRange(const Source& source, size_t group) const {
   const auto& leaf = source.leaves.front();
   const auto chunk = GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_});
   auto range = MakeRange(chunk);
@@ -1861,7 +2072,7 @@ ColumnRange FooterColumns::ReadRange(size_t c, size_t group) const {
 
 ColumnIndexes FooterColumns::Indexes(size_t c, size_t group) const {
   const auto& source = (*sources_)[c];
-  if (source.type.is_nested()) return {};
+  if (source.type.is_nested() || Constant(c)) return {};
   const auto& leaf = source.leaves.front();
   return MakeIndexes(GroupDecoder::ReadChunk({Position(group, leaf), footer_.get() + footer_bytes_}), leaf.type_order);
 }
@@ -1874,7 +2085,7 @@ std::vector<ColumnRange> FooterColumns::Nested(size_t c, size_t group) const {
 }
 
 void FooterColumns::Keep(size_t c) const {
-  if (columns_[c].load(std::memory_order_acquire)) return;
+  if (columns_[c].load(std::memory_order_acquire) || Constant(c)) return;
   auto column = std::make_unique<Column>();
   column->ranges.reserve(rows_.size());
   size_t bytes = 0;
