@@ -14,6 +14,7 @@
 #include "kernels_ext.h"
 #include "range_selection.h"
 #include "stack_guard.h"
+#include "temporal.h"
 
 namespace quixote::detail {
 namespace {
@@ -190,6 +191,8 @@ class Side {
     return Combine([&](size_t w) { return failed.words[w] | (too_large.words[w] & valid.words[w]); });
   }
 
+  const Vector& from() const { return from_; }
+
   // Of the rows that were loaded last.
   const Lane* lanes;
 
@@ -229,6 +232,49 @@ void AtLeast(const Type& type, const Lane* a, const Lane* b, uint64_t count, Mas
   compare([](Lane lane) { return lane; });
 }
 
+// How NULLIF compares its arguments in blocks. What it cannot compare so goes row by row.
+enum class SameBy { Lane, Double, Midnight, Row };
+
+SameBy HowToCompare(const Type& a, const Type& b) {
+  if (a.is_floating() || b.is_floating()) return a == b ? SameBy::Lane : SameBy::Double;
+  if (a.id() == TypeId::Decimal128 && b.id() == TypeId::Decimal128) return a.scale() == b.scale() ? SameBy::Lane : SameBy::Row;
+  if (a == b || (a.integer_bits() && b.integer_bits() && a != Type::UInt64 && b != Type::UInt64)) return SameBy::Lane;
+  if ((a == Type::Date32 && b.id() == TypeId::Timestamp) || (a.id() == TypeId::Timestamp && b == Type::Date32)) return SameBy::Midnight;
+  return SameBy::Row;
+}
+
+// The rows where two numbers, or points in time, differ. A NaN is equal to another one.
+template <class Lane>
+void Differ(SameBy by, const Type& a_type, const Vector& left, const Lane* a, const Type& b_type, const Vector& right,
+            const Lane* b, const LaneRows& rows, Mask& mask) {
+  const auto unless = [&](const auto& same) {
+    for (uint64_t i = 0; i < rows.count; ++i) mask[i] = -int64_t{!same(i)};
+  };
+  const auto numbers = [&](const auto& x, const auto& y) { unless([&](uint64_t i) { return (x(i) == y(i)) | ((x(i) != x(i)) & (y(i) != y(i))); }); };
+  if (by == SameBy::Double) {
+    Doubles x, y;
+    LoadDoubles(left, a_type, rows, x);
+    LoadDoubles(right, b_type, rows, y);
+    return numbers([&](uint64_t i) { return x[i]; }, [&](uint64_t i) { return y[i]; });
+  }
+  if constexpr (std::is_same_v<Lane, int64_t>) {
+    if (a_type == Type::Float64)
+      return numbers([&](uint64_t i) { return std::bit_cast<double>(a[i]); }, [&](uint64_t i) { return std::bit_cast<double>(b[i]); });
+    if (a_type == Type::Float32) return numbers([&](uint64_t i) { return Float32Value(a[i]); }, [&](uint64_t i) { return Float32Value(b[i]); });
+    if (by == SameBy::Midnight) {
+      // A day that the timestamps do not reach equals none.
+      const bool day_first = a_type == Type::Date32;
+      const auto *days = day_first ? a : b, *ticks = day_first ? b : a;
+      const auto day = 86'400 * TicksPerSecond((day_first ? b_type : a_type).unit());
+      return unless([&](uint64_t i) {
+        int64_t start;
+        return !__builtin_mul_overflow(days[i], day, &start) & (start == ticks[i]);
+      });
+    }
+  }
+  unless([&](uint64_t i) { return a[i] == b[i]; });
+}
+
 struct Results {
   uint8_t* validity;  // Null if no result can be null.
   uint8_t* errors;    // Null if none can fail.
@@ -240,6 +286,7 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
             Selection selection, Lane* values, Results& results) {
   Mask take;
   Block<Lane> chosen;
+  const auto same_by = expr.op == Op::NullIf ? HowToCompare(expr.left->type, expr.right->type) : SameBy::Lane;
   // Without nulls and errors the lanes of the mask are enough.
   const bool needs_bits = results.validity || results.errors ||
                           (expr.op != Op::IfElse && expr.op != Op::NullIf && (yes.HasNulls() || no.HasNulls()));
@@ -248,7 +295,7 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
     const LaneRows rows{at, std::min<uint64_t>(chosen.size(), total - at), selection ? selection->data() + at : nullptr};
     const auto n = rows.count;
     yes.Load(rows);
-    no.Load(rows);
+    if (same_by != SameBy::Double) no.Load(rows);
     const auto valid_yes = yes.Valid(rows), valid_no = no.Valid(rows);
     RowBits taken, undecided{};  // Undecided by an error in the condition.
     if (expr.op == Op::IfElse) {
@@ -272,13 +319,10 @@ void Choose(const BoundExpr& expr, const Vector& condition, Side<Lane>& yes, Sid
     } else if constexpr (!std::is_same_v<Lane, std::string_view>) {
       // GREATEST and LEAST take a value beside a null, and the first one of two that are equal. NULLIF takes
       // the second side, a null, if both are equal.
-      if (expr.op == Op::Least) AtLeast(expr.type, no.lanes, yes.lanes, n, take);
+      if (expr.op == Op::NullIf)
+        Differ(same_by, expr.left->type, yes.from(), yes.lanes, expr.right->type, no.from(), no.lanes, rows, take);
+      else if (expr.op == Op::Least) AtLeast(expr.type, no.lanes, yes.lanes, n, take);
       else AtLeast(expr.type, yes.lanes, no.lanes, n, take);
-      if (expr.op == Op::NullIf) {
-        Mask reverse;
-        AtLeast(expr.type, no.lanes, yes.lanes, n, reverse);
-        for (uint64_t i = 0; i < n; ++i) take[i] = ~(take[i] & reverse[i]);
-      }
       if (needs_bits) taken = Pack(take, n);
       if (expr.op != Op::NullIf && (yes.HasNulls() || no.HasNulls())) {
         taken = Combine([&](size_t w) { return (taken.words[w] & valid_yes.words[w]) | ~valid_no.words[w]; });
@@ -431,14 +475,10 @@ bool EvaluateChoice(const BoundExpr& expr, const Vector& left, const Vector& rig
   if (text && !decide && expr.op != Op::Coalesce) return false;
   const auto &yes = decide ? right : left, &no = decide ? other : right;
   const auto &yes_type = decide ? expr.right->type : expr.left->type, &no_type = decide ? expr.otherwise->type : expr.right->type;
-  // NULLIF compares numbers of any types. Integers have the same lanes, but for those with 64 bits and no sign.
-  if (null_if && yes_type != no_type && !decimal &&
-      !(yes_type.integer_bits() && no_type.integer_bits() && (yes_type == Type::UInt64) == (no_type == Type::UInt64))) return false;
-  if (null_if && decimal && no_type.id() != TypeId::Decimal128) return false;
-  if (decimal && null_if && (yes_type.scale() != expr.type.scale() || no_type.scale() != expr.type.scale())) return false;
+  if (null_if && HowToCompare(yes_type, no_type) == SameBy::Row) return false;
 
   const auto run = [&]<class Lane>(std::pmr::vector<Lane>& values) {
-    Side<Lane> a(yes, yes_type, expr.type), b(no, no_type, expr.type);
+    Side<Lane> a(yes, yes_type, expr.type), b(no, no_type, null_if ? no_type : expr.type);
     if (text && selection) values.assign(count, Lane{});  // Skipped rows must not keep views into another batch.
     else values.resize(count);
     Results results{};
