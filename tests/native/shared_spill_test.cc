@@ -6,8 +6,10 @@
 #include "spill.h"
 #include "test_platform.h"
 #include "utf8.h"
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <iterator>
 #include <numeric>
 
 using namespace quixote;
@@ -80,16 +82,23 @@ Query Computed(const Session& session) {
 // There is room for some of the rows, or for none. The others stay in memory, which has enough for them here.
 void AFullDiskIsNoError() {
   const Directory directory;
+  auto expected = Range(0, kRows);
+  std::ranges::reverse(expected);
+  std::ranges::copy(Range(1, kRows + 1), std::back_inserter(expected));
   bool nothing = false, everything = false;
   for (uint64_t limit = 20 << 10; limit <= 3 << 20; limit += limit / 2) {
     auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path, limit});
     Session session(runtime, 2 << 20);
-    const auto rows = TwoReaders(Computed(session)).Collect();
-    CHECK(Values(rows, 0) == Range(kRows - 99, kRows));
+    const auto part = Computed(session);
+    auto stream = part.Select({Col("x")}).UnionAll(part.Select({Col("n").Alias("x")})).Stream();
+    std::vector<Cell> values;
+    while (const auto batch = stream.Next())
+      std::ranges::copy(Values(Table::FromBatches(batch->schema(), {*batch})), std::back_inserter(values));
+    CHECK(values == expected);
     const auto stats = runtime->stats();
     CHECK(!stats.working_live_bytes && !stats.spilled_bytes);
     CHECK(stats.peak_spilled_bytes <= limit / 2);  // It leaves half of the room to others.
-    nothing = nothing || stats.total_spilled_bytes < 10'000;  // The sort of the result can write its 99 rows.
+    nothing = nothing || !stats.total_spilled_bytes;
     everything = everything || stats.total_spilled_bytes > kRows * 16;
   }
   CHECK(nothing && everything);
@@ -209,15 +218,15 @@ void RowsOfAHostFunctionCount() {
 }
 
 // A batch takes some memory for itself, however few rows it has. Here that is more than the limit, while the values
-// take 40 kB, or nothing if the readers only count the rows.
+// take 80 kB, or nothing if the readers only count the rows.
 void ManySmallBatches() {
-  constexpr int64_t kBatches = 20'000;
+  constexpr int64_t kBatches = 40'000;
   const Schema flags{{{"flag", Type::Boolean, false}}};
   std::vector<Batch> batches;
   for (int64_t i = 0; i < kBatches; ++i) batches.push_back(FixtureBatch(flags, {{i % 4 == 0}}));
   const Directory directory;
   auto runtime = MakeTestRuntime({4, 2, 64 << 20, directory.path});
-  Session session(runtime, 450 << 10);
+  Session session(runtime, 900 << 10);
   const auto rows = Table::FromBatches(flags, batches);
   const auto part = [&] { return session.FromSource(std::make_shared<BatchesSource>(rows)).Limit(kBatches); };
   const auto counts = [](const Query& a, const Query& b) {
