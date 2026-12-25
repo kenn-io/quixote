@@ -319,6 +319,8 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   parse error, while keeping errors from `x` itself. Inputs accepted by DuckDB's
   looser parsers that Quixote's `CAST` rejects, such as non-zero-padded dates,
   `HH:MM` times, or `'0x10'`/`'1_000'`, return `NULL` under `TRY_CAST`.
+- A whole number that needs more than 64 bits is an exact `DECIMAL` with up to 38
+  digits. Beside a `UBIGINT` column it is a `UBIGINT` if it fits.
 - A quoted literal takes the type of the value beside it: `id = '5'` compares numbers,
   and `coalesce(day, '2024-05-05')` is a date. The same holds in `IN`, `BETWEEN`,
   `CASE`, `VALUES` and arithmetic. If it cannot be converted, the statement fails
