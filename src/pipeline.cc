@@ -1472,7 +1472,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       HoldBack(query, slot, (*held_)[index], std::move(result), slice_ordinal, slice_extent, end_of_group);
       return InvokeResult::Ready;
     }
-    const auto made = texts_ && work ? TakeMade(local.scratch, result, selection.has_value(), texts_->taken[index].cut) : 0;
+    const auto made = texts_ && work ? TakeMade(local.scratch, result, selection.has_value(), texts_->taken[index].Tight()) : 0;
     bool wake_all = false;
     {
       StateLock lock(*this);
@@ -2216,6 +2216,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       bool above_share = false;          // Whether the guess, before the batch was cut, was more than a share.
       bool cut = false;                  // Whether the batch has fewer rows because of it.
       bool single = false;               // Whether even one row is too large, so that the others have to make room.
+      bool Tight() const { return cut || single; }
     };
     std::vector<Taken> taken;  // The last batch of each context.
     void Note(const Taken& batch, double made) {
@@ -2351,10 +2352,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   // The size of the texts that a batch built and of its result. Frees the texts that were built: they are in the
-  // result now. If memory is tight, so that the batch was cut, whoever waits for room needs theirs.
-  uint64_t TakeMade(KernelScratch& scratch, const std::optional<Batch>& result, bool filtered, bool cut) const {
+  // result now. If memory is tight, whoever waits for room needs theirs. Each context would keep a block otherwise.
+  uint64_t TakeMade(KernelScratch& scratch, const std::optional<Batch>& result, bool filtered, bool tight) const {
     // Each slot can keep a block and a text that it was building.
-    const uint64_t most = BuiltText::kLastBlock, keep = cut ? std::min(MakingShare() / (2 * scratch.slots.size() + 1), most) : most;
+    const uint64_t most = BuiltText::kLastBlock, keep = tight ? std::min(MakingShare() / (2 * scratch.slots.size() + 1), most) : most;
     uint64_t made = 0;
     for (auto& slot : scratch.slots) {
       slot.ResetBuilt(keep);

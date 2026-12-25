@@ -126,6 +126,15 @@ def test_a_row_that_is_too_large_for_a_share_runs_alone(runtime):
         run(runtime, "SELECT i, concat(s, s, s, s) AS x FROM t", t=data)
 
 
+def test_threads_do_not_keep_the_memory_of_one_large_row(runtime):
+    """Each batch has one row, so it cannot be cut. 16 threads that each keep what one result needs would fill the limit."""
+    long = lambda i: chr(97 + i % 26) * (1 << 18)
+    data = batches(200, s=long)
+    data = pa.Table.from_batches([batch.slice(i, 1) for batch in data.to_batches() for i in range(batch.num_rows)])
+    got = run(runtime, "SELECT i, length(x) AS n FROM (SELECT i, concat(s, s) AS x FROM t) AS q", t=data)
+    assert rows(got) == [(i, 1 << 19) for i in range(200)]
+
+
 def test_no_row_starts_beside_one_that_needs_the_memory(runtime):
     """Every 100th row needs 6 of 8 MiB. The rows around it are as many as the other threads can take."""
     long = lambda i: chr(97 + i % 26) * (3 << 19 if i % 100 == 50 else LETTERS)
