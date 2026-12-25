@@ -58,17 +58,21 @@ struct WriteRequest {
 };
 
 // Takes the rows of one statement and stages them, so that nobody sees them before CatalogTransaction::Commit().
-// Quixote makes one call at a time, without a lock of its own. Calls may wait. An exception ends the statement and
-// reaches its caller unchanged.
+// All calls come on the thread that runs the statement, one at a time and without a lock of Quixote. They may wait.
+// An exception ends the statement and reaches its caller unchanged.
 class QUIXOTE_EXPORT TableWriter {
  public:
   virtual ~TableWriter() = default;
-  // `rows` has at least one row. The reference is valid during the call. A copy of the batch keeps its memory, which
-  // then counts toward the limit of the runtime. The query still reads its tables, and fills one more batch
-  // meanwhile. So do not wait for something that one of its sources holds. To collect another query of the same runtime
-  // is an error in here, because there may be no memory for both.
+  // `rows` has at least one row. The reference is valid during the call. A copy of the batch keeps its memory. This
+  // does not stop the statement, whatever the limits are. But another query, such as one in Commit(), fails at its
+  // start if the runtime has too little room beside what is kept.
+  // The query still reads its tables, and fills one more batch meanwhile. So do not wait for something that one of its
+  // sources holds. To collect another query of the same runtime is an error in here, because there may be no memory
+  // for both.
   virtual void Insert(const Batch& rows);
-  // All rows have come, or there were none. The query has ended without an error.
+  // All rows have come, or there were none, and the query has ended without an error. When this returns, everything
+  // has to be staged, also rows that the writer has collected. An exception from here still rolls back. One from
+  // CatalogTransaction::Commit() does not.
   virtual void Finish() = 0;
   // Comes instead of Finish() if the statement fails or is cancelled. After Finish() was called, it does not come.
   virtual void Abandon() noexcept = 0;
@@ -81,7 +85,7 @@ struct WriteTarget {
   // Columns that the host fills if a statement does not name them, as numbers in `schema`. To leave out one that is
   // not nullable is an error unless it is listed here.
   std::vector<std::size_t> columns_with_default = {};
-  // Called once, before the query of the statement reads anything. Without it, the table is read-only.
+  // Called when the statement runs, once, before its query reads anything. Without it, the table is read-only.
   std::function<std::shared_ptr<TableWriter>(const WriteRequest& request)> open;
 };
 

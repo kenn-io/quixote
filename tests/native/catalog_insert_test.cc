@@ -429,18 +429,30 @@ void TheFirstErrorCounts() {
     CHECK(Fails<StoreError>([&] { f.Run("INSERT INTO store.s.t SELECT x, x FROM feed"); }) == "full");
     CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "open 0 1", "insert 2", "abandon", "rollback"}));
   }
-  // The LIMIT has all its rows, and the host has taken them, when the source fails behind it.
+  // The LIMIT has all its rows, and the host has taken them, when the source fails behind it. No row gets to the LIMIT
+  // before the source is asked for more, because then nobody might ask it again, and nothing would fail.
   {
     Fixture f;
-    std::latch stop(1), taken(1);
+    std::latch asked(1), stop(1), taken(1);
+    struct Wait : FunctionEvaluator {
+      explicit Wait(std::latch& latch) : latch(latch) {}
+      Batch Evaluate(const Batch& arguments) override {
+        latch.wait();
+        return arguments;
+      }
+      void RequestCancel() noexcept override {}
+      std::latch& latch;
+    };
+    f.session.RegisterFunction("acme_wait", {Type::Int64}, Type::Int64, [&] { return std::make_shared<Wait>(asked); });
     f.AddFeed([&](int call) -> std::optional<Batch> {
       if (call == 0) return Fixture::Rows({1, 2});
+      asked.count_down();
       stop.wait();
       taken.wait();
       throw SourceError("behind the limit");
     }, [&] { stop.count_down(); });
     f.store->on_call = [&](const std::string& call, const CancelToken&) { if (call.starts_with("insert")) taken.count_down(); };
-    CHECK(Fails<SourceError>([&] { f.Run("INSERT INTO store.s.t SELECT x, x FROM feed LIMIT 1"); }) == "behind the limit");
+    CHECK(Fails<SourceError>([&] { f.Run("INSERT INTO store.s.t SELECT acme_wait(x), x FROM feed LIMIT 1"); }) == "behind the limit");
     CHECK(f.store->TakeCalls() == (Calls{"begin", "target s.t", "open 0 1", "insert 1", "abandon", "rollback"}));
   }
   // Somebody cancels while the host cleans up after its own error.

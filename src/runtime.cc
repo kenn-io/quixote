@@ -111,9 +111,9 @@ struct RuntimeState : MemoryObserver {
 
   bool OnWorker() const noexcept { return (cpu && cpu->IsWorker()) || (io && io->IsWorker()); }
 
-  // This thread runs the body of a task, a cancel hook or the cleanup of a query, or code of the host that takes
-  // the rows of a query (`takes_rows`). The runtime pumps when that is over. Code of the host can run in there, on a worker or on a thread that called the runtime.
-  // A TBB worker can run one task inside another.
+  // This thread runs the body of a task, a cancel hook or the cleanup of a query, or code of the host that takes the
+  // rows of a query (`takes_rows`). The runtime pumps when that is over. Code of the host can run in there, on a worker
+  // or on a thread that called the runtime. A TBB worker can run one task inside another.
   class Frame {
    public:
     explicit Frame(const RuntimeState& runtime, bool cpu_task = false, bool takes_rows = false) noexcept

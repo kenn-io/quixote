@@ -321,8 +321,12 @@ The program prints `copied=2` and `refused, orders=4`.
   leave out such a column is an error, unless you list it in `columns_with_default` and fill
   it yourself. Fields inside of lists, maps and structs should be nullable in `schema`: a
   required one only takes rows from a column that has it too.
+- **Staging.** When `Finish` returns, all rows have to be staged, also those that your writer
+  has collected. An error in `Finish` still rolls back, and one in `Commit` does not.
 - **Memory.** The input can be larger than memory, because the query waits while you are in
-  `Insert`. If you keep a batch, its memory counts toward the limit of the runtime.
+  `Insert`. If you keep batches, their memory counts as held by you. This does not stop the
+  statement, so limit it yourself. But another query, such as one that you run in `Commit`,
+  fails at its start if the runtime has too little room beside them.
 - **Small batches.** Batches come as the query makes them, and one can have a single row. If
   each of your calls to a server or each file has a cost, collect rows first.
 - **What `Insert` must not do.** The query is still running and keeps its memory. So
