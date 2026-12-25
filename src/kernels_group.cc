@@ -260,9 +260,9 @@ void AppendGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const
     groups.ObserveSample(runs, sampled_runs, std::span(added).first(std::min(texts, added.size())));
   }
 }
-// The group of each row, in the first of `work.ids`.
-void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
-             uint64_t count, Selection selection, GroupState& groups) {
+// Looks up the group of each row, in the first of `work.ids`.
+void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
+            uint64_t count, Selection selection, GroupState& groups) {
   const auto rows = selection ? selection->size() : count;
   const auto keys = plan.keys.size();
   auto& work = groups.scratch;
@@ -273,7 +273,7 @@ void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colu
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
-  } else if (keys == 2 && (work.byte_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
+  } else if (keys == 2 && (work.fast_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
                                           groups.MapBytePairs(input, begin, count, selection))) {
     // The two key bytes identify an exact tuple in the batch cache.
   } else if (groups.MapFixedKeys(input, begin, count, selection)) {
@@ -351,6 +351,22 @@ void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colu
   if (observe) groups.ObserveLookups(std::span(work.ids).first(rows), groups_before, strings_before);
 }
 
+// One integer column is looked up about as fast as anything else can be done with it.
+bool OneInteger(const BoundPlan& plan) {
+  const auto& key = *plan.keys.front();
+  return plan.keys.size() == 1 && key.op == Op::Column &&
+      (key.type == Type::Int32 || key.type == Type::Int64 || key.type == Type::Date32);
+}
+
+// The group of each row, in the first of `work.ids`.
+void MapRows(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, uint64_t begin,
+             uint64_t count, Selection selection, GroupState& groups) {
+  if (OneInteger(plan) || groups.Appending() ||
+      !MapSmallKeys(scratch, plan, input, begin, count, selection, groups, LookUp))
+    return LookUp(scratch, plan, input, begin, count, selection, groups);
+  groups.scratch.fast_pairs = true;
+}
+
 // The rows of a batch that start a run, as bits. A search that needs no memory of the query cannot make one fail.
 constexpr size_t kMostRunRows = 32'768, kRunTile = 1024;
 using RunStarts = std::array<uint64_t, kMostRunRows / 64>;
@@ -362,12 +378,8 @@ size_t FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
                 uint64_t count, Selection selection, GroupState& groups, RunStarts& starts) try {
   auto& work = groups.scratch;
   const size_t rows = selection ? selection->size() : count;
-  // One integer column is looked up about as fast as neighbors are compared.
-  const auto& key = *plan.keys.front();
-  const bool integers = plan.keys.size() == 1 && key.op == Op::Column &&
-      (key.type == Type::Int32 || key.type == Type::Int64 || key.type == Type::Date32);
-  const bool byte_pairs = plan.keys.size() == 2 && work.byte_pairs;
-  if (rows < 64 || rows > kMostRunRows || integers || byte_pairs || groups.Appending() || !work.run_gauge.Look()) return 0;
+  const bool fast_pairs = plan.keys.size() == 2 && work.fast_pairs;
+  if (rows < 64 || rows > kMostRunRows || OneInteger(plan) || fast_pairs || groups.Appending() || !work.run_gauge.Look()) return 0;
   alignas(uint64_t) std::array<uint8_t, kRunTile> changed;
   size_t runs = 0;
   for (size_t first = 0; first < rows; first += kRunTile) {

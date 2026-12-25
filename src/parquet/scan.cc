@@ -428,7 +428,6 @@ class State final : public ScanState {
   bool OutputsLength(size_t slot) const { return !lengths_.empty() && lengths_[slot]; }
   // Slots whose output can have the numbers of dictionary entries. Empty if there are none.
   std::pmr::vector<bool> coded_ = std::pmr::vector<bool>(&resource_);
-  bool single_bytes_as_text_ = false;
   bool OutputsCoded(size_t slot) const { return !coded_.empty() && coded_[slot]; }
   // An output that no filter has read, with all rows or a selection.
   Column ReadColumn(Context&, size_t slot, uint32_t rows, std::optional<std::span<const uint32_t>> selection);
@@ -1118,7 +1117,6 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   }
   if (!projection.coded_text.empty()) {
     coded_.resize(selected_.size());
-    single_bytes_as_text_ = projection.single_bytes_as_text;
     for (size_t i = 0; i < projection.outputs.size(); ++i)
       if (std::ranges::find(projection.coded_text, projection.outputs[i]) != projection.coded_text.end())
         coded_[output_columns_[i]] = true;
@@ -1880,7 +1878,7 @@ ScanResult State::ReadNext(QueryState& query, std::size_t index, uint64_t max_ro
       const bool decoded_filter = work.filter_plan && slot < eager_columns_ &&
           (HasEntryFilter(slot) || column_terms_.empty() || column_terms_[slot].empty());
       if (OutputsLength(slot) && !decoded_filter) context.columns.back().reader.ProjectLengths();
-      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin, single_bytes_as_text_);
+      if (OutputsCoded(slot)) context.columns.back().reader.AllowCoded(context.end - context.begin);
       if (work.filter_plan && slot < eager_columns_ && HasEntryFilter(slot)) {
         // During a pause the column reads as text, its own terms included.
         if (!context.entry_pauses[slot].groups) {

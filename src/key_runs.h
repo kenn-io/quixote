@@ -24,9 +24,10 @@ class RunGauge {
       Miss();
       return false;
     }
-    wait_ = backoff_ = 0;
+    Hit();
     return true;
   }
+  void Hit() { wait_ = backoff_ = 0; }
   void Miss() { wait_ = backoff_ = std::clamp<uint32_t>(2 * backoff_, 1, most_); }
 
  private:
