@@ -770,12 +770,16 @@ class ColumnEncoder {
       if (error.code() != ErrorCode::ResourceLimit) throw;
       dictionary_.reset();
       more = false;
-      Bytes(raw_.get_allocator()).swap(raw_);
-      Release();
     }
     if (more) return false;
-    // Not only cleared: with a small limit, the pages need this memory now.
-    if (!dictionary_) std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_);
+    // Not only cleared: with a small limit, the pages need this memory now. And how large a buffer gets when it grows
+    // depends on what it held before, and on the standard library. So the pages begin as if nothing had been compared.
+    Bytes(raw_.get_allocator()).swap(raw_);
+    Bytes(encoded_.get_allocator()).swap(encoded_);
+    if (!dictionary_) {
+      std::pmr::vector<uint32_t>(numbers_.get_allocator()).swap(numbers_);
+      compressor_.Release();
+    }
     column_rows_ = slice_index_ = slice_offset_ = 0;
     return true;
   }
@@ -864,7 +868,10 @@ class ColumnEncoder {
   // What a page costs its readers: the bytes in the file, and a little for each byte that they have to unpack. So a few
   // bytes less in the file do not outweigh many more to read, as with two short texts that take turns.
   static double PageCost(size_t compressed, size_t unpacked) { return compressed + unpacked / 32.0; }
-  double PageCost(const Bytes& page, ParquetCompression compression) { return PageCost(CompressedSize(page, compression), page.size()); }
+  double PageCost(const Bytes& page, ParquetCompression compression) {
+    Bytes trial(page.get_allocator());
+    return PageCost(CompressedSize(page, compression, trial), page.size());
+  }
 
   // Writes the page of the dictionary if the column is better off with it. The numbers and the best other encoding are
   // compared after compression, for as many values as a page has. The dictionary itself is there already.
@@ -893,11 +900,11 @@ class ColumnEncoder {
     const auto saved = *other_cost_ - NumbersCost(compression);
     if (saved <= 0) return false;
 
-    Bytes page(raw_.get_allocator());
+    Bytes page(raw_.get_allocator()), compressed(raw_.get_allocator());
     page.reserve(dictionary_->bytes(lane));
     AppendEntries(*dictionary_, lane, page);
     std::span<const std::byte> payload = page;
-    if (compression != ParquetCompression::Uncompressed) payload = compressor_.Encode(compression, page, encoded_);
+    if (compression != ParquetCompression::Uncompressed) payload = compressor_.Encode(compression, page, compressed);
     if (PageCost(payload.size(), page.size()) >= saved * numbers_.size() / compared_) return false;
     WriteDictionaryPage(dictionary_->size(), page.size(), payload);
     return true;
@@ -1003,15 +1010,9 @@ class ColumnEncoder {
         split[lane * count + i] = plain[i * width + lane];
   }
 
-  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression) {
+  size_t CompressedSize(std::span<const std::byte> page, ParquetCompression compression, Bytes& output) {
     if (compression == ParquetCompression::Uncompressed) return page.size();
-    return std::min(page.size(), compressor_.Encode(compression, page, encoded_).size());
-  }
-
-  // After a trial that did not fit: its buffers can be too small for the page and in the way of those that it needs.
-  void Release() {
-    Bytes(encoded_.get_allocator()).swap(encoded_);
-    compressor_.Release();
+    return std::min(page.size(), compressor_.Encode(compression, page, output).size());
   }
 
   // Turns a page of plain integers into deltas if that saves at least a sixteenth. Less is not worth the time to write
@@ -1027,14 +1028,20 @@ class ColumnEncoder {
     const auto worth = [](size_t deltas, size_t plain) { return deltas < plain - plain / 16; };
     bool use = false;
     try {
-      Bytes deltas(raw_.get_allocator());
+      // The comparison must not make the write fail, also not after it has succeeded. How large a buffer gets that has to
+      // grow depends on what it held before, and on the standard library. So the comparison has its own ones, which are
+      // gone before the page needs memory, and those of the page grow as if nothing had been compared.
+      Bytes deltas(raw_.get_allocator()), trial(raw_.get_allocator());
       use = TryEncodeDelta(raw_, 8 * raw_.size() / count, deltas) && worth(deltas.size(), raw_.size());
       if (use && compression != ParquetCompression::Uncompressed) {
         const auto share = double(deltas.size()) / raw_.size();
         const auto few = std::min<size_t>(raw_.size(), 4096);
-        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression)) / few;
+        trial.reserve(few + few / 4);  // Enough for each codec.
+        const auto sample = double(CompressedSize(std::span(raw_).subspan((raw_.size() - few) / 2 / 8 * 8, few), compression, trial)) / few;
         if (!use_deltas_ || share > 1.1 * delta_share_ || sample < 0.9 * plain_sample_) {
-          use = worth(CompressedSize(deltas, compression), CompressedSize(raw_, compression));
+          const auto coded = CompressedSize(deltas, compression, trial);
+          Bytes(trial.get_allocator()).swap(trial);
+          use = worth(coded, CompressedSize(raw_, compression, encoded_));
           use_deltas_ = use;
           delta_share_ = share;
           plain_sample_ = sample;
@@ -1046,7 +1053,8 @@ class ColumnEncoder {
       // An optional trial must fit the current query grant.
       if (error.code() != ErrorCode::ResourceLimit) throw;
       use = false;
-      Release();
+      // What the codec keeps from a small sample is in the way of what it needs for the whole page now.
+      compressor_.Release();
     }
     if (!use_deltas_) use_deltas_ = use;
     return use;
@@ -1317,7 +1325,8 @@ class Writer final : public QuerySink {
         }
       } else return InvokeResult::Waiting;
     }
-    query.StartIO(index, [this, chunk = std::move(chunk), &query]() mutable {
+    const bool last = chunk->final;
+    auto write = [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
       if (chunk->final) spool_.CopyTo(*file_);
       else spool_.Append(chunk->indexes.view());
@@ -1336,7 +1345,10 @@ class Writer final : public QuerySink {
         wait_for_chunk_ = false;
       }
       query.Wake();
-    });
+    };
+    // A context can still be at work on rows that a LIMIT cut off. The file must not appear before that has ended.
+    if (last) query.StartPublish(index, std::move(write));
+    else query.StartIO(index, std::move(write));
     query.Wake(); return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }

@@ -87,7 +87,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/cast_text.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
+  src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/sql/host_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
@@ -375,6 +375,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_write_bounds_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_write_bounds COMMAND parquet_write_bounds_test)
     set_tests_properties(parquet_write_bounds PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(parquet_write_publish_test tests/native/parquet_write_publish_test.cc)
+    target_include_directories(parquet_write_publish_test PRIVATE src tests/support)
+    target_link_libraries(parquet_write_publish_test PRIVATE Quixote::parquet)
+    add_test(NAME parquet_write_publish COMMAND parquet_write_publish_test)
+    set_tests_properties(parquet_write_publish PROPERTIES LABELS parquet TIMEOUT 10)
     add_executable(parquet_strings_test tests/native/parquet_strings_test.cc)
     target_include_directories(parquet_strings_test PRIVATE src tests/support)
     target_link_libraries(parquet_strings_test PRIVATE Quixote::parquet)
@@ -886,6 +891,11 @@ if(BUILD_TESTING)
   target_link_libraries(iterate_test PRIVATE Quixote::core)
   add_test(NAME iterate COMMAND iterate_test)
   set_tests_properties(iterate PROPERTIES LABELS core TIMEOUT 60)
+  add_executable(stage_wakes_test tests/native/stage_wakes_test.cc)
+  target_include_directories(stage_wakes_test PRIVATE src tests/support)
+  target_link_libraries(stage_wakes_test PRIVATE Quixote::core)
+  add_test(NAME stage_wakes COMMAND stage_wakes_test)
+  set_tests_properties(stage_wakes PROPERTIES LABELS core TIMEOUT 60)
   add_executable(shared_subplan_test tests/native/shared_subplan_test.cc tests/support/failing_new.cc)
   target_include_directories(shared_subplan_test PRIVATE src tests/support)
   target_link_libraries(shared_subplan_test PRIVATE Quixote::core)
@@ -919,6 +929,11 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME scalar_function COMMAND scalar_function_test)
   set_tests_properties(scalar_function PROPERTIES LABELS core TIMEOUT 20)
+  add_executable(aggregate_function_test tests/native/aggregate_function_test.cc)
+  target_include_directories(aggregate_function_test PRIVATE src tests/support)
+  target_link_libraries(aggregate_function_test PRIVATE Quixote::interchange)
+  add_test(NAME aggregate_function COMMAND aggregate_function_test)
+  set_tests_properties(aggregate_function PROPERTIES LABELS core TIMEOUT 60)
   if(NOT QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)  # That grouping never gets such columns.
     add_executable(coded_text_test tests/native/coded_text_test.cc)
     target_include_directories(coded_text_test PRIVATE src tests/support)

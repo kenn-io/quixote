@@ -39,10 +39,17 @@ if a file it needs was rewritten, replaced or deleted after you built the query,
 or if a file is rewritten in place while the query reads it. To update a file
 that others may be reading, write a new one and rename it over the old one. A
 running query then finishes with the old rows or raises the error, but it never
-mixes the two. One change can go unnoticed: a file without rows that got some, if a
-`LIMIT` ends the query before it looks at that file again. To read the new file,
-build the query again. A name registered with a path does that for every statement.
-One registered with `scan_parquet(...)` keeps the files it was built with.
+mixes the two. To read the new file, build the query again. A name registered with a
+path does that for every statement. One registered with `scan_parquet(...)` keeps the
+files it was built with. A new hard link to a file or other permissions do no harm.
+
+Two changes can go unnoticed:
+
+- A file without rows got some, and a `LIMIT` ends the query before it looks at that
+  file again.
+- Somebody wrote other values into a file and then set its old time of writing back. If
+  its size and its footer are the same as before, the query reads the new values, or
+  some old and some new ones.
 
 Registering a path reads the footers as well. The session keeps them, up to
 64 MiB, until its next statement that reads files. That statement uses them if
@@ -178,7 +185,7 @@ query memory limit. Reduce the row group size when writing very large values.
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | TIMESTAMP(MICROS), preserving the UTC flag. Cast other units first: `CAST(t AS TIMESTAMP)` drops the digits after microseconds. |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), preserving the unit and whether it is in UTC. Another time zone is an error. Parquet has no seconds, so `TIMESTAMP(0)` is written in milliseconds, and a value too large for that is an error. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller. It covers a whole row group, inside lists and structs only the values of the first page |

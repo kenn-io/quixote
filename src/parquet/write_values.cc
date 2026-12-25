@@ -72,6 +72,14 @@ void AppendWords(Type type, const std::byte* values, const uint8_t* valid, size_
         if (day < INT32_MIN || day > INT32_MAX) throw EngineError(ErrorCode::Invalid, "Parquet DATE overflow");
         return static_cast<int32_t>(day);
       });
+    case TypeId::Timestamp:
+      if (type.unit() != TimeUnit::Second) break;
+      return append(int64_t{}, [&](int64_t value) {
+        constexpr auto most = std::numeric_limits<int64_t>::max() / 1000;
+        if (value > most || value < -most)
+          throw EngineError(ErrorCode::Invalid, "Parquet has no seconds, and this " + type.ToString() + " value is too large in milliseconds");
+        return value * 1000;
+      });
     case TypeId::Int8: return append(int8_t{}, widen);
     case TypeId::UInt8: return append(uint8_t{}, widen);
     case TypeId::Int16: return append(int16_t{}, widen);

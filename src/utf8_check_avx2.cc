@@ -37,6 +37,9 @@ struct Avx2 {
 };
 }
 bool ValidUtf8Avx2(const uint8_t* data, size_t size, size_t readable) noexcept { return utf8_block::Valid<Avx2>(data, size, readable); }
+bool ValidUtf8WithoutAvx2(uint8_t excluded, const uint8_t* data, size_t begin, size_t size) noexcept {
+  return utf8_block::ValidWithout<Avx2>(excluded, data, begin, size);
+}
 bool ValidPlainStringsAvx2(const uint8_t* page, const uint32_t* offsets, size_t count, size_t end, size_t limit) noexcept {
   return utf8_block::ValidPlain<Avx2>(page, offsets, count, end, limit);
 }

@@ -30,9 +30,7 @@ shares immutable slices between page readers. Gaps, oversized ranges,
 materialization and insufficient grants retain the existing reader. Native
 fixtures cover physical/query order differences, fallbacks and cancellation
 followed by a read failure. Keep the qualified 512 KiB image as the control.
-Cold gains over that parent do not satisfy the original Acero/page gate; see
-the [current status](../../../docs/development-progress.md) for qualification
-and remaining measurements.
+Cold gains over that parent do not satisfy the original Acero/page gate.
 
 The current prototype shares slow-read learning across contexts of one query.
 Each group revalidates its range on CPU; an admitted I/O task can fill the
