@@ -1053,6 +1053,7 @@ Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> sele
 
 Column ColumnReader::ReadSpread(uint32_t count, std::span<const uint32_t> rows,
     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
+  if (rows.size() == count) return Read(count, levels);
   Column text;
   if (rows.empty()) Skip(count, levels, indices);
   else text = ReadSelected(count, rows, levels, indices);

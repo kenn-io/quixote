@@ -397,7 +397,7 @@ void NestedTextBetweenHiddenRows() {
       else for (const auto& [begin, end] : hidden) where += " AND NOT (id >= " + std::to_string(begin) + " AND id < " + std::to_string(end) + ")";
       const auto without = ScanParquet(session, folder.Write(session, data(where), options));
       for (const std::string sql : {"SELECT id, st.s, st.u, CAST(CAST(st IS NULL AS INTEGER) AS BIGINT), array_length(l), l[1], l[2], l[5], l[8] FROM t",
-                                    "SELECT id, l[2] FROM t WHERE st.s = 's7' OR l[1] IS NULL", "SELECT id, st.u, l[3] FROM t ORDER BY id DESC LIMIT 5",
+                                    "SELECT id, l[2] FROM t WHERE st.s = 's7' OR l[2] = '' OR l[5] IS NOT NULL", "SELECT id, st.u, l[3] FROM t ORDER BY id DESC LIMIT 5",
                                     "SELECT st.s, count(*), max(l[2]) FROM t GROUP BY st.s"}) {
         session.RegisterQuery("t", without);
         const auto want = Ask(session, sql).rows;
@@ -406,6 +406,46 @@ void NestedTextBetweenHiddenRows() {
       }
     }
   }
+}
+
+// Pages that end within a list, of a hidden row or of another one, and lists without items beside missing ones.
+void ListsAcrossPages() {
+  Folder folder;
+  Session session(MakeTestRuntime({2, 1, 512 << 20}));
+  const auto path = fixtures + "/arrow-split-lists.parquet";
+  session.RegisterQuery("whole", ScanParquet(session, path));
+  for (const uint64_t step : {2, 3, 7, 50}) {
+    std::vector<RowRange> hidden;
+    std::string where;
+    for (uint64_t row = step / 2; row < 400; row += step) {
+      const auto end = std::min<uint64_t>(400, row + (step + 1) / 3 + (step == 50));
+      hidden.push_back({row, end});
+      where += (where.empty() ? " WHERE NOT (" : " OR ") + ("id >= " + std::to_string(row)) + " AND id < " + std::to_string(end);
+    }
+    const auto without = ScanParquet(session, folder.Write(session, "SELECT * FROM whole" + where + ") ORDER BY id"));
+    const auto given = ScanParquet(session, {{.path = path, .hidden = hidden}});
+    for (const std::string sql : {"SELECT id, array_length(coded), coded[1], coded[2], coded[8], array_length(plain), plain[1], plain[3], plain[7] FROM t",
+                                  "SELECT id, plain[1] FROM t WHERE coded[2] IS NULL AND array_length(plain) > 1", "SELECT id, coded[1] FROM t WHERE plain[1] = ''",
+                                  "SELECT count(*), max(plain[2]), min(coded[3]), sum(strlen(plain[4])) FROM t"}) {
+      session.RegisterQuery("t", without);
+      const auto want = Ask(session, sql).rows;
+      session.RegisterQuery("t", given);
+      if (want.empty() || Ask(session, sql).rows != want) throw std::runtime_error(sql + " with every row of " + std::to_string(step));
+    }
+  }
+}
+
+// One page has nine lists, one of them with 325,000 items. What says which of them to see must not grow with the page.
+void ALongListBesideHiddenRows() {
+  Folder folder;
+  Session session(MakeTestRuntime({1, 1, 512 << 20}));
+  const auto path = folder.Write(session, "SELECT i AS id, l FROM (SELECT i, list('a') AS l FROM (SELECT CASE WHEN range < 325000 THEN 8 ELSE range - 325000 END AS i"
+      " FROM range(0, 325008)) GROUP BY i) ORDER BY i", {.compression = ParquetCompression::Uncompressed});
+  const std::string sql = "SELECT sum(array_length(l)), count(l[1]) FROM t";
+  session.RegisterQuery("t", ScanParquet(session, path));
+  CHECK(Ask(session, sql, {.memory_limit = 9 << 20}).rows == std::vector<std::string>{"325008|9"});
+  session.RegisterQuery("t", ScanParquet(session, {{.path = path, .hidden = {{0, 1}, {2, 3}, {5, 7}}}}));
+  CHECK(Ask(session, sql, {.memory_limit = 9 << 20}).rows == std::vector<std::string>{"325004|5"});
 }
 
 // Two versions of a table read one file. The second scan can take over the rows that the first one has
@@ -537,6 +577,8 @@ int main(int argc, char** argv) {
       {"long text", LongTextInHiddenRows},
       {"long text inside", LongTextInsideHiddenRows},
       {"nested text", NestedTextBetweenHiddenRows},
+      {"lists across pages", ListsAcrossPages},
+      {"long list", ALongListBesideHiddenRows},
       {"two versions", TwoVersionsOfOneFile},
       {"small memory", SmallMemoryAndStreams},
       {"profile", WhatAProfileShows},
