@@ -472,16 +472,87 @@ class Parser {
       up.pos = Peek().pos;
       ExpectKw("update");
       ParseQualifiedName(up.catalog, up.schema, up.name);
-      ExpectKw("set");
-      do {
-        std::string column = ParseIdent();
-        ExpectSym("=");
-        up.assignments.emplace_back(std::move(column), ParseExpr());
-      } while (MatchSym(","));
+      up.assignments = ParseAssignments();
       if (MatchKw("where")) up.where = ParseExpr();
       return up;
     }
+    if (AtKw("merge")) return ParseMerge();
     return ParseQuery();
+  }
+
+  // SET column = value, ...
+  std::vector<std::pair<std::string, ExprAst>> ParseAssignments() {
+    std::vector<std::pair<std::string, ExprAst>> assignments;
+    ExpectKw("set");
+    do {
+      std::string column = ParseIdent();
+      ExpectSym("=");
+      assignments.emplace_back(std::move(column), ParseExpr());
+    } while (MatchSym(","));
+    return assignments;
+  }
+
+  MergeAst ParseMerge() {
+    MergeAst merge;
+    merge.pos = Peek().pos;
+    ExpectKw("merge");
+    ExpectKw("into");
+    ParseQualifiedName(merge.catalog, merge.schema, merge.name);
+    merge.alias = ParseOptionalAlias();
+    if (merge.alias.empty()) merge.alias = merge.name;
+    ExpectKw("using");
+    merge.source = ParseJoinedTable();
+    ExpectKw("on");
+    merge.on = ParseExpr();
+    if (!AtKw("when")) Fail(Peek().pos, "expected WHEN [NOT] MATCHED, got " + Describe(Peek()));
+    for (size_t clauses = 0; AtKw("when");) {
+      CountChain(clauses, Peek().pos);
+      merge.clauses.push_back(ParseMergeClause());
+    }
+    return merge;
+  }
+
+  MergeClauseAst ParseMergeClause() {
+    using Rows = MergeClauseAst::Rows;
+    using Action = MergeClauseAst::Action;
+    MergeClauseAst clause;
+    clause.pos = Peek().pos;
+    ExpectKw("when");
+    if (MatchKw("not")) clause.rows = Rows::NotMatched;
+    ExpectKw("matched");
+    if (clause.rows == Rows::NotMatched && MatchKw("by")) {
+      if (MatchKw("source")) clause.rows = Rows::NotMatchedBySource;
+      else if (!MatchKw("target")) Fail(Peek().pos, "expected SOURCE or TARGET, got " + Describe(Peek()));
+    }
+    if (MatchKw("and")) clause.condition = ParseExpr();
+    ExpectKw("then");
+    const Position action = Peek().pos;
+    if (MatchKw("do")) {
+      ExpectKw("nothing");
+    } else if (MatchKw("delete")) {
+      clause.action = Action::Delete;
+    } else if (MatchKw("update")) {
+      clause.action = Action::Update;
+      if (AtKw("set") && AtSym("*", 1))
+        Fail(action, "UPDATE SET * is not supported; assign each column", ErrorCode::NotImplemented);
+      clause.assignments = ParseAssignments();
+    } else if (MatchKw("insert")) {
+      clause.action = Action::Insert;
+      if (AtSym("*")) Fail(action, "INSERT * is not supported; write the VALUES", ErrorCode::NotImplemented);
+      if (AtSym("(")) clause.columns = ParseColumnAliasList();
+      ExpectKw("values");
+      ExpectSym("(");
+      do { clause.values.push_back(ParseExpr()); } while (MatchSym(","));
+      ExpectSym(")");
+      if (AtSym(",")) Fail(Peek().pos, "INSERT in MERGE adds one row for each row of the source, so VALUES has one row");
+    } else {
+      Fail(action, "expected UPDATE, DELETE, INSERT or DO NOTHING, got " + Describe(Peek()));
+    }
+    const bool inserts = clause.action == Action::Insert;
+    if (clause.rows == Rows::NotMatched && !inserts && clause.action != Action::Nothing)
+      Fail(action, "WHEN NOT MATCHED has no row of the table to change; use INSERT, or WHEN NOT MATCHED BY SOURCE");
+    if (clause.rows != Rows::NotMatched && inserts) Fail(action, "INSERT needs WHEN NOT MATCHED");
+    return clause;
   }
 
   InsertAst ParseInsert() {
