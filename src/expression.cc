@@ -2245,6 +2245,40 @@ std::shared_ptr<const BoundExpr> DecodedKey(std::shared_ptr<const BoundExpr> key
   return std::make_shared<BoundExpr>(BoundExpr{Op::DecodeKey, type, nullable, 0, 0, std::move(key)});
 }
 
+// A stage for the keys, which come after the first `size` columns, and for these. But one that can fail stays an
+// expression above it, so that a CASE or a FILTER around it still decides for which rows it is computed.
+BoundPlan StageKeys(const BoundPlan& plan, size_t size) {
+  const auto stays = [&](size_t i) { return i < size && CanFailOnAnyRow(*plan.values[i]); };
+  size_t staying = 0;
+  for (size_t i = 0; i < size; ++i) staying += stays(i);
+  if (!staying) return StageInput(plan);
+  auto stage = plan;
+  stage.values.clear();
+  stage.schema.fields.clear();
+  stage.hidden = 0;
+  const auto add = [&](const std::shared_ptr<const BoundExpr>& value) {
+    stage.values.push_back(value);
+    stage.schema.fields.push_back({std::to_string(stage.values.size()), value->type, value->nullable});  // Nobody refers to these names.
+    return stage.values.size() - 1;
+  };
+  std::unordered_map<size_t, size_t> places;  // of the columns that an expression above reads
+  const auto read = [&](const std::shared_ptr<const BoundExpr>& column) {
+    const auto known = places.find(column->column);
+    return known != places.end() ? known->second : places.emplace(column->column, add(column)).first->second;
+  };
+  ExprCopies copies;
+  std::vector<std::shared_ptr<const BoundExpr>> values;
+  for (size_t i = 0; i < plan.values.size(); ++i) {
+    const auto& value = plan.values[i];
+    values.push_back(stays(i) ? RemapColumns(value, read, copies)
+                              : std::make_shared<const BoundExpr>(BoundExpr{Op::Column, value->type, value->nullable, add(value)}));
+  }
+  auto above = StageInput(stage);
+  above.schema = plan.schema;
+  above.values = std::move(values);
+  return above;
+}
+
 // Adds a column with the key of each nested one of `keys`, which then read those columns. They get a stage of
 // their own, because a grouping reads a column faster than an expression. No name finds these columns.
 BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedKeys& types) {
@@ -2269,7 +2303,7 @@ BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedK
     ++plan->hidden;
   }
   if (!plan) return input;
-  auto keyed = StageInput(*plan);
+  auto keyed = StageKeys(*plan, input.values.size());
   keyed.hidden = plan->hidden;
   return keyed;
 }

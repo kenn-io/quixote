@@ -178,6 +178,18 @@ def test_a_grouping_with_min_can_spill(tmp_path):
         assert runtime.stats()["total_spilled_bytes"] > 0
 
 
+def test_a_column_that_can_fail_is_computed_only_where_it_is_read(session):
+    table = pa.table({"x": [15, 16, 17, 18, 19], "g": [1, 1, 1, 2, 2]})
+    rows = "(SELECT x, g, 100 % (x - 17) AS r FROM u) q"  # An error for 17.
+    for select, want in ((f"max(CASE WHEN x > 17 THEN r END) AS a, min(struct_pack(a := x)) AS b FROM {rows}", [{"a": 0, "b": {"a": 15}}]),
+                         (f"sum(r) FILTER (WHERE x <> 17) AS a, max(struct_pack(a := g, b := x)) AS b FROM {rows}", [{"a": 0, "b": {"a": 2, "b": 19}}]),
+                         (f"g, max(CASE WHEN x > 17 THEN r END) AS a, min(struct_pack(a := x)) AS b FROM {rows} GROUP BY g ORDER BY g", [{"g": 1, "a": None, "b": {"a": 15}}, {"g": 2, "a": 0, "b": {"a": 18}}]),
+                         (f"struct_pack(g := g) AS k, max(CASE WHEN x > 17 THEN r END) AS a FROM {rows} GROUP BY 1 ORDER BY 1", [{"k": {"g": 1}, "a": None}, {"k": {"g": 2}, "a": 0}])):
+        assert pa.table(session.sql(f"SELECT {select}", tables={"u": table}).collect()).to_pylist() == want, select
+    with pytest.raises(ValueError, match="invalid modulo"):
+        session.sql(f"SELECT max(r) AS a, min(struct_pack(a := x)) AS b FROM {rows}", tables={"u": table}).collect()
+
+
 def test_a_limit_goes_to_the_sort_only_where_that_pays():
     table = pa.table({"i": range(50), "k": [i * 7 % 50 for i in range(50)], "l": [[i * 7 % 50, i] for i in range(50)]})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
