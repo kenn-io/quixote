@@ -885,14 +885,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   ScanResult NextScanned(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork& work) {
     if (texts_) {
-      auto& factor = texts_->taken[index].factor;
-      factor = texts_->factor.load(std::memory_order_relaxed);
-      work.room = static_cast<double>(MakingShare()) / (factor * texts_->times);
+      auto& taken = texts_->taken[index] = texts_->Next();
+      const auto share = static_cast<double>(MakingShare());
+      work.room = share / (taken.factor * texts_->times);
       work.row_bytes = sizeof(int32_t) + texts_->row_bytes / texts_->times;
       work.text_bytes = 0;
       work.tested_rows = 0;
       work.cut = false;
-      while (max_rows > 1 && !work.Fits(max_rows, 0)) {
+      const auto each_row = taken.row_factor * texts_->row_bytes;
+      while (max_rows > 1 && (!work.Fits(max_rows, 0) || each_row * static_cast<double>(max_rows) > share)) {
         max_rows = (max_rows + 1) / 2;
         work.cut = true;
       }
@@ -2192,25 +2193,38 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     // What a batch makes, built and copied to the result, is first a guess from the constants in the expressions: so
     // many times the texts of its rows, and so many bytes for each row.
     double times = 8, row_bytes = 0;
-    std::atomic<double> factor{1};  // How much of the guess the batches take.
-    double Guess(double input, double rows) const { return times * input + row_bytes * rows; }
+    // How much of the guess the batches take, and how much of the bytes for each row alone. An expression can cut long
+    // texts to a fixed length. The first factor is then very small, and does not tell what comes of short texts.
+    std::atomic<double> factor{1}, row_factor{1};
     struct Taken {
-      double bytes = 0, factor = 1;  // The guess for a batch, with its factor.
-      bool cut = false;              // Whether the guess has made it smaller.
+      double bytes = 0;                  // The guess for a batch.
+      double input = 0, rows = 0;        // What it was for,
+      double factor = 1, row_factor = 1; // and with which factors.
+      bool cut = false;                  // Whether the guess has made it smaller.
     };
     std::vector<Taken> taken;  // The last batch of each context.
-    // The factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
+    Taken Next() const {
+      return {.factor = factor.load(std::memory_order_relaxed), .row_factor = row_factor.load(std::memory_order_relaxed)};
+    }
+    double Guess(const Taken& batch) const {
+      const auto each_row = row_bytes * batch.rows;
+      return std::max(batch.factor * (times * batch.input + each_row), batch.row_factor * each_row);
+    }
+    void Note(const Taken& batch, double made) {
+      const auto each_row = row_bytes * batch.rows;
+      Follow(factor, batch.factor, made / (times * batch.input + each_row), batch.cut);
+      if (each_row > 0) Follow(row_factor, batch.row_factor, std::min(made / each_row, 1.0), batch.cut);
+    }
+    // A factor follows what the batches take. It rises at once and falls by half at most, so that a few rows without
     // results do not make the next batches very large. But it falls after every batch that was cut and took less: after
     // a very long text, or with a wrong guess, a few batches later they have their size back. Contexts that have taken
     // their batches with the same factor finish together, and only the first of them lowers it. Contexts of a scan come
     // here at the same time.
-    void Note(const Taken& batch, double made) {
-      const auto seen = batch.factor * made / batch.bytes;
+    static void Follow(std::atomic<double>& factor, double used, double seen, bool cut) {
       auto now = factor.load(std::memory_order_relaxed);
       while (seen > now)
         if (factor.compare_exchange_weak(now, seen, std::memory_order_relaxed)) return;
-      if (batch.cut && now == batch.factor)
-        factor.compare_exchange_strong(now, std::max(seen, now / 2), std::memory_order_relaxed);
+      if (cut && now == used) factor.compare_exchange_strong(now, std::max(seen, now / 2), std::memory_order_relaxed);
     }
     bool output_blocked = false;  // Whether the last refusal waits for the consumer.
     std::atomic<double> scanned_row{0};  // The size of a row in the last result over a scan.
@@ -2267,7 +2281,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (result && result->num_rows())
       texts_->scanned_row.store(copied / static_cast<double>(result->num_rows()), std::memory_order_relaxed);
     auto& taken = texts_->taken[index];
-    taken.bytes = taken.factor * texts_->Guess(input, rows);
+    taken.input = input;
+    taken.rows = rows;
     taken.cut = work.cut;
     texts_->Note(taken, made);
   }
@@ -2298,9 +2313,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // while there is such a row, all others need room beside it too. Called with mutex_ held.
   uint64_t RowsWithRoom(size_t index, uint64_t count) {
     const auto share = static_cast<double>(MakingShare());
-    const auto factor = texts_->factor.load(std::memory_order_relaxed);
+    auto batch = texts_->Next();
     const auto guess = [&] {
-      return factor * texts_->Guess(static_cast<double>(InputBytes(*current_, position_, count)), static_cast<double>(count));
+      batch.input = static_cast<double>(InputBytes(*current_, position_, count));
+      batch.rows = static_cast<double>(count);
+      return batch.bytes = texts_->Guess(batch);
     };
     const auto all = count;
     auto bytes = guess();
@@ -2325,7 +2342,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return 0;
       }
     }
-    taken[index] = {bytes, factor, count < all};
+    batch.cut = count < all;
+    taken[index] = batch;
     return count;
   }
 

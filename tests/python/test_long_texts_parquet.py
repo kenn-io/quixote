@@ -245,6 +245,13 @@ def test_a_padding_counts_after_many_results(one_thread, tmp_path):
     check(one_thread, tmp_path / "t.parquet", f"rpad(s, {LETTERS}, 'x')", "", lambda i: make(i).ljust(LETTERS, "x"), n=first + GROUP)
 
 
+def test_short_texts_after_long_ones_that_were_cut(one_thread, tmp_path):
+    """Every row makes 4 KiB. The long texts must not tell how much a short one makes."""
+    n = 128 + 8192
+    path = write(tmp_path / "t.parquet", lambda i: "a" * (256 << 10) if i < 128 else "b", n, row_group_size=n)
+    check(one_thread, path, "length(rpad(s, 4096, 'x'))", "", lambda i: 4096, n=n)
+
+
 def test_absurd_counts_that_cancel_out(one_thread, tmp_path):
     """The product of these counts is not a finite number."""
     value = "s"

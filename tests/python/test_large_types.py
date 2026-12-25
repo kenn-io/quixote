@@ -93,7 +93,7 @@ def test_offsets_above_int32(binary):
         return pa.Array.from_buffers(dtype, len(offsets) - 1, [
             None, pa.py_buffer(struct.pack(f"={len(offsets)}q", *offsets)), pa.py_buffer(memory)])
 
-    with qe.Runtime() as rt, qe.Session(rt) as session:
+    with qe.Runtime(memory_limit="16 GiB") as rt, qe.Session(rt) as session:
         array = values([0, end - 1, end])
         cast = qe.col("v").cast(target)
         try_cast = qe.col("v").try_cast(target)

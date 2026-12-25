@@ -228,7 +228,7 @@ def test_list_offset_width_and_masked_materialization():
         ends = pa.py_buffer(struct.pack(f"={len(offsets)}{fmt}", *offsets))
         return pa.Array.from_buffers(t, len(offsets) - 1, [None, ends], children=[values])
 
-    with qe.Runtime() as rt, qe.Session(rt) as s:
+    with qe.Runtime(memory_limit="16 GiB") as rt, qe.Session(rt) as s:
         large = lists(pa.large_list(pa.bool_()), [0, n], child)
         q = s.from_arrow(pa.record_batch({"l": large}))
         col = qe.col("l")

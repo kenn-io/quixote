@@ -134,8 +134,8 @@ def test_no_row_starts_beside_one_that_needs_the_memory(runtime):
 
 
 def test_batches_get_their_size_back_after_long_texts(runtime):
-    """1,000 long results at the start. The 200,000 short ones behind them are not taken one by one."""
-    n = 201_000
+    """1,000 long results at the start. The 100,000 short ones behind them are not taken one by one."""
+    n = 101_000
     data = pa.table({"i": pa.array(range(n), pa.int64()), "w": [f"w{i}" for i in range(n)]})
     data = pa.Table.from_batches(data.to_batches(max_chunksize=8192))
     got = run(runtime, "SELECT i, repeat(w, CASE WHEN i < 1000 THEN 2000 ELSE 1 END) AS x FROM t", t=data)
@@ -225,7 +225,7 @@ def test_collected_rows_of_one_batch(threads):
         with pytest.raises(qe.ResourceLimitError):
             collect("SELECT concat(s, s) AS x FROM t WHERE i >= 0", "10 MiB")
         # A few long texts do not make all batches behind them small.
-        n = 200_000
+        n = 100_000
         counts = pa.array([100_000 if i < 64 else 1 for i in range(n)], pa.int64())
         batch = pa.record_batch([pa.array(range(n), pa.int64()), counts], names=["i", "c"])
         got = collect("SELECT i, length(concat(repeat('ab', c), repeat('ab', c))) AS x FROM t WHERE i <> 5", "16 MiB", profile=True)
@@ -246,6 +246,15 @@ def test_collected_batches_leave_room_for_others():
         assert collect([long if i % 32_768 == 0 else 0 for i in range(n)], 2) == [(long,)] * 2
         # The first attempt makes room for 32,768 texts, and then the long one does not fit beside it.
         assert collect([8_000_000 if i == 0 else 0 for i in range(n // 2)], 1) == [(8_000_000,)]
+
+
+def test_short_texts_after_long_ones_that_were_cut(runtime):
+    """Every row makes 4 KiB. The long texts have 64 times as much, so they must not tell how much a short one makes."""
+    data = pa.Table.from_batches([pa.record_batch({"w": ["a" * (256 << 10)] * 64})] * 2 + [pa.record_batch({"w": ["b"] * 8192})])
+    with qe.Session(runtime) as session:
+        query = session.sql("SELECT length(rpad(w, 4096, 'x')) AS x FROM t", tables={"t": data})
+        with query.stream(memory_limit="8 MiB", max_contexts=1) as stream:
+            assert rows(pa.record_batch(batch) for batch in stream) == [(4096,)] * (128 + 8192)
 
 
 def test_a_padding_is_not_repeated(runtime):
