@@ -812,7 +812,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (node.op >= Op::RowNumber && node.op <= Op::Lead)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
-    for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
+    if (node.value) return {input.values[node.value - 1], input.schema.fields[node.value - 1]};
+    for (std::size_t i = 0; i < input.schema.fields.size() - input.hidden; ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
     }
     throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
@@ -1872,8 +1873,15 @@ BoundPlan BindInput(const Schema& schema) {
   return plan;
 }
 
+// Whether an operator on this plan needs a stage of its own, as its expressions cannot take the place of the
+// values here. Making or reading a key is the whole value of a column and goes into no other expression.
+static bool NeedsStage(const BoundPlan& input) {
+  return input.aggregate || input.row_limit || !input.order.empty() || input.single_row ||
+         std::ranges::any_of(input.values, [](const auto& value) { return value->op == Op::EncodeKey || value->op == Op::DecodeKey; });
+}
+
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindFilter(StageInput(input), predicate);
+  if (NeedsStage(input)) return BindFilter(StageInput(input), predicate);
   auto binding = Bind(ExprAccess::Get(predicate), input, false);
   if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
   auto plan = input;
@@ -2095,7 +2103,7 @@ std::optional<BoundPlan> StageComputed(const BoundPlan& input) {
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   if (std::ranges::any_of(expressions, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, {}, expressions);
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindSelect(StageInput(input), expressions);
+  if (NeedsStage(input)) return BindSelect(StageInput(input), expressions);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
   plan.upstream = input.upstream;
   bool first = true;
@@ -2144,15 +2152,78 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   }
   return plan;
 }
+namespace {
+std::shared_ptr<const BoundExpr> EncodedKey(std::shared_ptr<const BoundExpr> value) {
+  const bool nullable = value->nullable;
+  return std::make_shared<BoundExpr>(BoundExpr{Op::EncodeKey, Type::LargeBinary(), nullable, 0, 0, std::move(value)});
+}
+
+// Adds a column with the key of each nested one of `keys`, which then read those columns. They get a stage of
+// their own, because a grouping reads a column faster than an expression. No name finds these columns.
+BoundPlan AddNestedKeys(const BoundPlan& input, std::vector<Expr>& keys, NestedKeys& types) {
+  std::optional<BoundPlan> plan;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    auto binding = Bind(ExprAccess::Get(keys[i]), input, false);
+    if (!binding.field.type.is_nested()) continue;
+    if (!plan) plan = input;
+    types.resize(i + 1);
+    types[i] = binding.field.type;
+    auto& fields = plan->schema.fields;
+    // The same value twice has one key.
+    auto at = input.values.size();
+    while (at < plan->values.size() && !BoundExprEqual(plan->values[at]->left, binding.expr)) ++at;
+    keys[i] = ExprAccess::ColumnAt(at).Alias(binding.field.name);
+    if (at < plan->values.size()) continue;
+    // The columns of a plan need different names, although nobody asks for this one.
+    std::string name = "_key_" + std::to_string(i);
+    while (std::ranges::find(fields, name, &Field::name) != fields.end()) name += "_";
+    plan->values.push_back(EncodedKey(std::move(binding.expr)));
+    fields.push_back({name, Type::LargeBinary(), binding.field.nullable, binding.field.metadata});
+    ++plan->hidden;
+  }
+  if (!plan) return input;
+  auto keyed = StageInput(*plan);
+  keyed.hidden = plan->hidden;
+  return keyed;
+}
+}  // namespace
+
+NestedKeys NestedTypes(const Schema& schema) {
+  NestedKeys types;
+  for (const auto& field : schema.fields) types.push_back(field.type.is_nested() ? std::optional(field.type) : std::nullopt);
+  return types;
+}
+BoundPlan BindNestedKeys(const BoundPlan& input) {
+  auto plan = StageInput(input);
+  for (size_t i = 0; i < plan.values.size(); ++i) {
+    auto& type = plan.schema.fields[i].type;
+    if (!type.is_nested()) continue;
+    type = Type::LargeBinary();
+    plan.values[i] = EncodedKey(plan.values[i]);
+  }
+  return plan;
+}
+BoundPlan BindNestedValues(const BoundPlan& keys, const NestedKeys& types) {
+  auto plan = StageInput(keys);
+  for (size_t i = 0; i < types.size(); ++i) {
+    if (!types[i]) continue;
+    plan.schema.fields[i].type = *types[i];
+    const auto column = plan.values[i];
+    plan.values[i] = std::make_shared<BoundExpr>(BoundExpr{Op::DecodeKey, *types[i], column->nullable, 0, 0, column});
+  }
+  return plan;
+}
+
 BoundPlan BindDistinct(const BoundPlan& input) {
-  for (const auto& f : input.schema.fields)
-    if (f.type.is_nested()) throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
+  if (std::ranges::any_of(input.schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
+    return BindNestedValues(BindDistinct(BindNestedKeys(input)), NestedTypes(input.schema));
+  }
   if (input.schema.fields.empty()) {
     auto groups = BindGroupBy(input, {Lit(true)}, {});
     groups.distinct = BoundPlan::Distinct::Rows;
     return BindSelect(groups, {});
   }
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row)
+  if (NeedsStage(input))
     return BindDistinct(StageInput(input));
   auto plan = input;
   plan.aggregate = true;
@@ -2199,6 +2270,14 @@ bool ContainsDistinct(const ExprNode& node) {
          std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(*field.second); });
 }
 
+void FindDistinct(const ExprNode& node, std::vector<const ExprNode*>& found) {
+  CheckStack();
+  if (IsDistinctAggregate(node.op)) found.push_back(&node);
+  for (const auto* child : {node.left.get(), node.right.get(), node.otherwise.get()})
+    if (child) FindDistinct(*child, found);
+  for (const auto& [name, field] : node.fields) FindDistinct(*field, found);
+}
+
 auto ColumnRef(size_t index, Type type, bool nullable) {
   return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, nullable, index});
 }
@@ -2216,15 +2295,22 @@ bool NeverNullInGroup(const BoundExpr& reduction) {
 // sorted prefix: the rows are deduplicated and then reduced plainly. Every
 // other plan keeps its distinct aggregates on `group`, which reduces each
 // operand's distinct values in the same pass as the other aggregates.
-BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>& keys,
+BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys,
                                  const std::vector<Expr>& expressions) {
+  // Lists, structs and maps are told apart by their keys.
+  std::vector<const ExprNode*> operands;
+  for (const auto& expr : expressions) FindDistinct(ExprAccess::Get(expr), operands);
+  std::vector<Expr> operand_keys;
+  for (const auto* node : operands) operand_keys.push_back(ExprAccess::Make(*node->left));
+  NestedKeys nested;
+  const auto input = AddNestedKeys(source, operand_keys, nested);
+
   BoundPlan group{{{}, input.schema.metadata}, {}, input.predicates, true};
   group.upstream = input.upstream;
   BoundPlan result{{{}, input.schema.metadata}};
 
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
-    if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
     const size_t idx = group.schema.fields.size();
     group.keys.push_back(std::move(binding.expr));
     group.schema.fields.push_back({"k" + std::to_string(idx), binding.field.type, binding.field.nullable, {}});
@@ -2237,13 +2323,15 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
     auto aggregate = node;
     // A distinct aggregate has the public type and nullability of its base reduction.
     const bool is_distinct = IsDistinctAggregate(node.op);
-    if (is_distinct) aggregate.op = BaseAggregateOp(node.op);
+    if (is_distinct) {
+      aggregate.op = BaseAggregateOp(node.op);
+      const auto operand = static_cast<size_t>(std::ranges::find(operands, &node) - operands.begin());
+      if (operand < nested.size() && nested[operand]) aggregate.left = ExprAccess::Node(operand_keys[operand]);
+    }
     auto binding = Bind(aggregate, input, true);
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
     if (!keys.empty() && NeverNullInGroup(*reduction)) reduction->nullable = binding.field.nullable = false;
     if (is_distinct) {
-      if (reduction->left->type.is_nested())
-        throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
       binding.field.name.insert(node.op == Op::CountDistinct ? 5 : 3, "_distinct");
       reduction->op = node.op;
       if (std::ranges::none_of(distinct_inputs, [&](const auto& seen) { return BoundExprEqual(seen, reduction->left); }))
@@ -2347,7 +2435,13 @@ bool GroupingCanFail(const BoundPlan& plan) {
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (std::ranges::any_of(aggregates, [](const Expr& e) { return ReadsCollected(e); })) return BindCollected(input, keys, aggregates);
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindGroupBy(StageInput(input), keys, aggregates);
+  if (NeedsStage(input)) return BindGroupBy(StageInput(input), keys, aggregates);
+  {
+    auto columns = keys;
+    NestedKeys types;
+    const auto keyed = AddNestedKeys(input, columns, types);
+    if (!types.empty()) return BindNestedValues(BindGroupBy(keyed, columns, aggregates), types);
+  }
   if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
     return BindDistinctAggregates(input, keys, aggregates);
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "group_by requires at least one key");
@@ -2355,7 +2449,6 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   plan.upstream = input.upstream;
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
-    if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
     plan.keys.push_back(std::move(binding.expr));
     plan.schema.fields.push_back(std::move(binding.field));
   }
@@ -2601,7 +2694,7 @@ Expr CollectedOperand(const ExprNode& node, const BoundPlan& input, bool test_nu
 // Plans the aggregates that read collected values: a grouping that collects each operand
 // once, and a projection of its groups that evaluates the aggregates.
 BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, const std::vector<Expr>& expressions) {
-  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row)
+  if (NeedsStage(input))
     return BindCollected(StageInput(input), keys, expressions);
   struct Output {
     size_t reduction;

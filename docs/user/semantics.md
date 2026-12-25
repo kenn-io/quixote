@@ -94,8 +94,14 @@ match their fields by name: a new field is null, and others are left out. It is 
 error if a part that can be null goes into one that cannot. `try_cast` makes a
 part null that it cannot convert, or the whole map if that part is a key.
 
-Nested types support up to 32 levels, including the entries struct in a map. Sort, join and group
-by a scalar key to carry nested data through a query.
+A list, struct or map can be a key of a group, of `distinct` and of `UNION`,
+`INTERSECT` and `EXCEPT`. Equal keys are equal as above, two NaN are equal, and
+so are 0.0 and -0.0. Recursive queries with `UNION` do not support such columns.
+These operators return 0.0 for a key of -0.0, and the same NaN for every NaN, also
+where a group has only one row. That holds for plain floating-point keys too.
+
+Nested types support up to 32 levels, including the entries struct in a map.
+Sort and join by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array
@@ -352,7 +358,7 @@ integer without leading zeros; a negative integer has the 16 digits of its
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
-Group keys may be integers, floating-point numbers, strings, bytes, Boolean, Timestamp or dates. Null keys form their own groups.
+Group keys may be of any type, also lists, structs and maps. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
 Rows with nulls in the same positions compare equal when their other values match.
