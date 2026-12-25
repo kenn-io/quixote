@@ -1382,6 +1382,17 @@ void QueriesOverFewRowsTakeFewThreads() {
   const auto matches = [](const Query& rows) { return rows.Select({Col("x").Cast(Type::Utf8).RegexpLike("1+").Alias("m")}); };
   CHECK(contexts(matches(small_arms), up_to_30) == 30 && contexts(arms(matches(some), 10), up_to_30) == 1);
   CHECK(contexts(arms(matches(some), 10).Distinct(), up_to_30) == 3);
+  // The condition of a join above is such a step, too.
+  const auto joined = [&](const Query& rows, const Expr& condition) {
+    return rows.Join(some, {"x"}, {"x"}, JoinType::Inner, condition).Select({Col("x")});
+  };
+  CHECK(contexts(joined(small_arms, Col("x_right").Cast(Type::Utf8).RegexpLike("1+")), up_to_30) == 30);
+  CHECK(contexts(joined(small_arms, less), up_to_30) == 3 && contexts(arms(joined(some, less), 10), up_to_30) == 3);
+  // Without keys it tests all pairs. In the arms that does not count either, nor how many rows a join there could give:
+  // more threads made both slower.
+  const auto pairs = [&](const Query& rows, std::optional<Expr> condition) { return rows.Join(some, {}, {}, condition ? JoinType::Inner : JoinType::Cross, condition).Select({Col("x")}); };
+  CHECK(contexts(pairs(small_arms, less), up_to_30) == 30);
+  for (const auto& arm : {pairs(some, less), pairs(some, {}), join(some, some)}) CHECK(contexts(arms(arm, 6).Sort({{"x"}}), up_to_30) == 4);
   // A large table beside them is worth more threads.
   CHECK(contexts(join(small_arms, table(20'000'000)), up_to_30) == 14 && contexts(table(20'000'000).UnionAll(few), up_to_30) == 30);
 

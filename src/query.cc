@@ -152,8 +152,7 @@ class RowLimits {
     bool one = false, sorts = false;
     for (auto stage = &plan; stage; stage = stage->upstream.get()) {
       if (stage->call) return {};
-      const auto any = [](const auto& exprs) { return std::ranges::any_of(exprs, [](const auto& e) { return UsesRegex(*e); }); };
-      if (out.changes) out.slow_rows = out.slow_rows || any(stage->values) || any(stage->predicates) || any(stage->keys);
+      if (out.changes) out.slow_rows = out.slow_rows || UsesRegex(*stage);
       sorts = (sorts || !stage->order.empty() || stage->window) && !stage->aggregate && stage->distinct == BoundPlan::Distinct::None;
       if (stage->row_limit && !one) above = std::min(above, *stage->row_limit);
       one = one || stage->single_row || (stage->aggregate && stage->keys.empty());
@@ -172,6 +171,10 @@ class RowLimits {
     CheckStack();
     const auto part = [](const auto& operand) { return operand && UsesRegex(*operand); };
     return e.regex || part(e.left) || part(e.right) || part(e.otherwise) || std::ranges::any_of(e.fields, part);
+  }
+  static bool UsesRegex(const BoundPlan& stage) {
+    const auto any = [](const auto& exprs) { return std::ranges::any_of(exprs, [](const auto& e) { return UsesRegex(*e); }); };
+    return any(stage.values) || any(stage.predicates) || any(stage.keys);
   }
   static void WorkOnAllArms(Limits& in) {
     in.pieces = std::max(in.pieces, Pieces(in.all_rows, kRowsPerContext));
@@ -213,6 +216,9 @@ class RowLimits {
       // Testing pairs takes longer, so the pieces are smaller. Without keys each row meets all others.
       out.most = std::max(out.most, pairs);
       out.pieces = Plus(out.pieces, join.left_keys.empty() ? pairs : Pieces(left.rows, 1024));
+      // Above a union this is work for more threads. In an arm it is not: they would all wake for each arm.
+      if (out.changes && join.left_keys.empty()) out.work = Plus(out.work, pairs);
+      for (const BoundPlan* stage = &*join.filter; stage && out.changes; stage = stage->upstream.get()) out.slow_rows = out.slow_rows || UsesRegex(*stage);
     }
     return out;
   }
