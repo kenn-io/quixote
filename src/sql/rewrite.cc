@@ -103,11 +103,11 @@ class ChangeCursor {
 struct Piece {
   size_t batch;  // of the old version, or of the changes for new rows
   uint64_t begin, rows;
-  // The changes of these rows of the old version, if there are any: the first one, and the one behind the last. The
-  // first row has this place.
+  // The changes of these rows of the old version, if there are any: the first one, and the one behind the last.
+  // `first` is the place of the first row.
   std::optional<std::pair<ChangeCursor, ChangeCursor>> changes = {};
   uint64_t first = 0, removed = 0;
-  bool added = false;
+  bool added = false, small = false;
 };
 
 class NewVersion {
@@ -127,10 +127,10 @@ class NewVersion {
     }
   }
 
-  // The rows of one or more pieces with their changes, as one batch. Several only where all of them lose rows.
+  // The rows of one or more pieces with their changes, as one batch.
   Batch Changed(const std::shared_ptr<detail::QueryBudget>& budget, std::span<const Piece> pieces) const {
     const auto& piece = pieces.front();
-    const bool removes = piece.removed;
+    const bool one = pieces.size() == 1 && piece.changes && !piece.removed;  // the rows are the same ones as before
     uint64_t rows = 0, changed = 0;
     for (const auto& p : pieces) {
       changed += Check(p);
@@ -146,27 +146,28 @@ class NewVersion {
       sources.clear();
     };
     if (!updated_at_.empty()) {
-      const auto& [begin, end] = *piece.changes;
-      if (!removes && changed == piece.rows && begin.row() + changed <= changes_.rows.batches()[begin.batch()].num_rows()) {
+      const auto first_change = std::ranges::find_if(pieces, [](const Piece& p) { return p.changes.has_value(); });
+      const auto* begin = first_change == pieces.end() ? nullptr : &first_change->changes->first;
+      if (one && changed == rows && begin->row() + changed <= changes_.rows.batches()[begin->batch()].num_rows()) {
         // Every row changes, and the new values lie side by side.
-        const auto values = SliceColumns(changes_.rows.batches()[begin.batch()], begin.row());
+        const auto values = SliceColumns(changes_.rows.batches()[begin->batch()], begin->row());
         for (const auto& [column, at] : updated_at_) columns[column] = values[at];
       } else {
-        const auto first_batch = begin.batch();
-        auto last_batch = first_batch;
+        const auto first_batch = begin ? begin->batch() : 0;
+        auto behind = first_batch;
         std::pmr::vector<detail::SortRow> from(&scratch);
         from.reserve(rows);
         ForEachRow(pieces, [&](size_t p, uint64_t row, const ChangeCursor* change) {
-          if (change) last_batch = change->batch();
+          if (change) behind = change->batch() + 1;
           from.push_back(change ? detail::SortRow{pieces.size() + change->batch() - first_batch, change->row()} : detail::SortRow{p, row});
         });
         for (const auto& p : pieces) sources.push_back(Some(budget, updated_, table_.batches()[p.batch], updated_at_, true));
-        for (auto b = first_batch; b <= last_batch; ++b)
+        for (auto b = first_batch; b < behind; ++b)
           sources.push_back(Some(budget, updated_, changes_.rows.batches()[b], updated_at_, false));
         gather(updated_, updated_at_, from);
       }
     }
-    if (removes && !others_at_.empty()) {
+    if (!one && !others_at_.empty()) {
       std::pmr::vector<detail::SortRow> from(&scratch);
       from.reserve(rows);
       ForEachRow(pieces, [&](size_t p, uint64_t row, const ChangeCursor*) { from.push_back({p, row}); });
@@ -190,6 +191,7 @@ class NewVersion {
 
   // Fails if a row changes twice. Returns how many change.
   static uint64_t Check(const Piece& piece) {
+    if (!piece.changes) return 0;
     uint64_t changed = 0, next = piece.first;
     for (auto change = piece.changes->first; !(change == piece.changes->second); change.Next()) {
       const auto place = change.place();
@@ -208,6 +210,10 @@ class NewVersion {
   static void ForEachRow(std::span<const Piece> pieces, const F& f) {
     for (size_t p = 0; p < pieces.size(); ++p) {
       const auto& piece = pieces[p];
+      if (!piece.changes) {
+        for (uint64_t i = 0; i < piece.rows; ++i) f(p, piece.begin + i, nullptr);
+        continue;
+      }
       auto change = piece.changes->first;
       for (uint64_t i = 0; i < piece.rows; ++i) {
         const bool changes = !(change == piece.changes->second) && change.place() == piece.first + i;
@@ -256,6 +262,10 @@ Table WithPlaces(const Table& table, const StatementRunner& run) {
   }, 0));
 }
 
+uint64_t PlacesBytes(const Table& with_places) {
+  return with_places.num_rows() * sizeof(int64_t) + with_places.batches().size() * with_places.schema().fields.size() * sizeof(Column);
+}
+
 Table ApplyChanges(const Table& table, const TableChanges& changes, const StatementRunner& run) {
   const auto old = table.batches(), added = changes.rows.batches();
   const auto bytes = [](const Schema& schema, const Batch& batch, uint64_t begin, uint64_t rows) {
@@ -266,49 +276,49 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
   };
   // The batches of the new version in order: as they are, or the pieces to make one from.
   std::vector<std::variant<Batch, std::vector<Piece>>> parts;
-
-  const auto most = rewrite_piece_rows;
-  ChangeCursor change(changes.rows);
-  uint64_t first = 0;
   struct Room {
     uint64_t rows, bytes;
   };
-  std::optional<Room> room;  // in the last part, if it is of pieces that lose rows
+  std::optional<Room> room;  // in the last part, if it is of pieces that can be joined
+  const auto most = rewrite_piece_rows, few = most / 64;
+  constexpr uint64_t kSmallBytes = 64 << 10;
+  constexpr uint64_t kMostBytes = 16 << 20;  // that one step reads, so that all threads get some
+  const auto add = [&](Piece piece) {
+    // Where rows go away, all columns are made anew. So neighbors can become one batch, at no further cost, and few
+    // rows of each do not leave many small ones. Nor do small batches stay that way, which are cheap to copy.
+    const auto size = bytes(table.schema(), old[piece.batch], piece.begin, piece.rows);
+    if (!piece.removed && (piece.rows >= few || size >= kSmallBytes)) {
+      room.reset();
+      if (piece.changes || piece.rows < old[piece.batch].num_rows()) parts.push_back(std::vector{std::move(piece)});
+      else parts.push_back(old[piece.batch]);
+      return;
+    }
+    const auto stay = piece.rows - std::min(piece.rows, piece.removed);
+    if (!room || stay > room->rows || size > room->bytes) {
+      room = Room{most, std::max(size, kMostBytes)};
+      parts.push_back(std::vector<Piece>());
+    }
+    piece.small = true;
+    std::get<1>(parts.back()).push_back(std::move(piece));
+    *room = {room->rows - stay, room->bytes - size};
+  };
+
+  ChangeCursor change(changes.rows);
+  uint64_t first = 0;
   for (size_t b = 0; b < old.size(); ++b) {
     const auto rows = old[b].num_rows();
-    uint64_t shared = 0;  // the rows from here on have no change yet
-    const auto share = [&](uint64_t end) {
-      if (shared == end) return;
-      if (shared == 0 && end == rows) parts.push_back(old[b]);
-      else parts.push_back(std::vector{Piece{.batch = b, .begin = shared, .rows = end - shared}});
-      room.reset();
-    };
+    uint64_t same = 0;  // the rows from here on have no change yet
     for (uint64_t begin = 0; begin < rows; begin += most) {
       Piece piece{.batch = b, .begin = begin, .rows = std::min(most, rows - begin), .first = first + begin};
       const auto before = change;
       piece.removed = change.SkipTo(piece.first + piece.rows);
       if (change == before) continue;
       piece.changes.emplace(before, change);
-      share(begin);
-      shared = begin + piece.rows;
-      // All columns are made anew where rows go away. So neighbors can become one batch, and few rows of each do not
-      // leave many small ones, which would slow down later queries.
-      constexpr uint64_t kMostBytes = 16 << 20;  // that one step reads, so that all threads get some
-      if (!piece.removed) {
-        room.reset();
-        parts.push_back(std::vector{std::move(piece)});
-        continue;
-      }
-      const auto stay = piece.rows - std::min(piece.rows, piece.removed);
-      const auto size = bytes(table.schema(), old[b], begin, piece.rows);
-      if (!room || stay > room->rows || size > room->bytes) {
-        room = Room{most, std::max(size, kMostBytes)};
-        parts.push_back(std::vector<Piece>());
-      }
-      std::get<1>(parts.back()).push_back(std::move(piece));
-      *room = {room->rows - stay, room->bytes - size};
+      if (same < begin) add({.batch = b, .begin = same, .rows = begin - same});
+      same = begin + piece.rows;
+      add(std::move(piece));
     }
-    share(rows);
+    if (same < rows) add({.batch = b, .begin = same, .rows = rows - same});
     first += rows;
   }
   if (!change.AtEnd()) {
@@ -321,19 +331,30 @@ Table ApplyChanges(const Table& table, const TableChanges& changes, const Statem
   std::vector<size_t> to_make;
   bool copies = false;
   for (size_t i = 0; i < parts.size(); ++i) {
-    if (const auto* pieces = std::get_if<1>(&parts[i])) {
-      to_make.push_back(i);
-      copies = copies || pieces->front().changes;
+    const auto* pieces = std::get_if<1>(&parts[i]);
+    if (!pieces) continue;
+    const auto& piece = pieces->front();
+    if (pieces->size() == 1 && !piece.added && !piece.changes && piece.rows == old[piece.batch].num_rows()) {
+      parts[i] = Batch(old[piece.batch]);  // a small batch without a neighbor to join
+      continue;
     }
+    to_make.push_back(i);
+    copies = copies || !piece.added;
   }
-  // The new version has values of the changes beside the batches that are made here. New rows alone need no copy.
+  // The changes are still there while the new batches are made. New rows alone need no copy.
   uint64_t taken = 0;
-  for (const auto& batch : added) taken += copies ? bytes(changes.rows.schema(), batch, 0, batch.num_rows()) : 0;
+  if (copies) {
+    for (const auto& batch : added)
+      taken += bytes(changes.rows.schema(), batch, 0, batch.num_rows()) + changes.rows.schema().fields.size() * sizeof(Column);
+  }
   const NewVersion version(table, changes);
   auto made = run.build(to_make.size(), [&](const auto& budget, size_t i) {
     const auto& pieces = std::get<1>(parts[to_make[i]]);
-    if (pieces.front().changes) return version.Changed(budget, pieces);
-    return pieces.front().added ? version.NewRows(budget, pieces.front()) : version.Unchanged(budget, pieces.front());
+    const auto& piece = pieces.front();
+    if (piece.added) return version.NewRows(budget, piece);
+    // A few rows of a large batch are copied, so that they do not keep all of its memory.
+    if (pieces.size() == 1 && !piece.changes && !piece.small) return version.Unchanged(budget, piece);
+    return version.Changed(budget, pieces);
   }, taken);
   for (size_t i = 0; i < to_make.size(); ++i) parts[to_make[i]] = std::move(made[i]);
   std::vector<Batch> out;
@@ -466,7 +487,12 @@ std::optional<Query> PlanChanges(PlannerState& st, const StatementAst& stmt, con
   // Before the SELECT below, so that no name in the condition can mean one of its outputs.
   if (where) {
     RefuseHostCalls(st, *where, "WHERE");
-    rows = PlanFromWithPredicates(st, *PlannedTable(std::move(rows), s.pos), Conjuncts(*where));
+    // One by one, as in a SELECT: the first ones keep rows from the others, which could fail for them.
+    std::vector<const ExprAst*> conjuncts;
+    SplitConjuncts(*where, conjuncts);
+    std::vector<ExprAst> conditions;
+    for (const auto* c : conjuncts) conditions.push_back(*c);
+    rows = PlanFromWithPredicates(st, *PlannedTable(std::move(rows), s.pos), std::move(conditions));
   }
   // A filter and a projection keep the order of the rows. The joins for a subquery do not, and nobody
   // promises it for a function of the host.

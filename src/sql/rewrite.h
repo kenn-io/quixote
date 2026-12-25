@@ -47,11 +47,11 @@ ExprAst CastTo(ExprAst value, const Type& type, Position pos);
 QueryAst SelectFrom(std::shared_ptr<TableRefAst> from, std::vector<SelectItemAst> items, std::optional<ExprAst> where,
                     Position pos);
 
-// What a statement runs, with its options. A cancel of the statement ends it.
+// What a statement runs, with its options. A cancel of the statement ends it. The last argument is how many bytes of
+// the memory limit are taken already, by what the statement keeps meanwhile.
 struct StatementRunner {
-  std::function<Table(const Query&)> collect;
-  // Makes this many batches on the CPU threads, one in each step, and returns them in order. The last argument is how
-  // many bytes of the memory limit are taken already, by what the caller keeps beside them.
+  std::function<Table(const Query&, uint64_t)> collect;
+  // Makes this many batches on the CPU threads, one in each step, and returns them in order.
   using MakeBatch = std::function<Batch(const std::shared_ptr<detail::QueryBudget>&, size_t)>;
   std::function<std::vector<Batch>(size_t, MakeBatch, uint64_t)> build;
 };
@@ -61,6 +61,7 @@ struct StatementRunner {
 // The table with one more column behind its own: the place of each row, from 0. The others are shared.
 Table WithPlaces(const Table& table, const StatementRunner& run);
 Schema SchemaWithPlaces(const Schema& schema);
+uint64_t PlacesBytes(const Table& with_places);  // what that has of its own
 // ApplyChanges makes a stored batch anew in pieces of at most this many rows. Tests lower it on their thread.
 inline thread_local uint64_t rewrite_piece_rows = 65536;
 
@@ -72,8 +73,9 @@ struct TableChanges {
   std::vector<bool> updated;    // for each column of the table, whether a change can give a row another value
 };
 // The table with its changes. Rows that stay keep their order, and new ones come behind them. Batches in which
-// nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Batches that
-// lose nearly all of their rows are joined. Fails if two changes have the same place.
+// nothing changes are shared, and so are columns that do not change, unless rows of the batch go away. Neighbors that
+// lose rows or have only a few are joined, because each batch costs all later queries. Fails if two changes have the
+// same place.
 Table ApplyChanges(const Table& table, const TableChanges& changes, const StatementRunner& run);
 
 // --- UPDATE, DELETE and MERGE --------------------------------------------------

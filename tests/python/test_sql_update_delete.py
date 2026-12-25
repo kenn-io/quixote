@@ -50,6 +50,10 @@ def table(cur, query="SELECT * FROM t"):
          [(1, 40, "a"), (2, 40, "a"), (None, 40, "a"), (3, 40, "a")]),
         # A cast fails only for the rows that change.
         ("UPDATE t SET v = CAST(replace(note, 'b', '5') AS INTEGER) WHERE k = 2", 1, [A, (2, 5, "b"), N, C]),
+        # One condition keeps rows from the next, as in a SELECT.
+        ("UPDATE t SET v = 0 WHERE k = 2 AND CAST(replace(note, 'b', '5') AS INTEGER) = 5", 1, [A, (2, 0, "b"), N, C]),
+        ("DELETE FROM t WHERE k = 2 AND CAST(replace(note, 'b', '5') AS INTEGER) = 5", 1, [A, N, C]),
+        ("DELETE FROM t WHERE v <> 20 AND 100 // (v - 20) > 6", 1, [A, B, C]),
     ],
 )
 def test_statements(cur, statement, count, expected):
@@ -98,6 +102,18 @@ def test_a_table_can_have_names_like_our_own(cur):
     cur.execute("UPDATE odd SET __qx_row = __qx_value0, __qx_value0 = __qx_place WHERE __qx_place = 5")
     cur.execute("DELETE FROM odd WHERE __qx_row = 1")
     assert table(cur, "SELECT * FROM odd") == [(6, 5, 5)]
+
+
+# Arrow data can have two columns that SQL cannot tell apart.
+@pytest.mark.parametrize("statement", ['UPDATE t SET "K" = 8', "INSERT INTO t (K, v) VALUES (8, 1)", "DELETE FROM t WHERE k = 1",
+                                       "MERGE INTO t USING (SELECT 1 AS x) s ON t.v = 12 WHEN MATCHED THEN UPDATE SET k = 8"])
+def test_a_name_for_two_columns_is_refused(statement):
+    with adbc.connect() as conn, conn.cursor() as cursor:
+        cursor.adbc_ingest("t", pa.table({"k": [1], "K": ["B"], "v": [12]}), mode="create")
+        with pytest.raises(dbapi.Error, match="(?i)ambiguous column.*k"):
+            cursor.execute(statement)
+        cursor.execute("UPDATE t SET v = v + 1 WHERE v = 12")
+        assert (cursor.rowcount, table(cursor)) == (1, [(1, "B", 13)])
 
 
 def test_types_of_parameters(cur):
@@ -159,6 +175,39 @@ def test_the_memory_limit(session):
     assert rows_of(session, "SELECT count(*), max(length(v)) FROM t") == [(4096, 256)]
     session.execute("UPDATE t SET k = k + 1", memory_limit=700_000)
     assert rows_of(session, "SELECT sum(k), max(length(v)) FROM t") == [(4096 * 4097 // 2, 256)]
+
+
+def store(session, rows, rows_in_a_batch):
+    batches = pa.RecordBatchReader.from_batches(rows.schema, rows.to_batches(max_chunksize=rows_in_a_batch))
+    session.execute("CREATE TABLE t AS SELECT * FROM s", tables={"s": batches})
+
+
+# What a statement holds from one of its steps to the next counts, too: the places of all rows while it looks for
+# the changes, and the changes, with what each small batch of them needs, while it writes the new version.
+@pytest.mark.parametrize(
+    ("rows", "rows_in_a_batch", "statement", "too_little"),
+    [
+        ({"k": range(32768)}, 32768, "DELETE FROM t WHERE k <> 17", 400_000),
+        ({"k": range(2000), "v": ["a" * 400] * 2000}, 2, "UPDATE t SET v = 'b' WHERE k % 2 = 0", 700_000),
+    ],
+)
+def test_the_memory_limit_holds_for_all_steps_together(session, rows, rows_in_a_batch, statement, too_little):
+    store(session, pa.table(rows), rows_in_a_batch)
+    before = rows_of(session)
+    with pytest.raises(qe.ResourceLimitError):
+        session.execute(statement, memory_limit=too_little)
+    assert rows_of(session) == before
+    session.execute(statement, memory_limit=8 << 20)
+    assert rows_of(session) != before
+
+
+# A table that was filled row by row does not stay that way. Each batch would cost every later query.
+def test_tiny_batches_are_joined(session):
+    store(session, pa.table({"k": range(300), "v": range(300)}), 1)
+    session.execute("DELETE FROM t WHERE k % 3 <> 0")
+    session.execute("UPDATE t SET v = -1 WHERE k = 30")
+    assert rows_of(session) == [(k, -1 if k == 30 else k) for k in range(0, 300, 3)]
+    assert pa.table(session.sql("SELECT * FROM t").collect()).column("k").num_chunks == 1
 
 
 def nullable(f):

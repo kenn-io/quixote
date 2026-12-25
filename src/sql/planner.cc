@@ -4508,9 +4508,12 @@ void PublishRewrite(detail::SessionCatalog& cat, const StoredTable& stored, cons
 size_t StoredColumn(const Schema& schema, const std::string& name, std::vector<bool>& taken, std::string_view verb,
                     Position pos) {
   const auto folded = detail::FoldAscii(name);
-  const auto field = std::ranges::find(schema.fields, folded, [](const Field& f) { return detail::FoldAscii(f.name); });
+  const auto named = [&](const Field& f) { return detail::FoldAscii(f.name) == folded; };
+  const auto field = std::ranges::find_if(schema.fields, named);
   const auto place = static_cast<size_t>(field - schema.fields.begin());
   if (field == schema.fields.end()) Fail(pos, "unknown column in " + std::string(verb) + ": " + name);
+  // Arrow data can have names that differ only in case.
+  if (std::any_of(field + 1, schema.fields.end(), named)) Fail(pos, "ambiguous column in " + std::string(verb) + ": " + name);
   if (taken[place])
     Fail(pos, std::string("column ") + (verb == "UPDATE" ? "assigned" : "listed") + " twice in " + std::string(verb) + ": " + name);
   taken[place] = true;
@@ -4882,16 +4885,24 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
   if (const auto changing = AsChanging(stmt)) {
     auto statement = std::make_optional<StatementState>(active, statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
-    const StatementRunner run{[&](const Query& q) { return collect(q, options); }, build};
+    const StatementRunner run{[&](const Query& q, uint64_t taken) {
+      auto rest = options;
+      const auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), options.memory_limit);
+      rest.memory_limit = limit - std::min(taken, limit - 1);
+      return collect(q, rest);
+    }, build};
     const Table& read = prepared.stored.table;
     if (const auto* del = std::get_if<DeleteAst>(&stmt.body); del && !del->where) {
       PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(read.schema(), {}), cancelled, del->pos);
       return {std::nullopt, static_cast<int64_t>(read.num_rows())};
     }
+    uint64_t places = 0;
     auto planned = [&] {
       PlannerState st{session, *statement, tables, params};
       st.table_resolver = active_resolver;
-      st.rewrite_source = session.FromTable(prepared.places ? WithPlaces(read, run) : read);
+      auto rows = prepared.places ? WithPlaces(read, run) : read;
+      if (prepared.places) places = PlacesBytes(rows);
+      st.rewrite_source = session.FromTable(std::move(rows));
       return PlanChanges(st, stmt, prepared);
     }();
     statement.reset();
@@ -4899,7 +4910,7 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     std::optional<Table> rows;
     int64_t affected = 0;
     try {
-      const TableChanges changes{run.collect(*planned), prepared.columns, prepared.updated};
+      const TableChanges changes{run.collect(*planned, places), prepared.columns, prepared.updated};
       planned.reset();  // it has the places of all rows
       affected = static_cast<int64_t>(changes.rows.num_rows());
       rows = ApplyChanges(read, changes, run);
