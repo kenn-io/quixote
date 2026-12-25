@@ -6,6 +6,7 @@
 #include "spill.h"
 #include "sql/catalog.h"
 #include "host_function.h"
+#include "table_function.h"
 #include "shared_subplan.h"
 
 #include <algorithm>
@@ -50,6 +51,24 @@ bool IsCancellation(const std::exception_ptr& error) noexcept {
     return false;
   }
 }
+
+// Copies share the text, so a query can fail with one when no memory is left. Never destroyed: a thread can
+// cancel until the end.
+const EngineError& QueryCancelled() {
+  static const auto& error = *new EngineError(ErrorCode::Cancelled, "query cancelled");
+  return error;
+}
+}  // namespace
+
+TimeSlices::TimeSlices()
+    : now([] { return int64_t(std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count()); }) {}
+TimeSlices& TimeSliceSettings() {
+  static TimeSlices settings;
+  return settings;
+}
+namespace {
+// When the context that runs on this thread first found somebody waiting.
+thread_local std::optional<int64_t> slice_began;
 }  // namespace
 
 struct RuntimeState : MemoryObserver {
@@ -78,7 +97,9 @@ struct RuntimeState : MemoryObserver {
   RuntimeState(RuntimeOptions options, std::unique_ptr<Executor> cpu_executor)
       : options(options), ledger(std::make_shared<MemoryLedger>()),
         cpu(std::move(cpu_executor)), io(MakeThreadPool(options.io_threads)),
-        metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes()) {}
+        metadata(ledger, sizeof(RuntimeState) + cpu->metadata_bytes() + io->metadata_bytes()) {
+    (void)QueryCancelled();  // before it is needed
+  }
 
   bool IsForkedChild() const noexcept {
 #ifndef _WIN32
@@ -169,11 +190,22 @@ struct RuntimeState : MemoryObserver {
            !context.io_pending && !context.io_running;
   }
 
+  // For a context that finds others waiting. The first look starts its slice.
+  bool SliceIsOver() const {
+    if (!has_slices) return true;
+    const auto& slices = TimeSliceSettings();
+    const auto now = slices.now.load(std::memory_order_relaxed)();
+    if (!slice_began) slice_began = now;
+    const auto& length = without_thread.load(std::memory_order_relaxed) ? slices.length_for_new : slices.length;
+    return now - *slice_began >= length.load(std::memory_order_relaxed);
+  }
+
   void RemoveCpu(QueryState& query) noexcept {
     if (query.cpu_queue_ == QueryState::CpuQueue::None) return;
     auto& queue = query.cpu_queue_ == QueryState::CpuQueue::Unassigned ? cpu_unassigned : cpu_assigned;
     queue.Remove(query, &QueryState::cpu_link_);
     query.cpu_queue_ = QueryState::CpuQueue::None;
+    without_thread.store(cpu_unassigned.first, std::memory_order_relaxed);
   }
 
   // Publish a single snapshot for readers. XOR recovers the sole query when
@@ -200,6 +232,7 @@ struct RuntimeState : MemoryObserver {
     if (desired != QueryState::CpuQueue::None) {
       auto& queue = desired == QueryState::CpuQueue::Unassigned ? cpu_unassigned : cpu_assigned;
       queue.Append(query, &QueryState::cpu_link_);
+      without_thread.store(cpu_unassigned.first, std::memory_order_relaxed);
       query.cpu_queue_ = desired;
     }
   }
@@ -247,7 +280,7 @@ struct RuntimeState : MemoryObserver {
 
   void CancelLocked(QueryState& query) noexcept {
     if (query.published_) return;
-    try { throw EngineError(ErrorCode::Cancelled, "query cancelled"); }
+    try { throw EngineError(QueryCancelled()); }
     catch (...) { FailLocked(query, std::current_exception()); }
   }
 
@@ -353,6 +386,7 @@ struct RuntimeState : MemoryObserver {
           if (!query->IsTerminal()) {
             QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
             auto& context = (*query->contexts_)[index];
+            slice_began.reset();
             for (unsigned turn = 0;; ++turn) {
               const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
               completion.wake_generation = gen;
@@ -371,7 +405,7 @@ struct RuntimeState : MemoryObserver {
               }
               if (completion.result != InvokeResult::Ready ||
                   query->ShouldYield() ||
-                  query->has_cpu_ready_.load(std::memory_order_acquire) ||
+                  (query->has_cpu_ready_.load(std::memory_order_acquire) && SliceIsOver()) ||
                   query->HasOutstandingIO(index) ||
                   std::atomic_ref(context.io_wake).load(std::memory_order_acquire)) break;
               // Query work is visible on every turn. Also check the executor
@@ -939,8 +973,12 @@ struct RuntimeState : MemoryObserver {
 #endif
   std::shared_ptr<MemoryLedger> ledger;
   std::unique_ptr<Executor> cpu, io;
+  // An arena that the host shares gets its thread back after each step, so no context goes on there.
+  const bool has_slices = cpu->CanContinueInPlace();
   MetadataCharge metadata;
   alignas(64) std::atomic<uintptr_t> runnable{0};
+  // Whether a query is ready to run and none of its contexts has a thread. Changes under the mutex.
+  std::atomic<bool> without_thread{false};
   std::atomic<bool> cleanup_due{false};  // A hook or a cleanup waits for a CPU task to end. Changes under the mutex.
   alignas(64) std::atomic<std::size_t> cpu_queued_total{0};
   alignas(64) mutable std::mutex mutex;
@@ -992,9 +1030,9 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
 
 bool QueryState::ShouldYield() const {
   const auto owner = runtime_->runnable.load(std::memory_order_acquire);
-  if (owner && owner != reinterpret_cast<uintptr_t>(this)) return true;
-  return runtime_->cpu_queued_total.load(std::memory_order_acquire) >
-         cpu_queued_.load(std::memory_order_acquire);
+  const bool others = (owner && owner != reinterpret_cast<uintptr_t>(this)) ||
+      runtime_->cpu_queued_total.load(std::memory_order_acquire) > cpu_queued_.load(std::memory_order_acquire);
+  return others && runtime_->SliceIsOver();
 }
 
 void QueryState::Wake() noexcept {
@@ -1419,6 +1457,16 @@ void Session::RegisterFunction(std::string name, std::vector<Type> arguments, Ty
 }
 
 bool Session::UnregisterFunction(std::string_view name) { return state_->catalog->UnregisterFunction(name); }
+
+void Session::RegisterTableFunction(std::string name, TableFunction function) {
+  sql::CheckFunctionName(*this, name);
+  sql::CheckTableFunction(name, function);
+  state_->catalog->RegisterTableFunction({std::move(name), std::move(function)});
+}
+
+bool Session::UnregisterTableFunction(std::string_view name) {
+  return state_->catalog->UnregisterTableFunction(name);
+}
 
 std::vector<CatalogEntry> Session::ListTables() const {
   const auto snapshot = state_->catalog->Snapshot();

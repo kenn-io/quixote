@@ -78,7 +78,7 @@ query memory limit. Reduce the row group size when writing very large values.
 | Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
 | LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
 | Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
-| Timestamp | INT64 with TIMESTAMP(MICROS) or legacy TIMESTAMP_MICROS | TIMESTAMP(MICROS), preserving the UTC flag |
+| Timestamp | INT64 with TIMESTAMP(MILLIS, MICROS or NANOS), legacy TIMESTAMP_MILLIS or legacy TIMESTAMP_MICROS. Values keep the unit of the file, so none loses digits. INT96 is not supported. | TIMESTAMP(MICROS), preserving the UTC flag. Cast other units first: `CAST(t AS TIMESTAMP)` drops the digits after microseconds. |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
@@ -92,6 +92,9 @@ A string column must hold valid UTF-8, also inside lists and structs. Quixote
 checks every string that a query takes from the file, and raises an error that
 names the column and the file. Damaged text that a query uses only in a filter,
 or only for `octet_length`, may raise no error. Binary columns can hold any bytes.
+
+A decimal column of up to 18 digits must hold values that fit in 64 bits. If a query
+reads one that does not, it raises an error that names the column and the file.
 
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.

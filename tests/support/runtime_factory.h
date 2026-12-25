@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include "executor.h"
+#include "join.h"
 #include "quixote/runtime.h"
 #ifdef QUIXOTE_TEST_TBB
 #include "quixote/tbb.h"
@@ -14,6 +15,8 @@ std::atomic<uint64_t>& RowsPerContext();
 }
 
 inline std::shared_ptr<quixote::Runtime> MakeTestRuntime(quixote::RuntimeOptions options = {}) {
+  // The tables of most tests have a few rows. Their joins are to divide the build side like those of large tables.
+  quixote::detail::PartLimits().rows_per_part = 2;
   // The tables of most tests have a few rows. Their joins and unions still have to run on all threads.
   quixote::detail::RowsPerContext() = 1;
 #ifdef QUIXOTE_TEST_TBB

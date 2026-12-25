@@ -38,8 +38,12 @@ class SeriesIndex {
   // What a thread needs to look up series.
   struct Lookup {
     static constexpr size_t rows = SwissTable::kMiniBatchLength;
-    explicit Lookup(std::pmr::memory_resource* resource) : workspace(resource, 64 * 1024) {}
+    explicit Lookup(std::pmr::memory_resource* resource)
+        : workspace(resource, 64 * 1024), words(resource), texts(resource) {}
     swiss_util::TempVectorStack workspace;
+    // The keys of the rows, `rows` places for each key column. A string has its hash here and its bytes in `texts`.
+    std::pmr::vector<uint64_t> words;
+    std::pmr::vector<std::string_view> texts;
     std::array<uint32_t, rows> hashes, ids;
     std::array<uint8_t, rows> slots, valid;
     std::array<uint8_t, rows / 8> matches;
@@ -76,9 +80,14 @@ class SeriesIndex {
   enum class Phase : uint8_t { Append, Check, Group, Distribute, Order, Ready };
   // Numbers different keys from zero, in the order in which they come.
   struct Dictionary {
-    explicit Dictionary(std::pmr::memory_resource* resource) : table(resource), keys(resource) {}
+    explicit Dictionary(std::pmr::memory_resource* resource)
+        : table(resource), rows(resource), words(resource), texts(resource) {}
+    size_t size() const { return rows.size(); }
     SwissTable table;
-    std::pmr::vector<Row> keys;  // The first row with each of them.
+    std::pmr::vector<Row> rows;  // The first row with each of them.
+    // As in Lookup, but with the words of each key side by side. The bytes of strings stay in the batches.
+    std::pmr::vector<uint64_t> words;
+    std::pmr::vector<std::string_view> texts;
   };
   // Some rows in source order. They all lie in one batch.
   struct Chunk {
@@ -90,23 +99,27 @@ class SeriesIndex {
     // For each of these keys the number of its rows, and then the position of the next one.
     std::pmr::vector<uint32_t> places;
   };
-  // Rows whose keys are looked up: `rows` of `columns`, or `own` rows of this table.
-  struct KeyRows {
-    const SeriesIndex& index;
-    const Dictionary& dictionary;
-    std::span<const size_t> keys;
-    std::span<const Column> columns;
-    const uint64_t* rows;
-    const Row* own = nullptr;
-    std::pmr::vector<Row>* added = nullptr;  // Gets the rows with new keys.
-  };
   struct View {
+    explicit View(const Column& column);
     const std::byte* values;
     const uint8_t* valid;
+    const std::byte* offsets;  // Of strings.
     uint64_t offset;
+    uint8_t offset_width;
+  };
+  // What Compare gets from Match.
+  struct Matching {
+    const Dictionary& dictionary;
+    const Lookup& lookup;
+    std::span<const uint8_t> texts;
   };
 
-  void Match(const KeyRows& input, size_t count, Lookup& lookup) const;
+  // Loads `count` rows of key column `key` into a lookup. `at(i)` gives the view and the row of the i-th.
+  template <class Source>
+  void Load(size_t key, size_t count, Lookup& lookup, Source at) const;
+  void StartLoad(size_t count, Lookup& lookup) const;
+  // Finds the numbers of the loaded keys.
+  void Match(const Dictionary& dictionary, size_t count, Lookup& lookup) const;
   static void Compare(int count, const uint16_t* selection, const uint32_t* ids, uint32_t* mismatches, uint16_t* out,
                       void* context);
   // The numbers of the keys of rows without null keys. New keys get the next numbers.
@@ -127,6 +140,7 @@ class SeriesIndex {
   const Schema& schema_;
   const SeriesColumns columns_;
   const size_t task_rows_, lookup_rows_;  // Rows of one task, and keys that are looked up together.
+  std::pmr::vector<uint8_t> text_keys_;  // Whether each key is a string.
   Phase phase_ = Phase::Append;
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<uint32_t> starts_;  // The number of rows before each batch.

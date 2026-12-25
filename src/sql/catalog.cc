@@ -4,6 +4,7 @@
 #include <atomic>
 #include "cancel_token.h"
 #include "host_function.h"
+#include "table_function.h"
 #include "quixote/error.h"
 #include "path_text.h"
 #include "runtime.h"
@@ -263,7 +264,7 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
 
 CatalogSnapshot SessionCatalog::Snapshot() const {
   std::lock_guard lock(admission_);
-  return {temp, database, temp->Current(), database->Current(), hosts_, functions_};
+  return {temp, database, temp->Current(), database->Current(), hosts_, functions_, table_functions_};
 }
 
 std::shared_ptr<Catalog> CatalogSnapshot::FindHost(std::string_view catalog) const {
@@ -381,52 +382,54 @@ static std::shared_ptr<const Map> Publish(std::shared_ptr<const Map>& entries, s
   return std::exchange(entries, std::move(next));
 }
 
-void SessionCatalog::RegisterHost(std::string_view name, std::shared_ptr<Catalog> catalog) {
-  // `catalog` keeps its reference, so that a failure below does not destroy the host's object under the lock.
-  std::shared_ptr<const HostCatalogs> previous;
+template <class Map>
+void SessionCatalog::Put(std::shared_ptr<const Map>& entries, std::string_view name, typename Map::mapped_type value) {
+  std::shared_ptr<const Map> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  previous = Publish(hosts_, FoldAscii(name), catalog);
+  previous = Publish(entries, FoldAscii(name), value);
 }
 
-bool SessionCatalog::UnregisterHost(std::string_view name) {
+template <class Map>
+bool SessionCatalog::Remove(std::shared_ptr<const Map>& entries, std::string_view name) {
   const auto key = FoldAscii(name);
-  std::shared_ptr<const HostCatalogs> previous;
+  std::shared_ptr<const Map> previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  if (!hosts_ || !hosts_->contains(key)) return false;
-  previous = Publish(hosts_, key, nullptr);
+  if (!entries || !entries->contains(key)) return false;
+  previous = Publish(entries, key, nullptr);
   return true;
 }
+
+void SessionCatalog::RegisterHost(std::string_view name, std::shared_ptr<Catalog> catalog) {
+  Put(hosts_, name, std::move(catalog));
+}
+bool SessionCatalog::UnregisterHost(std::string_view name) { return Remove(hosts_, name); }
 
 void SessionCatalog::RegisterFunction(HostFunction function) {
   const auto shared = std::make_shared<const HostFunction>(std::move(function));
-  std::shared_ptr<const HostFunctions> previous;
-  std::lock_guard admission(admission_);
-  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  previous = Publish(functions_, FoldAscii(shared->name), shared);
+  Put(functions_, shared->name, shared);
 }
+bool SessionCatalog::UnregisterFunction(std::string_view name) { return Remove(functions_, name); }
 
-bool SessionCatalog::UnregisterFunction(std::string_view name) {
-  const auto key = FoldAscii(name);
-  std::shared_ptr<const HostFunctions> previous;
-  std::lock_guard admission(admission_);
-  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-  if (!functions_ || !functions_->contains(key)) return false;
-  previous = Publish(functions_, key, nullptr);
-  return true;
+void SessionCatalog::RegisterTableFunction(HostTableFunction function) {
+  const auto shared = std::make_shared<const HostTableFunction>(std::move(function));
+  Put(table_functions_, shared->name, shared);
 }
+bool SessionCatalog::UnregisterTableFunction(std::string_view name) { return Remove(table_functions_, name); }
 
 void SessionCatalog::Close() noexcept {
   DatabaseCatalog::Version temp_entries, main_entries;
   std::shared_ptr<const HostCatalogs> hosts;
   std::unique_ptr<OpenedFilesMap> opened;
   std::shared_ptr<const HostFunctions> functions;
+  std::shared_ptr<const HostTableFunctions> table_functions;
   std::lock_guard lock(admission_);
   closed_ = true;
   opened = TakeOpened();
   hosts.swap(hosts_);
   functions.swap(functions_);
+  table_functions.swap(table_functions_);
   temp_entries = temp->TakeAll();
   if (owns_database_) main_entries = database->TakeAll();
 }
