@@ -566,18 +566,22 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
   const auto row_at = [&](size_t r) { return selection ? uint64_t{(*selection)[r]} : r; };
   auto& changed = w.tile_changed;
   changed.resize(rows);
-  MarkKeyChanges(scratch, plan_.keys, input, begin, count, selection, changed);
-  if (!w.run_gauge.Long(rows, std::ranges::count(changed, uint8_t{1}))) return 0;
+  if (!MarkKeyChanges(scratch, plan_.keys, input, begin, count, selection, changed) ||
+      !w.run_gauge.Long(rows, std::ranges::count(changed, uint8_t{1}))) return 0;
 
   // A staged row says once for each aggregate whether it has a value, and has one count for all. So a run ends where
-  // a value to count follows a NULL, or the other way round.
-  const auto value = [&](size_t a) {
+  // a value to count follows a NULL, or the other way round. If a value cannot be computed, the rows go on one by one,
+  // so that the same error is reported as ever.
+  Vector v;
+  const auto evaluate = [&](size_t a) {
     const auto& expr = *plan_.values[a]->left;
-    if (expr.op == Op::Column) return ColumnVector(expr.type, input[expr.column], begin);
+    if (expr.op == Op::Column) {
+      v = ColumnVector(expr.type, input[expr.column], begin);
+      return true;
+    }
     scratch.next = 0;
-    const auto v = Evaluate(scratch, expr, input, begin, count, selection);
-    if (const auto err = FirstError(v, {}, count, selection, false)) ThrowFailure(scratch, expr, input, begin, count, *err);
-    return v;
+    v = Evaluate(scratch, expr, input, begin, count, selection);
+    return !FirstError(v, {}, count, selection, false);
   };
   const auto counts = [&](size_t a) {
     return layout_.aggs[a].kind != AggKind::CountRows && layout_.aggs[a].kind != AggKind::KeptNumber &&
@@ -585,7 +589,7 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
   };
   for (size_t a = 0; a < A; ++a) {
     if (!counts(a)) continue;
-    const auto v = value(a);
+    if (!evaluate(a)) return 0;
     if (v.validity) for (size_t r = 1; r < rows; ++r) changed[r] |= IsValid(v, row_at(r)) != IsValid(v, row_at(r - 1));
   }
   w.run_starts.clear();
@@ -607,7 +611,7 @@ size_t RadixGroupState::FoldRuns(WorkerState& w, KernelScratch& scratch, std::sp
     const auto& slot = layout_.aggs[a];
     const auto& expr = *plan_.values[a];
     if (slot.kind == AggKind::CountRows) continue;
-    const auto v = value(a);
+    if (!evaluate(a)) return 0;
     auto* to = staged + slot.offset;
     const auto put = [&](size_t i, const auto& what) {
       SetValidBit(staged + i * stride, K + a);
@@ -1077,6 +1081,9 @@ void RadixGroupState::FinishWorkerFlush(size_t worker) {
   std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_part);
   std::pmr::vector<TileStr>(table_resource_).swap(w.tile_strs);
   std::pmr::string(table_resource_).swap(w.tile_text_copy);
+  std::pmr::vector<uint8_t>(table_resource_).swap(w.tile_changed);
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.run_starts);
+  std::pmr::vector<uint32_t>(table_resource_).swap(w.run_rows);
   std::pmr::vector<uint32_t>(table_resource_).swap(w.own_rows);
   std::pmr::vector<uint8_t>(table_resource_).swap(w.own_part);
 }

@@ -365,15 +365,16 @@ bool FindRuns(KernelScratch& scratch, const BoundPlan& plan, std::span<const Col
       (first.type == Type::Int32 || first.type == Type::Int64 || first.type == Type::Date32);
   const bool byte_pairs = plan.keys.size() == 2 && work.byte_pairs;
   if (rows < 64 || integers || byte_pairs || groups.Appending() || !work.run_gauge.Look()) return false;
-  const auto mark = [&](size_t n) {
+  size_t runs = 0;
+  const auto look = [&](size_t n) {
     work.changed.resize(n);
-    MarkKeyChanges(scratch, plan.keys, input, begin, selection ? count : n, selection ? Selection(selection->first(n)) : selection, work.changed);
-    return static_cast<size_t>(std::ranges::count(work.changed, uint8_t{1}));
+    if (!MarkKeyChanges(scratch, plan.keys, input, begin, selection ? count : n,
+                        selection ? Selection(selection->first(n)) : selection, work.changed)) return false;
+    runs = std::ranges::count(work.changed, uint8_t{1});
+    return work.run_gauge.Long(n, runs);
   };
-  const auto sample = std::min(rows, kSample);
-  auto runs = mark(sample);
-  if (!work.run_gauge.Long(sample, runs)) return false;
-  if (sample < rows) runs = mark(rows);
+  // The rest of the batch can differ from its first rows.
+  if (!look(std::min(rows, kSample)) || (rows > kSample && !look(rows))) return false;
   work.run_starts.resize(runs);
   work.run_rows.resize(runs);
   size_t n = 0;

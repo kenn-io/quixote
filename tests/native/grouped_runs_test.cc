@@ -115,6 +115,122 @@ void ARunIsOneStagedRow() {
   CHECK(Partition(plan, kSchema, columns).staged == 4096);
 }
 
+// After a stretch without runs the search for them goes on, only less often.
+void RunsAreFoundAgain() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {Col("v").Max()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 16'384; ++i) for (auto& column : columns) column.push_back(i < 4096 ? i : i / 8);
+  // 4,096 single rows and 1,536 runs of eight. A few thousand rows may pass before the next look.
+  CHECK(Partition(plan, kSchema, columns).staged < 8192);
+}
+
+// Of rows with equal ranks in one run the first stays, for the least and for the greatest.
+void EqualRanksKeepTheFirstOfARun() {
+  // What the binding of a query stores for arg_min and arg_max of numbers.
+  const auto kept = [](const Expr& arg, const char* name) {
+    const auto& node = ExprAccess::Get(arg);
+    const auto operand = StructPack({{"condition", Lit(true)}, {"value", Col("v")}, {"key1", Col("m")}});
+    return ExprAccess::Store(Op::KeepNumber, operand, node.decimal, node.value).Alias(name);
+  };
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")},
+      {kept(Col("v").ArgMin(Col("m")), "least"), kept(Col("v").ArgMax(Col("m")), "greatest")});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 100; ++i) {
+    columns[0].push_back(1);
+    columns[1].push_back(i % 10 == 3 ? 0 : i % 10 == 5 ? 9 : 4);
+    columns[2].push_back(i);
+    columns[3].push_back(0);
+  }
+  const auto result = Partition(plan, kSchema, columns);
+  CHECK(result.staged == 1 && result.groups.at({1}) == (std::vector<Cell>{3, 5}));
+}
+
+// A context that finds the queue of a partition full groups the partition's rows itself. It must get every row of a
+// run back, with its place in the batch.
+void RowsOfARunAreHandedBack() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()});
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 16 << 10);
+  constexpr int64_t kRows = 4096, kRun = 16;
+  int64_t next = 0;
+  const auto batch = [&] {
+    std::vector<std::vector<Cell>> columns(4);
+    for (int64_t i = 0; i < kRows; ++i) for (auto& column : columns) column.push_back((next + i) / kRun);
+    next += kRows;
+    return FixtureBatch(kSchema, columns);
+  };
+  bool full = false;
+  for (int i = 0; i < 1000 && !full; ++i)
+    full = !radix.ScatterBatch(0, scratch, Columns(batch()), 0, kRows, {}, 0).empty();
+  CHECK(full);
+  std::vector<uint32_t> odd;
+  for (uint32_t r = 1; r < kRows; r += 2) odd.push_back(r);
+  const auto input = batch();
+  const size_t staged = radix.PendingRows();
+  const auto back = radix.ScatterBatch(0, scratch, Columns(input), 0, kRows, odd, 0);
+  std::map<uint32_t, size_t> runs;
+  for (size_t i = 0; i < back.size(); ++i) {
+    CHECK(back[i] % 2 == 1 && back[i] < kRows && (!i || back[i] > back[i - 1]));
+    ++runs[back[i] / kRun];
+  }
+  CHECK(!runs.empty());
+  for (const auto& [run, rows] : runs) CHECK(rows == kRun / 2);
+  // The other runs are staged, one row for each.
+  CHECK(radix.PendingRows() - staged == kRows / kRun - runs.size());
+}
+
+// Two expressions fail, the second one in an earlier row. The error is that of the first expression, as it is without
+// a search for runs.
+void ErrorsAreThoseOfSingleRows() {
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 2048; ++i) for (auto& column : columns) column.push_back(1);
+  columns[2].front() = 0;
+  columns[1].back() = 0;
+  const auto modulo = Col("v").Modulo(Col("m")), division = Lit(int64_t{1}).IntDivide(Col("v"));
+  const auto error = [](const auto& run) -> std::string {
+    try {
+      run();
+    } catch (const EngineError& failure) {
+      return failure.what();
+    }
+    return {};
+  };
+  const auto has = [](const std::string& text, std::string_view part) { return text.find(part) != std::string::npos; };
+  const auto by_keys = [&](const std::vector<Expr>& keys) {
+    const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    GroupState groups(&memory.resource, plan, &memory.resource);
+    const auto input = FixtureBatch(kSchema, columns);
+    AccumulateGroups(scratch, plan, Columns(input), 0, columns[0].size(), {}, groups);
+  };
+  CHECK(has(error([&] { by_keys({division, Col("k"), Col("d")}); }), "integer division"));
+  CHECK(has(error([&] { by_keys({modulo, division, Col("k")}); }), "modulo"));
+  // Here one tile has both faults.
+  for (auto& column : columns) column.erase(column.begin() + 1, column.begin() + 1025);
+  const auto values = [&](const std::vector<Expr>& reductions) {
+    Partition(BindGroupBy(BindInput(kSchema), {Col("k")}, reductions), kSchema, columns);
+  };
+  CHECK(has(error([&] { values({division.Count()}); }), "integer division"));
+  CHECK(has(error([&] { values({modulo.Min(), division.Count()}); }), "modulo"));
+}
+
+// The first 1,024 rows of a batch are one run, and the others have none. Then the batch must need no more memory
+// than one without runs, beside a mark for each row.
+void AMisleadingStartTakesNoMemory() {
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m"), Col("v")}, {CountRows()});
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < 32'768; ++i) for (auto& column : columns) column.push_back(i < 1024 ? 0 : i % 2);
+  const auto input = FixtureBatch(kSchema, columns);
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 10);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  GroupState groups(&resource, plan, &resource);
+  AccumulateGroups(scratch, plan, Columns(input), 0, 32'768, {}, groups);
+  CHECK(groups.size() == 2 && groups.accumulators()[0].count == 16'896);
+}
+
 // The digits of a float sum depend on the order of the additions, so its rows stay single.
 void FloatSumsStaySingle() {
   const Schema schema{{{"k", Type::Int64, false}, {"x", Type::Float64, false}}};
@@ -164,6 +280,11 @@ int main() {
     RunsAndNulls();
     FloatSumsStaySingle();
     DecimalRunsBeyond64Bits();
+    RunsAreFoundAgain();
+    EqualRanksKeepTheFirstOfARun();
+    RowsOfARunAreHandedBack();
+    ErrorsAreThoseOfSingleRows();
+    AMisleadingStartTakesNoMemory();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
