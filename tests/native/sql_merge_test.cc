@@ -43,7 +43,7 @@ const std::byte* Storage(const Batch& batch, size_t column) {
 }
 
 sql::StatementRunner OnThisThread() {
-  return {{}, [](size_t count, const sql::StatementRunner::MakeBatch& make) {
+  return {{}, [](size_t count, const sql::StatementRunner::MakeBatch& make, uint64_t) {
     const auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), uint64_t{1} << 20);
     std::vector<Batch> out;
     for (size_t i = 0; i < count; ++i) {

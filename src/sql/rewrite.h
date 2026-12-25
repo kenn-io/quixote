@@ -50,9 +50,10 @@ QueryAst SelectFrom(std::shared_ptr<TableRefAst> from, std::vector<SelectItemAst
 // What a statement runs, with its options. A cancel of the statement ends it.
 struct StatementRunner {
   std::function<Table(const Query&)> collect;
-  // Makes this many batches on the CPU threads, one in each step, and returns them in order.
+  // Makes this many batches on the CPU threads, one in each step, and returns them in order. The last argument is how
+  // many bytes of the memory limit are taken already, by what the caller keeps beside them.
   using MakeBatch = std::function<Batch(const std::shared_ptr<detail::QueryBudget>&, size_t)>;
-  std::function<std::vector<Batch>(size_t, MakeBatch)> build;
+  std::function<std::vector<Batch>(size_t, MakeBatch, uint64_t)> build;
 };
 
 // --- Changes to a stored table (rewrite.cc) ------------------------------------
