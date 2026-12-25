@@ -86,6 +86,13 @@ def _eval_report(
     }
 
 
+class _PrHeads:
+    """For a client whose pull requests get no new commit during a run."""
+
+    def get_pr_head(self, repo: str, number: int) -> tuple[str, str]:
+        return next((pr.head_sha, pr.base_ref) for pr in self.list_open_prs(repo) if pr.number == number)
+
+
 def _make_pr(
     number: int = 42,
     head_sha: str = "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
@@ -478,7 +485,7 @@ def test_head_eval_timeout_comments_as_pr_failure_while_base_eval_timeout_is_inf
     posted: list[tuple[int, str]] = []
     open_prs = [_make_pr(20, "sha_hang"), _make_pr(21, "sha_base_hang")]
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -732,7 +739,7 @@ def test_poll_once_trust_gate_blocks_untrusted_prs_and_allows_write_collaborator
     compared: list[str] = []
     posted: list[int] = []
 
-    class TrustClient:
+    class TrustClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -1427,6 +1434,7 @@ def test_a_comparison_can_end_before_each_of_its_steps(tmp_path: Path, monkeypat
         )
 
     assert compare().status == "no_regression" and bench.builds == ALL_BUILDS
+    assert steps[0] == len(bench.builds) + len(bench.runs)
     for last[0] in range(steps[0]):
         with pytest.raises(pr_smoke.HeadMovedError):
             compare()
@@ -1603,7 +1611,7 @@ def test_poll_once_skips_non_engine_prs_without_benchmarking(tmp_path: Path) -> 
     ]
     compare_called: list[int] = []
 
-    class _Client:
+    class _Client(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "tok"
 
@@ -1687,7 +1695,7 @@ def test_poll_once_counts_infra_failures_toward_max_runs(tmp_path: Path) -> None
     open_prs = [_make_pr(30, "sha_30"), _make_pr(31, "sha_31")]
     compared: list[str] = []
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -1735,7 +1743,7 @@ def test_poll_once_caps_runs_on_publish_error_and_retries_pending_comment_withou
     posted: list[tuple[int, str]] = []
     fail_publish = [True]
 
-    class FlakyPublishClient:
+    class FlakyPublishClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -1935,7 +1943,7 @@ def test_poll_once_busy_and_head_moved_do_not_trigger_cooldown(tmp_path: Path) -
     branch_tip = ["main_sha_1"]
     branch_sha_calls: list[str] = []
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2085,7 +2093,7 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
     clock, noisy, order = [1000.0], {"sha_1", "sha_2"}, []
     open_prs = [_make_pr(1, "sha_1"), _make_pr(2, "sha_2")]
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2133,7 +2141,9 @@ def test_a_head_that_never_ran_goes_before_one_that_noise_sent_back(tmp_path: Pa
 def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     heads = {1: ("one-a", "main"), 2: ("two-a", "main")}
     pushed: list[tuple[int, tuple[str, str]]] = []
+    pushed_last: list[tuple[int, tuple[str, str]]] = []
     finished: list[str] = []
+    comments: list[str] = []
     unreachable: list[Exception] = []
 
     class Client:
@@ -2158,6 +2168,7 @@ def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.Ca
             return "write"
 
         def create_comment(self, repo: str, number: int, body: str) -> int:
+            comments.append(heads[number][0])
             return 1
 
         def get_comment(self, repo: str, comment_id: int) -> str:
@@ -2171,7 +2182,10 @@ def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.Ca
         if pushed:
             number, heads[number] = pushed.pop()
         kwargs["before_step"]()
-        finished.append(head_sha)
+        if pushed_last:
+            number, heads[number] = pushed_last.pop()
+        else:
+            finished.append(head_sha)
         return pr_smoke.SmokeResult(
             status="no_regression", base_sha=base_sha, head_sha=head_sha, scale="100",
             host="linux-x86_64", threads=16, rounds=4, pinned=True, max_other_cpus=0.05,
@@ -2197,17 +2211,24 @@ def test_a_push_ends_the_run_of_the_old_commit(tmp_path: Path, capsys: pytest.Ca
     heads[3] = ("three-a", "main")
     assert tick(500) == []
     assert tick(900) == ["one-b"]
-    # So does a PR that now targets another branch. A run for the old one would have the wrong base.
-    pushed.append((3, ("three-a", "next")))
-    assert tick(1000) == []
-    assert tick(1100) == []
-    assert tick(1500) == ["three-a"]
+    # A push during the last round comes too late to save time, but its old result is not posted.
+    heads[1] = ("one-c", "main")
+    assert tick(910) == ["three-a"]
+    pushed_last.append((1, ("one-d", "main")))
+    assert tick(1300) == [] and comments == ["two-a", "one-b", "three-a"]
+    heads[3] = ("three-b", "main")
+    # A PR that now targets another branch is the same. A run for the old one would have the wrong base.
+    assert tick(1400) == []
+    pushed.append((3, ("three-b", "next")))
+    assert tick(1800) == ["one-d"]
+    assert tick(1900) == []
+    assert tick(2300) == ["three-b"]
     # The run goes on if GitHub does not answer.
     heads[2] = ("two-b", "main")
-    assert tick(1600) == []
+    assert tick(2400) == []
     pushed.append((2, ("two-c", "main")))
     unreachable.append(TimeoutError("timed out"))
-    assert tick(2000) == ["two-b"]
+    assert tick(2800) == ["two-b"]
 
 
 def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path) -> None:
@@ -2216,7 +2237,7 @@ def test_a_push_keeps_the_place_of_a_pr_and_marks_its_old_result(tmp_path: Path)
     compared: list[str] = []
     edit_error: list[Exception | None] = [None]
 
-    class Client:
+    class Client(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2294,7 +2315,7 @@ def test_poll_once_prioritizes_main_prs_over_stacked_and_posts_fresh_comments(tm
     posted: list[tuple[int, str, int]] = []
     compared: list[str] = []
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 
@@ -2471,7 +2492,7 @@ def test_poll_once_isolates_failures_retries_noisy_runs_and_persists_before_comm
     work_dir = tmp_path / "work"
     state_path = tmp_path / "state.json"
 
-    class StubClient:
+    class StubClient(_PrHeads):
         def get_token(self, repo: str) -> str:
             return "ghs_stub"
 

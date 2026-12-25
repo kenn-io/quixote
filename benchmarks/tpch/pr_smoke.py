@@ -3183,6 +3183,7 @@ def poll_once(
                 clickbench_max_spill_bytes=clickbench_max_spill_bytes,
                 before_step=stop_if_outdated,
             )
+            stop_if_outdated()  # The push can come in the last round.
             if touches_tpch_harness(files) and not result.harness_modified_note:
                 result = replace(result, harness_modified_note=True)
             if (
