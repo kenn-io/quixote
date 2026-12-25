@@ -60,7 +60,7 @@ def test_limit_zero_does_not_pull_or_claim_and_preserves_schema():
         assert pulls == ["batch", "eof"]
 
 
-def test_limit_after_grouping_and_before_checked_projection():
+def test_limit_after_grouping_and_around_checked_projection():
     with make_runtime(cpu_threads=1, memory_limit="16 MiB") as runtime, qe.Session(
         runtime, query_memory_limit="8 MiB"
     ) as session:
@@ -74,8 +74,10 @@ def test_limit_after_grouping_and_before_checked_projection():
             [Decimal(0), Decimal("99999999999999999999999999999999999999")], pa.decimal128(38, 0))}))
         assert pa.table(decimals.limit(1).select((qe.col("d") + Decimal(1)).alias("value")).collect()).to_pydict() == {
             "value": [Decimal(1)]}
+        checked = decimals.select((qe.col("d") + Decimal(1)).alias("value"))
+        assert pa.table(checked.limit(1).collect()).to_pydict() == {"value": [Decimal(1)]}
         with pytest.raises(ValueError, match="overflow"):
-            decimals.select((qe.col("d") + Decimal(1)).alias("value")).limit(1).collect()
+            checked.limit(2).collect()
 
 
 def test_limit_stops_foreign_source_and_validates_argument():

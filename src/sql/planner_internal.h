@@ -410,6 +410,9 @@ std::string TooManyNames(size_t names, size_t columns);
 const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
                                std::string_view name, Position pos, bool allow_missing = false);
 
+// The field of a struct column.
+ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos);
+
 // AST structural inspection helpers:
 bool IsAggregateCall(const ExprAst& ast);  // the call itself, not its arguments, and not one with OVER
 bool ContainsAggregate(const ExprAst& ast);
