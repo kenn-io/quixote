@@ -372,7 +372,7 @@ struct TableData {
                                          Add(sizeof(TableData), SchemaBytes(this->schema)));
   }
   mutable std::shared_ptr<const QueryProfile> profile;
-  mutable uint64_t spare = 0;
+  mutable int64_t spare = 0;
   // The resource outlives the collected descriptor vector, including after handoff.
   std::shared_ptr<BudgetResource> resource;
   Schema schema;
@@ -391,8 +391,8 @@ void AttachProfile(Table& result, std::shared_ptr<const QueryProfile> profile) {
   TableAccess::Get(result).profile = std::move(profile);
 }
 
-uint64_t SpareBytes(const Table& table) { return TableAccess::Get(table).spare; }
-void SetSpareBytes(Table& result, uint64_t bytes) { TableAccess::Get(result).spare = bytes; }
+int64_t SpareBytes(const Table& table) { return TableAccess::Get(table).spare; }
+void SetSpareBytes(Table& result, int64_t bytes) { TableAccess::Get(result).spare = bytes; }
 
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches) {

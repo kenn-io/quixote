@@ -193,7 +193,10 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   combined.reserve(existing->table.batches().size() + data.batches().size());
   for (const auto& b : existing->table.batches()) combined.push_back(b);
   for (const auto& b : data.batches()) combined.push_back(b);
-  return publish(Table::FromBatches(std::move(merged), std::move(combined)));
+  auto longer = Table::FromBatches(std::move(merged), std::move(combined));
+  // What the new batches keep is not known, but how many values were made anew still counts.
+  SetSpareBytes(longer, std::min<int64_t>(SpareBytes(existing->table), 0));
+  return publish(std::move(longer));
 }
 
 uint64_t NextCatalogVersion() noexcept {

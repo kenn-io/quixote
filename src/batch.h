@@ -62,11 +62,11 @@ uint64_t ExportBatch(const Batch& batch);
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches);
 void AttachProfile(Table&, std::shared_ptr<const QueryProfile>);
-// How many bytes of its rows a stored table can lose before an UPDATE or DELETE has to add up again whether they are
-// worth the storage that they keep (sql::ApplyChanges). 0 if nobody has done that yet. Set only on a table that no
-// other thread has.
-uint64_t SpareBytes(const Table&);
-void SetSpareBytes(Table&, uint64_t);
+// How many bytes of its rows a stored table can lose before a statement has to add up again whether they are worth the
+// storage that they keep (sql::ApplyChanges). If that is not known, minus the number of values that statements have
+// made anew since then without adding up. Set only on a table that no other thread has.
+int64_t SpareBytes(const Table&);
+void SetSpareBytes(Table&, int64_t);
 uint64_t ExportTableBuffers(const Table& table);
 // Takes a batch over into a query. Whatever made it has checked it, but host code that delivers batches can still
 // write to their memory, so these are checked again. That reads all offsets of all texts and lists, also in columns
