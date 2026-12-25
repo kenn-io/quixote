@@ -121,6 +121,19 @@ struct ScanFilterEstimate {
   std::vector<ScanColumnStats> columns;
 };
 
+// What it takes to read whole columns, estimated from metadata.
+struct ScanCosts {
+  struct Column {
+    double bytes = 0;  // To decompress and to decode: the size in the file, and that without compression.
+    double plain = 0;  // Without compression.
+    double pages = 1;  // The scan leaves out a page that has no row it needs.
+  };
+  double rows = 0, parts = 1;  // Statistics can exclude a part of the rows as a whole.
+  // Of these columns together, decoded. The two differ if the size of a text column is not known.
+  double row_bytes = 0, most_row_bytes = 0;
+  std::vector<Column> columns;
+};
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -162,6 +175,8 @@ class ScanPlan {
   virtual bool KeepsOrderWithin(uint64_t /*rows*/) const { return true; }
   // Whether this scan can fetch an arbitrary sorted set of rows by global source position.
   virtual bool CanFetchPositions() const { return false; }
+  // Nothing if metadata does not tell.
+  virtual std::optional<ScanCosts> CostsOf(std::span<const size_t> /*columns*/) const { return {}; }
   // Whether the scan can test rows against a top-K whose first sort key is this column.
   virtual bool CanUseCutoff(size_t /*column*/) const { return false; }
   // A scan that can supply lengths directly may replace exclusive uses of
