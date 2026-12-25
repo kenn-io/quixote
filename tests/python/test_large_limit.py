@@ -1,0 +1,125 @@
+"""ORDER BY ... LIMIT with a limit that is too large for a heap. The sort finds a bound in a sample of the rows and drops
+those after it. The rows, and which of several equal ones they are, must be those of a stable sort."""
+
+import os
+import random
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+HEAP = 2048  # One thread keeps a heap up to this limit, and several do up to 8,192.
+BATCH = 8192
+
+
+def shuffled(n):
+    values = list(range(n))
+    random.Random(1).shuffle(values)
+    return values
+
+
+def rising(n):
+    return list(range(n))
+
+
+def falling(n):
+    return list(range(n, 0, -1))
+
+
+def few(n):  # Many rows are equal to any bound.
+    return [i * 7 % 5 for i in range(n)]
+
+
+def misleading(n):  # The sample of two batches is every fourth row, and they are the least ones.
+    return [i if i % 4 == 2 else 1_000_000 + i for i in range(n)]
+
+
+TYPES = {
+    "int64": lambda v: pa.array(v, pa.int64()),
+    "double": lambda v: pa.array([None if x is None else x * 0.5 for x in v], pa.float64()),
+    "decimal": lambda v: pa.array(v, pa.decimal128(30, 0)),
+    "text": lambda v: pa.array([None if x is None else f"key{x:08}" for x in v]),
+}
+
+
+def rows_of(shape, kind, nulls, rows):
+    values = shape(rows)
+    if nulls:
+        values = [None if i % 9 == 0 else v for i, v in enumerate(values)]
+    table = pa.table({"k": TYPES[kind](values), "id": pa.array(range(rows))})
+    return values, pa.Table.from_batches(table.to_batches(max_chunksize=BATCH))
+
+
+def stable(values, descending, nulls_first, second=False):
+    there = [i for i, v in enumerate(values) if v is not None]
+    none = [i for i, v in enumerate(values) if v is None]
+    if second:
+        there.reverse()
+        none.reverse()
+    there.sort(key=lambda i: values[i], reverse=descending)
+    return none + there if nulls_first else there + none
+
+
+def ids(result):
+    return pa.table(result).column("id").to_pylist()
+
+
+@pytest.mark.parametrize("shape", [shuffled, rising, falling, few, misleading])
+@pytest.mark.parametrize("kind", TYPES)
+def test_rows_are_those_of_a_stable_sort(kind, shape):
+    for nulls in (False, True):
+        values, table = rows_of(shape, kind, nulls, 5 * BATCH)
+        with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+            session.register("t", table)
+            for descending, nulls_first, second in [(False, False, False), (True, True, True), (True, False, True)]:
+                expected = stable(values, descending, nulls_first, second)
+                order = f"k {'DESC' if descending else 'ASC'} NULLS {'FIRST' if nulls_first else 'LAST'}{', id DESC' if second else ''}"
+                for limit in (HEAP + 1, 3000, 15_000):
+                    query = f"SELECT id FROM t ORDER BY {order} LIMIT {limit}"
+                    assert ids(session.sql(query).collect()) == expected[:limit], query
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires the optional Parquet component")
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("kind", ["int64", "text"])
+def test_file_whose_scan_drops_rows_too(tmp_path, kind, workers):
+    limit = HEAP + 1 if workers == 1 else 8193
+    for shape in (shuffled, falling, few):
+        values, table = rows_of(shape, kind, True, 7 * limit)
+        pq.write_table(table, tmp_path / "t.parquet", row_group_size=limit, data_page_size=4096)
+        with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+            session.register("t", session.scan_parquet(tmp_path / "t.parquet"))
+            for descending in (False, True):
+                query = f"SELECT id FROM t ORDER BY k {'DESC' if descending else 'ASC'} NULLS LAST LIMIT {limit}"
+                assert ids(session.sql(query).collect()) == stable(values, descending, False)[:limit], (shape, query)
+
+
+@pytest.mark.parametrize("spill", [False, True])
+@pytest.mark.parametrize("shape", [shuffled, falling, few])
+def test_memory_depends_on_the_limit(tmp_path, shape, spill):
+    """The subquery makes its own texts, 30 MB in all. The query may only take 8 MiB. The rows of falling input all win
+    when they come, so the bound has to move on with them. If the first key has few values, the second one decides."""
+    values, table = rows_of(shape, "int64", False, 100_000)
+    expected = stable(values, False, False)[: HEAP + 1]
+    query = f"SELECT id, s FROM (SELECT k, id, lpad(id::VARCHAR, 300, 'x') AS s FROM t) q ORDER BY k, id LIMIT {HEAP + 1}"
+    with make_runtime(cpu_threads=1, **({"spill_directory": tmp_path} if spill else {})) as runtime:
+        with qe.Session(runtime) as session:
+            session.register("t", table)
+            result = session.sql(query).collect(memory_limit=8 << 20)
+            assert ids(result) == expected
+            assert pa.table(result).column("s")[0].as_py() == f"{expected[0]:x>300}"
+
+
+def test_spilling_goes_on_when_the_bound_drops_nothing(tmp_path):
+    """With 4 MiB, a run takes at most 32,768 rows. The sort looks for a bound at 16,384 rows, and again when the run is
+    full. More than a tenth of the rows sort before it, so none are dropped, and the run has to be written."""
+    values, table = rows_of(falling, "int64", False, 100_000)
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        session.register("t", table)
+        for limit in (3000, 3500, 4000):
+            result = session.sql(f"SELECT id FROM t ORDER BY k LIMIT {limit}").collect(memory_limit=4 << 20, profile=True)
+            assert ids(result) == stable(values, False, False)[:limit]
+            assert result.profile.total_spilled_bytes > 0

@@ -1755,6 +1755,34 @@ void ShortQueryRunsDuringWindowReduction(bool ordered) {
   CHECK(delivered == rows);
 }
 
+// A sort with a large limit looks for its bound, and drops the rows after it, a few batches at a time.
+void LargeLimitWorksInSteps() {
+  using namespace quixote::detail;
+  ScopedSortSteps steps({.order = 250, .output = 1000});
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  // The values fall in pairs. So all rows win when they come, and the first of two equal ones goes first.
+  constexpr int64_t kRows = 40'000, kBatch = 100, kLimit = 2'049;
+  std::vector<Batch> batches;
+  for (int64_t row = 0; row < kRows; row += kBatch) {
+    std::vector<Cell> k, id;
+    for (int64_t i = row; i < row + kBatch; ++i) {
+      k.push_back((kRows - 1 - i) / 2);
+      id.push_back(i);
+    }
+    batches.push_back(FixtureBatch(schema, {k, id}));
+  }
+  auto query = session.FromSource(std::make_shared<BatchesSource>(Table::FromBatches(schema, std::move(batches))))
+      .Sort({{"k"}}).Limit(kLimit);
+  auto result = query.Collect({.profile = true});
+  std::vector<Cell> expected;
+  for (int64_t i = 0; i < kLimit; ++i) expected.push_back(kRows - 2 - i + 2 * (i % 2));
+  CHECK(Values(result, 1) == expected);
+  const auto cuts = std::ranges::count_if(result.profile()->spans, [](const TraceSpan& span) { return span.name == "Sort.Cut"; });
+  CHECK(cuts > 100);  // Each looks at no more than three batches.
+}
+
 void UnorderedOrdinalSortPreservesTies() {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({2, 1, 32 << 20});
@@ -1859,6 +1887,32 @@ void UnorderedOrdinalSortPreservesTies() {
         CHECK(*id[i - 1] < *id[i]);
       }
     }
+  }
+
+  // A limit that is too large for a heap. Each batch wins against most rows before it. So the bound leaves few enough of
+  // them to copy those, after 68 batches, and they keep their places. Rows tie across batches that do not arrive in the
+  // order of the source.
+  {
+    const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+    constexpr int64_t kBatches = 71, kBatch = 500, kLimit = 2'049;
+    std::vector<std::pair<uint64_t, Batch>> batches;
+    std::vector<std::pair<int64_t, int64_t>> sorted;
+    for (int64_t i = 0; i < kBatches; ++i) {
+      const auto first = i * i * i % kBatches * kBatch;  // Any order would do that is not regular.
+      std::vector<Cell> k, id;
+      for (int64_t row = first; row < first + kBatch; ++row) {
+        k.push_back(4 * (kBatches - i) + row % 12);
+        id.push_back(row);
+        sorted.emplace_back(*k.back(), row);
+      }
+      batches.emplace_back(first, FixtureBatch(schema, {k, id}));
+    }
+    std::ranges::sort(sorted);
+    auto top = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"k"}}));
+    top->row_limit = kLimit;
+    std::vector<Cell> expected;
+    for (int64_t i = 0; i < kLimit; ++i) expected.push_back(sorted[i].second);
+    CHECK(Values(run(schema, top, batches), 1) == expected);
   }
 }
 
@@ -3834,6 +3888,7 @@ int main() {
   ParallelSortMaterializeNarrowDecimals();
   ParallelSortMaterializeStringFallbackUnderTightBudget();
   ParallelSortMaterializeSkewedTightBudgetFallback();
+  LargeLimitWorksInSteps();
   UnorderedOrdinalSortPreservesTies();
   UnorderedOrdinalSpillSortPreservesTies();
   ShortQueryRunsDuringWindowReduction(false);
