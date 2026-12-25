@@ -622,6 +622,9 @@ class State final : public ScanState {
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
   void SetOwner(const ScanOwner& owner) override { owner_ = &owner; }
   void RequestCancel() noexcept override;
+  bool IsReading(std::size_t index) const override {
+    return host_reads_ && host_reads_[index].load(std::memory_order_acquire);
+  }
 #if defined(__APPLE__)
   void EnableAdaptiveIO() override {
     // The reduction planner qualified a complete contiguous Apple range.
@@ -2084,7 +2087,7 @@ void State::SelectCandidates(Context& context, uint32_t count, ScanWork& work) {
 
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
-  if (host_reads_ && host_reads_[index].load(std::memory_order_acquire)) return {ScanStatus::Waiting, {}, 0};
+  if (IsReading(index)) return {ScanStatus::Waiting, {}, 0};
   const bool new_range = !contexts_[index].active || contexts_[index].row == contexts_[index].end;
   auto result = ReadNext(query, index, max_rows, work);
   // The file may have been written to since it was opened. Every page behind this

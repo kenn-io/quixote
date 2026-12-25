@@ -405,6 +405,66 @@ void RowsDoNotWaitForTheNextRead(Way way) {
   std::filesystem::remove_all(dir);
 }
 
+// The first read waits, and the others get as far ahead as they can. From then on nothing runs until the read is over.
+void NobodyWorksWhileAReadWaits() {
+  // The threads of the runtime, to see when they rest.
+  static detail::Executor* cpu;
+  static std::atomic<int> begun, active;
+  struct Calls final : detail::Executor {
+    bool Submit(std::function<void()> task) override {
+      ++begun, ++active;
+      return threads->Submit([task = std::move(task)]() mutable { task(); task = {}; --active; });
+    }
+    size_t capacity() const noexcept override { return threads->capacity(); }
+    size_t metadata_bytes() const noexcept override { return threads->metadata_bytes(); }
+    bool IsWorker() const noexcept override { return threads->IsWorker(); }
+    void Drain() override { threads->Drain(); }
+    void Close() override { threads->Close(); }
+    std::unique_ptr<detail::Executor> threads = detail::MakeWaitingThreads();
+  };
+  struct HoldsFirst final : Remote {
+    using Remote::Remote;
+    size_t ReadAt(uint64_t offset, std::span<std::byte> to, const CancelToken& cancel) override {
+      if (offset < 5000 && hold.exchange(false)) call();
+      return Remote::ReadAt(offset, to, cancel);
+    }
+    std::atomic<bool> hold{false};
+    ControlledCall call;
+  };
+  const auto dir = MakeTestDirectory("quixote-parquet-host-pages");
+  const auto path = (dir / "groups.parquet").string();
+  for (const auto* sql : {"SELECT id, z FROM t JOIN u ON k = u.n WHERE k < 20", "SELECT id, z FROM t JOIN u ON k = u.n",
+                          "SELECT id, w FROM t WHERE k < 500"}) {
+    auto runtime = detail::RuntimeAccess::Make({1, 1, 256 * MiB}, [](size_t threads) {
+      auto pool = MakeTestExecutor(threads);
+      cpu = pool.get();
+      return pool;
+    }, []() -> std::unique_ptr<detail::Executor> { return std::make_unique<Calls>(); });
+    Session session(runtime, 64 * MiB);
+    WriteParquet(session.Sql("SELECT range AS id, range * 7919 % 1000 AS k, 'text' || CAST(range * 31 AS VARCHAR) AS w FROM range(40000)"),
+                 path, {.row_group_rows = 1000, .page_rows = 200, .overwrite = true});
+    const auto file = std::make_shared<HoldsFirst>(Load(path));
+    session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+    session.RegisterQuery("u", session.Sql("SELECT range AS n, range * 2 AS z FROM range(1000)"));
+    const auto rows = session.Sql(sql).Collect({.max_contexts = 8}).num_rows();
+    begun = active = 0;
+    file->hold = true;
+    auto stream = session.Sql(sql).Stream({.max_contexts = 8});
+    file->call.entered.wait();
+    // Over once no other call has run meanwhile.
+    for (int before = -1; before != begun || active != 1;) {
+      while (active != 1) std::this_thread::yield();
+      before = begun;
+      cpu->Drain();
+    }
+    file->call.release.count_down();
+    uint64_t streamed = 0;
+    while (const auto batch = stream.Next()) streamed += batch->num_rows();
+    CHECK(streamed == rows);
+  }
+  std::filesystem::remove_all(dir);
+}
+
 // The rows before the last page are all that the query needs, but only a later part of it knows that. Several parts can
 // hold back small batches to combine them. If one did it here, the last read would never end.
 void RowsEndTheReadThatWaits(Way way) {
@@ -898,6 +958,7 @@ int main(int count, char** names) {
       {"a long read", AReadOutlastsItsStage},
       {"rows that end a read", [] { RowsEndTheReadThatWaits(Way::Groups); }},
       {"rows that end the read of a page", [] { RowsEndTheReadThatWaits(Way::Pages); }},
+      {"rest during a read", NobodyWorksWhileAReadWaits},
       {"profile", AProfileCountsTheReads},
       {"rows before a read", [] { RowsDoNotWaitForTheNextRead(Way::Groups); }},
       {"rows before the read of a page", [] { RowsDoNotWaitForTheNextRead(Way::Pages); }},

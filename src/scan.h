@@ -82,6 +82,9 @@ class ScanState {
   virtual void SetOwner(const ScanOwner&) {}
   // Nobody needs more rows. Interrupts reads of the application and does not wait for them. On any thread.
   virtual void RequestCancel() noexcept {}
+  // Whether the application reads for this context now. The runtime does not wait for that, so the stage is called
+  // meanwhile, and has to leave the context alone.
+  virtual bool IsReading(std::size_t /*context*/) const { return false; }
   // Called before the first pull. A scan without metadata bounds may check
   // the key during execution. Only mark groups in Next if their interiors
   // are proven disjoint from all other groups, including other files.
